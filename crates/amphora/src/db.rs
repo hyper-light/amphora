@@ -2564,10 +2564,10 @@ impl Db {
         Ok(())
     }
 
-    /// Initializes every `WITHOUT ROWID` table and index `OrderSlot` in live `Versioned` memory
-    /// and durably records `Op::Ordered` before `apply_resolved` runs, preventing `late(slot)`
-    /// B-link comparators from remaining uninitialized on live writes or after crash reopen.
-    pub(crate) fn warm_schema_tree_orders(&self) -> anyhow::Result<()> {
+    /// Initializes every `WITHOUT ROWID` table and index `OrderSlot` in live `Versioned` memory,
+    /// and when `persist` is true also records `Op::Ordered` in the redo log so crash-reopen
+    /// preserves exact SQLite record comparators before any `apply_resolved` runs.
+    pub(crate) fn warm_schema_tree_orders(&self, persist: bool) -> anyhow::Result<()> {
         use amphora_engine::storage::versioned::durable::CommitDurability;
         use amphora_engine::storage::versioned::redo::Op;
         use amphora_engine::storage::versioned::switch::{
@@ -2583,7 +2583,11 @@ impl Db {
             return Ok(());
         }
         let pager = self.conn.get_pager();
-        let mut ops = Vec::with_capacity(entries.len());
+        let mut ops = if persist {
+            Vec::with_capacity(entries.len())
+        } else {
+            Vec::new()
+        };
         {
             let switch = Switch::new(Arc::clone(&storage));
             for (tree, root_page, info, order) in entries {
@@ -2596,16 +2600,28 @@ impl Db {
                         Opening::Autocommit,
                     )
                     .map_err(fail)?;
-                ops.push(Op::Ordered {
-                    tree,
-                    order: encode_order(&order).map_err(fail)?,
-                });
+                if persist {
+                    ops.push(Op::Ordered {
+                        tree,
+                        order: encode_order(&order).map_err(fail)?,
+                    });
+                }
             }
         }
-        storage
-            .apply_resolved(&ops, CommitDurability::GroupFlusher)
-            .map_err(fail)?;
+        if persist && !ops.is_empty() {
+            storage
+                .apply_resolved(&ops, CommitDurability::Deferred)
+                .map_err(fail)?;
+        }
         Ok(())
+    }
+
+    /// Enables deferred sync on this connection so speculative prepares and schema reparses never
+    /// force an inline `Versioned` redo flush before Raft durability requires it.
+    pub(crate) fn set_deferred_sync(&self) {
+        if self.conn.versioned_storage().is_some() {
+            self.conn.set_versioned_deferred_sync(true);
+        }
     }
 
     /// Runs `f` inside a wait-free MVCC `ReadOnlySnap` on `Versioned` storage (zero

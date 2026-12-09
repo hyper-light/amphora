@@ -21560,7 +21560,7 @@ mod tests {
         let open = db.opener();
         let mut readers: Vec<Db> = (0..8).map(|_| open().unwrap()).collect();
         for reader in &mut readers {
-            assert_eq!(reader.with_read_only_snap(|r| values(r)).unwrap(), vec![1]);
+            assert_eq!(reader.with_read_only_snap(values).unwrap(), vec![1]);
         }
         assert_eq!(
             sim.operations(),
@@ -26280,6 +26280,704 @@ mod tests {
             assert_eq!(read_bal(&mut driven, owner, 1), 90, "member {owner}");
         }
 
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// §1.5 / §2 #6: deterministic adversarial Raft PITR scenarios (a)–(e) verified end-to-end
+    /// through `Storage::open_recovering_through(..., RecoveryCut::RaftIndex(...), None)`:
+    /// - (a) stalled write `W` (`t=100`, quorum at `105`) excluded from `PitrClose(103)` -> 0 rows
+    ///   at cut `103`, included at cut `105`;
+    /// - (b) fast write `W` (`t=101`) committed before `PitrClose(103)` -> 1 row at cut `103`,
+    ///   while aborted/conflicting writes are excluded;
+    /// - (c) independent write `W` (`t=1036`) committed before causal jump to `1040` is sealed by
+    ///   pre-jump `PitrClose { closed_sec: 1039, unknown_from: None }` -> cut `1037` includes `W`
+    ///   and excludes post-jump `decision` (`>= 1040`);
+    /// - (d) strictly-increasing `closed_sec` forbids duplicate closes for `1040` (immutable
+    ///   finality!) + snapshot install & post-snapshot cut;
+    /// - (e) leader crash before committing `PitrClose` sets `unknown_from: Some(prev_closed_sec + 1)`
+    ///   -> `PitrCut::Inexact` (never finalized by off-log heartbeats across election!) + lagging
+    ///   follower catch-up and exact cut recovery across epochs.
+    #[test]
+    fn s2a_adversarial_raft_pitr_scenarios_a_through_e_end_to_end() {
+        use crate::replication::{PitrClose, PitrCut, resolve_pitr_cut};
+        use amphora_engine::storage::versioned::redo::RecoveryCut;
+        use amphora_engine::storage::versioned::switch::Storage as VersionedStorage;
+
+        fn copy_versioned_dir(src_db: &Path, dst_db: &Path) {
+            let src_v = PathBuf::from(format!("{}-versioned", src_db.display()));
+            let dst_v = PathBuf::from(format!("{}-versioned", dst_db.display()));
+            let mut stack = vec![(src_v, dst_v)];
+            while let Some((from, to)) = stack.pop() {
+                std::fs::create_dir_all(&to).unwrap();
+                for entry in std::fs::read_dir(&from).unwrap() {
+                    let entry = entry.unwrap();
+                    let src_path = entry.path();
+                    let dst_path = to.join(entry.file_name());
+                    if src_path.is_dir() {
+                        stack.push((src_path, dst_path));
+                    } else {
+                        std::fs::copy(&src_path, &dst_path).unwrap();
+                    }
+                }
+            }
+        }
+
+        fn recover_sql_rows(
+            src_db: &Path,
+            tmp_dir: &Path,
+            tag: &str,
+            cut_index: u64,
+            table: &str,
+        ) -> Vec<(i64, String)> {
+            let restore_db = tmp_dir.join(format!("restore-{tag}.db"));
+            copy_versioned_dir(src_db, &restore_db);
+            {
+                let cut_storage = VersionedStorage::open_recovering_through(
+                    restore_db.to_str().unwrap(),
+                    false,
+                    None,
+                    None,
+                    RecoveryCut::RaftIndex(cut_index),
+                    None,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("open_recovering_through({tag}, RaftIndex({cut_index})) failed: {e}")
+                });
+                drop(cut_storage);
+            }
+            let db = Db::open_versioned(&restore_db).unwrap();
+            let mut rows = Vec::new();
+            db.query_owned(
+                &format!("SELECT id, label FROM {table} ORDER BY id"),
+                [],
+                |r| {
+                    rows.push((r.get(0)?, r.get(1)?));
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            rows
+        }
+
+        let close_pitr = |driven: &mut Driven,
+                          pump: &mut Pump<'_>,
+                          client: &Client,
+                          sec: u64|
+         -> Result<PitrClose, Refusal> {
+            let handle = client.handle();
+            let until = driven.until();
+            let (tx, rx) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let _ = tx.send(handle.close_pitr_second(sec, until));
+            });
+            driven.answer(pump, &rx)
+        };
+
+        let set_all_walls = |driven: &mut Driven, sec: u64| {
+            let target_us = sec * 1_000_000;
+            for i in 0..3 {
+                let elapsed = u64::try_from(
+                    driven
+                        .owner(i)
+                        .at
+                        .saturating_duration_since(driven.owner(i).started)
+                        .as_micros(),
+                )
+                .unwrap();
+                driven.owner_mut(i).wall = target_us.saturating_sub(elapsed);
+            }
+        };
+
+        let flush_owner = |driven: &mut Driven, owner: usize| {
+            driven
+                .owner_mut(owner)
+                .replica
+                .machine_mut()
+                .flush_durable()
+                .unwrap();
+        };
+
+        // --- Scenario (a): Stalled write W (t=100, quorum at 105) vs PitrClose(103) ---
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mut driven = Driven::new();
+            let clients: Vec<Client> = (1..=3)
+                .map(|n| driven.open(dir.path(), n, vec![1, 2, 3], None))
+                .collect();
+            for i in 0..3 {
+                driven.hold_flushes(i);
+            }
+            let mut pump = Pump::new(&clients);
+            set_all_walls(&mut driven, 99);
+            let leader = driven.elect(&mut pump, &clients, 0, 1);
+
+            driven
+                .call(&mut pump, &clients[leader], |db| {
+                    db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT)")?;
+                    Ok(Vec::new())
+                })
+                .unwrap();
+            driven.quiet(&mut pump);
+            let c99 = close_pitr(&mut driven, &mut pump, &clients[leader], 99).unwrap();
+            assert_eq!(c99.closed_sec, 99);
+            assert_eq!(c99.unknown_from, None);
+            driven.quiet(&mut pump);
+
+            // Stall appends so W appends on leader at t=100 without reaching quorum yet.
+            set_all_walls(&mut driven, 100);
+            pump.appends_lost = true;
+            let pre_stall_commit = driven.owner(leader).replica.core().raft.log().committed();
+            let last_before_w = driven
+                .owner(leader)
+                .replica
+                .core()
+                .raft
+                .log()
+                .last_index()
+                .unwrap();
+            let stalled_w = submit(&clients[leader], driven.until(), |db| {
+                db.exec("INSERT INTO items VALUES (1, 'stalled')")?;
+                Ok(Vec::new())
+            });
+            for _ in 0..ROUNDS {
+                if driven
+                    .owner(leader)
+                    .replica
+                    .core()
+                    .raft
+                    .log()
+                    .last_index()
+                    .unwrap()
+                    > last_before_w
+                {
+                    break;
+                }
+                driven.round(&mut pump);
+            }
+            let stalled_w_index = driven
+                .owner(leader)
+                .replica
+                .core()
+                .raft
+                .log()
+                .last_index()
+                .unwrap();
+            assert!(stalled_w_index > pre_stall_commit);
+            assert_eq!(
+                driven.owner(leader).replica.core().raft.log().committed(),
+                pre_stall_commit,
+                "W must still be uncommitted while appends are lost"
+            );
+
+            // At t=103, propose PitrClose(103) while commit_index is still `pre_stall_commit`.
+            set_all_walls(&mut driven, 103);
+            let close_handle = clients[leader].handle();
+            let close_until = driven.until();
+            let (c103_tx, c103_rx) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let _ = c103_tx.send(close_handle.close_pitr_second(103, close_until));
+            });
+            for _ in 0..ROUNDS {
+                if driven
+                    .owner(leader)
+                    .replica
+                    .core()
+                    .raft
+                    .log()
+                    .last_index()
+                    .unwrap()
+                    > stalled_w_index
+                {
+                    break;
+                }
+                driven.round(&mut pump);
+            }
+            assert!(
+                driven
+                    .owner(leader)
+                    .replica
+                    .core()
+                    .raft
+                    .log()
+                    .last_index()
+                    .unwrap()
+                    > stalled_w_index,
+                "PitrClose(103) must have been appended after stalled W"
+            );
+
+            // Heal at t=105 -> both W and PitrClose(103) commit; PitrClose(103) kept up_to_index < W!
+            set_all_walls(&mut driven, 105);
+            pump.appends_lost = false;
+            assert_eq!(driven.settle(&mut pump, &stalled_w), Ok(Vec::new()));
+            let c103 = driven.answer(&mut pump, &c103_rx).unwrap();
+            assert_eq!(c103.closed_sec, 103);
+            assert_eq!(c103.unknown_from, None);
+            assert_eq!(c103.up_to_index, pre_stall_commit);
+            assert!(c103.up_to_index < stalled_w_index);
+            let c105 = close_pitr(&mut driven, &mut pump, &clients[leader], 105).unwrap();
+            assert!(c105.up_to_index >= stalled_w_index);
+            driven.quiet(&mut pump);
+
+            let history = clients[leader].handle().pitr_history().unwrap();
+            let cut_103 = resolve_pitr_cut(&history, 103);
+            assert_eq!(
+                cut_103,
+                PitrCut::Exact {
+                    up_to_index: pre_stall_commit,
+                    closed_sec: 103,
+                }
+            );
+            let cut_105 = resolve_pitr_cut(&history, 105);
+            assert_eq!(
+                cut_105,
+                PitrCut::Exact {
+                    up_to_index: c105.up_to_index,
+                    closed_sec: 105,
+                }
+            );
+
+            flush_owner(&mut driven, leader);
+            let leader_db = dir.path().join(format!("state-{}.db", leader + 1));
+            assert_eq!(
+                recover_sql_rows(&leader_db, dir.path(), "a-103", pre_stall_commit, "items"),
+                Vec::<(i64, String)>::new(),
+                "scenario (a): stalled write committed at 105 must yield 0 rows at cut 103"
+            );
+            assert_eq!(
+                recover_sql_rows(&leader_db, dir.path(), "a-105", c105.up_to_index, "items"),
+                vec![(1, "stalled".to_string())],
+                "scenario (a): stalled write must appear at cut 105"
+            );
+            driven.drain(&mut pump);
+            pump.finish();
+        }
+
+        // --- Scenarios (b), (c), (d), (e) on one 3-node Raft group ---
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let clients: Vec<Client> = (1..=3)
+            .map(|n| driven.open(dir.path(), n, vec![1, 2, 3], None))
+            .collect();
+        for i in 0..3 {
+            driven.hold_flushes(i);
+        }
+        let mut pump = Pump::new(&clients);
+        set_all_walls(&mut driven, 100);
+        let leader = driven.elect(&mut pump, &clients, 0, 1);
+        let follower1 = (leader + 1) % 3;
+        let follower2 = (leader + 2) % 3;
+
+        // (b) Fast write W at t=101 + aborted SQL write -> cut 103 has exactly 1 row.
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT)")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        set_all_walls(&mut driven, 101);
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("INSERT INTO items VALUES (1, 'fast')")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        // Aborted write (PK violation) must fail and never enter committed state.
+        assert!(
+            driven
+                .call(&mut pump, &clients[leader], |db| {
+                    db.exec("INSERT INTO items VALUES (1, 'aborted-dup')")?;
+                    Ok(Vec::new())
+                })
+                .is_err()
+        );
+        driven.quiet(&mut pump);
+        set_all_walls(&mut driven, 103);
+        let c103 = close_pitr(&mut driven, &mut pump, &clients[leader], 103).unwrap();
+        assert_eq!(c103.closed_sec, 103);
+        assert_eq!(c103.unknown_from, None);
+        driven.quiet(&mut pump);
+
+        let history_b = clients[leader].handle().pitr_history().unwrap();
+        assert_eq!(
+            resolve_pitr_cut(&history_b, 103),
+            PitrCut::Exact {
+                up_to_index: c103.up_to_index,
+                closed_sec: 103,
+            }
+        );
+        flush_owner(&mut driven, leader);
+        let leader_db = dir.path().join(format!("state-{}.db", leader + 1));
+        assert_eq!(
+            recover_sql_rows(&leader_db, dir.path(), "b-103", c103.up_to_index, "items"),
+            vec![(1, "fast".to_string())],
+            "scenario (b): fast write at 101 must yield 1 row at cut 103"
+        );
+
+        // (c) Independent write W at 1036 before causal jump to 1040 -> pre-jump PitrClose(1039)
+        // seals W so cut 1037 INCLUDES W and EXCLUDES post-jump `decision` (>= 1040).
+        set_all_walls(&mut driven, 1035);
+        let c1035 = close_pitr(&mut driven, &mut pump, &clients[leader], 1035).unwrap();
+        assert_eq!(c1035.closed_sec, 1035);
+        set_all_walls(&mut driven, 1036);
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("INSERT INTO items VALUES (10, 'indep')")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+        let indep_idx = driven.owner(leader).replica.applied().index;
+
+        // Causal jump to 1040 before proposing `decision`.
+        clients[leader].observe(1040 * 1_000_000);
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("INSERT INTO items VALUES (20, 'decision')")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+        let decision_idx = driven.owner(leader).replica.applied().index;
+        assert!(decision_idx > indep_idx);
+
+        let history_c = clients[leader].handle().pitr_history().unwrap();
+        let cut_1037 = resolve_pitr_cut(&history_c, 1037);
+        assert_eq!(
+            cut_1037,
+            PitrCut::Exact {
+                up_to_index: indep_idx,
+                closed_sec: 1039,
+            },
+            "scenario (c): pre-jump PitrClose(1039, unknown_from=None) must seal W at indep_idx; history={history_c:?}"
+        );
+        let c1040 = close_pitr(&mut driven, &mut pump, &clients[leader], 1040).unwrap();
+        assert_eq!(c1040.closed_sec, 1040);
+        assert!(c1040.up_to_index >= decision_idx);
+        driven.quiet(&mut pump);
+
+        flush_owner(&mut driven, leader);
+        assert_eq!(
+            recover_sql_rows(&leader_db, dir.path(), "c-1037", indep_idx, "items"),
+            vec![(1, "fast".to_string()), (10, "indep".to_string())],
+            "scenario (c): cut 1037 must include indep W and exclude post-jump decision"
+        );
+        assert_eq!(
+            recover_sql_rows(&leader_db, dir.path(), "c-1040", c1040.up_to_index, "items"),
+            vec![
+                (1, "fast".to_string()),
+                (10, "indep".to_string()),
+                (20, "decision".to_string()),
+            ],
+            "scenario (c): cut 1040 must include decision"
+        );
+
+        // (d) Strictly-increasing closed_sec forbids duplicate closes for 1040 (immutable finality)
+        // + snapshot install & post-snapshot cut on follower.
+        assert!(
+            matches!(
+                close_pitr(&mut driven, &mut pump, &clients[leader], 1040),
+                Err(Refusal::Invalid { .. })
+            ),
+            "scenario (d): duplicate close for 1040 must be refused"
+        );
+        assert!(
+            matches!(
+                close_pitr(&mut driven, &mut pump, &clients[leader], 1039),
+                Err(Refusal::Invalid { .. })
+            ),
+            "scenario (d): non-monotonic close for 1039 must be refused"
+        );
+        let history_before_hostile = clients[leader].handle().pitr_history().unwrap();
+        {
+            // Direct hostile duplicate PitrClose(1040) on a Machine must fail Invalid & keep history immutable.
+            let hostile_dir = tempfile::tempdir().unwrap();
+            let mut m = crate::replication::Machine::open(
+                &hostile_dir.path().join("hostile.db"),
+                ConfState {
+                    voters: vec![1, 2, 3],
+                    ..ConfState::default()
+                },
+            )
+            .unwrap();
+            let first = PitrClose {
+                up_to_index: 0,
+                closed_sec: 1040,
+                unknown_from: None,
+            };
+            let dup = PitrClose {
+                up_to_index: 1,
+                closed_sec: 1040,
+                unknown_from: None,
+            };
+            let mut ans1 = Vec::new();
+            hyper_durable::StateMachine::apply(
+                &mut m,
+                &hyper_durable::EntryRef {
+                    index: 1,
+                    term: 1,
+                    kind: hyper_raft::proto::EntryType::EntryNormal,
+                    context: b"p1",
+                    data: &crate::replication::closed::stamp(
+                        1_040_000_000,
+                        &crate::replication::closed::pitr_entry(first).unwrap(),
+                    ),
+                },
+                &mut ans1,
+            )
+            .unwrap();
+            assert_eq!(ans1[0].result, Ok(()));
+            let mut ans2 = Vec::new();
+            hyper_durable::StateMachine::apply(
+                &mut m,
+                &hyper_durable::EntryRef {
+                    index: 2,
+                    term: 1,
+                    kind: hyper_raft::proto::EntryType::EntryNormal,
+                    context: b"p2",
+                    data: &crate::replication::closed::stamp(
+                        1_040_000_001,
+                        &crate::replication::closed::pitr_entry(dup).unwrap(),
+                    ),
+                },
+                &mut ans2,
+            )
+            .unwrap();
+            assert!(matches!(ans2[0].result, Err(Refusal::Invalid { .. })));
+            assert_eq!(m.pitr_history(), &[first]);
+        }
+        assert_eq!(
+            clients[leader].handle().pitr_history().unwrap(),
+            history_before_hostile
+        );
+
+        // Snapshot install + post-snapshot cut on a fresh replica machine.
+        set_all_walls(&mut driven, 1041);
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("INSERT INTO items VALUES (30, 'pre-snap')")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+        let mut snap_bytes = Vec::new();
+        let (snap_pt, snap_conf) = hyper_durable::StateMachine::image(
+            driven.owner_mut(leader).replica.machine_mut(),
+            &mut snap_bytes,
+        )
+        .unwrap();
+        let snap_dir = tempfile::tempdir().unwrap();
+        let snap_follower_path = snap_dir.path().join("snap-follower.db");
+        let mut snap_follower =
+            crate::replication::Machine::open(&snap_follower_path, snap_conf.clone()).unwrap();
+        hyper_durable::StateMachine::install(&mut snap_follower, &snap_bytes, snap_pt, &snap_conf)
+            .unwrap();
+        let (post_snap_delta, ()) = snap_follower
+            .prepare(|c| {
+                c.execute_batch("INSERT INTO items VALUES (40, 'post-snap')")?;
+                Ok(())
+            })
+            .unwrap();
+        let post_snap_idx = snap_pt.index + 1;
+        hyper_durable::StateMachine::apply(
+            &mut snap_follower,
+            &hyper_durable::EntryRef {
+                index: post_snap_idx,
+                term: snap_pt.term,
+                kind: hyper_raft::proto::EntryType::EntryNormal,
+                context: b"post-snap",
+                data: &crate::replication::closed::stamp(
+                    1_042_000_000,
+                    &post_snap_delta.encode().unwrap(),
+                ),
+            },
+            &mut Vec::new(),
+        )
+        .unwrap();
+        snap_follower.flush_durable().unwrap();
+        assert_eq!(
+            recover_sql_rows(
+                &snap_follower_path,
+                snap_dir.path(),
+                "d-at-snap",
+                snap_pt.index,
+                "items"
+            ),
+            vec![
+                (1, "fast".to_string()),
+                (10, "indep".to_string()),
+                (20, "decision".to_string()),
+                (30, "pre-snap".to_string()),
+            ],
+            "scenario (d): cut at snap_pt.index must exclude post-snap write"
+        );
+        assert_eq!(
+            recover_sql_rows(
+                &snap_follower_path,
+                snap_dir.path(),
+                "d-post-snap",
+                post_snap_idx,
+                "items"
+            ),
+            vec![
+                (1, "fast".to_string()),
+                (10, "indep".to_string()),
+                (20, "decision".to_string()),
+                (30, "pre-snap".to_string()),
+                (40, "post-snap".to_string()),
+            ],
+            "scenario (d): cut at post_snap_idx must include post-snap write"
+        );
+        // Cut strictly preceding the snapshot checkpoint must fail closed.
+        let before_snap_db = snap_dir.path().join("restore-d-before-snap.db");
+        copy_versioned_dir(&snap_follower_path, &before_snap_db);
+        assert!(
+            matches!(
+                VersionedStorage::open_recovering_through(
+                    before_snap_db.to_str().unwrap(),
+                    false,
+                    None,
+                    None,
+                    RecoveryCut::RaftIndex(snap_pt.index - 1),
+                    None,
+                ),
+                Err(amphora_engine::LimboError::InvalidArgument(_))
+            ),
+            "scenario (d): cut preceding snapshot checkpoint raft_index must fail closed"
+        );
+        drop(snap_follower);
+
+        // (e) Leader crash before committing PitrClose -> unknown_from: Some(prev + 1) ->
+        // PitrCut::Inexact (never finalized by off-log heartbeats!) + follower catch-up across
+        // epochs.
+        set_all_walls(&mut driven, 1042);
+        let c1042 = close_pitr(&mut driven, &mut pump, &clients[leader], 1042).unwrap();
+        assert_eq!(c1042.closed_sec, 1042);
+        driven.quiet(&mut pump);
+
+        // Cut off follower2 so it lags behind epoch 1043 while leader + follower1 commit unclosed W.
+        let follower2_id = u64::try_from(follower2 + 1).unwrap();
+        pump.lost.push(follower2_id);
+        set_all_walls(&mut driven, 1043);
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("INSERT INTO items VALUES (50, 'unclosed-before-crash')")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        // Advance heartbeats/rounds without closing 1043: off-log heartbeats NEVER finalize 1043.
+        for _ in 0..8 {
+            driven.advance(leader, Duration::from_millis(50));
+            driven.advance(follower1, Duration::from_millis(50));
+            driven.round(&mut pump);
+        }
+        assert_eq!(
+            resolve_pitr_cut(&clients[leader].handle().pitr_history().unwrap(), 1043),
+            PitrCut::Unclosed,
+            "scenario (e): off-log heartbeats must never finalize an unclosed second"
+        );
+
+        // Crash/isolate old leader, bring follower2 back, expire its lease on the old leader,
+        // advance wall to 1046, and elect follower1 in a higher term.
+        let old_leader_id = u64::try_from(leader + 1).unwrap();
+        let unclosed_applied = driven.owner(leader).replica.applied().index;
+        pump.lost.clear();
+        pump.lost.push(old_leader_id);
+        pump.held.push(leader);
+        let election_ticks = driven
+            .owner(follower2)
+            .replica
+            .core()
+            .raft
+            .config()
+            .election_tick;
+        for _ in 0..=election_ticks {
+            driven.advance(follower2, TICK);
+            driven.round(&mut pump);
+        }
+        set_all_walls(&mut driven, 1046);
+        let survivors = [clients[follower1].clone(), clients[follower2].clone()];
+        let new_leader = driven.elect(&mut pump, &survivors, follower1, unclosed_applied);
+        assert_eq!(new_leader, follower1);
+        for _ in 0..ROUNDS {
+            let h = clients[new_leader].handle().pitr_history().unwrap();
+            if h.iter().any(|m| m.unknown_from.is_some()) {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        for _ in 0..8 {
+            driven.round(&mut pump);
+        }
+
+        let post_crash_history = clients[new_leader].handle().pitr_history().unwrap();
+        let inexact = resolve_pitr_cut(&post_crash_history, 1043);
+        assert!(
+            matches!(
+                inexact,
+                PitrCut::Inexact {
+                    unknown_from: 1043,
+                    closed_sec,
+                } if closed_sec >= 1046
+            ),
+            "scenario (e): leader crash with unclosed data must yield Inexact(unknown_from=1043), got {inexact:?}; history={post_crash_history:?}"
+        );
+        assert_eq!(
+            resolve_pitr_cut(&post_crash_history, 1042),
+            PitrCut::Exact {
+                up_to_index: c1042.up_to_index,
+                closed_sec: 1042,
+            },
+            "scenario (e): earlier closed second 1042 must remain Exact"
+        );
+        let post_crash_mark = post_crash_history
+            .iter()
+            .find(|m| m.unknown_from == Some(1043))
+            .copied()
+            .unwrap();
+
+        // Both new_leader AND lagging follower2 (caught up across epochs) recover identically!
+        flush_owner(&mut driven, new_leader);
+        flush_owner(&mut driven, follower2);
+        for (tag, owner_idx) in [("e-leader", new_leader), ("e-follower2", follower2)] {
+            let db_path = dir.path().join(format!("state-{}.db", owner_idx + 1));
+            assert_eq!(
+                recover_sql_rows(
+                    &db_path,
+                    dir.path(),
+                    &format!("{tag}-1042"),
+                    c1042.up_to_index,
+                    "items"
+                ),
+                vec![
+                    (1, "fast".to_string()),
+                    (10, "indep".to_string()),
+                    (20, "decision".to_string()),
+                    (30, "pre-snap".to_string()),
+                ],
+                "scenario (e) {tag}: cut 1042 must exclude unclosed row 50"
+            );
+            assert_eq!(
+                recover_sql_rows(
+                    &db_path,
+                    dir.path(),
+                    &format!("{tag}-after"),
+                    post_crash_mark.up_to_index,
+                    "items"
+                ),
+                vec![
+                    (1, "fast".to_string()),
+                    (10, "indep".to_string()),
+                    (20, "decision".to_string()),
+                    (30, "pre-snap".to_string()),
+                    (50, "unclosed-before-crash".to_string()),
+                ],
+                "scenario (e) {tag}: post-failover recovery must include row 50"
+            );
+        }
+
+        pump.lost.clear();
+        pump.held.clear();
         driven.drain(&mut pump);
         pump.finish();
     }

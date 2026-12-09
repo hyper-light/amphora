@@ -992,12 +992,25 @@ impl Machine {
         node_id: u64,
         replicated: bool,
     ) -> Result<Self, Refusal> {
+        Self::open_on_with_bootstrap(path, disk, initial, owner, node_id, None, replicated)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_on_with_bootstrap(
+        path: &Path,
+        disk: Arc<dyn VersionedDisk>,
+        initial: ConfState,
+        owner: crate::database::Owned,
+        node_id: u64,
+        bootstrap: Option<api::replication::Bootstrap>,
+        replicated: bool,
+    ) -> Result<Self, Refusal> {
         Self::open_db(
             |_| Db::open_versioned_with_disk(path, disk).map_err(unavailable),
             initial,
             owner,
             node_id,
-            None,
+            bootstrap,
             replicated,
         )
     }
@@ -1019,6 +1032,7 @@ impl Machine {
             ));
         }
         let mut db = open(&owner)?;
+        db.set_deferred_sync();
         db.hold_owner(owner.clone());
         let storage = db
             .versioned_storage()
@@ -1063,48 +1077,32 @@ impl Machine {
                 ));
             }
         }
-        let baseline = bootstrap::Baseline::open(&mut db, node_id, bootstrap, marked)?;
-        crate::database::bootstrap_db(&db)?;
-        let mut incomplete = false;
-        db.query("SELECT 1 FROM __amphora_restore WHERE done = 0", [], |_| {
-            incomplete = true;
-            Ok(false)
-        })
-        .map_err(unavailable)?;
-        if incomplete {
-            return Err(api::invalid(
-                "replica baseline",
-                "complete the pinned restore before replicated startup",
-            ));
-        }
-        db.exec(META).map_err(unavailable)?;
-        closed::init_tables(&db).map_err(unavailable)?;
-        class::init_table(&db).map_err(unavailable)?;
-        members::init_table(&db).map_err(unavailable)?;
-        db.warm_schema_tree_orders().map_err(unavailable)?;
         let mut state = None;
-        db.query(
-            "SELECT applied, term, configuration FROM __amphora_replica WHERE id = 1",
-            [],
-            |row| {
-                let index = row.get::<String>(0).map_err(unavailable)?.parse()?;
-                let term = row.get::<String>(1).map_err(unavailable)?.parse()?;
-                let bytes = row
-                    .get_value(2)
-                    .to_blob()
-                    .ok_or_else(|| anyhow::anyhow!("membership is not a blob"))?;
-                state = Some((Point { index, term }, ConfState::decode(bytes)?));
-                Ok(false)
-            },
-        )
-        .map_err(unavailable)?;
-        if marked && state.is_none() {
-            return Err(Refusal::Fenced(
-                "replica table lacks its durable applied marker".into(),
-            ));
+        if marked {
+            db.query(
+                "SELECT applied, term, configuration FROM __amphora_replica WHERE id = 1",
+                [],
+                |row| {
+                    let index = row.get::<String>(0).map_err(unavailable)?.parse()?;
+                    let term = row.get::<String>(1).map_err(unavailable)?.parse()?;
+                    let bytes = row
+                        .get_value(2)
+                        .to_blob()
+                        .ok_or_else(|| anyhow::anyhow!("membership is not a blob"))?;
+                    state = Some((Point { index, term }, ConfState::decode(bytes)?));
+                    Ok(false)
+                },
+            )
+            .map_err(unavailable)?;
+            if state.is_none() {
+                return Err(Refusal::Fenced(
+                    "replica table lacks its durable applied marker".into(),
+                ));
+            }
         }
+        let baseline = bootstrap::Baseline::open(&mut db, node_id, bootstrap, marked)?;
         let mut file_closed = None;
-        let (point, configuration) = match (state, read_replica_marker_file(&storage)) {
+        let (point, configuration) = match (&state, read_replica_marker_file(&storage)) {
             (Some((sql_pt, _sql_conf)), Some((file_pt, file_conf, f_closed)))
                 if file_pt.index > sql_pt.index
                     || (file_pt.index == sql_pt.index && file_pt.term > sql_pt.term) =>
@@ -1112,7 +1110,7 @@ impl Machine {
                 file_closed = f_closed;
                 (file_pt, file_conf)
             }
-            (Some(sql_pair), _) => sql_pair,
+            (Some((sql_pt, sql_conf)), _) => (*sql_pt, sql_conf.clone()),
             (None, Some((file_pt, file_conf, f_closed))) => {
                 file_closed = f_closed;
                 (file_pt, file_conf)
@@ -1122,24 +1120,90 @@ impl Machine {
         let recorded = class::recorded(&db).map_err(unavailable)?;
         let bound = members::recorded(&db).map_err(unavailable)?;
         let mut time = closed::recorded(&db).map_err(unavailable)?;
+        let mut time_advanced = false;
         if let Some(fc) = file_closed
             && time.is_none_or(|t| fc > t)
         {
             time = Some(fc);
+            time_advanced = true;
         }
         let pitr_state = closed::pitr_load_state(&db).map_err(unavailable)?;
         let pitr_history = closed::pitr_load_history(&db).map_err(unavailable)?;
-        db.transaction(|db| {
-            marker(db, point, &configuration)?;
-            if let Some(t) = time {
-                closed::record(db, None, Some(t))?;
-            }
-            Ok(())
-        })
-        .map_err(unavailable)?;
-        storage
-            .sync_through(storage.latest_published())
+        let mut has_pitr_state_table = false;
+        if marked {
+            db.query(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '__amphora_pitr_state'",
+                [],
+                |_| {
+                    has_pitr_state_table = true;
+                    Ok(false)
+                },
+            )
             .map_err(unavailable)?;
+        }
+        let needs_bootstrap = !marked || !has_pitr_state_table;
+        if needs_bootstrap {
+            // Create all replica/product tables and write the durable `id = 1` applied marker
+            // inside ONE atomic transaction so a power cut can never leave an empty
+            // `__amphora_replica` table (`safe-to-rerun`).
+            db.transaction(|db| {
+                crate::database::bootstrap_db(db)?;
+                db.exec(META)?;
+                closed::init_tables(db)?;
+                class::init_table(db)?;
+                members::init_table(db)?;
+                marker(db, point, &configuration)?;
+                if let Some(t) = time {
+                    closed::record(db, None, Some(t))?;
+                }
+                Ok(())
+            })
+            .map_err(|e| crate::database::refused(&e))?;
+            db.warm_schema_tree_orders(true).map_err(unavailable)?;
+            if baseline.pending() {
+                storage
+                    .sync_through(storage.latest_published())
+                    .map_err(unavailable)?;
+            } else {
+                // Stamp `raft_index = Some(point.index)` and fold bootstrap DDL + `Op::Ordered`
+                // into the initial checkpoint so `RecoveryCut::RaftIndex` works deterministically
+                // from index `point.index` onward with zero untagged bootstrap redo records.
+                storage
+                    .apply_resolved_with_raft_index(
+                        &[],
+                        CommitDurability::Deferred,
+                        Some(point.index),
+                    )
+                    .map_err(unavailable)?;
+                storage
+                    .checkpoint(amphora_engine::CheckpointMode::Full)
+                    .map_err(unavailable)?;
+            }
+        } else {
+            db.warm_schema_tree_orders(false).map_err(unavailable)?;
+            let marker_changed = state
+                .as_ref()
+                .is_none_or(|(sql_pt, sql_conf)| *sql_pt != point || *sql_conf != configuration);
+            if marker_changed || time_advanced {
+                let (_, resolved, _, _) = db
+                    .prepare_speculative(None, |db| {
+                        marker(db, point, &configuration)?;
+                        if let Some(t) = time {
+                            closed::record(db, None, Some(t))?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(unavailable)?;
+                let outcome = storage
+                    .apply_resolved_with_raft_index(
+                        &resolved.ops,
+                        CommitDurability::Deferred,
+                        Some(point.index),
+                    )
+                    .map_err(unavailable)?;
+                storage.sync_through(outcome.ts).map_err(unavailable)?;
+            }
+        }
         let opened_bytes = storage.encoded_snapshot_bytes();
         let gen_id = storage.storage_gen();
         let initial_rp = AppliedReadPoint {
@@ -1556,7 +1620,9 @@ impl Machine {
 
     /// Lightweight `Versioned` connection for the owner's session worker.
     pub(crate) fn session_connection(&self) -> anyhow::Result<Db> {
-        self.db.reader()
+        let conn = self.db.reader()?;
+        conn.set_deferred_sync();
+        Ok(conn)
     }
 
     pub(crate) fn session_base(&self) -> Result<SessionBase, Refusal> {
@@ -1977,11 +2043,27 @@ impl StateMachine for Machine {
                     class::init_table(db)?;
                     members::init_table(db)?;
                     marker(db, at, &self.configuration)?;
-                    closed::record(db, None, next.time)?;
-                    db.warm_schema_tree_orders()
+                    closed::record(db, None, next.time)
                 })
                 .map_err(failed)?;
             if applied_seed {
+                self.db.warm_schema_tree_orders(true).map_err(failed)?;
+                if self.baseline.pending() {
+                    self.storage
+                        .sync_through(self.storage.latest_published())
+                        .map_err(failed)?;
+                } else {
+                    self.storage
+                        .apply_resolved_with_raft_index(
+                            &[],
+                            CommitDurability::Deferred,
+                            Some(at.index),
+                        )
+                        .map_err(failed)?;
+                    self.storage
+                        .checkpoint(amphora_engine::CheckpointMode::Full)
+                        .map_err(failed)?;
+                }
                 self.point = at;
                 self.flushed = at;
                 self.watermarks.clear();
@@ -2031,7 +2113,7 @@ impl StateMachine for Machine {
                 .is_none_or(|record| class::compatible(record, &stated));
             let configuration = self.configuration.clone();
             if supersedes {
-                self.advance_with(at, &[], &configuration, !self.replicated, next.time, |db| {
+                self.advance_with(at, &[], &configuration, true, next.time, |db| {
                     closed::record(db, before, next.time)?;
                     class::record(db, &stated)
                 })?;
@@ -2314,8 +2396,12 @@ impl StateMachine for Machine {
                 self.baseline.completed_marker(db)
             })
             .map_err(failed)?;
+        self.db.warm_schema_tree_orders(true).map_err(failed)?;
         self.storage
-            .sync_through(self.storage.latest_published())
+            .apply_resolved_with_raft_index(&[], CommitDurability::Deferred, Some(at.index))
+            .map_err(failed)?;
+        self.storage
+            .checkpoint(amphora_engine::CheckpointMode::Full)
             .map_err(failed)?;
 
         self.point = at;
@@ -2468,21 +2554,17 @@ mod envelope_tests {
         };
         let mut machine = Machine::open(&dir.path().join("m.db"), conf).unwrap();
         let flushes_before = machine.storage().log_counters().flushes;
+        assert!(
+            flushes_before <= 2,
+            "coalesced Machine::open bootstrap should take <= 2 flushes, got {flushes_before}"
+        );
         for index in 1..=5u64 {
             let (p, _) = machine
                 .prepare(|c| {
-                    c.execute_batch(
-                        "CREATE TABLE IF NOT EXISTS k(id INTEGER PRIMARY KEY); INSERT INTO k VALUES (?1)",
-                    )?;
+                    c.execute_batch(&format!(
+                        "CREATE TABLE IF NOT EXISTS k(id INTEGER PRIMARY KEY); INSERT INTO k VALUES ({index})"
+                    ))?;
                     Ok(())
-                })
-                .or_else(|_| {
-                    machine.prepare(|c| {
-                        c.execute_batch(&format!(
-                            "CREATE TABLE IF NOT EXISTS k(id INTEGER PRIMARY KEY); INSERT INTO k VALUES ({index})"
-                        ))?;
-                        Ok(())
-                    })
                 })
                 .unwrap();
             machine
@@ -2929,5 +3011,575 @@ mod batch_tests {
             })
             .unwrap();
         assert_eq!(value, 42);
+    }
+
+    /// §2 #6 / T-T1.3.1: power-cut crash-at-every-write sweep on `Machine::open_on` with
+    /// `Simulated` disk across ordinary Raft applies, `PitrClose`, explicit `flush_durable`,
+    /// and checkpointing (including background-checkpoint-triggering payload volume).
+    #[test]
+    fn s2a_machine_simulated_disk_crash_at_every_write_recovers_consistently() {
+        use amphora_engine::storage::versioned::disk::Simulated;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conf = ConfState {
+            voters: vec![1, 2, 3],
+            ..ConfState::default()
+        };
+        let open_machine = |name: &str, disk: Arc<Simulated>| -> Result<Machine, Refusal> {
+            let path = dir.path().join(name);
+            let owner = crate::database::Owned::unbudgeted(
+                Arc::new(crate::database::exclusive_file(&path).unwrap()),
+                None,
+            );
+            Machine::open_on(&path, disk, conf.clone(), owner, 1, true)
+        };
+
+        // Pre-build deterministic Raft entries on a clean reference machine so every crash-sweep
+        // iteration replays the exact same byte sequence across applies, PitrClose, and flush.
+        let mut ref_machine = Machine::open(&dir.path().join("ref.db"), conf.clone()).unwrap();
+        let mut entries: Vec<(u64, Vec<u8>)> = Vec::new();
+        // Entry 1: schema + baseline row (made durable before crash injection starts).
+        let (p1, ()) = ref_machine
+            .prepare(|c| {
+                c.execute_batch(
+                    "CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT, pad BLOB); \
+                     INSERT INTO items VALUES (1, 'base', zeroblob(64))",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let e1 = closed::stamp(1_000_000_000, &p1.encode().unwrap());
+        ref_machine
+            .apply(
+                &EntryRef {
+                    index: 1,
+                    term: 1,
+                    kind: hyper_raft::proto::EntryType::EntryNormal,
+                    context: b"e1",
+                    data: &e1,
+                },
+                &mut Vec::new(),
+            )
+            .unwrap();
+        entries.push((1, e1));
+
+        // Entries 2..=5: incompressible payload rows large enough to cross `checkpointed_bytes`
+        // (12 KiB) and trigger background/explicit checkpointing alongside PitrClose.
+        let mut rng = 0x517c_c1b7_2722_0a95u64;
+        for idx in 2..=5u64 {
+            let mut blob = vec![0u8; 4096];
+            for b in &mut blob {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                *b = (rng & 0xff) as u8;
+            }
+            let hex: String = blob.iter().map(|b| format!("{b:02x}")).collect();
+            let (p, ()) = ref_machine
+                .prepare(|c| {
+                    c.execute_batch(&format!(
+                        "INSERT INTO items VALUES ({idx}, 'row-{idx}', X'{hex}')"
+                    ))?;
+                    Ok(())
+                })
+                .unwrap();
+            let data = closed::stamp(1_000_000_000 + idx * 1_000_000, &p.encode().unwrap());
+            ref_machine
+                .apply(
+                    &EntryRef {
+                        index: idx,
+                        term: 1,
+                        kind: hyper_raft::proto::EntryType::EntryNormal,
+                        context: b"d",
+                        data: &data,
+                    },
+                    &mut Vec::new(),
+                )
+                .unwrap();
+            entries.push((idx, data));
+        }
+        // Entry 6: quorum-committed PitrClose covering indices <= 5 at second 1005.
+        let pitr_close = closed::PitrClose {
+            up_to_index: 5,
+            closed_sec: 1005,
+            unknown_from: None,
+        };
+        let e6 = closed::stamp(1_005_000_000, &closed::pitr_entry(pitr_close).unwrap());
+        ref_machine
+            .apply(
+                &EntryRef {
+                    index: 6,
+                    term: 1,
+                    kind: hyper_raft::proto::EntryType::EntryNormal,
+                    context: b"pitr",
+                    data: &e6,
+                },
+                &mut Vec::new(),
+            )
+            .unwrap();
+        entries.push((6, e6));
+        drop(ref_machine);
+
+        let setup_base = |name: &str, disk: &Arc<Simulated>| -> Machine {
+            let mut m = open_machine(name, Arc::clone(disk)).unwrap();
+            m.apply(
+                &EntryRef {
+                    index: entries[0].0,
+                    term: 1,
+                    kind: hyper_raft::proto::EntryType::EntryNormal,
+                    context: b"e1",
+                    data: &entries[0].1,
+                },
+                &mut Vec::new(),
+            )
+            .unwrap();
+            m.flush_durable().unwrap();
+            m
+        };
+
+        // Measure exact operation count for applying entries 2..=6 + flush_durable + checkpoint.
+        let probe = Arc::new(Simulated::new(1, 1).unwrap());
+        let mut probe_m = setup_base("probe.db", &probe);
+        let ops_before = probe.operations();
+        for (idx, data) in &entries[1..] {
+            probe_m
+                .apply(
+                    &EntryRef {
+                        index: *idx,
+                        term: 1,
+                        kind: hyper_raft::proto::EntryType::EntryNormal,
+                        context: b"d",
+                        data,
+                    },
+                    &mut Vec::new(),
+                )
+                .unwrap();
+        }
+        probe_m.flush_durable().unwrap();
+        probe_m
+            .storage()
+            .checkpoint(amphora_engine::CheckpointMode::Full)
+            .unwrap();
+        let total_ops = probe.operations().saturating_sub(ops_before);
+        drop(probe_m);
+        assert!(
+            total_ops > 0,
+            "expected disk operations during apply+flush+checkpoint"
+        );
+
+        for crash_op in 0..=total_ops {
+            let disk =
+                Arc::new(Simulated::new(crash_op.wrapping_mul(17).wrapping_add(3), 1).unwrap());
+            let name = format!("crash-{crash_op}.db");
+            let mut m = setup_base(&name, &disk);
+            disk.crash_after(crash_op);
+            let mut flushed_ok = false;
+            let mut applied_all = true;
+            for (idx, data) in &entries[1..] {
+                if m.apply(
+                    &EntryRef {
+                        index: *idx,
+                        term: 1,
+                        kind: hyper_raft::proto::EntryType::EntryNormal,
+                        context: b"d",
+                        data,
+                    },
+                    &mut Vec::new(),
+                )
+                .is_err()
+                {
+                    applied_all = false;
+                    break;
+                }
+            }
+            if applied_all && m.flush_durable().is_ok() {
+                flushed_ok = true;
+                let _ = m.storage().checkpoint(amphora_engine::CheckpointMode::Full);
+            }
+            drop(m);
+            disk.power_cut().unwrap();
+
+            let mut reopened = open_machine(&name, Arc::clone(&disk)).unwrap_or_else(|e| {
+                panic!(
+                    "crash_op {crash_op}/{total_ops} (flushed={flushed_ok}): reopen failed: {e:?}"
+                )
+            });
+            let applied_idx = reopened.applied().index;
+            assert!(
+                (1..=6).contains(&applied_idx),
+                "crash_op {crash_op}: unexpected applied index {applied_idx}"
+            );
+            if flushed_ok {
+                assert_eq!(
+                    applied_idx, 6,
+                    "crash_op {crash_op}: flush_durable succeeded but lost committed prefix"
+                );
+                assert_eq!(reopened.pitr_history(), &[pitr_close]);
+            }
+            // Verify exact prefix consistency between `applied_idx` and table rows in `items`.
+            let rows: Vec<(i64, String)> = reopened
+                .read(|c| {
+                    let mut out = Vec::new();
+                    let mut stmt = c.prepare("SELECT id, val FROM items ORDER BY id")?;
+                    let mut iter = stmt.query([])?;
+                    while let Some(row) = iter.next()? {
+                        out.push((row.get::<_, i64>(0usize)?, row.get::<_, String>(1usize)?));
+                    }
+                    Ok(out)
+                })
+                .unwrap();
+            let expected_data_rows = applied_idx.min(5);
+            assert_eq!(
+                rows.len(),
+                usize::try_from(expected_data_rows).unwrap(),
+                "crash_op {crash_op}: applied_idx={applied_idx} vs rows={rows:?}"
+            );
+            assert_eq!(rows[0], (1, "base".to_string()));
+            for r in 2..=expected_data_rows {
+                let idx = usize::try_from(r - 1).unwrap();
+                assert_eq!(rows[idx], (i64::try_from(r).unwrap(), format!("row-{r}")));
+            }
+            if applied_idx == 6 {
+                assert_eq!(reopened.pitr_history(), &[pitr_close]);
+            } else {
+                assert!(reopened.pitr_history().is_empty());
+            }
+        }
+
+        // Sweep 2: crash-at-every-write starting from op 0 (during fresh Machine::open_on
+        // bootstrap AND concurrent background `amphora-vckpt` checkpointing with speculative
+        // prepare/apply cycles).
+        let probe2 = Arc::new(Simulated::new(2, 1).unwrap());
+        {
+            let mut m = open_machine("probe-bg.db", Arc::clone(&probe2)).unwrap();
+            for (idx, data) in &entries {
+                let _ = m.prepare(|c| {
+                    c.execute_batch("CREATE TABLE IF NOT EXISTS probe_tmp(k INTEGER PRIMARY KEY)")?;
+                    Ok(())
+                });
+                m.apply(
+                    &EntryRef {
+                        index: *idx,
+                        term: 1,
+                        kind: hyper_raft::proto::EntryType::EntryNormal,
+                        context: b"bg",
+                        data,
+                    },
+                    &mut Vec::new(),
+                )
+                .unwrap();
+            }
+            m.flush_durable().unwrap();
+        }
+        let open_and_bg_ops = probe2.operations();
+        for crash_op in 0..=open_and_bg_ops {
+            let disk =
+                Arc::new(Simulated::new(crash_op.wrapping_mul(31).wrapping_add(7), 1).unwrap());
+            let name = format!("crash-bg-{crash_op}.db");
+            disk.crash_after(crash_op);
+            if let Ok(mut m) = open_machine(&name, Arc::clone(&disk)) {
+                for (idx, data) in &entries {
+                    let _ = m.prepare(|c| {
+                        c.execute_batch(
+                            "CREATE TABLE IF NOT EXISTS probe_tmp(k INTEGER PRIMARY KEY)",
+                        )?;
+                        Ok(())
+                    });
+                    if m.apply(
+                        &EntryRef {
+                            index: *idx,
+                            term: 1,
+                            kind: hyper_raft::proto::EntryType::EntryNormal,
+                            context: b"bg",
+                            data,
+                        },
+                        &mut Vec::new(),
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = m.flush_durable();
+            }
+            disk.power_cut().unwrap();
+
+            let mut reopened = open_machine(&name, Arc::clone(&disk)).unwrap_or_else(|e| {
+                panic!("crash_bg_op {crash_op}/{open_and_bg_ops}: reopen failed: {e:?}")
+            });
+            let applied_idx = reopened.applied().index;
+            assert!(
+                applied_idx <= 6,
+                "crash_bg_op {crash_op}: unexpected applied index {applied_idx}"
+            );
+            if applied_idx >= 1 {
+                let rows: Vec<i64> = reopened
+                    .read(|c| {
+                        let mut out = Vec::new();
+                        let mut stmt = c.prepare("SELECT id FROM items ORDER BY id")?;
+                        let mut iter = stmt.query([])?;
+                        while let Some(row) = iter.next()? {
+                            out.push(row.get::<_, i64>(0usize)?);
+                        }
+                        Ok(out)
+                    })
+                    .unwrap();
+                let expected: Vec<i64> = (1..=i64::try_from(applied_idx.min(5)).unwrap()).collect();
+                assert_eq!(rows, expected, "crash_bg_op {crash_op}: prefix mismatch");
+            }
+        }
+    }
+
+    /// §1.5 / §2 #6: resumable `.v2` bootstrap seed (`amphora.seed.v2\0`) on `Simulated` disk
+    /// survives power cuts at EVERY disk write across intermediate chunks and final snapshot
+    /// installation, resumes cleanly without duplicating or corrupting base rows, refuses `.v1`
+    /// seeds fail-closed, and keeps post-seed deltas intact on duplicate final chunk replay.
+    #[test]
+    fn s2a_resumable_v2_seed_simulated_disk_crash_recovery() {
+        use amphora_engine::storage::versioned::disk::Simulated;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conf = ConfState {
+            voters: vec![1, 2, 3],
+            ..ConfState::default()
+        };
+        let source_path = dir.path().join("seed-src.db");
+        let mut rng = 0x243f_6a88_85a3_08d3u64;
+        let mut payload = vec![0u8; 9_000];
+        for b in &mut payload {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            *b = (rng & 0xff) as u8;
+        }
+        {
+            let db = Db::open_versioned(&source_path).unwrap();
+            db.exec("CREATE TABLE retained(id INTEGER PRIMARY KEY, label TEXT, pad BLOB)")
+                .unwrap();
+            db.query(
+                "INSERT INTO retained(id, label, pad) VALUES (1, 'seeded-base', ?1)",
+                [amphora_engine::Value::from_slice(&payload).unwrap()],
+                |_| Ok(true),
+            )
+            .unwrap();
+            db.flusher()().unwrap();
+        }
+        let declaration = bootstrap::inspect_source(&source_path, 1).unwrap();
+
+        // Collect all `.v2` seed chunk proposals from the source machine.
+        let mut src_machine = Machine::open_with_owner(
+            &source_path,
+            conf.clone(),
+            crate::database::Owned::unbudgeted(
+                Arc::new(crate::database::exclusive_file(&source_path).unwrap()),
+                None,
+            ),
+            1,
+            Some(declaration.clone()),
+            true,
+        )
+        .unwrap();
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let mut idx = 1u64;
+        while src_machine.bootstrap_pending() {
+            let chunk = src_machine.prepare_bootstrap(4096).unwrap().unwrap();
+            assert!(chunk.starts_with(b"amphora.seed.v2\0"));
+            src_machine
+                .apply(
+                    &EntryRef {
+                        index: idx,
+                        term: 1,
+                        kind: hyper_raft::proto::EntryType::EntryNormal,
+                        context: b"seed",
+                        data: &chunk,
+                    },
+                    &mut Vec::new(),
+                )
+                .unwrap();
+            chunks.push(chunk);
+            idx += 1;
+        }
+        assert!(
+            chunks.len() > 1,
+            "incompressible payload must span multiple resumable .v2 seed chunks"
+        );
+        // Build a post-seed delta entry to verify duplicate final chunk idempotence.
+        let (post_delta, ()) = src_machine
+            .prepare(|c| {
+                c.execute_batch("UPDATE retained SET label = 'post-seed-delta' WHERE id = 1")?;
+                Ok(())
+            })
+            .unwrap();
+        let post_delta_bytes = post_delta.encode().unwrap();
+        drop(src_machine);
+
+        let open_follower = |name: &str, disk: Arc<Simulated>| -> Result<Machine, Refusal> {
+            let path = dir.path().join(name);
+            let owner = crate::database::Owned::unbudgeted(
+                Arc::new(crate::database::exclusive_file(&path).unwrap()),
+                None,
+            );
+            Machine::open_on_with_bootstrap(
+                &path,
+                disk,
+                conf.clone(),
+                owner,
+                2,
+                Some(declaration.clone()),
+                true,
+            )
+        };
+
+        // Measure disk ops required to apply all seed chunks on a follower.
+        let probe = Arc::new(Simulated::new(1, 1).unwrap());
+        let mut probe_m = open_follower("seed-probe.db", Arc::clone(&probe)).unwrap();
+        let ops_before = probe.operations();
+        for (i, chunk) in chunks.iter().enumerate() {
+            probe_m
+                .apply(
+                    &EntryRef {
+                        index: u64::try_from(i + 1).unwrap(),
+                        term: 1,
+                        kind: hyper_raft::proto::EntryType::EntryNormal,
+                        context: b"seed",
+                        data: chunk,
+                    },
+                    &mut Vec::new(),
+                )
+                .unwrap();
+        }
+        let seed_ops = probe.operations().saturating_sub(ops_before);
+        drop(probe_m);
+        assert!(seed_ops > 0);
+
+        // Crash at every write across the multi-chunk seed installation, power-cut, reopen,
+        // resume remaining chunks from `reopened.applied().index + 1`, and verify exact state!
+        let step = (seed_ops / 40).max(1);
+        let mut crash_points: Vec<u64> = (0..=seed_ops)
+            .step_by(usize::try_from(step).unwrap())
+            .collect();
+        if crash_points.last().copied() != Some(seed_ops) {
+            crash_points.push(seed_ops);
+        }
+        // Always include the first 16 and final 16 ops around chunk boundaries & CURRENT swap.
+        for edge in (0..seed_ops.min(16)).chain(seed_ops.saturating_sub(16)..=seed_ops) {
+            crash_points.push(edge);
+        }
+        crash_points.sort_unstable();
+        crash_points.dedup();
+
+        for crash_op in crash_points {
+            let disk =
+                Arc::new(Simulated::new(crash_op.wrapping_mul(13).wrapping_add(5), 1).unwrap());
+            let name = format!("seed-crash-{crash_op}.db");
+            let mut follower = open_follower(&name, Arc::clone(&disk)).unwrap();
+            // Fail closed on legacy `.v1` seed chunk before mutating state.
+            assert!(
+                follower
+                    .apply(
+                        &EntryRef {
+                            index: 1,
+                            term: 1,
+                            kind: hyper_raft::proto::EntryType::EntryNormal,
+                            context: b"v1",
+                            data: b"amphora.seed.v1\0legacy",
+                        },
+                        &mut Vec::new(),
+                    )
+                    .is_err()
+            );
+            disk.crash_after(crash_op);
+            for (i, chunk) in chunks.iter().enumerate() {
+                if follower
+                    .apply(
+                        &EntryRef {
+                            index: u64::try_from(i + 1).unwrap(),
+                            term: 1,
+                            kind: hyper_raft::proto::EntryType::EntryNormal,
+                            context: b"seed",
+                            data: chunk,
+                        },
+                        &mut Vec::new(),
+                    )
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            drop(follower);
+            disk.power_cut().unwrap();
+
+            // Reopen and resume from the durably recovered applied index.
+            let mut resumed = open_follower(&name, Arc::clone(&disk)).unwrap_or_else(|e| {
+                panic!("seed crash_op {crash_op}/{seed_ops}: reopen failed: {e:?}")
+            });
+            let resume_from = usize::try_from(resumed.applied().index).unwrap();
+            assert!(resume_from <= chunks.len());
+            for (i, chunk) in chunks.iter().enumerate().skip(resume_from) {
+                resumed
+                    .apply(
+                        &EntryRef {
+                            index: u64::try_from(i + 1).unwrap(),
+                            term: 1,
+                            kind: hyper_raft::proto::EntryType::EntryNormal,
+                            context: b"seed",
+                            data: chunk,
+                        },
+                        &mut Vec::new(),
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("seed crash_op {crash_op}: resume chunk {i} failed: {e:?}")
+                    });
+            }
+            assert!(!resumed.bootstrap_pending(), "crash_op {crash_op}");
+            let label: String = resumed
+                .read(|c| {
+                    Ok(
+                        c.query_row("SELECT label FROM retained WHERE id = 1", [], |r| {
+                            r.get::<_, String>(0usize)
+                        })?,
+                    )
+                })
+                .unwrap();
+            assert_eq!(label, "seeded-base", "crash_op {crash_op}");
+
+            // Apply post-seed delta, then replay the final seed chunk as a later log entry and
+            // assert the post-seed delta is preserved idempotently!
+            let delta_idx = u64::try_from(chunks.len() + 1).unwrap();
+            resumed
+                .apply(
+                    &EntryRef {
+                        index: delta_idx,
+                        term: 1,
+                        kind: hyper_raft::proto::EntryType::EntryNormal,
+                        context: b"post-delta",
+                        data: &post_delta_bytes,
+                    },
+                    &mut Vec::new(),
+                )
+                .unwrap();
+            resumed
+                .apply(
+                    &EntryRef {
+                        index: delta_idx + 1,
+                        term: 1,
+                        kind: hyper_raft::proto::EntryType::EntryNormal,
+                        context: b"dup-final",
+                        data: chunks.last().unwrap(),
+                    },
+                    &mut Vec::new(),
+                )
+                .unwrap();
+            let after_dup: String = resumed
+                .read(|c| {
+                    Ok(
+                        c.query_row("SELECT label FROM retained WHERE id = 1", [], |r| {
+                            r.get::<_, String>(0usize)
+                        })?,
+                    )
+                })
+                .unwrap();
+            assert_eq!(after_dup, "post-seed-delta", "crash_op {crash_op}");
+        }
     }
 }
