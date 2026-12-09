@@ -1660,7 +1660,7 @@ impl Storage {
             dir: Some(next_dir.clone()),
             retire_db: None,
             gen_id: next_gen_id,
-            attempted_gen: &mut *install_guard,
+            attempted_gen: &mut install_guard,
         };
         let next_disk = self.root_disk.open_subdir(&next_dir, self.lanes)?;
         let (prev_committed_sec, prev_causal_sec) = {
