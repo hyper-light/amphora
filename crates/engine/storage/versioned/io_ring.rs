@@ -4,7 +4,8 @@
 //! Core state, [`SlabBankRegistry`], [`PosixRingBackend`], [`SimulatedIoRing`], and lock-free SPSC
 //! submission/completion rings are 100% safe Rust with zero hot-path heap allocations and zero
 //! hot-path locks. Platform syscalls that require `unsafe` sit strictly behind `#[cfg(...)]`
-//! submodules (`linux_uring`, `macos_kqueue`, `windows_ioring`) with audited `// SAFETY:` comments.
+//! submodules (`linux_uring`, `macos_kqueue`, `windows_ioring`, `coarse_clock`) with audited
+//! `// SAFETY:` comments.
 
 use super::memory;
 use super::resolver::EventBell;
@@ -6902,6 +6903,379 @@ pub fn open_backend_with_probe(
     }
 }
 
+/// Coarse userspace shared-memory clocks and OS-queried tick resolution for bounding parallel
+/// `commit_sec` deadlines without executing serializing timer instructions (`ISB` / `LFENCE`) or
+/// syscalls on the steady-state commit hot path (`CLAUDE.md §12`, `AC-T1.12.4`).
+pub(crate) mod coarse_clock {
+    use super::OnceLock;
+    #[cfg(all(
+        not(miri),
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    ))]
+    use super::{AtomicU64, Ordering};
+
+    /// Cold-path snapshot used to compute a conservative coarse-clock deadline strictly before
+    /// the next wall-clock second boundary.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct CoarseDeadlineBasis {
+        /// Coarse clock reading in nanoseconds (same domain as [`now_ns`]).
+        pub(crate) coarse_now_ns: u64,
+        /// Conservative lag bound in nanoseconds (`os_tick_ns + max_observed_lag_ns`),
+        /// derived from the OS tick quantum and runtime-observed coarse-vs-exact lag.
+        pub(crate) lag_bound_ns: u64,
+        /// Whether `coarse_now_ns` is an NTP-disciplined Unix wall clock (`true` on Linux
+        /// `CLOCK_REALTIME_COARSE` and Windows `GetSystemTimeAsFileTime`) rather than a raw
+        /// unadjusted monotonic counter (`false` on macOS `CLOCK_MONOTONIC_RAW_APPROX`).
+        pub(crate) tracks_wall_clock: bool,
+    }
+
+    #[cfg(all(
+        not(miri),
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    ))]
+    static MAX_OBSERVED_LAG_NS: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(all(
+        not(miri),
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    ))]
+    #[inline]
+    fn record_observed_lag_ns(observed_lag_ns: u64) -> u64 {
+        let cur = MAX_OBSERVED_LAG_NS.load(Ordering::Acquire);
+        if observed_lag_ns > cur {
+            MAX_OBSERVED_LAG_NS
+                .fetch_max(observed_lag_ns, Ordering::AcqRel)
+                .max(observed_lag_ns)
+        } else {
+            cur
+        }
+    }
+
+    #[cfg(all(target_os = "macos", not(miri)))]
+    mod imp {
+        use super::{record_observed_lag_ns, CoarseDeadlineBasis, OnceLock};
+
+        const NS_PER_US: u64 = 1_000;
+
+        /// Matches Darwin `<sys/time.h> struct clockinfo` returned by `CTL_KERN`/`KERN_CLOCKRATE`.
+        #[repr(C)]
+        struct ClockInfo {
+            hz: libc::c_int,
+            tick: libc::c_int,
+            _tickadj: libc::c_int,
+            _stathz: libc::c_int,
+            _profhz: libc::c_int,
+        }
+
+        extern "C" {
+            fn clock_gettime_nsec_np(clock_id: libc::clockid_t) -> u64;
+        }
+
+        pub(super) fn os_tick_ns() -> u64 {
+            static OS_TICK_NS: OnceLock<u64> = OnceLock::new();
+            *OS_TICK_NS.get_or_init(|| {
+                let mut mib = [libc::CTL_KERN, libc::KERN_CLOCKRATE];
+                let mut info = std::mem::MaybeUninit::<ClockInfo>::zeroed();
+                let mut len: libc::size_t = std::mem::size_of::<ClockInfo>();
+                // SAFETY: `mib` has 2 valid `c_int` entries matching `namelen = 2`; `info`
+                // provides `size_of::<ClockInfo>()` writable bytes matching Darwin
+                // `<sys/time.h> struct clockinfo`; `newp` is null with `newlen = 0`.
+                let rc = unsafe {
+                    libc::sysctl(
+                        mib.as_mut_ptr(),
+                        2,
+                        info.as_mut_ptr().cast::<libc::c_void>(),
+                        &mut len,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if rc == 0 && len == std::mem::size_of::<ClockInfo>() {
+                    // SAFETY: `sysctl` returned `0` and filled all bytes of `ClockInfo`.
+                    let info = unsafe { info.assume_init() };
+                    if info.hz <= 0 {
+                        return 0;
+                    }
+                    u64::try_from(info.tick)
+                        .ok()
+                        .and_then(|us| us.checked_mul(NS_PER_US))
+                        .unwrap_or(0)
+                } else {
+                    0
+                }
+            })
+        }
+
+        #[inline]
+        pub(super) fn now_ns() -> u64 {
+            // SAFETY: `clock_gettime_nsec_np` is a Darwin libSystem C ABI function taking a
+            // clock ID by value with no pointer dereferences or preconditions;
+            // `CLOCK_MONOTONIC_RAW_APPROX` reads the kernel-maintained commpage monotonic
+            // clock (advancing across sleep) without an `ISB` pipeline flush and returns `0`
+            // on error.
+            unsafe { clock_gettime_nsec_np(libc::CLOCK_MONOTONIC_RAW_APPROX) }
+        }
+
+        #[inline]
+        fn exact_monotonic_raw_ns() -> u64 {
+            // SAFETY: `clock_gettime_nsec_np` takes a clock ID by value with no pointer
+            // dereferences; `CLOCK_MONOTONIC_RAW` reads the exact raw hardware monotonic
+            // counter on the same timebase as `CLOCK_MONOTONIC_RAW_APPROX`.
+            unsafe { clock_gettime_nsec_np(libc::CLOCK_MONOTONIC_RAW) }
+        }
+
+        pub(super) fn sample_deadline_basis() -> Option<CoarseDeadlineBasis> {
+            let tick_ns = os_tick_ns();
+            if tick_ns == 0 {
+                return None;
+            }
+            // Reading exact strictly before approx guarantees `exact - approx` is a
+            // preemption-immune lower bound on true instantaneous commpage lag.
+            let exact_mono = exact_monotonic_raw_ns();
+            let approx_now = now_ns();
+            if approx_now == 0 {
+                return None;
+            }
+            let observed_lag = if exact_mono != 0 {
+                exact_mono.saturating_sub(approx_now)
+            } else {
+                0
+            };
+            let max_lag = record_observed_lag_ns(observed_lag);
+            Some(CoarseDeadlineBasis {
+                coarse_now_ns: approx_now,
+                lag_bound_ns: tick_ns.saturating_add(max_lag),
+                tracks_wall_clock: false,
+            })
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    mod imp {
+        use super::{record_observed_lag_ns, CoarseDeadlineBasis, OnceLock};
+
+        const NS_PER_SEC: u64 = 1_000_000_000;
+
+        #[inline]
+        fn timespec_to_ns(ts: libc::timespec) -> u64 {
+            match (u64::try_from(ts.tv_sec), u64::try_from(ts.tv_nsec)) {
+                (Ok(sec), Ok(nsec)) => sec
+                    .checked_mul(NS_PER_SEC)
+                    .and_then(|s| s.checked_add(nsec))
+                    .unwrap_or(0),
+                _ => 0,
+            }
+        }
+
+        #[inline]
+        fn read_clock_ns(clock_id: libc::clockid_t) -> u64 {
+            let mut ts = std::mem::MaybeUninit::<libc::timespec>::zeroed();
+            // SAFETY: `ts` points to valid writable storage for `libc::timespec`; on `rc == 0`,
+            // `clock_gettime` initializes both `tv_sec` and `tv_nsec`.
+            let rc = unsafe { libc::clock_gettime(clock_id, ts.as_mut_ptr()) };
+            if rc == 0 {
+                // SAFETY: `clock_gettime` returned `0`, so `ts` is fully initialized.
+                timespec_to_ns(unsafe { ts.assume_init() })
+            } else {
+                0
+            }
+        }
+
+        pub(super) fn os_tick_ns() -> u64 {
+            static OS_TICK_NS: OnceLock<u64> = OnceLock::new();
+            *OS_TICK_NS.get_or_init(|| {
+                let mut ts = std::mem::MaybeUninit::<libc::timespec>::zeroed();
+                // SAFETY: `ts` points to valid writable storage for `libc::timespec`; on
+                // `rc == 0`, `clock_getres` writes the kernel coarse tick period (`1 / HZ`).
+                let rc =
+                    unsafe { libc::clock_getres(libc::CLOCK_REALTIME_COARSE, ts.as_mut_ptr()) };
+                if rc == 0 {
+                    // SAFETY: `clock_getres` returned `0`, so `ts` is fully initialized.
+                    timespec_to_ns(unsafe { ts.assume_init() })
+                } else {
+                    0
+                }
+            })
+        }
+
+        #[inline]
+        pub(super) fn now_ns() -> u64 {
+            read_clock_ns(libc::CLOCK_REALTIME_COARSE)
+        }
+
+        pub(super) fn sample_deadline_basis() -> Option<CoarseDeadlineBasis> {
+            let tick_ns = os_tick_ns();
+            if tick_ns == 0 {
+                return None;
+            }
+            // Measure coarse-vs-exact tick lag on the monotonic pair, which shares the exact
+            // Linux `tk_core` tick offset as `CLOCK_REALTIME_COARSE` while remaining immune to
+            // NTP steps and preemption inflation.
+            let exact_mono = read_clock_ns(libc::CLOCK_MONOTONIC);
+            let coarse_mono = read_clock_ns(libc::CLOCK_MONOTONIC_COARSE);
+            let observed_lag = if exact_mono != 0 && coarse_mono != 0 {
+                exact_mono.saturating_sub(coarse_mono)
+            } else {
+                0
+            };
+            let max_lag = record_observed_lag_ns(observed_lag);
+            let coarse_wall = now_ns();
+            if coarse_wall == 0 {
+                return None;
+            }
+            Some(CoarseDeadlineBasis {
+                coarse_now_ns: coarse_wall,
+                lag_bound_ns: tick_ns.saturating_add(max_lag),
+                tracks_wall_clock: true,
+            })
+        }
+    }
+
+    #[cfg(all(target_os = "windows", not(miri)))]
+    mod imp {
+        use super::{record_observed_lag_ns, CoarseDeadlineBasis, OnceLock};
+
+        const NS_PER_SEC: u64 = 1_000_000_000;
+        /// Win32 `FILETIME` resolution is 100 nanoseconds per tick.
+        const NS_PER_100NS: u64 = 100;
+        /// Exact 100-ns intervals between `1601-01-01T00:00:00Z` and `1970-01-01T00:00:00Z`
+        /// (`134_774 days * 86_400 s/day * 10_000_000 ticks/s`).
+        const FILETIME_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+
+        #[inline]
+        fn system_unix_ns() -> u64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| {
+                    d.as_secs()
+                        .checked_mul(NS_PER_SEC)
+                        .and_then(|s| s.checked_add(u64::from(d.subsec_nanos())))
+                })
+                .unwrap_or(0)
+        }
+
+        pub(super) fn os_tick_ns() -> u64 {
+            static OS_TICK_NS: OnceLock<u64> = OnceLock::new();
+            *OS_TICK_NS.get_or_init(|| {
+                let mut adjustment: u32 = 0;
+                let mut increment: u32 = 0;
+                let mut disabled: windows_sys::core::BOOL = 0;
+                // SAFETY: All three out-pointers reference valid initialized stack locals;
+                // `GetSystemTimeAdjustment` writes the OS clock tick increment in 100-ns
+                // units on non-zero return.
+                let ok = unsafe {
+                    windows_sys::Win32::System::SystemInformation::GetSystemTimeAdjustment(
+                        &mut adjustment,
+                        &mut increment,
+                        &mut disabled,
+                    )
+                };
+                if ok != 0 {
+                    u64::from(increment).checked_mul(NS_PER_100NS).unwrap_or(0)
+                } else {
+                    0
+                }
+            })
+        }
+
+        #[inline]
+        pub(super) fn now_ns() -> u64 {
+            let mut ft = windows_sys::Win32::Foundation::FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            // SAFETY: `ft` is valid writable storage for `FILETIME`;
+            // `GetSystemTimeAsFileTime` reads coarse wall time directly from
+            // `KUSER_SHARED_DATA->SystemTime` and initializes both fields.
+            unsafe {
+                windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut ft);
+            }
+            let ticks = u64::from(ft.dwHighDateTime).wrapping_shl(32) | u64::from(ft.dwLowDateTime);
+            ticks
+                .checked_sub(FILETIME_UNIX_EPOCH_100NS)
+                .and_then(|unix_100ns| unix_100ns.checked_mul(NS_PER_100NS))
+                .unwrap_or(0)
+        }
+
+        pub(super) fn sample_deadline_basis() -> Option<CoarseDeadlineBasis> {
+            let tick_ns = os_tick_ns();
+            if tick_ns == 0 {
+                return None;
+            }
+            let mono_before = std::time::Instant::now();
+            let exact_before = system_unix_ns();
+            let coarse_wall = now_ns();
+            let exact_after = system_unix_ns();
+            let mono_after = std::time::Instant::now();
+            if coarse_wall == 0 {
+                return None;
+            }
+            let bracket_ns = mono_after.saturating_duration_since(mono_before).as_nanos();
+            let observed_lag = if exact_before != 0
+                && exact_after >= exact_before
+                && bracket_ns < u128::from(tick_ns)
+            {
+                exact_before.saturating_sub(coarse_wall)
+            } else {
+                0
+            };
+            let max_lag = record_observed_lag_ns(observed_lag);
+            Some(CoarseDeadlineBasis {
+                coarse_now_ns: coarse_wall,
+                lag_bound_ns: tick_ns.saturating_add(max_lag),
+                tracks_wall_clock: true,
+            })
+        }
+    }
+
+    #[cfg(any(
+        miri,
+        not(any(target_os = "macos", target_os = "linux", target_os = "windows"))
+    ))]
+    mod imp {
+        use super::CoarseDeadlineBasis;
+
+        pub(super) fn os_tick_ns() -> u64 {
+            0
+        }
+
+        #[inline]
+        pub(super) fn now_ns() -> u64 {
+            0
+        }
+
+        pub(super) fn sample_deadline_basis() -> Option<CoarseDeadlineBasis> {
+            None
+        }
+    }
+
+    /// Coarse timestamp in nanoseconds read from OS userspace shared memory (Linux
+    /// `CLOCK_REALTIME_COARSE`, Windows `GetSystemTimeAsFileTime`, macOS
+    /// `CLOCK_MONOTONIC_RAW_APPROX`) with zero syscalls or `ISB` flushes.
+    ///
+    /// Returns `0` under Miri, on unsupported platforms, or if the OS clock read fails.
+    #[inline]
+    #[must_use]
+    pub(crate) fn now_ns() -> u64 {
+        imp::now_ns()
+    }
+
+    /// OS-queried coarse clock tick period in nanoseconds (`0` under Miri or on failure).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn os_tick_ns() -> u64 {
+        imp::os_tick_ns()
+    }
+
+    /// Samples the coarse clock together with its OS tick quantum and runtime-observed lag
+    /// high-water mark (`None` under Miri, unsupported targets, or failed OS tick query).
+    #[must_use]
+    pub(crate) fn sample_deadline_basis() -> Option<CoarseDeadlineBasis> {
+        imp::sample_deadline_basis()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7100,5 +7474,52 @@ mod tests {
         assert!(is_linux_rwf_dsync_unsupported(libc::EOPNOTSUPP));
         assert!(is_linux_rwf_dsync_unsupported(libc::EINVAL));
         assert!(is_linux_rwf_dsync_unsupported(libc::ENOSYS));
+    }
+
+    /// Do: query `coarse_clock::now_ns()`, `os_tick_ns()`, and `sample_deadline_basis()` on
+    /// supported OS targets. Expect: non-zero coarse timestamps, non-zero sub-second OS tick
+    /// quantum, and a valid deadline basis whose `lag_bound_ns >= os_tick_ns` (`T-T1.3.1`,
+    /// `AC-T1.12.4`).
+    #[test]
+    fn coarse_clock_now_and_deadline_basis_are_valid_on_supported_targets() {
+        let t1 = coarse_clock::now_ns();
+        let t2 = coarse_clock::now_ns();
+        let tick = coarse_clock::os_tick_ns();
+        let basis = coarse_clock::sample_deadline_basis();
+        #[cfg(all(
+            not(miri),
+            any(target_os = "macos", target_os = "linux", target_os = "windows")
+        ))]
+        {
+            assert!(t1 > 0, "expected non-zero coarse timestamp");
+            assert!(t2 > 0, "expected non-zero second coarse timestamp");
+            #[cfg(target_os = "macos")]
+            assert!(t2 >= t1, "coarse monotonic clock regressed: {t2} < {t1}");
+            assert!(
+                tick > 0 && tick < 1_000_000_000,
+                "expected sub-second OS tick quantum, got {tick} ns"
+            );
+            let basis = basis.expect("supported target must produce deadline basis");
+            assert!(basis.coarse_now_ns > 0);
+            assert!(
+                basis.lag_bound_ns >= tick,
+                "lag_bound_ns ({}) must be at least os_tick_ns ({tick})",
+                basis.lag_bound_ns
+            );
+            #[cfg(target_os = "macos")]
+            assert!(!basis.tracks_wall_clock);
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            assert!(basis.tracks_wall_clock);
+        }
+        #[cfg(any(
+            miri,
+            not(any(target_os = "macos", target_os = "linux", target_os = "windows"))
+        ))]
+        {
+            assert_eq!(t1, 0);
+            assert_eq!(t2, 0);
+            assert_eq!(tick, 0);
+            assert_eq!(basis, None);
+        }
     }
 }
