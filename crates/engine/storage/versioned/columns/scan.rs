@@ -1388,8 +1388,26 @@ impl Granule {
     }
 
     /// Column `c`'s value in row `i` (NULL for a column the granule's rows don't reach).
-    fn cell(&self, c: usize, i: usize) -> Cell {
+    pub fn cell_at(&self, c: usize, i: usize) -> Cell {
         self.column(c).map_or(Cell::Null, |v| v.cell(i))
+    }
+
+    /// Column `c`'s value in row `i` (NULL for a column the granule's rows don't reach).
+    fn cell(&self, c: usize, i: usize) -> Cell {
+        self.cell_at(c, i)
+    }
+
+    /// Rowid decoded from row `i`'s B-tree key.
+    pub fn rowid_at(&self, i: usize) -> Result<i64> {
+        let key = self.keys.get(i).ok_or_else(|| {
+            LimboError::InternalError("column scan: row index past granule keys".into())
+        })?;
+        key_rowid(key)
+    }
+
+    /// Number of stored columns represented in this granule.
+    pub fn width(&self) -> usize {
+        self.columns.len()
     }
 
     /// The bytes it keeps resident, about: its decoded vectors' values and keys.
@@ -1793,6 +1811,558 @@ fn apply_cmp_f64_words(xs: &[f64], op: Op, y: f64, mask_words: &mut [u64]) {
         Op::Gt => cmp_words_f64(xs, mask_words, |x| x > y),
         Op::Ge => cmp_words_f64(xs, mask_words, |x| reals(x, y) != Ordering::Less),
     }
+}
+
+/// Pushed-down RPT+ semi-join Bloom filter evaluated directly inside columnar granule scans
+/// (granule zone-map range/empty pruning and bitmask filtering before row materialization).
+#[derive(Clone, Copy, Debug)]
+pub struct BloomPushdown<'a> {
+    /// Column index(es) in the scanned table corresponding to the build-side equi-join key(s).
+    pub cols: &'a [usize],
+    /// Optional per-key join affinities from `Insn::Affinity` (empty = `Affinity::Blob` no-op).
+    pub affinities: &'a [crate::vdbe::affinity::Affinity],
+    /// Sealed RPT+ cascade Bloom filter (`vdbe::bloom_filter::BloomFilter`).
+    pub filter: &'a crate::vdbe::bloom_filter::BloomFilter,
+}
+
+fn bloom_aff(
+    affinities: &[crate::vdbe::affinity::Affinity],
+    idx: usize,
+) -> crate::vdbe::affinity::Affinity {
+    affinities
+        .get(idx)
+        .copied()
+        .unwrap_or(crate::vdbe::affinity::Affinity::Blob)
+}
+
+fn aff_keeps_int(aff: crate::vdbe::affinity::Affinity) -> bool {
+    matches!(
+        aff,
+        crate::vdbe::affinity::Affinity::Blob
+            | crate::vdbe::affinity::Affinity::None
+            | crate::vdbe::affinity::Affinity::Numeric
+            | crate::vdbe::affinity::Affinity::Integer
+    )
+}
+
+fn aff_keeps_real(aff: crate::vdbe::affinity::Affinity) -> bool {
+    matches!(
+        aff,
+        crate::vdbe::affinity::Affinity::Blob
+            | crate::vdbe::affinity::Affinity::None
+            | crate::vdbe::affinity::Affinity::Numeric
+            | crate::vdbe::affinity::Affinity::Integer
+            | crate::vdbe::affinity::Affinity::Real
+    )
+}
+
+fn aff_keeps_text(aff: crate::vdbe::affinity::Affinity) -> bool {
+    matches!(
+        aff,
+        crate::vdbe::affinity::Affinity::Blob
+            | crate::vdbe::affinity::Affinity::None
+            | crate::vdbe::affinity::Affinity::Text
+    )
+}
+
+impl BloomPushdown<'_> {
+    /// Returns `true` when the Bloom filter and granule summaries prove no row in `g` can match:
+    /// empty build side (`Store::NoKeys`), any all-NULL key column, or a numeric granule range
+    /// strictly disjoint from the cascade filter's `[min, max]` integer bounds.
+    pub fn excludes(&self, g: &Granule) -> bool {
+        if self.filter.is_no_keys() {
+            return true;
+        }
+        if !self.filter.filters() || self.cols.is_empty() {
+            return false;
+        }
+        for &col in self.cols {
+            let Some(summary) = g.summary(col) else {
+                return true;
+            };
+            if summary.nulls >= g.rows {
+                return true;
+            }
+        }
+        if let ([col], Some((b_min, b_max))) = (self.cols, self.filter.integer_range()) {
+            let aff = bloom_aff(self.affinities, 0);
+            if aff_keeps_real(aff) {
+                if let Some(Summary {
+                    min: Some(min_cell @ (Cell::Int(_) | Cell::Real(_))),
+                    max: Some(max_cell @ (Cell::Int(_) | Cell::Real(_))),
+                    ..
+                }) = g.summary(*col)
+                {
+                    if order(max_cell, &Cell::Int(b_min)) == Ordering::Less
+                        || order(min_cell, &Cell::Int(b_max)) == Ordering::Greater
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+fn bloom_contains_cell_with_aff(
+    filter: &crate::vdbe::bloom_filter::BloomFilter,
+    cell: &Cell,
+    aff: crate::vdbe::affinity::Affinity,
+) -> bool {
+    match cell {
+        Cell::Null => false,
+        Cell::Int(i) => {
+            if aff_keeps_int(aff) {
+                filter.contains_i64(*i)
+            } else if aff == crate::vdbe::affinity::Affinity::Real {
+                filter.contains_f64(*i as f64)
+            } else {
+                true
+            }
+        }
+        Cell::Real(f) => {
+            if aff_keeps_real(aff) {
+                filter.contains_f64(*f)
+            } else {
+                true
+            }
+        }
+        Cell::Text(t) => {
+            if !aff_keeps_text(aff) {
+                return true;
+            }
+            match std::str::from_utf8(t) {
+                Ok(s) => filter.contains_text_str(s),
+                Err(_) => true,
+            }
+        }
+        Cell::Blob(b) => filter.contains_blob(b),
+    }
+}
+
+fn hash_cell_part_with_aff<H: std::hash::Hasher>(
+    hasher: &mut H,
+    cell: &Cell,
+    aff: crate::vdbe::affinity::Affinity,
+) -> Option<bool> {
+    use crate::vdbe::bloom_filter::{hash_blob_part, hash_f64_part, hash_int_part, hash_text_part};
+    match cell {
+        Cell::Null => Some(false),
+        Cell::Int(i) => {
+            if aff_keeps_int(aff) {
+                hash_int_part(hasher, *i);
+                Some(true)
+            } else if aff == crate::vdbe::affinity::Affinity::Real {
+                hash_f64_part(hasher, *i as f64);
+                Some(true)
+            } else {
+                None
+            }
+        }
+        Cell::Real(f) => {
+            if aff_keeps_real(aff) {
+                hash_f64_part(hasher, *f);
+                Some(true)
+            } else {
+                None
+            }
+        }
+        Cell::Text(t) => {
+            if !aff_keeps_text(aff) {
+                return None;
+            }
+            match std::str::from_utf8(t) {
+                Ok(s) => {
+                    hash_text_part(hasher, s);
+                    Some(true)
+                }
+                Err(_) => None,
+            }
+        }
+        Cell::Blob(b) => {
+            hash_blob_part(hasher, b);
+            Some(true)
+        }
+    }
+}
+
+fn count_mask_ones(mask_words: &[u64]) -> u64 {
+    mask_words.iter().fold(0u64, |acc, &w| {
+        acc.saturating_add(u64::from(w.count_ones()))
+    })
+}
+
+/// Evaluates pushed-down RPT+ Bloom filters directly over contiguous column vectors into
+/// `mask_words` BEFORE row materialization. Returns `(bloom_probes, bloom_rejects, used_simd)`.
+pub fn eval_bloom_mask_u64(
+    blooms: &[BloomPushdown<'_>],
+    g: &Granule,
+    range: Range<usize>,
+    mask_words: &mut [u64],
+) -> (u64, u64, bool) {
+    use std::hash::Hasher as _;
+    let bits = word_bits();
+    let n = range.len();
+    if n == 0 || blooms.is_empty() {
+        return (0, 0, false);
+    }
+    let mut probes = 0u64;
+    let mut rejects = 0u64;
+    let mut used_simd = false;
+
+    for bloom in blooms {
+        if !bloom.filter.filters() || bloom.cols.is_empty() {
+            continue;
+        }
+        let before = count_mask_ones(mask_words);
+        if before == 0 {
+            break;
+        }
+        if bloom.filter.is_no_keys() {
+            mask_words.fill(0);
+            probes = probes.saturating_add(before);
+            rejects = rejects.saturating_add(before);
+            break;
+        }
+
+        if let [col] = bloom.cols {
+            let Some(v) = g.column(*col) else {
+                mask_words.fill(0);
+                probes = probes.saturating_add(before);
+                rejects = rejects.saturating_add(before);
+                break;
+            };
+            if let Some(valid) = &v.valid {
+                for (wi, w) in mask_words.iter_mut().enumerate() {
+                    if *w != 0 {
+                        *w &= valid.word_at(range.start.saturating_add(wi.saturating_mul(bits)));
+                    }
+                }
+            }
+            let aff = bloom_aff(bloom.affinities, 0);
+            match &v.data {
+                Data::Int(xs) => {
+                    if let Some(xs) = xs.get(range.clone()) {
+                        if aff_keeps_int(aff) {
+                            if let Some((b_min, b_max)) = bloom.filter.integer_range() {
+                                cmp_words_i64(xs, mask_words, |x| x >= b_min && x <= b_max);
+                                used_simd = true;
+                            }
+                            for (wi, w) in mask_words.iter_mut().enumerate() {
+                                let mut m = *w;
+                                if m == 0 {
+                                    continue;
+                                }
+                                let base = wi.saturating_mul(bits);
+                                let mut kept = 0u64;
+                                while m != 0 {
+                                    let tz_u32 = m.trailing_zeros();
+                                    let tz = usize::try_from(tz_u32).unwrap_or(0);
+                                    m &= m.wrapping_sub(1);
+                                    if xs
+                                        .get(base.saturating_add(tz))
+                                        .is_some_and(|&x| bloom.filter.contains_i64(x))
+                                    {
+                                        kept |= 1u64.wrapping_shl(tz_u32);
+                                    }
+                                }
+                                *w = kept;
+                            }
+                        } else if aff == crate::vdbe::affinity::Affinity::Real {
+                            for (wi, w) in mask_words.iter_mut().enumerate() {
+                                let mut m = *w;
+                                if m == 0 {
+                                    continue;
+                                }
+                                let base = wi.saturating_mul(bits);
+                                let mut kept = 0u64;
+                                while m != 0 {
+                                    let tz_u32 = m.trailing_zeros();
+                                    let tz = usize::try_from(tz_u32).unwrap_or(0);
+                                    m &= m.wrapping_sub(1);
+                                    if xs
+                                        .get(base.saturating_add(tz))
+                                        .is_some_and(|&x| bloom.filter.contains_f64(x as f64))
+                                    {
+                                        kept |= 1u64.wrapping_shl(tz_u32);
+                                    }
+                                }
+                                *w = kept;
+                            }
+                        }
+                    }
+                }
+                Data::Real(xs) => {
+                    if aff_keeps_real(aff) {
+                        if let Some(xs) = xs.get(range.clone()) {
+                            for (wi, w) in mask_words.iter_mut().enumerate() {
+                                let mut m = *w;
+                                if m == 0 {
+                                    continue;
+                                }
+                                let base = wi.saturating_mul(bits);
+                                let mut kept = 0u64;
+                                while m != 0 {
+                                    let tz_u32 = m.trailing_zeros();
+                                    let tz = usize::try_from(tz_u32).unwrap_or(0);
+                                    m &= m.wrapping_sub(1);
+                                    if xs
+                                        .get(base.saturating_add(tz))
+                                        .is_some_and(|&x| bloom.filter.contains_f64(x))
+                                    {
+                                        kept |= 1u64.wrapping_shl(tz_u32);
+                                    }
+                                }
+                                *w = kept;
+                            }
+                        }
+                    }
+                }
+                Data::Text { bytes, offsets } => {
+                    if aff_keeps_text(aff) {
+                        for (wi, w) in mask_words.iter_mut().enumerate() {
+                            let mut m = *w;
+                            if m == 0 {
+                                continue;
+                            }
+                            let base = range.start.saturating_add(wi.saturating_mul(bits));
+                            let mut kept = 0u64;
+                            while m != 0 {
+                                let tz_u32 = m.trailing_zeros();
+                                let tz = usize::try_from(tz_u32).unwrap_or(0);
+                                m &= m.wrapping_sub(1);
+                                let row = base.saturating_add(tz);
+                                let pass = match offsets.text(bytes, row) {
+                                    Some(raw) => match std::str::from_utf8(raw) {
+                                        Ok(s) => bloom.filter.contains_text_str(s),
+                                        Err(_) => true,
+                                    },
+                                    None => false,
+                                };
+                                if pass {
+                                    kept |= 1u64.wrapping_shl(tz_u32);
+                                }
+                            }
+                            *w = kept;
+                        }
+                    }
+                }
+                Data::Mixed(cells) => {
+                    for (wi, w) in mask_words.iter_mut().enumerate() {
+                        let mut m = *w;
+                        if m == 0 {
+                            continue;
+                        }
+                        let base = range.start.saturating_add(wi.saturating_mul(bits));
+                        let mut kept = 0u64;
+                        while m != 0 {
+                            let tz_u32 = m.trailing_zeros();
+                            let tz = usize::try_from(tz_u32).unwrap_or(0);
+                            m &= m.wrapping_sub(1);
+                            let row = base.saturating_add(tz);
+                            if cells
+                                .get(row)
+                                .is_some_and(|c| bloom_contains_cell_with_aff(bloom.filter, c, aff))
+                            {
+                                kept |= 1u64.wrapping_shl(tz_u32);
+                            }
+                        }
+                        *w = kept;
+                    }
+                }
+            }
+        } else {
+            // Composite multi-column key: intersect every column's validity first so NULL key parts
+            // reject without hashing.
+            let mut missing_col = false;
+            for &col in bloom.cols {
+                let Some(v) = g.column(col) else {
+                    missing_col = true;
+                    break;
+                };
+                if let Some(valid) = &v.valid {
+                    for (wi, w) in mask_words.iter_mut().enumerate() {
+                        if *w != 0 {
+                            *w &=
+                                valid.word_at(range.start.saturating_add(wi.saturating_mul(bits)));
+                        }
+                    }
+                }
+            }
+            if missing_col {
+                mask_words.fill(0);
+            } else {
+                for (wi, w) in mask_words.iter_mut().enumerate() {
+                    let mut m = *w;
+                    if m == 0 {
+                        continue;
+                    }
+                    let base = range.start.saturating_add(wi.saturating_mul(bits));
+                    let mut kept = 0u64;
+                    while m != 0 {
+                        let tz_u32 = m.trailing_zeros();
+                        let tz = usize::try_from(tz_u32).unwrap_or(0);
+                        m &= m.wrapping_sub(1);
+                        let row = base.saturating_add(tz);
+                        let mut hasher = rapidhash::fast::RapidHasher::default();
+                        let mut valid_key = true;
+                        let mut force_pass = false;
+                        for (part_idx, &col) in bloom.cols.iter().enumerate() {
+                            let cell = g.cell_at(col, row);
+                            let aff = bloom_aff(bloom.affinities, part_idx);
+                            match hash_cell_part_with_aff(&mut hasher, &cell, aff) {
+                                Some(true) => {}
+                                Some(false) => {
+                                    valid_key = false;
+                                    break;
+                                }
+                                None => {
+                                    force_pass = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if force_pass
+                            || (valid_key
+                                && bloom.filter.contains_precomputed_hash(hasher.finish()))
+                        {
+                            kept |= 1u64.wrapping_shl(tz_u32);
+                        }
+                    }
+                    *w = kept;
+                }
+            }
+        }
+
+        let after = count_mask_ones(mask_words);
+        probes = probes.saturating_add(before);
+        rejects = rejects.saturating_add(before.saturating_sub(after));
+    }
+
+    (probes, rejects, used_simd)
+}
+
+/// Converts a decoded columnar [`Cell`] into an engine [`Value`].
+pub fn cell_to_value(c: Cell) -> Result<Value> {
+    Ok(match c {
+        Cell::Null => Value::Null,
+        Cell::Int(i) => Value::from_i64(i),
+        Cell::Real(f) => Value::from_f64(f),
+        Cell::Text(t) => Value::build_text(String::from_utf8(t).map_err(|_| {
+            LimboError::InternalError("column scan: text value is not UTF-8".into())
+        })?),
+        Cell::Blob(b) => Value::from_blob(b),
+    })
+}
+
+/// Evaluates `keys`, `filters`, and pushed-down `blooms` on one granule `g`, filling `out_rows`
+/// with surviving row indices in ascending key order. Returns `false` if the entire granule was
+/// pruned by key bounds, zone-map summaries, or Bloom range/empty exclusion.
+pub fn select_granule_rows(
+    g: &Granule,
+    keys: &KeyRange,
+    filters: &[Filter],
+    blooms: &[BloomPushdown<'_>],
+    mask_words: &mut Vec<u64>,
+    out_rows: &mut Vec<usize>,
+    counts: &mut Counts,
+) -> bool {
+    out_rows.clear();
+    if g.rows == 0 || keys.excludes(&g.first, &g.last) || filters.iter().any(|f| f.excludes(g)) {
+        counts.skipped = counts.skipped.saturating_add(1);
+        return false;
+    }
+    if blooms.iter().any(|b| b.excludes(g)) {
+        counts.skipped = counts.skipped.saturating_add(1);
+        counts.bloom_skipped_granules = counts.bloom_skipped_granules.saturating_add(1);
+        counts.bloom_probes = counts.bloom_probes.saturating_add(1);
+        counts.bloom_rejects = counts
+            .bloom_rejects
+            .saturating_add(u64::try_from(g.rows).unwrap_or(u64::MAX));
+        return false;
+    }
+    counts.granules = counts.granules.saturating_add(1);
+    counts.rows = counts
+        .rows
+        .saturating_add(u64::try_from(g.rows).unwrap_or(u64::MAX));
+    let row_range = keys.row_range(g);
+    if row_range.is_empty() {
+        return true;
+    }
+    let range_len = row_range.len();
+    if filters.is_empty() && blooms.is_empty() {
+        out_rows.reserve(range_len);
+        out_rows.extend(row_range);
+        counts.selected = counts
+            .selected
+            .saturating_add(u64::try_from(range_len).unwrap_or(u64::MAX));
+        return true;
+    }
+    let (_, filter_simd) = eval_filter_mask_u64(filters, g, row_range.clone(), mask_words);
+    let (b_probes, b_rejects, bloom_simd) =
+        eval_bloom_mask_u64(blooms, g, row_range.clone(), mask_words);
+    counts.bloom_probes = counts.bloom_probes.saturating_add(b_probes);
+    counts.bloom_rejects = counts.bloom_rejects.saturating_add(b_rejects);
+    if filter_simd || bloom_simd {
+        counts.simd_granules = counts.simd_granules.saturating_add(1);
+        counts.simd_rows = counts
+            .simd_rows
+            .saturating_add(u64::try_from(range_len).unwrap_or(u64::MAX));
+    }
+    let bits = word_bits();
+    let mut base = 0usize;
+    for &w in mask_words.iter() {
+        let mut m = w;
+        while m != 0 {
+            let tz = usize::try_from(m.trailing_zeros()).unwrap_or(0);
+            m &= m.wrapping_sub(1);
+            out_rows.push(row_range.start.saturating_add(base).saturating_add(tz));
+        }
+        base = base.saturating_add(bits);
+    }
+    counts.selected = counts
+        .selected
+        .saturating_add(u64::try_from(out_rows.len()).unwrap_or(u64::MAX));
+    true
+}
+
+/// Streams surviving rows of `granules` matching `keys`, `filters`, and pushed-down `blooms`,
+/// invoking `on_row(granule, row_idx)` ONLY for rows surviving zone-map pruning, SIMD filters,
+/// and RPT+ Bloom probes (returning `Ok(false)` stops early, e.g., for `LIMIT`).
+pub fn scan_matching_rows<F>(
+    granules: &[Placed],
+    keys: &KeyRange,
+    filters: &[Filter],
+    blooms: &[BloomPushdown<'_>],
+    counts: &mut Counts,
+    mut on_row: F,
+) -> Result<()>
+where
+    F: FnMut(&Granule, usize) -> Result<bool>,
+{
+    let mut mask_words = Vec::new();
+    let mut surviving = Vec::new();
+    for placed in granules {
+        let g = &*placed.granule;
+        if !select_granule_rows(
+            g,
+            keys,
+            filters,
+            blooms,
+            &mut mask_words,
+            &mut surviving,
+            counts,
+        ) {
+            continue;
+        }
+        for &row_idx in &surviving {
+            if !on_row(g, row_idx)? {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Evaluates `filters` over `g`'s rows in `range`, writing a packed 64-bit selection mask into
@@ -2239,10 +2809,14 @@ impl SumState {
 
     fn may_overflow_midway(&self) -> bool {
         !self.any_real
-            && self.in_order.is_none()
+            && !matches!(self.in_order, Some(ExactInt::Exact(_)))
             && i64::try_from(self.ints).is_ok()
             && (self.pos_sum > u128::from(i64::MAX.unsigned_abs())
                 || self.neg_sum > u128::from(i64::MIN.unsigned_abs()))
+    }
+
+    fn clear_in_order(&mut self) {
+        self.in_order = None;
     }
 
     fn exact_total(&self) -> Result<f64> {
@@ -2681,6 +3255,12 @@ impl Acc {
         matches!(self, Acc::Sum(sum) if sum.may_overflow_midway())
     }
 
+    fn clear_in_order(&mut self) {
+        if let Acc::Sum(sum) = self {
+            sum.clear_in_order();
+        }
+    }
+
     /// Folds one value, of the row at position `pos` (for COUNT(*), any non-null cell).
     fn fold(&mut self, c: &Cell, pos: u64) -> Result<()> {
         if *c == Cell::Null {
@@ -2896,16 +3476,27 @@ pub struct Counts {
     pub simd_granules: u64,
     /// Rows processed by contiguous typed SIMD filter or aggregate kernels.
     pub simd_rows: u64,
+    /// Granules skipped whole via pushed-down RPT+ Bloom empty/range zone-map pruning.
+    pub bloom_skipped_granules: u64,
+    /// Rows probed against pushed-down RPT+ Bloom filters inside the columnar scan.
+    pub bloom_probes: u64,
+    /// Rows rejected by pushed-down RPT+ Bloom filters before row materialization.
+    pub bloom_rejects: u64,
 }
 
 impl Counts {
-    fn merge(&mut self, o: &Counts) {
+    pub fn merge(&mut self, o: &Counts) {
         self.granules = self.granules.saturating_add(o.granules);
         self.skipped = self.skipped.saturating_add(o.skipped);
         self.rows = self.rows.saturating_add(o.rows);
         self.selected = self.selected.saturating_add(o.selected);
         self.simd_granules = self.simd_granules.saturating_add(o.simd_granules);
         self.simd_rows = self.simd_rows.saturating_add(o.simd_rows);
+        self.bloom_skipped_granules = self
+            .bloom_skipped_granules
+            .saturating_add(o.bloom_skipped_granules);
+        self.bloom_probes = self.bloom_probes.saturating_add(o.bloom_probes);
+        self.bloom_rejects = self.bloom_rejects.saturating_add(o.bloom_rejects);
     }
 }
 
@@ -3183,6 +3774,25 @@ impl AccCol {
             | AccCol::IntExtreme { .. } => false,
         }
     }
+
+    fn clear_in_order(&mut self) {
+        match self {
+            AccCol::Sum(v) => {
+                for sum in v {
+                    sum.clear_in_order();
+                }
+            }
+            AccCol::Generic(v) => {
+                for acc in v {
+                    acc.clear_in_order();
+                }
+            }
+            AccCol::Count(_)
+            | AccCol::SumInOrder(_)
+            | AccCol::AvgInOrder(_)
+            | AccCol::IntExtreme { .. } => {}
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -3429,9 +4039,36 @@ pub struct Partial {
     groups: Groups,
     bytes: usize,
     pub counts: Counts,
+    /// Exclusive end index of the last granule range folded into this partial (`None` before the
+    /// first range). A gap between consecutive ranges on one worker invalidates sequential
+    /// `ExactInt` ordering.
+    contiguous_end: Option<usize>,
 }
 
 impl Partial {
+    fn clear_in_order(&mut self) {
+        match &mut self.groups {
+            Groups::Empty => {}
+            Groups::Ungrouped { accs, .. } => {
+                for acc in accs {
+                    acc.clear_in_order();
+                }
+            }
+            Groups::IntKeys(ig) => {
+                for col in &mut ig.acc_cols {
+                    col.clear_in_order();
+                }
+            }
+            Groups::Generic(map) => {
+                for (_, accs) in map.values_mut() {
+                    for acc in accs {
+                        acc.clear_in_order();
+                    }
+                }
+            }
+        }
+    }
+
     fn has_past_exact(&self) -> bool {
         match &self.groups {
             Groups::Empty => false,
@@ -3762,12 +4399,18 @@ impl Plan<'_> {
         shared_budget: Option<&MemoryBudget>,
         charge: &mut Charge<'_>,
     ) -> Result<()> {
+        let range_start = range.start;
+        let range_end = range.end;
         let q = self.query;
         let Some(granules) = self.granules.get(range) else {
             return Err(LimboError::InternalError(
                 "column scan: a granule range past the scan".into(),
             ));
         };
+        if p.contiguous_end.is_some_and(|end| end != range_start) {
+            p.clear_in_order();
+        }
+        p.contiguous_end = Some(range_end);
         let granules = if q.keys.is_full() || granules.is_empty() {
             granules
         } else {
@@ -7257,11 +7900,26 @@ impl<B: Block> Columns<B> {
         keys: &KeyRange,
         wanted: &Wanted,
     ) -> Result<(Vec<Placed>, Sources)> {
+        self.granules_with_overlay(s, rows, dec, cache, (keys, wanted, &[]))
+    }
+
+    /// Like [`Self::granules`], additionally overlaying uncommitted transaction keys `overlay_keys`
+    /// (read from `rows` at the transaction's own snapshot without mutating the shared generation
+    /// or polluting `cache`).
+    pub fn granules_with_overlay(
+        &self,
+        s: Ts,
+        rows: &dyn Rows,
+        dec: &dyn Decode,
+        cache: &Cache,
+        scope: (&KeyRange, &Wanted, &[Vec<u8>]),
+    ) -> Result<(Vec<Placed>, Sources)> {
+        let (keys, wanted, overlay_keys) = scope;
         let st = self.state.read();
         let mut src = Sources::default();
         let mut out = Vec::new();
         let mut at = 0usize;
-        let Some((g, skip)) = self.pick(&st, s) else {
+        let Some((g, mut skip)) = self.pick(&st, s) else {
             src.fallbacks = 1;
             let all: Rowset = rows.all()?;
             let size = st.sizer.current().unwrap_or(all.len()).max(1);
@@ -7275,7 +7933,32 @@ impl<B: Block> Columns<B> {
             }
             return Ok((out, src));
         };
-        // The queue's keys, by the block each is filed under.
+        for key in overlay_keys {
+            skip.insert(key.clone());
+        }
+        if g.blocks.is_empty() {
+            if !skip.is_empty() {
+                let mut fresh = Vec::new();
+                for key in &skip {
+                    if !keys.contains(key) {
+                        continue;
+                    }
+                    if let Some(v) = rows.get(key)? {
+                        fresh.push((key.clone(), v));
+                    }
+                }
+                if !fresh.is_empty() {
+                    src.changed = src.changed.saturating_add(1);
+                    out.push(Placed {
+                        at: 0,
+                        block: None,
+                        granule: Arc::new(Granule::build(&fresh, dec, wanted)?),
+                    });
+                }
+            }
+            return Ok((out, src));
+        }
+        // The queue's and transaction overlay's keys, by the block each is filed under.
         let mut queued: BTreeMap<usize, BTreeSet<Vec<u8>>> = BTreeMap::new();
         for key in &skip {
             let (j, _) = g.locate(key)?;
@@ -10994,5 +11677,133 @@ mod tests {
             c_int.simd_granules, 1,
             "8-wide integer-arm CASE must report simd_granules == 1: {c_int:?}"
         );
+    }
+
+    #[test]
+    fn w4_b6a_bloom_pushdown_granule_skip_simd_and_composite() {
+        use crate::types::Value;
+        use crate::vdbe::affinity::Affinity;
+        use crate::vdbe::bloom_filter::{BloomFilter, FilterSizing};
+
+        struct RowDec;
+        impl Decode for RowDec {
+            fn decode(
+                &self,
+                _key: &[u8],
+                payload: &[u8],
+                _wanted: &Wanted,
+                out: &mut Vec<Cell>,
+            ) -> Result<()> {
+                let k_int = i64::from_le_bytes(payload[0..8].try_into().unwrap());
+                let k_real = f64::from_le_bytes(payload[8..16].try_into().unwrap());
+                let len = usize::from(payload[16]);
+                let txt = payload[17..17 + len].to_vec();
+                out.push(if k_int < 0 {
+                    Cell::Null
+                } else {
+                    Cell::Int(k_int)
+                });
+                out.push(Cell::Real(k_real));
+                out.push(Cell::Text(txt));
+                Ok(())
+            }
+        }
+
+        let mut raw: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for i in 0i64..256 {
+            let mut p = Vec::new();
+            let k_int = if i % 16 == 0 { -1 } else { 100 + i };
+            p.extend_from_slice(&k_int.to_le_bytes());
+            p.extend_from_slice(&((100 + i) as f64).to_le_bytes());
+            let s = format!("key_{}", i % 32);
+            p.push(u8::try_from(s.len()).unwrap());
+            p.extend_from_slice(s.as_bytes());
+            raw.push((i.to_be_bytes().to_vec(), p));
+        }
+        let g = Granule::build(&raw, &RowDec, &Wanted::of([0, 1, 2])).unwrap();
+
+        // A. Disjoint integer Bloom skips whole granule without touching rows.
+        let mut bf_disjoint = BloomFilter::sized(FilterSizing {
+            fp_per_key: 0.01,
+            max_bytes: 4096,
+        });
+        for k in 5000..5050 {
+            bf_disjoint.insert_i64(k);
+        }
+        bf_disjoint.seal();
+        let mut mask = Vec::new();
+        let mut rows = Vec::new();
+        let mut counts = Counts::default();
+        let kept = select_granule_rows(
+            &g,
+            &KeyRange::default(),
+            &[],
+            &[BloomPushdown {
+                cols: &[0],
+                affinities: &[Affinity::Integer],
+                filter: &bf_disjoint,
+            }],
+            &mut mask,
+            &mut rows,
+            &mut counts,
+        );
+        assert!(!kept && rows.is_empty());
+        assert_eq!(counts.bloom_skipped_granules, 1);
+        assert_eq!(counts.granules, 0);
+
+        // B. Selective integer Bloom prunes via SIMD range + bitmask and rejects NULLs.
+        let mut bf_sel = BloomFilter::sized(FilterSizing {
+            fp_per_key: 0.01,
+            max_bytes: 4096,
+        });
+        for k in [105i64, 150, 200, 250] {
+            bf_sel.insert_i64(k);
+        }
+        bf_sel.seal();
+        let mut counts_sel = Counts::default();
+        let kept_sel = select_granule_rows(
+            &g,
+            &KeyRange::default(),
+            &[],
+            &[BloomPushdown {
+                cols: &[0],
+                affinities: &[Affinity::Integer],
+                filter: &bf_sel,
+            }],
+            &mut mask,
+            &mut rows,
+            &mut counts_sel,
+        );
+        assert!(kept_sel && counts_sel.simd_granules > 0);
+        assert!(counts_sel.bloom_probes > 0 && counts_sel.bloom_rejects >= 240);
+        for expected in [5usize, 50, 100, 150] {
+            assert!(rows.contains(&expected));
+        }
+        assert!(rows.iter().all(|&r| r % 16 != 0));
+
+        // C. Composite (int, text) Bloom pushdown preserves true match and prunes non-matches.
+        let mut bf_comp = BloomFilter::sized(FilterSizing {
+            fp_per_key: 0.01,
+            max_bytes: 4096,
+        });
+        let k1 = Value::from_i64(107);
+        let k2 = Value::build_text("key_7");
+        bf_comp.insert_values(&[&k1, &k2]);
+        bf_comp.seal();
+        let mut counts_comp = Counts::default();
+        let kept_comp = select_granule_rows(
+            &g,
+            &KeyRange::default(),
+            &[],
+            &[BloomPushdown {
+                cols: &[0, 2],
+                affinities: &[Affinity::Integer, Affinity::Text],
+                filter: &bf_comp,
+            }],
+            &mut mask,
+            &mut rows,
+            &mut counts_comp,
+        );
+        assert!(kept_comp && rows.contains(&7) && counts_comp.bloom_rejects >= 240);
     }
 }

@@ -950,7 +950,7 @@ pub struct ProgramState {
     pub(crate) index_method_finalize_subprogram: usize,
     pub(crate) index_methods_finalized: bool,
     cursor_seqs: Vec<i64>,
-    registers: Box<[Register]>,
+    pub(crate) registers: Box<[Register]>,
     /// Reusable serialized record buffer retained across same-statement `reset()` calls
     /// (bounded by `storage::versioned::page::PAGE_SIZE`) so repeated `MakeRecord` executions
     /// avoid per-row heap allocation/deallocation churn.
@@ -1019,6 +1019,9 @@ pub struct ProgramState {
     pub(crate) leaf_batches: leaf_batch::LeafBatches,
     /// Amphora (G5 step 4, T-G5.4.3): the scans skipping rows by a summary, a walk a cursor.
     pub(crate) skip_walks: crate::skipping::SkipWalks,
+    /// Amphora (W4-B6a): active streaming columnar scan or auto-rent walks, keyed by cursor id.
+    pub(crate) columnar_walks:
+        id_map::IdMap<crate::storage::versioned::columns_sql::ColumnarCursorWalk>,
     op_vacuum_state: VacuumOpState,
     /// State machine for committing view deltas with I/O handling
     view_delta_state: ViewDeltaCommitState,
@@ -1608,6 +1611,7 @@ impl ProgramState {
             star_trace_base: (0, 0),
             leaf_batches: leaf_batch::LeafBatches::default(),
             skip_walks: crate::skipping::SkipWalks::default(),
+            columnar_walks: id_map::IdMap::default(),
             distinct_key_values: Vec::new(),
             op_vacuum_state: VacuumOpState::None,
             view_delta_state: ViewDeltaCommitState::NotStarted,
@@ -1948,6 +1952,9 @@ impl ProgramState {
         }
         self.leaf_batches.clear();
         self.skip_walks.clear();
+        if !self.columnar_walks.is_empty() {
+            self.columnar_walks.clear();
+        }
         for s in self.deferred_seeks.iter_mut() {
             if s.is_some() {
                 *s = None;

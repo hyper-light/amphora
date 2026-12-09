@@ -108,6 +108,22 @@ impl RangeBounds {
     }
 
     #[inline]
+    fn contains_f64(self, value: f64) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Integer { min, max } => {
+                exact_f64_to_i64(value).is_some_and(|i| i >= min && i <= max)
+            }
+            Self::Disabled => true,
+        }
+    }
+
+    #[inline]
+    fn allows_non_numeric(self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+
+    #[inline]
     fn contains_value(self, value: &Value) -> bool {
         match self {
             Self::Empty => false,
@@ -425,6 +441,91 @@ impl BloomFilter {
     }
 
     #[inline]
+    /// Checks if an `f64` value might be in the cascade filter using the same numeric normalization
+    /// and integer range guard as [`Self::contains_value`].
+    pub fn contains_f64(&self, value: f64) -> bool {
+        match &self.store {
+            Store::NoKeys => false,
+            Store::Collecting(_) | Store::PassAll => true,
+            Store::Fixed(inner) => {
+                if !self.range.contains_f64(value) {
+                    return false;
+                }
+                let mut hasher = rapidhash::fast::RapidHasher::default();
+                hash_numeric(&mut hasher, value);
+                inner.contains(&hasher.finish())
+            }
+            Store::Sized(inner) => {
+                if !self.range.contains_f64(value) {
+                    return false;
+                }
+                let mut hasher = rapidhash::fast::RapidHasher::default();
+                hash_numeric(&mut hasher, value);
+                inner.contains_hash(hasher.finish())
+            }
+        }
+    }
+
+    #[inline]
+    /// Checks if a UTF-8 text key might be in the cascade filter using the exact domain tag of
+    /// [`ValueRef::Text`].
+    pub fn contains_text_str(&self, value: &str) -> bool {
+        match &self.store {
+            Store::NoKeys => false,
+            Store::Collecting(_) | Store::PassAll => true,
+            Store::Fixed(inner) => {
+                if !self.range.allows_non_numeric() {
+                    return false;
+                }
+                let mut hasher = rapidhash::fast::RapidHasher::default();
+                hash_text_part(&mut hasher, value);
+                inner.contains(&hasher.finish())
+            }
+            Store::Sized(inner) => {
+                if !self.range.allows_non_numeric() {
+                    return false;
+                }
+                let mut hasher = rapidhash::fast::RapidHasher::default();
+                hash_text_part(&mut hasher, value);
+                inner.contains_hash(hasher.finish())
+            }
+        }
+    }
+
+    #[inline]
+    /// Checks if a BLOB key might be in the cascade filter using the exact domain tag of
+    /// [`ValueRef::Blob`].
+    pub fn contains_blob(&self, value: &[u8]) -> bool {
+        match &self.store {
+            Store::NoKeys => false,
+            Store::Collecting(_) | Store::PassAll => true,
+            Store::Fixed(inner) => {
+                if !self.range.allows_non_numeric() {
+                    return false;
+                }
+                let mut hasher = rapidhash::fast::RapidHasher::default();
+                hash_blob_part(&mut hasher, value);
+                inner.contains(&hasher.finish())
+            }
+            Store::Sized(inner) => {
+                if !self.range.allows_non_numeric() {
+                    return false;
+                }
+                let mut hasher = rapidhash::fast::RapidHasher::default();
+                hash_blob_part(&mut hasher, value);
+                inner.contains_hash(hasher.finish())
+            }
+        }
+    }
+
+    #[inline]
+    /// Checks a precomputed composite-key hash produced by [`hash_int_part`], [`hash_f64_part`],
+    /// [`hash_text_part`], and [`hash_blob_part`].
+    pub fn contains_precomputed_hash(&self, hash: u64) -> bool {
+        self.contains_hash(hash)
+    }
+
+    #[inline]
     /// Inserts a byte slice into the bloom filter.
     pub fn insert_bytes(&mut self, value: &[u8]) {
         self.range = RangeBounds::Disabled;
@@ -542,6 +643,32 @@ fn hash_value<H: Hasher>(hasher: &mut H, value: &ValueRef) {
             b.hash(hasher);
         }
     }
+}
+
+/// Hashes one `INTEGER` component of a composite key using the same domain as [`ValueRef::Numeric`].
+#[inline]
+pub fn hash_int_part<H: Hasher>(hasher: &mut H, i: i64) {
+    hash_integer(hasher, i);
+}
+
+/// Hashes one `REAL` component of a composite key using the same domain as [`ValueRef::Numeric`].
+#[inline]
+pub fn hash_f64_part<H: Hasher>(hasher: &mut H, f: f64) {
+    hash_numeric(hasher, f);
+}
+
+/// Hashes one `TEXT` component of a composite key using the same domain as [`ValueRef::Text`].
+#[inline]
+pub fn hash_text_part<H: Hasher>(hasher: &mut H, s: &str) {
+    3u8.hash(hasher);
+    s.hash(hasher);
+}
+
+/// Hashes one `BLOB` component of a composite key using the same domain as [`ValueRef::Blob`].
+#[inline]
+pub fn hash_blob_part<H: Hasher>(hasher: &mut H, b: &[u8]) {
+    4u8.hash(hasher);
+    b.hash(hasher);
 }
 
 /// Hashes numeric values (both INTEGER and REAL) into the same domain to mirror SQLite's

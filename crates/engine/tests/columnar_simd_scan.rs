@@ -16,6 +16,7 @@ use amphora_engine::morsel::ParallelMode;
 use amphora_engine::storage::versioned::columns::scan::{
     eval_filter_mask_u64, Cell, Decode, Filter, Granule, Op, Wanted,
 };
+use amphora_engine::storage::versioned::columns::BLOCKS;
 use amphora_engine::storage::versioned::columns_sql::ZONE_MAPS;
 use amphora_engine::storage::versioned::memory::{Capped, Source};
 use amphora_engine::{
@@ -53,6 +54,14 @@ impl EngineDialect {
             Self::Postgres => "DOUBLE PRECISION",
         }
     }
+}
+
+fn open_row_oracle(dialect: EngineDialect) -> (Arc<Database>, Arc<Connection>) {
+    let refusing: Arc<dyn Source> = Arc::new(RefusesWhat {
+        inner: Arc::new(Capped::new(u64::MAX / 2)),
+        target: BLOCKS,
+    });
+    open_versioned(dialect, Some(refusing))
 }
 
 fn open_versioned(
@@ -402,7 +411,7 @@ fn simd_columnar_word_boundaries_null_densities_and_filters_sqlite_and_postgres(
             for null_mod in [0i64, 100, 2, 1, -1] {
                 // null_mod: 0 = all-valid, 100 = 1% NULL, 2 = 50% NULL, 1 = all-NULL, -1 = 99% NULL
                 let (_db_col, col) = open_versioned(dialect, None);
-                let (_db_row, row) = open_versioned(dialect, None);
+                let (_db_row, row) = open_row_oracle(dialect);
 
                 let ddl = format!(
                     "CREATE TABLE s (id {int_ty} PRIMARY KEY, k {int_ty}, v {int_ty}, \
@@ -489,7 +498,7 @@ fn simd_columnar_100k_rows_sqlite_and_postgres_parity_and_non_vacuity() {
         let real_ty = dialect.real_type();
 
         let (_db_col, col) = open_versioned(dialect, None);
-        let (_db_row, row) = open_versioned(dialect, None);
+        let (_db_row, row) = open_row_oracle(dialect);
         let ddl = format!(
             "CREATE TABLE big (id {int_ty} PRIMARY KEY, k {int_ty}, v {int_ty}, r {real_ty}, g {int_ty})"
         );
@@ -551,7 +560,7 @@ fn simd_columnar_overflow_float_edges_mixed_and_text_parity() {
         let real_ty = dialect.real_type();
 
         let (_db_col, col) = open_versioned(dialect, None);
-        let (_db_row, row) = open_versioned(dialect, None);
+        let (_db_row, row) = open_row_oracle(dialect);
         let ddl = format!(
             "CREATE TABLE e (id {int_ty} PRIMARY KEY, tag {int_ty}, v {int_ty}, r {real_ty}, s TEXT)"
         );
@@ -648,7 +657,7 @@ fn simd_columnar_overflow_float_edges_mixed_and_text_parity() {
 
     // SQLite dynamic typing: Data::Mixed and pure Data::Text fallback parity + negative non-vacuity.
     let (_db_col, col) = open_versioned(EngineDialect::Sqlite, None);
-    let (_db_row, row) = open_versioned(EngineDialect::Sqlite, None);
+    let (_db_row, row) = open_row_oracle(EngineDialect::Sqlite);
     let ddl = "CREATE TABLE mix (id INTEGER PRIMARY KEY, m, txt TEXT)";
     col.execute(format!("{ddl} COLUMNAR")).unwrap();
     row.execute(ddl).unwrap();
@@ -752,7 +761,7 @@ fn simd_columnar_real_sum_avg_and_honest_overflow_fallback_accounting() {
         let real_ty = dialect.real_type();
 
         let (_db_col, col) = open_versioned(dialect, None);
-        let (_db_row, row) = open_versioned(dialect, None);
+        let (_db_row, row) = open_row_oracle(dialect);
         let ddl = format!(
             "CREATE TABLE rf (id {int_ty} PRIMARY KEY, k {int_ty}, v {int_ty}, \
              alt {int_ty}, r {real_ty})"
@@ -861,7 +870,7 @@ fn zone_maps_budget_charging_refusal_counter_and_drop_refund() {
             target: ZONE_MAPS,
         });
         let (_db_col, col) = open_versioned(dialect, Some(refusing));
-        let (_db_row, row) = open_versioned(dialect, None);
+        let (_db_row, row) = open_row_oracle(dialect);
 
         let ddl = format!("CREATE TABLE zm (id {int_ty} PRIMARY KEY, k {int_ty}, v {int_ty})");
         col.execute(format!("{ddl} COLUMNAR")).unwrap();

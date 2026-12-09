@@ -92,7 +92,7 @@ pub(crate) mod column_path;
 pub(crate) mod constraints;
 pub(crate) mod cost;
 pub(crate) mod cost_fit;
-mod cost_params;
+pub(crate) mod cost_params;
 pub(crate) mod diamond;
 pub(crate) mod join;
 pub(crate) mod learned_costs;
@@ -1270,7 +1270,8 @@ fn find_select_plan_form(
     })
     .flatten();
     let allow_columnar_scan = resolver.versioned_storage().is_some()
-        && crate::translate::parallel::column_copy_eligible(plan);
+        && (crate::translate::parallel::column_copy_eligible(plan)
+            || !plan.table_references.joined_tables().is_empty());
     let table_plan = find_table_access_plan(
         schema,
         resolver,

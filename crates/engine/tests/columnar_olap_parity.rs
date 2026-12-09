@@ -6,13 +6,45 @@
 //! transaction's snapshot read while another connection writes. Whether the copy answered each
 //! statement is asserted in-crate (`columns_sql.rs`, `c3_*`), where its counts are visible.
 
+use amphora_engine::storage::versioned::columns::BLOCKS;
+use amphora_engine::storage::versioned::memory::{Capped, Source};
 use amphora_engine::{
-    ConnectOpts, Connection, Database, MemoryIO, Numeric, PostgresDialect, RealSums, SqliteDialect,
-    Value,
+    BudgetFull, ConnectOpts, Connection, Database, MemoryIO, Numeric, PostgresDialect, RealSums,
+    SqliteDialect, Value,
 };
 use amphora_engine::{LimboError, IO};
 use std::num::NonZero;
 use std::sync::Arc;
+
+struct RowOnlySource(Arc<Capped>);
+
+impl Source for RowOnlySource {
+    fn take(&self, what: &'static str, bytes: u64) -> amphora_engine::Result<()> {
+        if what == BLOCKS {
+            return Err(LimboError::MemoryBudget(Box::new(BudgetFull {
+                what,
+                asked: bytes,
+                held: 0,
+                limit: 0,
+            })));
+        }
+        self.0.take(what, bytes)
+    }
+
+    fn give(&self, bytes: u64) {
+        self.0.give(bytes);
+    }
+
+    fn room(&self) -> amphora_engine::Result<u64> {
+        self.0.room()
+    }
+}
+
+fn row_only_opts() -> ConnectOpts {
+    ConnectOpts::new()
+        .with_versioned_storage()
+        .with_memory(Arc::new(RowOnlySource(Arc::new(Capped::new(u64::MAX / 2)))))
+}
 
 const ITEMS: &str = "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, price REAL, \
                      qty INTEGER, flag INTEGER, created INTEGER)";
@@ -42,9 +74,12 @@ const RANGES: [(i64, i64); 8] = [
 fn open(declared: bool) -> (Arc<Database>, Arc<Connection>) {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
     let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
-    let conn = db
-        .connect(ConnectOpts::new().with_versioned_storage())
-        .unwrap();
+    let opts = if declared {
+        ConnectOpts::new().with_versioned_storage()
+    } else {
+        row_only_opts()
+    };
+    let conn = db.connect(opts).unwrap();
     let ddl = if declared {
         format!("{ITEMS} COLUMNAR")
     } else {
