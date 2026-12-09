@@ -4898,11 +4898,14 @@ impl<F: BlockFile + 'static> Actor<F> {
     }
     /// Entries to keep past `durable` on a leader's scheduled compaction (never during an
     /// admission stall): retains the tail still needed by live, unsuspected `Replicate` peers
-    /// whose progress advanced past `start` and whose missing tail `(at + 1)..=applied` fits
-    /// within one learned compaction threshold (`image * expansion`, Ongaro's thesis §5.1.2).
-    /// This keeps a follower actively streaming its own batched entries on `MsgAppend` rather
-    /// than replacing them with a snapshot that erases their contexts, while guaranteeing that
-    /// compaction drops below threshold in one pass and no slow or dead peer can pin the log.
+    /// whose progress is still within the log (`at >= start.max(1)`) and whose missing tail
+    /// `(at + 1)..=applied` fits within one learned compaction threshold (`image * expansion`,
+    /// Ongaro's thesis §5.1.2) — or within one wire page (`max_size_per_msg`, the exact bound
+    /// of a single forwarded batch `BatchRoom`) when that tail still contains entries forwarded
+    /// by the peer itself (`entry.context[..8] == member.to_le_bytes()`). This keeps a follower
+    /// actively streaming its own batched entries on `MsgAppend` rather than replacing them with
+    /// a snapshot that erases their contexts, even when a compressed `Versioned` snapshot is
+    /// smaller than one forwarded batch, while guaranteeing no slow or dead peer can pin the log.
     fn compact_keep(&self) -> u64 {
         if !self.replica.is_leader() || self.replica.is_stalled() {
             return 0;
@@ -4915,6 +4918,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         };
         let threshold = image.saturating_mul(self.compacting.rule().expansion);
         let raft = &self.replica.core().raft;
+        let own_cap = threshold.max(raft.config().max_size_per_msg);
         let log = raft.log();
         let start = log.first_index().unwrap_or(1).saturating_sub(1);
         let id = raft.id();
@@ -4932,24 +4936,30 @@ impl<F: BlockFile + 'static> Actor<F> {
                         hyper_raft::progress::ProgressState::Replicate
                     )
             })
-            .map(|(_, progress)| progress.matched.max(progress.held))
-            .filter(|&at| at > start && at < durable)
-            .filter(|&at| {
+            .map(|(member, progress)| (member, progress.matched.max(progress.held)))
+            .filter(|&(_, at)| at >= start.max(1) && at < durable)
+            .filter(|&(member, at)| {
                 let Some(low) = at.checked_add(1) else {
                     return false;
                 };
                 if low >= high {
                     return true;
                 }
+                let origin = member.to_le_bytes();
                 let mut bytes = 0u64;
-                matches!(
-                    log.any_entry(low, high, |entry| {
-                        bytes = bytes.saturating_add(hyper_raft::proto::encoded_bytes(entry));
-                        bytes > threshold
-                    }),
-                    Ok(false)
-                )
+                let mut has_own = false;
+                match log.any_entry(low, high, |entry| {
+                    bytes = bytes.saturating_add(hyper_raft::proto::encoded_bytes(entry));
+                    if entry.context.get(..8) == Some(origin.as_slice()) {
+                        has_own = true;
+                    }
+                    bytes > own_cap
+                }) {
+                    Ok(false) => bytes <= if has_own { own_cap } else { threshold },
+                    Ok(true) | Err(_) => false,
+                }
             })
+            .map(|(_, at)| at)
             .min();
         keep_from.map_or(0, |at| durable.saturating_sub(at))
     }
