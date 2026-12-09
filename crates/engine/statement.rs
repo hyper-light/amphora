@@ -1113,7 +1113,7 @@ impl Statement {
     }
 
     /// Counts `runs` fast point lookups (`found` hits) as the VDBE counts them.
-    #[inline]
+    #[inline(always)]
     fn count_fast_point_batch(
         &mut self,
         route: crate::translate::direct::PointLookupRoute,
@@ -1149,7 +1149,7 @@ impl Statement {
     /// Counts a fast point lookup's run as the VDBE's run of the plan counts it: one seek for a
     /// direct rowid lookup (or one index seek plus one deferred table seek on a 2-hop hit), and
     /// one row read when it found one.
-    #[inline]
+    #[inline(always)]
     fn count_fast_point(&mut self, route: crate::translate::direct::PointLookupRoute, found: bool) {
         self.count_fast_point_batch(route, 1, usize::from(found));
     }
@@ -1600,10 +1600,19 @@ impl Statement {
             conn.start_root_statement()?;
             self.counted_as_active_root = true;
         }
+        #[cold]
+        #[inline(never)]
+        fn begin_pager_read_cold(
+            switch: &crate::storage::versioned::switch::Switch,
+            pager: &crate::storage::pager::Pager,
+        ) -> Result<()> {
+            switch.pager_read_begins();
+            pager.begin_read_tx()
+        }
+
         let mut began_pager_read = false;
         if needs_begin_read && !self.pager.holds_read_lock() {
-            switch.pager_read_begins();
-            if let Err(err) = self.pager.begin_read_tx() {
+            if let Err(err) = begin_pager_read_cold(switch, &self.pager) {
                 self.fast_rowid_state = FastRowidState::Inactive;
                 self.state.execution_state = ProgramExecutionState::Failed;
                 self.busy = false;
@@ -1614,7 +1623,7 @@ impl Statement {
         }
         let cache = self
             .fast_rowid_cache
-            .get_or_insert_with(|| Box::new(FastRowidCache::default()));
+            .get_or_insert_with(FastRowidCache::new_boxed);
         // A read retried over a concurrent change, or decoded before it fails, may leave a row
         // partly written in the result registers: marked here, a failed or fallen-back read
         // clears them before the VDBE runs. A miss keeps them, never shown (every result
