@@ -3335,3 +3335,612 @@ fn s1c_redo_floor_pin_survives_multi_checkpoint_rotations_under_concurrent_write
         "expected exact remaining post-turn0 records plus final insert"
     );
 }
+
+/// Regression test for `REV-W4-B1A` Blocker 1 (`AC-T1.12.1`, `T-T1.3.1`):
+/// 1. A checkpoint completing inside an open parallel epoch while `RedoFloorPin` is held must
+///    settle the spanning epoch before `held_by_checkpoint` drops `below`, so
+///    `read_committed_redo_records(after_ts, Some(durable))` returns every post-base commit with
+///    zero spurious truncation gap.
+/// 2. Advancing the pin past turn 0 and running a second checkpoint inside a new open parallel
+///    epoch legally truncates turn 0: `read_committed_redo_records(turn0_max, Some(durable2))`
+///    succeeds across the new seals while `read_committed_redo_records(after_ts, Some(durable2))`
+///    fails closed with `InvalidArgument` (never admitting an unvouched gap).
+/// 3. Dropping the pin and checkpointing again reclaims old turns cleanly and survives reopen with
+///    every acknowledged row intact.
+#[test]
+fn w4_b1a_pinned_checkpoint_in_open_parallel_epoch_preserves_pitr_across_pin_lifecycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("w4_b1a_pinned_open_epoch.db");
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let db = Database::open(
+        Arc::clone(&io),
+        db_path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_storage(),
+    )
+    .unwrap();
+    let setup = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    exec_sql_retry(&setup, "CREATE TABLE kv (id INTEGER PRIMARY KEY, v TEXT)");
+    exec_sql_retry(&setup, "INSERT INTO kv VALUES (1, 'base')");
+
+    let storage = setup.versioned_storage().unwrap();
+    let mut base_buf = Vec::new();
+    let base = storage.export_consistent_base(&mut base_buf).unwrap();
+    let mut pin = storage
+        .pin_redo_floor_on_gen(base.gen_id, base.snap_ts.saturating_add(1))
+        .expect("pin on active generation");
+    let after_ts = base.snap_ts;
+
+    // Phase 1: open parallel epoch -> checkpoint -> more parallel writes -> durable flush.
+    let writer = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    writer.set_versioned_deferred_sync(true);
+    exec_sql_retry(&writer, "INSERT INTO kv VALUES (2, 'p2')");
+    exec_sql_retry(&writer, "INSERT INTO kv VALUES (3, 'p3')");
+    storage
+        .checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    exec_sql_retry(&writer, "INSERT INTO kv VALUES (4, 'p4')");
+    let flusher = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    exec_sql_retry(&flusher, "INSERT INTO kv VALUES (5, 'p5')");
+    let durable1 = storage.durable_published();
+
+    let recs1 = storage
+        .read_committed_redo_records(after_ts, Some(durable1))
+        .expect("pinned checkpoint inside open parallel epoch must preserve all post-base records");
+    assert_eq!(
+        recs1.len(),
+        4,
+        "expected exact 4 post-base committed inserts [2..=5], got {:?}",
+        recs1.iter().map(|e| e.record.ts).collect::<Vec<_>>()
+    );
+
+    // Phase 2: advance pin past turn 0, open another parallel epoch, run a second checkpoint
+    // (truncating turn 0 while keeping turn 1 pinned), then finish the epoch durably.
+    let segs1 = storage.inspect_redo_segments().unwrap();
+    let turn0_max = segs1
+        .iter()
+        .filter(|s| s.turn == 0)
+        .filter_map(|s| s.max_ts)
+        .max()
+        .expect("turn 0 must hold pre-checkpoint commits while pinned");
+    let expected_after_turn0 = recs1
+        .iter()
+        .filter(|e| e.record.ts > turn0_max)
+        .count()
+        .saturating_add(4);
+    pin.advance(turn0_max.saturating_add(1));
+
+    exec_sql_retry(&writer, "INSERT INTO kv VALUES (6, 'p6')");
+    exec_sql_retry(&writer, "INSERT INTO kv VALUES (7, 'p7')");
+    storage
+        .checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    exec_sql_retry(&writer, "INSERT INTO kv VALUES (8, 'p8')");
+    exec_sql_retry(&flusher, "INSERT INTO kv VALUES (9, 'p9')");
+    let durable2 = storage.durable_published();
+
+    let recs2 = storage
+        .read_committed_redo_records(turn0_max, Some(durable2))
+        .expect("reading from advanced RedoFloorPin after turn-0 truncation must succeed");
+    assert_eq!(
+        recs2.len(),
+        expected_after_turn0,
+        "expected exact post-turn0 committed records after pin.advance"
+    );
+    let truncated_err = storage.read_committed_redo_records(after_ts, Some(durable2));
+    assert!(
+        matches!(truncated_err, Err(LimboError::InvalidArgument(_))),
+        "reading before legally truncated turn 0 must still fail closed InvalidArgument, got {truncated_err:?}"
+    );
+
+    // Phase 3: drop pin, run another open-epoch checkpoint + durable flush + idle reclaim, then
+    // reopen from disk and verify every committed row [1..=11] survives cleanly.
+    drop(pin);
+    exec_sql_retry(&writer, "INSERT INTO kv VALUES (10, 'p10')");
+    storage
+        .checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    exec_sql_retry(&flusher, "INSERT INTO kv VALUES (11, 'p11')");
+    storage
+        .checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    drop(flusher);
+    drop(writer);
+    drop(storage);
+    drop(setup);
+    drop(db);
+
+    let reopened = Database::open(
+        io,
+        db_path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_storage(),
+    )
+    .unwrap();
+    let check = reopened
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let mut ids = Vec::new();
+    let mut stmt = check.prepare("SELECT id FROM kv ORDER BY id").unwrap();
+    stmt.run_with_row_callback(|row| {
+        if let Value::Numeric(amphora_engine::Numeric::Integer(id)) = row.get_value(0) {
+            ids.push(*id);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(ids, (1..=11).collect::<Vec<i64>>());
+}
+
+/// Regression test for `REV-W4-B1A` Blocker 2 (`AC-T1.12.1`, `T-T1.3.1`):
+/// After `pin.advance(2)` leaves turn 0 (`frozen_max = 1`) unpinned while protecting `ts >= 2` in
+/// active turn 1, Checkpoint 2's `Redo::cut(0, 2)` must truncate turn 0 without evicting un-flushed
+/// commit `t2 = 2` from turn 1 — for BOTH routed (`commit_routed(..., false)`) and pure serial
+/// (`commit(..., false)`) commits.
+#[test]
+fn w4_b1a_cut_preserves_pinned_other_turn_commits_for_routed_and_serial() {
+    for routed in [true, false] {
+        let seed = if routed { 242 } else { 243 };
+        let disk: Arc<dyn Disk> = Arc::new(Simulated::new(seed, 2).unwrap());
+        let db = Arc::new(VDatabase::open(Arc::clone(&disk), 2_000, 1, cmp).unwrap());
+        let l0 = db.lane();
+        let mut d = Descender::new();
+
+        let mut pin = db.pin_redo_floor(1);
+        let mut tx1 = db.begin().unwrap();
+        db.put(&mut d, &mut tx1, 0, b"k1", b"v1").unwrap();
+        let t1 = db.commit(tx1, &mut d, l0, true).unwrap();
+        assert_eq!(t1, 1);
+
+        let ckpt1 = db.checkpoint().unwrap();
+        assert_eq!(ckpt1, t1);
+
+        pin.advance(t1 + 1);
+        assert_eq!(pin.floor_ts(), 2);
+
+        let mut tx2 = db.begin().unwrap();
+        db.put(&mut d, &mut tx2, 0, b"k2", b"v2").unwrap();
+        let t2 = if routed {
+            db.commit_routed(tx2, &mut d, false).unwrap().0
+        } else {
+            db.commit(tx2, &mut d, l0, false).unwrap()
+        };
+        assert_eq!(t2, 2);
+
+        let ckpt2 = db.checkpoint().unwrap();
+        assert_eq!(ckpt2, t2);
+
+        let mut tx3 = db.begin().unwrap();
+        db.put(&mut d, &mut tx3, 0, b"k3", b"v3").unwrap();
+        let t3 = db.commit(tx3, &mut d, l0, true).unwrap();
+        assert!(t3 > t2);
+        db.sync_through(t3).unwrap();
+
+        let entries = db
+            .read_committed_redo_records(t1, None)
+            .expect("pinned commit t2 in active turn must not be evicted by Redo::cut");
+        let got_ts: Vec<u64> = entries.iter().map(|e| e.record.ts).collect();
+        assert_eq!(
+            got_ts,
+            vec![t2, t3],
+            "routed={routed}: expected exact pinned commits [{t2}, {t3}], got {got_ts:?}"
+        );
+    }
+}
+
+/// Regression test for `REV-W4-B1A-R2` Blocker 1 (`T-T1.3.1`, `AC-T1.12.1`):
+/// 1. Two writer threads on distinct thread-local `AppendStripe`s sharing lane 0 append
+///    pre-checkpoint (`3, 4`) and post-checkpoint (`5, 6`) `FLAG_EPOCH_MEMBER` commits into active
+///    turn 1 across a paused pinned Checkpoint 2 (`held(0) > 0`, `split_ts = ts(4)`).
+///    Expect: `flush_through_with_seal` detects the `split_ts` straddle and writes `L0T1` sorted
+///    across `split_ts` so (a) continuous PITR `read_committed_redo_records` succeeds after
+///    `pin.advance` + Checkpoint 3, AND (b) `power_cut` immediately after Checkpoint 2 reopens
+///    with all acknowledged durable rows `[1, 2, 3, 4, 5, 6]` intact.
+/// 2. In a steady-state multi-stripe epoch with NO checkpoint inside it (`split_ts == from_ts`),
+///    mid-epoch `after_ts` reads via `read_committed_redo_records` return exact post-`after_ts`
+///    records both before and after a subsequent checkpoint advances `settled_ts`.
+#[test]
+fn w4_b1a_multilane_pinned_checkpoint_split_ts_preserves_pitr_and_crash_recovery() {
+    struct PauseJournalDisk {
+        inner: Arc<dyn Disk>,
+        sim_root: Option<Arc<Simulated>>,
+        gate: Arc<PauseGate>,
+    }
+
+    struct PauseGate {
+        arm: AtomicBool,
+        state: Mutex<(bool, bool)>,
+        cv: Condvar,
+    }
+
+    impl PauseJournalDisk {
+        fn new(seed: u64, lanes: usize) -> Self {
+            let sim = Arc::new(Simulated::new(seed, lanes).unwrap());
+            let inner: Arc<dyn Disk> = Arc::clone(&sim) as Arc<dyn Disk>;
+            Self {
+                inner,
+                sim_root: Some(sim),
+                gate: Arc::new(PauseGate {
+                    arm: AtomicBool::new(false),
+                    state: Mutex::new((false, false)),
+                    cv: Condvar::new(),
+                }),
+            }
+        }
+
+        fn arm_pause_next_journal(&self) {
+            let mut s = self.gate.state.lock().unwrap();
+            *s = (false, false);
+            self.gate.arm.store(true, Ordering::Release);
+        }
+
+        fn wait_until_in_journal(&self) {
+            let mut s = self.gate.state.lock().unwrap();
+            while !s.0 {
+                s = self.gate.cv.wait(s).unwrap();
+            }
+        }
+
+        fn release_journal(&self) {
+            let mut s = self.gate.state.lock().unwrap();
+            s.1 = true;
+            self.gate.cv.notify_all();
+        }
+
+        fn maybe_pause(&self, file: File) {
+            if matches!(file, File::Journal | File::JournalNext)
+                && self
+                    .gate
+                    .arm
+                    .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let mut s = self.gate.state.lock().unwrap();
+                s.0 = true;
+                self.gate.cv.notify_all();
+                while !s.1 {
+                    s = self.gate.cv.wait(s).unwrap();
+                }
+            }
+        }
+
+        fn power_cut(&self) {
+            self.sim_root.as_ref().unwrap().power_cut().unwrap();
+        }
+    }
+
+    impl Disk for PauseJournalDisk {
+        fn lanes(&self) -> usize {
+            self.inner.lanes()
+        }
+        fn read_at(
+            &self,
+            file: File,
+            offset: u64,
+            buf: &mut [u8],
+        ) -> amphora_engine::Result<usize> {
+            self.inner.read_at(file, offset, buf)
+        }
+        fn write_at(&self, file: File, offset: u64, data: &[u8]) -> amphora_engine::Result<()> {
+            self.maybe_pause(file);
+            self.inner.write_at(file, offset, data)
+        }
+        fn sync(&self, file: File) -> amphora_engine::Result<()> {
+            self.inner.sync(file)
+        }
+        fn len(&self, file: File) -> amphora_engine::Result<u64> {
+            self.inner.len(file)
+        }
+        fn truncate(&self, file: File, len: u64) -> amphora_engine::Result<()> {
+            self.inner.truncate(file, len)
+        }
+        fn write_sync(&self, file: File, offset: u64, data: &[u8]) -> amphora_engine::Result<()> {
+            self.maybe_pause(file);
+            self.inner.write_sync(file, offset, data)
+        }
+        fn write_vectored_sync(
+            &self,
+            file: File,
+            offset: u64,
+            slices: &[&[u8]],
+        ) -> amphora_engine::Result<()> {
+            self.maybe_pause(file);
+            self.inner.write_vectored_sync(file, offset, slices)
+        }
+        fn create_dir(&self, name: &str) -> amphora_engine::Result<()> {
+            self.inner.create_dir(name)
+        }
+        fn open_subdir(&self, name: &str, lanes: usize) -> amphora_engine::Result<Arc<dyn Disk>> {
+            let child = self.inner.open_subdir(name, lanes)?;
+            Ok(Arc::new(PauseJournalDisk {
+                inner: child,
+                sim_root: None,
+                gate: Arc::clone(&self.gate),
+            }))
+        }
+        fn write_file(&self, name: &str, data: &[u8]) -> amphora_engine::Result<()> {
+            self.inner.write_file(name, data)
+        }
+        fn read_file(&self, name: &str) -> amphora_engine::Result<Option<Vec<u8>>> {
+            self.inner.read_file(name)
+        }
+        fn sync_file(&self, name: &str) -> amphora_engine::Result<()> {
+            self.inner.sync_file(name)
+        }
+        fn rename_file(&self, from: &str, to: &str) -> amphora_engine::Result<()> {
+            self.inner.rename_file(from, to)
+        }
+        fn remove_file(&self, name: &str) -> amphora_engine::Result<()> {
+            self.inner.remove_file(name)
+        }
+        fn remove_dir_all(&self, name: &str) -> amphora_engine::Result<()> {
+            self.inner.remove_dir_all(name)
+        }
+        fn list_entries(&self) -> amphora_engine::Result<Vec<String>> {
+            self.inner.list_entries()
+        }
+        fn sync_dir(&self) -> amphora_engine::Result<()> {
+            self.inner.sync_dir()
+        }
+    }
+
+    let query_ids = |conn: &Arc<amphora_engine::Connection>| -> Vec<i64> {
+        let mut stmt = conn.prepare("SELECT id FROM kv ORDER BY id").unwrap();
+        let mut ids = Vec::new();
+        stmt.run_with_row_callback(|row| {
+            if let Value::Numeric(amphora_engine::Numeric::Integer(id)) = row.get_value(0) {
+                ids.push(*id);
+            }
+            Ok(())
+        })
+        .unwrap();
+        ids
+    };
+
+    // Part 1: PITR continuity + on-disk `split_ts` partitioning across a 2-stripe pinned checkpoint.
+    let p_disk = Arc::new(PauseJournalDisk::new(777, 1));
+    let disk: Arc<dyn Disk> = p_disk.clone();
+    let io: Arc<dyn IO> = Arc::new(amphora_engine::MemoryIO::new());
+    let sql_db = Arc::new(
+        Database::open(
+            Arc::clone(&io),
+            ":memory:",
+            OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_disk(Arc::clone(&disk)),
+        )
+        .unwrap(),
+    );
+    let setup = sql_db.connect(ConnectOpts::new()).unwrap();
+    exec_sql_retry(&setup, "CREATE TABLE kv (id INTEGER PRIMARY KEY, v TEXT)");
+    exec_sql_retry(&setup, "INSERT INTO kv VALUES (1, 'base')");
+    let storage = setup.versioned_storage().unwrap();
+    let mut base_buf = Vec::new();
+    let base = storage.export_consistent_base(&mut base_buf).unwrap();
+    let mut pin = storage
+        .pin_redo_floor_on_gen(base.gen_id, base.snap_ts + 1)
+        .unwrap();
+
+    exec_sql_retry(&setup, "INSERT INTO kv VALUES (2, 'turn0_pinned')");
+    storage
+        .checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+
+    let spawn_deferred = |db: Arc<Database>| {
+        let (tx, rx) = std::sync::mpsc::channel::<Option<i64>>();
+        let (tx_done, rx_done) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let c = db.connect(ConnectOpts::new()).unwrap();
+            c.set_versioned_deferred_sync(true);
+            while let Ok(Some(id)) = rx.recv() {
+                exec_sql_retry(&c, &format!("INSERT INTO kv VALUES ({id}, 'r-{id}')"));
+                tx_done.send(()).unwrap();
+            }
+        });
+        (tx, rx_done, handle)
+    };
+    let (tx_a, rx_a, th_a) = spawn_deferred(Arc::clone(&sql_db));
+    let (tx_b, rx_b, th_b) = spawn_deferred(Arc::clone(&sql_db));
+
+    tx_a.send(Some(3)).unwrap();
+    rx_a.recv().unwrap();
+    tx_b.send(Some(4)).unwrap();
+    rx_b.recv().unwrap();
+
+    p_disk.arm_pause_next_journal();
+    let st_ckpt = Arc::clone(&storage);
+    let th_ckpt = std::thread::spawn(move || {
+        st_ckpt
+            .checkpoint(CheckpointMode::Truncate {
+                upper_bound_inclusive: None,
+            })
+            .unwrap();
+    });
+    p_disk.wait_until_in_journal();
+
+    tx_a.send(Some(5)).unwrap();
+    rx_a.recv().unwrap();
+    tx_b.send(Some(6)).unwrap();
+    rx_b.recv().unwrap();
+
+    p_disk.release_journal();
+    th_ckpt.join().unwrap();
+
+    // Verify `L0T1` has zero `ts <= split_ts` appearing after any `ts > split_ts`.
+    let gen_disk = storage.disk_on_gen(base.gen_id).unwrap();
+    let raw_t1 = redo::read_raw_segment(&*gen_disk, 0, 1).unwrap();
+    let spans_t1 = redo::decode_spans(&raw_t1).unwrap();
+    let split_ts = spans_t1
+        .iter()
+        .find_map(|(r, _)| match r.ops.first() {
+            Some(Op::EpochSeal { members, .. }) if members.below.count > 0 => {
+                Some(members.split_ts)
+            }
+            _ => None,
+        })
+        .expect("L0T1 must contain spanning Op::EpochSeal with below.count > 0");
+    let mut saw_above_split = false;
+    for (rec, _) in &spans_t1 {
+        if rec.ts > split_ts {
+            saw_above_split = true;
+        } else {
+            assert!(
+                !saw_above_split,
+                "record ts={} <= split_ts={split_ts} must not appear after post-split records in L0T1",
+                rec.ts
+            );
+        }
+    }
+    assert!(saw_above_split);
+
+    let dur1 = storage.durable_published();
+    let recs_all = storage
+        .read_committed_redo_records(base.snap_ts, Some(dur1))
+        .unwrap();
+    assert_eq!(recs_all.len(), 5, "expected rows 2..=6");
+    let last_data_ts = recs_all.last().unwrap().record.ts;
+    pin.advance(last_data_ts + 1);
+
+    exec_sql_retry(&setup, "INSERT INTO kv VALUES (7, 'after')");
+    storage
+        .checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    let dur2 = storage.durable_published();
+    let recs_after = storage
+        .read_committed_redo_records(last_data_ts, Some(dur2))
+        .expect("PITR read after pin.advance across split_ts epoch must succeed");
+    assert_eq!(recs_after.len(), 1);
+
+    // Part 2: Mid-epoch `after_ts` online backup read over a steady-state multi-stripe epoch
+    // (NO checkpoint inside the epoch -> `split_ts == from_ts`), both before and after a later
+    // checkpoint advances `settled_ts`.
+    let pre_steady_ts = dur2;
+    pin.advance(pre_steady_ts + 1);
+    tx_a.send(Some(8)).unwrap();
+    rx_a.recv().unwrap();
+    tx_b.send(Some(9)).unwrap();
+    rx_b.recv().unwrap();
+    tx_a.send(Some(10)).unwrap();
+    rx_a.recv().unwrap();
+    tx_b.send(Some(11)).unwrap();
+    rx_b.recv().unwrap();
+    tx_a.send(None).unwrap();
+    tx_b.send(None).unwrap();
+    th_a.join().unwrap();
+    th_b.join().unwrap();
+
+    // Flush the steady-state epoch durably with a sync commit (no checkpoint yet).
+    exec_sql_retry(&setup, "INSERT INTO kv VALUES (12, 'seal-steady')");
+    let dur_steady = storage.durable_published();
+    let steady_recs = storage
+        .read_committed_redo_records(pre_steady_ts, Some(dur_steady))
+        .unwrap();
+    assert_eq!(steady_recs.len(), 5, "expected rows 8..=12");
+    let mid_epoch_ts = steady_recs[1].record.ts;
+    let mid_before_ckpt = storage
+        .read_committed_redo_records(mid_epoch_ts, Some(dur_steady))
+        .expect("mid-epoch after_ts read before checkpoint must return exact suffix");
+    assert_eq!(mid_before_ckpt.len(), 3);
+
+    // Advance checkpoint past the steady-state epoch while pin protects `pre_steady_ts + 1`.
+    storage
+        .checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    exec_sql_retry(&setup, "INSERT INTO kv VALUES (13, 'post-steady-ckpt')");
+    let dur_post_steady = storage.durable_published();
+    let mid_after_ckpt = storage
+        .read_committed_redo_records(mid_epoch_ts, Some(dur_post_steady))
+        .expect("mid-epoch after_ts < checkpoint_ts read must lower validate_from and return exact suffix");
+    assert_eq!(mid_after_ckpt.len(), 4);
+
+    // Part 3: Power-cut crash recovery directly after Checkpoint 2's durable EpochSeal.
+    let p_disk2 = Arc::new(PauseJournalDisk::new(778, 1));
+    let disk2: Arc<dyn Disk> = p_disk2.clone();
+    {
+        let io2: Arc<dyn IO> = Arc::new(amphora_engine::MemoryIO::new());
+        let sql_db2 = Arc::new(
+            Database::open(
+                Arc::clone(&io2),
+                ":memory:",
+                OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_disk(Arc::clone(&disk2)),
+            )
+            .unwrap(),
+        );
+        let setup2 = sql_db2.connect(ConnectOpts::new()).unwrap();
+        exec_sql_retry(&setup2, "CREATE TABLE kv (id INTEGER PRIMARY KEY, v TEXT)");
+        exec_sql_retry(&setup2, "INSERT INTO kv VALUES (1, 'base')");
+        let st2 = setup2.versioned_storage().unwrap();
+        let _pin2 = st2.pin_redo_floor(1);
+        exec_sql_retry(&setup2, "INSERT INTO kv VALUES (2, 't0')");
+        st2.checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+
+        let (ta, ra, ha) = spawn_deferred(Arc::clone(&sql_db2));
+        let (tb, rb, hb) = spawn_deferred(Arc::clone(&sql_db2));
+        ta.send(Some(3)).unwrap();
+        ra.recv().unwrap();
+        tb.send(Some(4)).unwrap();
+        rb.recv().unwrap();
+
+        p_disk2.arm_pause_next_journal();
+        let st2_c = Arc::clone(&st2);
+        let hc = std::thread::spawn(move || {
+            st2_c
+                .checkpoint(CheckpointMode::Truncate {
+                    upper_bound_inclusive: None,
+                })
+                .unwrap();
+        });
+        p_disk2.wait_until_in_journal();
+        ta.send(Some(5)).unwrap();
+        ra.recv().unwrap();
+        tb.send(Some(6)).unwrap();
+        rb.recv().unwrap();
+        p_disk2.release_journal();
+        hc.join().unwrap();
+
+        ta.send(None).unwrap();
+        tb.send(None).unwrap();
+        ha.join().unwrap();
+        hb.join().unwrap();
+
+        assert_eq!(query_ids(&setup2), vec![1, 2, 3, 4, 5, 6]);
+        p_disk2.power_cut();
+        std::mem::forget(setup2);
+        std::mem::forget(st2);
+        std::mem::forget(_pin2);
+        std::mem::forget(sql_db2);
+    }
+
+    let io3: Arc<dyn IO> = Arc::new(amphora_engine::MemoryIO::new());
+    let reopened = Database::open(
+        io3,
+        ":memory:",
+        OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_disk(Arc::clone(&disk2)),
+    )
+    .expect("reopen after power_cut");
+    let conn3 = reopened.connect(ConnectOpts::new()).unwrap();
+    assert_eq!(
+        query_ids(&conn3),
+        vec![1, 2, 3, 4, 5, 6],
+        "crash recovery after 2-stripe pinned checkpoint EpochSeal must preserve all acknowledged commits"
+    );
+}

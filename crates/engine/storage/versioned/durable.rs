@@ -6865,6 +6865,7 @@ impl Database {
         // and skipped the lock asks only for that reservation, rechecked under
         // `publish_gate.write()`, and comes back for the lock if it settled meanwhile.
         let mut target = requested_ts;
+        let mut synced_through = self.v.clock.durable_published();
         while self.v.clock.has_unsettled_seal() {
             let seal_guard =
                 (!self.v.clock.has_reserved_seal()).then(|| self.seal_flush_lock.lock());
@@ -6887,11 +6888,12 @@ impl Database {
                 break;
             };
             self.write_seal(from_ts, seal_ts)?;
-            if seal_ts > requested_ts {
+            synced_through = synced_through.max(seal_ts);
+            if seal_ts >= requested_ts {
                 break;
             }
         }
-        self.sync_after_seals(target, wake_waiters)
+        self.sync_after_seals(target, synced_through, wake_waiters)
     }
 
     /// Makes every pending or reserved `Op::EpochSeal` durable for a caller already holding
@@ -6905,6 +6907,7 @@ impl Database {
             return Ok(());
         }
         let mut target = self.v.clock.published();
+        let mut synced_through = self.v.clock.durable_published();
         while self.v.clock.has_unsettled_seal() {
             let (sealed_ts, seal) = self.reserve_seal()?;
             target = target.max(sealed_ts);
@@ -6912,8 +6915,10 @@ impl Database {
                 break;
             };
             self.write_seal(from_ts, seal_ts)?;
+            synced_through = synced_through.max(seal_ts);
         }
-        self.sync_after_seals(target, true).map(drop)
+        self.sync_after_seals(target, synced_through, true)
+            .map(drop)
     }
 
     /// [`Clock::seal_for_durable_flush`], flipping the redo epoch parity with each fresh
@@ -6936,11 +6941,14 @@ impl Database {
         Ok(())
     }
 
-    /// Syncs every lane through `target` once its seals are durable and advances
-    /// `durable_visible` to it ([`Database::advance_durable`]).
-    fn sync_after_seals(&self, target: Ts, wake_waiters: bool) -> Result<Ts> {
-        if target > self.v.clock.durable_published() {
+    /// Syncs any post-seal commits through `target` not already made durable by `synced_through`,
+    /// then advances `durable_visible` to `target` ([`Database::advance_durable`]).
+    fn sync_after_seals(&self, target: Ts, synced_through: Ts, wake_waiters: bool) -> Result<Ts> {
+        let durable = self.v.clock.durable_published();
+        if target > synced_through.max(durable) {
             self.redo.sync_all_arc(&self.disk, target)?;
+        }
+        if target > durable {
             self.advance_durable(target, wake_waiters);
         }
         Ok(target)
@@ -7766,9 +7774,22 @@ impl Database {
         })?;
         let finish = || -> Result<Checkpointed> {
             Journal::apply(&*self.disk, &stamp, &pages)?;
-            self.v
-                .clock
-                .at_publish(|_| self.redo.held_by_checkpoint(stamp.ts));
+            let need_pinned_seal = self.v.clock.at_publish(|_| {
+                if self.v.clock.has_pending_seal()
+                    && self.redo.needs_pinned_seal_before_drop(stamp.ts)
+                {
+                    true
+                } else {
+                    self.redo.held_by_checkpoint(stamp.ts);
+                    false
+                }
+            });
+            if need_pinned_seal {
+                let _ = self.flush_durable_through(stamp.ts)?;
+                self.v
+                    .clock
+                    .at_publish(|_| self.redo.held_by_checkpoint(stamp.ts));
+            }
             self.v.pool.settle(epoch, stamp.allocated)?;
             self.settled_ts.store(stamp.ts, Ordering::Release);
             // Commits up to T are in the file now; the redo file switched from holds no others.
@@ -14266,5 +14287,650 @@ mod seal_settlement_tests {
                 (2, 37, 919, 25_001, 8192)
             );
         }
+    }
+
+    /// Counting and fault-injecting `Disk` wrapper over `Simulated` for `W4-B1a` end-to-end
+    /// `Database` single-round flush and seal-before-data crash proofs.
+    struct DbSealWaveDisk {
+        inner: Simulated,
+        lane_syncs: Vec<AtomicU64>,
+        fail_lane: AtomicUsize,
+        lane0_synced: AtomicBool,
+    }
+
+    impl DbSealWaveDisk {
+        const NO_FAIL: usize = usize::MAX;
+
+        fn new(seed: u64, lanes: usize) -> Self {
+            Self {
+                inner: Simulated::new(seed, lanes).unwrap(),
+                lane_syncs: (0..lanes).map(|_| AtomicU64::new(0)).collect(),
+                fail_lane: AtomicUsize::new(Self::NO_FAIL),
+                lane0_synced: AtomicBool::new(false),
+            }
+        }
+
+        fn lane_syncs(&self, lane: usize) -> u64 {
+            self.lane_syncs[lane].load(Ordering::Acquire)
+        }
+
+        fn arm_fail_lane_after_lane0(&self, lane: usize) {
+            self.lane0_synced.store(false, Ordering::Release);
+            self.fail_lane.store(lane, Ordering::Release);
+        }
+
+        fn disarm(&self) {
+            self.fail_lane.store(Self::NO_FAIL, Ordering::Release);
+        }
+
+        fn before_redo_write(&self, file: File) -> Result<()> {
+            if let File::Redo { lane, .. } = file {
+                self.lane_syncs[lane].fetch_add(1, Ordering::AcqRel);
+                if self.fail_lane.load(Ordering::Acquire) == lane {
+                    let start = std::time::Instant::now();
+                    while !self.lane0_synced.load(Ordering::Acquire) {
+                        assert!(
+                            start.elapsed() < std::time::Duration::from_secs(10),
+                            "lane 0 seal did not finish before faulted lane {lane}"
+                        );
+                        std::thread::yield_now();
+                    }
+                    return Err(LimboError::CompletionError(CompletionError::IOError(
+                        std::io::ErrorKind::BrokenPipe,
+                        "injected lane failure after lane 0 seal",
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Disk for DbSealWaveDisk {
+        fn lanes(&self) -> usize {
+            self.inner.lanes()
+        }
+
+        fn read_at(&self, file: File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            self.inner.read_at(file, offset, buf)
+        }
+
+        fn write_at(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+            self.inner.write_at(file, offset, data)
+        }
+
+        fn sync(&self, file: File) -> Result<()> {
+            if let File::Redo { lane, .. } = file {
+                self.lane_syncs[lane].fetch_add(1, Ordering::AcqRel);
+            }
+            self.inner.sync(file)
+        }
+
+        fn write_sync(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+            self.before_redo_write(file)?;
+            let res = self.inner.write_sync(file, offset, data);
+            if matches!(file, File::Redo { lane: 0, .. }) {
+                self.lane0_synced.store(true, Ordering::Release);
+            }
+            res
+        }
+
+        fn write_vectored_sync(&self, file: File, offset: u64, slices: &[&[u8]]) -> Result<()> {
+            self.before_redo_write(file)?;
+            let res = self.inner.write_vectored_sync(file, offset, slices);
+            if matches!(file, File::Redo { lane: 0, .. }) {
+                self.lane0_synced.store(true, Ordering::Release);
+            }
+            res
+        }
+
+        fn len(&self, file: File) -> Result<u64> {
+            self.inner.len(file)
+        }
+
+        fn truncate(&self, file: File, len: u64) -> Result<()> {
+            self.inner.truncate(file, len)
+        }
+    }
+
+    /// Do: commit parallel `GroupFlusher` rows spanning lanes 0, 1, 2 (keeping lane 3 clean via
+    /// `set_routing_lanes(3)`), flush one round via `flush_durable_through` and a second round via
+    /// the live `DurableFlusher::run_loop` (`wait_durable`), then cut power and reopen
+    /// (`T-T1.3.1`).
+    /// Expect: each multi-lane sealed flush issues strictly `1` sync on lane 0 (not `2`), `1` sync
+    /// on each other dirty lane, `0` syncs on clean lane 3, `0` redundant post-seal syncs, and
+    /// recovers every acknowledged row.
+    #[test]
+    fn w4_b1a_multi_lane_durable_epoch_flushes_in_one_round_with_zero_redundant_post_seal_sync() {
+        let wave_disk = Arc::new(DbSealWaveDisk::new(157, 4));
+        let disk: Arc<dyn Disk> = wave_disk.clone();
+        let mut expected = BTreeMap::new();
+        {
+            let db = Arc::new(Database::open(disk.clone(), 2_000, 1, cmp).unwrap());
+            db.set_routing_lanes(3).unwrap();
+
+            // Round 1 (direct `flush_durable_through`): populate lanes 0, 1, 2 into one parallel
+            // epoch across distinct OS threads so `allocate_parallel_ts` lane indices cover all 3
+            // residues mod 3 deterministically.
+            let mut hit_lanes = [false; 3];
+            let mut max_ts = 0u64;
+            for i in 0..24u8 {
+                let db_t = Arc::clone(&db);
+                let k = format!("r1-{i:02}").into_bytes();
+                let v = format!("v1-{i:02}").into_bytes();
+                let k_t = k.clone();
+                let v_t = v.clone();
+                let (ts, lane) = std::thread::spawn(move || {
+                    let mut d = Descender::new();
+                    let mut p = db_t.begin().unwrap();
+                    db_t.put(&mut d, &mut p, 0, &k_t, &v_t).unwrap();
+                    let (ts, lane, _) = db_t
+                        .commit_opt_with_routed_returning_scratch(
+                            p,
+                            &mut d,
+                            CommitDurability::GroupFlusher,
+                            None::<fn() -> Result<()>>,
+                        )
+                        .unwrap();
+                    (ts, lane)
+                })
+                .join()
+                .unwrap();
+                hit_lanes[lane.index()] = true;
+                max_ts = max_ts.max(ts);
+                expected.insert(k, v);
+                if hit_lanes.iter().all(|&h| h) {
+                    break;
+                }
+            }
+            assert!(
+                hit_lanes.iter().all(|&h| h),
+                "non-vacuity: epoch must dirty lanes 0, 1, 2"
+            );
+
+            let before: [u64; 4] = std::array::from_fn(|l| wave_disk.lane_syncs(l));
+            let durable = db.flush_durable_through(max_ts).unwrap();
+            assert!(durable >= max_ts);
+            assert!(db.durable_published() >= max_ts);
+            assert!(!db.v.clock.has_unsettled_seal());
+            assert_eq!(
+                wave_disk.lane_syncs(0) - before[0],
+                1,
+                "lane 0 must execute exactly 1 barrier per multi-lane sealed round (not 2)"
+            );
+            assert_eq!(wave_disk.lane_syncs(1) - before[1], 1);
+            assert_eq!(wave_disk.lane_syncs(2) - before[2], 1);
+            assert_eq!(
+                wave_disk.lane_syncs(3) - before[3],
+                0,
+                "clean lane 3 must perform 0 syncs"
+            );
+
+            // Re-syncing already durable watermark performs 0 extra syncs.
+            let after_r1: [u64; 4] = std::array::from_fn(|l| wave_disk.lane_syncs(l));
+            db.sync_through(db.durable_published()).unwrap();
+            for (l, &before_syncs) in after_r1.iter().enumerate() {
+                assert_eq!(wave_disk.lane_syncs(l), before_syncs);
+            }
+
+            // Round 2 (through live `DurableFlusher::run_loop`): hold flusher while queuing all 3
+            // lanes, release, and wait via `wait_durable`.
+            let flusher = db.durable_flusher();
+            {
+                let mut w = flusher.work.lock();
+                w.held = true;
+            }
+            flusher.kick_if_sleeping();
+            {
+                let mut w = flusher.work.lock();
+                while !w.parked && !w.stop {
+                    flusher.done_cv.wait(&mut w);
+                }
+            }
+            let mut hit_r2 = [false; 3];
+            let mut max_r2 = 0u64;
+            for i in 0..24u8 {
+                let db_t = Arc::clone(&db);
+                let k = format!("r2-{i:02}").into_bytes();
+                let v = format!("v2-{i:02}").into_bytes();
+                let k_t = k.clone();
+                let v_t = v.clone();
+                let (ts, lane) = std::thread::spawn(move || {
+                    let mut d = Descender::new();
+                    let mut p = db_t.begin().unwrap();
+                    db_t.put(&mut d, &mut p, 0, &k_t, &v_t).unwrap();
+                    let (ts, lane, _) = db_t
+                        .commit_opt_with_routed_returning_scratch(
+                            p,
+                            &mut d,
+                            CommitDurability::GroupFlusher,
+                            None::<fn() -> Result<()>>,
+                        )
+                        .unwrap();
+                    (ts, lane)
+                })
+                .join()
+                .unwrap();
+                hit_r2[lane.index()] = true;
+                max_r2 = max_r2.max(ts);
+                expected.insert(k, v);
+                if hit_r2.iter().all(|&h| h) {
+                    break;
+                }
+            }
+            assert!(hit_r2.iter().all(|&h| h));
+            let before_r2: [u64; 4] = std::array::from_fn(|l| wave_disk.lane_syncs(l));
+            {
+                let mut w = flusher.work.lock();
+                w.held = false;
+                flusher.work_cv.notify_all();
+            }
+            db.wait_durable(max_r2).unwrap();
+            assert_eq!(
+                wave_disk.lane_syncs(0) - before_r2[0],
+                1,
+                "DurableFlusher round must execute exactly 1 barrier on lane 0 (not 2)"
+            );
+            assert_eq!(wave_disk.lane_syncs(1) - before_r2[1], 1);
+            assert_eq!(wave_disk.lane_syncs(2) - before_r2[2], 1);
+            assert_eq!(wave_disk.lane_syncs(3) - before_r2[3], 0);
+
+            wave_disk.inner.power_cut().unwrap();
+            std::mem::forget(db);
+        }
+
+        let reopened = Database::open(disk, 2_000, 1, cmp).unwrap();
+        assert_eq!(rows(&reopened), expected);
+    }
+
+    /// Do: commit an acknowledged baseline row, then buffer a 2-lane parallel epoch hitting lanes
+    /// 0 and 1, force lane 0 (carrying `Op::EpochSeal`) to finish syncing FIRST while lane 1 fails
+    /// with `CompletionError::IOError`, cut power, and reopen (`T-T1.3.1`).
+    /// Expect: `flush_durable_through` fails with typed `CompletionError`, `durable_published()`
+    /// and `durable()` never advance past the baseline commit, the raw disk genuinely holds lane
+    /// 0's orphan seal (non-vacuity), and reopen recovers the exact baseline row with zero orphan
+    /// epoch rows admitted.
+    #[test]
+    fn w4_b1a_database_seal_before_data_power_cut_never_advances_durable_published_and_reopens_clean(
+    ) {
+        let wave_disk = Arc::new(DbSealWaveDisk::new(163, 2));
+        let disk: Arc<dyn Disk> = wave_disk.clone();
+        let base_ts;
+        {
+            let db = Arc::new(Database::open(disk.clone(), 2_000, 1, cmp).unwrap());
+            let mut d = Descender::new();
+            let mut base = db.begin().unwrap();
+            db.put(&mut d, &mut base, 0, b"base", b"acked").unwrap();
+            base_ts = db.commit(base, &mut d, LaneId::zero(), true).unwrap();
+            assert_eq!(db.durable_published(), base_ts);
+
+            let mut saw = [false; 2];
+            let mut max_ts = base_ts;
+            for i in 0..8u8 {
+                let db_t = Arc::clone(&db);
+                let (ts, lane) = std::thread::spawn(move || {
+                    let mut d = Descender::new();
+                    let k = format!("wave1-{i:02}").into_bytes();
+                    let mut p = db_t.begin().unwrap();
+                    db_t.put(&mut d, &mut p, 0, &k, b"unacked").unwrap();
+                    let (ts, lane, _) = db_t
+                        .commit_opt_with_routed_returning_scratch(
+                            p,
+                            &mut d,
+                            CommitDurability::GroupFlusher,
+                            None::<fn() -> Result<()>>,
+                        )
+                        .unwrap();
+                    (ts, lane)
+                })
+                .join()
+                .unwrap();
+                saw[lane.index()] = true;
+                max_ts = max_ts.max(ts);
+                if saw[0] && saw[1] {
+                    break;
+                }
+            }
+            assert!(
+                saw[0] && saw[1],
+                "non-vacuity: wave 1 must dirty both lanes"
+            );
+
+            wave_disk.arm_fail_lane_after_lane0(1);
+            let res = db.flush_durable_through(max_ts);
+            assert!(
+                matches!(res, Err(LimboError::CompletionError(_))),
+                "failed lane 1 must surface typed CompletionError, got {res:?}"
+            );
+            assert_eq!(
+                db.durable_published(),
+                base_ts,
+                "durable_published must never advance past a failed multi-lane seal wave"
+            );
+            assert_eq!(db.durable(), base_ts);
+            assert!(db.v.clock.has_reserved_seal());
+
+            // Non-vacuity: verify lane 0 genuinely persisted an orphan `Op::EpochSeal` past base_ts.
+            let found = redo::read(&*disk).unwrap();
+            let lane0_has_orphan_seal = found.iter().filter(|f| f.lane == 0).any(|f| !f.is_empty());
+            assert!(lane0_has_orphan_seal);
+            let l0_len =
+                usize::try_from(disk.len(File::Redo { lane: 0, turn: 0 }).unwrap()).unwrap();
+            let mut l0_buf = vec![0u8; l0_len];
+            disk.read_at(File::Redo { lane: 0, turn: 0 }, 0, &mut l0_buf)
+                .unwrap();
+            let (l0_recs, _) = redo::decode_all(&l0_buf).unwrap();
+            assert!(
+                l0_recs.iter().any(|r| {
+                    r.ts > base_ts
+                        && r.ops
+                            .iter()
+                            .any(|op| matches!(op, redo::Op::EpochSeal { .. }))
+                }),
+                "non-vacuity: lane 0 must hold orphan Op::EpochSeal on disk before power cut"
+            );
+
+            wave_disk.disarm();
+            wave_disk.inner.power_cut().unwrap();
+            std::mem::forget(db);
+        }
+
+        let reopened = Database::open(disk, 2_000, 1, cmp).unwrap();
+        let got = rows(&reopened);
+        let mut want = BTreeMap::new();
+        want.insert(b"base".to_vec(), b"acked".to_vec());
+        assert_eq!(
+            got, want,
+            "reopen must reject orphan lane-0 seal and recover exact prior durable prefix"
+        );
+    }
+
+    /// Do: run 120 deterministic seeds (`0..120`), each with `2..=4` redo lanes, 3 concurrent
+    /// writer threads issuing `CommitDurability::GroupFlusher` parallel commits (`Op::EpochSeal`
+    /// single-round multi-lane flushes), interleaved live and refused checkpoints (`ParityHalves`
+    /// split turns), and mid-workload `Simulated::crash_after` + `Simulated::power_cut()` crashes,
+    /// then reopen and verify exact causal prefix recovery (`T-T1.3.1`).
+    /// Expect: 0 lost acknowledged commits, 0 partial/bridged epoch holes, 100% exact prefix
+    /// recovery across all 120 seeds, with non-vacuity counters proving multi-lane seals,
+    /// `ParityHalves` split checkpoints, and truncated unacknowledged tails were all exercised.
+    #[test]
+    fn w4_b1a_120_seed_multilane_epoch_seal_and_parity_halves_power_cut_proof() {
+        struct SeedRng(u64);
+        impl SeedRng {
+            fn new(seed: u64) -> Self {
+                Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+            }
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 >> 12;
+                self.0 ^= self.0 << 25;
+                self.0 ^= self.0 >> 27;
+                self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n.max(1)
+            }
+        }
+
+        const SEEDS: u64 = 120;
+        let total_recoveries = AtomicU64::new(0);
+        let total_acked_checked = AtomicU64::new(0);
+        let multi_lane_waves = AtomicU64::new(0);
+        let split_checkpoints = AtomicU64::new(0);
+        let short_prefixes = AtomicU64::new(0);
+
+        type CommittedMap = BTreeMap<Ts, (Vec<u8>, Vec<u8>)>;
+        let run_workload = |seed: u64,
+                            disk: &Arc<Simulated>,
+                            crash_at: Option<u64>,
+                            multi_lane_waves: &AtomicU64,
+                            split_checkpoints: &AtomicU64|
+         -> (CommittedMap, Ts) {
+            let mut rng = SeedRng::new(seed ^ 0xb1a0_5eed);
+            let db = Arc::new(Database::open(disk.clone(), 512, 1, cmp).unwrap());
+            if let Some(at) = crash_at {
+                disk.crash_after(at);
+            }
+            let committed = Arc::new(Mutex::new(CommittedMap::new()));
+            let mut acked_ts: Ts = 0;
+            let waves = 3 + rng.below(3);
+            for wave in 0..waves {
+                let writers = 3usize;
+                let ops_per_writer = 2 + usize::try_from(rng.below(3)).unwrap();
+                let barrier = Arc::new(std::sync::Barrier::new(writers));
+                let lane_mask = Arc::new(AtomicU64::new(0));
+                let wave_max_ts = Arc::new(AtomicU64::new(0));
+                let wave_failed = Arc::new(AtomicBool::new(false));
+                std::thread::scope(|s| {
+                    for w in 0..writers {
+                        let db = Arc::clone(&db);
+                        let barrier = Arc::clone(&barrier);
+                        let committed = Arc::clone(&committed);
+                        let lane_mask = Arc::clone(&lane_mask);
+                        let wave_max_ts = Arc::clone(&wave_max_ts);
+                        let wave_failed = Arc::clone(&wave_failed);
+                        s.spawn(move || {
+                            let mut d = Descender::new();
+                            barrier.wait();
+                            for step in 0..ops_per_writer {
+                                let k = vec![
+                                    u8::try_from(wave).unwrap(),
+                                    u8::try_from(w).unwrap(),
+                                    u8::try_from(step).unwrap(),
+                                ];
+                                let v = vec![
+                                    u8::try_from((seed + wave * 7 + step as u64) & 0xff)
+                                        .unwrap();
+                                    16 + (w * 9 + step * 5)
+                                ];
+                                let Ok(mut p) = db.begin() else {
+                                    wave_failed.store(true, Ordering::Release);
+                                    return;
+                                };
+                                if db.put(&mut d, &mut p, 0, &k, &v).is_err() {
+                                    wave_failed.store(true, Ordering::Release);
+                                    return;
+                                }
+                                match db.commit_opt_with_routed_returning_scratch(
+                                    p,
+                                    &mut d,
+                                    CommitDurability::GroupFlusher,
+                                    None::<fn() -> Result<()>>,
+                                ) {
+                                    Ok((ts, lane, _)) => {
+                                        lane_mask.fetch_or(1u64 << lane.index(), Ordering::AcqRel);
+                                        wave_max_ts.fetch_max(ts, Ordering::AcqRel);
+                                        committed.lock().insert(ts, (k, v));
+                                    }
+                                    Err(_) => {
+                                        wave_failed.store(true, Ordering::Release);
+                                        return;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+                if lane_mask.load(Ordering::Acquire).count_ones() >= 2 {
+                    multi_lane_waves.fetch_add(1, Ordering::Relaxed);
+                }
+                if wave_failed.load(Ordering::Acquire) {
+                    break;
+                }
+                // Interleave a live or refused checkpoint INSIDE the open parallel epoch to
+                // exercise `ParityHalves` (`below`/`above` split turns) before sealing.
+                let ckpt_roll = rng.below(3);
+                if ckpt_roll == 0 {
+                    db.v.pool.refuse_next_copy();
+                    let _ = db.checkpoint();
+                    split_checkpoints.fetch_add(1, Ordering::Relaxed);
+                } else if ckpt_roll == 1 {
+                    if db.checkpoint().is_err() {
+                        break;
+                    }
+                    split_checkpoints.fetch_add(1, Ordering::Relaxed);
+                }
+                // Flush the multi-lane epoch via either `wait_durable` (DurableFlusher) or
+                // `flush_durable_through` (direct single-round sealed flush).
+                let target = wave_max_ts.load(Ordering::Acquire);
+                let sync_res = if rng.below(2) == 0 {
+                    db.wait_durable(target)
+                } else {
+                    db.flush_durable_through(target).map(|_| ())
+                };
+                match sync_res {
+                    Ok(()) => {
+                        acked_ts = acked_ts.max(db.durable_published()).max(target);
+                    }
+                    Err(_) => break,
+                }
+            }
+            let all = std::mem::take(&mut *committed.lock());
+            drop(db);
+            (all, acked_ts)
+        };
+
+        let next_seed = AtomicU64::new(0);
+        let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .min(8);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| loop {
+                    let seed = next_seed.fetch_add(1, Ordering::Relaxed);
+                    if seed >= SEEDS {
+                        return;
+                    }
+                    let mut rng = SeedRng::new(seed);
+                    let lanes = 2 + usize::try_from(rng.below(3)).unwrap();
+                    let dry = Arc::new(Simulated::new(seed + 1, lanes).unwrap());
+                    let (_, _) = run_workload(
+                        seed,
+                        &dry,
+                        None,
+                        &multi_lane_waves,
+                        &split_checkpoints,
+                    );
+                    let ops = dry.operations().max(1);
+                    // Probe 3 deterministic mid-flight crash points per seed across all 120 seeds
+                    // (360 power-cut recoveries total).
+                    for probe in 0..3u64 {
+                        let at = 1 + rng.below(ops);
+                        let disk = Arc::new(
+                            Simulated::new(
+                                seed.wrapping_mul(17)
+                                    .wrapping_add(probe.wrapping_mul(131))
+                                    .wrapping_add(at),
+                                lanes,
+                            )
+                            .unwrap(),
+                        );
+                        let (committed, acked_ts) = run_workload(
+                            seed,
+                            &disk,
+                            Some(at),
+                            &multi_lane_waves,
+                            &split_checkpoints,
+                        );
+                        if let Err(e) = disk.power_cut() {
+                            failures
+                                .lock()
+                                .push(format!("seed {seed} at {at}: power_cut failed: {e}"));
+                            return;
+                        }
+                        let reopened = match Database::open(disk, 512, 1, cmp) {
+                            Ok(db) => db,
+                            Err(e) => {
+                                failures.lock().push(format!(
+                                    "seed {seed} at {at} ({lanes} lanes): reopen failed: {e}"
+                                ));
+                                return;
+                            }
+                        };
+                        let got = rows(&reopened);
+                        let mut max_recovered_ts: Ts = 0;
+                        let mut present_ts = Vec::new();
+                        for (&ts, (k, v)) in &committed {
+                            match got.get(k) {
+                                Some(got_v) if got_v == v => {
+                                    max_recovered_ts = max_recovered_ts.max(ts);
+                                    present_ts.push(ts);
+                                }
+                                Some(got_v) => {
+                                    failures.lock().push(format!(
+                                        "seed {seed} at {at}: corrupted value for ts {ts}: got {got_v:?} != {v:?}"
+                                    ));
+                                    return;
+                                }
+                                None => {}
+                            }
+                        }
+                        // Exact prefix invariant: zero unknown keys, zero holes below
+                        // `max_recovered_ts`, and every acknowledged commit (`ts <= acked_ts`)
+                        // present.
+                        if got.len() != present_ts.len() {
+                            failures.lock().push(format!(
+                                "seed {seed} at {at}: recovered {} keys, expected {}",
+                                got.len(),
+                                present_ts.len()
+                            ));
+                            return;
+                        }
+                        let expected_prefix: Vec<Ts> = committed
+                            .keys()
+                            .copied()
+                            .filter(|&ts| ts <= max_recovered_ts)
+                            .collect();
+                        if present_ts != expected_prefix {
+                            failures.lock().push(format!(
+                                "seed {seed} at {at} ({lanes} lanes): bridged hole! present={present_ts:?} expected_prefix={expected_prefix:?}"
+                            ));
+                            return;
+                        }
+                        let acked_count =
+                            committed.keys().filter(|&&ts| ts <= acked_ts).count();
+                        if present_ts.len() < acked_count {
+                            failures.lock().push(format!(
+                                "seed {seed} at {at} ({lanes} lanes): lost acknowledged commits: recovered={} < acked={acked_count} (acked_ts={acked_ts}, max_recovered_ts={max_recovered_ts})",
+                                present_ts.len()
+                            ));
+                            return;
+                        }
+                        total_recoveries.fetch_add(1, Ordering::Relaxed);
+                        total_acked_checked.fetch_add(
+                            u64::try_from(acked_count).unwrap_or(0),
+                            Ordering::Relaxed,
+                        );
+                        if present_ts.len() < committed.len() {
+                            short_prefixes.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+
+        let fails = failures.into_inner();
+        assert!(
+            fails.is_empty(),
+            "{} crash-proof failures; first: {}",
+            fails.len(),
+            fails[0]
+        );
+        assert_eq!(total_recoveries.load(Ordering::Relaxed), SEEDS * 3);
+        assert!(
+            multi_lane_waves.load(Ordering::Relaxed) > 0,
+            "non-vacuity: multi-lane epochs must run"
+        );
+        assert!(
+            split_checkpoints.load(Ordering::Relaxed) > 0,
+            "non-vacuity: ParityHalves split checkpoints must run"
+        );
+        assert!(
+            short_prefixes.load(Ordering::Relaxed) > 0,
+            "non-vacuity: power cuts must drop unacknowledged tail epochs"
+        );
+        assert!(
+            total_acked_checked.load(Ordering::Relaxed) > 0,
+            "non-vacuity: acknowledged commits must be verified"
+        );
     }
 }
