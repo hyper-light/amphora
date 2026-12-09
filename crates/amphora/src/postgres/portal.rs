@@ -5500,9 +5500,11 @@ impl Executor {
     /// inside ONE direct engine transaction (`begin_deferred_txn` -> zero-redundant-parse steps ->
     /// `commit_txn`) with ONE durability fence at `COMMIT` (`docs/design/postgres.md` §15).
     ///
-    /// Refreshes the statement snapshot (`take_snapshot`) and schema generation
-    /// (`schema_generation_now`) before every inner step under `READ COMMITTED`, hoisting them
-    /// across inner steps only under `REPEATABLE READ` / `SERIALIZABLE`.
+    /// Refreshes the statement snapshot (`take_snapshot`) before every inner step under
+    /// `READ COMMITTED` (pinning it at step 0 under `REPEATABLE READ` / `SERIALIZABLE`), and
+    /// refreshes schema generation (`schema_generation_now`) before every inner step so concurrent
+    /// DDL after a table-less step 0 (e.g. `SELECT 1`) revalidates cached analyses while staying a
+    /// lock-free early return once an engine transaction is open.
     ///
     /// Strictly `pgbench.c:3918`-safe: looks ahead ONLY across complete frames already present in
     /// `unit.pipeline.rest` and returns `Ok(None)` immediately whenever `COMMIT` is not already
@@ -5632,9 +5634,11 @@ impl Executor {
         pipeline.extra_consumed.set(begin_end);
 
         // 2. Execute each inner buffered statement inside the same explicit engine transaction.
-        // Under READ COMMITTED, renew the statement snapshot and revalidate schema generation
-        // before every inner step; under REPEATABLE READ / SERIALIZABLE, pin them at step 0.
-        let mut step_schema_gen = 0u64;
+        // Under READ COMMITTED, renew the statement snapshot before every inner step; under
+        // REPEATABLE READ / SERIALIZABLE, pin the snapshot at step 0. Refresh schema generation
+        // before every inner step so table-less step 0s (e.g. `SELECT 1`) still observe concurrent
+        // DDL before step 1 opens a snapshot (`maybe_update_schema` is a lock-free early return
+        // once an engine transaction is open).
         for idx in 0..step_count {
             let step = {
                 let steps = self.txn_plan_scratch.try_borrow().map_err(|_| {
@@ -5665,19 +5669,19 @@ impl Executor {
                     return self.finish_extended_unit(Err(err), out).map(Some);
                 }
             };
-            if idx == 0 || self.level == Level::ReadCommitted {
-                if let Err(err) = self.take_snapshot() {
+            if (idx == 0 || self.level == Level::ReadCommitted)
+                && let Err(err) = self.take_snapshot()
+            {
+                pipeline.extra_consumed.set(step.exec_end);
+                return self.finish_extended_unit(Err(err), out).map(Some);
+            }
+            let step_schema_gen = match self.schema_generation_now() {
+                Ok(schema_gen) => schema_gen,
+                Err(err) => {
                     pipeline.extra_consumed.set(step.exec_end);
                     return self.finish_extended_unit(Err(err), out).map(Some);
                 }
-                step_schema_gen = match self.schema_generation_now() {
-                    Ok(schema_gen) => schema_gen,
-                    Err(err) => {
-                        pipeline.extra_consumed.set(step.exec_end);
-                        return self.finish_extended_unit(Err(err), out).map(Some);
-                    }
-                };
-            }
+            };
             match prepared.paired_kind() {
                 Some(PairedKind::Select(id)) => {
                     match self.run_txn_plan_select(&prepared, id, step_unit, step_schema_gen, out) {
@@ -5769,7 +5773,7 @@ impl Executor {
     }
 
     /// Runs one buffered `SELECT` step inside a fused explicit `TxnPlan` at `schema_gen`
-    /// (refreshed per step under `READ COMMITTED`), avoiding intermediate portal allocation
+    /// (refreshed before every inner step), avoiding intermediate portal allocation
     /// because the immediately following buffered step overwrites or closes `""`.
     fn run_txn_plan_select(
         &mut self,
@@ -5912,7 +5916,7 @@ impl Executor {
     }
 
     /// Runs one buffered DML step inside a fused explicit `TxnPlan` at `schema_gen` (refreshed
-    /// per step under `READ COMMITTED`), preserving exact statement savepoints, `RowTaken`/EPQ
+    /// before every inner step), preserving exact statement savepoints, `RowTaken`/EPQ
     /// retries, row-lock `Stop::Wait` suspension, and `25P02` error rollbacks without per-step
     /// `Portal` churn.
     fn run_txn_plan_dml(

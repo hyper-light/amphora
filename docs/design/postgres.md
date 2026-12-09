@@ -1602,10 +1602,13 @@ exact same path):
    (`begin_deferred_txn` -> per-step zero-parse `WireTemplate` / `DirectPlan` execution without
    per-step `Portal` churn -> `commit_txn`) with ONE durability fence at `COMMIT`:
    - Under `READ COMMITTED`, refreshes the statement snapshot (`take_snapshot` / `renew_snapshot`)
-     and schema generation (`schema_generation_now`) before every inner step so concurrent commits
-     and concurrent DDL (`DROP TABLE` / `ALTER TABLE`) landing before step `i` are observed and
-     revalidate cached plans identically to serial execution; snapshot and schema generation are
-     hoisted across inner steps only under `REPEATABLE READ` and `SERIALIZABLE`.
+     before every inner step so concurrent commits landing before step `i` are observed identically
+     to serial execution, hoisting `take_snapshot` to step 0 only under `REPEATABLE READ` and
+     `SERIALIZABLE`. Refreshes `schema_generation_now()` unconditionally before every inner step
+     (a lock-free `has_no_open_transaction_state()` early return once an engine transaction is
+     open) so concurrent DDL (`DROP TABLE` / `ALTER TABLE`) landing after a table-less step 0 such
+     as `SELECT 1` revalidates cached analyses and returns PG 19 `42P01` rather than stale-plan
+     `XX000`.
    - Preserves `CURRENT_TIMESTAMP` (`ParamBinding::CurrentTimestamp` / `CurrentTimestampLocal`),
      exact `BindComplete` / `RowDescription` / `NoData` / `DataRow` / `CommandComplete` /
      `ReadyForQuery` wire sequences, statement savepoints (`open_statement` / `close_statement`)
@@ -1633,8 +1636,10 @@ exact same path):
 
 **Evidence.** `tests/postgres_wire_1000x.rs`:
 `w4_b2b_pipelined_point_select_amac_batch_parity_linearizability_and_budget`,
-`w4_b2b_tpcb_txn_plan_fusion_concurrency_abort_25p02_and_crash_reopen`, and
-`w4_b2b_where_pk_any_array_amac_batch_semantics_and_oracle_parity`.
+`w4_b2b_tpcb_txn_plan_fusion_concurrency_abort_25p02_and_crash_reopen`,
+`w4_b2b_where_pk_any_array_amac_batch_semantics_and_oracle_parity`,
+`w4_b2b_r2_rc_txnplan_ddl_hostile_any_and_scratch_budget`, and
+`w4_b2b_r2_rr_serializable_txnplan_tableless_step0_ddl_and_catalog_sync`.
 
 **What would falsify it.** A non-pipelined `BEGIN` stalling for a future RTT; an AMAC read batch
 reading stale data across RTTs after a concurrent commit or leaking an undurable snapshot ahead of

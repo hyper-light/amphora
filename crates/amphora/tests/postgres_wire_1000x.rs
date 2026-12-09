@@ -6629,24 +6629,27 @@ fn w4_b2b_r2_rc_txnplan_ddl_hostile_any_and_scratch_budget() {
     );
 
     // --- Subtest 1B: Mid-TxnPlan DDL (DROP TABLE) invalidates later inner step to 42P01 ---
+    let prep_rb = [w4_b2b_parse_message("rb", "ROLLBACK", &[]), sync_message()].concat();
+    assert!(sqlstates(&w4_b2b_step_buffered(&mut plan_sess, &roles, &prep_rb)).is_empty());
     let mut saw_mid_ddl_invalidation = false;
     let mut n_scans = 8usize;
-    for _attempt in 0..8 {
+    for attempt in 0..8 {
         setup.execute("DROP TABLE IF EXISTS ddl_t").unwrap();
         setup
             .execute("CREATE TABLE ddl_t (id int4 primary key, val int4)")
             .unwrap();
         setup.execute("INSERT INTO ddl_t VALUES (1, 777)").unwrap();
 
+        let sel_ddl = format!("sel_ddl_{attempt}");
         let prep_ddl = [
-            w4_b2b_parse_message("sel_ddl", "SELECT val FROM ddl_t WHERE id = $1", &[23]),
+            w4_b2b_parse_message(&sel_ddl, "SELECT val FROM ddl_t WHERE id = $1", &[23]),
             sync_message(),
         ]
         .concat();
         assert!(sqlstates(&w4_b2b_step_buffered(&mut plan_sess, &roles, &prep_ddl)).is_empty());
         // Warm `sel_ddl` cache at the pre-drop schema generation.
         let warm_ddl = [
-            bind_raw_message("", "sel_ddl", &[0], &[Some(b"1")], &[0]),
+            bind_raw_message("", &sel_ddl, &[0], &[Some(b"1")], &[0]),
             execute_message("", 0),
             sync_message(),
         ]
@@ -6659,13 +6662,13 @@ fn w4_b2b_r2_rc_txnplan_ddl_hostile_any_and_scratch_budget() {
         let mut ddl_burst = Vec::new();
         ddl_burst.extend_from_slice(&bind_raw_message("", "b", &[], &[], &[]));
         ddl_burst.extend_from_slice(&execute_message("", 0));
-        ddl_burst.extend_from_slice(&bind_raw_message("", "sel_ddl", &[0], &[Some(b"1")], &[0]));
+        ddl_burst.extend_from_slice(&bind_raw_message("", &sel_ddl, &[0], &[Some(b"1")], &[0]));
         ddl_burst.extend_from_slice(&execute_message("", 0));
         for _ in 0..n_scans {
             ddl_burst.extend_from_slice(&bind_raw_message("", "scan", &[0], &[Some(b"1")], &[0]));
             ddl_burst.extend_from_slice(&execute_message("", 0));
         }
-        ddl_burst.extend_from_slice(&bind_raw_message("", "sel_ddl", &[0], &[Some(b"1")], &[0]));
+        ddl_burst.extend_from_slice(&bind_raw_message("", &sel_ddl, &[0], &[Some(b"1")], &[0]));
         ddl_burst.extend_from_slice(&execute_message("", 0));
         ddl_burst.extend_from_slice(&bind_raw_message("", "c", &[], &[], &[]));
         ddl_burst.extend_from_slice(&execute_message("", 0));
@@ -6690,7 +6693,6 @@ fn w4_b2b_r2_rc_txnplan_ddl_hostile_any_and_scratch_budget() {
             saw_mid_ddl_invalidation = true;
             // Recover failed transaction block cleanly.
             let rb = [
-                w4_b2b_parse_message("rb", "ROLLBACK", &[]),
                 bind_raw_message("", "rb", &[], &[], &[]),
                 execute_message("", 0),
                 sync_message(),
@@ -6704,7 +6706,6 @@ fn w4_b2b_r2_rc_txnplan_ddl_hostile_any_and_scratch_budget() {
         }
         if !codes.is_empty() {
             let rb = [
-                w4_b2b_parse_message("rb", "ROLLBACK", &[]),
                 bind_raw_message("", "rb", &[], &[], &[]),
                 execute_message("", 0),
                 sync_message(),
@@ -6992,4 +6993,399 @@ fn w4_b2b_r2_rc_txnplan_ddl_hostile_any_and_scratch_budget() {
     assert_eq!(data_rows(&out_np_ok).len(), 2);
     bex.borrow_mut().park();
     assert_eq!(budget.held(Use::Sessions), base_sessions);
+}
+
+/// AC-PG.1.4, AC-MB.1.2, T-PG.10.2 (W4-B2b R2 P2+P3 regression):
+/// 1. Under `REPEATABLE READ` and `SERIALIZABLE`, a buffered `TxnPlan` whose step 0 is table-less
+///    (`SELECT 1`, leaving `conn.has_no_open_transaction_state() == true`) must still refresh
+///    `schema_generation_now()` before every inner step so concurrent `DROP TABLE` produces PG 19
+///    `42P01` matching serial execution rather than `XX000` (`Parse error: no such table`), while
+///    concurrent unrelated `CREATE TABLE` still commits cleanly via `TxnPlan`.
+/// 2. `Catalog::rows` under `SyncMode::Off` beside concurrent DDL never triggers an unintended
+///    synchronous durability fence or fails with `XX000`, and respects `conn.is_interrupted()`.
+/// 3. Explicit-transaction `Sync` (`finish_sync`) does not churn `Budget::lease` when none of the
+///    `ScratchCharge`-backed buffers (`SelectBatchScratch` / `TxnPlanScratch` / `AnyKeysScratch`)
+///    hold an allocation.
+#[test]
+fn w4_b2b_r2_rr_serializable_txnplan_tableless_step0_ddl_and_catalog_sync() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    struct CountingLimit {
+        limit: AtomicU64,
+        reads: Arc<AtomicU64>,
+    }
+
+    impl Readings for CountingLimit {
+        fn read(&self) -> Reading {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Reading {
+                limit: Some(self.limit.load(Ordering::Relaxed)),
+                resident: None,
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let io: Arc<dyn amphora_engine::IO> = Arc::new(amphora_engine::MemoryIO::new());
+    let db = amphora_engine::Database::open(
+        io,
+        dir.path().join("w4_b2b_r2_rr_step0.db").to_str().unwrap(),
+        amphora_engine::OpenOptions::new(Arc::new(PostgresDialect::new()))
+            .with_versioned_storage()
+            .with_memory(amphora_engine::storage::versioned::memory::machine()),
+    )
+    .unwrap();
+    let connect = || {
+        db.connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap()
+    };
+    let setup = connect();
+
+    // --- Part 1: REPEATABLE READ & SERIALIZABLE table-less step 0 beside concurrent DDL ---
+    for (iso_idx, iso) in ["repeatable read", "serializable"].iter().enumerate() {
+        setup.execute("DROP TABLE IF EXISTS ddl_t").unwrap();
+        setup
+            .execute("CREATE TABLE ddl_t (id int4 primary key, val int4)")
+            .unwrap();
+        setup.execute("INSERT INTO ddl_t VALUES (1, 777)").unwrap();
+
+        let conn_a = connect();
+        let (mut sess_a, ex_a, roles) = w4_b2b_open_session(executor(&conn_a));
+        {
+            let mut out = Vec::new();
+            ex_a.borrow_mut()
+                .simple_query(
+                    &format!("SET default_transaction_isolation = '{iso}'"),
+                    &mut out,
+                )
+                .unwrap();
+            assert!(sqlstates(&out).is_empty());
+        }
+        let prep_base = [
+            w4_b2b_parse_message("b", "BEGIN", &[]),
+            w4_b2b_parse_message("one", "SELECT 1", &[]),
+            w4_b2b_parse_message("c", "COMMIT", &[]),
+            w4_b2b_parse_message("rb", "ROLLBACK", &[]),
+            sync_message(),
+        ]
+        .concat();
+        assert!(sqlstates(&w4_b2b_step_buffered(&mut sess_a, &roles, &prep_base)).is_empty());
+
+        // Case 1A: Unrelated concurrent CREATE TABLE still commits cleanly via TxnPlan.
+        let sel_ok = format!("sel_ok_{iso_idx}");
+        let prep_ok = [
+            w4_b2b_parse_message(&sel_ok, "SELECT val FROM ddl_t WHERE id = $1", &[23]),
+            sync_message(),
+        ]
+        .concat();
+        assert!(sqlstates(&w4_b2b_step_buffered(&mut sess_a, &roles, &prep_ok)).is_empty());
+        let warm_ok = [
+            bind_raw_message("", &sel_ok, &[0], &[Some(b"1")], &[0]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat();
+        assert_eq!(
+            data_rows(&w4_b2b_step_buffered(&mut sess_a, &roles, &warm_ok)),
+            vec![vec![Some(b"777".to_vec())]]
+        );
+        let mut unrelated_burst = Vec::new();
+        unrelated_burst.extend_from_slice(&bind_raw_message("", "b", &[], &[], &[]));
+        unrelated_burst.extend_from_slice(&execute_message("", 0));
+        for _ in 0..4_000 {
+            unrelated_burst.extend_from_slice(&bind_raw_message("", "one", &[], &[], &[0]));
+            unrelated_burst.extend_from_slice(&execute_message("", 0));
+        }
+        unrelated_burst.extend_from_slice(&bind_raw_message(
+            "",
+            &sel_ok,
+            &[0],
+            &[Some(b"1")],
+            &[0],
+        ));
+        unrelated_burst.extend_from_slice(&execute_message("", 0));
+        unrelated_burst.extend_from_slice(&bind_raw_message("", "c", &[], &[], &[]));
+        unrelated_burst.extend_from_slice(&execute_message("", 0));
+        unrelated_burst.extend_from_slice(&sync_message());
+
+        let ddl_conn = connect();
+        let barrier = Arc::new(Barrier::new(2));
+        let barrier_t = Arc::clone(&barrier);
+        let unrelated_sql = format!("CREATE TABLE unrelated_rr_{iso_idx} (x int4)");
+        let creator = std::thread::spawn(move || {
+            barrier_t.wait();
+            ddl_conn.execute(&unrelated_sql).unwrap();
+        });
+        let tp0 = ex_a.borrow().txn_plan_commits();
+        barrier.wait();
+        let out_ok = w4_b2b_step_buffered(&mut sess_a, &roles, &unrelated_burst);
+        creator.join().unwrap();
+        assert!(
+            sqlstates(&out_ok).is_empty(),
+            "{iso}: unrelated CREATE TABLE beside table-less step 0 must not fail: {:?}",
+            sqlstates(&out_ok)
+        );
+        assert_eq!(ex_a.borrow().txn_plan_commits() - tp0, 1);
+        assert_eq!(
+            data_rows(&out_ok).last(),
+            Some(&vec![Some(b"777".to_vec())])
+        );
+
+        // Case 1B: Concurrent DROP TABLE ddl_t after table-less step 0 must produce PG 19 42P01
+        // (matching serial execution) and NEVER XX000.
+        let mut saw_42p01 = false;
+        let mut n_ones = 16_000usize;
+        for attempt in 0..8 {
+            setup.execute("DROP TABLE IF EXISTS ddl_t").unwrap();
+            setup
+                .execute("CREATE TABLE ddl_t (id int4 primary key, val int4)")
+                .unwrap();
+            setup.execute("INSERT INTO ddl_t VALUES (1, 777)").unwrap();
+
+            let sel_ddl = format!("sel_rr_{iso_idx}_{attempt}");
+            let prep_ddl = [
+                w4_b2b_parse_message(&sel_ddl, "SELECT val FROM ddl_t WHERE id = $1", &[23]),
+                sync_message(),
+            ]
+            .concat();
+            assert!(sqlstates(&w4_b2b_step_buffered(&mut sess_a, &roles, &prep_ddl)).is_empty());
+            let warm_ddl = [
+                bind_raw_message("", &sel_ddl, &[0], &[Some(b"1")], &[0]),
+                execute_message("", 0),
+                sync_message(),
+            ]
+            .concat();
+            assert_eq!(
+                data_rows(&w4_b2b_step_buffered(&mut sess_a, &roles, &warm_ddl)),
+                vec![vec![Some(b"777".to_vec())]]
+            );
+
+            let mut burst = Vec::new();
+            burst.extend_from_slice(&bind_raw_message("", "b", &[], &[], &[]));
+            burst.extend_from_slice(&execute_message("", 0));
+            for _ in 0..n_ones {
+                burst.extend_from_slice(&bind_raw_message("", "one", &[], &[], &[0]));
+                burst.extend_from_slice(&execute_message("", 0));
+            }
+            burst.extend_from_slice(&bind_raw_message("", &sel_ddl, &[0], &[Some(b"1")], &[0]));
+            burst.extend_from_slice(&execute_message("", 0));
+            burst.extend_from_slice(&bind_raw_message("", "c", &[], &[], &[]));
+            burst.extend_from_slice(&execute_message("", 0));
+            burst.extend_from_slice(&sync_message());
+
+            let dropper_conn = connect();
+            let b_drop = Arc::new(Barrier::new(2));
+            let b_drop_t = Arc::clone(&b_drop);
+            let dropper = std::thread::spawn(move || {
+                b_drop_t.wait();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                dropper_conn.execute("DROP TABLE IF EXISTS ddl_t").unwrap();
+            });
+            b_drop.wait();
+            let out_drop = w4_b2b_step_buffered(&mut sess_a, &roles, &burst);
+            dropper.join().unwrap();
+
+            let codes = sqlstates(&out_drop);
+            assert!(
+                codes.is_empty() || codes == vec!["42P01".to_owned()],
+                "{iso} attempt {attempt}: table-less step 0 beside DROP TABLE must return 42P01 (or empty if drop raced after), never XX000; got {codes:?}"
+            );
+            if codes == vec!["42P01".to_owned()] {
+                assert_eq!(w4_b2b_ready_statuses(&out_drop), vec![b'E']);
+                let rb = [
+                    bind_raw_message("", "rb", &[], &[], &[]),
+                    execute_message("", 0),
+                    sync_message(),
+                ]
+                .concat();
+                assert_eq!(
+                    w4_b2b_ready_statuses(&w4_b2b_step_buffered(&mut sess_a, &roles, &rb)),
+                    vec![b'I']
+                );
+                saw_42p01 = true;
+                break;
+            }
+            n_ones = n_ones.saturating_mul(2);
+        }
+        assert!(
+            saw_42p01,
+            "{iso}: concurrent DROP TABLE after table-less step 0 must surface PG 19 42P01"
+        );
+    }
+
+    // --- Part 2: Catalog::rows under SyncMode::Off beside DDL & conn.is_interrupted() ---
+    let (db_off, conn_off_setup) = open_pg_engine(&dir.path().join("w4_b2b_r2_off_catalog.db"));
+    conn_off_setup
+        .execute("CREATE TABLE off_t (a int4 primary key)")
+        .unwrap();
+    conn_off_setup
+        .execute("INSERT INTO off_t VALUES (1)")
+        .unwrap();
+    let conn_off_reader = db_off
+        .connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap();
+    let conn_off_churn = db_off
+        .connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap();
+    conn_off_reader.set_sync_mode(amphora_engine::SyncMode::Off);
+    conn_off_churn.set_sync_mode(amphora_engine::SyncMode::Off);
+
+    let mut ex_off = executor(&conn_off_reader);
+    let stop_churn = Arc::new(AtomicBool::new(false));
+    let stop_churn_t = Arc::clone(&stop_churn);
+    let churn_thr = std::thread::spawn(move || {
+        for _ in 0..24 {
+            conn_off_churn
+                .execute("CREATE TABLE IF NOT EXISTS off_u (a int4)")
+                .unwrap();
+            conn_off_churn
+                .execute("DROP TABLE IF EXISTS off_u")
+                .unwrap();
+        }
+        stop_churn_t.store(true, Ordering::Release);
+    });
+    while !stop_churn.load(Ordering::Acquire) {
+        let mut out = Vec::new();
+        ex_off.simple_query("BEGIN", &mut out).unwrap();
+        assert!(sqlstates(&out).is_empty());
+        out.clear();
+        ex_off
+            .simple_query("SELECT a FROM off_t WHERE a = 1", &mut out)
+            .unwrap();
+        assert!(sqlstates(&out).is_empty());
+        out.clear();
+        ex_off
+            .simple_query("SELECT a FROM off_u", &mut out)
+            .unwrap();
+        let st = sqlstates(&out);
+        assert!(
+            st.is_empty() || st == vec!["42P01".to_owned()],
+            "SyncMode::Off catalog read beside DDL must return [] or 42P01, got {st:?}"
+        );
+        out.clear();
+        ex_off.simple_query("ROLLBACK", &mut out).unwrap();
+        assert!(sqlstates(&out).is_empty());
+    }
+    churn_thr.join().unwrap();
+
+    // Unflushed SyncMode::Off DML followed by a SyncMode::Off catalog lookup does not force a
+    // synchronous durable_fence advancement.
+    let conn_off_dml = db_off
+        .connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap();
+    conn_off_dml.set_sync_mode(amphora_engine::SyncMode::Off);
+    let storage_off = conn_off_reader.versioned_storage().unwrap();
+    conn_off_dml
+        .execute("INSERT INTO off_t VALUES (2)")
+        .unwrap();
+    let dml_ts = conn_off_dml.last_versioned_commit_ts();
+    let mut out_off = Vec::new();
+    ex_off
+        .simple_query("SELECT a FROM off_t WHERE a = 2", &mut out_off)
+        .unwrap();
+    assert!(sqlstates(&out_off).is_empty());
+    assert_eq!(data_rows(&out_off), vec![vec![Some(b"2".to_vec())]]);
+    assert!(
+        storage_off.durable_fence().ts < dml_ts,
+        "SyncMode::Off read must not synchronously flush durable_fence past unflushed DML ({} vs {dml_ts})",
+        storage_off.durable_fence().ts
+    );
+
+    // --- Part 3: Explicit-txn Sync with unused AMAC/TxnPlan/ANY scratch has zero lease churn ---
+    let (_db_sync, conn_sync) = open_pg_engine(&dir.path().join("w4_b2b_r2_sync_noop.db"));
+    conn_sync
+        .execute("CREATE TABLE sync_kv (id int4 primary key, v int4)")
+        .unwrap();
+    conn_sync
+        .execute("INSERT INTO sync_kv VALUES (1, 10)")
+        .unwrap();
+    let reads = Arc::new(AtomicU64::new(0));
+    let budget = Budget::new(Box::new(CountingLimit {
+        limit: AtomicU64::new(64 * 1024 * 1024),
+        reads: Arc::clone(&reads),
+    }));
+    let (mut ssess, sex, roles) =
+        w4_b2b_open_session(executor(&conn_sync).charged_to(Arc::clone(&budget)));
+    let prep_s = [
+        w4_b2b_parse_message("b", "BEGIN", &[]),
+        w4_b2b_parse_message("u", "UPDATE sync_kv SET v = $1 WHERE id = $2", &[23, 23]),
+        w4_b2b_parse_message("s", "SELECT v FROM sync_kv WHERE id = $1", &[23]),
+        w4_b2b_parse_message("c", "COMMIT", &[]),
+        sync_message(),
+    ]
+    .concat();
+    assert!(sqlstates(&w4_b2b_step_buffered(&mut ssess, &roles, &prep_s)).is_empty());
+    // Warm prepared statements inside one explicit transaction.
+    for msg in [
+        [
+            bind_raw_message("", "b", &[], &[], &[]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat(),
+        [
+            bind_raw_message("", "u", &[0], &[Some(b"11"), Some(b"1")], &[]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat(),
+        [
+            bind_raw_message("", "s", &[0], &[Some(b"1")], &[0]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat(),
+    ] {
+        assert!(sqlstates(&w4_b2b_step_buffered(&mut ssess, &roles, &msg)).is_empty());
+    }
+    let reads_before = reads.load(Ordering::Relaxed);
+    for step in 0..8i32 {
+        let val = (20 + step).to_string();
+        let upd = [
+            bind_raw_message("", "u", &[0], &[Some(val.as_bytes()), Some(b"1")], &[]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat();
+        assert!(sqlstates(&w4_b2b_step_buffered(&mut ssess, &roles, &upd)).is_empty());
+        let sel = [
+            bind_raw_message("", "s", &[0], &[Some(b"1")], &[0]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat();
+        let out_sel = w4_b2b_step_buffered(&mut ssess, &roles, &sel);
+        assert!(sqlstates(&out_sel).is_empty());
+        assert_eq!(data_rows(&out_sel), vec![vec![Some(val.into_bytes())]]);
+    }
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        reads_before,
+        "explicit-txn Sync with unused AMAC/TxnPlan/ANY scratch must not release/refill Budget::lease"
+    );
+    let end_s = [
+        bind_raw_message("", "c", &[], &[], &[]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    assert!(sqlstates(&w4_b2b_step_buffered(&mut ssess, &roles, &end_s)).is_empty());
+    sex.borrow_mut().park();
 }

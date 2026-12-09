@@ -229,11 +229,18 @@ impl Drop for Kept {
     }
 }
 
+/// SQLite 3.54.1's `SQLITE_MAX_SCHEMA_RETRY` (`sqliteInt.h`, matching
+/// `crates/engine/statement.rs:finish_step`): bounds catalog re-reads under continuous DDL.
+const MAX_SCHEMA_RETRY: usize = 50;
+
 impl Catalog {
     fn rows(&self, sql: &str, binds: &[Value]) -> Option<Vec<Vec<Value>>> {
         let conn = self.conn.as_ref()?;
         let mut waited_fence = None;
-        loop {
+        for _ in 0..MAX_SCHEMA_RETRY {
+            if conn.is_interrupted() {
+                return None;
+            }
             self.reads.set(self.reads.get().saturating_add(1));
             let mut statement = conn.prepare(sql).ok()?;
             for (at, value) in binds.iter().enumerate() {
@@ -245,17 +252,18 @@ impl Catalog {
                 Ok(rows) => return Some(rows),
                 Err(LimboError::SchemaUpdated) => {
                     drop(statement);
+                    if conn.is_interrupted() {
+                        return None;
+                    }
                     let storage = conn.versioned_storage()?;
                     let published = storage.latest_published_fence();
                     if waited_fence == Some(published) {
                         return None;
                     }
                     waited_fence = Some(published);
-                    if storage.durable_fence() < published
-                        && storage.wait_durable_fence(published).is_err()
-                    {
-                        return None;
-                    }
+                    // Delegate snapshot and durability settlement to `conn.renew_snapshot()`,
+                    // which calls `Switch::settle_read_ts_on` and waits for durability only under
+                    // `SyncMode::Full` (never stalling `SyncMode::Off` or deferred async sessions).
                     if conn.renew_snapshot().is_err() {
                         return None;
                     }
@@ -263,6 +271,7 @@ impl Catalog {
                 Err(_) => return None,
             }
         }
+        None
     }
 
     /// The answers given of the connection's schema as it is now, emptied first when it has
@@ -1879,17 +1888,11 @@ impl Executor {
         })
     }
 
-    /// Shrinks every currently empty, unborrowed scratch buffer down to zero capacity before
-    /// releasing its persistent `ScratchCharge`. Returns `true` if any allocation was reclaimed.
+    /// Shrinks every currently empty, unborrowed `ScratchCharge`-backed scratch buffer down to
+    /// zero capacity before releasing its persistent charge. Returns `true` iff any charged
+    /// allocation was reclaimed (zero-work no-op on steady-state paths whose scratch capacity is 0).
     pub(super) fn shrink_empty_scratch(&self) -> bool {
         let mut reclaimed = false;
-        if let Ok(mut scratch) = self.stored_scratch.try_borrow_mut()
-            && scratch.is_empty()
-            && scratch.capacity() > 0
-        {
-            scratch.shrink_to_fit();
-            reclaimed = true;
-        }
         if let Ok(mut scratch) = self.select_batch_scratch.try_borrow_mut()
             && scratch.is_empty()
             && scratch.has_allocation()
