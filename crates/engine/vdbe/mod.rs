@@ -2983,7 +2983,12 @@ pub(crate) fn writes_unsealed_single_key(insns: &[(Insn, usize)]) -> bool {
     for (offset, (insn, _)) in body.iter().enumerate() {
         let pc = offset.saturating_add(1);
         let forward = |off: BranchOffset| -> bool {
-            resolved_branch_pc(off).is_some_and(|dst| dst > pc && dst <= insns.len())
+            resolved_branch_pc(off).is_some_and(|dst| {
+                dst > pc
+                    && (dst < init_pc
+                        || dst == insns.len()
+                        || matches!(insns.get(dst), Some((Insn::Halt { .. }, _))))
+            })
         };
         match insn {
             Insn::OpenWrite { cursor_id, db, .. } => {

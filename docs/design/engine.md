@@ -1365,13 +1365,19 @@ the exact global invariants `env_min + central_neg_pool + sum(neg_quota) == floo
 `env_max - central_pos_pool - sum(pos_quota) == ceil` so no temporary bound or domain violation
 can ever occur. Hot registry lookups (`try_escrow_add`, `escrow_registered_at`,
 `escrow_column_for`, `refuse_escrowed_write`, `{tree,row}_has_active_escrow`) read an immutable
-`ArcSwap<ActiveEscrowLookup>` snapshot paired with a per-core `EscrowState::quiesce_gate`
-(`ShardedGate`), eliminating shared `RwLock::read()` cache-line writes across cores while
-`quiesce_one_escrow_key` and `retire_escrow_tree` drain in-flight callers via
-`quiesce_gate.write()` after publishing the updated lookup. Every claimed slot's shard array
-footprint (`escrow_shards_bytes()`) is charged to `Clock::budget` on registration and refunded
-immediately via `EscrowSlot::release_shards()` on quiesce or tree drop (idempotently, without
-affecting pre-quiesce / pre-drop `value_at` reads). The transaction holds each reservation as
+`ArcSwap<ActiveEscrowLookup>` snapshot sharing `Arc<[u8]>` keys and `Arc<ActiveEscrowEntry>`
+payloads with `EscrowState::keys` (zero deep key duplication, fallible `try_reserve`, atomic
+in-place `quiescing` flag) paired with a per-core `EscrowState::quiesce_gate` (`ShardedGate`),
+eliminating shared `RwLock::read()` cache-line writes across cores while `quiesce_one_escrow_key`
+and `retire_escrow_tree` drain in-flight callers via `quiesce_gate.write()`. `enable_escrow`
+charges the `EscrowTable` slot array, `quiesce_gate` shard slice, and `EscrowState` heap to
+`Clock::budget`; every claimed slot's shard array (`escrow_shards_bytes()`) and active lookup map
+bucket tables (`lookup_charged_bytes`) are charged on registration and refunded immediately via
+`EscrowSlot::release_shards()` (returning exact freed bytes) and `publish_active_lookup_shrinking`
+on quiesce, tree drop, or `EscrowState::drop` (without affecting pre-quiesce / pre-drop `value_at`
+reads). `contention_shard_count()` is cached once per process in a `OnceLock<usize>` using
+`checked_next_power_of_two` so budget charges and refunds remain invariant under dynamic CPU
+affinity or cgroup quota changes. The transaction holds each reservation as
 `(slot: EscrowSlotId(u32), shard: u32, delta: i64)` in `Txn::escrow`
 (`SmallVec<[EscrowEntry; 4]>`, still 16 bytes/entry = one 64-byte line) and logs one
 `Op::EscrowAdd { tree, key, col_idx, delta }` in its `RedoBuf`; `Savepoint::escrow_len` lets
@@ -1379,14 +1385,19 @@ affecting pre-quiesce / pre-drop `value_at` reads). The transaction holds each r
 dropped transaction give back all of theirs.
 
 **Bounded Bamboo predecessor settlement (`BambooCoordinator`).** When early write-lock retirement
-creates a commit-dependency graph (`retire_early`), each `Node` tracks its redo `commit_ts` and a
-monotonic transitive `max_dep_ts` watermark propagated iteratively across dependents
-(`record_committed`, `max_dep_ts`). Advancing the durable redo watermark
-(`advance_durable_watermark(durable_ts)`) settles the entire covered topological chain in one
-iterative Kahn wave (`settle_covered_wave`) and wakes all blocked `await_predecessors_durable`
-waiters simultaneously — eliminating serial multi-flush daisy-chains while still cascading
-predecessor aborts immediately (`notify_abort`). Independent commutative escrow deltas on the same
-hot row hold no predecessor edges against each other and never wait on each other's durability.
+creates a commit-dependency graph (`retire_early`), each `Node` tracks its positive redo
+`commit_ts` (recorded once via `record_committed`, refusing `0` and duplicates with
+`InvalidArgument`) and a monotonic transitive `max_dep_ts` watermark propagated iteratively across
+dependents (`record_committed`, `max_dep_ts`). Advancing the durable redo watermark
+(`advance_durable_watermark(durable_ts)`) transitions the entire covered topological chain to
+`Phase::Durable` and detaches dependents in one iterative Kahn wave (`settle_covered_wave`),
+waking all blocked `await_predecessors_durable` waiters simultaneously — eliminating serial
+multi-flush daisy-chains while retaining each settled `Phase::Durable` entry until its owner
+retires it uniformly via `mark_durable` (or bounded oldest-first FIFO reclamation if `register`
+reaches `capacity`, keeping `nodes.len() <= capacity` with zero spurious `NoSuchTransactionID` and
+zero slot leaks) and refusing `notify_abort` on already-durable transactions while cascading
+running-predecessor aborts immediately. Independent commutative escrow deltas on the same hot row hold no predecessor edges
+against each other and never wait on each other's durability.
 
 **Wire format.** `kind = 8`: `tree` (`u64`), `8`, `key_len` (`u32`) + `key`, `col_idx` (`u16` LE),
 `delta` (`i64` LE): `13 + key_len + 10` bytes (`redo::escrow_add_encoded_len`).

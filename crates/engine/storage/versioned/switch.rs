@@ -8966,16 +8966,19 @@ impl Switch {
         table_tree: u64,
         rowid: i64,
         delta: EscrowDelta,
+        allow_inline_renew: bool,
     ) -> Result<EscrowApplyOutcome> {
         let rowid8 = rowid_key(rowid);
-        if txn.tracks_reads() && (delta.where_min.is_some() || delta.where_max.is_some()) {
-            db.v.keep_point(txn, table_tree, &rowid8)?;
-        }
         match db
             .v
             .try_escrow_add(txn, table_tree, &rowid8, plan.target_col_idx, delta)
         {
-            Ok(super::version::EscrowAddOutcome::Applied) => Ok(EscrowApplyOutcome::Applied(1)),
+            Ok(super::version::EscrowAddOutcome::Applied) => {
+                if txn.tracks_reads() && (delta.where_min.is_some() || delta.where_max.is_some()) {
+                    db.v.keep_point(txn, table_tree, &rowid8)?;
+                }
+                Ok(EscrowApplyOutcome::Applied(1))
+            }
             Ok(super::version::EscrowAddOutcome::NotRegistered) => {
                 Ok(EscrowApplyOutcome::NotRegistered)
             }
@@ -8983,6 +8986,9 @@ impl Switch {
                 if txn.takes_unsealed_renewal()
                     && (db.v.clock.has_unsealed_epoch() || db.v.clock.published() > txn.start)
                 {
+                    if !allow_inline_renew {
+                        return Ok(EscrowApplyOutcome::NeedsRenewal);
+                    }
                     db.v.clock.renew(txn)?;
                 }
                 let Some(cur) =
@@ -9044,9 +9050,14 @@ impl Switch {
             target.table_tree,
             target.rowid,
             delta,
+            true,
         ) {
             Ok(EscrowApplyOutcome::Applied(changes)) => DeltaStepResult::Done(changes),
             Ok(EscrowApplyOutcome::NotRegistered) => DeltaStepResult::Fallback,
+            Ok(EscrowApplyOutcome::NeedsRenewal) => DeltaStepResult::Error {
+                err: LimboError::WriteWriteConflict,
+                rollback_whole_txn: true,
+            },
             Err(err) => DeltaStepResult::Error {
                 rollback_whole_txn: matches!(
                     err,
@@ -9110,6 +9121,7 @@ impl Switch {
                 return Ok(DirectWriteOutcome::Fallback);
             };
             let mut d = self.d.lock();
+            let mut renewed_for_reg = false;
             loop {
                 match Self::resolve_direct_write_target_on(db, &mut d, txn, plan.route, key) {
                     Err(err) => {
@@ -9139,22 +9151,60 @@ impl Switch {
                             db.v.escrow_registered_at(table_tree, &rowid8, plan.target_col_idx)
                         {
                             let can_renew = !in_txn || prep.is_read_committed;
-                            if txn.start < reg_at && can_renew && index_tree.is_some() {
-                                if let Err(err) = db.v.clock.renew(txn) {
-                                    break DeltaStepResult::Error {
-                                        err,
-                                        rollback_whole_txn: true,
-                                    };
-                                }
-                                continue;
-                            }
                             if let Some(idx_tree) = index_tree {
-                                if txn.tracks_reads() {
-                                    let key8 = rowid_key(key);
-                                    if let Err(err) = db.v.keep_point(txn, idx_tree, &key8) {
+                                if txn.start < reg_at {
+                                    if !can_renew || renewed_for_reg {
+                                        break DeltaStepResult::Error {
+                                            err: LimboError::WriteWriteConflict,
+                                            rollback_whole_txn: true,
+                                        };
+                                    }
+                                    renewed_for_reg = true;
+                                    if let Err(err) = db.v.clock.renew(txn) {
                                         break DeltaStepResult::Error {
                                             err,
                                             rollback_whole_txn: true,
+                                        };
+                                    }
+                                    continue;
+                                }
+                                match Self::apply_escrow_add_on_txn_on(
+                                    db, txn, plan, table_tree, rowid, delta, false,
+                                ) {
+                                    Ok(EscrowApplyOutcome::NeedsRenewal) => {
+                                        if let Err(err) = db.v.clock.renew(txn) {
+                                            break DeltaStepResult::Error {
+                                                err,
+                                                rollback_whole_txn: true,
+                                            };
+                                        }
+                                        continue;
+                                    }
+                                    Ok(EscrowApplyOutcome::Applied(changes)) => {
+                                        if txn.tracks_reads() {
+                                            let key8 = rowid_key(key);
+                                            if let Err(err) = db.v.keep_point(txn, idx_tree, &key8)
+                                            {
+                                                break DeltaStepResult::Error {
+                                                    err,
+                                                    rollback_whole_txn: true,
+                                                };
+                                            }
+                                        }
+                                        break DeltaStepResult::Done(changes);
+                                    }
+                                    Ok(EscrowApplyOutcome::NotRegistered) => {
+                                        break DeltaStepResult::Fallback;
+                                    }
+                                    Err(err) => {
+                                        break DeltaStepResult::Error {
+                                            rollback_whole_txn: matches!(
+                                                err,
+                                                LimboError::WriteWriteConflict
+                                                    | LimboError::SchemaConflict
+                                                    | LimboError::SerializationFailure
+                                            ),
+                                            err,
                                         };
                                     }
                                 }
@@ -9460,6 +9510,7 @@ impl Switch {
                                     table_tree,
                                     rowid,
                                     delta,
+                                    true,
                                 ),
                                 None => Err(err),
                             }
@@ -9470,7 +9521,10 @@ impl Switch {
                                     &retry_gen, fresh, opts, changes, None,
                                 );
                             }
-                            Ok(EscrowApplyOutcome::NotRegistered) => {
+                            Ok(
+                                EscrowApplyOutcome::NotRegistered
+                                | EscrowApplyOutcome::NeedsRenewal,
+                            ) => {
                                 self.rollback_direct_write_for_fallback_on(&retry_gen, &fresh)?;
                                 return Ok(DirectWriteOutcome::Fallback);
                             }
@@ -9499,7 +9553,7 @@ impl Switch {
                                 }
                                 db.v.clock.renew(txn).and_then(|()| {
                                     Self::apply_escrow_add_on_txn_on(
-                                        db, txn, plan, table_tree, rowid, delta,
+                                        db, txn, plan, table_tree, rowid, delta, true,
                                     )
                                 })
                             }
@@ -9510,7 +9564,9 @@ impl Switch {
                         Ok(EscrowApplyOutcome::Applied(changes)) => {
                             return self.finish_direct_write_on(&gen, prep, opts, changes, None);
                         }
-                        Ok(EscrowApplyOutcome::NotRegistered) => {
+                        Ok(
+                            EscrowApplyOutcome::NotRegistered | EscrowApplyOutcome::NeedsRenewal,
+                        ) => {
                             self.rollback_direct_write_for_fallback_on(&gen, &prep)?;
                             return Ok(DirectWriteOutcome::Fallback);
                         }
@@ -10816,6 +10872,7 @@ enum ResolvedWriteTarget {
 enum EscrowApplyOutcome {
     Applied(i64),
     NotRegistered,
+    NeedsRenewal,
 }
 
 #[derive(Clone, Copy)]

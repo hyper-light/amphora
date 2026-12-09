@@ -349,21 +349,10 @@ fn check_global_bounds(
 ) -> Result<(i128, i128), LimboError> {
     let shift = i128::from(d.delta);
     let withdrawal = d.delta < 0;
-    let (lowest, highest) = if withdrawal {
-        (
-            floor
-                .checked_add(shift)
-                .ok_or(LimboError::IntegerOverflow)?,
-            ceil.checked_add(shift).ok_or(LimboError::IntegerOverflow)?,
-        )
-    } else {
-        (
-            floor
-                .checked_add(shift)
-                .ok_or(LimboError::IntegerOverflow)?,
-            ceil.checked_add(shift).ok_or(LimboError::IntegerOverflow)?,
-        )
-    };
+    let lowest = floor
+        .checked_add(shift)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let highest = ceil.checked_add(shift).ok_or(LimboError::IntegerOverflow)?;
     if let Some(min) = d.where_min.filter(|&m| lowest < i128::from(m)) {
         return Err(LimboError::Constraint(format!(
             "escrow delta {} could leave {lowest}, below its minimum {min}",
@@ -491,7 +480,7 @@ impl EscrowSlot {
             neg_sum = neg_sum.saturating_add(g.neg_quota);
         }
         let floor = i128::from(reb.env_min).saturating_add(i128::try_from(neg_sum).unwrap_or(0));
-        i64::try_from(floor).unwrap_or(self.committed())
+        i64::try_from(floor).unwrap_or_else(|_| self.committed())
     }
 
     /// The highest value any combination of pending commits and aborts can leave.
@@ -510,7 +499,7 @@ impl EscrowSlot {
             pos_sum = pos_sum.saturating_add(g.pos_quota);
         }
         let ceil = i128::from(reb.env_max).saturating_sub(i128::try_from(pos_sum).unwrap_or(0));
-        i64::try_from(ceil).unwrap_or(self.committed())
+        i64::try_from(ceil).unwrap_or_else(|_| self.committed())
     }
 
     /// Reserves `delta`, admitted only when every outcome in which it commits stays inside
@@ -722,31 +711,47 @@ impl EscrowSlot {
         shard_state: &mut ShardState,
         release_held: bool,
     ) -> Result<i64, LimboError> {
-        if release_held {
-            shard_state.held = shard_state.held.checked_sub(1).ok_or_else(|| {
+        let next_held = if release_held {
+            Some(shard_state.held.checked_sub(1).ok_or_else(|| {
                 LimboError::InternalError("escrow commit of a reservation not held".into())
-            })?;
-        }
-        let after = add_to(&self.committed.0, delta)?;
+            })?)
+        } else {
+            None
+        };
         let need = u128::from(delta.unsigned_abs());
-        if delta < 0 {
-            shard_state.pending_neg =
-                shard_state.pending_neg.checked_sub(need).ok_or_else(|| {
-                    LimboError::InternalError("escrow negative pending underflow on commit".into())
-                })?;
-            shard_state.pos_quota = shard_state
+        let next_quota = if delta < 0 {
+            let pending_neg = shard_state.pending_neg.checked_sub(need).ok_or_else(|| {
+                LimboError::InternalError("escrow negative pending underflow on commit".into())
+            })?;
+            let pos_quota = shard_state
                 .pos_quota
                 .checked_add(need)
                 .ok_or(LimboError::IntegerOverflow)?;
+            Some((true, pending_neg, pos_quota))
         } else if delta > 0 {
-            shard_state.pending_pos =
-                shard_state.pending_pos.checked_sub(need).ok_or_else(|| {
-                    LimboError::InternalError("escrow positive pending underflow on commit".into())
-                })?;
-            shard_state.neg_quota = shard_state
+            let pending_pos = shard_state.pending_pos.checked_sub(need).ok_or_else(|| {
+                LimboError::InternalError("escrow positive pending underflow on commit".into())
+            })?;
+            let neg_quota = shard_state
                 .neg_quota
                 .checked_add(need)
                 .ok_or(LimboError::IntegerOverflow)?;
+            Some((false, pending_pos, neg_quota))
+        } else {
+            None
+        };
+        let after = add_to(&self.committed.0, delta)?;
+        if let Some(held) = next_held {
+            shard_state.held = held;
+        }
+        if let Some((is_neg, pending, quota)) = next_quota {
+            if is_neg {
+                shard_state.pending_neg = pending;
+                shard_state.pos_quota = quota;
+            } else {
+                shard_state.pending_pos = pending;
+                shard_state.neg_quota = quota;
+            }
         }
         Ok(after)
     }
@@ -960,13 +965,12 @@ impl EscrowSlot {
         let target = shards.get(shard_idx).ok_or_else(|| {
             LimboError::InternalError(format!("escrow commit shard {shard} out of range"))
         })?;
-        let after = {
-            let mut s = target.state.lock();
-            self.settle_commit_on_shard(delta, &mut s, true)?
-        };
+        let mut s = target.state.lock();
+        let after = self.settle_commit_on_shard(delta, &mut s, true)?;
         history.reserved_slots = next_reserved;
         history.deltas.push_back((ts, delta));
         self.newest_commit_ts.store(ts, Ordering::Release);
+        drop(s);
         Ok(after)
     }
 
@@ -1034,24 +1038,31 @@ impl EscrowSlot {
     }
 
     /// Drops the per-core shard array of a permanently retired slot with zero held reservations,
-    /// returning `true` iff shards were freed (so the owner refunds [`escrow_shards_bytes`]).
-    pub(crate) fn release_shards(&self) -> bool {
+    /// returning the exact shard-array heap bytes freed (`0` if already released or still held).
+    pub(crate) fn release_shards(&self) -> u64 {
         let _reb = self.rebalance.0.lock();
         let history = self.history.0.lock();
         if !history.retired {
-            return false;
+            return 0;
         }
         {
             let shards_guard = self.shards.load();
             if let Some(shards) = shards_guard.as_ref() {
                 if shards.iter().any(|shard| shard.state.lock().held > 0) {
-                    return false;
+                    return 0;
                 }
             } else {
-                return false;
+                return 0;
             }
         }
-        self.shards.swap(None).is_some()
+        match self.shards.swap(None) {
+            Some(shards) => shards
+                .len()
+                .checked_mul(size_of::<EscrowShard>())
+                .and_then(|bytes| u64::try_from(bytes).ok())
+                .unwrap_or(0),
+            None => 0,
+        }
     }
 
     /// The [`IntDomain`] this slot was registered with.
@@ -2559,7 +2570,8 @@ pub enum DepOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Running,
-    /// Settled as durable by a watermark wave while a waiter is still observing it.
+    /// Settled as durable by a watermark wave and detached from all dependents; retained until its
+    /// owner retires the registration via [`BambooCoordinator::mark_durable`].
     Durable,
     /// A predecessor's abort reached this transaction; it ends when its owner observes it.
     Doomed {
@@ -2589,17 +2601,59 @@ struct Node {
 #[derive(Debug)]
 struct Graph {
     nodes: HashMap<TxnId, Node>,
+    /// FIFO order of settled `Phase::Durable` nodes still in `nodes`, bounded by `capacity`.
+    /// Evicted oldest-first only if `register` hits `capacity` before the owner calls
+    /// `mark_durable`, guaranteeing zero slot leaks while keeping `nodes.len() <= capacity`.
+    durable_fifo: VecDeque<TxnId>,
     capacity: usize,
     durable_watermark: u64,
 }
 
 impl Graph {
+    /// Removes `txn` from `durable_fifo` when a `Phase::Durable` node is explicitly forgotten.
+    fn remove_durable_fifo(&mut self, txn: TxnId) {
+        if self.durable_fifo.front() == Some(&txn) {
+            self.durable_fifo.pop_front();
+        } else {
+            self.durable_fifo.retain(|id| *id != txn);
+        }
+    }
+
+    /// Reclaims the oldest unwatched `Phase::Durable` tombstone so `register` never leaks capacity
+    /// for transactions settled purely by a watermark wave.
+    fn evict_one_durable(&mut self) -> bool {
+        let len = self.durable_fifo.len();
+        for _ in 0..len {
+            let Some(id) = self.durable_fifo.pop_front() else {
+                return false;
+            };
+            let evictable = matches!(
+                self.nodes.get(&id),
+                Some(node) if node.phase == Phase::Durable && node.waiters == 0
+            );
+            if evictable {
+                self.nodes.remove(&id);
+                return true;
+            }
+            if matches!(
+                self.nodes.get(&id),
+                Some(node) if node.phase == Phase::Durable
+            ) {
+                self.durable_fifo.push_back(id);
+            }
+        }
+        false
+    }
+
     /// Stops tracking `txn`, detaching it from both ends of each of its edges.
     fn forget(&mut self, txn: TxnId) -> Result<Node, LimboError> {
         let node = self
             .nodes
             .remove(&txn)
             .ok_or_else(|| LimboError::NoSuchTransactionID(txn.to_string()))?;
+        if node.phase == Phase::Durable {
+            self.remove_durable_fifo(txn);
+        }
         for predecessor in &node.predecessors {
             if let Some(held) = self.nodes.get_mut(predecessor) {
                 held.dependents.retain(|dependent| *dependent != txn);
@@ -2683,6 +2737,11 @@ impl Graph {
 
     /// Settles every committed non-doomed transaction whose transitive predecessor chain is
     /// covered by `self.durable_watermark` in one iterative topological wave.
+    ///
+    /// Settled transactions transition to `Phase::Durable` and detach from all dependents without
+    /// deleting their node, so owners calling [`BambooCoordinator::await_predecessors_durable`]
+    /// and [`BambooCoordinator::mark_durable`] observe a single race-free lifecycle with zero
+    /// spurious `NoSuchTransactionID` and zero slot leaks.
     fn settle_covered_wave(&mut self) -> Result<usize, LimboError> {
         let watermark = self.durable_watermark;
         if watermark == 0 {
@@ -2695,32 +2754,30 @@ impl Graph {
                 let covered = node.phase == Phase::Running
                     && node.predecessors.is_empty()
                     && node.commit_ts.is_some_and(|ts| ts <= watermark);
-                covered.then_some(id)
+                if covered {
+                    Some(id)
+                } else {
+                    None
+                }
             })
             .collect();
         let mut settled = 0usize;
         while let Some(id) = ready.pop_front() {
-            let (is_ready, has_waiters) = match self.nodes.get(&id) {
+            let is_ready = matches!(
+                self.nodes.get(&id),
                 Some(node)
                     if node.phase == Phase::Running
                         && node.predecessors.is_empty()
-                        && node.commit_ts.is_some_and(|ts| ts <= watermark) =>
-                {
-                    (true, node.waiters > 0)
-                }
-                _ => (false, false),
-            };
+                        && node.commit_ts.is_some_and(|ts| ts <= watermark)
+            );
             if !is_ready {
                 continue;
             }
-            let dependents = if has_waiters {
-                if let Some(node) = self.nodes.get_mut(&id) {
-                    node.phase = Phase::Durable;
-                }
-                self.detach_dependents(id)
-            } else {
-                self.forget(id)?.dependents
-            };
+            if let Some(node) = self.nodes.get_mut(&id) {
+                node.phase = Phase::Durable;
+            }
+            self.durable_fifo.push_back(id);
+            let dependents = self.detach_dependents(id);
             settled = settled.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
             for dep in dependents {
                 if let Some(dep_node) = self.nodes.get(&dep) {
@@ -2754,6 +2811,7 @@ impl BambooCoordinator {
         Self {
             graph: parking_lot::Mutex::new(Graph {
                 nodes: HashMap::new(),
+                durable_fifo: VecDeque::new(),
                 capacity,
                 durable_watermark: 0,
             }),
@@ -2768,6 +2826,9 @@ impl BambooCoordinator {
             return Err(LimboError::InvalidArgument(format!(
                 "transaction {txn} is already registered"
             )));
+        }
+        if graph.nodes.len() >= graph.capacity {
+            let _ = graph.evict_one_durable();
         }
         if graph.nodes.len() >= graph.capacity {
             return Err(budget_full::<Node>(
@@ -2843,14 +2904,38 @@ impl BambooCoordinator {
         Ok(Retirement::Retired(dep))
     }
 
-    /// Records `txn`'s redo commit timestamp `commit_ts`, propagating the monotonic transitive
-    /// watermark `max_dep_ts` to every dependent so one redo flush wave settles the entire chain.
-    /// Returns `txn`'s effective transitive `max_dep_ts`.
+    /// Records `txn`'s positive redo commit timestamp `commit_ts` once, propagating the monotonic
+    /// transitive watermark `max_dep_ts` to every dependent so one redo flush wave settles the
+    /// entire chain. Refuses `commit_ts == 0` and duplicate calls with
+    /// [`LimboError::InvalidArgument`]. Returns `txn`'s effective transitive `max_dep_ts`.
     pub fn record_committed(&self, txn: TxnId, commit_ts: u64) -> Result<u64, LimboError> {
+        if commit_ts == 0 {
+            return Err(LimboError::InvalidArgument(
+                "bamboo commit timestamp must be positive".into(),
+            ));
+        }
         let mut graph = self.graph.lock();
         let effective_ts = {
-            let node = graph.running(txn)?;
-            node.max_dep_ts.max(commit_ts)
+            let node = graph
+                .nodes
+                .get(&txn)
+                .ok_or_else(|| LimboError::NoSuchTransactionID(txn.to_string()))?;
+            match node.phase {
+                Phase::Doomed { .. } => return Err(LimboError::CommitDependencyAborted),
+                Phase::Durable => {
+                    return Err(LimboError::InvalidArgument(format!(
+                        "transaction {txn} is already durable"
+                    )));
+                }
+                Phase::Running => {
+                    if node.commit_ts.is_some() {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "transaction {txn} already recorded a commit timestamp"
+                        )));
+                    }
+                    node.max_dep_ts.max(commit_ts)
+                }
+            }
         };
         if let Some(node) = graph.nodes.get_mut(&txn) {
             node.commit_ts = Some(commit_ts);
@@ -2868,7 +2953,14 @@ impl BambooCoordinator {
     /// have logged a commit timestamp yet).
     pub fn max_dep_ts(&self, txn: TxnId) -> Result<u64, LimboError> {
         let graph = self.graph.lock();
-        Ok(graph.running(txn)?.max_dep_ts)
+        let node = graph
+            .nodes
+            .get(&txn)
+            .ok_or_else(|| LimboError::NoSuchTransactionID(txn.to_string()))?;
+        match node.phase {
+            Phase::Running | Phase::Durable => Ok(node.max_dep_ts),
+            Phase::Doomed { .. } => Err(LimboError::CommitDependencyAborted),
+        }
     }
 
     /// Advances the durable redo watermark to `durable_ts` and settles every committed,
@@ -2888,21 +2980,36 @@ impl BambooCoordinator {
         Ok(settled)
     }
 
-    /// Records that `txn`'s commit is durable and forgets it, releasing its dependents.
+    /// Records that `txn`'s commit is durable and forgets it, releasing its slot (and detaching
+    /// any remaining dependents if not already settled by a watermark wave).
     ///
     /// Refused while a predecessor of `txn` is not yet durable (a dependent's commit may not be
     /// made durable before its predecessors'), and with [`LimboError::CommitDependencyAborted`]
     /// once a predecessor's abort has doomed it.
     pub fn mark_durable(&self, txn: TxnId) -> Result<(), LimboError> {
         let mut graph = self.graph.lock();
-        let pending = graph.running(txn)?.predecessors.len();
-        if pending > 0 {
-            return Err(LimboError::TxError(format!(
-                "transaction {txn} cannot be durable before its {pending} predecessors"
-            )));
+        let (phase, pending) = {
+            let node = graph
+                .nodes
+                .get(&txn)
+                .ok_or_else(|| LimboError::NoSuchTransactionID(txn.to_string()))?;
+            (node.phase, node.predecessors.len())
+        };
+        match phase {
+            Phase::Doomed { .. } => return Err(LimboError::CommitDependencyAborted),
+            Phase::Durable => {
+                graph.forget(txn)?;
+            }
+            Phase::Running => {
+                if pending > 0 {
+                    return Err(LimboError::TxError(format!(
+                        "transaction {txn} cannot be durable before its {pending} predecessors"
+                    )));
+                }
+                graph.forget(txn)?;
+                let _ = graph.settle_covered_wave()?;
+            }
         }
-        graph.forget(txn)?;
-        let _ = graph.settle_covered_wave()?;
         drop(graph);
         self.changed.notify_all();
         Ok(())
@@ -2910,8 +3017,18 @@ impl BambooCoordinator {
 
     /// Records that `txn` aborted and forgets it, dooming every transitive dependent still
     /// running (breadth-first, each once) and waking their waits. Returns how many it doomed.
+    /// Refused if `txn` has already been settled as durable by a watermark wave.
     pub fn notify_abort(&self, txn: TxnId) -> Result<usize, LimboError> {
         let mut graph = self.graph.lock();
+        match graph.nodes.get(&txn) {
+            None => return Err(LimboError::NoSuchTransactionID(txn.to_string())),
+            Some(node) if node.phase == Phase::Durable => {
+                return Err(LimboError::TxError(format!(
+                    "transaction {txn} is already durable and cannot abort"
+                )));
+            }
+            Some(_) => {}
+        }
         let node = graph.forget(txn)?;
         let aborted = match node.phase {
             Phase::Running | Phase::Durable => txn,
@@ -2937,6 +3054,11 @@ impl BambooCoordinator {
 
     /// Waits until every predecessor of `txn` is durable or one has aborted, or refuses with
     /// [`LimboError::Busy`] once `deadline` passes with neither (the attempt stays registered).
+    ///
+    /// On [`DepOutcome::PredecessorsDurable`], `txn` stays registered (whether still `Running` or
+    /// already settled to `Phase::Durable` by a flush wave) so the caller always retires its slot
+    /// uniformly via [`BambooCoordinator::mark_durable`]. On [`DepOutcome::PredecessorAborted`],
+    /// the coordinator forgets the doomed attempt once its last waiter exits.
     pub fn await_predecessors_durable(
         &self,
         txn: TxnId,
@@ -2961,13 +3083,10 @@ impl BambooCoordinator {
             };
             match state {
                 (Phase::Doomed { aborted }, _) => {
-                    break Ok((DepOutcome::PredecessorAborted { aborted }, true));
+                    break Ok(DepOutcome::PredecessorAborted { aborted });
                 }
-                (Phase::Durable, _) => {
-                    break Ok((DepOutcome::PredecessorsDurable, true));
-                }
-                (Phase::Running, true) => {
-                    break Ok((DepOutcome::PredecessorsDurable, false));
+                (Phase::Durable, _) | (Phase::Running, true) => {
+                    break Ok(DepOutcome::PredecessorsDurable);
                 }
                 (Phase::Running, false) if timed_out => {
                     break Err(LimboError::Busy);
@@ -2978,13 +3097,10 @@ impl BambooCoordinator {
         };
         if let Some(node) = graph.nodes.get_mut(&txn) {
             node.waiters = node.waiters.saturating_sub(1);
-            if node.waiters == 0 && matches!(node.phase, Phase::Durable | Phase::Doomed { .. }) {
+            if node.waiters == 0 && matches!(node.phase, Phase::Doomed { .. }) {
                 let _ = graph.forget(txn);
             }
         }
-        match outcome {
-            Ok((dep, _)) => Ok(dep),
-            Err(err) => Err(err),
-        }
+        outcome
     }
 }
