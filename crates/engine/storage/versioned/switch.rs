@@ -2772,11 +2772,13 @@ const FAST_FLAG_PINNED_RO_SNAP: u8 = 1 << 2;
 const FAST_FLAG_SPECULATIVE: u8 = 1 << 3;
 
 /// Lock-guarded [`SwitchState`] that automatically mirrors `(idle_clean, is_ssi)` into an atomic
-/// byte on every lock release so [`Switch::read_rowid_point_fast`] checks preconditions lock-free
-/// (`no-implicit-states`).
+/// byte on every lock release and packs `sync_mode` into the same leading word so
+/// [`Switch::read_rowid_point_fast`] checks all per-connection preconditions lock-free within one
+/// 64-byte cache line (`no-implicit-states`).
 #[repr(C)]
 struct SwitchStateCell {
     fast_flags: AtomicU8,
+    sync_mode: AtomicU8,
     default_ssi: bool,
     inner: Mutex<SwitchState>,
 }
@@ -2785,9 +2787,10 @@ impl SwitchStateCell {
     fn new(default_ssi: bool) -> Self {
         let initial = FAST_FLAG_IDLE_CLEAN | if default_ssi { FAST_FLAG_IS_SSI } else { 0 };
         Self {
-            inner: Mutex::new(SwitchState::default()),
             fast_flags: AtomicU8::new(initial),
+            sync_mode: AtomicU8::new(SyncMode::Full as u8),
             default_ssi,
+            inner: Mutex::new(SwitchState::default()),
         }
     }
 
@@ -2900,18 +2903,16 @@ impl Drop for SwitchStateGuard<'_> {
 
 /// One connection's side of the switch: the storage, its cached generation handle, and the
 /// transaction its cursors share.
-#[repr(C)]
+#[repr(C, align(64))]
 pub struct Switch {
-    /// Hot per-connection read fields grouped onto the leading cache line, isolated from the
-    /// multi-KiB `Descender` and transaction scratch buffers placed at the tail.
+    /// Hot per-connection read fields grouped onto the leading 64-byte cache line (x86_64 and
+    /// arm64 alike), isolated from the multi-KiB `Descender` and transaction scratch buffers
+    /// placed at the tail.
     storage: Arc<Storage>,
     /// Per-connection cached [`Generation`] swapped via non-blocking `try_write()` in
     /// [`Switch::refresh_slow`] (zero TLS debt traffic, zero `Arc::clone` refcount bouncing, and
     /// zero idle-statement generation pinning; `no-shared-writes`).
     gen: RwLock<Arc<Generation>>,
-    /// Cached generation ID currently bound to `self.gen` (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md`
-    /// §1.4): compared against `storage.storage_gen` in ONE `Acquire` load on steady state.
-    db_gen: AtomicU64,
     /// Generation ID for which this connection last loaded `sqlite_schema`, so even an equal
     /// `schema_cookie` across [`Storage::install_snapshot`] forces a clean schema reload.
     schema_gen_synced: AtomicU64,
@@ -2925,10 +2926,10 @@ pub struct Switch {
     reparse_at: AtomicU64,
     /// Snapshot of this connection's most recent read (`0` if none): [`Switch::last_read_snapshot_ts`].
     last_read_snapshot_ts: AtomicU64,
-    /// Connection durability mode ([`SyncMode`]: `Full`, `Off`, or internal `Deferred` group
-    /// commit).
-    sync_mode: AtomicU8,
     state: SwitchStateCell,
+    /// Cached generation ID currently bound to `self.gen` (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md`
+    /// §1.4): compared against `storage.storage_gen` in ONE `Acquire` load on slow/write paths.
+    db_gen: AtomicU64,
     /// Highest commit timestamp made here while not in `SyncMode::Full` (`0` = owes nothing): what
     /// [`Switch::sync`] ensures is durable on `DETACH`, `close()`, or `Drop`.
     owes: AtomicU64,
@@ -2964,8 +2965,11 @@ impl Drop for Switch {
         }
         let gen = self.current_gen();
         let db = &gen.db;
-        if SyncMode::from_u8(self.sync_mode.swap(SyncMode::Full as u8, Ordering::AcqRel))
-            == SyncMode::Deferred
+        if SyncMode::from_u8(
+            self.state
+                .sync_mode
+                .swap(SyncMode::Full as u8, Ordering::AcqRel),
+        ) == SyncMode::Deferred
         {
             db.v.clock.leave_deferred_writer();
             db.wake_background_collect_if_due();
@@ -3035,7 +3039,6 @@ impl Switch {
             state: SwitchStateCell::new(default_ssi),
             d: Mutex::new(Descender::new()),
             scratch: Mutex::new(None),
-            sync_mode: AtomicU8::new(SyncMode::Full as u8),
             owes: AtomicU64::new(0),
             reparse_at: AtomicU64::new(0),
             last_snap_slot: AtomicUsize::new(usize::MAX),
@@ -3068,7 +3071,6 @@ impl Switch {
             state: SwitchStateCell::new(default_ssi),
             d: Mutex::new(Descender::new()),
             scratch: Mutex::new(None),
-            sync_mode: AtomicU8::new(SyncMode::Full as u8),
             owes: AtomicU64::new(0),
             reparse_at: AtomicU64::new(0),
             last_snap_slot: AtomicUsize::new(usize::MAX),
@@ -3647,11 +3649,11 @@ impl Switch {
 
     #[inline]
     fn sync_mode(&self) -> SyncMode {
-        SyncMode::from_u8(self.sync_mode.load(Ordering::Acquire))
+        SyncMode::from_u8(self.state.sync_mode.load(Ordering::Acquire))
     }
 
     fn set_sync_mode(&self, mode: SyncMode) {
-        let prev = SyncMode::from_u8(self.sync_mode.swap(mode as u8, Ordering::AcqRel));
+        let prev = SyncMode::from_u8(self.state.sync_mode.swap(mode as u8, Ordering::AcqRel));
         match (prev == SyncMode::Deferred, mode == SyncMode::Deferred) {
             (false, true) => self.db().v.clock.enter_deferred_writer(),
             (true, false) => self.db().v.clock.leave_deferred_writer(),
@@ -3835,11 +3837,14 @@ impl Switch {
     /// no committed OFF writes. A connection that owes nothing does a single `Acquire` load with
     /// zero locks or I/O.
     pub fn sync(&self) -> Result<()> {
+        if self.owes.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        let gen = self.current_gen_fresh();
         let owed = self.owes.load(Ordering::Acquire);
         if owed == 0 {
             return Ok(());
         }
-        let gen = self.current_gen();
         let db = &gen.db;
         if db.durable() < owed {
             db.sync()?;
@@ -5148,7 +5153,7 @@ impl Switch {
     /// visible as [`Switch::own_snapshot_on`] marks it, so a later `FULL` read on any connection
     /// waits for what it showed. Returns [`FastRowidOutcome::Fallback`] whenever any
     /// precondition does not hold (active explicit transaction, a schema cookie that does not
-    /// match before and after the snapshot is pinned, a `FULL` read that must wait on durability,
+    /// match after the snapshot is pinned, a `FULL` read that must wait on durability,
     /// unsafe SSI snapshot, overflow row, or missing tree) so the caller runs standard VDBE with
     /// zero semantic divergence.
     #[cold]
@@ -5212,9 +5217,11 @@ impl Switch {
         }
         let guard = LeasedUnpinGuard(&pinned_db.v.clock, slot);
 
-        // `pin_leased_*` executes a `SeqCst` fence, so a single authoritative post-pin `Acquire`
-        // check catches any concurrent DDL, snapshot generation install, or undurable read floor
-        // without redundant pre-pin loads or cross-clock unpins.
+        // `pin_leased_*` executes a `SeqCst` fence after publishing the slot and `Acquire`-loads
+        // the clock floor; paired with `SchemaHeaderWriteGuard`'s pre-commit `SeqCst` odd-mark,
+        // `install_snapshot`'s `Release` generation bump, and commit-path `Release` floor stores,
+        // this single post-pin `Acquire` check catches concurrent DDL, generation swaps, or
+        // undurable read floors without pre-pin loads or cross-clock unpins.
         let safe = self.storage.storage_gen() == pinned_gen_id
             && self.schema_gen_synced.load(Ordering::Acquire) == pinned_gen_id
             && self.storage.schema_cookie_matches(schema_cookie)
@@ -5249,8 +5256,7 @@ impl Switch {
                 &mut decode,
             )?
         };
-        std::mem::forget(guard);
-        pinned_db.v.clock.unpin_leased_read_snapshot(slot);
+        drop(guard);
         if outcome == FastRowidOutcome::Fallback {
             return Ok(outcome);
         }
@@ -5729,10 +5735,9 @@ impl Switch {
                 Err(_) => return Ok(BatchPointOutcome::Fallback),
             },
         };
-        self.refresh_if_needed();
         let mut on_row = on_row;
         if in_txn {
-            let pinned_gen = self.current_gen();
+            let pinned_gen = self.current_gen_fresh();
             cache.invalidate_if_gen_changed(pinned_gen.gen_id);
             let Some(prep) = self.prepare_txn_fast_read_on(&pinned_gen, schema_cookie)? else {
                 return Ok(BatchPointOutcome::Fallback);
@@ -5796,9 +5801,6 @@ impl Switch {
         }
         let pinned_gen = self.gen.read();
         let pinned_db: &VDatabase = &pinned_gen.db;
-        if pinned_db.v.tree_has_escrow(table_tree) {
-            return Ok(BatchPointOutcome::Fallback);
-        }
         let pinned_gen_id = pinned_gen.gen_id;
         cache.invalidate_if_gen_changed(pinned_gen_id);
         let seq_before = is_ssi.then(|| pinned_db.v.clock.out_first_seq());
@@ -5810,7 +5812,7 @@ impl Switch {
         let pinned = if durable_read {
             pinned_db.v.clock.pin_leased_durable_read_snapshot(slot)?
         } else {
-            pinned_db.v.clock.pin_leased_latest_read_snapshot(slot)?
+            Self::pin_latest_read_snapshot_cold(&pinned_db.v.clock, slot)?
         };
         let Some(snap) = pinned else {
             return Ok(BatchPointOutcome::Fallback);
@@ -5841,7 +5843,9 @@ impl Switch {
             }
             return Ok(BatchPointOutcome::Fallback);
         }
-        if !self.ensure_route_trees(&pinned_gen, route, &snap, cache) {
+        if (pinned_db.v.has_escrow() && pinned_db.v.tree_has_escrow(table_tree))
+            || !self.ensure_route_trees(&pinned_gen, route, &snap, cache)
+        {
             return Ok(BatchPointOutcome::Fallback);
         }
 
@@ -5861,10 +5865,14 @@ impl Switch {
             |key_idx, key, rowid, record_bytes| {
                 if !recorded_durability {
                     recorded_durability = true;
-                    if mode == SyncMode::Off {
-                        pinned_db.record_unflushed_external(snap.start);
+                    if durable_read {
+                        self.record_durable_read_at(snap.start);
+                    } else {
+                        if mode == SyncMode::Off {
+                            pinned_db.record_unflushed_external(snap.start);
+                        }
+                        self.read_at_on(pinned_db, snap.start);
                     }
-                    self.read_at_on(pinned_db, snap.start);
                 }
                 on_row(key_idx, key, rowid, record_bytes)
             },
@@ -5877,10 +5885,14 @@ impl Switch {
             }
         }
         if !recorded_durability {
-            if mode == SyncMode::Off {
-                pinned_db.record_unflushed_external(snap.start);
+            if durable_read {
+                self.record_durable_read_at(snap.start);
+            } else {
+                if mode == SyncMode::Off {
+                    pinned_db.record_unflushed_external(snap.start);
+                }
+                self.read_at_on(pinned_db, snap.start);
             }
-            self.read_at_on(pinned_db, snap.start);
         }
         Ok(BatchPointOutcome::Served { found })
     }
@@ -6922,8 +6934,6 @@ impl Switch {
             || self.state.fast_flags() != (true, burst.pinned_ssi)
             || self.sync_mode() != burst.pinned_mode
             || self.last_commit_ts() != burst.pinned_commit_ts
-            || (burst.pinned_mode != SyncMode::Off
-                && self.owes.load(Ordering::Acquire) > burst.snap.start)
             || self.last_read_snapshot_ts() > burst.snap.start
             || self.last_dependency_ts() > burst.snap.start
         {
@@ -6983,8 +6993,6 @@ impl Switch {
             || self.state.fast_flags() != (true, burst.pinned_ssi)
             || self.sync_mode() != burst.pinned_mode
             || self.last_commit_ts() != burst.pinned_commit_ts
-            || (burst.pinned_mode != SyncMode::Off
-                && self.owes.load(Ordering::Acquire) > burst.snap.start)
             || self.last_read_snapshot_ts() > burst.snap.start
             || self.last_dependency_ts() > burst.snap.start
         {
@@ -15710,5 +15718,150 @@ mod tests {
             .unwrap();
         assert_eq!(observed_during_snap, 11);
         assert_eq!(storage.header_metadata().user_version, 33);
+    }
+
+    /// Do: pause an autocommit `try_stream_point_batch_fast` reader via `pause_next_fast_read()`
+    /// right before snapshot pinning; while paused, promote `id = 1` to escrow, commit `+100_000`
+    /// through escrow, and commit `id = 2 -> bal = 999`; then release the reader across
+    /// `SyncMode::{Full, Deferred, Off}`.
+    /// Expect: `try_stream_point_batch_fast` never returns a torn pre-escrow row (`bal = 11`)
+    /// alongside post-escrow `id = 2 -> bal = 999`; it falls back (`Ok(None)`) and standard reads
+    /// return `(100_011, 999)` (`AC-NS.2.1`, `T-T1.3.1`).
+    #[test]
+    fn batch_fast_read_falls_back_when_escrow_promotes_between_pre_pin_and_post_pin() {
+        let p = |idx: usize| std::num::NonZeroUsize::new(idx).unwrap();
+        let run_dml = |stmt: &mut crate::Statement| -> crate::Result<()> {
+            loop {
+                match stmt.step()? {
+                    crate::StepResult::Done => return Ok(()),
+                    crate::StepResult::Row => {}
+                    crate::StepResult::IO
+                    | crate::StepResult::Yield
+                    | crate::StepResult::Sleep { .. } => {
+                        stmt._io().step()?;
+                    }
+                    crate::StepResult::Interrupt => return Err(crate::LimboError::Interrupt),
+                    crate::StepResult::Busy => return Err(crate::LimboError::Busy),
+                }
+            }
+        };
+
+        for mode in [
+            super::SyncMode::Full,
+            super::SyncMode::Deferred,
+            super::SyncMode::Off,
+        ] {
+            let io: Arc<dyn crate::io::IO> = Arc::new(crate::io::MemoryIO::new());
+            let opts = crate::OpenOptions::new(Arc::new(crate::SqliteDialect))
+                .db_opts(crate::DatabaseOpts::new().with_without_rowid(true));
+            let db = crate::Database::open(io, ":memory:", opts).unwrap();
+
+            let connect = |m: super::SyncMode| {
+                let conn = db
+                    .connect(crate::ConnectOpts::new().with_versioned_storage())
+                    .unwrap();
+                match m {
+                    super::SyncMode::Full => conn.set_sync_mode(crate::SyncMode::Full),
+                    super::SyncMode::Deferred => conn.set_versioned_deferred_sync(true),
+                    super::SyncMode::Off => conn.set_sync_mode(crate::SyncMode::Off),
+                }
+                conn
+            };
+
+            let setup = connect(super::SyncMode::Full);
+            setup
+                .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL)")
+                .unwrap();
+            setup
+                .execute("INSERT INTO t VALUES (1, 10), (2, 0)")
+                .unwrap();
+            let storage = setup.versioned_storage().unwrap();
+
+            let reader = connect(mode);
+            let _ = reader
+                .prepare("SELECT count(*) FROM t")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            let mut batch_stmt = reader.prepare("SELECT bal FROM t WHERE id = ?1").unwrap();
+
+            let w1 = connect(mode);
+            let w2 = connect(mode);
+            for w in [&w1, &w2] {
+                let _ = w
+                    .prepare("SELECT bal FROM t WHERE id = 1")
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap();
+            }
+
+            let mut s_commit = w1.prepare("COMMIT").unwrap();
+            let mut s_escrow = w2
+                .prepare("UPDATE t SET bal = bal + ?1 WHERE id = ?2")
+                .unwrap();
+            let mut s_marker = w2.prepare("UPDATE t SET bal = ?1 WHERE id = ?2").unwrap();
+
+            w1.execute("BEGIN").unwrap();
+            {
+                let mut s1 = w1
+                    .prepare("UPDATE t SET bal = bal + ?1 WHERE id = ?2")
+                    .unwrap();
+                s1.bind_at(p(1), crate::Value::from_i64(1)).unwrap();
+                s1.bind_at(p(2), crate::Value::from_i64(1)).unwrap();
+                run_dml(&mut s1).unwrap();
+            }
+            // Collide w2 against open w1 to arm pending escrow while `tree_has_escrow` is still false.
+            s_escrow.bind_at(p(1), crate::Value::from_i64(1)).unwrap();
+            s_escrow.bind_at(p(2), crate::Value::from_i64(1)).unwrap();
+            assert!(
+                run_dml(&mut s_escrow).is_err(),
+                "{mode:?}: expected write conflict to arm pending escrow promotion"
+            );
+            s_escrow.reset().unwrap();
+            s_escrow
+                .bind_at(p(1), crate::Value::from_i64(100_000))
+                .unwrap();
+            s_escrow.bind_at(p(2), crate::Value::from_i64(1)).unwrap();
+            s_marker.bind_at(p(1), crate::Value::from_i64(999)).unwrap();
+            s_marker.bind_at(p(2), crate::Value::from_i64(2)).unwrap();
+
+            let (entered, release) = reader.main_versioned().unwrap().pause_next_fast_read();
+            let (batch_res, vals) = std::thread::scope(|s| {
+                s.spawn(move || {
+                    entered.recv().unwrap();
+                    run_dml(&mut s_commit).unwrap();
+                    run_dml(&mut s_escrow).unwrap();
+                    assert!(
+                        storage.escrow_direct_hits() >= 1,
+                        "{mode:?}: expected escrow_direct_hits >= 1"
+                    );
+                    run_dml(&mut s_marker).unwrap();
+                    release.send(()).unwrap();
+                });
+                let mut seen = [-1i64; 2];
+                let res = batch_stmt
+                    .try_stream_point_batch_fast(&[1, 2], |key_idx, _col_idx, val| {
+                        seen[key_idx] = val.as_int().expect("integer bal");
+                        Ok(())
+                    })
+                    .unwrap();
+                (res, seen)
+            });
+
+            assert_eq!(
+                batch_res, None,
+                "{mode:?}: batch fast read must fall back when escrow promotes before pin; got {batch_res:?} with vals={vals:?}"
+            );
+
+            // Standard read path after fallback observes both the escrow delta and the marker row.
+            let mut verify = reader.prepare("SELECT bal FROM t WHERE id = ?1").unwrap();
+            for (id, expected) in [(1i64, 100_011i64), (2i64, 999i64)] {
+                verify.reset().unwrap();
+                verify.bind_at(p(1), crate::Value::from_i64(id)).unwrap();
+                let rows = verify.run_collect_rows().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0][0].as_int(), Some(expected), "{mode:?}: id={id}");
+            }
+        }
     }
 }

@@ -1323,7 +1323,7 @@ impl Statement {
         let mut txn_state_committed = false;
         let cache = self
             .fast_rowid_cache
-            .get_or_insert_with(|| Box::new(FastRowidCache::default()));
+            .get_or_insert_with(FastRowidCache::new_boxed);
         let row_buf = &mut self.fast_point_row;
         let io = &self.pager.io;
         let is_interrupted = || {
@@ -1464,7 +1464,7 @@ impl Statement {
         }
         let cache = self
             .fast_rowid_cache
-            .get_or_insert_with(|| Box::new(FastRowidCache::default()));
+            .get_or_insert_with(FastRowidCache::new_boxed);
         // A read retried over a concurrent change hands its bytes again: `visit` sees only the
         // last, once the read is done.
         let row = &mut self.fast_point_row;
@@ -1736,7 +1736,7 @@ impl Statement {
     /// VDBE whenever any precondition does not hold (`docs/design/engine.md §16.8`).
     fn try_step_direct_write_fast(&mut self, waker: Option<&Waker>) -> Result<Option<StepResult>> {
         use crate::storage::versioned::switch::{
-            DirectSkipGuard, DirectWriteOpts, DirectWriteOutcome,
+            DirectSkipGuard, DirectWriteOpts, DirectWriteOutcome, FastRowidCache,
         };
         use crate::translate::direct::{
             resolve_int_operand, DeltaClassification, DirectPlan, PointLookupRoute,
@@ -1913,7 +1913,8 @@ impl Statement {
                     |idx| state_ref.get_parameter_ref(idx),
                     opts,
                     &self.pager,
-                    self.fast_rowid_cache.get_or_insert_with(Box::default),
+                    self.fast_rowid_cache
+                        .get_or_insert_with(FastRowidCache::new_boxed),
                 ),
             _ => Ok(DirectWriteOutcome::Fallback),
         };
