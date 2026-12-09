@@ -1026,36 +1026,107 @@ fn load_replica_marker_file(
     }))
 }
 
-fn validate_staged_system_tables(db: &Db, has_baseline: bool) -> anyhow::Result<()> {
-    let mut has_replica = false;
+fn is_reserved_amphora_name(name: &str) -> bool {
+    const RESERVED: &str = "__amphora_";
+    name.get(..RESERVED.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(RESERVED))
+}
+
+fn is_allowed_amphora_index(name: &str, tbl_name: &str) -> bool {
+    const ALLOWED_INDEXES: &[(&str, &str)] = &[
+        ("__amphora_feed", "__amphora_versions"),
+        ("__amphora_rev_stamps_order", "__amphora_rev_stamps"),
+        ("__amphora_moved_stamps_order", "__amphora_moved_stamps"),
+        ("__amphora_xg_lock_txn", "__amphora_xg_lock"),
+        ("__amphora_group_feed_seq", "__amphora_group_feed"),
+    ];
+    ALLOWED_INDEXES
+        .iter()
+        .any(|&(idx, tbl)| name.eq_ignore_ascii_case(idx) && tbl_name.eq_ignore_ascii_case(tbl))
+}
+
+fn validate_staged_system_tables(
+    db: &Db,
+    expected_declaration: Option<&api::replication::Bootstrap>,
+) -> anyhow::Result<()> {
     let mut has_baseline_table = false;
     let mut has_restore = false;
     db.query(
-        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('__amphora_replica', '__amphora_baseline', '__amphora_restore')",
+        "SELECT type, name, tbl_name FROM sqlite_schema",
         [],
         |row| {
-            match row.get::<String>(0)?.as_str() {
-                "__amphora_replica" => has_replica = true,
-                "__amphora_baseline" => has_baseline_table = true,
-                "__amphora_restore" => has_restore = true,
-                _ => {}
+            let obj_type = row.get::<String>(0)?;
+            let name = row.get::<String>(1)?;
+            let tbl_name = row.get::<String>(2)?;
+            if obj_type.eq_ignore_ascii_case("trigger")
+                && (is_reserved_amphora_name(&name) || is_reserved_amphora_name(&tbl_name))
+            {
+                anyhow::bail!("snapshot contains reserved trigger {name} on {tbl_name}");
+            }
+            if is_reserved_amphora_name(&name) {
+                if obj_type.eq_ignore_ascii_case("table") {
+                    if name.eq_ignore_ascii_case("__amphora_baseline") {
+                        has_baseline_table = true;
+                    } else if name.eq_ignore_ascii_case("__amphora_restore") {
+                        has_restore = true;
+                    }
+                } else if obj_type.eq_ignore_ascii_case("index") {
+                    if !is_allowed_amphora_index(&name, &tbl_name) {
+                        anyhow::bail!(
+                            "snapshot contains unexpected reserved index {name} on {tbl_name}"
+                        );
+                    }
+                } else {
+                    anyhow::bail!("snapshot contains non-table reserved object {obj_type} {name}");
+                }
             }
             Ok(true)
         },
     )?;
-    if has_replica {
+    if has_baseline_table {
+        let Some(expected) = expected_declaration else {
+            anyhow::bail!("snapshot contains unexpected __amphora_baseline table");
+        };
+        let mut rows = 0usize;
         db.query(
-            "SELECT id, applied, term, configuration FROM __amphora_replica LIMIT 1",
+            "SELECT id, source, identity, complete, received, total, image FROM __amphora_baseline",
             [],
-            |_| Ok(false),
+            |row| {
+                rows = rows
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("baseline row count overflow"))?;
+                if rows > 1 {
+                    anyhow::bail!("snapshot __amphora_baseline contains multiple rows");
+                }
+                let id = row.get::<i64>(0)?;
+                let source_node = row.get::<String>(1)?.parse::<u64>()?;
+                let source_id: [u8; 32] = row
+                    .get_value(2)
+                    .to_blob()
+                    .ok_or_else(|| anyhow::anyhow!("baseline identity is not a blob"))?
+                    .try_into()?;
+                let complete = row.get::<i64>(3)?;
+                let received = row.get::<String>(4)?.parse::<usize>()?;
+                let total = row.get::<String>(5)?.parse::<usize>()?;
+                let image = row
+                    .get_value(6)
+                    .to_blob()
+                    .ok_or_else(|| anyhow::anyhow!("baseline image is not a blob"))?;
+                if id != 1
+                    || source_node != expected.source_node
+                    || source_id != expected.source_id
+                    || complete != 1
+                    || received != total
+                    || !image.is_empty()
+                {
+                    anyhow::bail!("snapshot __amphora_baseline differs from durable declaration");
+                }
+                Ok(true)
+            },
         )?;
-    }
-    if has_baseline && has_baseline_table {
-        db.query(
-            "SELECT id, source, identity, complete, received, total, image FROM __amphora_baseline LIMIT 1",
-            [],
-            |_| Ok(false),
-        )?;
+        if rows == 0 {
+            anyhow::bail!("snapshot __amphora_baseline table lacks durable declaration row");
+        }
     }
     if has_restore {
         let mut incomplete = false;
@@ -2625,24 +2696,27 @@ impl StateMachine for Machine {
         }
         let mut validated: Option<ValidatedSnapshot> = None;
         let mut validation_fatal: Option<Fatal> = None;
-        let stated = self.stated.clone();
-        let has_baseline = self.baseline.declaration().is_some();
+        let stated = &self.stated;
+        let baseline = &self.baseline;
 
         // Stream directly into disk-backed `gen-<N+1>/` (`1x` write amplification, `O(page_size)`
-        // RAM) and validate ALL replicated catalogs/metadata strictly BEFORE swapping `CURRENT`
-        // (Blueprint V7 §0 D1 & §1.3). On any validation error, `StagedDirGuard` removes
+        // RAM), validate ALL replicated catalogs/metadata, and run the entire initialization
+        // transaction, order warming, raft-index stamp, and full checkpoint strictly BEFORE
+        // swapping `CURRENT` (Blueprint V7 §0 D1 & §1.3). On any error, `StagedDirGuard` removes
         // `gen-<N+1>/` and advances `attempted_gen`, leaving the live replica untouched.
         let install_res = self.storage.install_snapshot_validated(
             Cursor::new(storage_stream),
             Some(install_rp),
             Some(&marker_bytes),
             |staged_storage| {
-                let staged_db = Db::open_versioned_staged(Arc::clone(staged_storage))
+                let mut staged_db = Db::open_versioned_staged(Arc::clone(staged_storage))
                     .map_err(|e| amphora_engine::LimboError::Corrupt(e.to_string()))?;
                 let checked = (|| -> Result<ValidatedSnapshot, Fatal> {
+                    validate_staged_system_tables(&staged_db, baseline.declaration())
+                        .map_err(failed)?;
                     unproven_floor(&staged_db).map_err(failed)?;
                     let staged_class = class::recorded(&staged_db).map_err(failed)?;
-                    if let (Some(stated), Some(record)) = (&stated, &staged_class)
+                    if let (Some(stated), Some(record)) = (stated, &staged_class)
                         && !class::compatible(stated, record)
                     {
                         tracing::error!(
@@ -2657,6 +2731,11 @@ impl StateMachine for Machine {
                     }
                     let staged_bound = members::recorded(&staged_db).map_err(failed)?;
                     let staged_time = closed::recorded(&staged_db).map_err(failed)?;
+                    if meta.closed_micros != staged_time {
+                        return Err(failed(
+                            "snapshot closed_micros metadata differs from __amphora_closed",
+                        ));
+                    }
                     let staged_pitr_state = closed::pitr_load_state(&staged_db).map_err(failed)?;
                     let staged_pitr_history =
                         closed::pitr_load_history(&staged_db).map_err(failed)?;
@@ -2669,8 +2748,62 @@ impl StateMachine for Machine {
                             ));
                         }
                     }
-                    validate_staged_system_tables(&staged_db, has_baseline).map_err(failed)?;
-                    staged_db.warm_schema_tree_orders(false).map_err(failed)?;
+                    staged_db
+                        .transaction(|db| {
+                            db.exec(META)?;
+                            closed::init_tables(db)?;
+                            class::init_table(db)?;
+                            members::init_table(db)?;
+                            marker(db, at, configuration)?;
+                            baseline.completed_marker(db)
+                        })
+                        .map_err(failed)?;
+                    let probe_pitr_sec = staged_pitr_history
+                        .last()
+                        .and_then(|mark| {
+                            let max_i64 = u64::try_from(i64::MAX).ok()?;
+                            (mark.closed_sec < max_i64).then(|| mark.closed_sec.saturating_add(1))
+                        })
+                        .unwrap_or(1);
+                    let probe_class = staged_class
+                        .clone()
+                        .unwrap_or(api::replication::Durability::Persisted);
+                    let probe_bound = staged_bound.unwrap_or(2);
+                    let _ = staged_db
+                        .prepare_speculative(None, |db| {
+                            closed::record(db, None, Some(staged_time.unwrap_or(0)))?;
+                            closed::pitr_save_state(db, staged_pitr_state)?;
+                            closed::pitr_insert_close(
+                                db,
+                                PitrClose {
+                                    up_to_index: 0,
+                                    closed_sec: probe_pitr_sec,
+                                    unknown_from: None,
+                                },
+                            )?;
+                            class::record(db, &probe_class)?;
+                            members::record(db, probe_bound)?;
+                            Ok(())
+                        })
+                        .map_err(failed)?;
+                    staged_db.warm_schema_tree_orders(true).map_err(failed)?;
+                    staged_storage
+                        .apply_resolved_with_raft_index(
+                            &[],
+                            CommitDurability::Deferred,
+                            Some(at.index),
+                        )
+                        .map_err(failed)?;
+                    staged_storage
+                        .checkpoint(amphora_engine::CheckpointMode::Full)
+                        .map_err(failed)?;
+                    staged_storage.set_applied_read_point(AppliedReadPoint {
+                        applied_index: at.index,
+                        applied_term: at.term,
+                        closed_micros: staged_time.unwrap_or(0),
+                        mvcc_ts: staged_storage.latest_sealed(),
+                        gen_id: staged_storage.storage_gen(),
+                    });
                     Ok(ValidatedSnapshot {
                         class: staged_class,
                         bound: staged_bound,
@@ -2701,29 +2834,12 @@ impl StateMachine for Machine {
         let validated = validated.ok_or_else(|| failed("snapshot validation returned no state"))?;
         self.db.clear_statement_cache().map_err(failed)?;
 
-        self.db
-            .transaction(|db| {
-                db.exec(META)?;
-                closed::init_tables(db)?;
-                class::init_table(db)?;
-                members::init_table(db)?;
-                marker(db, at, configuration)?;
-                self.baseline.completed_marker(db)
-            })
-            .map_err(failed)?;
-        self.db.warm_schema_tree_orders(true).map_err(failed)?;
-        self.storage
-            .apply_resolved_with_raft_index(&[], CommitDurability::Deferred, Some(at.index))
-            .map_err(failed)?;
-        self.storage
-            .checkpoint(amphora_engine::CheckpointMode::Full)
-            .map_err(failed)?;
-
         self.point = at;
         self.flushed = at;
         self.watermarks.clear();
         self.watermark_gen = new_gen_id;
         self.unflushed_bytes = 0;
+        self.opened_bytes = u64::try_from(image.len()).unwrap_or(u64::MAX);
         self.configuration = configuration.clone();
         self.configuration_at = at.index;
         self.baseline.completed();

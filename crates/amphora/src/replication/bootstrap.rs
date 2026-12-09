@@ -117,6 +117,11 @@ pub fn inspect_source(path: &Path, source_node: u64) -> Result<Bootstrap, Refusa
     );
     let mut db = Db::open_versioned_readonly(path).map_err(unavailable)?;
     db.hold_owner(owner);
+    let file_marker = if let Some(storage) = db.versioned_storage() {
+        super::load_replica_marker_file(&storage)?
+    } else {
+        None
+    };
     if table_exists(&db)? {
         let mut saved = None;
         db.query(
@@ -138,14 +143,19 @@ pub fn inspect_source(path: &Path, source_node: u64) -> Result<Bootstrap, Refusa
         )
         .map_err(unavailable)?;
         let declaration = saved.ok_or_else(|| conflict("durable declaration is missing"))?;
+        if let Some(marker) = &file_marker
+            && marker.declaration.as_ref() != Some(&declaration)
+        {
+            return Err(conflict(
+                "durable replica marker declaration differs from baseline table",
+            ));
+        }
         if declaration.source_node != source_node {
             return Err(conflict("inspection requested a different source node"));
         }
         return Ok(declaration);
     }
-    if let Some(storage) = db.versioned_storage()
-        && let Some(marker) = super::load_replica_marker_file(&storage)?
-    {
+    if let Some(marker) = file_marker {
         return match marker.declaration {
             Some(declaration) => {
                 if declaration.source_node != source_node {
@@ -310,6 +320,13 @@ impl Baseline {
             )
             .map_err(unavailable)?;
             let saved = saved.ok_or_else(|| conflict("durable declaration is missing"))?;
+            if let Some((marker_declaration, true)) = &recovered
+                && *marker_declaration != saved.declaration
+            {
+                return Err(conflict(
+                    "durable replica marker declaration differs from baseline table",
+                ));
+            }
             if saved.declaration != declaration {
                 return Err(conflict(
                     "configured source differs from durable declaration",

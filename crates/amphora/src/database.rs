@@ -1713,12 +1713,6 @@ pub(crate) fn versioned_dir_of(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn wal_path_of(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push("-wal");
-    PathBuf::from(os)
-}
-
 fn probe_populated_legacy_file(candidate: &Path) -> Result<bool, Refusal> {
     match std::fs::symlink_metadata(candidate) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -1746,13 +1740,17 @@ fn probe_populated_legacy_file(candidate: &Path) -> Result<bool, Refusal> {
 }
 
 fn check_no_legacy_store_db(resolved: &Path, raw: &Path) -> Result<(), Refusal> {
+    let [resolved_wal, resolved_wal2] = crate::db::log_paths(resolved);
+    let [raw_wal, raw_wal2] = crate::db::log_paths(raw);
     let candidates = [
-        resolved.to_path_buf(),
-        wal_path_of(resolved),
-        raw.to_path_buf(),
-        wal_path_of(raw),
+        resolved,
+        resolved_wal.as_path(),
+        resolved_wal2.as_path(),
+        raw,
+        raw_wal.as_path(),
+        raw_wal2.as_path(),
     ];
-    for candidate in &candidates {
+    for candidate in candidates {
         if probe_populated_legacy_file(candidate)? {
             return Err(Refusal::Invalid {
                 what: "database storage".to_owned(),

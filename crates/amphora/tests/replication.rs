@@ -955,3 +955,407 @@ fn s2a_r2_post_election_step_forward_seals_pre_jump_pitr_cut() {
         "expected Exact cut excluding W@s0+40 (w_index={w_index}), got {cut_37:?}; history={history:?}"
     );
 }
+
+/// R3 V1 #1 (`RAFT-V7-S2A`, `CP-T1.8` / `U15`): `Machine::install` rejects forged views,
+/// triggers, reserved index collisions, missing-PK / failing-CHECK system tables, and unexpected
+/// `__amphora_baseline` tables strictly BEFORE swapping `CURRENT`, leaving committed data intact
+/// and allowing subsequent valid snapshot installs.
+#[test]
+fn s2a_r3_install_rejects_forged_views_constraints_and_unexpected_baseline_before_swap() {
+    #[derive(serde::Serialize)]
+    struct SnapshotMeta {
+        declaration: Option<amphora_api::replication::Bootstrap>,
+        class: Option<amphora_api::replication::Durability>,
+        unproven_floor: bool,
+        closed_micros: Option<u64>,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let victim_path = dir.path().join("victim.db");
+    let vdir = dir.path().join("victim.db-versioned");
+    let conf = configuration();
+    let mut victim = Machine::open(&victim_path, conf.clone()).unwrap();
+    let (delta, ()) = victim
+        .prepare(|c| {
+            c.execute_batch(
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT); \
+                 INSERT INTO items VALUES (1, 'healthy');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        apply(&mut victim, 1, &delta.encode().unwrap())[0]
+            .result
+            .is_ok()
+    );
+
+    let cases = [
+        (
+            "replica_missing_pk",
+            "CREATE TABLE __amphora_replica(id INTEGER, applied TEXT, term TEXT, configuration BLOB);",
+        ),
+        (
+            "replica_is_view",
+            "CREATE VIEW __amphora_replica AS SELECT 1 AS id, '0' AS applied, '0' AS term, x'' AS configuration;",
+        ),
+        (
+            "replica_check_id_2",
+            "CREATE TABLE __amphora_replica(id INTEGER PRIMARY KEY CHECK(id = 2), applied TEXT NOT NULL, term TEXT NOT NULL, configuration BLOB NOT NULL);",
+        ),
+        (
+            "closed_is_view",
+            "CREATE VIEW __amphora_closed AS SELECT 1 AS id, 0 AS micros;",
+        ),
+        (
+            "closed_missing_pk",
+            "CREATE TABLE __amphora_closed(id INTEGER, micros INTEGER);",
+        ),
+        (
+            "restore_is_view_incomplete",
+            "CREATE VIEW __amphora_restore AS SELECT 0 AS done;",
+        ),
+        (
+            "unexpected_baseline_when_none",
+            "CREATE TABLE __amphora_baseline (id INTEGER PRIMARY KEY CHECK(id = 1), source TEXT NOT NULL, identity BLOB NOT NULL, complete INTEGER NOT NULL, received TEXT NOT NULL, total TEXT NOT NULL, image BLOB NOT NULL); \
+             INSERT INTO __amphora_baseline VALUES (1, '1', zeroblob(32), 1, '10', '10', x'');",
+        ),
+        (
+            "empty_baseline_when_none",
+            "CREATE TABLE __amphora_baseline (id INTEGER PRIMARY KEY CHECK(id = 1), source TEXT NOT NULL, identity BLOB NOT NULL, complete INTEGER NOT NULL, received TEXT NOT NULL, total TEXT NOT NULL, image BLOB NOT NULL);",
+        ),
+        (
+            "reserved_trigger_on_replica",
+            "CREATE TABLE __amphora_replica(id INTEGER PRIMARY KEY CHECK(id = 1), applied TEXT NOT NULL, term TEXT NOT NULL, configuration BLOB NOT NULL); \
+             CREATE TRIGGER evil BEFORE INSERT ON __amphora_replica BEGIN SELECT 1; END;",
+        ),
+        (
+            "reserved_index_collision",
+            "CREATE TABLE t(x INT); CREATE INDEX __amphora_restore ON t(x);",
+        ),
+    ];
+
+    for (idx, (name, sql)) in cases.iter().enumerate() {
+        let src = dir.path().join(format!("hostile-{name}.db"));
+        let mut inner = Vec::new();
+        {
+            let db = amphora::db::Db::open_versioned(&src).unwrap();
+            db.exec(sql).unwrap();
+            db.flusher()().unwrap();
+            let storage = amphora_engine::storage::versioned::switch::open(
+                src.to_str().unwrap(),
+                false,
+                None,
+            )
+            .unwrap();
+            storage.write_snapshot(&mut inner).unwrap();
+        }
+        let meta = postcard::to_allocvec(&SnapshotMeta {
+            declaration: None,
+            class: None,
+            unproven_floor: false,
+            closed_micros: None,
+        })
+        .unwrap();
+        let mut hostile_snap = Vec::new();
+        hostile_snap
+            .extend_from_slice(amphora_engine::storage::versioned::durable::SNAPSHOT_V2_MAGIC);
+        hostile_snap.extend_from_slice(&u32::try_from(meta.len()).unwrap().to_le_bytes());
+        hostile_snap.extend_from_slice(&meta);
+        hostile_snap.extend_from_slice(&inner);
+
+        assert!(
+            victim
+                .install(
+                    &hostile_snap,
+                    Point {
+                        index: u64::try_from(5 + idx).unwrap(),
+                        term: 2,
+                    },
+                    &conf,
+                )
+                .is_err(),
+            "hostile snapshot `{name}` must fail before CURRENT swap"
+        );
+        assert!(
+            !vdir.join("CURRENT").exists(),
+            "CURRENT must not exist after rejecting `{name}`"
+        );
+        let leaked_gens: Vec<_> = std::fs::read_dir(&vdir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("gen-"))
+            .collect();
+        assert!(
+            leaked_gens.is_empty(),
+            "rejected `{name}` leaked staged generation dirs: {leaked_gens:?}"
+        );
+    }
+    drop(victim);
+
+    let mut reopened = Machine::open(&victim_path, conf.clone()).unwrap();
+    let label: String = reopened
+        .read(|c| {
+            Ok(
+                c.query_row("SELECT label FROM items WHERE id = 1", [], |r| {
+                    r.get(0usize)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(label, "healthy");
+
+    // Positive control: a valid snapshot installs cleanly after rejections and survives reopen.
+    let mut source = Machine::open(&dir.path().join("valid-source.db"), conf.clone()).unwrap();
+    let (valid_delta, ()) = source
+        .prepare(|c| {
+            c.execute_batch(
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT); \
+                 INSERT INTO items VALUES (1, 'from-valid-snap');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        apply(&mut source, 1, &valid_delta.encode().unwrap())[0]
+            .result
+            .is_ok()
+    );
+    let mut valid_snap = Vec::new();
+    let (at, snap_conf) = source.image(&mut valid_snap).unwrap();
+    reopened.install(&valid_snap, at, &snap_conf).unwrap();
+    assert!(vdir.join("CURRENT").exists());
+    let installed_label: String = reopened
+        .read(|c| {
+            Ok(
+                c.query_row("SELECT label FROM items WHERE id = 1", [], |r| {
+                    r.get(0usize)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(installed_label, "from-valid-snap");
+    drop(reopened);
+    let mut reopened_after = Machine::open(&victim_path, conf).unwrap();
+    assert_eq!(reopened_after.durable(), at);
+    let persisted_label: String = reopened_after
+        .read(|c| {
+            Ok(
+                c.query_row("SELECT label FROM items WHERE id = 1", [], |r| {
+                    r.get(0usize)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(persisted_label, "from-valid-snap");
+}
+
+/// R3 V1 #2 (`RAFT-V7-S2A`, `CP-T1.8` / `U15`): `bootstrap::inspect_source` validates durable
+/// `gen-N/__amphora_replica` BEFORE returning from `__amphora_baseline`, failing closed on both
+/// corrupt marker files and marker/baseline declaration mismatches.
+#[test]
+fn s2a_r3_inspect_source_fails_closed_on_corrupt_or_conflicting_marker_with_baseline_table() {
+    use amphora::db::Db;
+    use amphora::replication::bootstrap;
+    use amphora_api::Refusal;
+    use amphora_engine::storage::versioned::switch::AppliedReadPoint;
+    use amphora_engine::{
+        ConnectOpts, Database as EngineDatabase, DatabaseOpts, OpenOptions, PlatformIO,
+        SqliteDialect,
+    };
+    use hyper_raft::wire::Record;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    #[derive(serde::Serialize)]
+    struct ReplicaMarkerFile {
+        applied_index: u64,
+        applied_term: u64,
+        #[serde(with = "serde_bytes_wire")]
+        configuration: Vec<u8>,
+        closed_micros: Option<u64>,
+    }
+    mod serde_bytes_wire {
+        pub fn serialize<S: serde::Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_bytes(bytes)
+        }
+    }
+    #[derive(serde::Serialize)]
+    struct ReplicaMarkerBaseline {
+        declaration: Option<amphora_api::replication::Bootstrap>,
+        baseline_complete: bool,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.db");
+    {
+        let db = Db::open_versioned(&src).unwrap();
+        db.exec(
+            "CREATE TABLE retained(id INTEGER PRIMARY KEY, label TEXT); \
+             INSERT INTO retained VALUES (1, 'seeded');",
+        )
+        .unwrap();
+        db.flusher()().unwrap();
+    }
+    let decl = bootstrap::inspect_source(&src, 1).unwrap();
+
+    let src_bl = dir.path().join("src_bl.db");
+    {
+        let db = Db::open_versioned(&src_bl).unwrap();
+        db.exec(
+            "CREATE TABLE __amphora_baseline (id INTEGER PRIMARY KEY CHECK(id = 1), source TEXT NOT NULL, identity BLOB NOT NULL, complete INTEGER NOT NULL, received TEXT NOT NULL, total TEXT NOT NULL, image BLOB NOT NULL)",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO __amphora_baseline VALUES (1, '1', ?1, 1, '10', '10', x'')",
+            [amphora_engine::Value::from_slice(&decl.source_id).unwrap()],
+            |_| Ok(true),
+        )
+        .unwrap();
+        db.flusher()().unwrap();
+    }
+    let mut inner_snap = Vec::new();
+    amphora_engine::storage::versioned::switch::open(src_bl.to_str().unwrap(), false, None)
+        .unwrap()
+        .write_snapshot(&mut inner_snap)
+        .unwrap();
+
+    let conf = ConfState {
+        voters: vec![1],
+        ..ConfState::default()
+    };
+    let mut conf_bytes = Vec::new();
+    conf.encode(&mut conf_bytes);
+    let make_marker = |declaration: Option<amphora_api::replication::Bootstrap>| {
+        postcard::to_extend(
+            &ReplicaMarkerBaseline {
+                declaration,
+                baseline_complete: true,
+            },
+            postcard::to_allocvec(&ReplicaMarkerFile {
+                applied_index: 3,
+                applied_term: 1,
+                configuration: conf_bytes.clone(),
+                closed_micros: None,
+            })
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let ap = AppliedReadPoint {
+        applied_index: 3,
+        applied_term: 1,
+        closed_micros: 0,
+        mvcc_ts: 0,
+        gen_id: 1,
+    };
+
+    let install_node = |node_path: &std::path::Path, marker: &[u8]| {
+        let io: Arc<dyn amphora_engine::IO> = Arc::new(PlatformIO::new().unwrap());
+        let opts = OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(
+                DatabaseOpts::new()
+                    .with_without_rowid(true)
+                    .with_views(true),
+            )
+            .with_versioned_storage();
+        let edb = EngineDatabase::do_open(io, node_path.to_str().unwrap(), opts).unwrap();
+        let storage = edb
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap()
+            .versioned_storage()
+            .unwrap();
+        storage
+            .install_snapshot(Cursor::new(&inner_snap), Some(ap), Some(marker))
+            .unwrap();
+    };
+
+    // Part A: Matching marker + baseline table succeeds, then corrupting `gen-1/__amphora_replica`
+    // fails closed across `is_replica`, `inspect_source`, and `Machine::open`.
+    let corrupt_path = dir.path().join("corrupt.db");
+    install_node(&corrupt_path, &make_marker(Some(decl.clone())));
+    assert_eq!(bootstrap::inspect_source(&corrupt_path, 1).unwrap(), decl);
+
+    let marker_file = dir
+        .path()
+        .join("corrupt.db-versioned")
+        .join("gen-1")
+        .join("__amphora_replica");
+    assert!(marker_file.exists());
+    std::fs::write(&marker_file, b"\xff\xff\xffcorrupt_marker").unwrap();
+
+    assert!(matches!(
+        bootstrap::is_replica(&corrupt_path),
+        Err(Refusal::Fenced(_))
+    ));
+    assert!(matches!(
+        bootstrap::inspect_source(&corrupt_path, 1),
+        Err(Refusal::Fenced(_))
+    ));
+    assert!(matches!(
+        Machine::open(&corrupt_path, conf.clone()),
+        Err(Refusal::Fenced(_))
+    ));
+
+    // Part B: Marker file declaring `None` contradicting `__amphora_baseline` fails closed.
+    let mismatch_path = dir.path().join("mismatch.db");
+    install_node(&mismatch_path, &make_marker(None));
+    assert!(matches!(
+        bootstrap::inspect_source(&mismatch_path, 1),
+        Err(Refusal::Fenced(_))
+    ));
+    assert!(matches!(
+        Machine::open(&mismatch_path, conf),
+        Err(Refusal::Fenced(_))
+    ));
+}
+
+/// R3 V1 P3 #1 (`RAFT-V7-S2A`, `CP-T1.8`): `Database::open_replicated` refuses populated legacy
+/// Store `-wal2` segments and dangling `-wal2` symlinks without creating `-versioned` storage.
+#[test]
+fn s2a_r3_open_replicated_refuses_legacy_wal2_segment() {
+    use amphora::database::Database;
+    use amphora_api::{Refusal, replication::ReplicaConfig};
+    use std::time::{Duration, Instant};
+
+    let until = || Instant::now() + Duration::from_secs(30);
+    let cfg = || ReplicaConfig {
+        node_id: 1,
+        voters: vec![1],
+        learners: Vec::new(),
+        bootstrap: None,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let wal2_db = dir.path().join("wal2only.db");
+    let wal2_log = dir.path().join("wal2only.raft.log");
+    std::fs::write(dir.path().join("wal2only.db-wal2"), b"legacy-wal2-bytes").unwrap();
+
+    let refused = Database::open_replicated(&wal2_db, &wal2_log, cfg(), until());
+    assert!(
+        matches!(refused, Err(Refusal::Invalid { ref what, .. }) if what == "database storage"),
+        "expected Refusal::Invalid(database storage) for -wal2 segment, got {:?}",
+        refused.as_ref().map(|_| "Ok")
+    );
+    assert!(!dir.path().join("wal2only.db-versioned").exists());
+    assert!(!wal2_log.exists());
+
+    #[cfg(unix)]
+    {
+        let dangling_db = dir.path().join("dangling.db");
+        let dangling_log = dir.path().join("dangling.raft.log");
+        std::os::unix::fs::symlink(
+            dir.path().join("missing-target-wal2"),
+            dir.path().join("dangling.db-wal2"),
+        )
+        .unwrap();
+        let refused_sym = Database::open_replicated(&dangling_db, &dangling_log, cfg(), until());
+        assert!(
+            matches!(refused_sym, Err(Refusal::Invalid { ref what, .. }) if what == "database storage"),
+            "expected Refusal::Invalid(database storage) for dangling -wal2 symlink, got {:?}",
+            refused_sym.as_ref().map(|_| "Ok")
+        );
+        assert!(!dir.path().join("dangling.db-versioned").exists());
+        assert!(!dangling_log.exists());
+    }
+}

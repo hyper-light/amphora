@@ -904,8 +904,8 @@ impl VersionedDisk for ReadOnlyOverlayDisk {
     }
 }
 
-/// Read-only in-memory [`IO`] shim that binds [`Database::do_open`] directly to an existing
-/// staged [`VersionedStorage`] without opening any host files, touching the process registry, or
+/// In-memory [`IO`] shim that binds [`Database::do_open`] directly to an existing staged
+/// [`VersionedStorage`] without opening any host files, touching the process registry, or
 /// allocating a second storage instance.
 struct StagedStorageIo {
     inner: MemoryIO,
@@ -1016,18 +1016,17 @@ impl Db {
         Self::open_versioned_made(path)
     }
 
-    /// Opens a read-only SQL handle bound directly to an unpublished disk-backed staged
+    /// Opens a writable SQL handle bound directly to an unpublished disk-backed staged
     /// [`VersionedStorage`] generation (used inside `Storage::install_snapshot_validated` to
-    /// validate snapshot catalogs before swapping `CURRENT`, with `O(page_size)` RAM and `1x`
-    /// write amplification). Callers must drop this handle before returning from the validator so
-    /// no reference to the staged storage escapes.
+    /// validate and initialize snapshot catalogs before swapping `CURRENT`, with `O(page_size)`
+    /// RAM and `1x` write amplification). Callers must drop this handle before returning from the
+    /// validator so no reference to the staged storage escapes.
     pub(crate) fn open_versioned_staged(storage: Arc<VersionedStorage>) -> anyhow::Result<Self> {
         let io: Arc<dyn IO> = Arc::new(StagedStorageIo {
             inner: MemoryIO::new(),
             storage,
         });
         let opts = OpenOptions::new(Arc::new(SqliteDialect))
-            .flags(OpenFlags::ReadOnly)
             .db_opts(
                 DatabaseOpts::new()
                     .with_without_rowid(true)
@@ -1040,8 +1039,8 @@ impl Db {
         let db = Database::do_open(Arc::clone(&io), ":memory:", opts).map_err(fail)?;
         let conn = connect_versioned(&db).map_err(fail)?;
         conn.set_statement_journals(false);
-        conn.set_query_only(true);
-        Ok(Self {
+        conn.set_versioned_deferred_sync(true);
+        let d = Self {
             io,
             db,
             conn,
@@ -1053,7 +1052,9 @@ impl Db {
             backup: None,
             lock: None,
             in_read_only_snap: false,
-        })
+        };
+        d.exec("PRAGMA foreign_keys = ON")?;
+        Ok(d)
     }
 
     /// Opens a database directly on `Versioned` storage in an existing directory (`SyncMode::Full`
