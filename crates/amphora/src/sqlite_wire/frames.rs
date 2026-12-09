@@ -1206,7 +1206,6 @@ impl FrameWriter {
                 self.buf = Vec::new();
                 let _ = self.held.cover(0);
             }
-            self.held.release_spare();
             self.full = false;
         } else if self.cursor.saturating_mul(2) >= self.buf.len() {
             self.compact();
