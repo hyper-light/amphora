@@ -1050,7 +1050,7 @@ fn execute_wave_on_scratch(
 
     conn.set_foreign_keys_enabled(key.foreign_keys_enabled);
 
-    if let Err(err) = conn.execute("BEGIN") {
+    if let Err(err) = conn.begin_deferred_txn() {
         mark_all_row_error(&mut scratch.outcomes, &engine(err));
         return None;
     }
@@ -1210,7 +1210,7 @@ fn mark_all_row_error(outcomes: &mut [EntryResult], err: &PgError) {
 
 fn rollback_quietly(conn: &Arc<Connection>) {
     if !conn.get_auto_commit()
-        && let Err(error) = conn.execute("ROLLBACK")
+        && let Err(error) = conn.rollback_txn()
     {
         tracing::warn!(target: TARGET, event = "rollback_failed", %error);
     }

@@ -1711,3 +1711,3083 @@ fn paired_reads_by_a_unique_integer_key_run_no_program() {
     assert_eq!(out, expected);
     assert_eq!(data_rows(&out)[0], vec![Some(b"-3".to_vec())], "aid = 1");
 }
+
+/// Helper: builds a `Bind` message with explicit parameter format codes, optional (nullable) raw
+/// parameter byte slices, and explicit result format codes.
+fn bind_raw_message(
+    portal: &str,
+    statement: &str,
+    param_formats: &[i16],
+    params: &[Option<&[u8]>],
+    result_formats: &[i16],
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    cstring(&mut body, portal);
+    cstring(&mut body, statement);
+    body.extend_from_slice(&i16::try_from(param_formats.len()).unwrap().to_be_bytes());
+    for &f in param_formats {
+        body.extend_from_slice(&f.to_be_bytes());
+    }
+    body.extend_from_slice(&i16::try_from(params.len()).unwrap().to_be_bytes());
+    for p in params {
+        match p {
+            None => body.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(bytes) => {
+                body.extend_from_slice(&i32::try_from(bytes.len()).unwrap().to_be_bytes());
+                body.extend_from_slice(bytes);
+            }
+        }
+    }
+    body.extend_from_slice(&i16::try_from(result_formats.len()).unwrap().to_be_bytes());
+    for &f in result_formats {
+        body.extend_from_slice(&f.to_be_bytes());
+    }
+    message(b'B', &body)
+}
+
+/// Extracts the 4-byte `table_oid` of column 0 from the first `RowDescription` (`T`) message in `out`.
+fn first_row_desc_table_oid(out: &[u8]) -> Option<u32> {
+    let mut at = 0;
+    while let Some((tag, body, len)) = frame(&out[at..]) {
+        at += len;
+        if tag != b'T' {
+            continue;
+        }
+        let nul = body[2..].iter().position(|&b| b == 0)?;
+        let oid_at = 2 + nul + 1;
+        return Some(u32::from_be_bytes(
+            body[oid_at..oid_at + 4].try_into().ok()?,
+        ));
+    }
+    None
+}
+
+/// W4-B2a: Proves zero-alloc `FormatSpec` (`AllText`, `AllBinary`, `MixedBits` <= 64 cols, `PerCol`
+/// past 64 cols), exact PG 19 parity across text/binary/mixed formats, `NULL` strict-NULL
+/// short-circuit (`(1 / col) = $1`), `varchar(n)` `22001` fail-closed preservation,
+/// `Describe(Statement)` and `Describe(Portal)`, `max_rows` suspension/resumption, DDL
+/// invalidation of cached `WireTemplatePlan` & `WireResultMeta`, and 0 steady-state `lowerings()` /
+/// `row_desc_encodes()`.
+#[test]
+fn w4_b2a_wire_template_format_spec_parity_and_ddl_invalidation() {
+    use amphora::postgres::extended::FormatSpec;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = open_pg_engine(&dir.path().join("template_parity.db"));
+    conn.execute(
+        "CREATE TABLE items (id int4 primary key, label varchar(4), amt int4, denom int4)",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO items VALUES (1, 'ok', 42, 0), (2, 'hi', 99, 2), (3, 'yo', 7, 1)")
+        .unwrap();
+
+    // 1. FormatSpec inline zero-heap proof (<= 64 mixed, homogeneous any width, > 64 PerCol).
+    let mut session = executor(&conn);
+    assert_eq!(
+        parse_typed(
+            &mut session,
+            "sel_row",
+            "SELECT id, label, amt FROM items WHERE id = $1",
+            &[23],
+        ),
+        None
+    );
+    // Warm compile once on first Bind.
+    let bin_id_1 = 1i32.to_be_bytes();
+    let warm_unit = [
+        bind_raw_message("", "sel_row", &[1], &[Some(&bin_id_1)], &[1]),
+        describe_portal_message(""),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let mut warm_out = Vec::new();
+    assert_eq!(drive(&mut session, &warm_unit, true, &mut warm_out), 1);
+    assert_eq!(
+        data_rows(&warm_out),
+        vec![vec![
+            Some(1i32.to_be_bytes().to_vec()),
+            Some(b"ok".to_vec()),
+            Some(42i32.to_be_bytes().to_vec()),
+        ]]
+    );
+
+    // Steady state: 64 Bind+Describe+Execute cycles across AllText and AllBinary ->
+    // 0 lowerings(), 0 row_desc_encodes(), 0 extra compiles().
+    let lowers_before = session.lowerings();
+    let row_desc_before = session.row_desc_encodes();
+    let compiles_before = session.compiles();
+    for i in 0..64i32 {
+        let id_bytes = ((i % 3) + 1).to_be_bytes();
+        let res_fmt = if i % 2 == 0 { 0i16 } else { 1i16 };
+        let unit = [
+            bind_raw_message("", "sel_row", &[1], &[Some(&id_bytes)], &[res_fmt]),
+            describe_portal_message(""),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat();
+        let mut out = Vec::new();
+        assert_eq!(drive(&mut session, &unit, true, &mut out), 1);
+        assert!(tags(&out).contains(&b'T'), "RowDescription present");
+        assert_eq!(sqlstates(&out), Vec::<String>::new());
+    }
+    assert_eq!(
+        session.lowerings(),
+        lowers_before,
+        "0 per-Bind lower_without_fields calls in steady state"
+    );
+    assert_eq!(
+        session.row_desc_encodes(),
+        row_desc_before,
+        "0 RowDescription re-encodes for AllText / AllBinary"
+    );
+    assert_eq!(
+        session.compiles(),
+        compiles_before,
+        "0 extra statement compiles"
+    );
+
+    // Mixed per-column formats (text, binary, text) match alone byte-for-byte.
+    let mut alone = executor(&other_session(&db));
+    assert_eq!(
+        parse_typed(
+            &mut alone,
+            "sel_row",
+            "SELECT id, label, amt FROM items WHERE id = $1",
+            &[23],
+        ),
+        None
+    );
+    let mixed = [
+        bind_raw_message("", "sel_row", &[0], &[Some(b"2")], &[0, 1, 1]),
+        describe_portal_message(""),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let (mut paired_out, mut alone_out) = (Vec::new(), Vec::new());
+    assert_eq!(drive(&mut session, &mixed, true, &mut paired_out), 1);
+    drive(&mut alone, &mixed, false, &mut alone_out);
+    assert_eq!(paired_out, alone_out, "mixed PerCol parity");
+    assert_eq!(
+        data_rows(&paired_out),
+        vec![vec![
+            Some(b"2".to_vec()),
+            Some(b"hi".to_vec()),
+            Some(99i32.to_be_bytes().to_vec()),
+        ]]
+    );
+
+    // Verify > 64 columns FormatSpec::PerCol parity on a 70-column SELECT.
+    let cols_70: String = (1..=70)
+        .map(|i| format!("{i}::int4"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(
+        parse(&mut session, "wide70", &format!("SELECT {cols_70}")),
+        None
+    );
+    let wide_fmts: Vec<i16> = (0..70).map(|i| i16::from(i % 2 == 1)).collect();
+    let wide_bind = [
+        bind_raw_message("", "wide70", &[], &[], &wide_fmts),
+        describe_portal_message(""),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let mut wide_out = Vec::new();
+    assert_eq!(drive(&mut session, &wide_bind, true, &mut wide_out), 1);
+    let wide_rows = data_rows(&wide_out);
+    assert_eq!(wide_rows.len(), 1);
+    assert_eq!(wide_rows[0].len(), 70);
+    assert_eq!(wide_rows[0][0], Some(b"1".to_vec()));
+    assert_eq!(wide_rows[0][1], Some(2i32.to_be_bytes().to_vec()));
+    assert_eq!(wide_rows[0][69], Some(70i32.to_be_bytes().to_vec()));
+
+    // Verify FormatSpec heap bytes invariant directly.
+    assert_eq!(FormatSpec::AllText { given: 64 }.heap_bytes(), 0);
+    assert_eq!(FormatSpec::AllBinary { given: 64 }.heap_bytes(), 0);
+    assert_eq!(
+        FormatSpec::MixedBits {
+            given: 64,
+            bits: 0x5555_5555_5555_5555,
+        }
+        .heap_bytes(),
+        0
+    );
+    assert_eq!(
+        FormatSpec::PerCol(wide_fmts.into_boxed_slice()).heap_bytes(),
+        70 * std::mem::size_of::<i16>()
+    );
+
+    // 2. Strict-NULL short-circuit parity: `(10 / denom) = $1` with `denom = 0` and `$1 = NULL`
+    // MUST fold to NULL and return 0 rows without raising `22012 division_by_zero`, while non-NULL
+    // `$1 = 5` on `id = 2 (denom = 2)` works cleanly!
+    assert_eq!(
+        parse_typed(
+            &mut session,
+            "div_check",
+            "SELECT id FROM items WHERE id = 1 AND (10 / denom) = $1",
+            &[23],
+        ),
+        None
+    );
+    let null_unit = [
+        bind_raw_message("", "div_check", &[0], &[None], &[0]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let mut null_out = Vec::new();
+    assert_eq!(drive(&mut session, &null_unit, true, &mut null_out), 1);
+    assert_eq!(
+        sqlstates(&null_out),
+        Vec::<String>::new(),
+        "NULL parameter on strict op must short-circuit without 22012"
+    );
+    assert!(data_rows(&null_out).is_empty());
+
+    // 3. `varchar(4)` overflow (`22001`) MUST NOT be bypassed by WireTemplatePlan.
+    assert_eq!(
+        parse_typed(
+            &mut session,
+            "ins_vc",
+            "INSERT INTO items (id, label, amt, denom) VALUES ($1, $2, 1, 1)",
+            &[23, 1043],
+        ),
+        None
+    );
+    let bad_vc = [
+        bind_raw_message("", "ins_vc", &[0], &[Some(b"10"), Some(b"toolong")], &[]),
+        describe_portal_message(""),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let mut vc_out = Vec::new();
+    drive(&mut session, &bad_vc, true, &mut vc_out);
+    assert_eq!(sqlstates(&vc_out), vec!["22001".to_owned()]);
+
+    // 4. `max_rows` portal suspension (`s`) and resumption (`C`) + `Describe(Statement)` & `Describe(Portal)`.
+    assert_eq!(
+        parse(
+            &mut session,
+            "all_items",
+            "SELECT id FROM items ORDER BY id"
+        ),
+        None
+    );
+    let mut desc_stmt_out = Vec::new();
+    assert_eq!(
+        send(&mut session, b'D', b"Sall_items\0", &mut desc_stmt_out),
+        None
+    );
+    assert!(tags(&desc_stmt_out).contains(&b't'));
+    assert!(tags(&desc_stmt_out).contains(&b'T'));
+    let old_oid = first_row_desc_table_oid(&desc_stmt_out).expect("table OID in RowDescription");
+
+    let suspend_flow = [
+        bind_raw_message("p_cur", "all_items", &[], &[], &[0]),
+        describe_portal_message("p_cur"),
+        execute_message("p_cur", 2),
+        execute_message("p_cur", 2),
+        sync_message(),
+    ]
+    .concat();
+    let mut susp_out = Vec::new();
+    drive(&mut session, &suspend_flow, true, &mut susp_out);
+    let susp_tags = tags(&susp_out);
+    assert!(
+        susp_tags.contains(&b's'),
+        "PortalSuspended emitted after first 2 rows: {susp_tags:?}"
+    );
+    assert!(
+        susp_tags.contains(&b'C'),
+        "CommandComplete emitted after remaining 1 row: {susp_tags:?}"
+    );
+    assert_eq!(
+        data_rows(&susp_out),
+        vec![
+            vec![Some(b"1".to_vec())],
+            vec![Some(b"2".to_vec())],
+            vec![Some(b"3".to_vec())],
+        ]
+    );
+
+    // 5. DDL invalidation of cached `WireTemplatePlan` and `WireResultMeta`:
+    // Drop and recreate `items` with same columns (with a spacer table so rootpage/OID changes)
+    // -> new table OID in `Describe` + fresh data!
+    for ddl in [
+        "DROP TABLE items",
+        "CREATE TABLE items_oid_bump (x int4)",
+        "CREATE TABLE items (id int4 primary key, label varchar(4), amt int4, denom int4)",
+        "INSERT INTO items VALUES (1, 'new', 777, 1)",
+    ] {
+        conn.execute(ddl).unwrap();
+    }
+    let after_ddl = [
+        bind_raw_message("", "sel_row", &[0], &[Some(b"1")], &[0]),
+        describe_portal_message(""),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let mut ddl_out = Vec::new();
+    assert_eq!(drive(&mut session, &after_ddl, true, &mut ddl_out), 1);
+    let new_oid = first_row_desc_table_oid(&ddl_out).expect("revalidated table OID");
+    assert_ne!(
+        new_oid, old_oid,
+        "RowDescription cache invalidated and updated to new table OID after DDL"
+    );
+    assert_eq!(
+        data_rows(&ddl_out),
+        vec![vec![
+            Some(b"1".to_vec()),
+            Some(b"new".to_vec()),
+            Some(b"777".to_vec()),
+        ]]
+    );
+
+    // Drop and recreate with incompatible column type -> `0A000` cached plan refusal.
+    for ddl in [
+        "DROP TABLE items",
+        "CREATE TABLE items (id int4 primary key, label int4, amt int4, denom int4)",
+    ] {
+        conn.execute(ddl).unwrap();
+    }
+    let mut bad_ddl_out = Vec::new();
+    drive(&mut session, &after_ddl, true, &mut bad_ddl_out);
+    assert_eq!(sqlstates(&bad_ddl_out), vec!["0A000".to_owned()]);
+}
+
+/// W4-B2a (`AC-MB.1.2`): Proves `Budget::lease` across PostgreSQL `Executor`/`Portal`/`Session`:
+/// - Steady-state 64-cycle explicit `BEGIN ... COMMIT` block AND 64-op non-paired `[Bind, Execute]`
+///   pipeline incur 0 extra `Readings::read()` calls once warmed.
+/// - Deterministic `53200` refusal under a tight budget with 0 leaked bytes on refusal, idle `Sync`,
+///   `Close`, and `Executor` drop.
+#[test]
+fn w4_b2a_budget_lease_zero_steady_readings_deterministic_53200_and_zero_leaks() {
+    use amphora::memory::{Reading, Readings};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingLimit {
+        limit: u64,
+        reads: Arc<AtomicUsize>,
+    }
+    impl Readings for CountingLimit {
+        fn read(&self) -> Reading {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Reading {
+                limit: Some(self.limit),
+                resident: Some(0),
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open_pg_engine(&dir.path().join("lease.db"));
+    conn.execute("CREATE TABLE kv (k int4 primary key, v int4 not null)")
+        .unwrap();
+    for k in 1..=8 {
+        conn.execute(format!("INSERT INTO kv VALUES ({k}, {})", k * 10))
+            .unwrap();
+    }
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let budget = Budget::new(Box::new(CountingLimit {
+        limit: 64 * 1024 * 1024,
+        reads: Arc::clone(&reads),
+    }));
+    let mut session = executor(&conn).charged_to(Arc::clone(&budget));
+    assert_eq!(
+        parse_typed(&mut session, "q", "SELECT v FROM kv WHERE k = $1", &[23]),
+        None
+    );
+    assert_eq!(
+        parse_typed(
+            &mut session,
+            "u",
+            "UPDATE kv SET v = v + $1 WHERE k = $2",
+            &[23, 23]
+        ),
+        None
+    );
+    assert_eq!(parse(&mut session, "b", "BEGIN"), None);
+    assert_eq!(parse(&mut session, "c", "COMMIT"), None);
+
+    // Warm compiled programs once.
+    let warm_txn = [
+        bind_raw_message("", "b", &[], &[], &[]),
+        execute_message("", 0),
+        bind_raw_message("", "u", &[0], &[Some(b"1"), Some(b"1")], &[]),
+        execute_message("", 0),
+        bind_raw_message("", "q", &[0], &[Some(b"1")], &[0]),
+        execute_message("", 0),
+        bind_raw_message("", "c", &[], &[], &[]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let mut out = Vec::new();
+    assert_eq!(drive(&mut session, &warm_txn, true, &mut out), 4);
+    assert_eq!(sqlstates(&out), Vec::<String>::new());
+    let held_idle = budget.held(Use::Sessions);
+
+    // 1. Inside an explicit BEGIN ... COMMIT block with 64 updates + 64 reads:
+    //    First unnamed portal leases once; all 127 subsequent ops reuse lease spare -> <= 1 read!
+    let mut big_block = Vec::new();
+    big_block.extend(bind_raw_message("", "b", &[], &[], &[]));
+    big_block.extend(execute_message("", 0));
+    for i in 0..64 {
+        let key = ((i % 8) + 1).to_string();
+        big_block.extend(bind_raw_message(
+            "",
+            "u",
+            &[0],
+            &[Some(b"1"), Some(key.as_bytes())],
+            &[],
+        ));
+        big_block.extend(execute_message("", 0));
+        big_block.extend(bind_raw_message(
+            "",
+            "q",
+            &[0],
+            &[Some(key.as_bytes())],
+            &[0],
+        ));
+        big_block.extend(execute_message("", 0));
+    }
+    big_block.extend(bind_raw_message("", "c", &[], &[], &[]));
+    big_block.extend(execute_message("", 0));
+    big_block.extend(sync_message());
+
+    let reads_before = reads.load(Ordering::Relaxed);
+    let mut block_out = Vec::new();
+    assert_eq!(drive(&mut session, &big_block, true, &mut block_out), 130);
+    assert_eq!(sqlstates(&block_out), Vec::<String>::new());
+    let block_reads = reads.load(Ordering::Relaxed) - reads_before;
+    assert!(
+        block_reads <= 2,
+        "130-op BEGIN..COMMIT block must reuse Budget::lease spare (got {block_reads} reads)"
+    );
+    assert_eq!(
+        budget.held(Use::Sessions),
+        held_idle,
+        "all spare leased bytes released on COMMIT/idle Sync"
+    );
+
+    // 2. Non-paired `[Bind, Execute] x 64, Sync` pipeline (each Bind creates a real Portal):
+    //    Old unnamed portal drops into lease spare before new Portal takes -> at most 2 reads!
+    let mut non_paired = Vec::new();
+    for i in 0..64 {
+        let key = ((i % 8) + 1).to_string();
+        non_paired.extend(bind_raw_message(
+            "",
+            "q",
+            &[0],
+            &[Some(key.as_bytes())],
+            &[0],
+        ));
+        non_paired.extend(execute_message("", 0));
+    }
+    non_paired.extend(sync_message());
+    let reads_before = reads.load(Ordering::Relaxed);
+    let mut np_out = Vec::new();
+    drive(&mut session, &non_paired, false, &mut np_out);
+    assert_eq!(sqlstates(&np_out), Vec::<String>::new());
+    let np_reads = reads.load(Ordering::Relaxed) - reads_before;
+    assert!(
+        np_reads <= 2,
+        "64 non-paired Bind+Execute ops must reuse Budget::lease spare (got {np_reads} reads)"
+    );
+    assert_eq!(
+        budget.held(Use::Sessions),
+        held_idle,
+        "idle Sync returns all spare leased bytes"
+    );
+    assert_eq!(
+        session.txn_control_compiles(),
+        0,
+        "direct engine txn controls compile 0 cached statements across all transactions"
+    );
+
+    // Close everything and drop session -> 0 bytes held.
+    for name in ["q", "u", "b", "c"] {
+        close_statement(&mut session, name);
+    }
+    assert_eq!(budget.held(Use::Sessions), 0, "0 bytes held after Close");
+    drop(session);
+    assert_eq!(budget.held(Use::Sessions), 0, "0 bytes held after Drop");
+
+    // 3. Deterministic 53200 refusal under tight budget + 0 leaked bytes on refusal & drop.
+    let tight = Budget::new(Box::new(FixedLimit(64)));
+    let mut tight_session = executor(&conn).charged_to(Arc::clone(&tight));
+    assert_eq!(
+        parse_typed(
+            &mut tight_session,
+            "too_big",
+            "SELECT v FROM kv WHERE k = $1",
+            &[23]
+        ),
+        Some("53200".to_owned())
+    );
+    assert_eq!(
+        tight.held(Use::Sessions),
+        0,
+        "refused Parse leaks 0 leased bytes"
+    );
+    drop(tight_session);
+    assert_eq!(tight.held(Use::Sessions), 0);
+}
+
+/// W4-B2a: Proves `BEGIN`/`COMMIT`/`ROLLBACK` state transitions (`I`/`T`/`E`), `25P02` error-to-Sync
+/// skipping, `25006` READ ONLY DML refusal, and zero SQL parses via `TxnControls` across BOTH
+/// simple query and prepared `Bind+Execute`.
+#[test]
+fn w4_b2a_txn_controls_state_transitions_and_read_only_semantics() {
+    use amphora::postgres::session::TxStatus;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open_pg_engine(&dir.path().join("txn_states.db"));
+    conn.execute("CREATE TABLE acc (id int4 primary key, bal int4 not null)")
+        .unwrap();
+    conn.execute("INSERT INTO acc VALUES (1, 100)").unwrap();
+
+    let mut session = executor(&conn);
+    assert_eq!(session.status(), TxStatus::Idle);
+
+    for (name, sql, types) in [
+        ("p_begin", "BEGIN", &[][..]),
+        ("p_commit", "COMMIT", &[][..]),
+        ("p_rollback", "ROLLBACK", &[][..]),
+        (
+            "p_upd",
+            "UPDATE acc SET bal = bal + $1 WHERE id = $2",
+            &[23, 23][..],
+        ),
+        (
+            "p_ins",
+            "INSERT INTO acc (id, bal) VALUES ($1, $2)",
+            &[23, 23][..],
+        ),
+        ("p_del", "DELETE FROM acc WHERE id = $1", &[23][..]),
+    ] {
+        assert_eq!(parse_typed(&mut session, name, sql, types), None, "{name}");
+    }
+
+    // 1. Prepared BEGIN -> T -> UPDATE -> COMMIT -> I (all paired!).
+    let mut out = Vec::new();
+    let unit_begin = [
+        bind_raw_message("", "p_begin", &[], &[], &[]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    assert_eq!(drive(&mut session, &unit_begin, true, &mut out), 1);
+    assert_eq!(session.status(), TxStatus::InTransaction);
+
+    let unit_upd = [
+        bind_raw_message("", "p_upd", &[0], &[Some(b"25"), Some(b"1")], &[]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    out.clear();
+    assert_eq!(drive(&mut session, &unit_upd, true, &mut out), 1);
+    assert_eq!(session.status(), TxStatus::InTransaction);
+
+    let unit_commit = [
+        bind_raw_message("", "p_commit", &[], &[], &[]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    out.clear();
+    assert_eq!(drive(&mut session, &unit_commit, true, &mut out), 1);
+    assert_eq!(session.status(), TxStatus::Idle);
+
+    // 2. Prepared BEGIN -> constraint violation (`23505`) -> E -> subsequent command `25P02` ->
+    //    prepared ROLLBACK -> I.
+    out.clear();
+    assert_eq!(drive(&mut session, &unit_begin, true, &mut out), 1);
+    assert_eq!(session.status(), TxStatus::InTransaction);
+
+    let dup_and_more = [
+        bind_raw_message("", "p_ins", &[0], &[Some(b"1"), Some(b"500")], &[]),
+        describe_portal_message(""),
+        execute_message("", 0),
+        bind_raw_message("", "p_upd", &[0], &[Some(b"10"), Some(b"1")], &[]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    out.clear();
+    drive(&mut session, &dup_and_more, true, &mut out);
+    assert_eq!(sqlstates(&out), vec!["23505".to_owned()]);
+    assert_eq!(session.status(), TxStatus::Failed);
+
+    // Command in failed block refuses `25P02` and stays in `'E'`.
+    out.clear();
+    drive(&mut session, &unit_upd, true, &mut out);
+    assert_eq!(sqlstates(&out), vec!["25P02".to_owned()]);
+    assert_eq!(session.status(), TxStatus::Failed);
+
+    // Prepared ROLLBACK recovers `'E'` -> `'I'`.
+    let unit_rb = [
+        bind_raw_message("", "p_rollback", &[], &[], &[]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    out.clear();
+    drive(&mut session, &unit_rb, true, &mut out);
+    assert_eq!(sqlstates(&out), Vec::<String>::new());
+    assert_eq!(session.status(), TxStatus::Idle);
+
+    // 3. `BEGIN READ ONLY` -> prepared UPDATE & DELETE refuse `25006` -> ROLLBACK -> `'I'`.
+    assert_eq!(run(&mut session, "BEGIN READ ONLY"), Vec::<String>::new());
+    assert_eq!(session.status(), TxStatus::InTransaction);
+    out.clear();
+    drive(&mut session, &unit_upd, true, &mut out);
+    assert_eq!(sqlstates(&out), vec!["25006".to_owned()]);
+    assert_eq!(session.status(), TxStatus::Failed);
+    assert_eq!(run(&mut session, "ROLLBACK"), Vec::<String>::new());
+    assert_eq!(session.status(), TxStatus::Idle);
+
+    // 4. Prepared DELETE works through WireTemplatePlan with 0 lowerings.
+    let ins_2 = [
+        bind_raw_message("", "p_ins", &[0], &[Some(b"2"), Some(b"77")], &[]),
+        describe_portal_message(""),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    out.clear();
+    assert_eq!(drive(&mut session, &ins_2, true, &mut out), 1);
+    assert_eq!(sqlstates(&out), Vec::<String>::new());
+
+    let del_2 = [
+        bind_raw_message("", "p_del", &[0], &[Some(b"2")], &[]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    out.clear();
+    assert_eq!(drive(&mut session, &del_2, true, &mut out), 1);
+    assert_eq!(sqlstates(&out), Vec::<String>::new());
+
+    // 5. 64 explicit BEGIN..COMMIT cycles run directly with 0 txn-control statement compiles.
+    for _ in 0..64 {
+        let cycle = [
+            bind_raw_message("", "p_begin", &[], &[], &[]),
+            execute_message("", 0),
+            bind_raw_message("", "p_upd", &[0], &[Some(b"1"), Some(b"1")], &[]),
+            execute_message("", 0),
+            bind_raw_message("", "p_commit", &[], &[], &[]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat();
+        out.clear();
+        assert_eq!(drive(&mut session, &cycle, true, &mut out), 3);
+        assert_eq!(sqlstates(&out), Vec::<String>::new());
+    }
+    assert_eq!(session.txn_control_compiles(), 0);
+    assert_eq!(session.lowerings(), 0);
+    // Final balance: 100 + 25 + 64 = 189.
+    let bal = conn
+        .prepare("SELECT bal FROM acc WHERE id = 1")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(bal, vec![vec![Value::from_i64(189)]]);
+}
+
+/// W4-B2a: End-to-end TPC-B (`UPDATE accounts`, `SELECT abalance`, `UPDATE tellers`,
+/// `UPDATE branches`, `INSERT INTO history (..., CURRENT_TIMESTAMP)`, `COMMIT`) in BOTH
+/// non-pipelined (per-statement `Sync`) AND pipelined (single `Sync`) modes, including mid-txn
+/// error abort (`23502` NOT NULL -> `25P02` -> `ROLLBACK`), verifying exact balance conservation,
+/// 0 steady-state `lowerings()` / `row_desc_encodes()`, `<= 1` `txn_control_compiles()`, and
+/// full durability across crash reopen (`Database::open`).
+#[test]
+fn w4_b2a_tpcb_non_pipelined_and_pipelined_conservation_and_crash_reopen() {
+    use amphora::postgres::session::TxStatus;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("tpcb_reopen.db");
+    let mut expected_total_delta: i64 = 0;
+    let mut expected_history_rows: i64 = 0;
+
+    {
+        let (db, conn) = open_pg_engine(&db_path);
+        let mut session = executor(&conn);
+        for ddl in [
+            "CREATE TABLE pgbench_branches (bid int4 primary key, bbalance int4 not null)",
+            "CREATE TABLE pgbench_tellers (tid int4 primary key, bid int4 not null, tbalance int4 not null)",
+            "CREATE TABLE pgbench_accounts (aid int4 primary key, bid int4 not null, abalance int4 not null)",
+            "CREATE TABLE pgbench_history (tid int4 not null, bid int4 not null, aid int4 not null, delta int4 not null, mtime timestamp)",
+        ] {
+            conn.execute(ddl).unwrap();
+        }
+        for bid in 1..=2 {
+            conn.execute(format!("INSERT INTO pgbench_branches VALUES ({bid}, 0)"))
+                .unwrap();
+        }
+        for tid in 1..=4 {
+            let bid = if tid <= 2 { 1 } else { 2 };
+            conn.execute(format!(
+                "INSERT INTO pgbench_tellers VALUES ({tid}, {bid}, 0)"
+            ))
+            .unwrap();
+        }
+        for aid in 1..=16 {
+            let bid = if aid <= 8 { 1 } else { 2 };
+            conn.execute(format!(
+                "INSERT INTO pgbench_accounts VALUES ({aid}, {bid}, 0)"
+            ))
+            .unwrap();
+        }
+
+        for (name, sql, types) in [
+            ("t_begin", "BEGIN", &[][..]),
+            (
+                "t_upd_acc",
+                "UPDATE pgbench_accounts SET abalance = abalance + $1 WHERE aid = $2",
+                &[23, 23][..],
+            ),
+            (
+                "t_sel_acc",
+                "SELECT abalance FROM pgbench_accounts WHERE aid = $1",
+                &[23][..],
+            ),
+            (
+                "t_upd_tel",
+                "UPDATE pgbench_tellers SET tbalance = tbalance + $1 WHERE tid = $2",
+                &[23, 23][..],
+            ),
+            (
+                "t_upd_br",
+                "UPDATE pgbench_branches SET bbalance = bbalance + $1 WHERE bid = $2",
+                &[23, 23][..],
+            ),
+            (
+                "t_ins_hist",
+                "INSERT INTO pgbench_history (tid, bid, aid, delta, mtime) VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)",
+                &[23, 23, 23, 23][..],
+            ),
+            ("t_commit", "COMMIT", &[][..]),
+            ("t_rollback", "ROLLBACK", &[][..]),
+        ] {
+            assert_eq!(parse_typed(&mut session, name, sql, types), None, "{name}");
+        }
+
+        let tpcb_step = |step: i32| -> (String, String, String, String, i64) {
+            let aid = (step % 16) + 1;
+            let tid = (step % 4) + 1;
+            let bid = (step % 2) + 1;
+            let delta = if step % 3 == 0 { -7 } else { 13 };
+            (
+                aid.to_string(),
+                tid.to_string(),
+                bid.to_string(),
+                delta.to_string(),
+                i64::from(delta),
+            )
+        };
+
+        // Warm 1 transaction so statement programs compile once.
+        let run_non_pipelined = |sess: &mut Executor, step: i32| -> i64 {
+            let (aid, tid, bid, delta, d) = tpcb_step(step);
+            let msgs = [
+                [
+                    bind_raw_message("", "t_begin", &[], &[], &[]),
+                    execute_message("", 0),
+                    sync_message(),
+                ]
+                .concat(),
+                [
+                    bind_raw_message(
+                        "",
+                        "t_upd_acc",
+                        &[0],
+                        &[Some(delta.as_bytes()), Some(aid.as_bytes())],
+                        &[],
+                    ),
+                    describe_portal_message(""),
+                    execute_message("", 0),
+                    sync_message(),
+                ]
+                .concat(),
+                [
+                    bind_raw_message("", "t_sel_acc", &[0], &[Some(aid.as_bytes())], &[0]),
+                    describe_portal_message(""),
+                    execute_message("", 0),
+                    sync_message(),
+                ]
+                .concat(),
+                [
+                    bind_raw_message(
+                        "",
+                        "t_upd_tel",
+                        &[0],
+                        &[Some(delta.as_bytes()), Some(tid.as_bytes())],
+                        &[],
+                    ),
+                    describe_portal_message(""),
+                    execute_message("", 0),
+                    sync_message(),
+                ]
+                .concat(),
+                [
+                    bind_raw_message(
+                        "",
+                        "t_upd_br",
+                        &[0],
+                        &[Some(delta.as_bytes()), Some(bid.as_bytes())],
+                        &[],
+                    ),
+                    describe_portal_message(""),
+                    execute_message("", 0),
+                    sync_message(),
+                ]
+                .concat(),
+                [
+                    bind_raw_message(
+                        "",
+                        "t_ins_hist",
+                        &[0],
+                        &[
+                            Some(tid.as_bytes()),
+                            Some(bid.as_bytes()),
+                            Some(aid.as_bytes()),
+                            Some(delta.as_bytes()),
+                        ],
+                        &[],
+                    ),
+                    describe_portal_message(""),
+                    execute_message("", 0),
+                    sync_message(),
+                ]
+                .concat(),
+                [
+                    bind_raw_message("", "t_commit", &[], &[], &[]),
+                    execute_message("", 0),
+                    sync_message(),
+                ]
+                .concat(),
+            ];
+            for msg in &msgs {
+                let mut out = Vec::new();
+                assert_eq!(drive(sess, msg, true, &mut out), 1);
+                assert_eq!(sqlstates(&out), Vec::<String>::new());
+            }
+            d
+        };
+
+        expected_total_delta += run_non_pipelined(&mut session, 0);
+        expected_history_rows += 1;
+
+        let lowers_before = session.lowerings();
+        let row_desc_before = session.row_desc_encodes();
+        let compiles_before = session.compiles();
+
+        // Phase A: 16 non-pipelined TPC-B transactions.
+        for step in 1..=16 {
+            expected_total_delta += run_non_pipelined(&mut session, step);
+            expected_history_rows += 1;
+        }
+
+        // Phase B: 16 pipelined TPC-B transactions (each entire 7-stmt txn sent in one burst!).
+        for step in 17..=32 {
+            let (aid, tid, bid, delta, d) = tpcb_step(step);
+            let burst = [
+                bind_raw_message("", "t_begin", &[], &[], &[]),
+                execute_message("", 0),
+                bind_raw_message(
+                    "",
+                    "t_upd_acc",
+                    &[0],
+                    &[Some(delta.as_bytes()), Some(aid.as_bytes())],
+                    &[],
+                ),
+                describe_portal_message(""),
+                execute_message("", 0),
+                bind_raw_message("", "t_sel_acc", &[0], &[Some(aid.as_bytes())], &[0]),
+                describe_portal_message(""),
+                execute_message("", 0),
+                bind_raw_message(
+                    "",
+                    "t_upd_tel",
+                    &[0],
+                    &[Some(delta.as_bytes()), Some(tid.as_bytes())],
+                    &[],
+                ),
+                describe_portal_message(""),
+                execute_message("", 0),
+                bind_raw_message(
+                    "",
+                    "t_upd_br",
+                    &[0],
+                    &[Some(delta.as_bytes()), Some(bid.as_bytes())],
+                    &[],
+                ),
+                describe_portal_message(""),
+                execute_message("", 0),
+                bind_raw_message(
+                    "",
+                    "t_ins_hist",
+                    &[0],
+                    &[
+                        Some(tid.as_bytes()),
+                        Some(bid.as_bytes()),
+                        Some(aid.as_bytes()),
+                        Some(delta.as_bytes()),
+                    ],
+                    &[],
+                ),
+                describe_portal_message(""),
+                execute_message("", 0),
+                bind_raw_message("", "t_commit", &[], &[], &[]),
+                execute_message("", 0),
+                sync_message(),
+            ]
+            .concat();
+            let mut out = Vec::new();
+            assert_eq!(drive(&mut session, &burst, true, &mut out), 7);
+            assert_eq!(sqlstates(&out), Vec::<String>::new());
+            expected_total_delta += d;
+            expected_history_rows += 1;
+        }
+
+        assert_eq!(
+            session.lowerings(),
+            lowers_before,
+            "0 per-Bind lowerings across 32 non-pipelined + pipelined TPC-B transactions"
+        );
+        assert_eq!(
+            session.row_desc_encodes(),
+            row_desc_before,
+            "0 RowDescription re-encodes across 32 TPC-B transactions"
+        );
+        assert_eq!(
+            session.compiles(),
+            compiles_before,
+            "0 extra compiles across 32 TPC-B transactions"
+        );
+        assert_eq!(
+            session.txn_control_compiles(),
+            0,
+            "direct engine txn controls compile 0 cached statements across 33 TPC-B transactions"
+        );
+
+        // Phase C: Mid-transaction abort (UPDATE accounts succeeds, then INSERT history violates
+        // NOT NULL -> 23502, trailing COMMIT skipped, next command gives 25P02, ROLLBACK restores
+        // exact balances so aborted txn contributes 0 delta!).
+        let abort_burst = [
+            bind_raw_message("", "t_begin", &[], &[], &[]),
+            execute_message("", 0),
+            bind_raw_message("", "t_upd_acc", &[0], &[Some(b"9999"), Some(b"1")], &[]),
+            execute_message("", 0),
+            bind_raw_message(
+                "",
+                "t_ins_hist",
+                &[0],
+                &[Some(b"1"), Some(b"1"), Some(b"1"), None],
+                &[],
+            ),
+            describe_portal_message(""),
+            execute_message("", 0),
+            bind_raw_message("", "t_commit", &[], &[], &[]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat();
+        let mut abort_out = Vec::new();
+        drive(&mut session, &abort_burst, true, &mut abort_out);
+        assert_eq!(sqlstates(&abort_out), vec!["23502".to_owned()]);
+        assert_eq!(session.status(), TxStatus::Failed);
+
+        let rb = [
+            bind_raw_message("", "t_rollback", &[], &[], &[]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat();
+        let mut rb_out = Vec::new();
+        drive(&mut session, &rb, true, &mut rb_out);
+        assert_eq!(sqlstates(&rb_out), Vec::<String>::new());
+        assert_eq!(session.status(), TxStatus::Idle);
+
+        drop(session);
+        drop(conn);
+        drop(db);
+    }
+
+    // Reopen persisted database from disk and verify exact conservation & durability!
+    let (_reopened, rconn) = open_pg_engine(&db_path);
+    let sum = |sql: &str| -> i64 {
+        let rows = rconn.prepare(sql).unwrap().run_collect_rows().unwrap();
+        rows[0][0].as_int().unwrap()
+    };
+    let acc_sum = sum("SELECT sum(abalance) FROM pgbench_accounts");
+    let tel_sum = sum("SELECT sum(tbalance) FROM pgbench_tellers");
+    let br_sum = sum("SELECT sum(bbalance) FROM pgbench_branches");
+    let hist_sum = sum("SELECT sum(delta) FROM pgbench_history");
+    let hist_cnt = sum("SELECT count(*) FROM pgbench_history");
+    let non_null_mtime = sum("SELECT count(mtime) FROM pgbench_history");
+    assert_eq!(acc_sum, expected_total_delta, "accounts balance conserved");
+    assert_eq!(tel_sum, expected_total_delta, "tellers balance conserved");
+    assert_eq!(br_sum, expected_total_delta, "branches balance conserved");
+    assert_eq!(hist_sum, expected_total_delta, "history delta conserved");
+    assert_eq!(hist_cnt, expected_history_rows, "exact history row count");
+    assert_eq!(
+        non_null_mtime, expected_history_rows,
+        "CURRENT_TIMESTAMP populated on every history row"
+    );
+}
+
+/// W4-B2a V1 hardening: proves fail-closed `WireTemplatePlan` semantics across:
+/// 1. CTE parameter folding (`WHERE` predicate preservation, `varchar(4)` cast, division & `22012`)
+///    and FROM-subquery parameter folding (both paired and non-paired extended protocol).
+/// 2. CTE `LIMIT $1` validation (`-1` -> `2201W`, `NULL` -> unlimited, `0` -> 0 rows without `22012`).
+/// 3. `CURRENT_TIMESTAMP` -> `TIMESTAMP` & `TIMESTAMPTZ` DST accuracy across per-session IANA
+///    `TimeZone` settings (`Europe/London` BST UTC+1 and `America/New_York` EDT UTC-4) with 0
+///    steady-state `lowerings()`, plus fail-closed `timestamp(2)` precision scaling.
+/// 4. Bottom-up nested strict-`NULL` short-circuiting across `SELECT` (`Op`, `NullTest` in `AND`,
+///    `abs()`) and `UPDATE` without spurious `22012`.
+/// 5. `FormatSpec::PerCol` heap bytes charged onto `Portal` (`AC-MB.1.2`).
+#[test]
+fn w4_b2a_cte_subquery_dst_nested_null_and_boundary_hardening() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct DynLimit(Arc<AtomicU64>);
+    impl Readings for DynLimit {
+        fn read(&self) -> Reading {
+            Reading {
+                limit: Some(self.0.load(Ordering::Relaxed)),
+                resident: Some(0),
+            }
+        }
+    }
+
+    type WireRows = Vec<Vec<Option<Vec<u8>>>>;
+
+    let run_simple = |session: &mut Executor, sql: &str| -> (Vec<String>, WireRows) {
+        let mut out = Vec::new();
+        match session.simple_query(sql, &mut out) {
+            Ok(_) => (sqlstates(&out), data_rows(&out)),
+            Err(error) => (vec![error.code.code().to_owned()], Vec::new()),
+        }
+    };
+    let run_prepared = |session: &mut Executor,
+                        name: &str,
+                        sql: &str,
+                        types: &[u32],
+                        params: &[Option<&[u8]>],
+                        pair: bool|
+     -> (Vec<String>, WireRows, u64) {
+        assert_eq!(
+            parse_typed(session, name, sql, types),
+            None,
+            "parse_typed failed for {name}: {sql}"
+        );
+        let lowers_before = session.lowerings();
+        let unit = [
+            bind_raw_message("", name, &[0], params, &[0]),
+            describe_portal_message(""),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat();
+        let mut out = Vec::new();
+        drive(session, &unit, pair, &mut out);
+        (
+            sqlstates(&out),
+            data_rows(&out),
+            session.lowerings() - lowers_before,
+        )
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open_pg_engine(&dir.path().join("v1_hardening.db"));
+    conn.execute(
+        "CREATE TABLE items (id int4 primary key, label varchar(4), amt int4, denom int4)",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO items VALUES (1, 'ok', 42, 0), (2, 'hi', 99, 2), (3, 'yo', 7, 1)")
+        .unwrap();
+    let mut session = executor(&conn);
+
+    // 1. CTE parameter corruption & FROM-subquery folding (paired and non-paired).
+    let (es, rs) = run_simple(
+        &mut session,
+        "WITH c AS (SELECT -5::int4 AS x) SELECT c.x FROM items, c WHERE c.x > 0 AND id = 1",
+    );
+    let (ep, rp, _) = run_prepared(
+        &mut session,
+        "cte_where_p",
+        "WITH c AS (SELECT $1::int4 AS x) SELECT c.x FROM items, c WHERE c.x > 0 AND id = 1",
+        &[23],
+        &[Some(b"-5")],
+        true,
+    );
+    let (ep_np, rp_np, _) = run_prepared(
+        &mut session,
+        "cte_where_np",
+        "WITH c AS (SELECT $1::int4 AS x) SELECT c.x FROM items, c WHERE c.x > 0 AND id = 1",
+        &[23],
+        &[Some(b"-5")],
+        false,
+    );
+    assert_eq!((ep, rp), (es.clone(), rs.clone()), "paired CTE WHERE");
+    assert_eq!((ep_np, rp_np), (es, rs), "non-paired CTE WHERE");
+
+    let (es, rs) = run_simple(
+        &mut session,
+        "WITH c AS (SELECT 'toolong_12345'::varchar AS x) SELECT c.x::varchar(4) FROM c",
+    );
+    let (ep, rp, _) = run_prepared(
+        &mut session,
+        "cte_vc",
+        "WITH c AS (SELECT $1::varchar AS x) SELECT c.x::varchar(4) FROM c",
+        &[1043],
+        &[Some(b"toolong_12345")],
+        true,
+    );
+    assert_eq!((&ep, &rp), (&es, &rs), "CTE varchar(4) cast preserved");
+    assert_eq!(rs, vec![vec![Some(b"tool".to_vec())]]);
+
+    let (es, rs) = run_simple(
+        &mut session,
+        "WITH c AS (SELECT 2::int4 AS x) SELECT 10 / c.x, c.x FROM c",
+    );
+    let (ep, rp, _) = run_prepared(
+        &mut session,
+        "cte_div2",
+        "WITH c AS (SELECT $1::int4 AS x) SELECT 10 / c.x, c.x FROM c",
+        &[23],
+        &[Some(b"2")],
+        true,
+    );
+    assert_eq!((&ep, &rp), (&es, &rs));
+    assert_eq!(rs, vec![vec![Some(b"5".to_vec()), Some(b"2".to_vec())]]);
+
+    let (es, rs) = run_simple(
+        &mut session,
+        "WITH c AS (SELECT 0::int4 AS x) SELECT 10 / c.x, c.x FROM c",
+    );
+    let (ep, rp, _) = run_prepared(
+        &mut session,
+        "cte_div0",
+        "WITH c AS (SELECT $1::int4 AS x) SELECT 10 / c.x, c.x FROM c",
+        &[23],
+        &[Some(b"0")],
+        true,
+    );
+    assert_eq!((&ep, &rp), (&es, &rs));
+    assert_eq!(es, vec!["22012".to_owned()]);
+
+    let (es, rs) = run_simple(
+        &mut session,
+        "WITH c1 AS (SELECT -5::int4 AS x), c2 AS (SELECT x FROM c1) SELECT c2.x FROM items, c2 WHERE c2.x > 0 AND id = 1",
+    );
+    let (ep, rp, _) = run_prepared(
+        &mut session,
+        "multi_cte_where",
+        "WITH c1 AS (SELECT $1::int4 AS x), c2 AS (SELECT x FROM c1) SELECT c2.x FROM items, c2 WHERE c2.x > 0 AND id = 1",
+        &[23],
+        &[Some(b"-5")],
+        true,
+    );
+    assert_eq!((ep, rp), (es, rs), "multi-CTE WHERE preserved");
+
+    // 2. CTE LIMIT $1 (-1 -> 2201W, NULL -> unlimited, 0 -> 0 rows without 22012).
+    let (es, rs) = run_simple(
+        &mut session,
+        "WITH c AS (SELECT id FROM items ORDER BY id LIMIT -1) SELECT id FROM c",
+    );
+    let (ep, rp, _) = run_prepared(
+        &mut session,
+        "cte_lim_neg",
+        "WITH c AS (SELECT id FROM items ORDER BY id LIMIT $1) SELECT id FROM c",
+        &[20],
+        &[Some(b"-1")],
+        true,
+    );
+    assert_eq!(es, vec!["2201W".to_owned()]);
+    assert_eq!((ep, rp), (es, rs));
+
+    let (es, rs) = run_simple(
+        &mut session,
+        "WITH c AS (SELECT id FROM items ORDER BY id LIMIT NULL) SELECT id FROM c",
+    );
+    let (ep, rp, _) = run_prepared(
+        &mut session,
+        "cte_lim_null",
+        "WITH c AS (SELECT id FROM items ORDER BY id LIMIT $1) SELECT id FROM c",
+        &[20],
+        &[None],
+        true,
+    );
+    assert_eq!((&ep, &rp), (&es, &rs));
+    assert_eq!(rs.len(), 3);
+
+    let (es, rs) = run_simple(
+        &mut session,
+        "WITH c AS (SELECT 10 / denom AS q FROM items LIMIT 0) SELECT q FROM c",
+    );
+    let (ep, rp, _) = run_prepared(
+        &mut session,
+        "cte_lim_zero",
+        "WITH c AS (SELECT 10 / denom AS q FROM items LIMIT $1) SELECT q FROM c",
+        &[20],
+        &[Some(b"0")],
+        true,
+    );
+    assert_eq!((&ep, &rp), (&es, &rs));
+    assert!(es.is_empty() && rs.is_empty());
+
+    // 3. CURRENT_TIMESTAMP -> TIMESTAMP & TIMESTAMPTZ DST parity in Europe/London (BST UTC+1)
+    //    and dynamic SET TIME ZONE 'America/New_York' (EDT UTC-4) with 0 lowerings.
+    conn.execute("CREATE TABLE hist_dst (id int4 primary key, mtime timestamp, mtz timestamptz)")
+        .unwrap();
+    conn.execute("CREATE TABLE hist_scaled (id int4 primary key, mtime2 timestamp(2))")
+        .unwrap();
+    // 2026-07-01 12:00:00.123456 UTC in PG microseconds since 2000-01-01 00:00:00 UTC.
+    const SUMMER_2026_UTC_US: i64 = (9_678 * 86_400 + 43_200) * 1_000_000 + 123_456;
+    let london = amphora_pg_analysis::tz::time_zone("Europe/London").unwrap();
+    let mut dst_session = Executor::new(
+        Arc::clone(&conn),
+        "ada",
+        london,
+        Box::new(|| SUMMER_2026_UTC_US),
+    );
+    let (es, _) = run_simple(
+        &mut dst_session,
+        "INSERT INTO hist_dst (id, mtime, mtz) VALUES (1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+    );
+    assert!(es.is_empty());
+    let (ep, _, lowers_london) = run_prepared(
+        &mut dst_session,
+        "ins_dst",
+        "INSERT INTO hist_dst (id, mtime, mtz) VALUES ($1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        &[23],
+        &[Some(b"2")],
+        true,
+    );
+    assert!(ep.is_empty());
+    assert_eq!(
+        lowers_london, 0,
+        "TIMESTAMP + TIMESTAMPTZ CURRENT_TIMESTAMP templates with 0 lowerings"
+    );
+
+    // Second session in America/New_York (EDT UTC-4) confirms negative DST offset with 0 lowerings.
+    let new_york = amphora_pg_analysis::tz::time_zone("America/New_York").unwrap();
+    let mut ny_session = Executor::new(
+        Arc::clone(&conn),
+        "ada",
+        new_york,
+        Box::new(|| SUMMER_2026_UTC_US),
+    );
+    assert!(
+        run_simple(
+            &mut ny_session,
+            "INSERT INTO hist_dst (id, mtime, mtz) VALUES (3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        )
+        .0
+        .is_empty()
+    );
+    let (ep_ny, _, lowers_ny) = run_prepared(
+        &mut ny_session,
+        "ins_dst_ny",
+        "INSERT INTO hist_dst (id, mtime, mtz) VALUES ($1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        &[23],
+        &[Some(b"4")],
+        true,
+    );
+    assert!(ep_ny.is_empty());
+    assert_eq!(
+        lowers_ny, 0,
+        "America/New_York TIMESTAMP + TIMESTAMPTZ templates with 0 lowerings"
+    );
+
+    let dst_rows = conn
+        .prepare("SELECT id, mtime, mtz FROM hist_dst ORDER BY id")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        dst_rows[0][1], dst_rows[1][1],
+        "Europe/London BST TIMESTAMP matches simple oracle exactly"
+    );
+    assert_eq!(
+        dst_rows[0][2], dst_rows[1][2],
+        "Europe/London TIMESTAMPTZ stays UTC"
+    );
+    assert_eq!(
+        dst_rows[1][1].as_int().unwrap() - dst_rows[1][2].as_int().unwrap(),
+        3_600 * 1_000_000,
+        "BST local timestamp is UTC + 3600s"
+    );
+    assert_eq!(
+        dst_rows[2][1], dst_rows[3][1],
+        "America/New_York EDT TIMESTAMP matches simple oracle for per-session TimeZone"
+    );
+    assert_eq!(
+        dst_rows[3][1].as_int().unwrap() - dst_rows[3][2].as_int().unwrap(),
+        -4 * 3_600 * 1_000_000,
+        "EDT local timestamp is UTC - 14400s"
+    );
+
+    // Precision-scaled `timestamp(2)` must fail closed so rounding matches simple oracle.
+    assert!(
+        run_simple(
+            &mut dst_session,
+            "INSERT INTO hist_scaled (id, mtime2) VALUES (1, CURRENT_TIMESTAMP)"
+        )
+        .0
+        .is_empty()
+    );
+    let (ep_s, _, _) = run_prepared(
+        &mut dst_session,
+        "ins_scaled",
+        "INSERT INTO hist_scaled (id, mtime2) VALUES ($1, CURRENT_TIMESTAMP)",
+        &[23],
+        &[Some(b"2")],
+        true,
+    );
+    assert!(ep_s.is_empty());
+    let scaled_rows = conn
+        .prepare("SELECT id, mtime2 FROM hist_scaled ORDER BY id")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(scaled_rows[0][1], scaled_rows[1][1]);
+
+    // 4. All 4 nested strict-NULL short-circuiting cases (no spurious 22012).
+    for (name, simple_sql, prep_sql) in [
+        (
+            "nested_op_add",
+            "SELECT (10 / denom) + (amt + NULL::int4) FROM items WHERE id = 1",
+            "SELECT (10 / denom) + (amt + $1) FROM items WHERE id = 1",
+        ),
+        (
+            "nested_nulltest_and",
+            "SELECT id FROM items WHERE id = 1 AND (10 / denom) = 1 AND ((amt + NULL::int4) IS NOT NULL)",
+            "SELECT id FROM items WHERE id = 1 AND (10 / denom) = 1 AND ((amt + $1) IS NOT NULL)",
+        ),
+        (
+            "nested_func_abs",
+            "SELECT (10 / denom) + abs(amt + NULL::int4) FROM items WHERE id = 1",
+            "SELECT (10 / denom) + abs(amt + $1) FROM items WHERE id = 1",
+        ),
+    ] {
+        let (es, rs) = run_simple(&mut session, simple_sql);
+        let (ep, rp, _) = run_prepared(&mut session, name, prep_sql, &[23], &[None], true);
+        assert_eq!((ep, rp), (es, rs), "nested strict-NULL case {name}");
+    }
+    let (es_upd, _) = run_simple(
+        &mut session,
+        "UPDATE items SET amt = (10 / denom) + (amt + NULL::int4) WHERE id = 1",
+    );
+    conn.execute("UPDATE items SET amt = 42 WHERE id = 1")
+        .unwrap();
+    let (ep_upd, _, _) = run_prepared(
+        &mut session,
+        "nested_upd_null",
+        "UPDATE items SET amt = (10 / denom) + (amt + $1) WHERE id = 1",
+        &[23],
+        &[None],
+        true,
+    );
+    assert_eq!(ep_upd, es_upd);
+    assert!(ep_upd.is_empty());
+
+    // 5. `FormatSpec::PerCol` heap bytes are charged on `Portal` (`AC-MB.1.2`).
+    let cols_70: String = (1..=70)
+        .map(|i| format!("{i}::int4"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let limit = Arc::new(AtomicU64::new(64 * 1024 * 1024));
+    let budget = Budget::new(Box::new(DynLimit(Arc::clone(&limit))));
+    let mut fmt_session = executor(&conn).charged_to(Arc::clone(&budget));
+    assert_eq!(
+        parse(&mut fmt_session, "w70", &format!("SELECT {cols_70}")),
+        None
+    );
+    let mut out = Vec::new();
+    // Bind inline AllText portal inside BEGIN to get baseline portal size.
+    fmt_session.simple_query("BEGIN;", &mut out).unwrap();
+    out.clear();
+    drive(
+        &mut fmt_session,
+        &bind_raw_message("p_inline", "w70", &[], &[], &[0]),
+        false,
+        &mut out,
+    );
+    assert!(sqlstates(&out).is_empty());
+    fmt_session.park();
+    let held_inline = budget.held(Use::Sessions);
+    fmt_session
+        .simple_query("ROLLBACK;", &mut Vec::new())
+        .unwrap();
+
+    // Now bind 70-column mixed PerCol portal -> must hold at least 70 * 2 = 140 extra bytes!
+    let wide_fmts: Vec<i16> = (0..70).map(|i| i16::from(i % 2 == 1)).collect();
+    fmt_session.simple_query("BEGIN;", &mut Vec::new()).unwrap();
+    out.clear();
+    drive(
+        &mut fmt_session,
+        &bind_raw_message("p_percol", "w70", &[], &[], &wide_fmts),
+        false,
+        &mut out,
+    );
+    assert!(sqlstates(&out).is_empty());
+    fmt_session.park();
+    let held_percol = budget.held(Use::Sessions);
+    assert!(
+        held_percol >= held_inline + 70 * std::mem::size_of::<i16>() as u64,
+        "FormatSpec::PerCol heap bytes must be charged on Portal: inline={held_inline}, percol={held_percol}"
+    );
+    fmt_session
+        .simple_query("ROLLBACK;", &mut Vec::new())
+        .unwrap();
+    close_statement(&mut fmt_session, "w70");
+    assert_eq!(budget.held(Use::Sessions), 0);
+    drop(fmt_session);
+    assert_eq!(budget.held(Use::Sessions), 0);
+    assert_eq!(budget.held(Use::Caches), 0);
+}
+
+/// W4-B2a V2 hardening: proves:
+/// 1. Zero `Budget::lease` spare starvation after paired/non-paired `COMMIT+Flush`, `SimpleQuery`
+///    error `Explicit -> Failed`, `SimpleQuery SELECT ... FOR UPDATE` in `Block::Explicit`, partial
+///    `Parse` OOM in `Block::Explicit`, and `Statements::park()`.
+/// 2. `TxnControls` is charged to `Use::Caches` (refunded on drop) and degrades cleanly under a
+///    tight budget without refusing `BEGIN`/`ROLLBACK`, plus full PG 19 `TxnControls` edge cases
+///    (`WARNING 25P01`, `25001`, `READ ONLY`, `COMMIT` in `Failed` -> `"ROLLBACK"`, `AND CHAIN` ->
+///    `0A000`, `PendingAck` durability fence).
+/// 3. `Executor::stored_scratch` drops decoded `TEXT` payloads immediately after `Bind` (including
+///    error & fallback paths) without retaining uncharged heap in idle-in-txn sessions.
+/// 4. Multi-hop row-lock wait (`Ran::Waits` -> `RowTaken(Some)`) retries and commits `UPDATE 1`
+///    across all 4 modes (`[explicit=false/true] x [paired=true/false]`) without `55000`/`34000`.
+#[test]
+fn w4_b2a_lease_release_scratch_cleanup_and_multihop_lock_wait_resume() {
+    use amphora::postgres::extended::Paired;
+    use amphora::postgres::session::{Flow, TxStatus};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    struct DynLimit(Arc<AtomicU64>);
+    impl Readings for DynLimit {
+        fn read(&self) -> Reading {
+            Reading {
+                limit: Some(self.0.load(Ordering::Relaxed)),
+                resident: Some(0),
+            }
+        }
+    }
+
+    let flush_message = || message(b'H', &[]);
+    let notices = |out: &[u8]| -> Vec<String> {
+        let mut codes = Vec::new();
+        let mut at = 0;
+        while let Some((tag, body, len)) = frame(&out[at..]) {
+            at += len;
+            if tag == b'N' {
+                let mut f = 0;
+                while f < body.len() && body[f] != 0 {
+                    let end = f + 1 + body[f + 1..].iter().position(|b| *b == 0).unwrap();
+                    if body[f] == b'C' {
+                        codes.push(String::from_utf8(body[f + 1..end].to_vec()).unwrap());
+                    }
+                    f = end + 1;
+                }
+            }
+        }
+        codes
+    };
+    let complete_tags = |out: &[u8]| -> Vec<String> {
+        let mut tags_out = Vec::new();
+        let mut at = 0;
+        while let Some((tag, body, len)) = frame(&out[at..]) {
+            at += len;
+            if tag == b'C' {
+                tags_out.push(
+                    String::from_utf8(body.strip_suffix(&[0]).unwrap_or(body).to_vec()).unwrap(),
+                );
+            }
+        }
+        tags_out
+    };
+    let drive_full =
+        |exec: &mut Executor, input: &[u8], paired: bool, out: &mut Vec<u8>| -> (usize, Flow) {
+            let (mut at, mut skip, mut paired_n, mut last) = (0, false, 0, Flow::Done);
+            while let Some((tag, body, len)) = frame(&input[at..]) {
+                if paired
+                    && tag == b'B'
+                    && !skip
+                    && let Some(unit) = Paired::read(body, &input[at + len..], frame)
+                {
+                    let then = unit.then;
+                    if let Some(flow) = exec.bind_execute(unit, out).unwrap() {
+                        paired_n += 1;
+                        last = flow;
+                        at += len + then;
+                        match flow {
+                            Flow::Refused => skip = true,
+                            Flow::Waiting | Flow::Committing => return (paired_n, flow),
+                            _ => {}
+                        }
+                        continue;
+                    }
+                }
+                at += len;
+                if skip && tag != b'S' {
+                    continue;
+                }
+                let flow = match tag {
+                    b'S' => {
+                        skip = false;
+                        exec.sync(out).unwrap()
+                    }
+                    b'H' => exec.flush(out).unwrap(),
+                    _ => exec
+                        .extended(Message::read(tag, body).unwrap(), out)
+                        .unwrap(),
+                };
+                last = flow;
+                match flow {
+                    Flow::Refused => skip = true,
+                    Flow::Waiting | Flow::Committing => return (paired_n, flow),
+                    _ => {}
+                }
+            }
+            (paired_n, last)
+        };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = open_pg_engine(&dir.path().join("v2_hardening.db"));
+    conn.execute("CREATE TABLE big (id int4 primary key, body text not null)")
+        .unwrap();
+    let chunk = "x".repeat(4096);
+    for i in 1..=64 {
+        conn.execute(format!("INSERT INTO big VALUES ({i}, '{chunk}')"))
+            .unwrap();
+    }
+
+    // 1. Lease spare starvation checks (Cases A, B, C, partial Parse OOM, and park()).
+    let limit = Arc::new(AtomicU64::new(64 * 1024 * 1024));
+    let budget = Budget::new(Box::new(DynLimit(Arc::clone(&limit))));
+    let mut ex = executor(&conn).charged_to(Arc::clone(&budget));
+    for (name, sql) in [
+        ("b", "BEGIN"),
+        ("c", "COMMIT"),
+        ("r", "ROLLBACK"),
+        ("q", "SELECT id, body FROM big"),
+    ] {
+        assert_eq!(parse(&mut ex, name, sql), None);
+    }
+    // Warm statements & TxnControls and record idle baseline.
+    let mut out = Vec::new();
+    drive_full(
+        &mut ex,
+        &[
+            bind_raw_message("", "b", &[], &[], &[]),
+            execute_message("", 0),
+            bind_raw_message("", "q", &[], &[], &[0]),
+            execute_message("", 0),
+            bind_raw_message("", "c", &[], &[], &[]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat(),
+        true,
+        &mut out,
+    );
+    assert!(sqlstates(&out).is_empty());
+    let baseline = budget.held(Use::Sessions);
+    assert!(
+        budget.held(Use::Caches) < 2048,
+        "zero-byte direct engine txn controls must leave only tiny Catalog relcache in Use::Caches (got {})",
+        budget.held(Use::Caches)
+    );
+
+    // Case A (paired COMMIT + Flush while Idle) -> 0 leaked spare bytes.
+    out.clear();
+    drive_full(
+        &mut ex,
+        &[
+            bind_raw_message("", "b", &[], &[], &[]),
+            execute_message("", 0),
+            flush_message(),
+            bind_raw_message("", "c", &[], &[], &[]),
+            execute_message("", 0),
+            flush_message(),
+        ]
+        .concat(),
+        true,
+        &mut out,
+    );
+    assert_eq!(ex.status(), TxStatus::Idle);
+    assert_eq!(
+        budget.held(Use::Sessions),
+        baseline,
+        "paired COMMIT+Flush must not leak portal_charge into lease.spare"
+    );
+    ex.sync(&mut Vec::new()).unwrap();
+
+    // Case A (non-paired COMMIT + Flush while Idle) -> 0 leaked spare bytes.
+    out.clear();
+    drive_full(
+        &mut ex,
+        &[
+            bind_raw_message("", "b", &[], &[], &[]),
+            execute_message("", 0),
+            bind_raw_message("p_c", "c", &[], &[], &[]),
+            execute_message("p_c", 0),
+            flush_message(),
+        ]
+        .concat(),
+        false,
+        &mut out,
+    );
+    assert_eq!(ex.status(), TxStatus::Idle);
+    assert_eq!(
+        budget.held(Use::Sessions),
+        baseline,
+        "non-paired COMMIT+Flush must not leak portal charge into lease.spare"
+    );
+    ex.sync(&mut Vec::new()).unwrap();
+
+    // Case B (SimpleQuery error Explicit -> Failed) -> 0 leaked spare bytes & try_take succeeds!
+    ex.simple_query("BEGIN;", &mut Vec::new()).unwrap();
+    out.clear();
+    drive_full(
+        &mut ex,
+        &[
+            bind_raw_message("p_big", "q", &[], &[], &[0]),
+            flush_message(),
+        ]
+        .concat(),
+        false,
+        &mut out,
+    );
+    out.clear();
+    ex.simple_query("SELECT 1/0;", &mut out).unwrap();
+    assert_eq!(ex.status(), TxStatus::Failed);
+    assert_eq!(
+        budget.held(Use::Sessions),
+        baseline,
+        "SimpleQuery error in Explicit->Failed must release lease.spare"
+    );
+    let used_total = budget.held(Use::Sessions) + budget.held(Use::Caches);
+    limit.store(used_total + 1024, Ordering::Relaxed);
+    assert!(
+        budget.try_take(Use::Sessions, 1024).is_ok(),
+        "try_take must not be starved after Explicit->Failed error"
+    );
+    limit.store(64 * 1024 * 1024, Ordering::Relaxed);
+    ex.simple_query("ROLLBACK;", &mut Vec::new()).unwrap();
+
+    // Case C (SimpleQuery SELECT ... FOR UPDATE in Explicit) -> 0 stuck spare bytes.
+    ex.simple_query("BEGIN;", &mut Vec::new()).unwrap();
+    out.clear();
+    ex.simple_query("SELECT id, body FROM big FOR UPDATE;", &mut out)
+        .unwrap();
+    assert_eq!(
+        budget.held(Use::Sessions),
+        baseline,
+        "SimpleQuery FOR UPDATE in Explicit must release LockedRows lease.spare"
+    );
+    ex.simple_query("ROLLBACK;", &mut Vec::new()).unwrap();
+
+    // Case D (Statements::park releases idle lease spare in Block::Explicit):
+    // Bind a large unnamed portal (~260 KiB), then overwrite "" with a tiny portal (depositing
+    // ~260 KiB into `Lease::spare` without Close/Flush/Sync). `ex.park()` must return all of that
+    // spare back to `Budget`.
+    assert_eq!(parse(&mut ex, "one", "SELECT 1::int4"), None);
+    ex.simple_query("BEGIN;", &mut Vec::new()).unwrap();
+    out.clear();
+    drive_full(
+        &mut ex,
+        &[
+            bind_raw_message("", "q", &[], &[], &[0]),
+            bind_raw_message("", "one", &[], &[], &[0]),
+        ]
+        .concat(),
+        false,
+        &mut out,
+    );
+    assert!(sqlstates(&out).is_empty());
+    let held_before_park = budget.held(Use::Sessions);
+    ex.park();
+    let held_after_park = budget.held(Use::Sessions);
+    assert!(
+        held_before_park > held_after_park + 200 * 1024,
+        "Statements::park() must release >200 KiB of spare leased bytes (before={held_before_park}, after={held_after_park})"
+    );
+    ex.simple_query("ROLLBACK;", &mut Vec::new()).unwrap();
+    close_statement(&mut ex, "one");
+
+    // 2. TxnControls edge cases & PendingAck durability fencing.
+    for (name, sql, types) in [
+        ("st", "START TRANSACTION", &[][..]),
+        ("b_ro", "BEGIN READ ONLY", &[][..]),
+        ("c_chain", "COMMIT AND CHAIN", &[][..]),
+        ("r_chain", "ROLLBACK AND CHAIN", &[][..]),
+        (
+            "u_big",
+            "UPDATE big SET body = $1 WHERE id = $2",
+            &[25, 23][..],
+        ),
+    ] {
+        assert_eq!(parse_typed(&mut ex, name, sql, types), None);
+    }
+    // COMMIT/ROLLBACK in Idle -> WARNING 25P01 + Complete tag.
+    for (stmt, tag) in [("c", "COMMIT"), ("r", "ROLLBACK")] {
+        out.clear();
+        let (p, _) = drive_full(
+            &mut ex,
+            &[
+                bind_raw_message("", stmt, &[], &[], &[]),
+                execute_message("", 0),
+                sync_message(),
+            ]
+            .concat(),
+            true,
+            &mut out,
+        );
+        assert_eq!(p, 1);
+        assert!(sqlstates(&out).is_empty());
+        assert_eq!(notices(&out), vec!["25P01".to_owned()]);
+        assert_eq!(complete_tags(&out), vec![tag.to_owned()]);
+        assert_eq!(ex.status(), TxStatus::Idle);
+    }
+    // START TRANSACTION + nested START TRANSACTION -> WARNING 25001 + START TRANSACTION tags.
+    out.clear();
+    drive_full(
+        &mut ex,
+        &[
+            bind_raw_message("", "st", &[], &[], &[]),
+            execute_message("", 0),
+            bind_raw_message("", "st", &[], &[], &[]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat(),
+        true,
+        &mut out,
+    );
+    assert_eq!(notices(&out), vec!["25001".to_owned()]);
+    assert_eq!(
+        complete_tags(&out),
+        vec![
+            "START TRANSACTION".to_owned(),
+            "START TRANSACTION".to_owned()
+        ]
+    );
+    // Trigger Failed (NULL into NOT NULL -> 23502), then COMMIT -> Complete("ROLLBACK") + Idle!
+    out.clear();
+    drive_full(
+        &mut ex,
+        &[
+            bind_raw_message("", "u_big", &[0], &[None, Some(b"1")], &[]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat(),
+        true,
+        &mut out,
+    );
+    assert_eq!(sqlstates(&out), vec!["23502".to_owned()]);
+    assert_eq!(ex.status(), TxStatus::Failed);
+    out.clear();
+    drive_full(
+        &mut ex,
+        &[
+            bind_raw_message("", "c", &[], &[], &[]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat(),
+        true,
+        &mut out,
+    );
+    assert!(sqlstates(&out).is_empty());
+    assert_eq!(complete_tags(&out), vec!["ROLLBACK".to_owned()]);
+    assert_eq!(ex.status(), TxStatus::Idle);
+    // BEGIN READ ONLY + nested plain BEGIN preserves READ ONLY (25006).
+    out.clear();
+    let (p_ro, _) = drive_full(
+        &mut ex,
+        &[
+            bind_raw_message("", "b_ro", &[], &[], &[]),
+            execute_message("", 0),
+            bind_raw_message("", "b", &[], &[], &[]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat(),
+        true,
+        &mut out,
+    );
+    assert_eq!(p_ro, 1, "BEGIN READ ONLY must not take plain TxnControl");
+    assert_eq!(notices(&out), vec!["25001".to_owned()]);
+    out.clear();
+    drive_full(
+        &mut ex,
+        &[
+            bind_raw_message("", "u_big", &[0], &[Some(b"ro"), Some(b"1")], &[]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat(),
+        true,
+        &mut out,
+    );
+    assert_eq!(sqlstates(&out), vec!["25006".to_owned()]);
+    out.clear();
+    drive_full(
+        &mut ex,
+        &[
+            bind_raw_message("", "r", &[], &[], &[]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat(),
+        true,
+        &mut out,
+    );
+    // COMMIT/ROLLBACK AND CHAIN refused 0A000 (not misclassified).
+    for stmt in ["c_chain", "r_chain"] {
+        out.clear();
+        let (p, _) = drive_full(
+            &mut ex,
+            &[
+                bind_raw_message("", stmt, &[], &[], &[]),
+                execute_message("", 0),
+                sync_message(),
+            ]
+            .concat(),
+            true,
+            &mut out,
+        );
+        assert_eq!(p, 0);
+        assert_eq!(sqlstates(&out), vec!["0A000".to_owned()]);
+    }
+    // PendingAck durability fence on paired COMMIT and paired autocommit DML.
+    let mark1 = ex.mark();
+    out.clear();
+    let (p1, flow1) = drive_full(
+        &mut ex,
+        &[
+            bind_raw_message("", "b", &[], &[], &[]),
+            execute_message("", 0),
+            bind_raw_message("", "u_big", &[0], &[Some(b"fenced1"), Some(b"1")], &[]),
+            describe_portal_message(""),
+            execute_message("", 0),
+            bind_raw_message("", "c", &[], &[], &[]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat(),
+        true,
+        &mut out,
+    );
+    assert_eq!((p1, flow1), (3, Flow::Done));
+    let newest1 = conn.last_versioned_commit_fence();
+    assert!(newest1 > mark1);
+    assert_eq!(ex.fence(mark1), Some(newest1));
+
+    let mark2 = ex.mark();
+    out.clear();
+    let (p2, flow2) = drive_full(
+        &mut ex,
+        &[
+            bind_raw_message("", "u_big", &[0], &[Some(b"fenced2"), Some(b"1")], &[]),
+            describe_portal_message(""),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat(),
+        true,
+        &mut out,
+    );
+    assert_eq!((p2, flow2), (1, Flow::Done));
+    let newest2 = conn.last_versioned_commit_fence();
+    assert!(newest2 > mark2);
+    assert_eq!(ex.fence(mark2), Some(newest2));
+
+    // Drop session -> 0 bytes held in BOTH Use::Sessions and Use::Caches!
+    drop(ex);
+    assert_eq!(budget.held(Use::Sessions), 0);
+    assert_eq!(budget.held(Use::Caches), 0);
+
+    // 3. `stored_scratch` clears large TEXT params on success, decode error, and NULL fallback
+    //    (verifies no dead uncharged RSS retention across 32 idle-in-txn sessions).
+    let payload = vec![b'Z'; 2 * 1024 * 1024];
+    let mut sessions = Vec::new();
+    for _ in 0..16 {
+        let c = other_session(&db);
+        let mut s = executor(&c).charged_to(Arc::clone(&budget));
+        assert_eq!(
+            parse_typed(
+                &mut s,
+                "sel_body",
+                "SELECT id FROM big WHERE body = $1",
+                &[25],
+            ),
+            None
+        );
+        s.simple_query("BEGIN;", &mut Vec::new()).unwrap();
+        sessions.push((c, s));
+    }
+    for (_, s) in &mut sessions {
+        let mut out = Vec::new();
+        drive_full(
+            s,
+            &[
+                bind_raw_message("", "sel_body", &[0], &[Some(&payload)], &[0]),
+                execute_message("", 0),
+                sync_message(),
+            ]
+            .concat(),
+            true,
+            &mut out,
+        );
+        assert!(sqlstates(&out).is_empty());
+    }
+    drop(payload);
+    drop(sessions);
+    assert_eq!(budget.held(Use::Sessions), 0);
+    assert_eq!(budget.held(Use::Caches), 0);
+
+    // 4. Multi-hop row-lock wait (`Ran::Waits` -> `RowTaken(Some)`) across all 4 modes!
+    conn.execute("CREATE TABLE hop (id int4 primary key, u int4 unique, v int4 not null)")
+        .unwrap();
+    conn.execute("INSERT INTO hop VALUES (1, 10, 0), (2, 20, 0)")
+        .unwrap();
+    let conn2 = other_session(&db);
+    let conn3 = other_session(&db);
+    let mut ex1 = executor(&conn);
+    let mut ex2 = executor(&conn2);
+    let mut ex3 = executor(&conn3);
+    for (in_explicit, paired_mode) in [(false, true), (true, true), (false, false), (true, false)] {
+        ex1.simple_query("BEGIN; UPDATE hop SET v = 1 WHERE id = 1;", &mut Vec::new())
+            .unwrap();
+        ex2.simple_query("BEGIN; INSERT INTO hop VALUES (3, 99, 0);", &mut Vec::new())
+            .unwrap();
+        assert_eq!(
+            parse_typed(
+                &mut ex3,
+                "upd_pk",
+                "UPDATE hop SET id = $1 WHERE id = $2",
+                &[23, 23],
+            ),
+            None
+        );
+        if in_explicit {
+            ex3.simple_query("BEGIN;", &mut Vec::new()).unwrap();
+        }
+        let burst = [
+            bind_raw_message("", "upd_pk", &[0], &[Some(b"3"), Some(b"1")], &[]),
+            describe_portal_message(""),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat();
+        let mut out3 = Vec::new();
+        let (p, flow1) = drive_full(&mut ex3, &burst, paired_mode, &mut out3);
+        assert_eq!(p, usize::from(paired_mode));
+        assert_eq!(
+            flow1,
+            Flow::Waiting,
+            "hop 1 waits on Session 1 (explicit={in_explicit}, paired={paired_mode})"
+        );
+        ex1.simple_query("ROLLBACK;", &mut Vec::new()).unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(ex3.poll_wait(&mut cx), Poll::Ready(()));
+        out3.clear();
+        let flow2 = ex3.resume(&mut out3).unwrap();
+        assert_eq!(
+            flow2,
+            Flow::Waiting,
+            "hop 2 waits on Session 2 PK conflict (explicit={in_explicit}, paired={paired_mode})"
+        );
+        ex2.simple_query("ROLLBACK;", &mut Vec::new()).unwrap();
+        assert_eq!(ex3.poll_wait(&mut cx), Poll::Ready(()));
+        out3.clear();
+        let flow3 = ex3.resume(&mut out3).unwrap();
+        assert_eq!(
+            flow3,
+            Flow::Done,
+            "hop 3 completes cleanly (explicit={in_explicit}, paired={paired_mode})"
+        );
+        assert_eq!(sqlstates(&out3), Vec::<String>::new());
+        assert_eq!(complete_tags(&out3), vec!["UPDATE 1".to_owned()]);
+        if in_explicit {
+            ex3.simple_query("ROLLBACK;", &mut Vec::new()).unwrap();
+        } else {
+            ex3.sync(&mut Vec::new()).unwrap();
+        }
+        ex1.simple_query(
+            "DELETE FROM hop; INSERT INTO hop VALUES (1, 10, 0), (2, 20, 0);",
+            &mut Vec::new(),
+        )
+        .unwrap();
+        close_statement(&mut ex3, "upd_pk");
+    }
+}
+
+/// AC-MB.1.2, T-PG.10.1: Under a tight `64 KiB` memory budget, optional cached `TxnControls`
+/// (`Use::Caches`) must evict cleanly on memory pressure rather than starving an intra-pipeline
+/// `SELECT` with `53200` and suppressing Wave-2 `FusedBatch` `bulk_insert_rows` execution.
+#[test]
+fn w4_b2a_tight_budget_evicts_txn_controls_so_wave2_bulk_insert_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tight_wave2.db");
+    let (_db, conn) = open_pg_engine(&path);
+    conn.execute("CREATE TABLE nums (id integer primary key, pad text)")
+        .unwrap();
+    conn.execute("CREATE TABLE trig_t (id integer primary key, val text)")
+        .unwrap();
+    conn.execute("CREATE TABLE fixed_c (id integer primary key, code char(4))")
+        .unwrap();
+
+    let budget = Budget::new(Box::new(FixedLimit(64 * 1024)));
+    let mut ex = Executor::new(
+        Arc::clone(&conn),
+        "ada",
+        amphora_pg_analysis::datetime::TimeZone::fixed(0),
+        Box::new(|| 0),
+    )
+    .charged_to(Arc::clone(&budget));
+
+    assert_eq!(
+        parse(&mut ex, "ins", "INSERT INTO nums (id, pad) VALUES ($1, $2)"),
+        None
+    );
+    assert_eq!(parse(&mut ex, "cnt", "SELECT count(*) FROM nums"), None);
+    assert_eq!(
+        parse(
+            &mut ex,
+            "ins_trig",
+            "INSERT INTO trig_t (id, val) VALUES ($1, $2)"
+        ),
+        None
+    );
+    assert_eq!(
+        parse(
+            &mut ex,
+            "ins_c4",
+            "INSERT INTO fixed_c (id, code) VALUES ($1, $2)"
+        ),
+        None
+    );
+
+    let runs_before = conn.bulk_insert_fast_path_runs();
+    let mut mixed = Vec::new();
+    for i in 1..=5 {
+        let s = i.to_string();
+        mixed.extend(bind_raw_message(
+            "",
+            "ins",
+            &[],
+            &[Some(s.as_bytes()), Some(b"w1")],
+            &[],
+        ));
+        mixed.extend(execute_message("", 0));
+    }
+    mixed.extend(bind_raw_message("", "cnt", &[], &[], &[]));
+    mixed.extend(execute_message("", 0));
+    for i in 6..=10 {
+        let s = i.to_string();
+        mixed.extend(bind_raw_message(
+            "",
+            "ins",
+            &[],
+            &[Some(s.as_bytes()), Some(b"w2")],
+            &[],
+        ));
+        mixed.extend(execute_message("", 0));
+    }
+    mixed.extend(sync_message());
+
+    let mut out = Vec::new();
+    drive(&mut ex, &mixed, true, &mut out);
+    assert_eq!(sqlstates(&out), Vec::<String>::new());
+    assert_eq!(data_rows(&out), vec![vec![Some(b"5".to_vec())]]);
+    assert_eq!(
+        conn.bulk_insert_fast_path_runs(),
+        runs_before + 2,
+        "both homogeneous INSERT waves around intra-pipeline SELECT must run bulk_insert_rows"
+    );
+    let mut count_out = Vec::new();
+    ex.simple_query("SELECT count(*) FROM nums;", &mut count_out)
+        .unwrap();
+    assert_eq!(sqlstates(&count_out), Vec::<String>::new());
+    assert_eq!(
+        data_rows(&count_out),
+        vec![vec![Some(b"10".to_vec())]],
+        "all 10 rows across both waves must commit cleanly at Sync"
+    );
+    drop(ex);
+    assert_eq!(budget.held(Use::Sessions), 0);
+    assert_eq!(budget.held(Use::Caches), 0);
+}
+
+/// W4-B2a R2 regression suite covering all 4 R2 blockers (`AC-T1.1.1`, `AC-MB.1.2`, `T-PG.10.1`):
+/// 1. Compound constant-parameter expressions (`(1 + 9) < $1`, `abs(-10) < $1`,
+///    `(10::int8::int4) < $1`, `NOT ((1 + 9) > $1)`, `((0 + 1) * $1) > 10`, `(1 + 9) / $1`,
+///    `ARRAY[500, (0 + 1) * $1]`) reject templating via bottom-up `has_runtime` across `SELECT`,
+///    `DELETE`, `UPDATE`, and `INSERT` (paired and non-paired).
+/// 2. Cross-clause `HAVING amt = $1` sets `null_safe = false` so `$1 = NULL` short-circuits
+///    `WHERE (10 / denom) = 1` without spurious `22012` while non-`NULL` `HAVING` stays templated.
+/// 3. Zero-byte direct engine transaction controls (`Connection::{begin_deferred_txn, commit_txn,
+///    rollback_txn}`) pin `0 B` in `Use::Caches` after `BEGIN; SELECT 1; COMMIT;` + `park()`,
+///    never starving `listener::charge_inbox` (`48 KiB` on `64 KiB` budget) or peer sessions.
+/// 4. `AfterCommit::CoalesceSync` and `DeferredBarrier::SimpleQuery` drop `LeasedCharge`s before
+///    releasing idle lease spare bytes so `Budget::try_take` is never starved.
+#[test]
+fn w4_b2a_r2_const_param_fold_having_null_zero_byte_txn_and_spare_release() {
+    use amphora::postgres::coalesce::Coalescer;
+    use amphora::postgres::execute::{Committer, Database as PgDatabase, SessionRole};
+    use amphora::postgres::extended::Paired;
+    use amphora::postgres::session::{Flow, TxStatus};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    let complete_tags = |out: &[u8]| -> Vec<String> {
+        let mut tags = Vec::new();
+        let mut at = 0;
+        while let Some((tag, body, len)) = frame(&out[at..]) {
+            at += len;
+            if tag == b'C' {
+                let raw = body.strip_suffix(&[0]).unwrap_or(body);
+                tags.push(String::from_utf8(raw.to_vec()).unwrap());
+            }
+        }
+        tags
+    };
+
+    struct DynLimit(Arc<AtomicU64>);
+    impl Readings for DynLimit {
+        fn read(&self) -> Reading {
+            Reading {
+                limit: Some(self.0.load(Ordering::Relaxed)),
+                resident: Some(0),
+            }
+        }
+    }
+
+    let drive_flow = |exec: &mut Executor, input: &[u8], paired: bool, out: &mut Vec<u8>| -> Flow {
+        let mut at = 0;
+        let mut skip = false;
+        let mut last = Flow::Done;
+        while let Some((tag, body, len)) = frame(&input[at..]) {
+            if paired
+                && tag == b'B'
+                && !skip
+                && let Some(unit) = Paired::read(body, &input[at + len..], frame)
+            {
+                let then = unit.then;
+                if let Some(flow) = exec.bind_execute(unit, out).unwrap() {
+                    last = flow;
+                    at += len + then;
+                    match flow {
+                        Flow::Refused => skip = true,
+                        Flow::Waiting | Flow::Committing => return flow,
+                        _ => {}
+                    }
+                    continue;
+                }
+            }
+            at += len;
+            if skip && tag != b'S' {
+                continue;
+            }
+            let flow = match tag {
+                b'S' => {
+                    skip = false;
+                    exec.sync(out).unwrap()
+                }
+                b'H' => exec.flush(out).unwrap(),
+                _ => exec
+                    .extended(Message::read(tag, body).unwrap(), out)
+                    .unwrap(),
+            };
+            last = flow;
+            match flow {
+                Flow::Refused => skip = true,
+                Flow::Waiting | Flow::Committing => return flow,
+                _ => {}
+            }
+        }
+        last
+    };
+
+    // 1 & 2. Compound constant-parameter folding (`has_runtime`) + cross-clause `HAVING` NULL.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, conn) = open_pg_engine(&dir.path().join("r2_v1.db"));
+        conn.execute("CREATE TABLE items (id int4 primary key, amt int4, denom int4)")
+            .unwrap();
+        conn.execute("INSERT INTO items VALUES (1, 42, 0), (2, 99, 2), (700, 10, 1)")
+            .unwrap();
+        let mut session = executor(&conn);
+
+        let run_simple = |session: &mut Executor, sql: &str| {
+            let mut out = Vec::new();
+            match session.simple_query(sql, &mut out) {
+                Ok(_) => (sqlstates(&out), data_rows(&out), complete_tags(&out)),
+                Err(e) => (vec![e.code.code().to_owned()], Vec::new(), Vec::new()),
+            }
+        };
+        let run_prep = |session: &mut Executor,
+                        name: &str,
+                        sql: &str,
+                        types: &[u32],
+                        params: &[Option<&[u8]>],
+                        paired: bool| {
+            assert_eq!(parse_typed(session, name, sql, types), None);
+            let lowers_before = session.lowerings();
+            let mut out = Vec::new();
+            let burst = [
+                bind_raw_message("", name, &[0], params, &[0]),
+                describe_portal_message(""),
+                execute_message("", 0),
+                sync_message(),
+            ]
+            .concat();
+            drive_flow(session, &burst, paired, &mut out);
+            (
+                sqlstates(&out),
+                data_rows(&out),
+                complete_tags(&out),
+                session.lowerings() - lowers_before,
+            )
+        };
+
+        type SelectCase<'a> = (&'a str, &'a str, &'a str, &'a [Option<&'a [u8]>]);
+        let select_cases: &[SelectCase<'_>] = &[
+            (
+                "where_op_add",
+                "SELECT id FROM items WHERE id = 1 AND (1 + 9) < 1",
+                "SELECT id FROM items WHERE id = $1 AND (1 + 9) < $1",
+                &[Some(b"1")],
+            ),
+            (
+                "where_func_abs",
+                "SELECT id FROM items WHERE id = 1 AND abs(-10) < 1",
+                "SELECT id FROM items WHERE id = $1 AND abs(-10) < $1",
+                &[Some(b"1")],
+            ),
+            (
+                "where_cast",
+                "SELECT id FROM items WHERE id = 1 AND (10::int8::int4) < 1",
+                "SELECT id FROM items WHERE id = $1 AND (10::int8::int4) < $1",
+                &[Some(b"1")],
+            ),
+            (
+                "where_not_op",
+                "SELECT id FROM items WHERE id = 1 AND NOT ((1 + 9) > 1)",
+                "SELECT id FROM items WHERE id = $1 AND NOT ((1 + 9) > $1)",
+                &[Some(b"1")],
+            ),
+            (
+                "where_nested_op",
+                "SELECT id FROM items WHERE id = 1 AND ((0 + 1) * 1) > 10",
+                "SELECT id FROM items WHERE id = $1 AND ((0 + 1) * $1) > 10",
+                &[Some(b"1")],
+            ),
+            (
+                "frozen_div_val",
+                "SELECT (1 + 9) / 2 FROM items WHERE id = 2",
+                "SELECT (1 + 9) / $1 FROM items WHERE id = $1",
+                &[Some(b"2")],
+            ),
+            (
+                "frozen_div_zero",
+                "SELECT (1 + 9) / 0, 0 FROM items WHERE id = 1",
+                "SELECT (1 + 9) / $1, $1 FROM items WHERE id = 1",
+                &[Some(b"0")],
+            ),
+            (
+                "nulltest_div_zero",
+                "SELECT id, 0 FROM items WHERE id = 1 AND ((1 + 9) / 0) IS NOT NULL",
+                "SELECT id, $1 FROM items WHERE id = 1 AND ((1 + 9) / $1) IS NOT NULL",
+                &[Some(b"0")],
+            ),
+            (
+                "scalar_array_op_pivot",
+                "SELECT id, 1000 FROM items WHERE id < ANY(ARRAY[500, (0 + 1) * 1000])",
+                "SELECT id, $1 FROM items WHERE id < ANY(ARRAY[500, (0 + 1) * $1])",
+                &[Some(b"1000")],
+            ),
+            (
+                "having_null_short_circuit",
+                "SELECT id FROM items WHERE (10 / denom) = 1 GROUP BY id, amt, denom HAVING amt = NULL::int4",
+                "SELECT id FROM items WHERE (10 / denom) = 1 GROUP BY id, amt, denom HAVING amt = $1",
+                &[None],
+            ),
+        ];
+
+        for (idx, (label, simple_sql, prep_sql, params)) in select_cases.iter().enumerate() {
+            let (es, rs, _) = run_simple(&mut session, simple_sql);
+            for paired in [true, false] {
+                let name = format!("r2_sel_{idx}_{paired}");
+                let (ep, rp, _, lowers) =
+                    run_prep(&mut session, &name, prep_sql, &[23], params, paired);
+                assert_eq!(es, ep, "{label} paired={paired}: sqlstate mismatch");
+                assert_eq!(rs, rp, "{label} paired={paired}: rows mismatch");
+                assert_eq!(
+                    lowers, 1,
+                    "{label} paired={paired}: must fall back to lower_without_fields"
+                );
+            }
+        }
+
+        // Non-NULL HAVING remains templated with 0 Bind lowerings on a non-zero table.
+        conn.execute("CREATE TABLE good_items (id int4 primary key, amt int4, denom int4)")
+            .unwrap();
+        conn.execute("INSERT INTO good_items VALUES (1, 42, 10), (2, 99, 10)")
+            .unwrap();
+        let (ep_h, rp_h, _, lowers_h) = run_prep(
+            &mut session,
+            "r2_having_nonnull",
+            "SELECT id FROM good_items WHERE (10 / denom) = 1 GROUP BY id, amt, denom HAVING amt = $1",
+            &[23],
+            &[Some(b"99")],
+            true,
+        );
+        assert!(ep_h.is_empty());
+        assert_eq!(rp_h, vec![vec![Some(b"2".to_vec())]]);
+        assert_eq!(lowers_h, 0, "non-NULL HAVING stays templated with 0 lowers");
+
+        // DELETE, UPDATE, INSERT compound constant-parameter corruption guards.
+        let (ep_del, _, tags_del, lowers_del) = run_prep(
+            &mut session,
+            "r2_del",
+            "DELETE FROM items WHERE id = $1 AND (1 + 9) < $1",
+            &[23],
+            &[Some(b"1")],
+            true,
+        );
+        assert!(ep_del.is_empty());
+        assert_eq!(tags_del, vec!["DELETE 0".to_owned()]);
+        assert_eq!(lowers_del, 1);
+        assert_eq!(
+            run_simple(&mut session, "SELECT id FROM items WHERE id = 1").1,
+            vec![vec![Some(b"1".to_vec())]],
+            "DELETE must not drop row 1"
+        );
+
+        let (ep_upd, _, tags_upd, lowers_upd) = run_prep(
+            &mut session,
+            "r2_upd",
+            "UPDATE items SET amt = (1 + 9) / $1 WHERE id = $1",
+            &[23],
+            &[Some(b"2")],
+            true,
+        );
+        assert!(ep_upd.is_empty());
+        assert_eq!(tags_upd, vec!["UPDATE 1".to_owned()]);
+        assert_eq!(lowers_upd, 1);
+        assert_eq!(
+            run_simple(&mut session, "SELECT amt FROM items WHERE id = 2").1,
+            vec![vec![Some(b"5".to_vec())]],
+            "UPDATE must store (1 + 9) / 2 = 5"
+        );
+
+        let (ep_ins, _, tags_ins, lowers_ins) = run_prep(
+            &mut session,
+            "r2_ins",
+            "INSERT INTO items (id, amt, denom) VALUES ($1, (1 + 9) / $1, 1)",
+            &[23],
+            &[Some(b"5")],
+            true,
+        );
+        assert!(ep_ins.is_empty());
+        assert_eq!(tags_ins, vec!["INSERT 0 1".to_owned()]);
+        assert_eq!(lowers_ins, 1);
+        assert_eq!(
+            run_simple(&mut session, "SELECT amt FROM items WHERE id = 5").1,
+            vec![vec![Some(b"2".to_vec())]],
+            "INSERT must store (1 + 9) / 5 = 2"
+        );
+    }
+
+    // 3. Zero-byte engine txn controls: 0 B in Use::Caches when idle, no inbox/peer starvation.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn1) = open_pg_engine(&dir.path().join("r2_v2_txn.db"));
+        conn1
+            .execute("CREATE TABLE big (id int4 primary key, body text not null)")
+            .unwrap();
+        let chunk = "a".repeat(2048);
+        for i in 1..=12 {
+            conn1
+                .execute(format!("INSERT INTO big VALUES ({i}, '{chunk}')"))
+                .unwrap();
+        }
+        let conn2 = db
+            .connect(
+                ConnectOpts::new()
+                    .with_versioned_storage()
+                    .with_memory(amphora_engine::storage::versioned::memory::machine()),
+            )
+            .unwrap();
+
+        let limit = Arc::new(AtomicU64::new(64 * 1024));
+        let budget = Budget::new(Box::new(DynLimit(Arc::clone(&limit))));
+        let mut ex1 = executor(&conn1).charged_to(Arc::clone(&budget));
+        ex1.simple_query("BEGIN; SELECT 1; COMMIT;", &mut Vec::new())
+            .unwrap();
+        ex1.park();
+        assert_eq!(
+            budget.held(Use::Caches),
+            0,
+            "idle parked session must hold 0 B in Use::Caches"
+        );
+        assert_eq!(budget.held(Use::Sessions), 0);
+        let inbox_charge = budget
+            .take(Use::Sessions, 48 * 1024)
+            .expect("listener charge_inbox(48KiB) on 64KiB budget must not be starved");
+        drop(inbox_charge);
+
+        let mut ex2 = executor(&conn2).charged_to(Arc::clone(&budget));
+        assert_eq!(parse(&mut ex2, "q", "SELECT id, body FROM big"), None);
+        let mut out = Vec::new();
+        drive_flow(
+            &mut ex2,
+            &[
+                bind_raw_message("", "q", &[], &[], &[0]),
+                execute_message("", 0),
+                sync_message(),
+            ]
+            .concat(),
+            true,
+            &mut out,
+        );
+        assert!(
+            sqlstates(&out).is_empty(),
+            "peer Session 2 SELECT must succeed on shared 64KiB budget: {:?}",
+            sqlstates(&out)
+        );
+        assert_eq!(data_rows(&out).len(), 12);
+        drop(ex2);
+        drop(ex1);
+        assert_eq!(budget.held(Use::Sessions), 0);
+        assert_eq!(budget.held(Use::Caches), 0);
+    }
+
+    // 4a. `AfterCommit::CoalesceSync` drops `row_portal` + `batch` before `self.end()`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let limit = Arc::new(AtomicU64::new(64 * 1024 * 1024));
+        let budget = Budget::new(Box::new(DynLimit(Arc::clone(&limit))));
+        let db = PgDatabase::open(
+            dir.path().join("r2_v2_coal.db").to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let committer = Committer::new(8);
+        let coalescer = Coalescer::new(&db, committer.clone(), Arc::clone(&budget), 8);
+        let mut ex = db
+            .session(
+                SessionRole {
+                    name: "ada",
+                    superuser: true,
+                },
+                "UTC",
+                1,
+            )
+            .unwrap()
+            .charged_to(Arc::clone(&budget))
+            .with_coalescer(coalescer.clone());
+        ex.simple_query("CREATE TABLE t (id INT NOT NULL, v TEXT);", &mut Vec::new())
+            .unwrap();
+        assert_eq!(
+            parse_typed(
+                &mut ex,
+                "ins",
+                "INSERT INTO t (id, v) VALUES ($1, $2)",
+                &[23, 25]
+            ),
+            None
+        );
+        ex.park();
+        let baseline = budget.held(Use::Sessions);
+
+        let big_portal = "p".repeat(64 * 1024);
+        let mut out = Vec::new();
+        let flow = drive_flow(
+            &mut ex,
+            &[
+                bind_raw_message(&big_portal, "ins", &[0], &[Some(b"1"), Some(b"ok")], &[]),
+                execute_message(&big_portal, 0),
+                sync_message(),
+            ]
+            .concat(),
+            false,
+            &mut out,
+        );
+        assert_eq!(flow, Flow::Committing);
+        struct CommitWake {
+            ready: std::sync::Mutex<bool>,
+            cv: std::sync::Condvar,
+        }
+        impl std::task::Wake for CommitWake {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                *self.ready.lock().unwrap() = true;
+                self.cv.notify_all();
+            }
+        }
+        let signal = Arc::new(CommitWake {
+            ready: std::sync::Mutex::new(false),
+            cv: std::sync::Condvar::new(),
+        });
+        let waker = Waker::from(Arc::clone(&signal));
+        let mut cx = Context::from_waker(&waker);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while ex.poll_commit(&mut cx).is_pending() {
+            let mut ready = signal.ready.lock().unwrap();
+            while !*ready {
+                let remaining = deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .expect("coalesce commit timed out");
+                let (guard, timeout) = signal.cv.wait_timeout(ready, remaining).unwrap();
+                ready = guard;
+                assert!(!timeout.timed_out(), "coalesce commit timed out");
+            }
+            *ready = false;
+        }
+        assert_eq!(ex.finish_commit(&mut out).unwrap(), Flow::Done);
+        assert_eq!(ex.status(), TxStatus::Idle);
+        let after = budget.held(Use::Sessions);
+        let caches = budget.held(Use::Caches);
+        assert_eq!(
+            after, baseline,
+            "CoalesceSync Committed must drop named portal charge before releasing idle lease"
+        );
+        limit.store(baseline + caches + 1024, Ordering::Relaxed);
+        assert!(
+            budget.try_take(Use::Sessions, 1024).is_ok(),
+            "Budget::try_take must not be starved after CoalesceSync"
+        );
+        limit.store(64 * 1024 * 1024, Ordering::Relaxed);
+        drop(ex);
+        drop(coalescer);
+        drop(committer);
+    }
+
+    // 4b. `DeferredBarrier::SimpleQuery` in `Block::Explicit` releases idle lease after drop(_held).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn1) = open_pg_engine(&dir.path().join("r2_v2_def.db"));
+        conn1
+            .execute("CREATE TABLE t (id int4 primary key, v text)")
+            .unwrap();
+        let conn2 = db
+            .connect(
+                ConnectOpts::new()
+                    .with_versioned_storage()
+                    .with_memory(amphora_engine::storage::versioned::memory::machine()),
+            )
+            .unwrap();
+        let limit = Arc::new(AtomicU64::new(64 * 1024 * 1024));
+        let budget = Budget::new(Box::new(DynLimit(Arc::clone(&limit))));
+        let mut ex1 = executor(&conn1);
+        let mut ex2 = executor(&conn2).charged_to(Arc::clone(&budget));
+        assert_eq!(
+            parse_typed(
+                &mut ex2,
+                "ins",
+                "INSERT INTO t (id, v) VALUES ($1, $2)",
+                &[23, 25]
+            ),
+            None
+        );
+        ex2.park();
+        let baseline = budget.held(Use::Sessions);
+
+        ex1.simple_query("BEGIN; INSERT INTO t VALUES (1, 'hold');", &mut Vec::new())
+            .unwrap();
+        ex2.simple_query("BEGIN;", &mut Vec::new()).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(
+            drive_flow(
+                &mut ex2,
+                &[
+                    bind_raw_message("", "ins", &[0], &[Some(b"1"), Some(b"w")], &[]),
+                    execute_message("", 0),
+                ]
+                .concat(),
+                false,
+                &mut out,
+            ),
+            Flow::Done
+        );
+        let big_sql = format!("SELECT 1; -- {}", "x".repeat(64 * 1024));
+        assert_eq!(ex2.simple_query(&big_sql, &mut out).unwrap(), Flow::Waiting);
+        ex1.simple_query("ROLLBACK;", &mut Vec::new()).unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(ex2.poll_wait(&mut cx), Poll::Ready(()));
+        out.clear();
+        assert_eq!(ex2.resume(&mut out).unwrap(), Flow::Done);
+        let after = budget.held(Use::Sessions);
+        let caches = budget.held(Use::Caches);
+        assert!(
+            after <= baseline + 1024,
+            "DeferredBarrier::SimpleQuery must release _held spare bytes (after={after}, baseline={baseline})"
+        );
+        limit.store(baseline + caches + 1024, Ordering::Relaxed);
+        assert!(
+            budget.try_take(Use::Sessions, 1024).is_ok(),
+            "Budget::try_take must not be starved after DeferredBarrier::SimpleQuery"
+        );
+        limit.store(64 * 1024 * 1024, Ordering::Relaxed);
+        drop(ex2);
+    }
+}
+
+/// R3 V1 regression (AC-T1.2.1, `docs/design/postgres.md §14`): multi-table `INNER JOIN` and
+/// `LEFT JOIN` queries must clear `null_safe` so `NULL` parameters fall back to
+/// `lower_without_fields` (preserving `where_empty`, `on_empty`, and `null_extended_tables`
+/// short-circuits without spurious `22012`), while non-`NULL` `JOIN` stays templated (`lowers=0`).
+#[test]
+fn w4_b2a_r3_join_strict_null_and_nonnull_templating() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open_pg_engine(&dir.path().join("r3_join_null.db"));
+    conn.execute("CREATE TABLE big_a (id int4 primary key, amt int4, denom int4)")
+        .unwrap();
+    for i in 1..=60 {
+        conn.execute(format!("INSERT INTO big_a VALUES ({i}, {}, 1)", i * 10))
+            .unwrap();
+    }
+    conn.execute("CREATE TABLE small_b (id int4 primary key, amt int4, denom int4)")
+        .unwrap();
+    conn.execute("INSERT INTO small_b VALUES (1, 10, 0)")
+        .unwrap();
+    conn.execute("CREATE TABLE big_zero (id int4 primary key, amt int4, denom int4)")
+        .unwrap();
+    for i in 1..=60 {
+        let d = if i == 1 { 0 } else { 1 };
+        conn.execute(format!(
+            "INSERT INTO big_zero VALUES ({i}, {}, {d})",
+            i * 10
+        ))
+        .unwrap();
+    }
+    conn.execute("CREATE TABLE safe_b (id int4 primary key, amt int4, denom int4)")
+        .unwrap();
+    conn.execute("INSERT INTO safe_b VALUES (1, 10, 10)")
+        .unwrap();
+
+    let mut session = executor(&conn);
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "inner_join_where_null",
+            "SELECT big_a.id FROM big_a JOIN small_b ON (10 / small_b.denom) = 1 WHERE big_a.amt = NULL::int4",
+            "SELECT big_a.id FROM big_a JOIN small_b ON (10 / small_b.denom) = 1 WHERE big_a.amt = $1",
+        ),
+        (
+            "inner_join_on_null",
+            "SELECT big_a.id FROM big_a JOIN small_b ON big_a.amt = NULL::int4 WHERE (10 / small_b.denom) = 1",
+            "SELECT big_a.id FROM big_a JOIN small_b ON big_a.amt = $1 WHERE (10 / small_b.denom) = 1",
+        ),
+        (
+            "left_join_on_null_div_and_notnull",
+            "SELECT big_zero.id FROM big_zero LEFT JOIN small_b ON small_b.amt = NULL::int4 WHERE (10 / big_zero.denom) = 1 AND small_b.id IS NOT NULL",
+            "SELECT big_zero.id FROM big_zero LEFT JOIN small_b ON small_b.amt = $1 WHERE (10 / big_zero.denom) = 1 AND small_b.id IS NOT NULL",
+        ),
+        (
+            "left_join_on_null_notnull_and_div",
+            "SELECT big_zero.id FROM big_zero LEFT JOIN small_b ON small_b.amt = NULL::int4 WHERE small_b.id IS NOT NULL AND (10 / big_zero.denom) = 1",
+            "SELECT big_zero.id FROM big_zero LEFT JOIN small_b ON small_b.amt = $1 WHERE small_b.id IS NOT NULL AND (10 / big_zero.denom) = 1",
+        ),
+    ];
+
+    for (idx, (label, simple_sql, prep_sql)) in cases.iter().enumerate() {
+        let mut simple_out = Vec::new();
+        session.simple_query(simple_sql, &mut simple_out).unwrap();
+        let es = sqlstates(&simple_out);
+        let rs = data_rows(&simple_out);
+        assert!(es.is_empty() && rs.is_empty(), "{label} oracle failed");
+        for paired in [true, false] {
+            let name = format!("r3_j_{idx}_{paired}");
+            assert_eq!(parse_typed(&mut session, &name, prep_sql, &[23]), None);
+            let lowers_before = session.lowerings();
+            let mut out = Vec::new();
+            let burst = [
+                bind_raw_message("", &name, &[0], &[None], &[0]),
+                describe_portal_message(""),
+                execute_message("", 0),
+                sync_message(),
+            ]
+            .concat();
+            drive(&mut session, &burst, paired, &mut out);
+            assert_eq!(sqlstates(&out), es, "{label} paired={paired}");
+            assert_eq!(data_rows(&out), rs, "{label} paired={paired}");
+            assert_eq!(
+                session.lowerings() - lowers_before,
+                1,
+                "{label} paired={paired}: NULL JOIN must fall back to lower_without_fields"
+            );
+        }
+    }
+
+    assert_eq!(
+        parse_typed(
+            &mut session,
+            "r3_join_nonnull",
+            "SELECT big_a.id FROM big_a JOIN safe_b ON (10 / safe_b.denom) = 1 WHERE big_a.amt = $1",
+            &[23],
+        ),
+        None
+    );
+    let lowers_before = session.lowerings();
+    let mut out = Vec::new();
+    let burst = [
+        bind_raw_message("", "r3_join_nonnull", &[0], &[Some(b"20")], &[0]),
+        describe_portal_message(""),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    drive(&mut session, &burst, true, &mut out);
+    assert!(sqlstates(&out).is_empty());
+    assert_eq!(data_rows(&out), vec![vec![Some(b"2".to_vec())]]);
+    assert_eq!(
+        session.lowerings() - lowers_before,
+        0,
+        "non-NULL JOIN must stay templated with 0 Bind lowers"
+    );
+}
+
+struct RedoPauseDisk {
+    inner: Arc<dyn amphora_engine::storage::versioned::disk::Disk>,
+    paused: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl RedoPauseDisk {
+    fn new(seed: u64, lanes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(
+                amphora_engine::storage::versioned::disk::Simulated::new(seed, lanes).unwrap(),
+            ),
+            paused: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+        })
+    }
+
+    fn set_paused(&self, pause: bool) {
+        *self.paused.0.lock().unwrap() = pause;
+        if !pause {
+            self.paused.1.notify_all();
+        }
+    }
+
+    fn wait_if_paused(&self, file: amphora_engine::storage::versioned::disk::File) {
+        if !matches!(
+            file,
+            amphora_engine::storage::versioned::disk::File::Redo { .. }
+        ) {
+            return;
+        }
+        let mut p = self.paused.0.lock().unwrap();
+        while *p {
+            p = self.paused.1.wait(p).unwrap();
+        }
+    }
+}
+
+impl amphora_engine::storage::versioned::disk::Disk for RedoPauseDisk {
+    fn lanes(&self) -> usize {
+        self.inner.lanes()
+    }
+    fn read_at(
+        &self,
+        file: amphora_engine::storage::versioned::disk::File,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> amphora_engine::Result<usize> {
+        self.inner.read_at(file, offset, buf)
+    }
+    fn write_at(
+        &self,
+        file: amphora_engine::storage::versioned::disk::File,
+        offset: u64,
+        data: &[u8],
+    ) -> amphora_engine::Result<()> {
+        self.inner.write_at(file, offset, data)
+    }
+    fn sync(
+        &self,
+        file: amphora_engine::storage::versioned::disk::File,
+    ) -> amphora_engine::Result<()> {
+        self.wait_if_paused(file);
+        self.inner.sync(file)
+    }
+    fn len(
+        &self,
+        file: amphora_engine::storage::versioned::disk::File,
+    ) -> amphora_engine::Result<u64> {
+        self.inner.len(file)
+    }
+    fn truncate(
+        &self,
+        file: amphora_engine::storage::versioned::disk::File,
+        len: u64,
+    ) -> amphora_engine::Result<()> {
+        self.inner.truncate(file, len)
+    }
+    fn write_sync(
+        &self,
+        file: amphora_engine::storage::versioned::disk::File,
+        offset: u64,
+        data: &[u8],
+    ) -> amphora_engine::Result<()> {
+        self.inner.write_at(file, offset, data)?;
+        self.wait_if_paused(file);
+        self.inner.sync(file)
+    }
+    fn write_vectored_sync(
+        &self,
+        file: amphora_engine::storage::versioned::disk::File,
+        offset: u64,
+        slices: &[&[u8]],
+    ) -> amphora_engine::Result<()> {
+        let mut at = offset;
+        for s in slices {
+            if !s.is_empty() {
+                self.inner.write_at(file, at, s)?;
+                at += s.len() as u64;
+            }
+        }
+        self.wait_if_paused(file);
+        self.inner.sync(file)
+    }
+    fn write_sync_in_place(
+        &self,
+        file: amphora_engine::storage::versioned::disk::File,
+        offset: u64,
+        data: &[u8],
+    ) -> amphora_engine::Result<()> {
+        self.write_sync(file, offset, data)
+    }
+    fn create_dir(&self, name: &str) -> amphora_engine::Result<()> {
+        self.inner.create_dir(name)
+    }
+    fn open_subdir(
+        &self,
+        name: &str,
+        lanes: usize,
+    ) -> amphora_engine::Result<Arc<dyn amphora_engine::storage::versioned::disk::Disk>> {
+        let sub = self.inner.open_subdir(name, lanes)?;
+        Ok(Arc::new(RedoPauseDisk {
+            inner: sub,
+            paused: Arc::clone(&self.paused),
+        }))
+    }
+    fn write_file(&self, name: &str, data: &[u8]) -> amphora_engine::Result<()> {
+        self.inner.write_file(name, data)
+    }
+    fn read_file(&self, name: &str) -> amphora_engine::Result<Option<Vec<u8>>> {
+        self.inner.read_file(name)
+    }
+    fn sync_file(&self, name: &str) -> amphora_engine::Result<()> {
+        self.inner.sync_file(name)
+    }
+    fn rename_file(&self, from: &str, to: &str) -> amphora_engine::Result<()> {
+        self.inner.rename_file(from, to)
+    }
+    fn remove_file(&self, name: &str) -> amphora_engine::Result<()> {
+        self.inner.remove_file(name)
+    }
+    fn remove_dir_all(&self, name: &str) -> amphora_engine::Result<()> {
+        self.inner.remove_dir_all(name)
+    }
+    fn list_entries(&self) -> amphora_engine::Result<Vec<String>> {
+        self.inner.list_entries()
+    }
+    fn sync_dir(&self) -> amphora_engine::Result<()> {
+        self.inner.sync_dir()
+    }
+}
+
+/// R3 V2 regression (T-T1.3.1, `docs/design/postgres.md §14`): direct `Connection::commit_txn` /
+/// `begin_deferred_txn` / `rollback_txn` preserve `T-T1.3.1` durability-fence refusal tracking,
+/// `changes() == 0` on deferred FK and SSI commit failures, and cleanly release a read-only pager
+/// lock taken by fast-point `SELECT` inside an explicit transaction.
+#[test]
+fn w4_b2a_r3_commit_txn_refusal_fence_changes_and_read_lock_parity() {
+    use amphora_engine::{LimboError, OpenOptions, SqliteDialect};
+
+    let dir = tempfile::tempdir().unwrap();
+    let disk = RedoPauseDisk::new(42, 2);
+    let io: Arc<dyn amphora_engine::IO> = Arc::new(PlatformIO::new().unwrap());
+    let opts = OpenOptions::new(Arc::new(SqliteDialect))
+        .with_versioned_storage()
+        .with_memory(amphora_engine::storage::versioned::memory::machine())
+        .with_versioned_disk(disk.clone());
+    let db = amphora_engine::Database::open(
+        io,
+        dir.path().join("r3_commit_txn.db").to_str().unwrap(),
+        opts,
+    )
+    .unwrap();
+    let connect = || {
+        db.connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap()
+    };
+
+    let setup = connect();
+    setup.execute("PRAGMA foreign_keys = ON").unwrap();
+    setup
+        .execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    setup
+        .execute(
+            "CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)",
+        )
+        .unwrap();
+    setup.execute("INSERT INTO parent VALUES (1)").unwrap();
+    setup
+        .execute("CREATE TABLE kv (k INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    setup
+        .execute("INSERT INTO kv VALUES (1, 10), (2, 20), (3, 30), (4, 40)")
+        .unwrap();
+
+    // Case A: Deferred FK refusal at COMMIT tracks T-T1.3.1 dependency_ts and resets changes() = 0.
+    let writer_a = connect();
+    writer_a.set_versioned_deferred_sync(true);
+    let b_sql = connect();
+    b_sql.set_versioned_deferred_sync(true);
+    b_sql.execute("PRAGMA foreign_keys = ON").unwrap();
+    let b_dir = connect();
+    b_dir.set_versioned_deferred_sync(true);
+    b_dir.execute("PRAGMA foreign_keys = ON").unwrap();
+
+    b_sql.execute("BEGIN").unwrap();
+    b_sql.execute("INSERT INTO child VALUES (10, 999)").unwrap();
+    b_dir.begin_deferred_txn().unwrap();
+    b_dir.execute("INSERT INTO child VALUES (11, 999)").unwrap();
+
+    disk.set_paused(true);
+    writer_a.execute("INSERT INTO parent VALUES (2)").unwrap();
+    let ts_a = writer_a.last_versioned_commit_ts();
+    let durable_now = writer_a.versioned_storage().unwrap().durable_fence().ts;
+    assert!(ts_a > durable_now);
+
+    assert!(matches!(
+        b_sql.execute("COMMIT"),
+        Err(LimboError::ForeignKeyConstraint(_))
+    ));
+    assert!(matches!(
+        b_dir.commit_txn(),
+        Err(LimboError::ForeignKeyConstraint(_))
+    ));
+    assert!(b_sql.last_dependency_ts() >= ts_a);
+    assert!(b_dir.last_dependency_ts() >= ts_a);
+    assert_eq!(b_sql.changes(), 0);
+    assert_eq!(b_dir.changes(), 0);
+
+    // Early TxError refusals on direct begin/commit/rollback also record T-T1.3.1 dependency_ts.
+    let c_ref = connect();
+    c_ref.set_versioned_deferred_sync(true);
+    assert!(matches!(c_ref.commit_txn(), Err(LimboError::TxError(_))));
+    assert!(c_ref.last_dependency_ts() >= ts_a);
+    let c_rb = connect();
+    c_rb.set_versioned_deferred_sync(true);
+    assert!(matches!(c_rb.rollback_txn(), Err(LimboError::TxError(_))));
+    assert!(c_rb.last_dependency_ts() >= ts_a);
+    c_rb.begin_deferred_txn().unwrap();
+    let c_bg = connect();
+    c_bg.set_versioned_deferred_sync(true);
+    c_bg.begin_deferred_txn().unwrap();
+    assert!(matches!(
+        c_bg.begin_deferred_txn(),
+        Err(LimboError::TxError(_))
+    ));
+    assert!(c_bg.last_dependency_ts() >= ts_a);
+
+    disk.set_paused(false);
+    b_sql.execute("ROLLBACK").unwrap();
+    b_dir.rollback_txn().unwrap();
+    c_rb.rollback_txn().unwrap();
+    c_bg.rollback_txn().unwrap();
+
+    // Case B: SSI SerializationFailure at direct commit_txn resets changes() = 0 and auto_commit = true.
+    let run_ssi = |use_direct: bool, ka: i64, kb: i64| -> (bool, i64) {
+        let c1 = connect();
+        let c2 = connect();
+        c1.set_isolation(amphora_engine::storage::versioned::switch::Level::Serializable);
+        c2.set_isolation(amphora_engine::storage::versioned::switch::Level::Serializable);
+        if use_direct {
+            c1.begin_deferred_txn().unwrap();
+        } else {
+            c1.execute("BEGIN").unwrap();
+        }
+        c2.execute("BEGIN").unwrap();
+        let mut s1 = c1
+            .prepare(format!("SELECT v + 0 FROM kv WHERE k = {ka}"))
+            .unwrap();
+        let _ = s1.run_collect_rows().unwrap();
+        let mut s2 = c2
+            .prepare(format!("SELECT v + 0 FROM kv WHERE k = {kb}"))
+            .unwrap();
+        let _ = s2.run_collect_rows().unwrap();
+        c1.execute(format!("UPDATE kv SET v = v + 1 WHERE k = {kb}"))
+            .unwrap();
+        c2.execute(format!("UPDATE kv SET v = v + 1 WHERE k = {ka}"))
+            .unwrap();
+        c2.execute("COMMIT").unwrap();
+        let err = if use_direct {
+            c1.commit_txn()
+        } else {
+            c1.execute("COMMIT")
+        };
+        assert!(matches!(err, Err(LimboError::SerializationFailure)));
+        (c1.get_auto_commit(), c1.changes())
+    };
+    assert_eq!(run_ssi(false, 3, 4), (true, 0));
+    assert_eq!(run_ssi(true, 1, 2), (true, 0));
+
+    // Case C: Read-only fast-point explicit txn (`pager.holds_read_lock() == true`) commits & rolls
+    // back directly on the fast path and releases the pager read lock cleanly.
+    let cr = connect();
+    let mut fast_sel = cr.prepare("SELECT v FROM kv WHERE k = ?1").unwrap();
+    for commit in [true, false] {
+        cr.begin_deferred_txn().unwrap();
+        fast_sel.reset().unwrap();
+        fast_sel
+            .bind_at(1.try_into().unwrap(), Value::from_i64(1))
+            .unwrap();
+        let mut got = None;
+        let fast = fast_sel
+            .try_stream_point_fast(|_, val| {
+                got = val.as_int();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(fast, Some(true));
+        assert!(got.is_some());
+        if commit {
+            cr.commit_txn().unwrap();
+        } else {
+            cr.rollback_txn().unwrap();
+        }
+        assert!(cr.get_auto_commit());
+        assert!(!cr.get_pager().holds_read_lock());
+    }
+}

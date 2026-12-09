@@ -245,6 +245,9 @@ pub trait Statements {
         fence: DurableFence,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), PgError>>;
+    /// Releases idle spare session lease bytes before the transport parks waiting for I/O or a
+    /// lock/commit completion (`AC-MB.1.2`).
+    fn park(&mut self) {}
 }
 
 /// PostgreSQL's deadlines of one wait for a lock, from when it began (`ProcSleep`, REL_19_0
@@ -1497,6 +1500,13 @@ impl Session {
         match &mut self.statements {
             Some(statements) => statements.poll_durable(fence, cx),
             None => Poll::Ready(Ok(())),
+        }
+    }
+
+    /// Releases idle spare session lease bytes before the listener parks (`AC-MB.1.2`).
+    pub fn park(&mut self) {
+        if let Some(statements) = &mut self.statements {
+            statements.park();
         }
     }
 

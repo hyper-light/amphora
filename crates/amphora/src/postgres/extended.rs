@@ -179,6 +179,7 @@ impl<'a> Paired<'a> {
 }
 
 /// What of a message isn't read yet.
+#[derive(Clone, Copy)]
 pub struct Values<'a>(Reader<'a>);
 
 impl<'a> Values<'a> {
@@ -202,14 +203,86 @@ impl<'a> Values<'a> {
         Ok(usize::from(self.0.u16().map_err(PgError::of_statement)?))
     }
 
-    /// A list of format codes behind its count.
-    pub fn formats(&mut self) -> Result<Formats, PgError> {
-        let count = self.count()?;
-        let mut codes = Vec::new();
-        for _ in 0..count {
-            codes.push(self.0.u16().map_err(PgError::of_statement)?.cast_signed());
+    /// A list of format codes behind its count, decoded directly into [`FormatSpec`] with zero
+    /// heap allocation for homogeneous text/binary, single-code, and `<= 64`-column mixed lists.
+    pub fn formats(&mut self) -> Result<FormatSpec, PgError> {
+        let count_u16 = self.0.u16().map_err(PgError::of_statement)?;
+        match count_u16 {
+            0 => Ok(FormatSpec::AllText { given: 0 }),
+            1 => {
+                let code = self.0.u16().map_err(PgError::of_statement)?.cast_signed();
+                Ok(match code {
+                    0 => FormatSpec::AllText { given: 1 },
+                    1 => FormatSpec::AllBinary { given: 1 },
+                    other => FormatSpec::Single(other),
+                })
+            }
+            _ => {
+                let count = usize::from(count_u16);
+                let needed = count.saturating_mul(2);
+                if self.0.remaining() < needed {
+                    return Err(PgError::of_statement(PgError::violation(
+                        "insufficient data left in message",
+                    )));
+                }
+                let mut all_text = true;
+                let mut all_binary = true;
+                let mut bits = 0u64;
+                let mut overflow: Option<Vec<i16>> = None;
+                for i in 0..count {
+                    let code = self.0.u16().map_err(PgError::of_statement)?.cast_signed();
+                    if let Some(vec) = overflow.as_mut() {
+                        vec.push(code);
+                        continue;
+                    }
+                    if matches!(code, 0 | 1) {
+                        if let Some(bit) = u32::try_from(i)
+                            .ok()
+                            .filter(|shift| *shift < u64::BITS)
+                            .and_then(|shift| 1u64.checked_shl(shift))
+                        {
+                            if code == 1 {
+                                bits |= bit;
+                            }
+                            all_text &= code == 0;
+                            all_binary &= code == 1;
+                            continue;
+                        }
+                        if (all_text && code == 0) || (all_binary && code == 1) {
+                            continue;
+                        }
+                    }
+                    let mut vec = Vec::with_capacity(count);
+                    if all_text {
+                        vec.resize(i, 0);
+                    } else if all_binary {
+                        vec.resize(i, 1);
+                    } else {
+                        for j in 0..i {
+                            let is_bin = u32::try_from(j)
+                                .ok()
+                                .and_then(|shift| bits.checked_shr(shift))
+                                .is_some_and(|shifted| shifted & 1 != 0);
+                            vec.push(i16::from(is_bin));
+                        }
+                    }
+                    vec.push(code);
+                    overflow = Some(vec);
+                }
+                if let Some(vec) = overflow {
+                    Ok(FormatSpec::PerCol(vec.into_boxed_slice()))
+                } else if all_text {
+                    Ok(FormatSpec::AllText { given: count_u16 })
+                } else if all_binary {
+                    Ok(FormatSpec::AllBinary { given: count_u16 })
+                } else {
+                    Ok(FormatSpec::MixedBits {
+                        given: u8::try_from(count_u16).unwrap_or(u8::MAX),
+                        bits,
+                    })
+                }
+            }
         }
-        Ok(Formats(codes))
     }
 
     /// A parameter's bytes behind their length, `None` for NULL's -1.
@@ -229,21 +302,202 @@ impl<'a> Values<'a> {
 }
 
 /// Format codes: none is text for each, one is for each, else one each.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Formats(Vec<i16>);
+///
+/// Homogeneous text/binary lists of any length, single custom codes, and mixed text/binary lists
+/// up to [`u64::BITS`] (64) columns carry zero heap allocation; wider mixed or multi-code custom
+/// lists fall back to [`FormatSpec::PerCol`] with no artificial column cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormatSpec {
+    /// Every slot uses text (`0`); `given` preserves the wire count for length validation.
+    AllText { given: u16 },
+    /// Every slot uses binary (`1`); `given` preserves the wire count for length validation.
+    AllBinary { given: u16 },
+    /// Mixed text (`0`) and binary (`1`) codes for up to `u64::BITS` columns (`bit i == 1` => binary).
+    MixedBits { given: u8, bits: u64 },
+    /// Single format code outside `{0, 1}` (`given == 1`).
+    Single(i16),
+    /// Per-slot codes when `given > u64::BITS` with mixed formats or any code outside `{0, 1}`.
+    PerCol(Box<[i16]>),
+}
 
-impl Formats {
-    /// How many codes were given.
+impl Default for FormatSpec {
+    fn default() -> Self {
+        Self::AllText { given: 0 }
+    }
+}
+
+impl FormatSpec {
+    /// How many codes were given on the wire.
+    #[must_use]
     pub fn given(&self) -> usize {
-        self.0.len()
+        match self {
+            Self::AllText { given } | Self::AllBinary { given } => usize::from(*given),
+            Self::MixedBits { given, .. } => usize::from(*given),
+            Self::Single(_) => 1,
+            Self::PerCol(codes) => codes.len(),
+        }
     }
 
     /// The code of the parameter or column at `at`, from 0.
+    #[must_use]
     pub fn of(&self, at: usize) -> i16 {
-        match self.0.as_slice() {
-            [] => 0,
-            [one] => *one,
-            each => each.get(at).copied().unwrap_or(0),
+        match self {
+            Self::AllText { .. } => 0,
+            Self::AllBinary { .. } => 1,
+            Self::Single(code) => *code,
+            Self::MixedBits { given, bits } => {
+                if at < usize::from(*given)
+                    && u32::try_from(at)
+                        .ok()
+                        .and_then(|shift| bits.checked_shr(shift))
+                        .is_some_and(|shifted| shifted & 1 != 0)
+                {
+                    1
+                } else {
+                    0
+                }
+            }
+            Self::PerCol(codes) => codes.get(at).copied().unwrap_or(0),
         }
+    }
+
+    /// Whether every slot uses text (`0`).
+    #[must_use]
+    pub const fn is_all_text(&self) -> bool {
+        matches!(self, Self::AllText { .. })
+    }
+
+    /// Whether every slot uses binary (`1`).
+    #[must_use]
+    pub const fn is_all_binary(&self) -> bool {
+        matches!(self, Self::AllBinary { .. })
+    }
+
+    /// Whether every format code is valid (`0` or `1`) for `columns` columns.
+    #[must_use]
+    pub fn is_all_valid(&self, columns: usize) -> bool {
+        match self {
+            Self::AllText { .. } | Self::AllBinary { .. } | Self::MixedBits { .. } => true,
+            Self::Single(_) => columns == 0,
+            Self::PerCol(codes) => {
+                (0..columns).all(|at| matches!(codes.get(at), Some(0 | 1) | None))
+            }
+        }
+    }
+
+    /// Heap bytes owned by this specification (0 for every inline variant).
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::AllText { .. }
+            | Self::AllBinary { .. }
+            | Self::MixedBits { .. }
+            | Self::Single(_) => 0,
+            Self::PerCol(codes) => std::mem::size_of_val(&**codes),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FormatSpec, Values};
+
+    fn encode_formats(codes: &[i16]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&u16::try_from(codes.len()).unwrap().to_be_bytes());
+        for &code in codes {
+            buf.extend_from_slice(&code.to_be_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn format_spec_parses_inline_without_heap_and_preserves_wire_counts() {
+        let empty = Values::from_bytes(&encode_formats(&[])).formats().unwrap();
+        assert_eq!(empty, FormatSpec::AllText { given: 0 });
+        assert_eq!(empty.given(), 0);
+        assert_eq!(empty.of(0), 0);
+        assert_eq!(empty.heap_bytes(), 0);
+
+        let one_text = Values::from_bytes(&encode_formats(&[0])).formats().unwrap();
+        assert_eq!(one_text, FormatSpec::AllText { given: 1 });
+        assert_eq!(one_text.of(7), 0);
+        assert_eq!(one_text.heap_bytes(), 0);
+
+        let one_bin = Values::from_bytes(&encode_formats(&[1])).formats().unwrap();
+        assert_eq!(one_bin, FormatSpec::AllBinary { given: 1 });
+        assert_eq!(one_bin.of(7), 1);
+        assert_eq!(one_bin.heap_bytes(), 0);
+
+        let three_text = Values::from_bytes(&encode_formats(&[0, 0, 0]))
+            .formats()
+            .unwrap();
+        assert_eq!(three_text, FormatSpec::AllText { given: 3 });
+        assert_eq!(three_text.given(), 3);
+        assert_eq!(three_text.heap_bytes(), 0);
+
+        let seventy_bin_raw = vec![1i16; 70];
+        let seventy_bin = Values::from_bytes(&encode_formats(&seventy_bin_raw))
+            .formats()
+            .unwrap();
+        assert_eq!(seventy_bin, FormatSpec::AllBinary { given: 70 });
+        assert_eq!(seventy_bin.given(), 70);
+        assert_eq!(seventy_bin.of(69), 1);
+        assert_eq!(seventy_bin.heap_bytes(), 0);
+
+        let mixed = Values::from_bytes(&encode_formats(&[0, 1, 0, 1]))
+            .formats()
+            .unwrap();
+        assert!(matches!(mixed, FormatSpec::MixedBits { given: 4, .. }));
+        assert_eq!(mixed.given(), 4);
+        assert_eq!(
+            (
+                mixed.of(0),
+                mixed.of(1),
+                mixed.of(2),
+                mixed.of(3),
+                mixed.of(4)
+            ),
+            (0, 1, 0, 1, 0)
+        );
+        assert_eq!(mixed.heap_bytes(), 0);
+
+        let single_bad = Values::from_bytes(&encode_formats(&[7])).formats().unwrap();
+        assert_eq!(single_bad, FormatSpec::Single(7));
+        assert_eq!(single_bad.given(), 1);
+        assert_eq!(single_bad.of(0), 7);
+        assert_eq!(single_bad.of(3), 7);
+        assert!(!single_bad.is_all_valid(1));
+        assert!(single_bad.is_all_valid(0));
+        assert_eq!(single_bad.heap_bytes(), 0);
+
+        let mut wide_mixed_raw = vec![0i16; 70];
+        wide_mixed_raw[65] = 1;
+        let wide_mixed = Values::from_bytes(&encode_formats(&wide_mixed_raw))
+            .formats()
+            .unwrap();
+        assert!(matches!(wide_mixed, FormatSpec::PerCol(_)));
+        assert_eq!(wide_mixed.given(), 70);
+        assert_eq!(wide_mixed.of(64), 0);
+        assert_eq!(wide_mixed.of(65), 1);
+        assert_eq!(wide_mixed.of(66), 0);
+        assert!(wide_mixed.is_all_valid(70));
+
+        let multi_bad = Values::from_bytes(&encode_formats(&[0, 1, 9]))
+            .formats()
+            .unwrap();
+        assert!(matches!(multi_bad, FormatSpec::PerCol(_)));
+        assert_eq!(multi_bad.of(0), 0);
+        assert_eq!(multi_bad.of(1), 1);
+        assert_eq!(multi_bad.of(2), 9);
+        assert!(!multi_bad.is_all_valid(3));
+
+        // Hostile truncated format list declaring 65535 codes in a 4-byte payload must reject
+        // 08P01 before any Vec::with_capacity allocation.
+        let truncated_hostile = [0xffu8, 0xff, 0x00, 0x09];
+        let err = Values::from_bytes(&truncated_hostile)
+            .formats()
+            .unwrap_err();
+        assert_eq!(err.code.code(), "08P01");
     }
 }

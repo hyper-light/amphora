@@ -619,6 +619,23 @@ pub(crate) struct StatementActivity {
     explicit_checkpoint_active: bool,
 }
 
+/// Decrements `n_active_root_statements` when a direct root-level connection operation completes,
+/// matching `Statement::release_active_root_if_counted`.
+struct RootStatementGuard<'a>(&'a Connection);
+
+impl Drop for RootStatementGuard<'_> {
+    fn drop(&mut self) {
+        let previous = self
+            .0
+            .n_active_root_statements
+            .fetch_sub(1, Ordering::SeqCst);
+        if previous == 1 {
+            self.0.clear_interrupt_if_idle();
+            self.0.went_idle();
+        }
+    }
+}
+
 pub(crate) struct ExplicitCheckpointGuard {
     activity: Arc<Mutex<StatementActivity>>,
     active_flag: Arc<AtomicBool>,
@@ -3696,6 +3713,233 @@ impl Connection {
             self.end_nested();
         }
         result
+    }
+
+    /// Begins a deferred transaction directly without SQL parsing or per-connection cached
+    /// statement state, matching `BEGIN` (`TransactionType::Deferred`).
+    pub fn begin_deferred_txn(self: &Arc<Connection>) -> Result<()> {
+        if self.is_closed() {
+            return Err(LimboError::InternalError("Connection closed".to_string()));
+        }
+        if self.has_progress_handler() || self.is_nested_stmt() {
+            let mut stmt = self.prepare_translated_stmt(
+                ast::Stmt::Begin {
+                    typ: None,
+                    name: None,
+                },
+                "BEGIN",
+            )?;
+            return stmt.run_ignore_rows();
+        }
+        self.start_root_statement()?;
+        let _root_guard = RootStatementGuard(self);
+        if self.is_interrupted() {
+            self.record_versioned_refusal();
+            return Err(LimboError::Interrupt);
+        }
+        if !self.auto_commit.load(Ordering::SeqCst) {
+            self.record_versioned_refusal();
+            return Err(LimboError::TxError(
+                "cannot start a transaction within a transaction".to_string(),
+            ));
+        }
+        if self.tx_is_poisoned() {
+            self.record_versioned_refusal();
+            return Err(LimboError::InternalError(
+                "rollback-only marker leaked outside an explicit transaction".to_string(),
+            ));
+        }
+        self.auto_commit.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Commits the active explicit transaction directly without SQL parsing or per-connection
+    /// cached statement state, matching `COMMIT`.
+    pub fn commit_txn(self: &Arc<Connection>) -> Result<()> {
+        if self.is_closed() {
+            return Err(LimboError::InternalError("Connection closed".to_string()));
+        }
+        let pager = self.pager.load();
+        let tx_state = self.get_tx_state();
+        let cdc_commit_record = self
+            .get_capture_data_changes_info()
+            .as_ref()
+            .is_some_and(|info| info.cdc_version().has_commit_record());
+        let clean_versioned = !self.has_progress_handler()
+            && !self.is_nested_stmt()
+            && self.mv_store().is_none()
+            && !self.has_non_main_pagers.load(Ordering::Acquire)
+            && !self.has_temp_database()
+            && self.view_transaction_states.is_empty()
+            && !cdc_commit_record
+            && !self.tx_is_poisoned()
+            && !pager.holds_write_lock()
+            && (!pager.holds_read_lock() || tx_state == TransactionState::Read)
+            && self.vtab_txn_states.read().is_empty()
+            && matches!(
+                tx_state,
+                TransactionState::None
+                    | TransactionState::Read
+                    | TransactionState::Write {
+                        schema_did_change: false,
+                    }
+            );
+        let Some(main) = self
+            .versioned
+            .as_ref()
+            .filter(|main| clean_versioned && !main.is_speculative())
+        else {
+            drop(pager);
+            let mut stmt =
+                self.prepare_translated_stmt(ast::Stmt::Commit { name: None }, "COMMIT")?;
+            return stmt.run_ignore_rows();
+        };
+        if tx_state == TransactionState::None && !main.is_idle_clean() {
+            drop(pager);
+            let mut stmt =
+                self.prepare_translated_stmt(ast::Stmt::Commit { name: None }, "COMMIT")?;
+            return stmt.run_ignore_rows();
+        }
+        self.start_root_statement()?;
+        let _root_guard = RootStatementGuard(self);
+        if self.is_interrupted() {
+            main.refused();
+            return Err(LimboError::Interrupt);
+        }
+        if self.auto_commit.load(Ordering::SeqCst) {
+            main.refused();
+            return Err(LimboError::TxError(
+                "cannot commit - no transaction is active".to_string(),
+            ));
+        }
+        if self.n_active_writes.load(Ordering::SeqCst) > 0 {
+            main.refused();
+            return Err(LimboError::StatementsInProgress(
+                "cannot commit transaction",
+            ));
+        }
+        let fk_on = self.foreign_keys_enabled();
+        if fk_on && self.get_deferred_foreign_key_violations() > 0 {
+            let settled = main.settle_open_snapshot();
+            main.refused();
+            self.set_changes(0);
+            settled?;
+            return Err(LimboError::ForeignKeyConstraint(
+                "FOREIGN KEY constraint failed".into(),
+            ));
+        }
+        self.auto_commit.store(true, Ordering::SeqCst);
+        let ended = if tx_state == TransactionState::None {
+            Ok(())
+        } else {
+            self.set_tx_state(TransactionState::None);
+            if pager.holds_read_lock() {
+                pager.end_read_tx();
+            }
+            let res = main.finish(false);
+            if res.is_ok()
+                && matches!(tx_state, TransactionState::Write { .. })
+                && self.db.skipping.installs() != 0
+            {
+                self.db.skipping.committed(self.skipping_id());
+            }
+            res
+        };
+        if let Err(err) = ended {
+            main.refused();
+            self.rollback_current_txn_state(&pager, true);
+            if matches!(
+                err,
+                LimboError::WriteWriteConflict
+                    | LimboError::SchemaConflict
+                    | LimboError::SerializationFailure
+            ) {
+                self.set_changes(0);
+            }
+            self.set_cdc_transaction_id(-1);
+            return Err(err);
+        }
+        pager.clear_savepoints()?;
+        if fk_on {
+            self.clear_deferred_foreign_key_violations();
+        }
+        self.set_cdc_transaction_id(-1);
+        self.index_methods_on_transaction_committed();
+        self.clear_tx_poison();
+        self.clear_named_savepoints();
+        Ok(())
+    }
+
+    /// Rolls back the active explicit transaction directly without SQL parsing or per-connection
+    /// cached statement state, matching `ROLLBACK`.
+    pub fn rollback_txn(self: &Arc<Connection>) -> Result<()> {
+        if self.is_closed() {
+            return Err(LimboError::InternalError("Connection closed".to_string()));
+        }
+        let pager = self.pager.load();
+        let tx_state = self.get_tx_state();
+        let clean_versioned = !self.has_progress_handler()
+            && !self.is_nested_stmt()
+            && self.mv_store().is_none()
+            && !self.has_non_main_pagers.load(Ordering::Acquire)
+            && !self.has_temp_database()
+            && self.view_transaction_states.is_empty()
+            && !pager.holds_write_lock()
+            && self.vtab_txn_states.read().is_empty()
+            && !matches!(
+                tx_state,
+                TransactionState::Write {
+                    schema_did_change: true,
+                }
+            );
+        let Some(main) = self
+            .versioned
+            .as_ref()
+            .filter(|main| clean_versioned && !main.is_speculative())
+        else {
+            drop(pager);
+            let mut stmt = self.prepare_translated_stmt(
+                ast::Stmt::Rollback {
+                    tx_name: None,
+                    savepoint_name: None,
+                },
+                "ROLLBACK",
+            )?;
+            return stmt.run_ignore_rows();
+        };
+        self.start_root_statement()?;
+        let _root_guard = RootStatementGuard(self);
+        if self.is_interrupted() {
+            main.refused();
+            return Err(LimboError::Interrupt);
+        }
+        if self.auto_commit.load(Ordering::SeqCst) {
+            main.refused();
+            return Err(LimboError::TxError(
+                "cannot rollback - no transaction is active".to_string(),
+            ));
+        }
+        if self.n_active_writes.load(Ordering::SeqCst) > 0 {
+            main.refused();
+            return Err(LimboError::StatementsInProgress(
+                "cannot rollback transaction",
+            ));
+        }
+        {
+            let _mutation_guard = self.begin_schema_mutation();
+            pager.rollback_tx(self);
+        }
+        self.index_methods_on_transaction_rolled_back();
+        self.set_tx_state(TransactionState::None);
+        self.auto_commit.store(true, Ordering::SeqCst);
+        self.set_cdc_transaction_id(-1);
+        pager.clear_savepoints()?;
+        if self.foreign_keys_enabled() {
+            self.clear_deferred_foreign_key_violations();
+        }
+        self.clear_tx_poison();
+        self.clear_named_savepoints();
+        Ok(())
     }
 
     /// Whether this is an internal connection used for MVCC bootstrap
