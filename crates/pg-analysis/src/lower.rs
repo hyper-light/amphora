@@ -6047,7 +6047,7 @@ pub mod ir {
     use crate::func::Value;
 
     /// A lowered statement as typed IR with zero SQL string formatting.
-    #[derive(Debug, Clone, PartialEq)]
+    #[derive(Debug, PartialEq)]
     pub struct LoweredIr {
         pub stmt: IrStmt,
         /// `?1`'s type and value, `?2`'s, and so on (1-based matching [`IrExpr::Param`]).
@@ -6059,7 +6059,7 @@ pub mod ir {
     }
 
     /// Typed row-locking statement for `SELECT ... FOR UPDATE` (`UPDATE ... RETURNING`).
-    #[derive(Debug, Clone, PartialEq)]
+    #[derive(Debug, PartialEq)]
     pub struct IrRowLock {
         pub stmt: IrStmt,
         /// Parameters before the final rowid parameter (`?{binds.len() + 1}`).
@@ -6070,13 +6070,13 @@ pub mod ir {
         pub relation: String,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct IrWith {
         pub recursive: bool,
         pub ctes: Vec<IrCte>,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct IrCte {
         pub name: String,
         pub columns: Vec<String>,
@@ -6084,7 +6084,7 @@ pub mod ir {
         pub select: IrSelect,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub enum IrStmt {
         Select(IrSelect),
         Insert(IrInsert),
@@ -6092,7 +6092,7 @@ pub mod ir {
         Delete(IrDelete),
     }
 
-    #[derive(Debug, Clone)]
+    #[derive(Debug)]
     pub struct IrSelect {
         pub with: Option<IrWith>,
         pub distinct: bool,
@@ -6104,29 +6104,31 @@ pub mod ir {
         pub union_all: Vec<IrSelect>,
         pub order_by: Vec<IrSort>,
         pub limit: Option<Box<IrExpr>>,
+        /// Row offset expression. Callers targeting PG 19 semantics must pre-validate negative
+        /// (`2201X`) and `NULL` (no-op) offsets before lowering, matching `eval_limit_opt`.
         pub offset: Option<Box<IrExpr>>,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct IrResultCol {
         pub expr: IrExpr,
         pub alias: Option<String>,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct IrSort {
         pub expr: IrExpr,
         pub descending: bool,
         pub nulls_first: bool,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct IrFrom {
         pub first: IrTableRef,
         pub joins: Vec<IrJoin>,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub enum IrTableRef {
         Table {
             name: String,
@@ -6145,14 +6147,14 @@ pub mod ir {
         Cross,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct IrJoin {
         pub kind: IrJoinKind,
         pub table: IrTableRef,
         pub on: Option<IrExpr>,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct IrInsert {
         pub with: Option<IrWith>,
         pub table: String,
@@ -6162,20 +6164,20 @@ pub mod ir {
         pub on_conflict: Option<IrOnConflict>,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub enum IrInsertSource {
         Values(Vec<Vec<IrExpr>>),
         Select(Box<IrSelect>),
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct IrOnConflict {
         pub arbiter_cols: Vec<String>,
         pub arbiter_where: Option<IrExpr>,
         pub action: IrOnConflictAction,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub enum IrOnConflictAction {
         Nothing,
         Update {
@@ -6184,7 +6186,7 @@ pub mod ir {
         },
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct IrUpdate {
         pub with: Option<IrWith>,
         pub table: String,
@@ -6194,7 +6196,7 @@ pub mod ir {
         pub returning: Vec<IrResultCol>,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct IrDelete {
         pub with: Option<IrWith>,
         pub table: String,
@@ -6217,7 +6219,7 @@ pub mod ir {
         Is,
     }
 
-    #[derive(Debug, Clone)]
+    #[derive(Debug)]
     pub enum IrExpr {
         Null,
         Int(i64),
@@ -6279,12 +6281,12 @@ pub mod ir {
             stack.push(DropItem::Expr(col.expr));
         }
         if let Some(from) = sel.from.take() {
-            if let IrTableRef::Subquery { mut select, .. } = from.first {
-                push_select_children(select.as_mut(), stack);
+            if let IrTableRef::Subquery { select, .. } = from.first {
+                stack.push(DropItem::Select(*select));
             }
             for j in from.joins {
-                if let IrTableRef::Subquery { mut select, .. } = j.table {
-                    push_select_children(select.as_mut(), stack);
+                if let IrTableRef::Subquery { select, .. } = j.table {
+                    stack.push(DropItem::Select(*select));
                 }
                 if let Some(on) = j.on {
                     stack.push(DropItem::Expr(on));
@@ -7346,11 +7348,14 @@ impl<'a> IrBuilder<'a> {
         }
     }
 
-    fn bind_param(&mut self, type_oid: u32, value: Option<Value>) -> Result<ir::IrExpr, Error> {
+    fn bind_param_idx(&mut self, type_oid: u32, value: Option<Value>) -> Result<u32, Error> {
         self.binds.push((type_oid, value));
-        let idx = u32::try_from(self.binds.len())
-            .map_err(|_| Error::internal("a statement has too many parameters"))?;
-        Ok(ir::IrExpr::Param(idx))
+        u32::try_from(self.binds.len())
+            .map_err(|_| Error::internal("a statement has too many parameters"))
+    }
+
+    fn bind_param(&mut self, type_oid: u32, value: Option<Value>) -> Result<ir::IrExpr, Error> {
+        self.bind_param_idx(type_oid, value).map(ir::IrExpr::Param)
     }
 
     fn value(&self, id: ExprId) -> Result<Option<Value>, Error> {
@@ -7612,27 +7617,27 @@ impl<'a> IrBuilder<'a> {
                     .at(series.location),
             );
         }
-        let first = self.bind_param(type_oid::INT8, Some(Value::Int8(start)))?;
-        let last = self.bind_param(type_oid::INT8, Some(Value::Int8(stop)))?;
-        let by = self.bind_param(type_oid::INT8, Some(Value::Int8(step)))?;
+        let first_idx = self.bind_param_idx(type_oid::INT8, Some(Value::Int8(start)))?;
+        let last_idx = self.bind_param_idx(type_oid::INT8, Some(Value::Int8(stop)))?;
+        let by_idx = self.bind_param_idx(type_oid::INT8, Some(Value::Int8(step)))?;
         let within = if step > 0 {
             ir::IrBinOp::Le
         } else {
             ir::IrBinOp::Ge
         };
-        let value_plus_by = ir::IrExpr::Binary {
+        let value_plus_by = || ir::IrExpr::Binary {
             left: Box::new(ir::IrExpr::Column {
                 table: None,
                 name: "value".to_owned(),
             }),
             op: ir::IrBinOp::Add,
-            right: Box::new(by),
+            right: Box::new(ir::IrExpr::Param(by_idx)),
         };
         let rec_select = ir::IrSelect {
             with: None,
             distinct: false,
             columns: vec![ir::IrResultCol {
-                expr: value_plus_by.clone(),
+                expr: value_plus_by(),
                 alias: None,
             }],
             from: Some(ir::IrFrom {
@@ -7643,9 +7648,9 @@ impl<'a> IrBuilder<'a> {
                 joins: Vec::new(),
             }),
             where_clause: Some(Box::new(ir::IrExpr::Binary {
-                left: Box::new(value_plus_by),
+                left: Box::new(value_plus_by()),
                 op: within,
-                right: Box::new(last.clone()),
+                right: Box::new(ir::IrExpr::Param(last_idx)),
             })),
             group_by: Vec::new(),
             having: None,
@@ -7658,14 +7663,14 @@ impl<'a> IrBuilder<'a> {
             with: None,
             distinct: false,
             columns: vec![ir::IrResultCol {
-                expr: first.clone(),
+                expr: ir::IrExpr::Param(first_idx),
                 alias: None,
             }],
             from: None,
             where_clause: Some(Box::new(ir::IrExpr::Binary {
-                left: Box::new(first),
+                left: Box::new(ir::IrExpr::Param(first_idx)),
                 op: within,
-                right: Box::new(last),
+                right: Box::new(ir::IrExpr::Param(last_idx)),
             })),
             group_by: Vec::new(),
             having: None,
@@ -8503,7 +8508,7 @@ impl<'a> IrBuilder<'a> {
             .zip(meta.col_aliases)
             .map(|(expr, alias)| ir::IrResultCol { expr, alias })
             .collect();
-        let with = if meta.has_with {
+        let mut with = if meta.has_with {
             Some(self.pop_with()?)
         } else {
             None
@@ -8512,7 +8517,7 @@ impl<'a> IrBuilder<'a> {
             with: if meta.wrap_distinct_bpchar.is_some() {
                 None
             } else {
-                with.clone()
+                with.take()
             },
             distinct: meta.distinct,
             columns,

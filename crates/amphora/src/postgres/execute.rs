@@ -5711,10 +5711,10 @@ pub(super) fn engine(error: LimboError) -> PgError {
             SqlState::new("40001"),
             "could not serialize access due to concurrent update",
         ),
-        // A commit whose writes were checked against a schema another session's DDL changed
-        // before it committed: a serialization failure to retry, as 19 answers a transaction a
-        // concurrent change cannot be serialized with (REV-PG-W1B-R3 P1).
-        LimboError::SchemaConflict => PgError::error(
+        // A commit or bridged reprepare whose schema another session's or connection's DDL changed:
+        // a serialization failure to retry, as 19 answers a transaction a concurrent change cannot
+        // be serialized with (REV-PG-W1B-R3 P1).
+        LimboError::SchemaConflict | LimboError::SchemaUpdated => PgError::error(
             SqlState::new("40001"),
             "could not serialize access due to a concurrent schema change",
         ),
@@ -5730,6 +5730,12 @@ pub(super) fn engine(error: LimboError) -> PgError {
             PgError::error(
                 SqlState::new("42P10"),
                 "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+            )
+        }
+        LimboError::ParseError(ref message) if message.contains("Expression tree is too large") => {
+            PgError::error(
+                SqlState::new(amphora_pg_analysis::sqlstate::PROGRAM_LIMIT_EXCEEDED),
+                message.clone(),
             )
         }
         error => PgError::error(SqlState::INTERNAL_ERROR, error.to_string()),
@@ -6861,7 +6867,15 @@ mod tests {
         assert_eq!(code(LockError::Deadlock.postgres_error()), "40P01");
         assert_eq!(code(LimboError::SerializationFailure), "40001");
         assert_eq!(code(LimboError::RowTaken(None)), "40001");
+        assert_eq!(code(LimboError::SchemaConflict), "40001");
+        assert_eq!(code(LimboError::SchemaUpdated), "40001");
         assert_eq!(code(LimboError::OutOfMemory), "53200");
+        assert_eq!(
+            code(LimboError::ParseError(
+                "Expression tree is too large (maximum depth 100)".to_owned()
+            )),
+            "54000"
+        );
         assert_eq!(
             code(LockError::Poisoned.postgres_error()),
             SqlState::INTERNAL_ERROR.code()

@@ -4106,3 +4106,760 @@ fn w4_b4b_pg_bridge_hardening_regressions() {
         ));
     }
 }
+
+/// R2 regression suite for `W4-B4b` (`AC-T1.1.3`, `AC-T1.1.4`, `CLAUDE.md §2`, `CLAUDE.md §11`):
+/// 1. `[P1]` `Schema::ddl_fingerprint` & `Connection::non_main_ddl_fingerprint` fail closed with
+///    `LimboError::SchemaUpdated` across `ALTER COLUMN` type-modifier (`char`/`varchar`),
+///    `DEFAULT`/`CHECK`/`COLLATE`, PG wire `ADD FOREIGN KEY`, `CREATE TEMP TABLE`, `ATTACH
+///    DATABASE`, and WAL partial-index `WHERE` changes, while first-ever `ANALYZE` still
+///    reprepares cleanly (`reprepares == 1`, zero SQL parses).
+/// 2. `[P2]` `check_ast_expr_depth` & `stmt_heap_bytes` reject deep `SelectTable::Sub`,
+///    `FunctionTail::over_clause`, `OneSelect::Select::window_clause`, `Expr::Cast::type_name::size`,
+///    non-DML `ast::Stmt`, depth-100 `OFFSET`-without-`LIMIT`, and non-empty `IrSelect::union_all`
+///    limbs, and account for window/`Cast`/`Using`/`TableStar` heap bytes accurately without stack
+///    overflow on a 2 MiB thread stack.
+/// 3. `[P2]` `IrSelect::drop` drops 2,000-deep `IrTableRef::Subquery` chains (`from.first` and
+///    `from.joins`) iteratively on a 2 MiB thread stack without stack overflow.
+#[test]
+fn w4_b4b_pg_bridge_r2_ddl_temp_depth_and_drop_regressions() {
+    use amphora_engine_parser::ast;
+    use amphora_pg_analysis::lower::ir::{
+        IrExpr, IrFrom, IrJoin, IrJoinKind, IrResultCol, IrSelect, IrStmt, IrTableRef,
+    };
+
+    const TEXT: u32 = 25;
+    const BPCHAR: u32 = 1042;
+    const VARCHAR: u32 = 1043;
+
+    let open_pg = |dir: &tempfile::TempDir| -> (Arc<Connection>, Executor) {
+        let path = dir.path().join("r2_regressions.db");
+        let db = amphora_engine::Database::open(
+            Arc::new(PlatformIO::new().unwrap()),
+            path.to_str().unwrap(),
+            OpenOptions::new(Arc::new(PostgresDialect::new())).db_opts(
+                DatabaseOpts::new()
+                    .with_generated_columns(true)
+                    .with_attach(true),
+            ),
+        )
+        .unwrap();
+        let conn = db
+            .connect(
+                ConnectOpts::new()
+                    .with_versioned_storage()
+                    .with_memory(amphora_engine::storage::versioned::memory::machine()),
+            )
+            .unwrap();
+        let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+        let exec = Executor::new(Arc::clone(&conn), "ada", zone, Box::new(system_clock));
+        (conn, exec)
+    };
+    let run_simple = |exec: &mut Executor, sql: &str| -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        exec.simple_query(sql, &mut out).unwrap();
+        messages(&out)
+    };
+
+    // 1. [P2] Iterative `IrSelect::drop` on 2,000-deep `IrTableRef::Subquery` (`first` & `join`).
+    for variant in ["first", "join"] {
+        let variant = variant.to_owned();
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let make_sel = |from: Option<IrFrom>| IrSelect {
+                    with: None,
+                    distinct: false,
+                    columns: vec![IrResultCol {
+                        expr: IrExpr::Int(1),
+                        alias: None,
+                    }],
+                    from,
+                    where_clause: None,
+                    group_by: Vec::new(),
+                    having: None,
+                    union_all: Vec::new(),
+                    order_by: Vec::new(),
+                    limit: None,
+                    offset: None,
+                };
+                let mut cur = make_sel(None);
+                for i in 0..2_000 {
+                    let from = if variant == "first" {
+                        IrFrom {
+                            first: IrTableRef::Subquery {
+                                select: Box::new(cur),
+                                alias: Some(format!("s{i}")),
+                            },
+                            joins: Vec::new(),
+                        }
+                    } else {
+                        IrFrom {
+                            first: IrTableRef::Table {
+                                name: "dt".to_owned(),
+                                alias: None,
+                            },
+                            joins: vec![IrJoin {
+                                kind: IrJoinKind::Cross,
+                                table: IrTableRef::Subquery {
+                                    select: Box::new(cur),
+                                    alias: Some(format!("j{i}")),
+                                },
+                                on: None,
+                            }],
+                        }
+                    };
+                    cur = make_sel(Some(from));
+                }
+                drop(cur);
+            })
+            .unwrap();
+        assert!(handle.join().is_ok());
+    }
+
+    // 2. [P2] `check_ast_expr_depth`, `stmt_heap_bytes`, non-DML rejection, depth-100 OFFSET,
+    //    and non-empty `union_all` limb rejection.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, _exec) = open_pg(&dir);
+        conn.execute("CREATE TABLE wt (id int PRIMARY KEY, a int)")
+            .unwrap();
+
+        let build_deep_add = |depth: usize| -> ast::Expr {
+            let mut e = ast::Expr::Literal(ast::Literal::Numeric("1".to_owned()));
+            for _ in 0..depth {
+                e = ast::Expr::Binary(
+                    Box::new(e),
+                    ast::Operator::Add,
+                    Box::new(ast::Expr::Literal(ast::Literal::Numeric("0".to_owned()))),
+                );
+            }
+            e
+        };
+
+        // 2a. Deep `SelectTable::Sub` chain (depth 1000 & 5000) rejected on 2 MiB stack.
+        for depth in [1_000usize, 5_000usize] {
+            let conn = Arc::clone(&conn);
+            std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(move || {
+                    let mut fc = ast::FromClause {
+                        select: Box::new(ast::SelectTable::Table(
+                            ast::QualifiedName::single(ast::Name::exact("wt".to_owned())),
+                            None,
+                            None,
+                        )),
+                        joins: Vec::new(),
+                    };
+                    for _ in 0..depth {
+                        fc = ast::FromClause {
+                            select: Box::new(ast::SelectTable::Sub(fc, None)),
+                            joins: Vec::new(),
+                        };
+                    }
+                    let stmt = ast::Stmt::Select(ast::Select {
+                        with: None,
+                        body: ast::SelectBody {
+                            select: ast::OneSelect::Select {
+                                distinctness: None,
+                                columns: vec![ast::ResultColumn::Expr(
+                                    Box::new(ast::Expr::Id(ast::Name::exact("a".to_owned()))),
+                                    None,
+                                )],
+                                from: Some(fc),
+                                where_clause: None,
+                                group_by: None,
+                                window_clause: Vec::new(),
+                            },
+                            compounds: Vec::new(),
+                        },
+                        order_by: Vec::new(),
+                        limit: None,
+                    });
+                    assert!(matches!(
+                        conn.prepare_pg_ast(stmt),
+                        Err(amphora_engine::LimboError::ParseError(_))
+                    ));
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+
+        // 2b. `FunctionTail::over_clause`, `OneSelect::Select::window_clause`, and
+        //     `Expr::Cast::type_name::size` depth enforcement + heap byte accounting.
+        let make_over_stmt = |part: Vec<Box<ast::Expr>>| -> ast::Stmt {
+            ast::Stmt::Select(ast::Select {
+                with: None,
+                body: ast::SelectBody {
+                    select: ast::OneSelect::Select {
+                        distinctness: None,
+                        columns: vec![ast::ResultColumn::Expr(
+                            Box::new(ast::Expr::FunctionCall {
+                                name: ast::Name::exact("row_number".to_owned()),
+                                distinctness: None,
+                                args: Vec::new(),
+                                order_by: Vec::new(),
+                                within_group: Vec::new(),
+                                filter_over: ast::FunctionTail {
+                                    filter_clause: None,
+                                    over_clause: Some(Box::new(ast::Over::Window(ast::Window {
+                                        base: None,
+                                        partition_by: part,
+                                        order_by: Vec::new(),
+                                        frame_clause: None,
+                                    }))),
+                                },
+                            }),
+                            None,
+                        )],
+                        from: Some(ast::FromClause {
+                            select: Box::new(ast::SelectTable::Table(
+                                ast::QualifiedName::single(ast::Name::exact("wt".to_owned())),
+                                None,
+                                None,
+                            )),
+                            joins: vec![ast::JoinedSelectTable {
+                                operator: ast::JoinOperator::TypedJoin(Some(ast::JoinType::INNER)),
+                                table: Box::new(ast::SelectTable::Table(
+                                    ast::QualifiedName::single(ast::Name::exact("wt".to_owned())),
+                                    Some(ast::As::As(ast::Name::exact("wt2".to_owned()))),
+                                    None,
+                                )),
+                                constraint: Some(ast::JoinConstraint::Using(vec![
+                                    ast::Name::exact("id".to_owned()),
+                                ])),
+                            }],
+                        }),
+                        where_clause: None,
+                        group_by: None,
+                        window_clause: Vec::new(),
+                    },
+                    compounds: Vec::new(),
+                },
+                order_by: Vec::new(),
+                limit: None,
+            })
+        };
+        let wide_part: Vec<Box<ast::Expr>> = (0..500)
+            .map(|_| {
+                Box::new(ast::Expr::Literal(ast::Literal::String(format!(
+                    "'{}'",
+                    "x".repeat(100)
+                ))))
+            })
+            .collect();
+        let wide_bytes = Connection::pg_stmt_heap_bytes(&make_over_stmt(wide_part));
+        assert!(
+            wide_bytes >= 100_000,
+            "stmt_heap_bytes must account for FunctionTail::over_clause ({wide_bytes} B)"
+        );
+
+        let conn_over = Arc::clone(&conn);
+        let deep_over = make_over_stmt(vec![Box::new(build_deep_add(15_000))]);
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                assert!(matches!(
+                    conn_over.prepare_pg_ast(deep_over),
+                    Err(amphora_engine::LimboError::ParseError(_))
+                ));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        let window_stmt = ast::Stmt::Select(ast::Select {
+            with: None,
+            body: ast::SelectBody {
+                select: ast::OneSelect::Select {
+                    distinctness: None,
+                    columns: vec![ast::ResultColumn::TableStar(ast::Name::exact(
+                        "wt".to_owned(),
+                    ))],
+                    from: Some(ast::FromClause {
+                        select: Box::new(ast::SelectTable::Table(
+                            ast::QualifiedName::single(ast::Name::exact("wt".to_owned())),
+                            None,
+                            None,
+                        )),
+                        joins: Vec::new(),
+                    }),
+                    where_clause: None,
+                    group_by: None,
+                    window_clause: vec![ast::WindowDef {
+                        name: ast::Name::exact("w".to_owned()),
+                        window: ast::Window {
+                            base: None,
+                            partition_by: vec![Box::new(build_deep_add(150))],
+                            order_by: Vec::new(),
+                            frame_clause: None,
+                        },
+                    }],
+                },
+                compounds: Vec::new(),
+            },
+            order_by: Vec::new(),
+            limit: None,
+        });
+        assert!(matches!(
+            conn.prepare_pg_ast(window_stmt),
+            Err(amphora_engine::LimboError::ParseError(_))
+        ));
+
+        let cast_size_stmt = ast::Stmt::Select(ast::Select {
+            with: None,
+            body: ast::SelectBody {
+                select: ast::OneSelect::Select {
+                    distinctness: None,
+                    columns: vec![ast::ResultColumn::Expr(
+                        Box::new(ast::Expr::Cast {
+                            expr: Box::new(ast::Expr::Literal(ast::Literal::Numeric(
+                                "1".to_owned(),
+                            ))),
+                            type_name: Some(ast::Type {
+                                name: "varchar".to_owned(),
+                                size: Some(ast::TypeSize::MaxSize(Box::new(build_deep_add(150)))),
+                                array_dimensions: 0,
+                            }),
+                        }),
+                        None,
+                    )],
+                    from: None,
+                    where_clause: None,
+                    group_by: None,
+                    window_clause: Vec::new(),
+                },
+                compounds: Vec::new(),
+            },
+            order_by: Vec::new(),
+            limit: None,
+        });
+        assert!(matches!(
+            conn.prepare_pg_ast(cast_size_stmt),
+            Err(amphora_engine::LimboError::ParseError(_))
+        ));
+
+        // 2c. Non-DML `ast::Stmt` fails closed with `ParseError`.
+        assert!(matches!(
+            conn.prepare_pg_ast(ast::Stmt::Begin {
+                typ: None,
+                name: None,
+            }),
+            Err(amphora_engine::LimboError::ParseError(_))
+        ));
+
+        // 2d. Depth-100 `OFFSET`-without-`LIMIT` rejected consistently in `pg_ir_to_ast`,
+        //     and non-empty `union_all` limb rejected with `InvalidArgument`.
+        let mut inner = IrSelect {
+            with: None,
+            distinct: false,
+            columns: vec![IrResultCol {
+                expr: IrExpr::Int(1),
+                alias: None,
+            }],
+            from: None,
+            where_clause: None,
+            group_by: Vec::new(),
+            having: None,
+            union_all: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            offset: Some(Box::new(IrExpr::Int(1))),
+        };
+        for _ in 0..99 {
+            inner = IrSelect {
+                with: None,
+                distinct: false,
+                columns: vec![IrResultCol {
+                    expr: IrExpr::Subquery(Box::new(inner)),
+                    alias: None,
+                }],
+                from: None,
+                where_clause: None,
+                group_by: Vec::new(),
+                having: None,
+                union_all: Vec::new(),
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+            };
+        }
+        assert!(matches!(
+            Connection::pg_ir_to_ast(&IrStmt::Select(inner)),
+            Err(amphora_engine::LimboError::ParseError(_))
+        ));
+
+        let bad_union = IrSelect {
+            with: None,
+            distinct: false,
+            columns: vec![IrResultCol {
+                expr: IrExpr::Int(1),
+                alias: None,
+            }],
+            from: None,
+            where_clause: None,
+            group_by: Vec::new(),
+            having: None,
+            union_all: vec![IrSelect {
+                with: None,
+                distinct: false,
+                columns: vec![IrResultCol {
+                    expr: IrExpr::Int(2),
+                    alias: None,
+                }],
+                from: None,
+                where_clause: None,
+                group_by: Vec::new(),
+                having: None,
+                union_all: Vec::new(),
+                order_by: Vec::new(),
+                limit: Some(Box::new(IrExpr::Int(1))),
+                offset: None,
+            }],
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+        };
+        assert!(matches!(
+            Connection::pg_ir_to_ast(&IrStmt::Select(bad_union)),
+            Err(amphora_engine::LimboError::InvalidArgument(_))
+        ));
+    }
+
+    // 3. [P1] Complete `Schema::ddl_fingerprint` + `temp` / `ATTACH` invalidation.
+    struct OneTableRel {
+        table: &'static str,
+        cols: Vec<amphora_pg_analysis::Column>,
+    }
+    impl amphora_pg_analysis::Relations for OneTableRel {
+        fn namespace(&self, name: &str) -> Option<u32> {
+            if name == "public" { Some(2200) } else { None }
+        }
+        fn relation(&self, ns: u32, name: &str) -> Option<u32> {
+            if ns == 2200 && name == self.table {
+                Some(16384)
+            } else {
+                None
+            }
+        }
+        fn name(&self, oid: u32) -> Option<(u32, String)> {
+            (oid == 16384).then(|| (2200, self.table.to_owned()))
+        }
+        fn namespace_name(&self, oid: u32) -> Option<String> {
+            (oid == 2200).then(|| "public".to_owned())
+        }
+        fn columns(&self, oid: u32) -> Vec<amphora_pg_analysis::Column> {
+            if oid == 16384 {
+                self.cols.clone()
+            } else {
+                Vec::new()
+            }
+        }
+        fn primary_key(&self, oid: u32) -> Vec<usize> {
+            if oid == 16384 { vec![1] } else { Vec::new() }
+        }
+        fn index(&self, _: u32, _: &str) -> bool {
+            false
+        }
+        fn index_in_namespace(&self, _: u32, _: &str) -> bool {
+            false
+        }
+    }
+
+    let sp = amphora_pg_catalog::SearchPath::new(&["public"], "ada", None, |n| {
+        if n == "public" { Some(2200) } else { None }
+    });
+    let tz = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+
+    // 3a. `ALTER COLUMN` char(8)->char(4), varchar(8)->varchar(4), char(4)->char(8) fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, _exec) = open_pg(&dir);
+        conn.execute("CREATE TABLE tc (id int PRIMARY KEY, c char(8), s bpchar)")
+            .unwrap();
+        conn.execute("INSERT INTO tc VALUES (1, '12', '12345678')")
+            .unwrap();
+        conn.execute("CREATE TABLE tv (id int PRIMARY KEY, c varchar(8), s varchar)")
+            .unwrap();
+        conn.execute("INSERT INTO tv VALUES (1, '12', '12345678')")
+            .unwrap();
+
+        let rel_c = OneTableRel {
+            table: "tc",
+            cols: vec![
+                amphora_pg_analysis::Column {
+                    name: "id".into(),
+                    type_oid: INT4,
+                    typmod: -1,
+                    not_null: true,
+                },
+                amphora_pg_analysis::Column {
+                    name: "c".into(),
+                    type_oid: BPCHAR,
+                    typmod: 12,
+                    not_null: false,
+                },
+                amphora_pg_analysis::Column {
+                    name: "s".into(),
+                    type_oid: BPCHAR,
+                    typmod: -1,
+                    not_null: false,
+                },
+            ],
+        };
+        let sess_c = amphora_pg_analysis::Session {
+            relations: &rel_c,
+            path: &sp,
+            time_zone: &tz,
+            now: Some(0),
+        };
+        let (tc, sc) =
+            amphora_pg_parser::gram::parse(b"UPDATE tc SET c = s WHERE id = $1").unwrap();
+        let qc = amphora_pg_analysis::analyze(&tc, sc[0], &sess_c, &[INT4]).unwrap();
+        let (mut stc, _, _) = conn
+            .prepare_pg_query(
+                &qc,
+                &sess_c,
+                &[Some(amphora_pg_analysis::Value::Int4(1))],
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        stc.run_ignore_rows().unwrap();
+        conn.execute("UPDATE tc SET c = '12' WHERE id = 1").unwrap();
+        conn.execute("ALTER TABLE tc ALTER COLUMN c TO c char(4)")
+            .unwrap();
+        stc.reset().unwrap();
+        assert!(matches!(
+            stc.run_ignore_rows(),
+            Err(amphora_engine::LimboError::SchemaUpdated)
+        ));
+
+        let rel_v = OneTableRel {
+            table: "tv",
+            cols: vec![
+                amphora_pg_analysis::Column {
+                    name: "id".into(),
+                    type_oid: INT4,
+                    typmod: -1,
+                    not_null: true,
+                },
+                amphora_pg_analysis::Column {
+                    name: "c".into(),
+                    type_oid: VARCHAR,
+                    typmod: 12,
+                    not_null: false,
+                },
+                amphora_pg_analysis::Column {
+                    name: "s".into(),
+                    type_oid: VARCHAR,
+                    typmod: -1,
+                    not_null: false,
+                },
+            ],
+        };
+        let sess_v = amphora_pg_analysis::Session {
+            relations: &rel_v,
+            path: &sp,
+            time_zone: &tz,
+            now: Some(0),
+        };
+        let (tv, sv) =
+            amphora_pg_parser::gram::parse(b"UPDATE tv SET c = s WHERE id = $1").unwrap();
+        let qv = amphora_pg_analysis::analyze(&tv, sv[0], &sess_v, &[INT4]).unwrap();
+        let (mut stv, _, _) = conn
+            .prepare_pg_query(
+                &qv,
+                &sess_v,
+                &[Some(amphora_pg_analysis::Value::Int4(1))],
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        stv.run_ignore_rows().unwrap();
+        conn.execute("UPDATE tv SET c = '12' WHERE id = 1").unwrap();
+        conn.execute("ALTER TABLE tv ALTER COLUMN c TO c varchar(4)")
+            .unwrap();
+        stv.reset().unwrap();
+        assert!(matches!(
+            stv.run_ignore_rows(),
+            Err(amphora_engine::LimboError::SchemaUpdated)
+        ));
+    }
+
+    // 3b. PG wire ADD FOREIGN KEY, DEFAULT, CHECK, COLLATE, CREATE TEMP TABLE, and ATTACH DATABASE.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, mut exec) = open_pg(&dir);
+        let setup = run_simple(
+            &mut exec,
+            "CREATE TABLE parent (pid int NOT NULL); ALTER TABLE parent ADD PRIMARY KEY (pid); \
+             CREATE TABLE child (id int NOT NULL, pid int, s text); ALTER TABLE child ADD PRIMARY KEY (id); \
+             INSERT INTO parent VALUES (1); INSERT INTO child VALUES (1, 1, 'a');",
+        );
+        assert!(sqlstates(&setup).is_empty());
+
+        let rel = OneTableRel {
+            table: "child",
+            cols: vec![
+                amphora_pg_analysis::Column {
+                    name: "id".into(),
+                    type_oid: INT4,
+                    typmod: -1,
+                    not_null: true,
+                },
+                amphora_pg_analysis::Column {
+                    name: "pid".into(),
+                    type_oid: INT4,
+                    typmod: -1,
+                    not_null: false,
+                },
+                amphora_pg_analysis::Column {
+                    name: "s".into(),
+                    type_oid: TEXT,
+                    typmod: -1,
+                    not_null: false,
+                },
+            ],
+        };
+        let sess = amphora_pg_analysis::Session {
+            relations: &rel,
+            path: &sp,
+            time_zone: &tz,
+            now: Some(0),
+        };
+        let (t, s) =
+            amphora_pg_parser::gram::parse(b"SELECT pid FROM child WHERE id = $1").unwrap();
+        let q = amphora_pg_analysis::analyze(&t, s[0], &sess, &[INT4]).unwrap();
+        let prep = || {
+            let (mut st, _, _) = conn
+                .prepare_pg_query(
+                    &q,
+                    &sess,
+                    &[Some(amphora_pg_analysis::Value::Int4(1))],
+                    true,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                st.run_collect_rows().unwrap(),
+                vec![vec![Value::from_i64(1)]]
+            );
+            st
+        };
+
+        let mut st_fk = prep();
+        let fk_out = run_simple(
+            &mut exec,
+            "ALTER TABLE child ADD FOREIGN KEY (pid) REFERENCES parent (pid);",
+        );
+        assert!(sqlstates(&fk_out).is_empty());
+        st_fk.reset().unwrap();
+        assert!(matches!(
+            st_fk.run_collect_rows(),
+            Err(amphora_engine::LimboError::SchemaUpdated)
+        ));
+
+        for ddl in [
+            "ALTER TABLE child ALTER COLUMN pid TO pid int4 DEFAULT 99",
+            "ALTER TABLE child ALTER COLUMN pid TO pid int4 CHECK (pid > 0)",
+            "ALTER TABLE child ALTER COLUMN s TO s text COLLATE NOCASE",
+        ] {
+            let mut st = prep();
+            conn.execute(ddl).unwrap();
+            st.reset().unwrap();
+            assert!(matches!(
+                st.run_collect_rows(),
+                Err(amphora_engine::LimboError::SchemaUpdated)
+            ));
+        }
+
+        let mut st_tmp = prep();
+        conn.execute("CREATE TEMP TABLE child (id int PRIMARY KEY, pid text)")
+            .unwrap();
+        conn.execute("INSERT INTO temp.child VALUES (1, 'hijack')")
+            .unwrap();
+        st_tmp.reset().unwrap();
+        assert!(matches!(
+            st_tmp.run_collect_rows(),
+            Err(amphora_engine::LimboError::SchemaUpdated)
+        ));
+        conn.execute("DROP TABLE temp.child").unwrap();
+
+        let mut st_att = prep();
+        let aux_path = dir.path().join("aux.db");
+        conn.execute(format!("ATTACH DATABASE '{}' AS aux", aux_path.display()))
+            .unwrap();
+        st_att.reset().unwrap();
+        assert!(matches!(
+            st_att.run_collect_rows(),
+            Err(amphora_engine::LimboError::SchemaUpdated)
+        ));
+    }
+
+    // 3c. WAL partial-index WHERE recreation reusing freelist root_page fails closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal_partial.db");
+        let db = amphora_engine::Database::open(
+            Arc::new(PlatformIO::new().unwrap()),
+            path.to_str().unwrap(),
+            OpenOptions::new(Arc::new(PostgresDialect::new())).db_opts(
+                DatabaseOpts::new()
+                    .with_generated_columns(true)
+                    .with_attach(true),
+            ),
+        )
+        .unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        conn.execute("CREATE TABLE tw (id int PRIMARY KEY, v int)")
+            .unwrap();
+        conn.execute("CREATE INDEX idx_tw ON tw (v) WHERE v > 0")
+            .unwrap();
+
+        let rel = OneTableRel {
+            table: "tw",
+            cols: vec![
+                amphora_pg_analysis::Column {
+                    name: "id".into(),
+                    type_oid: INT4,
+                    typmod: -1,
+                    not_null: true,
+                },
+                amphora_pg_analysis::Column {
+                    name: "v".into(),
+                    type_oid: INT4,
+                    typmod: -1,
+                    not_null: false,
+                },
+            ],
+        };
+        let sess = amphora_pg_analysis::Session {
+            relations: &rel,
+            path: &sp,
+            time_zone: &tz,
+            now: Some(0),
+        };
+        let (t, s) = amphora_pg_parser::gram::parse(b"SELECT v FROM tw WHERE id = $1").unwrap();
+        let q = amphora_pg_analysis::analyze(&t, s[0], &sess, &[INT4]).unwrap();
+        let (mut st, _, _) = conn
+            .prepare_pg_query(
+                &q,
+                &sess,
+                &[Some(amphora_pg_analysis::Value::Int4(1))],
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(st.run_collect_rows().unwrap().is_empty());
+
+        conn.execute("DROP INDEX idx_tw").unwrap();
+        conn.execute("CREATE INDEX idx_tw ON tw (v) WHERE v > 999")
+            .unwrap();
+        st.reset().unwrap();
+        assert!(matches!(
+            st.run_collect_rows(),
+            Err(amphora_engine::LimboError::SchemaUpdated)
+        ));
+    }
+}

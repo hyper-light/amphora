@@ -892,6 +892,9 @@ pub struct Schema {
     /// Amphora: the states [`INDEX_STATES_TABLE`] holds, by normalized index name: an index added
     /// under one of these names takes its state (see [`Schema::add_index`]).
     pub index_states: HashMap<String, IndexState>,
+    /// Cached canonical 128-bit DDL fingerprint (excluding internal `ANALYZE` stats tables and
+    /// `analyze_stats`), lazily computed once per `Schema` snapshot and cleared on `try_make_mut`.
+    pub(crate) ddl_fingerprint: OnceLock<u128>,
 }
 
 impl Default for Schema {
@@ -1037,6 +1040,7 @@ impl Schema {
             generated_columns_enabled: false,
             sequences: HashMap::default(),
             index_states: HashMap::default(),
+            ddl_fingerprint: OnceLock::new(),
         };
         dialect.register_catalog(&mut schema, enable_custom_types)?;
         Ok(schema)
@@ -3087,7 +3091,18 @@ impl Schema {
         if Arc::get_mut(schema).is_none() {
             *schema = Arc::new(schema.as_ref().try_clone()?);
         }
-        Ok(Arc::get_mut(schema).expect("schema was made unique above"))
+        let s = Arc::get_mut(schema).expect("schema was made unique above");
+        s.ddl_fingerprint = OnceLock::new();
+        Ok(s)
+    }
+
+    /// Returns the cached canonical 128-bit fingerprint of all non-stats DDL definitions in this
+    /// schema snapshot, computing it at most once per snapshot so repeated prepares perform zero
+    /// allocations.
+    pub(crate) fn ddl_fingerprint(&self) -> u128 {
+        *self
+            .ddl_fingerprint
+            .get_or_init(|| crate::translate::pg_bridge::schema_ddl_fingerprint_uncached(self))
     }
 }
 
@@ -3290,6 +3305,7 @@ impl TryClone for Schema {
             generated_columns_enabled: self.generated_columns_enabled,
             sequences: self.sequences.try_clone()?,
             index_states: self.index_states.try_clone()?,
+            ddl_fingerprint: OnceLock::new(),
         })
     }
 }
@@ -6485,6 +6501,16 @@ impl Column {
         self.explicit_notnull
     }
 
+    #[inline]
+    pub(crate) fn generated_always(&self) -> bool {
+        self.generated_always
+    }
+
+    #[inline]
+    pub(crate) fn info_bits(&self) -> u32 {
+        self.info.raw_bits()
+    }
+
     /// Returns an error if this column is a generated column.
     /// `verb_phrase` should describe the operation, e.g. "INSERT into" or "UPDATE".
     pub fn ensure_not_generated(&self, verb_phrase: &str, col_name: &str) -> Result<()> {
@@ -8980,6 +9006,11 @@ mod column_info {
             }
 
             Self(raw)
+        }
+
+        #[inline]
+        pub(crate) fn raw_bits(&self) -> u32 {
+            self.0
         }
 
         #[inline]

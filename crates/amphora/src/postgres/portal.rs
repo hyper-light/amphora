@@ -985,18 +985,32 @@ impl Prepared {
 }
 
 /// What a compiled program is charged with: what the engine counts the statement holding
-/// (`Statement::memory_footprint_bytes`: itself, its program, registers, bound parameters and
-/// cursors, at their allocated capacity), and the statement source kept beside it.
+/// (`Statement::memory_footprint_bytes`: itself, its program, registers, bound parameters,
+/// cursors, and any owned `BridgedAst`), plus the SQL key buffer when `StmtSource::Sql` keeps a
+/// separate `Arc<str>`. `StmtSource::Bridged` shares the exact same `Arc<ast::Stmt>` already
+/// counted inside `PreparedProgram::bridged_ast`, so it is not charged twice.
 fn compiled_bytes(statement: &Statement, lowered: &LoweredStmt) -> usize {
+    let extra_key_bytes = match &lowered.source {
+        StmtSource::Bridged { .. } => 0,
+        StmtSource::Sql(_) => lowered.source.held_bytes(),
+    };
     statement
         .memory_footprint_bytes()
-        .saturating_add(lowered.source.held_bytes())
+        .saturating_add(extra_key_bytes)
 }
 
-/// Charge for a compiled [`WireTemplatePlan`] program (whose SQL text is already charged inside
-/// [`Analyzed`], so [`Compiled`] holds no duplicate SQL `String`).
-fn compiled_template_bytes(statement: &Statement) -> usize {
-    statement.memory_footprint_bytes()
+/// Charge for a compiled template program (`WireTemplatePlan` / `AnyPointPlan` /
+/// `FusedInsertPlan`) whose `StmtSource` is already charged inside [`Analyzed`]. For
+/// `StmtSource::Bridged`, `PreparedProgram::bridged_ast` shares the same `Arc<ast::Stmt>` via
+/// `Arc::clone`, so its `heap_bytes` are deducted to avoid double-charging `Use::Sessions`.
+fn compiled_template_bytes(statement: &Statement, source: &StmtSource) -> usize {
+    let shared_ast_bytes = match source {
+        StmtSource::Bridged { heap_bytes, .. } => *heap_bytes,
+        StmtSource::Sql(_) => 0,
+    };
+    statement
+        .memory_footprint_bytes()
+        .saturating_sub(shared_ast_bytes)
 }
 
 /// The bytes `items`' buffer holds, used or not.
@@ -1982,10 +1996,10 @@ fn build_wire_template(
 }
 
 /// Builds a fail-closed [`AnyPointPlan`] for single-table `SELECT <cols> FROM <t> WHERE <pk> = ANY($1)`
-/// over `int4[]` or `int8[]`, rewriting the single-element lowered SQL `WHERE (<pk> IN (?1))`
-/// into `WHERE (<pk> = ?1)` so the engine's existing `DirectPlan::PointSelect` and
+/// over `int4[]` or `int8[]`, lowering directly via `any_point_select_ir` into a `WHERE <pk> = ?1`
+/// bridged AST so the engine's existing `DirectPlan::PointSelect` and
 /// `Statement::try_stream_point_batch_fast[_in_burst]` execute an array of `K` keys in ONE AMAC
-/// batch with zero per-bind `lower()` calls.
+/// batch with zero per-bind `lower()` calls or SQL string rewriting.
 fn build_any_point_plan(
     query: &Query,
     node: &Node,
@@ -4034,7 +4048,7 @@ impl Executor {
                 self.compiles.set(self.compiles.get().saturating_add(1));
                 let conn = self.conn()?;
                 let statement = source.prepare(conn).map_err(engine)?;
-                let held = self.charge(compiled_template_bytes(&statement))?;
+                let held = self.charge(compiled_template_bytes(&statement, source))?;
                 Ok((statement, held, conn.schema_generation()))
             }
         }

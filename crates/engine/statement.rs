@@ -329,7 +329,7 @@ pub(crate) fn plan_sql_on(
             cmd
         }
         crate::translate::pg_bridge::PlanSource::Bridged(bridged) => {
-            if !bridged.matches_schema(&schema) {
+            if !bridged.matches_schema(&schema, conn.non_main_ddl_fingerprint()) {
                 return Err(LimboError::SchemaUpdated);
             }
             Cmd::Stmt((*bridged.stmt).clone())

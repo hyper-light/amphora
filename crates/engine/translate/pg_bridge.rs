@@ -7,6 +7,7 @@
 //! All tree conversions, depth checks, and heap-size walks use explicit heap stacks with zero
 //! runtime recursion (`CLAUDE.md §11`).
 
+use std::hash::Hash as _;
 use std::num::NonZeroU32;
 
 use amphora_engine_parser::{ast, MAX_EXPR_DEPTH};
@@ -19,8 +20,11 @@ use amphora_pg_analysis::{Field, Query, Session, Value as PgValue};
 
 use crate::dialect::postgres::to_engine;
 use crate::error::LimboError;
-use crate::schema::{Schema, Table};
+use crate::schema::{
+    Column, GeneratedType, IndexState, PrimaryKeyLayout, Schema, Table, TypeDefKind,
+};
 use crate::sync::Arc;
+use crate::translate::collate::CollationSeq;
 use crate::{Result, Value};
 
 /// Standard IETF FNV-1a 128-bit offset basis (`draft-eastlake-fnv`).
@@ -28,18 +32,157 @@ const FNV1A_128_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 /// Standard IETF FNV-1a 128-bit prime (`draft-eastlake-fnv`).
 const FNV1A_128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
+/// Deterministic FNV-1a 128-bit hasher for canonical schema DDL fingerprinting.
+pub(crate) struct Fnv128(u128);
+
+impl Fnv128 {
+    pub(crate) fn new() -> Self {
+        Self(FNV1A_128_OFFSET)
+    }
+
+    pub(crate) fn finish_u128(self) -> u128 {
+        self.0
+    }
+
+    fn mix_byte(&mut self, b: u8) {
+        self.0 ^= u128::from(b);
+        self.0 = self.0.wrapping_mul(FNV1A_128_PRIME);
+    }
+
+    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.mix_byte(b);
+        }
+        self.mix_byte(0xff);
+    }
+
+    pub(crate) fn tag(&mut self, tag: u8) {
+        self.mix_byte(tag);
+    }
+
+    pub(crate) fn bool(&mut self, v: bool) {
+        self.mix_byte(u8::from(v));
+    }
+
+    pub(crate) fn u32(&mut self, v: u32) {
+        self.bytes(&v.to_le_bytes());
+    }
+
+    pub(crate) fn u64(&mut self, v: u64) {
+        self.bytes(&v.to_le_bytes());
+    }
+
+    pub(crate) fn i64(&mut self, v: i64) {
+        self.bytes(&v.to_le_bytes());
+    }
+
+    pub(crate) fn u128(&mut self, v: u128) {
+        self.bytes(&v.to_le_bytes());
+    }
+
+    pub(crate) fn usize(&mut self, v: usize) {
+        self.u64(u64::try_from(v).unwrap_or(u64::MAX));
+    }
+
+    pub(crate) fn str(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+    }
+
+    pub(crate) fn opt_str(&mut self, s: Option<&str>) {
+        match s {
+            Some(v) => {
+                self.tag(1);
+                self.str(v);
+            }
+            None => self.tag(0),
+        }
+    }
+
+    fn resolve_type(&mut self, r: Option<ast::ResolveType>) {
+        self.tag(match r {
+            None => 0,
+            Some(ast::ResolveType::Rollback) => 1,
+            Some(ast::ResolveType::Abort) => 2,
+            Some(ast::ResolveType::Fail) => 3,
+            Some(ast::ResolveType::Ignore) => 4,
+            Some(ast::ResolveType::Replace) => 5,
+        });
+    }
+
+    fn sort_order(&mut self, o: ast::SortOrder) {
+        self.tag(match o {
+            ast::SortOrder::Asc => 1,
+            ast::SortOrder::Desc => 2,
+        });
+    }
+
+    fn opt_sort_order(&mut self, o: Option<ast::SortOrder>) {
+        match o {
+            None => self.tag(0),
+            Some(v) => self.sort_order(v),
+        }
+    }
+
+    fn opt_nulls_order(&mut self, n: Option<ast::NullsOrder>) {
+        self.tag(match n {
+            None => 0,
+            Some(ast::NullsOrder::First) => 1,
+            Some(ast::NullsOrder::Last) => 2,
+        });
+    }
+
+    fn ref_act(&mut self, a: ast::RefAct) {
+        self.tag(match a {
+            ast::RefAct::SetNull => 1,
+            ast::RefAct::SetDefault => 2,
+            ast::RefAct::Cascade => 3,
+            ast::RefAct::Restrict => 4,
+            ast::RefAct::NoAction => 5,
+        });
+    }
+
+    fn index_state(&mut self, state: IndexState) {
+        self.tag(match state {
+            IndexState::DeleteOnly => 1,
+            IndexState::WriteOnly => 2,
+            IndexState::Public => 3,
+        });
+    }
+
+    fn opt_collation(&mut self, c: Option<CollationSeq>) {
+        match c {
+            None => self.tag(0),
+            Some(seq) => {
+                self.tag(1);
+                seq.hash(self);
+            }
+        }
+    }
+}
+
+impl std::hash::Hasher for Fnv128 {
+    fn finish(&self) -> u64 {
+        u64::try_from(self.0 & u128::from(u64::MAX)).unwrap_or(0)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.bytes(bytes);
+    }
+}
+
 /// Owned PostgreSQL-bridged AST attached directly to [`crate::vdbe::PreparedProgram`].
 ///
 /// Replaces any connection-global synthetic SQL key registry: dropping `PreparedProgram` drops the
 /// `Arc<BridgedAst>` deterministically with zero residual state, `PreparedProgram::heap_bytes()`
-/// charges its footprint directly to `Use::Sessions`, and DDL invalidation validates the schema
-/// before allowing zero-parse reprepare.
+/// charges its footprint directly to `Use::Sessions`, and DDL invalidation validates main, `temp`,
+/// and attached schemas before allowing zero-parse reprepare.
 #[derive(Debug)]
 pub(crate) struct BridgedAst {
     pub(crate) stmt: Arc<ast::Stmt>,
     pub(crate) heap_bytes: usize,
     pub(crate) compiled_schema_version: u32,
     pub(crate) compiled_schema_fingerprint: u128,
+    pub(crate) compiled_non_main_fingerprint: u128,
 }
 
 impl BridgedAst {
@@ -48,26 +191,30 @@ impl BridgedAst {
         heap_bytes: usize,
         compiled_schema_version: u32,
         compiled_schema_fingerprint: u128,
+        compiled_non_main_fingerprint: u128,
     ) -> Self {
         Self {
             stmt,
             heap_bytes,
             compiled_schema_version,
             compiled_schema_fingerprint,
+            compiled_non_main_fingerprint,
         }
     }
 
-    /// Returns true if `schema` still matches the DDL definitions this AST was analyzed against.
+    /// Returns true if `schema` and the connection's `temp`/attached schemas still match the DDL
+    /// definitions this AST was analyzed against.
     ///
-    /// Fast-paths on `schema_version` equality (`ANALYZE` after stats tables exist, `choose_plan`,
-    /// `hand_off`, `PrepareContext` change, MVCC root refresh, `BackgroundSearch`). When
-    /// `schema_version` advanced, falls back to [`schema_ddl_fingerprint`] so first-ever `ANALYZE`
-    /// (which creates `sqlite_stat1` / `__turso_internal_column_stats`) still reprepares with zero
-    /// SQL parses while any user/catalog DDL (`DROP`/`CREATE`/`ALTER`) fails closed with
-    /// [`LimboError::SchemaUpdated`].
-    pub(crate) fn matches_schema(&self, schema: &Schema) -> bool {
-        schema.schema_version == self.compiled_schema_version
-            || schema_ddl_fingerprint(schema) == self.compiled_schema_fingerprint
+    /// Any `temp` or attached database change fails closed unconditionally. For the main schema,
+    /// fast-paths on `schema_version` equality (`choose_plan`, `hand_off`, MVCC root refresh,
+    /// `BackgroundSearch`), and when `schema_version` advanced compares the cached complete
+    /// [`Schema::ddl_fingerprint`] so first-ever `ANALYZE` (which creates `sqlite_stat1` /
+    /// `__turso_internal_column_stats`) still reprepares with zero SQL parses while any user or
+    /// catalog DDL fails closed with [`LimboError::SchemaUpdated`].
+    pub(crate) fn matches_schema(&self, schema: &Schema, non_main_fingerprint: u128) -> bool {
+        non_main_fingerprint == self.compiled_non_main_fingerprint
+            && (schema.schema_version == self.compiled_schema_version
+                || schema.ddl_fingerprint() == self.compiled_schema_fingerprint)
     }
 
     /// Returns an `Arc<Self>` updated to `schema_version` while sharing `self.stmt`.
@@ -80,6 +227,7 @@ impl BridgedAst {
                 heap_bytes: self.heap_bytes,
                 compiled_schema_version: schema_version,
                 compiled_schema_fingerprint: self.compiled_schema_fingerprint,
+                compiled_non_main_fingerprint: self.compiled_non_main_fingerprint,
             })
         }
     }
@@ -93,116 +241,1000 @@ pub(crate) enum PlanSource<'a> {
     Bridged(&'a Arc<BridgedAst>),
 }
 
-/// Deterministic FNV-1a 128-bit fingerprint of all non-stats DDL definitions in `schema`.
-pub(crate) fn schema_ddl_fingerprint(schema: &Schema) -> u128 {
-    let mut hash = FNV1A_128_OFFSET;
-    let feed = |h: &mut u128, bytes: &[u8]| {
-        for &b in bytes {
-            *h ^= u128::from(b);
-            *h = h.wrapping_mul(FNV1A_128_PRIME);
+#[inline]
+fn is_analyze_stats_table(name: &str) -> bool {
+    name == "sqlite_stat1" || name == crate::translate::analyze::COLUMN_STATS_TABLE
+}
+
+fn hash_ast_name(h: &mut Fnv128, n: &ast::Name) {
+    h.str(n.as_str());
+}
+
+fn hash_ast_qname(h: &mut Fnv128, q: &ast::QualifiedName) {
+    h.opt_str(q.db_name.as_ref().map(ast::Name::as_str));
+    hash_ast_name(h, &q.name);
+    h.opt_str(q.alias.as_ref().map(ast::Name::as_str));
+}
+
+fn hash_ast_as(h: &mut Fnv128, alias: Option<&ast::As>) {
+    match alias {
+        None => h.tag(0),
+        Some(ast::As::As(n)) => {
+            h.tag(1);
+            hash_ast_name(h, n);
         }
-        *h ^= 0xff;
-        *h = h.wrapping_mul(FNV1A_128_PRIME);
-    };
+        Some(ast::As::Elided(n)) => {
+            h.tag(2);
+            hash_ast_name(h, n);
+        }
+        Some(ast::As::ImplicitColumnName(n)) => {
+            h.tag(3);
+            hash_ast_name(h, n);
+        }
+    }
+}
+
+/// Iteratively hashes an Engine [`ast::Expr`] into `h` with zero runtime recursion (`CLAUDE.md §11`)
+/// and zero `String` allocations.
+fn hash_ast_expr(h: &mut Fnv128, root: &ast::Expr) {
+    enum HashItem<'a> {
+        Expr(&'a ast::Expr),
+        Select(&'a ast::Select),
+        OneSelect(&'a ast::OneSelect),
+        From(&'a ast::FromClause),
+        Table(&'a ast::SelectTable),
+        With(&'a ast::With),
+        Window(&'a ast::Window),
+        ResultCol(&'a ast::ResultColumn),
+    }
+
+    fn push_over<'a>(h: &mut Fnv128, stack: &mut Vec<HashItem<'a>>, tail: &'a ast::FunctionTail) {
+        match tail.filter_clause.as_deref() {
+            Some(f) => {
+                h.tag(1);
+                stack.push(HashItem::Expr(f));
+            }
+            None => h.tag(0),
+        }
+        match tail.over_clause.as_deref() {
+            None => h.tag(0),
+            Some(ast::Over::Name(n)) => {
+                h.tag(1);
+                hash_ast_name(h, n);
+            }
+            Some(ast::Over::Window(w)) => {
+                h.tag(2);
+                stack.push(HashItem::Window(w));
+            }
+        }
+    }
+
+    let mut stack = vec![HashItem::Expr(root)];
+    while let Some(item) = stack.pop() {
+        match item {
+            HashItem::Expr(e) => match e {
+                ast::Expr::Between {
+                    lhs,
+                    not,
+                    start,
+                    end,
+                } => {
+                    h.tag(1);
+                    h.bool(*not);
+                    stack.push(HashItem::Expr(end));
+                    stack.push(HashItem::Expr(start));
+                    stack.push(HashItem::Expr(lhs));
+                }
+                ast::Expr::Binary(l, op, r) => {
+                    h.tag(2);
+                    h.tag(*op as u8);
+                    stack.push(HashItem::Expr(r));
+                    stack.push(HashItem::Expr(l));
+                }
+                ast::Expr::Register(reg) => {
+                    h.tag(3);
+                    h.usize(*reg);
+                }
+                ast::Expr::TriggerRegister(reg, col) => {
+                    h.tag(4);
+                    h.usize(*reg);
+                    h.str(&format!("{col:?}"));
+                }
+                ast::Expr::Case {
+                    base,
+                    when_then_pairs,
+                    else_expr,
+                } => {
+                    h.tag(5);
+                    h.bool(base.is_some());
+                    h.usize(when_then_pairs.len());
+                    h.bool(else_expr.is_some());
+                    if let Some(el) = else_expr.as_deref() {
+                        stack.push(HashItem::Expr(el));
+                    }
+                    for (w, t) in when_then_pairs.iter().rev() {
+                        stack.push(HashItem::Expr(t));
+                        stack.push(HashItem::Expr(w));
+                    }
+                    if let Some(b) = base.as_deref() {
+                        stack.push(HashItem::Expr(b));
+                    }
+                }
+                ast::Expr::Cast { expr, type_name } => {
+                    h.tag(6);
+                    match type_name {
+                        None => h.tag(0),
+                        Some(ty) => {
+                            h.tag(1);
+                            h.str(&ty.name);
+                            h.u32(ty.array_dimensions);
+                            match ty.size.as_ref() {
+                                None => h.tag(0),
+                                Some(ast::TypeSize::MaxSize(sz)) => {
+                                    h.tag(1);
+                                    stack.push(HashItem::Expr(sz));
+                                }
+                                Some(ast::TypeSize::TypeSize(a, b)) => {
+                                    h.tag(2);
+                                    stack.push(HashItem::Expr(b));
+                                    stack.push(HashItem::Expr(a));
+                                }
+                            }
+                        }
+                    }
+                    stack.push(HashItem::Expr(expr));
+                }
+                ast::Expr::Collate(inner, name) => {
+                    h.tag(7);
+                    hash_ast_name(h, name);
+                    stack.push(HashItem::Expr(inner));
+                }
+                ast::Expr::DoublyQualified(db, t, c) => {
+                    h.tag(8);
+                    hash_ast_name(h, db);
+                    hash_ast_name(h, t);
+                    hash_ast_name(h, c);
+                }
+                ast::Expr::Exists(sel) => {
+                    h.tag(9);
+                    stack.push(HashItem::Select(sel));
+                }
+                ast::Expr::FieldAccess { base, field, .. } => {
+                    h.tag(10);
+                    hash_ast_name(h, field);
+                    stack.push(HashItem::Expr(base));
+                }
+                ast::Expr::FunctionCall {
+                    name,
+                    distinctness,
+                    args,
+                    order_by,
+                    within_group,
+                    filter_over,
+                } => {
+                    h.tag(11);
+                    hash_ast_name(h, name);
+                    h.tag(match distinctness {
+                        None => 0,
+                        Some(ast::Distinctness::Distinct) => 1,
+                        Some(ast::Distinctness::All) => 2,
+                    });
+                    h.usize(args.len());
+                    h.usize(order_by.len());
+                    h.usize(within_group.len());
+                    push_over(h, &mut stack, filter_over);
+                    for o in within_group.iter().rev() {
+                        h.opt_sort_order(o.order);
+                        h.opt_nulls_order(o.nulls);
+                        stack.push(HashItem::Expr(&o.expr));
+                    }
+                    for o in order_by.iter().rev() {
+                        h.opt_sort_order(o.order);
+                        h.opt_nulls_order(o.nulls);
+                        stack.push(HashItem::Expr(&o.expr));
+                    }
+                    for a in args.iter().rev() {
+                        stack.push(HashItem::Expr(a));
+                    }
+                }
+                ast::Expr::FunctionCallStar { name, filter_over } => {
+                    h.tag(12);
+                    hash_ast_name(h, name);
+                    push_over(h, &mut stack, filter_over);
+                }
+                ast::Expr::MergedColumn(exprs) => {
+                    h.tag(13);
+                    h.usize(exprs.len());
+                    for ex in exprs.iter().rev() {
+                        stack.push(HashItem::Expr(ex));
+                    }
+                }
+                ast::Expr::Id(n) => {
+                    h.tag(14);
+                    hash_ast_name(h, n);
+                }
+                ast::Expr::Column {
+                    database,
+                    table,
+                    column,
+                    is_rowid_alias,
+                } => {
+                    h.tag(15);
+                    h.bool(database.is_some());
+                    if let Some(db) = database {
+                        h.usize(*db);
+                    }
+                    h.usize((*table).into());
+                    h.usize(*column);
+                    h.bool(*is_rowid_alias);
+                }
+                ast::Expr::RowId { database, table } => {
+                    h.tag(16);
+                    h.bool(database.is_some());
+                    if let Some(db) = database {
+                        h.usize(*db);
+                    }
+                    h.usize((*table).into());
+                }
+                ast::Expr::InList { lhs, not, rhs } => {
+                    h.tag(17);
+                    h.bool(*not);
+                    h.usize(rhs.len());
+                    for r in rhs.iter().rev() {
+                        stack.push(HashItem::Expr(r));
+                    }
+                    stack.push(HashItem::Expr(lhs));
+                }
+                ast::Expr::InSelect { lhs, not, rhs } => {
+                    h.tag(18);
+                    h.bool(*not);
+                    stack.push(HashItem::Select(rhs));
+                    stack.push(HashItem::Expr(lhs));
+                }
+                ast::Expr::InTable {
+                    lhs,
+                    not,
+                    rhs,
+                    args,
+                } => {
+                    h.tag(19);
+                    h.bool(*not);
+                    hash_ast_qname(h, rhs);
+                    h.usize(args.len());
+                    for a in args.iter().rev() {
+                        stack.push(HashItem::Expr(a));
+                    }
+                    stack.push(HashItem::Expr(lhs));
+                }
+                ast::Expr::IsNull(inner) => {
+                    h.tag(20);
+                    stack.push(HashItem::Expr(inner));
+                }
+                ast::Expr::Like {
+                    lhs,
+                    not,
+                    op,
+                    rhs,
+                    escape,
+                } => {
+                    h.tag(21);
+                    h.bool(*not);
+                    h.tag(*op as u8);
+                    h.bool(escape.is_some());
+                    if let Some(esc) = escape.as_deref() {
+                        stack.push(HashItem::Expr(esc));
+                    }
+                    stack.push(HashItem::Expr(rhs));
+                    stack.push(HashItem::Expr(lhs));
+                }
+                ast::Expr::Literal(lit) => {
+                    h.tag(22);
+                    match lit {
+                        ast::Literal::Numeric(s) => {
+                            h.tag(1);
+                            h.str(s);
+                        }
+                        ast::Literal::String(s) => {
+                            h.tag(2);
+                            h.str(s);
+                        }
+                        ast::Literal::Blob(s) => {
+                            h.tag(3);
+                            h.str(s);
+                        }
+                        ast::Literal::Keyword(s) => {
+                            h.tag(4);
+                            h.str(s);
+                        }
+                        ast::Literal::Null => h.tag(5),
+                        ast::Literal::True => h.tag(6),
+                        ast::Literal::False => h.tag(7),
+                        ast::Literal::CurrentDate => h.tag(8),
+                        ast::Literal::CurrentTime => h.tag(9),
+                        ast::Literal::CurrentTimestamp => h.tag(10),
+                    }
+                }
+                ast::Expr::Name(n) => {
+                    h.tag(23);
+                    hash_ast_name(h, n);
+                }
+                ast::Expr::NotNull(inner) => {
+                    h.tag(24);
+                    stack.push(HashItem::Expr(inner));
+                }
+                ast::Expr::Parenthesized(exprs) => {
+                    h.tag(25);
+                    h.usize(exprs.len());
+                    for ex in exprs.iter().rev() {
+                        stack.push(HashItem::Expr(ex));
+                    }
+                }
+                ast::Expr::Qualified(t, c) => {
+                    h.tag(26);
+                    hash_ast_name(h, t);
+                    hash_ast_name(h, c);
+                }
+                ast::Expr::Raise(rt, msg) => {
+                    h.tag(27);
+                    h.resolve_type(Some(*rt));
+                    h.bool(msg.is_some());
+                    if let Some(m) = msg.as_deref() {
+                        stack.push(HashItem::Expr(m));
+                    }
+                }
+                ast::Expr::Subquery(sel) => {
+                    h.tag(28);
+                    stack.push(HashItem::Select(sel));
+                }
+                ast::Expr::Unary(op, inner) => {
+                    h.tag(29);
+                    h.tag(*op as u8);
+                    stack.push(HashItem::Expr(inner));
+                }
+                ast::Expr::Variable(v) => {
+                    h.tag(30);
+                    h.u32(v.index.get());
+                    h.opt_str(v.name.as_deref());
+                    h.opt_str(v.col_type.as_deref());
+                }
+                ast::Expr::SubqueryResult {
+                    subquery_id,
+                    lhs,
+                    not_in,
+                    ..
+                } => {
+                    h.tag(31);
+                    h.usize((*subquery_id).into());
+                    h.bool(*not_in);
+                    h.bool(lhs.is_some());
+                    if let Some(l) = lhs.as_deref() {
+                        stack.push(HashItem::Expr(l));
+                    }
+                }
+                ast::Expr::Default => h.tag(32),
+                ast::Expr::Array { elements } => {
+                    h.tag(33);
+                    h.usize(elements.len());
+                    for ex in elements.iter().rev() {
+                        stack.push(HashItem::Expr(ex));
+                    }
+                }
+                ast::Expr::Subscript { base, index } => {
+                    h.tag(34);
+                    stack.push(HashItem::Expr(index));
+                    stack.push(HashItem::Expr(base));
+                }
+            },
+            HashItem::Select(sel) => {
+                h.tag(40);
+                h.bool(sel.with.is_some());
+                h.usize(sel.body.compounds.len());
+                h.usize(sel.order_by.len());
+                h.bool(sel.limit.is_some());
+                if let Some(lim) = sel.limit.as_ref() {
+                    h.bool(lim.offset.is_some());
+                    if let Some(off) = lim.offset.as_deref() {
+                        stack.push(HashItem::Expr(off));
+                    }
+                    stack.push(HashItem::Expr(&lim.expr));
+                }
+                for o in sel.order_by.iter().rev() {
+                    h.opt_sort_order(o.order);
+                    h.opt_nulls_order(o.nulls);
+                    stack.push(HashItem::Expr(&o.expr));
+                }
+                for c in sel.body.compounds.iter().rev() {
+                    h.tag(c.operator as u8);
+                    stack.push(HashItem::OneSelect(&c.select));
+                }
+                stack.push(HashItem::OneSelect(&sel.body.select));
+                if let Some(w) = sel.with.as_ref() {
+                    stack.push(HashItem::With(w));
+                }
+            }
+            HashItem::OneSelect(one) => match one {
+                ast::OneSelect::Select {
+                    distinctness,
+                    columns,
+                    from,
+                    where_clause,
+                    group_by,
+                    window_clause,
+                } => {
+                    h.tag(41);
+                    h.tag(match distinctness {
+                        None => 0,
+                        Some(ast::Distinctness::Distinct) => 1,
+                        Some(ast::Distinctness::All) => 2,
+                    });
+                    h.usize(columns.len());
+                    h.bool(from.is_some());
+                    h.bool(where_clause.is_some());
+                    h.bool(group_by.is_some());
+                    h.usize(window_clause.len());
+                    for wd in window_clause.iter().rev() {
+                        hash_ast_name(h, &wd.name);
+                        stack.push(HashItem::Window(&wd.window));
+                    }
+                    if let Some(gb) = group_by.as_ref() {
+                        h.usize(gb.exprs.len());
+                        h.bool(gb.having.is_some());
+                        if let Some(hv) = gb.having.as_deref() {
+                            stack.push(HashItem::Expr(hv));
+                        }
+                        for e in gb.exprs.iter().rev() {
+                            stack.push(HashItem::Expr(e));
+                        }
+                    }
+                    if let Some(w) = where_clause.as_deref() {
+                        stack.push(HashItem::Expr(w));
+                    }
+                    if let Some(f) = from.as_ref() {
+                        stack.push(HashItem::From(f));
+                    }
+                    for c in columns.iter().rev() {
+                        stack.push(HashItem::ResultCol(c));
+                    }
+                }
+                ast::OneSelect::Values(rows) => {
+                    h.tag(42);
+                    h.usize(rows.len());
+                    for row in rows.iter().rev() {
+                        h.usize(row.len());
+                        for e in row.iter().rev() {
+                            stack.push(HashItem::Expr(e));
+                        }
+                    }
+                }
+            },
+            HashItem::From(f) => {
+                h.tag(43);
+                h.usize(f.joins.len());
+                for j in f.joins.iter().rev() {
+                    match j.constraint.as_ref() {
+                        None => h.tag(0),
+                        Some(ast::JoinConstraint::On(on)) => {
+                            h.tag(1);
+                            stack.push(HashItem::Expr(on));
+                        }
+                        Some(ast::JoinConstraint::Using(cols)) => {
+                            h.tag(2);
+                            h.usize(cols.len());
+                            for c in cols {
+                                hash_ast_name(h, c);
+                            }
+                        }
+                    }
+                    stack.push(HashItem::Table(&j.table));
+                }
+                stack.push(HashItem::Table(&f.select));
+            }
+            HashItem::Table(t) => match t {
+                ast::SelectTable::Table(qn, alias, indexed) => {
+                    h.tag(44);
+                    hash_ast_qname(h, qn);
+                    hash_ast_as(h, alias.as_ref());
+                    match indexed {
+                        None => h.tag(0),
+                        Some(ast::Indexed::NotIndexed) => h.tag(1),
+                        Some(ast::Indexed::IndexedBy(n)) => {
+                            h.tag(2);
+                            hash_ast_name(h, n);
+                        }
+                    }
+                }
+                ast::SelectTable::TableCall(qn, args, alias) => {
+                    h.tag(45);
+                    hash_ast_qname(h, qn);
+                    hash_ast_as(h, alias.as_ref());
+                    h.usize(args.len());
+                    for a in args.iter().rev() {
+                        stack.push(HashItem::Expr(a));
+                    }
+                }
+                ast::SelectTable::Select {
+                    select,
+                    alias,
+                    lateral,
+                } => {
+                    h.tag(46);
+                    hash_ast_as(h, alias.as_ref());
+                    h.bool(*lateral);
+                    stack.push(HashItem::Select(select));
+                }
+                ast::SelectTable::Sub(f, alias) => {
+                    h.tag(47);
+                    hash_ast_as(h, alias.as_ref());
+                    stack.push(HashItem::From(f));
+                }
+            },
+            HashItem::With(w) => {
+                h.tag(48);
+                h.bool(w.recursive);
+                h.usize(w.ctes.len());
+                for cte in w.ctes.iter().rev() {
+                    hash_ast_name(h, &cte.tbl_name);
+                    h.usize(cte.columns.len());
+                    for c in &cte.columns {
+                        hash_ast_name(h, &c.col_name);
+                        h.opt_str(c.collation_name.as_ref().map(ast::Name::as_str));
+                        h.opt_sort_order(c.order);
+                    }
+                    stack.push(HashItem::Select(&cte.select));
+                }
+            }
+            HashItem::Window(w) => {
+                h.tag(49);
+                h.opt_str(w.base.as_ref().map(ast::Name::as_str));
+                h.usize(w.partition_by.len());
+                h.usize(w.order_by.len());
+                match w.frame_clause.as_ref() {
+                    None => h.tag(0),
+                    Some(fc) => {
+                        h.tag(1);
+                        h.tag(fc.mode as u8);
+                        match &fc.start {
+                            ast::FrameBound::CurrentRow => h.tag(1),
+                            ast::FrameBound::UnboundedPreceding => h.tag(2),
+                            ast::FrameBound::UnboundedFollowing => h.tag(3),
+                            ast::FrameBound::Preceding(e) => {
+                                h.tag(4);
+                                stack.push(HashItem::Expr(e));
+                            }
+                            ast::FrameBound::Following(e) => {
+                                h.tag(5);
+                                stack.push(HashItem::Expr(e));
+                            }
+                        }
+                        match fc.end.as_ref() {
+                            None => h.tag(0),
+                            Some(ast::FrameBound::CurrentRow) => h.tag(1),
+                            Some(ast::FrameBound::UnboundedPreceding) => h.tag(2),
+                            Some(ast::FrameBound::UnboundedFollowing) => h.tag(3),
+                            Some(ast::FrameBound::Preceding(e)) => {
+                                h.tag(4);
+                                stack.push(HashItem::Expr(e));
+                            }
+                            Some(ast::FrameBound::Following(e)) => {
+                                h.tag(5);
+                                stack.push(HashItem::Expr(e));
+                            }
+                        }
+                    }
+                }
+                for o in w.order_by.iter().rev() {
+                    h.opt_sort_order(o.order);
+                    h.opt_nulls_order(o.nulls);
+                    stack.push(HashItem::Expr(&o.expr));
+                }
+                for p in w.partition_by.iter().rev() {
+                    stack.push(HashItem::Expr(p));
+                }
+            }
+            HashItem::ResultCol(rc) => match rc {
+                ast::ResultColumn::Expr(e, alias) => {
+                    h.tag(50);
+                    hash_ast_as(h, alias.as_ref());
+                    stack.push(HashItem::Expr(e));
+                }
+                ast::ResultColumn::Star => h.tag(51),
+                ast::ResultColumn::TableStar(n) => {
+                    h.tag(52);
+                    hash_ast_name(h, n);
+                }
+            },
+        }
+    }
+}
+
+fn hash_column(h: &mut Fnv128, col: &Column) {
+    h.opt_str(col.name.as_deref());
+    h.str(&col.ty_str);
+    h.usize(col.ty_params.len());
+    for param in &col.ty_params {
+        hash_ast_expr(h, param);
+    }
+    match col.default.as_deref() {
+        Some(expr) => {
+            h.tag(1);
+            hash_ast_expr(h, expr);
+        }
+        None => h.tag(0),
+    }
+    match col.generated_type() {
+        GeneratedType::NotGenerated => h.tag(0),
+        GeneratedType::Virtual { expr, original_sql } => {
+            h.tag(1);
+            h.str(original_sql);
+            hash_ast_expr(h, expr);
+        }
+    }
+    h.bool(col.generated_always());
+    h.u32(col.info_bits());
+    h.bool(col.explicit_notnull());
+    h.resolve_type(col.notnull_conflict_clause);
+}
+
+/// Deterministic FNV-1a 128-bit fingerprint of all non-stats DDL definitions in `schema`.
+///
+/// Called lazily once per `Schema` snapshot via [`Schema::ddl_fingerprint`]. Excludes only
+/// `schema_version`, `analyze_stats`, `sqlite_stat1`, and `__turso_internal_column_stats` so
+/// first-ever `ANALYZE` reprepares cleanly while every user/catalog DDL change invalidates.
+pub(crate) fn schema_ddl_fingerprint_uncached(schema: &Schema) -> u128 {
+    let mut h = Fnv128::new();
 
     let mut table_keys: Vec<&str> = schema
         .tables
         .keys()
         .map(String::as_str)
-        .filter(|name| {
-            *name != "sqlite_stat1" && *name != crate::translate::analyze::COLUMN_STATS_TABLE
-        })
+        .filter(|name| !is_analyze_stats_table(name))
         .collect();
     table_keys.sort_unstable();
-    feed(&mut hash, b"T");
+    h.bytes(b"T");
+    h.usize(table_keys.len());
     for key in table_keys {
-        feed(&mut hash, key.as_bytes());
+        h.str(key);
         if let Some(table) = schema.tables.get(key) {
             match table.as_ref() {
                 Table::BTree(bt) => {
-                    feed(&mut hash, b"B");
-                    feed(&mut hash, bt.name.as_bytes());
-                    feed(&mut hash, bt.pg_name.as_bytes());
-                    feed(&mut hash, &bt.root_page.to_le_bytes());
-                    feed(
-                        &mut hash,
-                        &[
-                            u8::from(bt.has_rowid),
-                            u8::from(bt.is_strict),
-                            u8::from(bt.columnar),
-                        ],
-                    );
+                    h.bytes(b"B");
+                    h.str(&bt.name);
+                    h.str(&bt.pg_name);
+                    h.i64(bt.root_page);
+                    h.bool(bt.has_rowid);
+                    h.bool(bt.is_strict);
+                    h.bool(bt.columnar);
+                    h.bool(bt.has_autoincrement);
+                    h.bool(bt.has_virtual_columns);
+                    h.tag(match bt.pk_layout {
+                        PrimaryKeyLayout::Sqlite => 1,
+                        PrimaryKeyLayout::PostgresLegacy => 2,
+                        PrimaryKeyLayout::Postgres => 3,
+                    });
+                    h.resolve_type(bt.rowid_alias_conflict_clause);
+                    h.usize(bt.primary_key_columns.len());
                     for (pk_col, order) in &bt.primary_key_columns {
-                        feed(&mut hash, pk_col.as_bytes());
-                        feed(&mut hash, &[u8::from(*order == ast::SortOrder::Desc)]);
+                        h.str(pk_col);
+                        h.sort_order(*order);
                     }
+                    h.usize(bt.unique_sets.len());
+                    for us in &bt.unique_sets {
+                        h.bool(us.is_primary_key);
+                        h.resolve_type(us.conflict_clause);
+                        h.usize(us.columns.len());
+                        for uc in &us.columns {
+                            h.str(&uc.name);
+                            h.sort_order(uc.sort_order);
+                            h.opt_collation(uc.collation);
+                            h.opt_nulls_order(uc.nulls_order);
+                        }
+                    }
+                    h.usize(bt.foreign_keys.len());
+                    for fk in &bt.foreign_keys {
+                        h.usize(fk.child_columns.len());
+                        for c in &fk.child_columns {
+                            h.str(c);
+                        }
+                        h.str(&fk.parent_table);
+                        h.usize(fk.parent_columns.len());
+                        for c in &fk.parent_columns {
+                            h.str(c);
+                        }
+                        h.ref_act(fk.on_delete);
+                        h.ref_act(fk.on_update);
+                        h.bool(fk.deferred);
+                        h.usize(fk.decl_order);
+                    }
+                    h.usize(bt.check_constraints.len());
+                    for cc in &bt.check_constraints {
+                        h.opt_str(cc.name.as_deref());
+                        h.opt_str(cc.source.as_deref());
+                        h.opt_str(cc.column.as_deref());
+                        hash_ast_expr(&mut h, &cc.expr);
+                    }
+                    h.usize(bt.columns().len());
                     for col in bt.columns() {
-                        feed(&mut hash, col.name.as_deref().unwrap_or("").as_bytes());
-                        feed(&mut hash, col.ty_str.as_bytes());
-                        feed(
-                            &mut hash,
-                            &[
-                                u8::from(col.notnull()),
-                                u8::from(col.primary_key()),
-                                u8::from(col.is_rowid_alias()),
-                                u8::from(col.unique()),
-                                u8::from(col.hidden()),
-                            ],
-                        );
+                        hash_column(&mut h, col);
+                    }
+                    h.usize(bt.logical_to_physical_map.len());
+                    for &phys in &bt.logical_to_physical_map {
+                        h.usize(phys);
                     }
                 }
                 Table::Virtual(vt) => {
-                    feed(&mut hash, b"V");
-                    feed(&mut hash, vt.name.as_bytes());
-                    feed(&mut hash, &(vt.columns.len() as u64).to_le_bytes());
+                    h.bytes(b"V");
+                    h.str(&vt.name);
+                    h.u64(vt.vtab_id);
+                    h.tag(match vt.kind {
+                        amphora_engine_ext::VTabKind::VirtualTable => 1,
+                        amphora_engine_ext::VTabKind::TableValuedFunction => 2,
+                    });
+                    h.bool(vt.is_droppable);
+                    h.bool(vt.innocuous);
+                    h.usize(vt.columns.len());
+                    for col in &vt.columns {
+                        hash_column(&mut h, col);
+                    }
                 }
-                Table::FromClauseSubquery(_) => feed(&mut hash, b"S"),
-                Table::RecursiveCteInput(_) => feed(&mut hash, b"R"),
+                Table::FromClauseSubquery(sub) => {
+                    h.bytes(b"S");
+                    h.str(&sub.name);
+                    h.usize(sub.columns.len());
+                    for col in &sub.columns {
+                        hash_column(&mut h, col);
+                    }
+                }
+                Table::RecursiveCteInput(rec) => {
+                    h.bytes(b"R");
+                    h.str(&rec.name);
+                    h.usize(rec.columns.len());
+                    for col in &rec.columns {
+                        hash_column(&mut h, col);
+                    }
+                }
             }
         }
     }
 
-    let mut idx_tables: Vec<&str> = schema.indexes.keys().map(String::as_str).collect();
+    let mut idx_tables: Vec<&str> = schema
+        .indexes
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !is_analyze_stats_table(name))
+        .collect();
     idx_tables.sort_unstable();
-    feed(&mut hash, b"I");
+    h.bytes(b"I");
+    h.usize(idx_tables.len());
     for tbl in idx_tables {
-        feed(&mut hash, tbl.as_bytes());
+        h.str(tbl);
         if let Some(indices) = schema.indexes.get(tbl) {
+            h.usize(indices.len());
             for idx in indices {
-                feed(&mut hash, idx.name.as_bytes());
-                feed(&mut hash, &idx.root_page.to_le_bytes());
-                feed(&mut hash, &[u8::from(idx.unique), u8::from(idx.has_rowid)]);
+                h.str(&idx.name);
+                h.str(&idx.table_name);
+                h.i64(idx.root_page);
+                h.bool(idx.unique);
+                h.bool(idx.ephemeral);
+                h.bool(idx.has_rowid);
+                h.resolve_type(idx.on_conflict);
+                h.index_state(idx.state);
+                h.bool(idx.index_method.is_some());
+                match idx.where_clause.as_deref() {
+                    Some(w) => {
+                        h.tag(1);
+                        hash_ast_expr(&mut h, w);
+                    }
+                    None => h.tag(0),
+                }
+                h.usize(idx.columns.len());
                 for col in &idx.columns {
-                    feed(&mut hash, col.name.as_bytes());
+                    h.str(&col.name);
+                    h.usize(col.pos_in_table);
+                    h.sort_order(col.order);
+                    h.opt_nulls_order(col.nulls_order);
+                    h.opt_collation(col.collation);
+                    match col.default.as_deref() {
+                        Some(d) => {
+                            h.tag(1);
+                            hash_ast_expr(&mut h, d);
+                        }
+                        None => h.tag(0),
+                    }
+                    match col.expr.as_deref() {
+                        Some(e) => {
+                            h.tag(1);
+                            hash_ast_expr(&mut h, e);
+                        }
+                        None => h.tag(0),
+                    }
                 }
             }
+        }
+    }
+
+    let mut idx_state_keys: Vec<&str> = schema.index_states.keys().map(String::as_str).collect();
+    idx_state_keys.sort_unstable();
+    h.bytes(b"IS");
+    h.usize(idx_state_keys.len());
+    for key in idx_state_keys {
+        h.str(key);
+        if let Some(st) = schema.index_states.get(key) {
+            h.index_state(*st);
         }
     }
 
     let mut view_keys: Vec<&str> = schema.views.keys().map(String::as_str).collect();
     view_keys.sort_unstable();
-    feed(&mut hash, b"W");
+    h.bytes(b"W");
+    h.usize(view_keys.len());
     for key in view_keys {
-        feed(&mut hash, key.as_bytes());
+        h.str(key);
         if let Some(view) = schema.views.get(key) {
-            feed(&mut hash, view.sql.as_bytes());
-        }
-    }
-
-    let mut trigger_keys: Vec<&str> = schema.triggers.keys().map(String::as_str).collect();
-    trigger_keys.sort_unstable();
-    feed(&mut hash, b"G");
-    for key in trigger_keys {
-        feed(&mut hash, key.as_bytes());
-        if let Some(triggers) = schema.triggers.get(key) {
-            for trig in triggers {
-                feed(&mut hash, trig.name.as_bytes());
-                feed(&mut hash, trig.sql.as_bytes());
+            h.str(&view.name);
+            h.str(&view.sql);
+            h.usize(view.columns.len());
+            for col in &view.columns {
+                hash_column(&mut h, col);
             }
         }
     }
 
-    hash
+    let mut mat_view_keys: Vec<&str> = schema
+        .materialized_view_names
+        .iter()
+        .map(String::as_str)
+        .collect();
+    mat_view_keys.sort_unstable();
+    h.bytes(b"MV");
+    h.usize(mat_view_keys.len());
+    for key in mat_view_keys {
+        h.str(key);
+        h.opt_str(schema.materialized_view_sql.get(key).map(String::as_str));
+    }
+
+    let mut trigger_keys: Vec<&str> = schema.triggers.keys().map(String::as_str).collect();
+    trigger_keys.sort_unstable();
+    h.bytes(b"G");
+    h.usize(trigger_keys.len());
+    for key in trigger_keys {
+        h.str(key);
+        if let Some(triggers) = schema.triggers.get(key) {
+            h.usize(triggers.len());
+            for trig in triggers {
+                h.str(&trig.name);
+                h.str(&trig.table_name);
+                h.str(&trig.sql);
+                h.bool(trig.temporary);
+                h.bool(trig.target_database_id.is_some());
+                if let Some(db_id) = trig.target_database_id {
+                    h.usize(db_id);
+                }
+            }
+        }
+    }
+
+    let mut seq_keys: Vec<&str> = schema.sequences.keys().map(String::as_str).collect();
+    seq_keys.sort_unstable();
+    h.bytes(b"Q");
+    h.usize(seq_keys.len());
+    for key in seq_keys {
+        h.str(key);
+        if let Some(seq) = schema.sequences.get(key) {
+            h.str(&seq.name);
+            h.i64(seq.start_value);
+            h.i64(seq.increment_by);
+            h.i64(seq.min_value);
+            h.i64(seq.max_value);
+            h.bool(seq.cycle);
+        }
+    }
+
+    let mut type_keys: Vec<&str> = schema.type_registry.keys().map(String::as_str).collect();
+    type_keys.sort_unstable();
+    h.bytes(b"TY");
+    h.usize(type_keys.len());
+    for key in type_keys {
+        h.str(key);
+        if let Some(td) = schema.type_registry.get(key) {
+            h.str(&td.name);
+            h.bool(td.is_builtin);
+            h.bool(td.not_null);
+            h.bool(td.is_domain);
+            h.str(&td.sql);
+            h.usize(td.domain_checks.len());
+            for dc in &td.domain_checks {
+                h.opt_str(dc.name.as_deref());
+                hash_ast_expr(&mut h, &dc.check);
+            }
+            match &td.kind {
+                TypeDefKind::Custom {
+                    params,
+                    base,
+                    encode,
+                    decode,
+                    operators,
+                    default,
+                } => {
+                    h.tag(1);
+                    h.str(base);
+                    h.usize(params.len());
+                    for p in params {
+                        h.str(&p.name);
+                        h.opt_str(p.ty.as_deref());
+                    }
+                    match encode.as_deref() {
+                        Some(e) => {
+                            h.tag(1);
+                            hash_ast_expr(&mut h, e);
+                        }
+                        None => h.tag(0),
+                    }
+                    match decode.as_deref() {
+                        Some(e) => {
+                            h.tag(1);
+                            hash_ast_expr(&mut h, e);
+                        }
+                        None => h.tag(0),
+                    }
+                    h.usize(operators.len());
+                    for op in operators {
+                        h.str(&op.op);
+                        h.opt_str(op.func_name.as_deref());
+                    }
+                    match default.as_deref() {
+                        Some(e) => {
+                            h.tag(1);
+                            hash_ast_expr(&mut h, e);
+                        }
+                        None => h.tag(0),
+                    }
+                }
+                TypeDefKind::Struct(sd) => {
+                    h.tag(2);
+                    h.usize(sd.fields.len());
+                    for f in &sd.fields {
+                        h.str(&f.name);
+                        h.tag(f.base_affinity as u8);
+                        h.str(&f.type_name);
+                    }
+                }
+                TypeDefKind::Union(ud) => {
+                    h.tag(3);
+                    h.usize(ud.variants.len());
+                    for v in &ud.variants {
+                        h.str(&v.tag_name);
+                        h.tag(v.tag_index);
+                        h.tag(v.base_affinity as u8);
+                        h.str(&v.type_name);
+                    }
+                }
+            }
+        }
+    }
+
+    h.bool(schema.generated_columns_enabled);
+
+    let mut incomp_views: Vec<&str> = schema
+        .incompatible_views
+        .iter()
+        .map(String::as_str)
+        .collect();
+    incomp_views.sort_unstable();
+    h.bytes(b"IV");
+    h.usize(incomp_views.len());
+    for v in incomp_views {
+        h.str(v);
+    }
+
+    let mut broken_views: Vec<&str> = schema.broken_views.iter().map(String::as_str).collect();
+    broken_views.sort_unstable();
+    h.bytes(b"BV");
+    h.usize(broken_views.len());
+    for v in broken_views {
+        h.str(v);
+    }
+
+    h.finish_u128()
 }
 
 fn expression_tree_too_large_error() -> LimboError {
@@ -219,7 +1251,7 @@ pub enum BridgeOutcome<T> {
 }
 
 /// Result of direct typed PG-to-Engine lowering prior to `Connection::prepare_pg_ast_shared`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct BridgedQuery {
     pub(crate) stmt: Arc<ast::Stmt>,
     pub(crate) binds: Vec<Value>,
@@ -853,6 +1885,9 @@ impl<'a> AstConverter<'a> {
                         return Err(expression_tree_too_large_error());
                     }
                     let child_depth = depth.saturating_add(1);
+                    if sel.limit.is_none() && sel.offset.is_some() && child_depth > MAX_EXPR_DEPTH {
+                        return Err(expression_tree_too_large_error());
+                    }
                     let col_aliases: Vec<Option<String>> =
                         sel.columns.iter().map(|c| c.alias.clone()).collect();
                     let order_specs: Vec<(bool, bool)> = sel
@@ -883,6 +1918,17 @@ impl<'a> AstConverter<'a> {
                         self.tasks.push(ConvTask::Expr(&s.expr, depth));
                     }
                     for u in sel.union_all.iter().rev() {
+                        if u.with.is_some()
+                            || !u.union_all.is_empty()
+                            || !u.order_by.is_empty()
+                            || u.limit.is_some()
+                            || u.offset.is_some()
+                        {
+                            return Err(LimboError::InvalidArgument(
+                                "UNION ALL limb in pg_bridge cannot set WITH, nested UNION ALL, ORDER BY, LIMIT, or OFFSET"
+                                    .to_owned(),
+                            ));
+                        }
                         self.tasks.push(ConvTask::Select(u, child_depth));
                     }
                     if let Some(h) = sel.having.as_deref() {
@@ -1125,8 +2171,9 @@ impl<'a> AstConverter<'a> {
     }
 }
 
-/// Iteratively verifies that every expression and subquery nesting chain in `stmt` stays within
-/// [`MAX_EXPR_DEPTH`] before entering recursive `translate` / `Clone` (`CLAUDE.md §11`).
+/// Iteratively verifies that `stmt` is a supported DML/SELECT statement and that every expression,
+/// subquery, FROM nesting, window, and type-size chain stays within [`MAX_EXPR_DEPTH`] before
+/// entering recursive `translate` / `Clone` (`CLAUDE.md §11`).
 pub(crate) fn check_ast_expr_depth(stmt: &ast::Stmt) -> Result<()> {
     enum Item<'a> {
         Select(&'a ast::Select, usize),
@@ -1134,6 +2181,7 @@ pub(crate) fn check_ast_expr_depth(stmt: &ast::Stmt) -> Result<()> {
         From(&'a ast::FromClause, usize),
         Table(&'a ast::SelectTable, usize),
         With(&'a ast::With, usize),
+        Window(&'a ast::Window, usize),
         Expr(&'a ast::Expr, usize),
         ResultCol(&'a ast::ResultColumn, usize),
         Upsert(&'a ast::Upsert, usize),
@@ -1194,7 +2242,11 @@ pub(crate) fn check_ast_expr_depth(stmt: &ast::Stmt) -> Result<()> {
                 stack.push(Item::ResultCol(r, 1));
             }
         }
-        _ => {}
+        _ => {
+            return Err(LimboError::ParseError(
+                "unsupported statement kind for pg_bridge".to_owned(),
+            ));
+        }
     }
 
     while let Some(item) = stack.pop() {
@@ -1221,63 +2273,81 @@ pub(crate) fn check_ast_expr_depth(stmt: &ast::Stmt) -> Result<()> {
                     }
                 }
             }
-            Item::OneSelect(one, depth) => match one {
-                ast::OneSelect::Select {
-                    columns,
-                    from,
-                    where_clause,
-                    group_by,
-                    ..
-                } => {
-                    for c in columns {
-                        stack.push(Item::ResultCol(c, depth));
-                    }
-                    if let Some(f) = from.as_ref() {
-                        stack.push(Item::From(f, depth));
-                    }
-                    if let Some(w) = where_clause.as_deref() {
-                        stack.push(Item::Expr(w, depth));
-                    }
-                    if let Some(gb) = group_by.as_ref() {
-                        for e in &gb.exprs {
-                            stack.push(Item::Expr(e, depth));
-                        }
-                        if let Some(h) = gb.having.as_deref() {
-                            stack.push(Item::Expr(h, depth));
-                        }
-                    }
+            Item::OneSelect(one, depth) => {
+                if depth > MAX_EXPR_DEPTH {
+                    return Err(expression_tree_too_large_error());
                 }
-                ast::OneSelect::Values(rows) => {
-                    for row in rows {
-                        for e in row {
-                            stack.push(Item::Expr(e, depth));
+                match one {
+                    ast::OneSelect::Select {
+                        distinctness: _,
+                        columns,
+                        from,
+                        where_clause,
+                        group_by,
+                        window_clause,
+                    } => {
+                        for c in columns {
+                            stack.push(Item::ResultCol(c, depth));
+                        }
+                        if let Some(f) = from.as_ref() {
+                            stack.push(Item::From(f, depth));
+                        }
+                        if let Some(w) = where_clause.as_deref() {
+                            stack.push(Item::Expr(w, depth));
+                        }
+                        if let Some(gb) = group_by.as_ref() {
+                            for e in &gb.exprs {
+                                stack.push(Item::Expr(e, depth));
+                            }
+                            if let Some(h) = gb.having.as_deref() {
+                                stack.push(Item::Expr(h, depth));
+                            }
+                        }
+                        for wd in window_clause {
+                            stack.push(Item::Window(&wd.window, depth));
                         }
                     }
-                }
-            },
-            Item::From(f, depth) => {
-                stack.push(Item::Table(&f.select, depth));
-                for j in &f.joins {
-                    stack.push(Item::Table(&j.table, depth));
-                    if let Some(ast::JoinConstraint::On(on)) = j.constraint.as_ref() {
-                        stack.push(Item::Expr(on, depth));
+                    ast::OneSelect::Values(rows) => {
+                        for row in rows {
+                            for e in row {
+                                stack.push(Item::Expr(e, depth));
+                            }
+                        }
                     }
                 }
             }
-            Item::Table(t, depth) => match t {
-                ast::SelectTable::Table(..) => {}
-                ast::SelectTable::Select { select, .. } => {
-                    stack.push(Item::Select(select, depth.saturating_add(1)));
+            Item::From(f, depth) => {
+                if depth > MAX_EXPR_DEPTH {
+                    return Err(expression_tree_too_large_error());
                 }
-                ast::SelectTable::Sub(f, _) => {
-                    stack.push(Item::From(f, depth.saturating_add(1)));
-                }
-                ast::SelectTable::TableCall(_, args, _) => {
-                    for a in args {
-                        stack.push(Item::Expr(a, depth));
+                stack.push(Item::Table(&f.select, depth));
+                for j in &f.joins {
+                    stack.push(Item::Table(&j.table, depth));
+                    match j.constraint.as_ref() {
+                        Some(ast::JoinConstraint::On(on)) => stack.push(Item::Expr(on, depth)),
+                        Some(ast::JoinConstraint::Using(_)) | None => {}
                     }
                 }
-            },
+            }
+            Item::Table(t, depth) => {
+                if depth > MAX_EXPR_DEPTH {
+                    return Err(expression_tree_too_large_error());
+                }
+                match t {
+                    ast::SelectTable::Table(..) => {}
+                    ast::SelectTable::Select { select, .. } => {
+                        stack.push(Item::Select(select, depth.saturating_add(1)));
+                    }
+                    ast::SelectTable::Sub(f, _) => {
+                        stack.push(Item::From(f, depth.saturating_add(1)));
+                    }
+                    ast::SelectTable::TableCall(_, args, _) => {
+                        for a in args {
+                            stack.push(Item::Expr(a, depth));
+                        }
+                    }
+                }
+            }
             Item::With(w, depth) => {
                 if depth > MAX_EXPR_DEPTH {
                     return Err(expression_tree_too_large_error());
@@ -1287,11 +2357,42 @@ pub(crate) fn check_ast_expr_depth(stmt: &ast::Stmt) -> Result<()> {
                     stack.push(Item::Select(&cte.select, child));
                 }
             }
-            Item::ResultCol(rc, depth) => {
-                if let ast::ResultColumn::Expr(e, _) = rc {
-                    stack.push(Item::Expr(e, depth));
+            Item::Window(w, depth) => {
+                if depth > MAX_EXPR_DEPTH {
+                    return Err(expression_tree_too_large_error());
+                }
+                let child = depth.saturating_add(1);
+                for p in &w.partition_by {
+                    stack.push(Item::Expr(p, child));
+                }
+                for o in &w.order_by {
+                    stack.push(Item::Expr(&o.expr, child));
+                }
+                if let Some(fc) = w.frame_clause.as_ref() {
+                    match &fc.start {
+                        ast::FrameBound::Preceding(e) | ast::FrameBound::Following(e) => {
+                            stack.push(Item::Expr(e, child));
+                        }
+                        ast::FrameBound::CurrentRow
+                        | ast::FrameBound::UnboundedPreceding
+                        | ast::FrameBound::UnboundedFollowing => {}
+                    }
+                    if let Some(end) = fc.end.as_ref() {
+                        match end {
+                            ast::FrameBound::Preceding(e) | ast::FrameBound::Following(e) => {
+                                stack.push(Item::Expr(e, child));
+                            }
+                            ast::FrameBound::CurrentRow
+                            | ast::FrameBound::UnboundedPreceding
+                            | ast::FrameBound::UnboundedFollowing => {}
+                        }
+                    }
                 }
             }
+            Item::ResultCol(rc, depth) => match rc {
+                ast::ResultColumn::Expr(e, _) => stack.push(Item::Expr(e, depth)),
+                ast::ResultColumn::Star | ast::ResultColumn::TableStar(_) => {}
+            },
             Item::Upsert(u, depth) => {
                 if depth > MAX_EXPR_DEPTH {
                     return Err(expression_tree_too_large_error());
@@ -1349,8 +2450,19 @@ pub(crate) fn check_ast_expr_depth(stmt: &ast::Stmt) -> Result<()> {
                             stack.push(Item::Expr(el, child));
                         }
                     }
-                    ast::Expr::Cast { expr, .. }
-                    | ast::Expr::Collate(expr, _)
+                    ast::Expr::Cast { expr, type_name } => {
+                        stack.push(Item::Expr(expr, child));
+                        if let Some(size) = type_name.as_ref().and_then(|t| t.size.as_ref()) {
+                            match size {
+                                ast::TypeSize::MaxSize(sz) => stack.push(Item::Expr(sz, child)),
+                                ast::TypeSize::TypeSize(a, b) => {
+                                    stack.push(Item::Expr(a, child));
+                                    stack.push(Item::Expr(b, child));
+                                }
+                            }
+                        }
+                    }
+                    ast::Expr::Collate(expr, _)
                     | ast::Expr::FieldAccess { base: expr, .. }
                     | ast::Expr::IsNull(expr)
                     | ast::Expr::NotNull(expr)
@@ -1379,10 +2491,16 @@ pub(crate) fn check_ast_expr_depth(stmt: &ast::Stmt) -> Result<()> {
                         if let Some(f) = filter_over.filter_clause.as_deref() {
                             stack.push(Item::Expr(f, child));
                         }
+                        if let Some(ast::Over::Window(w)) = filter_over.over_clause.as_deref() {
+                            stack.push(Item::Window(w, child));
+                        }
                     }
                     ast::Expr::FunctionCallStar { filter_over, .. } => {
                         if let Some(f) = filter_over.filter_clause.as_deref() {
                             stack.push(Item::Expr(f, child));
+                        }
+                        if let Some(ast::Over::Window(w)) = filter_over.over_clause.as_deref() {
+                            stack.push(Item::Window(w, child));
                         }
                     }
                     ast::Expr::MergedColumn(exprs)
@@ -1451,6 +2569,8 @@ pub(crate) fn check_ast_expr_depth(stmt: &ast::Stmt) -> Result<()> {
 
 /// Estimates owned heap bytes of an [`ast::Stmt`] iteratively, including `Vec::capacity()`
 /// backing arrays (`CLAUDE.md §2`, `CLAUDE.md §11`).
+///
+/// Covers all DML/SELECT statement kinds accepted by [`check_ast_expr_depth`].
 pub(crate) fn stmt_heap_bytes(stmt: &ast::Stmt) -> usize {
     enum Item<'a> {
         Select(&'a ast::Select),
@@ -1458,6 +2578,7 @@ pub(crate) fn stmt_heap_bytes(stmt: &ast::Stmt) -> usize {
         From(&'a ast::FromClause),
         Table(&'a ast::SelectTable),
         With(&'a ast::With),
+        Window(&'a ast::Window),
         Expr(&'a ast::Expr),
         ResultCol(&'a ast::ResultColumn),
         Upsert(&'a ast::Upsert),
@@ -1475,6 +2596,10 @@ pub(crate) fn stmt_heap_bytes(stmt: &ast::Stmt) -> usize {
             .saturating_add(name_bytes(&q.name))
             .saturating_add(q.alias.as_ref().map_or(0, name_bytes))
     };
+    let indexed_bytes = |idx: Option<&ast::Indexed>| match idx {
+        Some(ast::Indexed::IndexedBy(n)) => name_bytes(n),
+        Some(ast::Indexed::NotIndexed) | None => 0,
+    };
 
     let mut total = std::mem::size_of::<ast::Stmt>();
     let mut stack: Vec<Item<'_>> = Vec::new();
@@ -1483,6 +2608,7 @@ pub(crate) fn stmt_heap_bytes(stmt: &ast::Stmt) -> usize {
         ast::Stmt::Update(u) => {
             total = total
                 .saturating_add(qname_bytes(&u.tbl_name))
+                .saturating_add(indexed_bytes(u.indexed.as_ref()))
                 .saturating_add(vec_buf(&u.sets))
                 .saturating_add(vec_buf(&u.returning));
             if let Some(w) = u.with.as_ref() {
@@ -1508,12 +2634,13 @@ pub(crate) fn stmt_heap_bytes(stmt: &ast::Stmt) -> usize {
         ast::Stmt::Delete {
             with,
             tbl_name,
+            indexed,
             where_clause,
             returning,
-            ..
         } => {
             total = total
                 .saturating_add(qname_bytes(tbl_name))
+                .saturating_add(indexed_bytes(indexed.as_ref()))
                 .saturating_add(vec_buf(returning));
             if let Some(w) = with.as_ref() {
                 stack.push(Item::With(w));
@@ -1527,11 +2654,11 @@ pub(crate) fn stmt_heap_bytes(stmt: &ast::Stmt) -> usize {
         }
         ast::Stmt::Insert {
             with,
+            or_conflict: _,
             tbl_name,
             columns,
             body,
             returning,
-            ..
         } => {
             total = total
                 .saturating_add(qname_bytes(tbl_name))
@@ -1582,13 +2709,16 @@ pub(crate) fn stmt_heap_bytes(stmt: &ast::Stmt) -> usize {
             }
             Item::OneSelect(one) => match one {
                 ast::OneSelect::Select {
+                    distinctness: _,
                     columns,
                     from,
                     where_clause,
                     group_by,
-                    ..
+                    window_clause,
                 } => {
-                    total = total.saturating_add(vec_buf(columns));
+                    total = total
+                        .saturating_add(vec_buf(columns))
+                        .saturating_add(vec_buf(window_clause));
                     for c in columns {
                         stack.push(Item::ResultCol(c));
                     }
@@ -1607,6 +2737,10 @@ pub(crate) fn stmt_heap_bytes(stmt: &ast::Stmt) -> usize {
                             stack.push(Item::Expr(h));
                         }
                     }
+                    for wd in window_clause {
+                        total = total.saturating_add(name_bytes(&wd.name));
+                        stack.push(Item::Window(&wd.window));
+                    }
                 }
                 ast::OneSelect::Values(rows) => {
                     total = total.saturating_add(vec_buf(rows));
@@ -1623,18 +2757,26 @@ pub(crate) fn stmt_heap_bytes(stmt: &ast::Stmt) -> usize {
                 stack.push(Item::Table(&f.select));
                 for j in &f.joins {
                     stack.push(Item::Table(&j.table));
-                    if let Some(ast::JoinConstraint::On(on)) = j.constraint.as_ref() {
-                        stack.push(Item::Expr(on));
+                    match j.constraint.as_ref() {
+                        Some(ast::JoinConstraint::On(on)) => stack.push(Item::Expr(on)),
+                        Some(ast::JoinConstraint::Using(cols)) => {
+                            total = total.saturating_add(vec_buf(cols));
+                            for c in cols {
+                                total = total.saturating_add(name_bytes(c));
+                            }
+                        }
+                        None => {}
                     }
                 }
             }
             Item::Table(t) => {
                 total = total.saturating_add(std::mem::size_of::<ast::SelectTable>());
                 match t {
-                    ast::SelectTable::Table(qn, alias, _) => {
+                    ast::SelectTable::Table(qn, alias, indexed) => {
                         total = total
                             .saturating_add(qname_bytes(qn))
-                            .saturating_add(alias.as_ref().map_or(0, |a| name_bytes(a.name())));
+                            .saturating_add(alias.as_ref().map_or(0, |a| name_bytes(a.name())))
+                            .saturating_add(indexed_bytes(indexed.as_ref()));
                     }
                     ast::SelectTable::Select { select, alias, .. } => {
                         total = total
@@ -1664,18 +2806,56 @@ pub(crate) fn stmt_heap_bytes(stmt: &ast::Stmt) -> usize {
                         .saturating_add(name_bytes(&cte.tbl_name))
                         .saturating_add(vec_buf(&cte.columns));
                     for c in &cte.columns {
-                        total = total.saturating_add(name_bytes(&c.col_name));
+                        total = total
+                            .saturating_add(name_bytes(&c.col_name))
+                            .saturating_add(c.collation_name.as_ref().map_or(0, name_bytes));
                     }
                     stack.push(Item::Select(&cte.select));
                 }
             }
-            Item::ResultCol(rc) => {
-                if let ast::ResultColumn::Expr(e, alias) = rc {
+            Item::Window(w) => {
+                total = total
+                    .saturating_add(w.base.as_ref().map_or(0, name_bytes))
+                    .saturating_add(vec_buf(&w.partition_by))
+                    .saturating_add(vec_buf(&w.order_by));
+                for p in &w.partition_by {
+                    stack.push(Item::Expr(p));
+                }
+                for o in &w.order_by {
+                    stack.push(Item::Expr(&o.expr));
+                }
+                if let Some(fc) = w.frame_clause.as_ref() {
+                    match &fc.start {
+                        ast::FrameBound::Preceding(e) | ast::FrameBound::Following(e) => {
+                            stack.push(Item::Expr(e));
+                        }
+                        ast::FrameBound::CurrentRow
+                        | ast::FrameBound::UnboundedPreceding
+                        | ast::FrameBound::UnboundedFollowing => {}
+                    }
+                    if let Some(end) = fc.end.as_ref() {
+                        match end {
+                            ast::FrameBound::Preceding(e) | ast::FrameBound::Following(e) => {
+                                stack.push(Item::Expr(e));
+                            }
+                            ast::FrameBound::CurrentRow
+                            | ast::FrameBound::UnboundedPreceding
+                            | ast::FrameBound::UnboundedFollowing => {}
+                        }
+                    }
+                }
+            }
+            Item::ResultCol(rc) => match rc {
+                ast::ResultColumn::Expr(e, alias) => {
                     total =
                         total.saturating_add(alias.as_ref().map_or(0, |a| name_bytes(a.name())));
                     stack.push(Item::Expr(e));
                 }
-            }
+                ast::ResultColumn::TableStar(name) => {
+                    total = total.saturating_add(name_bytes(name));
+                }
+                ast::ResultColumn::Star => {}
+            },
             Item::Upsert(u) => {
                 total = total.saturating_add(std::mem::size_of::<ast::Upsert>());
                 if let Some(idx) = u.index.as_ref() {
@@ -1737,7 +2917,16 @@ pub(crate) fn stmt_heap_bytes(stmt: &ast::Stmt) -> usize {
                     }
                     ast::Expr::Cast { expr, type_name } => {
                         if let Some(t) = type_name {
-                            total = total.saturating_add(t.name.len());
+                            total = total.saturating_add(t.name.capacity());
+                            if let Some(size) = t.size.as_ref() {
+                                match size {
+                                    ast::TypeSize::MaxSize(sz) => stack.push(Item::Expr(sz)),
+                                    ast::TypeSize::TypeSize(a, b) => {
+                                        stack.push(Item::Expr(a));
+                                        stack.push(Item::Expr(b));
+                                    }
+                                }
+                            }
                         }
                         stack.push(Item::Expr(expr));
                     }
@@ -1783,6 +2972,13 @@ pub(crate) fn stmt_heap_bytes(stmt: &ast::Stmt) -> usize {
                         if let Some(f) = filter_over.filter_clause.as_deref() {
                             stack.push(Item::Expr(f));
                         }
+                        if let Some(over) = filter_over.over_clause.as_deref() {
+                            total = total.saturating_add(std::mem::size_of::<ast::Over>());
+                            match over {
+                                ast::Over::Window(w) => stack.push(Item::Window(w)),
+                                ast::Over::Name(n) => total = total.saturating_add(name_bytes(n)),
+                            }
+                        }
                     }
                     ast::Expr::FunctionCallStar {
                         name, filter_over, ..
@@ -1790,6 +2986,13 @@ pub(crate) fn stmt_heap_bytes(stmt: &ast::Stmt) -> usize {
                         total = total.saturating_add(name_bytes(name));
                         if let Some(f) = filter_over.filter_clause.as_deref() {
                             stack.push(Item::Expr(f));
+                        }
+                        if let Some(over) = filter_over.over_clause.as_deref() {
+                            total = total.saturating_add(std::mem::size_of::<ast::Over>());
+                            match over {
+                                ast::Over::Window(w) => stack.push(Item::Window(w)),
+                                ast::Over::Name(n) => total = total.saturating_add(name_bytes(n)),
+                            }
                         }
                     }
                     ast::Expr::MergedColumn(exprs)
@@ -1883,4 +3086,369 @@ pub(crate) fn stmt_heap_bytes(stmt: &ast::Stmt) -> usize {
         }
     }
     total
+}
+
+/// Iteratively dismantles a rejected [`ast::Stmt`] before dropping so deep untrusted trees passed
+/// to `Connection::prepare_pg_ast` never overflow the call stack on drop (`CLAUDE.md §11`).
+pub(crate) fn dismantle_stmt_iteratively(stmt: ast::Stmt) {
+    enum DropItem {
+        Select(ast::Select),
+        OneSelect(ast::OneSelect),
+        From(ast::FromClause),
+        Table(ast::SelectTable),
+        With(ast::With),
+        Window(ast::Window),
+        Expr(ast::Expr),
+        ResultCol(ast::ResultColumn),
+        Upsert(ast::Upsert),
+    }
+
+    let push_tail = |tail: &mut ast::FunctionTail, stack: &mut Vec<DropItem>| {
+        if let Some(mut f) = tail.filter_clause.take() {
+            stack.push(DropItem::Expr(std::mem::take(f.as_mut())));
+        }
+        if let Some(over) = tail.over_clause.take() {
+            if let ast::Over::Window(w) = *over {
+                stack.push(DropItem::Window(w));
+            }
+        }
+    };
+
+    let mut stack: Vec<DropItem> = Vec::new();
+    match stmt {
+        ast::Stmt::Select(sel) => stack.push(DropItem::Select(sel)),
+        ast::Stmt::Update(mut u) => {
+            if let Some(w) = u.with.take() {
+                stack.push(DropItem::With(w));
+            }
+            for s in std::mem::take(&mut u.sets) {
+                stack.push(DropItem::Expr(*s.expr));
+            }
+            if let Some(f) = u.from.take() {
+                stack.push(DropItem::From(f));
+            }
+            if let Some(w) = u.where_clause.take() {
+                stack.push(DropItem::Expr(*w));
+            }
+            for r in std::mem::take(&mut u.returning) {
+                stack.push(DropItem::ResultCol(r));
+            }
+        }
+        ast::Stmt::Delete {
+            with,
+            where_clause,
+            returning,
+            ..
+        } => {
+            if let Some(w) = with {
+                stack.push(DropItem::With(w));
+            }
+            if let Some(w) = where_clause {
+                stack.push(DropItem::Expr(*w));
+            }
+            for r in returning {
+                stack.push(DropItem::ResultCol(r));
+            }
+        }
+        ast::Stmt::Insert {
+            with,
+            body,
+            returning,
+            ..
+        } => {
+            if let Some(w) = with {
+                stack.push(DropItem::With(w));
+            }
+            if let ast::InsertBody::Select(sel, upsert) = body {
+                stack.push(DropItem::Select(sel));
+                if let Some(u) = upsert {
+                    stack.push(DropItem::Upsert(*u));
+                }
+            }
+            for r in returning {
+                stack.push(DropItem::ResultCol(r));
+            }
+        }
+        _ => {}
+    }
+
+    while let Some(item) = stack.pop() {
+        match item {
+            DropItem::Select(mut sel) => {
+                if let Some(w) = sel.with.take() {
+                    stack.push(DropItem::With(w));
+                }
+                stack.push(DropItem::OneSelect(std::mem::replace(
+                    &mut sel.body.select,
+                    ast::OneSelect::Values(Vec::new()),
+                )));
+                for c in std::mem::take(&mut sel.body.compounds) {
+                    stack.push(DropItem::OneSelect(c.select));
+                }
+                for o in std::mem::take(&mut sel.order_by) {
+                    stack.push(DropItem::Expr(*o.expr));
+                }
+                if let Some(lim) = sel.limit.take() {
+                    stack.push(DropItem::Expr(*lim.expr));
+                    if let Some(off) = lim.offset {
+                        stack.push(DropItem::Expr(*off));
+                    }
+                }
+            }
+            DropItem::OneSelect(one) => match one {
+                ast::OneSelect::Select {
+                    columns,
+                    from,
+                    where_clause,
+                    group_by,
+                    window_clause,
+                    ..
+                } => {
+                    for c in columns {
+                        stack.push(DropItem::ResultCol(c));
+                    }
+                    if let Some(f) = from {
+                        stack.push(DropItem::From(f));
+                    }
+                    if let Some(w) = where_clause {
+                        stack.push(DropItem::Expr(*w));
+                    }
+                    if let Some(gb) = group_by {
+                        for e in gb.exprs {
+                            stack.push(DropItem::Expr(*e));
+                        }
+                        if let Some(h) = gb.having {
+                            stack.push(DropItem::Expr(*h));
+                        }
+                    }
+                    for wd in window_clause {
+                        stack.push(DropItem::Window(wd.window));
+                    }
+                }
+                ast::OneSelect::Values(rows) => {
+                    for row in rows {
+                        for e in row {
+                            stack.push(DropItem::Expr(*e));
+                        }
+                    }
+                }
+            },
+            DropItem::From(f) => {
+                stack.push(DropItem::Table(*f.select));
+                for j in f.joins {
+                    stack.push(DropItem::Table(*j.table));
+                    if let Some(ast::JoinConstraint::On(on)) = j.constraint {
+                        stack.push(DropItem::Expr(*on));
+                    }
+                }
+            }
+            DropItem::Table(t) => match t {
+                ast::SelectTable::Table(..) => {}
+                ast::SelectTable::Select { select, .. } => stack.push(DropItem::Select(select)),
+                ast::SelectTable::Sub(f, _) => stack.push(DropItem::From(f)),
+                ast::SelectTable::TableCall(_, args, _) => {
+                    for a in args {
+                        stack.push(DropItem::Expr(*a));
+                    }
+                }
+            },
+            DropItem::With(w) => {
+                for cte in w.ctes {
+                    stack.push(DropItem::Select(cte.select));
+                }
+            }
+            DropItem::Window(w) => {
+                for p in w.partition_by {
+                    stack.push(DropItem::Expr(*p));
+                }
+                for o in w.order_by {
+                    stack.push(DropItem::Expr(*o.expr));
+                }
+                if let Some(fc) = w.frame_clause {
+                    if let ast::FrameBound::Preceding(e) | ast::FrameBound::Following(e) = fc.start
+                    {
+                        stack.push(DropItem::Expr(*e));
+                    }
+                    if let Some(ast::FrameBound::Preceding(e) | ast::FrameBound::Following(e)) =
+                        fc.end
+                    {
+                        stack.push(DropItem::Expr(*e));
+                    }
+                }
+            }
+            DropItem::ResultCol(rc) => {
+                if let ast::ResultColumn::Expr(e, _) = rc {
+                    stack.push(DropItem::Expr(*e));
+                }
+            }
+            DropItem::Upsert(u) => {
+                if let Some(idx) = u.index {
+                    for t in idx.targets {
+                        stack.push(DropItem::Expr(*t.expr));
+                    }
+                    if let Some(w) = idx.where_clause {
+                        stack.push(DropItem::Expr(*w));
+                    }
+                }
+                if let ast::UpsertDo::Set { sets, where_clause } = u.do_clause {
+                    for s in sets {
+                        stack.push(DropItem::Expr(*s.expr));
+                    }
+                    if let Some(w) = where_clause {
+                        stack.push(DropItem::Expr(*w));
+                    }
+                }
+                if let Some(next) = u.next {
+                    stack.push(DropItem::Upsert(*next));
+                }
+            }
+            DropItem::Expr(mut e) => match &mut e {
+                ast::Expr::Between {
+                    lhs, start, end, ..
+                } => {
+                    stack.push(DropItem::Expr(std::mem::take(lhs.as_mut())));
+                    stack.push(DropItem::Expr(std::mem::take(start.as_mut())));
+                    stack.push(DropItem::Expr(std::mem::take(end.as_mut())));
+                }
+                ast::Expr::Binary(l, _, r) => {
+                    stack.push(DropItem::Expr(std::mem::take(r.as_mut())));
+                    stack.push(DropItem::Expr(std::mem::take(l.as_mut())));
+                }
+                ast::Expr::Case {
+                    base,
+                    when_then_pairs,
+                    else_expr,
+                } => {
+                    if let Some(mut b) = base.take() {
+                        stack.push(DropItem::Expr(std::mem::take(b.as_mut())));
+                    }
+                    for (mut w, mut t) in std::mem::take(when_then_pairs) {
+                        stack.push(DropItem::Expr(std::mem::take(w.as_mut())));
+                        stack.push(DropItem::Expr(std::mem::take(t.as_mut())));
+                    }
+                    if let Some(mut el) = else_expr.take() {
+                        stack.push(DropItem::Expr(std::mem::take(el.as_mut())));
+                    }
+                }
+                ast::Expr::Cast { expr, type_name } => {
+                    stack.push(DropItem::Expr(std::mem::take(expr.as_mut())));
+                    if let Some(size) = type_name.as_mut().and_then(|t| t.size.take()) {
+                        match size {
+                            ast::TypeSize::MaxSize(sz) => stack.push(DropItem::Expr(*sz)),
+                            ast::TypeSize::TypeSize(a, b) => {
+                                stack.push(DropItem::Expr(*a));
+                                stack.push(DropItem::Expr(*b));
+                            }
+                        }
+                    }
+                }
+                ast::Expr::Collate(inner, _)
+                | ast::Expr::FieldAccess { base: inner, .. }
+                | ast::Expr::IsNull(inner)
+                | ast::Expr::NotNull(inner)
+                | ast::Expr::Unary(_, inner) => {
+                    stack.push(DropItem::Expr(std::mem::take(inner.as_mut())));
+                }
+                ast::Expr::Exists(sel) | ast::Expr::Subquery(sel) => {
+                    let empty = ast::Select {
+                        with: None,
+                        body: ast::SelectBody {
+                            select: ast::OneSelect::Values(Vec::new()),
+                            compounds: Vec::new(),
+                        },
+                        order_by: Vec::new(),
+                        limit: None,
+                    };
+                    stack.push(DropItem::Select(std::mem::replace(sel.as_mut(), empty)));
+                }
+                ast::Expr::FunctionCall {
+                    args,
+                    order_by,
+                    within_group,
+                    filter_over,
+                    ..
+                } => {
+                    for mut a in std::mem::take(args) {
+                        stack.push(DropItem::Expr(std::mem::take(a.as_mut())));
+                    }
+                    for mut o in std::mem::take(order_by) {
+                        stack.push(DropItem::Expr(std::mem::take(o.expr.as_mut())));
+                    }
+                    for mut o in std::mem::take(within_group) {
+                        stack.push(DropItem::Expr(std::mem::take(o.expr.as_mut())));
+                    }
+                    push_tail(filter_over, &mut stack);
+                }
+                ast::Expr::FunctionCallStar { filter_over, .. } => {
+                    push_tail(filter_over, &mut stack);
+                }
+                ast::Expr::MergedColumn(exprs)
+                | ast::Expr::Parenthesized(exprs)
+                | ast::Expr::Array { elements: exprs } => {
+                    for mut ex in std::mem::take(exprs) {
+                        stack.push(DropItem::Expr(std::mem::take(ex.as_mut())));
+                    }
+                }
+                ast::Expr::InList { lhs, rhs, .. } => {
+                    stack.push(DropItem::Expr(std::mem::take(lhs.as_mut())));
+                    for mut r in std::mem::take(rhs) {
+                        stack.push(DropItem::Expr(std::mem::take(r.as_mut())));
+                    }
+                }
+                ast::Expr::InSelect { lhs, rhs, .. } => {
+                    stack.push(DropItem::Expr(std::mem::take(lhs.as_mut())));
+                    let empty = ast::Select {
+                        with: None,
+                        body: ast::SelectBody {
+                            select: ast::OneSelect::Values(Vec::new()),
+                            compounds: Vec::new(),
+                        },
+                        order_by: Vec::new(),
+                        limit: None,
+                    };
+                    stack.push(DropItem::Select(std::mem::replace(rhs.as_mut(), empty)));
+                }
+                ast::Expr::InTable { lhs, args, .. } => {
+                    stack.push(DropItem::Expr(std::mem::take(lhs.as_mut())));
+                    for mut a in std::mem::take(args) {
+                        stack.push(DropItem::Expr(std::mem::take(a.as_mut())));
+                    }
+                }
+                ast::Expr::Like {
+                    lhs, rhs, escape, ..
+                } => {
+                    stack.push(DropItem::Expr(std::mem::take(lhs.as_mut())));
+                    stack.push(DropItem::Expr(std::mem::take(rhs.as_mut())));
+                    if let Some(mut esc) = escape.take() {
+                        stack.push(DropItem::Expr(std::mem::take(esc.as_mut())));
+                    }
+                }
+                ast::Expr::Raise(_, msg) => {
+                    if let Some(mut m) = msg.take() {
+                        stack.push(DropItem::Expr(std::mem::take(m.as_mut())));
+                    }
+                }
+                ast::Expr::SubqueryResult { lhs, .. } => {
+                    if let Some(mut l) = lhs.take() {
+                        stack.push(DropItem::Expr(std::mem::take(l.as_mut())));
+                    }
+                }
+                ast::Expr::Subscript { base, index } => {
+                    stack.push(DropItem::Expr(std::mem::take(base.as_mut())));
+                    stack.push(DropItem::Expr(std::mem::take(index.as_mut())));
+                }
+                ast::Expr::Register(_)
+                | ast::Expr::TriggerRegister(..)
+                | ast::Expr::DoublyQualified(..)
+                | ast::Expr::Id(_)
+                | ast::Expr::Column { .. }
+                | ast::Expr::RowId { .. }
+                | ast::Expr::Literal(_)
+                | ast::Expr::Name(_)
+                | ast::Expr::Qualified(..)
+                | ast::Expr::Variable(_)
+                | ast::Expr::Default => {}
+            },
+        }
+    }
 }

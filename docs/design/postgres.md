@@ -1673,18 +1673,26 @@ flowchart LR
      (`plan_statement`, lifted aggregate rewrite, CTE pull-up/materialization, `SELECT ... FOR
      UPDATE` row-lock lowering, strict left-to-right `?1..=?N` bind ordering) through flat heap
      stacks (`IrBuilder`, zero runtime recursion) to emit typed `IrStmt` / `IrExpr` trees directly.
-     `IrExpr` and `IrSelect` implement iterative `Drop` and `PartialEq` (`CLAUDE.md §11`) so deep
-     trees never recurse on the call stack when dropped or template-probed.
+     `IrExpr` and `IrSelect` implement strictly iterative `Drop` and `PartialEq` (`CLAUDE.md §11`,
+     including `IrTableRef::Subquery` on the explicit drop stack) and omit derived recursive
+     `Clone`, so deep trees never recurse on the call stack.
    - `pg_bridge::ir_stmt_to_ast` (`AstConverter`, zero runtime recursion) lowers `IrStmt` directly
      into `ast::Stmt` using exact unquoted `Name::exact(...)` identifiers (preserving `excluded` in
      `ON CONFLICT` and avoiding double-quoted string fallback), escaped string literals matching
-     `sanitize_string`, `Unary(Negative, Numeric)` matching `DirectPlan` recognition, and
-     `LIMIT -1 OFFSET N` whenever `IrSelect::offset` is present without `IrSelect::limit`.
+     `sanitize_string`, `Unary(Negative, Numeric)` matching `DirectPlan` recognition,
+     `LIMIT -1 OFFSET N` whenever `IrSelect::offset` is present without `IrSelect::limit` (checking
+     depth against `MAX_EXPR_DEPTH` for the synthesized `-1` wrapper), and fail-closed rejection of
+     compound `union_all` limbs carrying `WITH`, nested `UNION ALL`, `ORDER BY`, `LIMIT`, or
+     `OFFSET`.
    - **Bounded expression depth (`MAX_EXPR_DEPTH = 100`):** Both `pg_bridge::ir_stmt_to_ast` and
      `Connection::prepare_pg_ast_shared` (`check_ast_expr_depth`) enforce
-     `amphora_engine_parser::MAX_EXPR_DEPTH` iteratively before entering recursive engine
-     translation or AST cloning, returning `LimboError::ParseError` (and SQLSTATE `54000`
-     `program_limit_exceeded` on PG wire without falling back to SQL formatting).
+     `amphora_engine_parser::MAX_EXPR_DEPTH` iteratively across all DML/SELECT AST shapes
+     (including `SelectTable::Sub`, `FunctionTail::over_clause`, `OneSelect::Select::window_clause`,
+     `FrameBound::{Preceding,Following}`, and `Expr::Cast::type_name::size`), fail closed with
+     `LimboError::ParseError` on unsupported non-DML `ast::Stmt` variants, and dismantle rejected
+     owned trees iteratively before dropping so untrusted callers never overflow the call stack.
+     Both `Executor::lower_direct` and `execute.rs::engine()` map depth-exceeded `ParseError` to
+     SQLSTATE `54000` (`program_limit_exceeded`).
    - **Eliminated `pg_proc_*` opacity barriers with 100% PG 19 semantic fidelity:**
      - Native Engine comparison operators (`=`, `<>`, `<`, `<=`, `>`, `>=`) emit directly for all
        non-`bpchar` exact-order PG types (`int4`, `int8`, `bool`, `text`, `varchar`, `oid`,
@@ -1715,20 +1723,28 @@ flowchart LR
      recording `pg_bridge_hits()` (and `pg_bridge_fallbacks()` if any statement falls back to
      `lower()`).
    - Each bridged `PreparedProgram` directly owns `bridged_ast: Option<Arc<BridgedAst>>` (holding
-     the shared `Arc<ast::Stmt>`, iterative `stmt_heap_bytes` including `Vec::capacity()` backing
-     buffers, `compiled_schema_version`, and `compiled_schema_fingerprint`). There is no
-     connection-global AST map and no synthetic SQL key in `parse_sql`: raw SQL with leading NUL
-     bytes goes strictly through `Dialect::parse` and fails with `ParseError`.
+     the shared `Arc<ast::Stmt>`, exhaustive iterative `stmt_heap_bytes` including
+     `Vec::capacity()` backing buffers, windows, casts, `USING`, and `TableStar`,
+     `compiled_schema_version`, `compiled_schema_fingerprint`, and
+     `compiled_non_main_fingerprint`). There is no connection-global AST map and no synthetic SQL
+     key in `parse_sql`: raw SQL with leading NUL bytes goes strictly through `Dialect::parse` and
+     fails with `LexerError`.
    - `PreparedProgram::heap_bytes()` includes `bridged_ast.heap_bytes` directly into
-     `Statement::memory_footprint_bytes()` -> `Use::Sessions` `Budget` (`AC-MB.1.2`), and dropping
-     the `Statement` / `PreparedProgram` frees the `Arc<BridgedAst>` deterministically with zero
-     residual entries. `execute.rs::engine()` maps `LimboError::OutOfMemory` to SQLSTATE `53200`.
+     `Statement::memory_footprint_bytes()` -> `Use::Sessions` `Budget` (`AC-MB.1.2`), `portal.rs`
+     deduplicates shared `Arc<ast::Stmt>` accounting between `Analyzed` and `Compiled`, and
+     dropping the `Statement` / `PreparedProgram` frees the `Arc<BridgedAst>` deterministically
+     with zero residual entries. `execute.rs::engine()` maps `LimboError::OutOfMemory` to SQLSTATE
+     `53200` and `LimboError::SchemaUpdated` to `40001`.
    - `Statement::reprepare()`, `Statement::choose_plan()`, `compile_cmd` schema retry, and
-     `BackgroundSearch` pass a typed `PlanSource::{Sql, Bridged}`. Zero-parse recompile is allowed
-     when `schema.schema_version == compiled_schema_version` or when only internal `ANALYZE` stats
-     tables (`sqlite_stat1` / `__turso_internal_column_stats`) were added (`schema_ddl_fingerprint`
-     unchanged). Any user/catalog DDL (`DROP`/`CREATE`/`ALTER`) fails closed with
-     `LimboError::SchemaUpdated` so PG callers re-analyze against `pg_catalog`.
+     `BackgroundSearch` pass a typed `PlanSource::{Sql, Bridged}`. Zero-parse recompile requires
+     both the connection's `TEMP`/attached schema fingerprint (`non_main_ddl_fingerprint`) to be
+     unchanged and either `schema.schema_version == compiled_schema_version` or the lazily cached
+     canonical `Schema::ddl_fingerprint()` (covering all tables, column `ty_params`/defaults/
+     checks/collations/generated/flags, foreign keys, unique sets, PK layouts, indexes and
+     `where_clause`/column expressions/states, views, triggers, sequences, and `type_registry`,
+     excluding only `sqlite_stat1` and `__turso_internal_column_stats`) to match. Any user/catalog
+     DDL, `CREATE TEMP TABLE`, or `ATTACH DATABASE` fails closed with `LimboError::SchemaUpdated`
+     so PG callers re-analyze against `pg_catalog`.
 
 3. **Zero-SQL-round-trip wire execution (`crates/amphora/src/postgres/{execute.rs,portal.rs}`).**
    - Simple Query (`Executor::statement`, `SELECT ... FOR UPDATE`), `WireTemplatePlan` (probing

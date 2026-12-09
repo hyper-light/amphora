@@ -3516,7 +3516,7 @@ impl Connection {
         let (Cmd::Stmt(stmt) | Cmd::Explain(stmt) | Cmd::ExplainQueryPlan { stmt, .. }) = cmd;
         let schema = self.schema.read().clone();
         if let crate::translate::pg_bridge::PlanSource::Bridged(bridged) = source {
-            if !bridged.matches_schema(&schema) {
+            if !bridged.matches_schema(&schema, self.non_main_ddl_fingerprint()) {
                 return Err(LimboError::SchemaUpdated);
             }
         }
@@ -3550,7 +3550,7 @@ impl Connection {
                         cmd
                     }
                     crate::translate::pg_bridge::PlanSource::Bridged(bridged) => {
-                        if !bridged.matches_schema(&schema) {
+                        if !bridged.matches_schema(&schema, self.non_main_ddl_fingerprint()) {
                             return Err(LimboError::SchemaUpdated);
                         }
                         Cmd::Stmt((*bridged.stmt).clone())
@@ -3763,6 +3763,83 @@ impl Connection {
     /// `choose_plan`, and adaptive `BackgroundSearch` recompile with zero SQL parsing, zero AST
     /// duplication on the heap, deterministic drop cleanup, and exact `Use::Sessions` budget
     /// accounting.
+    /// Returns a deterministic 128-bit fingerprint of this connection's `TEMP` and attached
+    /// database DDL schemas (excluding internal `ANALYZE` stats tables), fast-pathing to `0`
+    /// with zero locks when no non-main pagers exist.
+    #[inline]
+    pub(crate) fn non_main_ddl_fingerprint(&self) -> u128 {
+        if !self.has_non_main_pagers.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.non_main_ddl_fingerprint_cold()
+    }
+
+    #[inline(never)]
+    fn non_main_ddl_fingerprint_cold(&self) -> u128 {
+        let temp_schema = self
+            .temp
+            .database
+            .read()
+            .as_ref()
+            .map(|temp_db| temp_db.db.schema.lock().clone());
+
+        let attached: SmallVec<[(usize, String, Arc<Database>); 4]> = {
+            let catalog = self.attached_databases.read();
+            let mut entries = SmallVec::with_capacity(catalog.index_to_data.len());
+            for &idx in catalog.indexes_in_attach_order() {
+                if let Some(entry) = catalog.index_to_data.get(&idx) {
+                    let alias = catalog
+                        .name_to_index
+                        .iter()
+                        .find_map(|(name, &id)| (id == idx).then(|| name.clone()))
+                        .unwrap_or_default();
+                    entries.push((idx, alias, Arc::clone(&entry.db)));
+                }
+            }
+            entries
+        };
+
+        if temp_schema.is_none() && attached.is_empty() {
+            return 0;
+        }
+
+        let mut h = crate::translate::pg_bridge::Fnv128::new();
+        match temp_schema {
+            Some(schema) => {
+                h.bytes(b"TEMP");
+                h.u128(schema.ddl_fingerprint());
+            }
+            None => h.bytes(b"NOTEMP"),
+        }
+
+        let snap_pinned = self
+            .versioned
+            .as_ref()
+            .is_some_and(|s| s.is_read_only_snap_pinned());
+        h.bytes(b"ATT");
+        h.usize(attached.len());
+        for (idx, alias, db) in attached {
+            h.usize(idx);
+            h.str(&alias);
+            let schema = if snap_pinned {
+                self.pinned_attached_schemas
+                    .read()
+                    .get(&idx)
+                    .cloned()
+                    .or_else(|| self.database_schemas.read().get(&idx).cloned())
+                    .unwrap_or_else(|| db.schema.lock().clone())
+            } else {
+                self.database_schemas
+                    .read()
+                    .get(&idx)
+                    .cloned()
+                    .unwrap_or_else(|| db.schema.lock().clone())
+            };
+            h.u128(schema.ddl_fingerprint());
+        }
+        h.finish_u128()
+    }
+
     pub fn prepare_pg_ast_shared(
         self: &Arc<Connection>,
         stmt: Arc<ast::Stmt>,
@@ -3770,22 +3847,26 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
-        crate::translate::pg_bridge::check_ast_expr_depth(&stmt)?;
+        if let Err(err) = crate::translate::pg_bridge::check_ast_expr_depth(&stmt) {
+            if let Ok(owned) = Arc::try_unwrap(stmt) {
+                crate::translate::pg_bridge::dismantle_stmt_iteratively(owned);
+            }
+            return Err(err);
+        }
         let heap_bytes = crate::translate::pg_bridge::stmt_heap_bytes(&stmt);
         self.sync_versioned_schema_if_idle()?;
         self.maybe_update_schema();
         let (compiled_schema_version, compiled_schema_fingerprint) = {
             let schema = self.schema.read();
-            (
-                schema.schema_version,
-                crate::translate::pg_bridge::schema_ddl_fingerprint(&schema),
-            )
+            (schema.schema_version, schema.ddl_fingerprint())
         };
+        let compiled_non_main_fingerprint = self.non_main_ddl_fingerprint();
         let bridged = Arc::new(crate::translate::pg_bridge::BridgedAst::new(
             stmt,
             heap_bytes,
             compiled_schema_version,
             compiled_schema_fingerprint,
+            compiled_non_main_fingerprint,
         ));
         let prepare_options = PrepareOptions {
             fast_search: self.background_search() != BackgroundSearch::Off,
