@@ -8,6 +8,7 @@ use amphora_engine::storage::versioned::txn_arena::HeaderMetadata;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use super::super::plan::Link;
 use super::{ArchiveMode, PitrClose};
 
 /// Wire format version for `Versioned` v2 backup objects (format value, raised on layout change).
@@ -182,6 +183,8 @@ pub struct RedoSegment {
     pub max_raft_index: Option<u64>,
     pub through: u64,
     pub unknown_from: Option<u64>,
+    pub link: Option<Link>,
+    pub open_epoch: bool,
     pub record_count: u64,
     /// Concatenated `MAGIC_V2` redo records in strict ascending `ts` order.
     pub records: Vec<u8>,
@@ -202,6 +205,8 @@ pub struct RedoSegmentHead {
     pub max_raft_index: Option<u64>,
     pub through: u64,
     pub unknown_from: Option<u64>,
+    pub link: Option<Link>,
+    pub open_epoch: bool,
     pub record_count: u64,
     pub records_len: u64,
 }

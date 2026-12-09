@@ -78,6 +78,7 @@ struct ShipSignal {
     shutdown: bool,
     stopped: bool,
     closes: VecDeque<PitrClose>,
+    in_flight_closes: usize,
 }
 
 #[derive(Clone)]
@@ -98,6 +99,7 @@ impl ShipInbox {
                     shutdown: false,
                     stopped: false,
                     closes: VecDeque::new(),
+                    in_flight_closes: 0,
                 }),
                 Condvar::new(),
             )),
@@ -106,11 +108,11 @@ impl ShipInbox {
     }
 
     fn wake(&self) {
-        if let Ok(mut sig) = self.state.0.lock() {
-            if !sig.stopped {
-                sig.wake = true;
-                self.state.1.notify_one();
-            }
+        if let Ok(mut sig) = self.state.0.lock()
+            && !sig.stopped
+        {
+            sig.wake = true;
+            self.state.1.notify_one();
         }
     }
 
@@ -149,7 +151,7 @@ impl ShipInbox {
         if sig.stopped || sig.shutdown {
             anyhow::bail!("versioned shipping thread has stopped");
         }
-        if sig.closes.len() >= self.closes_cap {
+        if sig.closes.len().saturating_add(sig.in_flight_closes) >= self.closes_cap {
             anyhow::bail!(
                 "pending PitrClose queue reached memory_cap bound ({} entries)",
                 self.closes_cap
@@ -159,6 +161,12 @@ impl ShipInbox {
         sig.wake = true;
         self.state.1.notify_one();
         Ok(())
+    }
+
+    fn complete_pitr_close(&self) {
+        if let Ok(mut sig) = self.state.0.lock() {
+            sig.in_flight_closes = sig.in_flight_closes.saturating_sub(1);
+        }
     }
 
     fn signal_shutdown(&self) {
@@ -192,6 +200,8 @@ impl ShipInbox {
             *pending_force_base = true;
             sig.force_base = false;
         }
+        let moved = sig.closes.len();
+        sig.in_flight_closes = sig.in_flight_closes.saturating_add(moved);
         pending_closes.extend(sig.closes.drain(..));
         Some(sig.shutdown)
     }
@@ -415,7 +425,7 @@ impl ShipWorker {
             shutdown = should_shutdown;
 
             let mut progress = RoundProgress::default();
-            let res = self.run_round(shutdown, &mut progress);
+            let res = self.run_round(inbox, shutdown, &mut progress);
             match res {
                 Ok(()) => {
                     self.shipping.record(|s| {
@@ -462,7 +472,12 @@ impl ShipWorker {
         self.shipping.record(|s| s.ended = true);
     }
 
-    fn run_round(&mut self, final_round: bool, progress: &mut RoundProgress) -> anyhow::Result<()> {
+    fn run_round(
+        &mut self,
+        inbox: &ShipInbox,
+        final_round: bool,
+        progress: &mut RoundProgress,
+    ) -> anyhow::Result<()> {
         let until = Instant::now()
             .checked_add(self.archive.patience)
             .unwrap_or_else(Instant::now);
@@ -531,6 +546,7 @@ impl ShipWorker {
                 until,
             )?;
             let _ = self.pending_closes.pop_front();
+            inbox.complete_pitr_close();
         }
 
         Ok(())

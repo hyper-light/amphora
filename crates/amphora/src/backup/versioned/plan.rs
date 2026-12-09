@@ -5,8 +5,9 @@
 //! in exact numeric order:
 //! - `{prefix}/v2/base/{gen_id}/{snap_ts}/{id}`: base manifest (written after every chunk)
 //! - `{prefix}/v2/chunks/{id}/{chunk}`: SHA-256-sealed `amphora.snapshot.v2\0` stream chunk
-//! - `{prefix}/v2/redo/{gen_id}/{first_ts}/{last_ts}/{mode}/{min_mark}/{max_mark}/{through}/{unknown}/{link}`:
-//!   SHA-256-sealed redo segment carrying native `MAGIC_V2` records
+//! - `{prefix}/v2/redo/{gen_id}/{first_ts}/{last_ts}/{mode}/{min_mark}/{max_mark}/{through}/{unknown}/{link}/{epoch}`:
+//!   SHA-256-sealed redo segment carrying native `MAGIC_V2` records (`epoch` is `c` when closed or
+//!   `o` when mid-parallel-epoch before its closing `Op::EpochSeal`)
 //! - `{prefix}/v2/through/{gen_id}/{last_ts}/{through}`: standalone whole-through second or
 //!   replicated shipped-through Raft index watermark
 //! - `{prefix}/v2/pitr/{closed_sec}/{up_to_index}/{unknown}`: quorum-committed replicated
@@ -132,6 +133,8 @@ pub struct RedoSegmentKey {
     pub unknown_from: Option<u64>,
     /// Generation link metadata (`Link::Gap` when an unbridged snapshot swap began this generation).
     pub link: Option<Link>,
+    /// True when this segment ends mid-parallel-epoch before its closing `Op::EpochSeal`.
+    pub open_epoch: bool,
 }
 
 impl RedoSegmentKey {
@@ -150,8 +153,9 @@ impl RedoSegmentKey {
             Some(Link::Gap) => "g".to_owned(),
             None => "-".to_owned(),
         };
+        let epoch = if self.open_epoch { "o" } else { "c" };
         format!(
-            "{prefix}/v2/redo/{}/{}/{}/{mode}/{min_mark}/{max_mark}/{}/{}/{link}",
+            "{prefix}/v2/redo/{}/{}/{}/{mode}/{min_mark}/{max_mark}/{}/{}/{link}/{epoch}",
             pad(self.gen_id),
             pad(self.first_ts),
             pad(self.last_ts),
@@ -180,9 +184,10 @@ impl RedoSegmentKey {
             through,
             unknown,
             link,
+            epoch,
         ] = parts.as_slice()
         else {
-            return Err(bad("v2 redo segment key must have nine fields"));
+            return Err(bad("v2 redo segment key must have ten fields"));
         };
         let mode = match *mode {
             "s" => ArchiveMode::Standalone,
@@ -213,6 +218,11 @@ impl RedoSegmentKey {
                 None => return Err(bad("unknown segment link tag")),
             },
         };
+        let open_epoch = match *epoch {
+            "c" => false,
+            "o" => true,
+            _ => return Err(bad("unknown segment epoch state tag")),
+        };
         Ok(Self {
             gen_id: parse_u64(key, gen_id)?,
             first_ts,
@@ -222,6 +232,7 @@ impl RedoSegmentKey {
             through: parse_u64(key, through)?,
             unknown_from: parse_opt_u64(key, unknown)?,
             link,
+            open_epoch,
         })
     }
 }
@@ -329,6 +340,7 @@ pub fn cover(segments: &[RedoSegmentKey]) -> Vec<usize> {
                 s.gen_id,
                 s.first_ts,
                 std::cmp::Reverse(s.last_ts),
+                s.open_epoch,
                 std::cmp::Reverse(s.through),
             )
         })
@@ -364,6 +376,9 @@ pub struct StandalonePlan {
     pub base: BaseSummary,
     /// Indices into the caller's covered `segments` slice to replay onto `base` in order.
     pub segments: Vec<usize>,
+    /// Optional first past-target segment index (`min_mark > target_sec`) whose sealed header must
+    /// be authenticated to prove continuity and absence of intermediate commits (`AC-T1.12.4`).
+    pub witness: Option<usize>,
     /// Exact target second passed to `RecoveryCut::CommitSec(target_sec)`.
     pub target_sec: u64,
 }
@@ -374,6 +389,9 @@ pub struct ReplicatedPlan {
     pub base: BaseSummary,
     /// Indices into the caller's covered `segments` slice to replay onto `base` in order.
     pub segments: Vec<usize>,
+    /// Optional first past-target segment index (`min_idx > up_to_index`) whose sealed header must
+    /// be authenticated to prove continuity and absence of intermediate commits (`AC-T1.12.4`).
+    pub witness: Option<usize>,
     /// Earliest committed [`PitrClose`] with `closed_sec >= target_sec`.
     pub close: PitrClose,
     /// Exact Raft index passed to `RecoveryCut::RaftIndex(up_to_index)`.
@@ -426,7 +444,7 @@ fn gen_standalone_through(
         .unwrap_or(0);
     let from_segs = segments
         .iter()
-        .filter(|s| s.gen_id == gen_id)
+        .filter(|s| s.gen_id == gen_id && !s.open_epoch)
         .map(|s| s.through)
         .max()
         .unwrap_or(0);
@@ -479,6 +497,11 @@ fn check_segment_link(
     Ok(())
 }
 
+struct PlannedSegments {
+    segments: Vec<usize>,
+    witness: Option<usize>,
+}
+
 /// Checks whether a standalone generation's segments starting after `base.key.snap_ts` form an
 /// unbroken contiguous chain to `target_sec` with no missing segment or unbridged `Link::Gap`.
 fn standalone_gen_segments_for_base(
@@ -486,7 +509,7 @@ fn standalone_gen_segments_for_base(
     segments: &[RedoSegmentKey],
     through_marks: &[ThroughKey],
     target_sec: u64,
-) -> Result<Option<Vec<usize>>, Unrestorable> {
+) -> Result<Option<PlannedSegments>, Unrestorable> {
     let gen_id = base.key.gen_id;
     let mut gen_indices: Vec<usize> = segments
         .iter()
@@ -497,6 +520,7 @@ fn standalone_gen_segments_for_base(
     gen_indices.sort_by_key(|&i| segments.get(i).map(|s| (s.first_ts, s.last_ts)));
 
     let mut kept = Vec::new();
+    let mut witness: Option<usize> = None;
     let mut saw_past_target = false;
     let mut open_epoch = false;
     let mut max_covered_through = base.through_sec;
@@ -515,7 +539,10 @@ fn standalone_gen_segments_for_base(
             continue;
         };
         if !open_epoch && max_covered_through >= target_sec {
-            return Ok(Some(kept));
+            return Ok(Some(PlannedSegments {
+                segments: kept,
+                witness,
+            }));
         }
         // Verify unbroken predecessor linkage BEFORE allowing `min_sec > target_sec` to conclude
         // that no commit fell in the gap (`AC-T1.12.4`).
@@ -531,10 +558,11 @@ fn standalone_gen_segments_for_base(
                 from: unknown,
             });
         }
-        // If this segment begins strictly after `target_sec` (and we aren't finishing an open
-        // multi-lane epoch started in an earlier segment), every commit `<= target_sec` is already
-        // covered by `kept`.
+        // If this closed segment begins strictly after `target_sec` (and we aren't finishing an
+        // open multi-lane epoch), every commit `<= target_sec` is already covered by `kept`;
+        // record it as the witness segment so restore authenticates its sealed header.
         if !open_epoch
+            && !seg.open_epoch
             && let Some((min_sec, _)) = seg.marks
             && min_sec > target_sec
         {
@@ -547,26 +575,22 @@ fn standalone_gen_segments_for_base(
                 });
             }
             saw_past_target = true;
+            witness = Some(idx);
             break;
         }
         kept.push(idx);
         last_covered_ts = last_covered_ts.max(seg.last_ts);
-        match seg.marks {
-            None => {
-                // Partial unsealed multi-lane epoch segment: keep scanning for its closing seal.
-                open_epoch = true;
+        open_epoch = seg.open_epoch;
+        if !open_epoch {
+            max_covered_through = max_covered_through.max(seg.through);
+            for mark in through_marks
+                .iter()
+                .filter(|m| m.gen_id == gen_id && m.last_ts == seg.last_ts)
+            {
+                max_covered_through = max_covered_through.max(mark.through);
             }
-            Some((min_sec, max_sec)) => {
-                open_epoch = false;
-                max_covered_through = max_covered_through
-                    .max(seg.through)
-                    .max(min_sec.saturating_sub(1));
-                for mark in through_marks
-                    .iter()
-                    .filter(|m| m.gen_id == gen_id && m.last_ts == seg.last_ts)
-                {
-                    max_covered_through = max_covered_through.max(mark.through);
-                }
+            if let Some((min_sec, max_sec)) = seg.marks {
+                max_covered_through = max_covered_through.max(min_sec.saturating_sub(1));
                 if max_sec > target_sec {
                     saw_past_target = true;
                     break;
@@ -592,7 +616,10 @@ fn standalone_gen_segments_for_base(
     }
 
     if saw_past_target || max_covered_through >= target_sec {
-        Ok(Some(kept))
+        Ok(Some(PlannedSegments {
+            segments: kept,
+            witness,
+        }))
     } else {
         Ok(None)
     }
@@ -650,6 +677,7 @@ pub fn plan_standalone(
         return Ok(StandalonePlan {
             base,
             segments: Vec::new(),
+            witness: None,
             target_sec,
         });
     };
@@ -658,16 +686,18 @@ pub fn plan_standalone(
         return Err(Unrestorable::BeforeArchive(target_sec));
     }
 
-    // Check archive-wide whole-through second across all generations.
-    // A segment whose `min_sec > target_sec` also proves no earlier commit fell in `(prev, min_sec)`.
+    // Check archive-wide whole-through second across all generations (ignoring unsealed
+    // `open_epoch` segments until their closing seal lands).
     let mut max_through = 0u64;
     for b in bases {
         max_through = max_through.max(b.through_sec);
     }
     for s in segments {
-        max_through = max_through.max(s.through);
-        if let Some((min_sec, _)) = s.marks {
-            max_through = max_through.max(min_sec.saturating_sub(1));
+        if !s.open_epoch {
+            max_through = max_through.max(s.through);
+            if let Some((min_sec, _)) = s.marks {
+                max_through = max_through.max(min_sec.saturating_sub(1));
+            }
         }
     }
     for m in through_marks {
@@ -706,10 +736,11 @@ pub fn plan_standalone(
     let mut chain_err: Option<Unrestorable> = None;
     for base in candidates {
         match standalone_gen_segments_for_base(base, segments, through_marks, target_sec) {
-            Ok(Some(segs)) => {
+            Ok(Some(planned)) => {
                 return Ok(StandalonePlan {
                     base: base.clone(),
-                    segments: segs,
+                    segments: planned.segments,
+                    witness: planned.witness,
                     target_sec,
                 });
             }
@@ -809,15 +840,17 @@ pub fn plan_replicated(
             return Ok(ReplicatedPlan {
                 base: base.clone(),
                 segments: Vec::new(),
+                witness: None,
                 close,
                 up_to_index,
             });
         }
         match replicated_gen_segments_for_base(base, segments, through_marks, up_to_index) {
-            Ok(Some(segs)) => {
+            Ok(Some(planned)) => {
                 return Ok(ReplicatedPlan {
                     base: base.clone(),
-                    segments: segs,
+                    segments: planned.segments,
+                    witness: planned.witness,
                     close,
                     up_to_index,
                 });
@@ -850,7 +883,7 @@ fn replicated_gen_segments_for_base(
     segments: &[RedoSegmentKey],
     through_marks: &[ThroughKey],
     up_to_index: u64,
-) -> Result<Option<Vec<usize>>, Unrestorable> {
+) -> Result<Option<PlannedSegments>, Unrestorable> {
     let gen_id = base.key.gen_id;
     let mut gen_indices: Vec<usize> = segments
         .iter()
@@ -861,6 +894,7 @@ fn replicated_gen_segments_for_base(
     gen_indices.sort_by_key(|&i| segments.get(i).map(|s| (s.first_ts, s.last_ts)));
 
     let mut kept = Vec::new();
+    let mut witness: Option<usize> = None;
     let mut max_shipped_index = base.snap_raft_index.unwrap_or(0);
     let mut last_covered_ts = base.key.snap_ts;
 
@@ -878,34 +912,37 @@ fn replicated_gen_segments_for_base(
             continue;
         };
         if !open_epoch && max_shipped_index >= up_to_index {
-            return Ok(Some(kept));
+            return Ok(Some(PlannedSegments {
+                segments: kept,
+                witness,
+            }));
         }
         // Verify unbroken predecessor linkage BEFORE allowing `min_idx > up_to_index` to conclude
         // no commit fell in the gap (`AC-T1.12.4`).
         check_segment_link(gen_id, base.key.snap_ts, last_covered_ts, seg)?;
 
         if !open_epoch
+            && !seg.open_epoch
             && let Some((min_idx, _)) = seg.marks
             && min_idx > up_to_index
         {
             reached_past = true;
+            witness = Some(idx);
             break;
         }
         kept.push(idx);
         last_covered_ts = last_covered_ts.max(seg.last_ts);
-        match seg.marks {
-            None => {
-                open_epoch = true;
+        open_epoch = seg.open_epoch;
+        if !open_epoch {
+            max_shipped_index = max_shipped_index.max(seg.through);
+            for mark in through_marks
+                .iter()
+                .filter(|m| m.gen_id == gen_id && m.last_ts == seg.last_ts)
+            {
+                max_shipped_index = max_shipped_index.max(mark.through);
             }
-            Some((_, max_idx)) => {
-                open_epoch = false;
-                max_shipped_index = max_shipped_index.max(seg.through).max(max_idx);
-                for mark in through_marks
-                    .iter()
-                    .filter(|m| m.gen_id == gen_id && m.last_ts == seg.last_ts)
-                {
-                    max_shipped_index = max_shipped_index.max(mark.through);
-                }
+            if let Some((_, max_idx)) = seg.marks {
+                max_shipped_index = max_shipped_index.max(max_idx);
                 if max_idx >= up_to_index {
                     reached_past = true;
                     break;
@@ -930,7 +967,10 @@ fn replicated_gen_segments_for_base(
     }
 
     if reached_past || max_shipped_index >= up_to_index {
-        Ok(Some(kept))
+        Ok(Some(PlannedSegments {
+            segments: kept,
+            witness,
+        }))
     } else {
         Ok(None)
     }
@@ -1069,9 +1109,20 @@ pub fn expired_replicated(input: &RetentionInput<'_>, closes: &[PitrClose]) -> V
         input.chunks,
         input.through_marks,
     );
+    let min_kept_base_idx = input
+        .bases
+        .iter()
+        .filter(|b| base_kept_by_retention(b, &plan.base))
+        .map(|b| b.snap_raft_index.unwrap_or(0))
+        .min()
+        .unwrap_or(0);
     let boundary_sec = closes
         .iter()
-        .filter(|c| c.closed_sec < oldest && c.closed_sec < plan.close.closed_sec)
+        .filter(|c| {
+            c.up_to_index < min_kept_base_idx
+                && c.closed_sec < oldest
+                && c.closed_sec < plan.close.closed_sec
+        })
         .map(|c| c.closed_sec)
         .max();
     if let Some(boundary) = boundary_sec {
@@ -1084,6 +1135,14 @@ pub fn expired_replicated(input: &RetentionInput<'_>, closes: &[PitrClose]) -> V
     gone
 }
 
+fn base_kept_by_retention(candidate: &BaseSummary, keep_base: &BaseSummary) -> bool {
+    candidate.key.id == keep_base.key.id
+        || candidate.key.gen_id > keep_base.key.gen_id
+        || (candidate.key.gen_id == keep_base.key.gen_id
+            && candidate.key.snap_ts >= keep_base.key.snap_ts
+            && candidate.key.id >= keep_base.key.id)
+}
+
 fn collect_expired_keys(
     prefix: &str,
     keep_base: &BaseSummary,
@@ -1094,16 +1153,12 @@ fn collect_expired_keys(
 ) -> Vec<String> {
     let keep_gen = keep_base.key.gen_id;
     let keep_snap_ts = keep_base.key.snap_ts;
-    let keep_id = keep_base.key.id;
 
     let mut kept_base_ids: Vec<u64> = Vec::new();
     let mut gone: Vec<String> = Vec::new();
 
     for b in bases {
-        let keep = b.key.id == keep_id
-            || b.key.gen_id > keep_gen
-            || (b.key.gen_id == keep_gen && b.key.snap_ts >= keep_snap_ts && b.key.id >= keep_id);
-        if keep {
+        if base_kept_by_retention(b, keep_base) {
             kept_base_ids.push(b.key.id);
         } else {
             gone.push(b.key.key(prefix));

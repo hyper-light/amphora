@@ -6,6 +6,7 @@
 //! base export on the new generation), enforces strict monotonic immutability on replicated
 //! [`PitrClose`] markers, and advances [`RedoFloorPin`] strictly AFTER durable object puts.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -161,9 +162,12 @@ impl VersionedShipper {
         ) = match archive_latest_gen {
             None => (0, 0, 0, 0, None, None, true, 0),
             Some(arch_gen) if arch_gen == cur_gen => {
+                // Reconstruct durable shipping cursors strictly from closed (`!open_epoch`)
+                // segments so a restart after a mid-epoch crash re-ships the open epoch from the
+                // pre-epoch floor (`safe-to-rerun`, `create_idempotent` deduplicates partial ones).
                 let seg_last_ts = covered
                     .iter()
-                    .filter(|(s, _)| s.gen_id == cur_gen)
+                    .filter(|(s, _)| s.gen_id == cur_gen && !s.open_epoch)
                     .map(|(s, _)| s.last_ts)
                     .max()
                     .unwrap_or(0);
@@ -174,7 +178,9 @@ impl VersionedShipper {
                 let shipped = seg_last_ts.max(base_snap_ts);
                 let last_sec = covered
                     .iter()
-                    .filter(|(s, _)| s.gen_id == cur_gen && s.mode == ArchiveMode::Standalone)
+                    .filter(|(s, _)| {
+                        s.gen_id == cur_gen && !s.open_epoch && s.mode == ArchiveMode::Standalone
+                    })
                     .filter_map(|(s, _)| s.marks.map(|(_, hi)| hi))
                     .max()
                     .unwrap_or(0)
@@ -187,7 +193,9 @@ impl VersionedShipper {
                     );
                 let last_idx = covered
                     .iter()
-                    .filter(|(s, _)| s.gen_id == cur_gen && s.mode == ArchiveMode::Replicated)
+                    .filter(|(s, _)| {
+                        s.gen_id == cur_gen && !s.open_epoch && s.mode == ArchiveMode::Replicated
+                    })
                     .filter_map(|(s, _)| s.marks.map(|(_, hi)| hi))
                     .max()
                     .unwrap_or(0)
@@ -204,7 +212,7 @@ impl VersionedShipper {
                     .max_by_key(|(m, _)| (m.last_ts, m.through));
                 let archived_through = covered
                     .iter()
-                    .filter(|(s, _)| s.gen_id == cur_gen)
+                    .filter(|(s, _)| s.gen_id == cur_gen && !s.open_epoch)
                     .map(|(s, _)| s.through)
                     .max()
                     .unwrap_or(0)
@@ -217,7 +225,9 @@ impl VersionedShipper {
                 let redo_bytes_since_base = if has_base_on_gen {
                     covered
                         .iter()
-                        .filter(|(s, _)| s.gen_id == cur_gen && s.last_ts > base_snap_ts)
+                        .filter(|(s, _)| {
+                            s.gen_id == cur_gen && !s.open_epoch && s.last_ts > base_snap_ts
+                        })
                         .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz))
                 } else {
                     0
@@ -398,6 +408,7 @@ impl VersionedShipper {
         }
         let manifest = exported.manifest;
         self.latest_base = Some(manifest.clone());
+        let _ = self.sync_generation(storage);
         Ok(manifest)
     }
 
@@ -567,7 +578,20 @@ impl VersionedShipper {
         };
         let key = PitrCloseKey { close }.key(&self.prefix);
         let bytes = encode(&record)?;
-        create_idempotent(blobs, &key, &bytes, bytes.len(), until)?;
+        match blobs.create(&key, &bytes, until) {
+            Ok(()) => {}
+            Err(BlobRefusal::Exists(_)) => {
+                // `PitrClose` is a generation-independent Raft-log invariant (`restore.rs`
+                // validates `decoded.close == parsed.close`), so retrying an identical close
+                // after an `install_snapshot` generation swap is idempotent (`safe-to-rerun`).
+                let existing = blobs.get(&key, until)?;
+                let decoded = decode_pitr_close(&key, &existing)?;
+                if decoded.close != close {
+                    anyhow::bail!("versioned archive object {key} exists and differs");
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
 
         let same_gen = storage.storage_gen() == self.active_gen_id;
         let cur_latest_ts = storage.latest_published();
@@ -618,6 +642,8 @@ impl VersionedShipper {
             max_raft_index: Some(u64::MAX),
             through: u64::MAX,
             unknown_from: Some(u64::MAX),
+            link: Some(Link::Whole(u64::MAX)),
+            open_epoch: true,
             record_count: u64::MAX,
             records: Vec::new(),
         };
@@ -630,19 +656,25 @@ impl VersionedShipper {
             .into());
         }
 
-        // Only inspect source disk for authentic `Op::EpochSeal` records when shipping multi-lane
-        // epoch members or timestamp gaps (zero extra disk reads on serial/replicated paths).
+        // Only inspect source disk for authentic raw records and `Op::EpochSeal` frames when
+        // shipping multi-lane epoch members or timestamp gaps (zero extra disk reads on serial
+        // and replicated paths).
         let has_epoch_or_gap = records
             .iter()
             .any(|e| (e.flags & redo::FLAG_EPOCH_MEMBER) != 0)
             || has_ts_gap(self.shipped_ts, records);
-        let seal_timestamps = if has_epoch_or_gap {
-            collect_authentic_seal_timestamps(storage, self.shipped_ts, durable_cap)?
+        let disk_snapshot = if has_epoch_or_gap {
+            Some(collect_authentic_disk_records(
+                storage,
+                self.shipped_ts,
+                durable_cap,
+            )?)
         } else {
-            Vec::new()
+            None
         };
-        let seal_wire_len = if has_epoch_or_gap {
-            encode_epoch_seal_wire(u64::MAX, 0, Tally::default())?.len()
+        let seal_wire_len = if let Some(ref snap) = disk_snapshot {
+            let max_raw = snap.seals.iter().map(|s| s.raw.len()).max().unwrap_or(0);
+            max_raw.max(encode_epoch_seal_wire(u64::MAX, 0, Tally::default())?.len())
         } else {
             0
         };
@@ -658,34 +690,54 @@ impl VersionedShipper {
 
         let mut total_shipped = Shipped::default();
         let mut batch = SegmentBatch::default();
+        let mut cursor = ShipCursor {
+            link_ts: self.shipped_ts,
+            pending_link: self.pending_link,
+            pending_unknown_from: self.pending_unknown_from,
+            epoch_bytes: 0,
+            epoch_max_sec: None,
+            epoch_max_idx: None,
+        };
         let mut epoch_floor = self.shipped_ts;
         let mut epoch_tally = Tally::default();
         let mut in_epoch = false;
         let mut seal_cursor = 0usize;
+        let mut last_record_ts = self.shipped_ts;
 
         for entry in records {
-            // Emit any authentic `Op::EpochSeal` closing a preceding parallel epoch strictly before
-            // `entry.record.ts`.
-            while let Some(&seal_ts) = seal_timestamps.get(seal_cursor) {
-                if seal_ts >= entry.record.ts {
-                    break;
-                }
-                seal_cursor = seal_cursor.saturating_add(1);
-                if in_epoch {
-                    let seal_wire = encode_epoch_seal_wire(seal_ts, epoch_floor, epoch_tally)?;
+            // Emit every authentic `Op::EpochSeal` strictly before `entry.record.ts` — both when
+            // closing an active parallel epoch AND when an empty/preceding seal sits ahead of a
+            // serial commit — advancing `epoch_floor` so the following serial commit is never
+            // misclassified as an unsealed gap.
+            if let Some(ref snap) = disk_snapshot {
+                while let Some(seal) = snap.seals.get(seal_cursor) {
+                    if seal.ts >= entry.record.ts {
+                        break;
+                    }
+                    seal_cursor = seal_cursor.saturating_add(1);
+                    if seal.ts <= epoch_floor {
+                        continue;
+                    }
+                    let seal_wire = build_verified_seal_wire(
+                        seal,
+                        epoch_floor,
+                        epoch_tally,
+                        &snap.all_digests,
+                    )?;
                     self.push_record_to_batch(
                         &mut batch,
+                        &mut cursor,
                         &target,
                         &seal_wire,
                         BatchRecordMeta {
-                            ts: seal_ts,
+                            ts: seal.ts,
                             meta: None,
                             open_epoch_after: false,
                             cap: payload_cap,
                         },
                         &mut total_shipped,
                     )?;
-                    epoch_floor = seal_ts;
+                    epoch_floor = seal.ts;
                     epoch_tally = Tally::default();
                     in_epoch = false;
                 }
@@ -710,16 +762,30 @@ impl VersionedShipper {
                 }
             }
 
-            // Preserve authentic record kind: 0-op Raft metadata commits and serial commits never
-            // carry `FLAG_EPOCH_MEMBER`; parallel epoch members preserve `FLAG_EPOCH_MEMBER`.
+            // Preserve authentic record bytes verbatim when available from disk (retaining
+            // `FLAG_LZ4`, `FLAG_EPOCH_MEMBER`, and exact `record_digest_bytes` vouched for by
+            // authentic `Op::EpochSeal` records); fall back to encoding for pure serial paths.
             let is_member =
                 !entry.record.ops.is_empty() && (entry.flags & redo::FLAG_EPOCH_MEMBER) != 0;
-            let wire = if is_member {
-                redo::encode_epoch_member_with_meta(entry.record.ts, &entry.record.ops, entry.meta)
+            let encoded_fallback;
+            let wire: &[u8] = if let Some(raw) = disk_snapshot
+                .as_ref()
+                .and_then(|snap| snap.raw_records.get(&entry.record.ts))
+            {
+                raw.as_slice()
             } else {
-                redo::encode_with_meta(entry.record.ts, &entry.record.ops, entry.meta)
-            }
-            .map_err(|e| anyhow::anyhow!("encoding redo record ts={}: {e}", entry.record.ts))?;
+                encoded_fallback = if is_member {
+                    redo::encode_epoch_member_with_meta(
+                        entry.record.ts,
+                        &entry.record.ops,
+                        entry.meta,
+                    )
+                } else {
+                    redo::encode_with_meta(entry.record.ts, &entry.record.ops, entry.meta)
+                }
+                .map_err(|e| anyhow::anyhow!("encoding redo record ts={}: {e}", entry.record.ts))?;
+                encoded_fallback.as_slice()
+            };
 
             let wire_flags = wire.get(4).copied().unwrap_or(0);
             let hdr_len = redo::header_total_len(wire_flags);
@@ -750,8 +816,9 @@ impl VersionedShipper {
             };
             self.push_record_to_batch(
                 &mut batch,
+                &mut cursor,
                 &target,
-                &wire,
+                wire,
                 BatchRecordMeta {
                     ts: entry.record.ts,
                     meta: Some(entry.meta),
@@ -760,27 +827,35 @@ impl VersionedShipper {
                 },
                 &mut total_shipped,
             )?;
+            last_record_ts = entry.record.ts;
         }
 
         if in_epoch {
-            let last_member_ts = batch.last_ts;
-            let Some(&seal_ts) = seal_timestamps
+            let Some(snap) = disk_snapshot.as_ref() else {
+                anyhow::bail!(
+                    "missing authentic Op::EpochSeal covering multi-lane epoch through ts={last_record_ts}"
+                );
+            };
+            let Some(seal) = snap
+                .seals
                 .get(seal_cursor..)
                 .unwrap_or_default()
                 .iter()
-                .find(|&&ts| ts > last_member_ts)
+                .find(|s| s.ts > last_record_ts)
             else {
                 anyhow::bail!(
-                    "missing authentic Op::EpochSeal covering multi-lane epoch through ts={last_member_ts}"
+                    "missing authentic Op::EpochSeal covering multi-lane epoch through ts={last_record_ts}"
                 );
             };
-            let seal_wire = encode_epoch_seal_wire(seal_ts, epoch_floor, epoch_tally)?;
+            let seal_wire =
+                build_verified_seal_wire(seal, epoch_floor, epoch_tally, &snap.all_digests)?;
             self.push_record_to_batch(
                 &mut batch,
+                &mut cursor,
                 &target,
                 &seal_wire,
                 BatchRecordMeta {
-                    ts: seal_ts,
+                    ts: seal.ts,
                     meta: None,
                     open_epoch_after: false,
                     cap: payload_cap,
@@ -790,7 +865,7 @@ impl VersionedShipper {
         }
 
         if !batch.is_empty() {
-            self.flush_segment_batch(&mut batch, &target, &mut total_shipped)?;
+            self.flush_segment_batch(&mut batch, &mut cursor, &target, &mut total_shipped)?;
         }
 
         Ok(total_shipped)
@@ -799,6 +874,7 @@ impl VersionedShipper {
     fn push_record_to_batch(
         &mut self,
         batch: &mut SegmentBatch,
+        cursor: &mut ShipCursor,
         target: &ShipTarget<'_>,
         wire: &[u8],
         rec: BatchRecordMeta,
@@ -811,7 +887,7 @@ impl VersionedShipper {
             .into());
         }
         if !batch.is_empty() && batch.payload.len().saturating_add(wire.len()) > rec.cap {
-            self.flush_segment_batch(batch, target, total_shipped)?;
+            self.flush_segment_batch(batch, cursor, target, total_shipped)?;
         }
         let charge = self
             .memory
@@ -828,6 +904,7 @@ impl VersionedShipper {
     fn flush_segment_batch(
         &mut self,
         batch: &mut SegmentBatch,
+        cursor: &mut ShipCursor,
         target: &ShipTarget<'_>,
         total_shipped: &mut Shipped,
     ) -> anyhow::Result<()> {
@@ -840,32 +917,49 @@ impl VersionedShipper {
         let record_count = batch.record_count;
         let open_epoch = batch.open_epoch;
 
-        // Deterministic segment `through` derived strictly from batched records (never volatile
-        // wall clock) so lost-reply retries hit `BlobRefusal::Exists` idempotently (`safe-to-rerun`).
-        let (min_sec, max_sec, min_idx, max_idx, marks, through) = if open_epoch {
-            (None, None, None, None, None, self.archived_through)
+        // Preserve real per-segment marks even on `open_epoch` segments (never overload
+        // `marks = None` to signal `open_epoch`); keep `through` pinned to `self.archived_through`
+        // until the closing `Op::EpochSeal` segment lands (`safe-to-rerun`).
+        let (min_sec, max_sec, min_idx, max_idx, marks) = match self.mode {
+            ArchiveMode::Standalone => (
+                batch.min_sec,
+                batch.max_sec,
+                None,
+                None,
+                batch.min_sec.zip(batch.max_sec),
+            ),
+            ArchiveMode::Replicated => (
+                None,
+                None,
+                batch.min_idx,
+                batch.max_idx,
+                batch.min_idx.zip(batch.max_idx),
+            ),
+        };
+        if let Some(hi) = max_sec {
+            cursor.epoch_max_sec = Some(cursor.epoch_max_sec.map_or(hi, |cur| cur.max(hi)));
+        }
+        if let Some(hi) = max_idx {
+            cursor.epoch_max_idx = Some(cursor.epoch_max_idx.map_or(hi, |cur| cur.max(hi)));
+        }
+        let through = if open_epoch {
+            self.archived_through
         } else {
             match self.mode {
-                ArchiveMode::Standalone => {
-                    let marks = batch.min_sec.zip(batch.max_sec);
-                    let t = batch
-                        .max_sec
-                        .map_or(self.archived_through, |hi| hi.saturating_sub(1))
-                        .max(self.archived_through);
-                    (batch.min_sec, batch.max_sec, None, None, marks, t)
-                }
+                ArchiveMode::Standalone => cursor
+                    .epoch_max_sec
+                    .map_or(self.archived_through, |hi| hi.saturating_sub(1))
+                    .max(self.archived_through),
                 ArchiveMode::Replicated => {
-                    let marks = batch.min_idx.zip(batch.max_idx);
-                    let t = batch.max_idx.unwrap_or(0).max(self.last_raft_index);
-                    (None, None, batch.min_idx, batch.max_idx, marks, t)
+                    cursor.epoch_max_idx.unwrap_or(0).max(self.last_raft_index)
                 }
             }
         };
 
-        let unknown_from = self.pending_unknown_from;
-        // Chain every normal continuation explicitly to `self.shipped_ts` (`Link::Whole`) so
+        let unknown_from = cursor.pending_unknown_from;
+        // Chain every normal continuation explicitly to `cursor.link_ts` (`Link::Whole`) so
         // restore planners detect any missing intermediate segment fail-closed (`AC-T1.12.4`).
-        let link = self.pending_link.or(Some(Link::Whole(self.shipped_ts)));
+        let link = cursor.pending_link.or(Some(Link::Whole(cursor.link_ts)));
         let seg_key = RedoSegmentKey {
             gen_id,
             first_ts,
@@ -875,6 +969,7 @@ impl VersionedShipper {
             through,
             unknown_from,
             link,
+            open_epoch,
         }
         .key(&self.prefix);
 
@@ -900,6 +995,8 @@ impl VersionedShipper {
             max_raft_index: max_idx,
             through,
             unknown_from,
+            link,
+            open_epoch,
             record_count,
             records: payload,
         };
@@ -918,27 +1015,38 @@ impl VersionedShipper {
         )?;
         drop(sealed_charge);
 
-        // Advance durable cursor and redo floor pin ONLY AFTER durable `Blobs::create`.
-        self.shipped_ts = last_ts;
-        if let Some(hi) = max_sec {
-            self.last_commit_sec = self.last_commit_sec.max(hi);
-        }
-        if let Some(hi) = max_idx {
-            self.last_raft_index = self.last_raft_index.max(hi);
-        }
-        self.archived_through = self.archived_through.max(through);
-        self.pending_link = None;
-        self.pending_unknown_from = None;
-        self.redo_bytes_since_base = self.redo_bytes_since_base.saturating_add(sealed_len);
-        if let Some(old_through) = self.through_key.take() {
-            let _ = target.blobs.delete(&old_through, target.until);
-        }
-        if let Some(pin) = self.redo_pin.as_mut() {
-            pin.advance(last_ts.saturating_add(1));
+        cursor.link_ts = last_ts;
+        cursor.pending_link = None;
+
+        if open_epoch {
+            // Mid-epoch partial segment: keep `self.shipped_ts`, `self.redo_pin`,
+            // `self.through_key`, and persistent cursors anchored at the pre-epoch floor until
+            // the closing `Op::EpochSeal` segment succeeds durably (`safe-to-rerun`).
+            cursor.epoch_bytes = cursor.epoch_bytes.saturating_add(sealed_len);
         } else {
-            self.redo_pin = target
-                .storage
-                .pin_redo_floor_on_gen(gen_id, last_ts.saturating_add(1));
+            self.shipped_ts = last_ts;
+            if let Some(hi) = cursor.epoch_max_sec.take() {
+                self.last_commit_sec = self.last_commit_sec.max(hi);
+            }
+            if let Some(hi) = cursor.epoch_max_idx.take() {
+                self.last_raft_index = self.last_raft_index.max(hi);
+            }
+            self.archived_through = self.archived_through.max(through);
+            self.pending_link = None;
+            self.pending_unknown_from = None;
+            cursor.pending_unknown_from = None;
+            let epoch_total = std::mem::take(&mut cursor.epoch_bytes).saturating_add(sealed_len);
+            self.redo_bytes_since_base = self.redo_bytes_since_base.saturating_add(epoch_total);
+            if let Some(old_through) = self.through_key.take() {
+                let _ = target.blobs.delete(&old_through, target.until);
+            }
+            if let Some(pin) = self.redo_pin.as_mut() {
+                pin.advance(last_ts.saturating_add(1));
+            } else {
+                self.redo_pin = target
+                    .storage
+                    .pin_redo_floor_on_gen(gen_id, last_ts.saturating_add(1));
+            }
         }
 
         total_shipped.segments = total_shipped.segments.saturating_add(1);
@@ -1057,6 +1165,28 @@ impl SegmentBatch {
     }
 }
 
+struct ShipCursor {
+    link_ts: u64,
+    pending_link: Option<Link>,
+    pending_unknown_from: Option<u64>,
+    epoch_bytes: u64,
+    epoch_max_sec: Option<u64>,
+    epoch_max_idx: Option<u64>,
+}
+
+struct AuthenticSeal {
+    ts: u64,
+    from_ts: u64,
+    members: EpochMembers,
+    raw: Vec<u8>,
+}
+
+struct DiskRedoSnapshot {
+    seals: Vec<AuthenticSeal>,
+    raw_records: BTreeMap<u64, Vec<u8>>,
+    all_digests: Vec<(u64, u64)>,
+}
+
 fn has_ts_gap(prev_shipped_ts: u64, records: &[RedoRecordEntry]) -> bool {
     let mut expected_prev = prev_shipped_ts;
     for entry in records {
@@ -1068,13 +1198,18 @@ fn has_ts_gap(prev_shipped_ts: u64, records: &[RedoRecordEntry]) -> bool {
     false
 }
 
-fn collect_authentic_seal_timestamps(
+/// Scans every redo `(lane, turn)` on `storage` via `.filter` (never `skip_while`/`take_while`,
+/// since parallel stripes flush out of `ts` order within a file) to collect authentic raw
+/// `Op::EpochSeal` records and verbatim raw member bytes covering `(after_ts, through_ts]`.
+fn collect_authentic_disk_records(
     storage: &Storage,
     after_ts: u64,
     through_ts: u64,
-) -> anyhow::Result<Vec<u64>> {
+) -> anyhow::Result<DiskRedoSnapshot> {
     let disk = storage.active_disk();
-    let mut seals: Vec<u64> = Vec::new();
+    let mut seals: Vec<AuthenticSeal> = Vec::new();
+    let mut raw_records: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    let mut all_digests: Vec<(u64, u64)> = Vec::new();
     for lane in 0..disk.lanes() {
         for turn in 0..2 {
             let raw = redo::read_raw_segment(&*disk, lane, turn).map_err(|e| {
@@ -1086,26 +1221,148 @@ fn collect_authentic_seal_timestamps(
             let spans = redo::decode_spans_with_meta(&raw).map_err(|e| {
                 anyhow::anyhow!("decoding redo segment ({lane},{turn}) for epoch seals: {e}")
             })?;
-            let fresh = spans
-                .iter()
-                .skip_while(|(r, _, _, _)| r.ts <= after_ts)
-                .take_while(|(r, _, _, _)| r.ts > after_ts);
-            for (record, _, _, _) in fresh {
-                if record.ts <= through_ts
-                    && record.ops.len() == 1
-                    && matches!(
-                        record.ops.first(),
-                        Some(Op::EpochSeal { from_ts, .. }) if *from_ts < record.ts
+            let mut start = 0usize;
+            for (record, end, flags, _) in spans {
+                let rec_slice = raw.get(start..end).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "redo span {start}..{end} out of bounds for segment ({lane},{turn})"
                     )
-                {
-                    seals.push(record.ts);
+                })?;
+                start = end;
+                if record.ts > through_ts {
+                    continue;
+                }
+                let seal_op = if record.ops.len() == 1 {
+                    match record.ops.first() {
+                        Some(Op::EpochSeal { from_ts, members }) if *from_ts < record.ts => {
+                            Some((*from_ts, *members))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some((from_ts, members)) = seal_op {
+                    if (flags & redo::FLAG_EPOCH_MEMBER) == 0 && record.ts > after_ts {
+                        seals.push(AuthenticSeal {
+                            ts: record.ts,
+                            from_ts,
+                            members,
+                            raw: rec_slice.to_vec(),
+                        });
+                    }
+                } else {
+                    let hdr_len = redo::header_total_len(flags);
+                    if let Some(hdr) = rec_slice.get(..hdr_len) {
+                        all_digests.push((record.ts, redo::record_digest_bytes(hdr)));
+                    }
+                    if record.ts > after_ts {
+                        raw_records
+                            .entry(record.ts)
+                            .or_insert_with(|| rec_slice.to_vec());
+                    }
                 }
             }
         }
     }
-    seals.sort_unstable();
-    seals.dedup();
-    Ok(seals)
+    seals.sort_by_key(|s| s.ts);
+    seals.dedup_by_key(|s| s.ts);
+    all_digests.sort_unstable_by_key(|&(ts, _)| ts);
+    all_digests.dedup_by_key(|(ts, _)| *ts);
+    Ok(DiskRedoSnapshot {
+        seals,
+        raw_records,
+        all_digests,
+    })
+}
+
+fn tally_digest_range(
+    digests: &[(u64, u64)],
+    after_ts: u64,
+    through_ts: u64,
+) -> anyhow::Result<Tally> {
+    let first = digests.partition_point(|&(ts, _)| ts <= after_ts);
+    let mut got = Tally::default();
+    for &(_, digest) in digests
+        .get(first..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|&&(ts, _)| ts <= through_ts)
+    {
+        got.count = got
+            .count
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("bridge digest tally count overflows"))?;
+        got.digest ^= digest;
+    }
+    Ok(got)
+}
+
+pub(super) fn join_tally(a: Tally, b: Tally) -> Option<Tally> {
+    Some(Tally {
+        count: a.count.checked_add(b.count)?,
+        digest: a.digest ^ b.digest,
+    })
+}
+
+/// Returns the verified `Op::EpochSeal` wire bytes for `seal`: ships the raw authentic disk bytes
+/// verbatim whenever the on-disk seal is already anchored at `epoch_floor`, or cryptographically
+/// proves `bridge.join(epoch_tally) == vouched` against `all_digests` before re-anchoring a
+/// live-parity seal whose floor precedes `epoch_floor` (e.g., an uncheckpointed base export).
+fn build_verified_seal_wire(
+    seal: &AuthenticSeal,
+    epoch_floor: u64,
+    epoch_tally: Tally,
+    all_digests: &[(u64, u64)],
+) -> anyhow::Result<Vec<u8>> {
+    if seal.from_ts > epoch_floor {
+        anyhow::bail!(
+            "authentic Op::EpochSeal(from_ts={}, ts={}) leaves unverified gap after {epoch_floor}",
+            seal.from_ts,
+            seal.ts
+        );
+    }
+    if seal.members.floor == epoch_floor
+        && seal.members.split_ts <= epoch_floor
+        && seal.members.below == Tally::default()
+    {
+        if seal.members.above != epoch_tally {
+            anyhow::bail!(
+                "authentic Op::EpochSeal ts={} member tally disagrees with shipped epoch records",
+                seal.ts
+            );
+        }
+        return Ok(seal.raw.clone());
+    }
+
+    if seal.members.split_ts <= epoch_floor {
+        let bridge = tally_digest_range(all_digests, seal.members.split_ts, epoch_floor)?;
+        if join_tally(bridge, epoch_tally) != Some(seal.members.above) {
+            anyhow::bail!(
+                "authentic Op::EpochSeal ts={} above-split tally disagrees with disk records",
+                seal.ts
+            );
+        }
+    } else {
+        if seal.members.floor > epoch_floor {
+            anyhow::bail!(
+                "authentic Op::EpochSeal ts={} floor {} exceeds shipped epoch floor {epoch_floor}",
+                seal.ts,
+                seal.members.floor
+            );
+        }
+        let bridge = tally_digest_range(all_digests, seal.members.floor, epoch_floor)?;
+        let Some(want) = join_tally(seal.members.below, seal.members.above) else {
+            anyhow::bail!("authentic Op::EpochSeal ts={} tally overflows", seal.ts);
+        };
+        if join_tally(bridge, epoch_tally) != Some(want) {
+            anyhow::bail!(
+                "authentic Op::EpochSeal ts={} combined tally disagrees with disk records",
+                seal.ts
+            );
+        }
+    }
+    encode_epoch_seal_wire(seal.ts, epoch_floor, epoch_tally)
 }
 
 fn encode_epoch_seal_wire(seal_ts: u64, from_ts: u64, above: Tally) -> anyhow::Result<Vec<u8>> {

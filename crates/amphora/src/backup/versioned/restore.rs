@@ -4,10 +4,11 @@
 //!
 //! Restores strictly into `<target>.restoring-versioned`, streaming base snapshot chunks in
 //! ranged gets bounded by [`crate::memory::Budget`] (`Use::Chunks`) directly into
-//! [`SnapshotReader::install_to_disk_with_order_and_meta`], streaming shipped redo records onto
-//! `File::Redo` with a closing [`Op::EpochSeal`], running engine-native seal-aware cut recovery via
-//! [`Storage::open_recovering_through`] with [`RecoveryPaceHook`], and atomically finalizing to
-//! `<target>-versioned` with `sync_dir` only after complete verification.
+//! [`SnapshotReader::install_to_disk_with_order_and_meta`], streaming authenticated shipped redo
+//! records (including authentic [`Op::EpochSeal`] fences) verbatim onto `File::Redo`, running
+//! engine-native seal-aware cut recovery via [`Storage::open_recovering_through`] with
+//! [`RecoveryPaceHook`], verifying recovered progress against the staged cut, and atomically
+//! finalizing to `<target>-versioned` with `sync_dir` only after complete verification.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -20,9 +21,12 @@ use amphora_api::blobs::Blobs;
 use amphora_engine::CheckpointMode;
 use amphora_engine::storage::versioned::disk::{Disk as _, File, Files};
 use amphora_engine::storage::versioned::durable::{RecoveryPaceHook, SnapshotReader};
-use amphora_engine::storage::versioned::redo::{self, CommitMeta, HEAD_V2, Op, RecoveryCut, Tally};
+use amphora_engine::storage::versioned::redo::{
+    self, CommitMeta, HEAD_V2, MAX_HEAD_V2, Op, RecoveryCut, Tally,
+};
 use amphora_engine::storage::versioned::switch::{Storage, decode_order};
 use amphora_engine::storage::versioned::txn_arena::HeaderMetadata;
+use sha2::{Digest as _, Sha256};
 
 use super::super::drill::{Pace, Unpaced};
 use super::super::folder::sync_dir;
@@ -36,7 +40,7 @@ use super::plan::{
     self, BaseKey, BaseSummary, PitrCloseKey, RedoSegmentKey, ThroughKey, chunk_id, chunk_key,
     cover,
 };
-use super::ship::list_all;
+use super::ship::{join_tally, list_all};
 use super::{
     ArchiveMode, PitrClose, restoring_base_of, restoring_versioned_dir_of, versioned_dir_of,
 };
@@ -137,11 +141,15 @@ pub fn restore_versioned_within(
         }
         .into());
     }
-    if !chosen.segments.is_empty() && room.checked_div(2).unwrap_or(0) == 0 {
+    if (!chosen.segments.is_empty() || chosen.witness.is_some())
+        && room.checked_div(2).unwrap_or(0) == 0
+    {
         let first_key = chosen
             .segments
             .first()
-            .and_then(|&i| inv.covered.get(i))
+            .copied()
+            .or(chosen.witness)
+            .and_then(|i| inv.covered.get(i))
             .map_or_else(String::new, |(_, k, _)| k.clone());
         return Err(Unrestorable::SegmentPastRoom { key: first_key }.into());
     }
@@ -228,9 +236,12 @@ pub fn restore_versioned_within(
 
     let mut replayer = RedoStager::new(
         staging_disk.as_ref(),
+        req.memory,
         chosen.manifest.gen_id,
         chosen.manifest.mode,
         chosen.manifest.snap_ts,
+        chosen.manifest.snap_raft_index,
+        chosen.cut,
     );
     for (pos, &seg_idx) in chosen.segments.iter().enumerate() {
         let Some((seg_key, obj_key, obj_size)) = inv.covered.get(seg_idx) else {
@@ -257,7 +268,28 @@ pub fn restore_versioned_within(
         total_bytes = total_bytes.saturating_add(*obj_size);
         log_bytes = log_bytes.saturating_add(*obj_size);
     }
-    replayer.finish()?;
+    let staged_cut = replayer.finish()?;
+    if let Some(witness_idx) = chosen.witness {
+        let Some((seg_key, obj_key, obj_size)) = inv.covered.get(witness_idx) else {
+            anyhow::bail!("planned witness segment {witness_idx} missing from inventory");
+        };
+        pace.ready()?;
+        verify_witness_segment(
+            SegmentReadArgs {
+                blobs: req.blobs,
+                key: obj_key,
+                size: *obj_size,
+                room,
+                expected_gen: chosen.manifest.gen_id,
+                expected_mode: chosen.manifest.mode,
+                memory: req.memory,
+                until: req.until,
+            },
+            seg_key,
+        )?;
+        pace.done(None, *obj_size)?;
+        total_bytes = total_bytes.saturating_add(*obj_size);
+    }
     drop(staging_disk);
     drop(stream);
 
@@ -271,6 +303,49 @@ pub fn restore_versioned_within(
     let restored_commit_sec = recovered.latest_commit_sec();
     let restored_raft_index = recovered.latest_raft_index();
     let header = recovered.header_metadata();
+
+    // Verify recovery actually replayed the full staged cut BEFORE checkpointing or publishing
+    // (`docs/design/backup.md`: "A restore proves what it replayed", `AC-T1.12.4`).
+    if restored_ts < staged_cut.expected_ts {
+        return Err(Unrestorable::Short {
+            generation: chosen.manifest.gen_id,
+            archived: staged_cut.expected_ts,
+            replayed: restored_ts,
+        }
+        .into());
+    }
+    if restored_ts > staged_cut.expected_ts {
+        return Err(Unrestorable::Malformed {
+            key: format!("{}/v2/redo/{}", req.prefix, chosen.manifest.gen_id),
+            why: format!(
+                "recovery advanced to ts={restored_ts} past staged cut ts={}",
+                staged_cut.expected_ts
+            ),
+        }
+        .into());
+    }
+    if let RecoveryCut::RaftIndex(target_idx) = chosen.cut {
+        let got_idx = restored_raft_index.unwrap_or(0);
+        if let Some(expected_idx) = staged_cut.expected_raft_index
+            && got_idx < expected_idx
+        {
+            return Err(Unrestorable::Short {
+                generation: chosen.manifest.gen_id,
+                archived: expected_idx,
+                replayed: got_idx,
+            }
+            .into());
+        }
+        if got_idx > target_idx {
+            return Err(Unrestorable::Malformed {
+                key: format!("{}/v2/redo/{}", req.prefix, chosen.manifest.gen_id),
+                why: format!(
+                    "recovery advanced to raft_index={got_idx} past planned cut {target_idx}"
+                ),
+            }
+            .into());
+        }
+    }
 
     // Fold any kept redo records cleanly into `File::Data` so restored storage starts clean.
     recovered
@@ -420,7 +495,7 @@ pub(super) fn load_archive_inventory(
         listed_segs.push((RedoSegmentKey::parse(prefix, &key)?, key, size));
     }
     let raw_segments: Vec<RedoSegmentKey> = listed_segs.iter().map(|(s, _, _)| s.clone()).collect();
-    let mut covered: Vec<(RedoSegmentKey, String, u64)> = cover(&raw_segments)
+    let covered: Vec<(RedoSegmentKey, String, u64)> = cover(&raw_segments)
         .into_iter()
         .filter_map(|i| listed_segs.get(i).cloned())
         .collect();
@@ -442,11 +517,11 @@ pub(super) fn load_archive_inventory(
     }
     let through_keys: Vec<ThroughKey> = through_marks.iter().map(|(k, _)| *k).collect();
 
+    // Keep `covered` carrying the raw pre-`raise_through` `RedoSegmentKey` so restore authenticates
+    // `head.through == raw_seg_key.through`, while `covered_keys` incorporates authenticated
+    // `ThroughKey` watermarks for planning (`AC-T1.12.4`).
     let mut covered_keys: Vec<RedoSegmentKey> = covered.iter().map(|(k, _, _)| k.clone()).collect();
     plan::raise_through(&mut covered_keys, &through_keys);
-    for (entry, updated) in covered.iter_mut().zip(covered_keys.iter()) {
-        entry.0.through = updated.through;
-    }
 
     let mut closes = Vec::new();
     for (key, _) in list_all(blobs, &format!("{prefix}/v2/pitr/"), until)? {
@@ -489,6 +564,7 @@ pub(super) fn load_archive_inventory(
 struct ChosenPlan {
     manifest: Manifest,
     segments: Vec<usize>,
+    witness: Option<usize>,
     cut: RecoveryCut,
 }
 
@@ -510,6 +586,7 @@ fn plan_restore(inv: &ArchiveInventory, second: u64) -> anyhow::Result<ChosenPla
             Ok(ChosenPlan {
                 manifest,
                 segments: planned.segments,
+                witness: planned.witness,
                 cut: RecoveryCut::CommitSec(planned.target_sec),
             })
         }
@@ -530,6 +607,7 @@ fn plan_restore(inv: &ArchiveInventory, second: u64) -> anyhow::Result<ChosenPla
             Ok(ChosenPlan {
                 manifest,
                 segments: planned.segments,
+                witness: planned.witness,
                 cut: RecoveryCut::RaftIndex(planned.up_to_index),
             })
         }
@@ -893,20 +971,24 @@ fn read_redo_segment(
                         return Err(malformed("redo segment contains zero records".into()).into());
                     }
                     let rest_len = rest.len();
+                    head = Some(h);
+                    // Release `head_buf` / `head_charges` BEFORE streaming `tail` into `rec_buf`
+                    // so header-straddling parts never triple-charge `rest` against `Use::Chunks`.
+                    head_buf.clear();
+                    head_charges.clear();
+                    head_held = 0;
                     if rest_len > 0 {
-                        payload_seen = payload_seen.saturating_add(u64::try_from(rest_len)?);
+                        let tail_start = body.len().saturating_sub(rest_len);
+                        let tail = body.get(tail_start..).unwrap_or_default();
+                        payload_seen = payload_seen.saturating_add(u64::try_from(tail.len())?);
                         rec_buf.stream(
                             args.key,
                             args.memory,
-                            rest,
+                            tail,
                             &mut records_seen,
                             on_record,
                         )?;
                     }
-                    head = Some(h);
-                    head_buf.clear();
-                    head_charges.clear();
-                    head_held = 0;
                 }
                 Err(postcard::Error::DeserializeUnexpectedEnd) => {
                     if head_buf.is_empty() && !body.is_empty() {
@@ -1086,43 +1168,236 @@ struct SegmentValidation {
     retain_overlap_from: Option<u64>,
 }
 
+/// Expected recovered watermark proven by [`RedoStager`] up through `chosen.cut`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StagedCut {
+    expected_ts: u64,
+    expected_raft_index: Option<u64>,
+}
+
+/// Validates every key/header/record invariant of one redo segment (used for both replayed
+/// segments and past-target witness segments, `AC-T1.12.4`).
+fn validate_segment_head(
+    key: &str,
+    mode: ArchiveMode,
+    seg_key: &RedoSegmentKey,
+    head: &RedoSegmentHead,
+    seg: &SegmentValidation,
+) -> anyhow::Result<()> {
+    let bad = |why: String| Unrestorable::Malformed {
+        key: key.to_owned(),
+        why,
+    };
+    if head.record_count == 0 {
+        return Err(bad("redo segment has zero records".into()).into());
+    }
+    if head.first_ts != seg_key.first_ts || head.last_ts != seg_key.last_ts {
+        return Err(bad("redo segment header ts range disagrees with key".into()).into());
+    }
+    if head.link != seg_key.link {
+        return Err(bad("redo segment header link disagrees with key".into()).into());
+    }
+    if head.open_epoch != seg_key.open_epoch {
+        return Err(bad("redo segment header open_epoch disagrees with key".into()).into());
+    }
+    if head.through != seg_key.through {
+        return Err(bad("redo segment header through disagrees with key".into()).into());
+    }
+    if head.unknown_from != seg_key.unknown_from {
+        return Err(bad("redo segment header unknown_from disagrees with key".into()).into());
+    }
+    if seg.first_ts != Some(head.first_ts) || seg.last_ts != Some(head.last_ts) {
+        return Err(bad(format!(
+            "redo segment actual record ts range {:?}..={:?} disagrees with header {}..={}",
+            seg.first_ts, seg.last_ts, head.first_ts, head.last_ts
+        ))
+        .into());
+    }
+    match seg_key.marks {
+        None => {
+            if head.min_commit_sec.is_some()
+                || head.max_commit_sec.is_some()
+                || head.min_raft_index.is_some()
+                || head.max_raft_index.is_some()
+                || seg.min_sec.is_some()
+                || seg.max_sec.is_some()
+                || seg.min_idx.is_some()
+                || seg.max_idx.is_some()
+            {
+                return Err(bad(
+                    "redo segment key omits marks while header or records carry them".into(),
+                )
+                .into());
+            }
+        }
+        Some((k_lo, k_hi)) => match mode {
+            ArchiveMode::Standalone => {
+                if head.min_commit_sec != Some(k_lo) || head.max_commit_sec != Some(k_hi) {
+                    return Err(bad(
+                        "standalone redo segment header commit_sec range disagrees with key".into(),
+                    )
+                    .into());
+                }
+                if seg.min_sec != Some(k_lo) || seg.max_sec != Some(k_hi) {
+                    return Err(bad(
+                        "standalone redo segment record commit_sec range disagrees with header"
+                            .into(),
+                    )
+                    .into());
+                }
+            }
+            ArchiveMode::Replicated => {
+                if head.min_raft_index != Some(k_lo) || head.max_raft_index != Some(k_hi) {
+                    return Err(bad(
+                        "replicated redo segment header raft_index range disagrees with key".into(),
+                    )
+                    .into());
+                }
+                if seg.min_idx != Some(k_lo) || seg.max_idx != Some(k_hi) {
+                    return Err(bad(
+                        "replicated redo segment record raft_index range disagrees with header"
+                            .into(),
+                    )
+                    .into());
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+/// Streams and cryptographically authenticates a past-target witness segment (`min_mark > target`)
+/// without staging its records onto disk, proving its `link`, `open_epoch`, `through`,
+/// `unknown_from`, and `marks` against its SHA-256-sealed header and body (`AC-T1.12.4`).
+fn verify_witness_segment(
+    args: SegmentReadArgs<'_>,
+    seg_key: &RedoSegmentKey,
+) -> anyhow::Result<()> {
+    let key = args.key;
+    let mode = args.expected_mode;
+    let mut seg = SegmentValidation::default();
+    let head = read_redo_segment(args, &mut |rec_bytes| {
+        let decoded =
+            redo::decode_spans_with_meta(rec_bytes).map_err(|e| Unrestorable::Malformed {
+                key: key.to_owned(),
+                why: format!("invalid MAGIC_V2 witness redo record: {e}"),
+            })?;
+        let Some((record, end, flags, meta)) = decoded.first() else {
+            return Err(Unrestorable::Malformed {
+                key: key.to_owned(),
+                why: "empty witness redo record".to_owned(),
+            }
+            .into());
+        };
+        if decoded.len() != 1 || *end != rec_bytes.len() {
+            return Err(Unrestorable::Malformed {
+                key: key.to_owned(),
+                why: "trailing bytes inside witness redo record".to_owned(),
+            }
+            .into());
+        }
+        if let Some(prev) = seg.prev_ts
+            && record.ts <= prev
+        {
+            return Err(Unrestorable::Malformed {
+                key: key.to_owned(),
+                why: format!(
+                    "witness redo segment timestamps not strictly ascending: ts={} after {}",
+                    record.ts, prev
+                ),
+            }
+            .into());
+        }
+        seg.prev_ts = Some(record.ts);
+        if seg.first_ts.is_none() {
+            seg.first_ts = Some(record.ts);
+        }
+        seg.last_ts = Some(record.ts);
+        let is_seal = record
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::EpochSeal { .. }));
+        if is_seal && ((*flags & redo::FLAG_EPOCH_MEMBER) != 0 || record.ops.len() != 1) {
+            return Err(Unrestorable::Malformed {
+                key: key.to_owned(),
+                why: format!("malformed witness Op::EpochSeal at ts={}", record.ts),
+            }
+            .into());
+        }
+        if !is_seal {
+            if let Some(sec) = meta.commit_sec {
+                seg.min_sec = Some(seg.min_sec.map_or(sec, |m| m.min(sec)));
+                seg.max_sec = Some(seg.max_sec.map_or(sec, |m| m.max(sec)));
+            }
+            if let Some(idx) = meta.raft_index {
+                seg.min_idx = Some(seg.min_idx.map_or(idx, |m| m.min(idx)));
+                seg.max_idx = Some(seg.max_idx.map_or(idx, |m| m.max(idx)));
+            }
+        }
+        Ok(())
+    })?;
+    validate_segment_head(key, mode, seg_key, &head, &seg)
+}
+
 /// Validates and stages authenticated shipped redo records verbatim onto staging
 /// `File::Redo { lane: 0, turn: 0 }` WITHOUT ever synthesizing fake [`Op::EpochSeal`] records
 /// (`AC-T1.12.4`, `docs/design/backup.md`: "A restore proves what it replayed").
 ///
 /// Enforces:
 /// - strict ascending `ts` inside every segment (rejecting out-of-order and duplicate timestamps),
-/// - exact header/key/record parity (`first_ts`, `last_ts`, `record_count > 0`, `marks`),
-/// - byte-for-byte identity across overlapping retried segments (refusing conflicting payloads),
-/// - authentic contiguous serial progression or authentic archive-carried [`Op::EpochSeal`] tally
-///   proofs (refusing unsealed/torn multi-lane epochs fail-closed).
+/// - exact header/key/record parity (`first_ts`, `last_ts`, `link`, `open_epoch`, `through`,
+///   `unknown_from`, `record_count > 0`, `marks`),
+/// - cryptographic SHA-256 identity across overlapping retried segments (charged to `Use::Chunks`,
+///   zero uncharged heap allocations or extra disk reads),
+/// - unconditional engine-exact `seal_holds` verification on every [`Op::EpochSeal`],
+/// - exact staged-cut progress tracking (`StagedCut`) verified after engine recovery.
 struct RedoStager<'a> {
     disk: &'a Files,
+    memory: &'a Arc<Memory>,
     gen_id: u64,
     mode: ArchiveMode,
     snap_ts: u64,
+    cut: RecoveryCut,
+    cut_trimmed: bool,
+    last_cut_commit_ts: u64,
+    last_cut_raft_index: Option<u64>,
     last_ts: u64,
     verified_durable_ts: u64,
     pending_epoch_count: u64,
     pending_epoch_tally: Tally,
+    total_staged_tally: Tally,
     offset: u64,
-    overlap_spans: BTreeMap<u64, (u64, usize)>,
+    overlap_digests: BTreeMap<u64, ([u8; 32], Charge)>,
     seg: SegmentValidation,
 }
 
 impl<'a> RedoStager<'a> {
-    fn new(disk: &'a Files, gen_id: u64, mode: ArchiveMode, snap_ts: u64) -> Self {
+    fn new(
+        disk: &'a Files,
+        memory: &'a Arc<Memory>,
+        gen_id: u64,
+        mode: ArchiveMode,
+        snap_ts: u64,
+        snap_raft_index: Option<u64>,
+        cut: RecoveryCut,
+    ) -> Self {
         Self {
             disk,
+            memory,
             gen_id,
             mode,
             snap_ts,
+            cut,
+            cut_trimmed: false,
+            last_cut_commit_ts: snap_ts,
+            last_cut_raft_index: snap_raft_index,
             last_ts: snap_ts,
             verified_durable_ts: snap_ts,
             pending_epoch_count: 0,
             pending_epoch_tally: Tally::default(),
+            total_staged_tally: Tally::default(),
             offset: 0,
-            overlap_spans: BTreeMap::new(),
+            overlap_digests: BTreeMap::new(),
             seg: SegmentValidation::default(),
         }
     }
@@ -1132,7 +1407,7 @@ impl<'a> RedoStager<'a> {
             Some(f) => first_ts.min(f),
             None => first_ts,
         };
-        self.overlap_spans.retain(|&ts, _| ts >= keep_from);
+        self.overlap_digests.retain(|&ts, _| ts >= keep_from);
         self.seg = SegmentValidation {
             retain_overlap_from: min_future_first.filter(|&f| f <= last_ts),
             ..SegmentValidation::default()
@@ -1213,9 +1488,9 @@ impl<'a> RedoStager<'a> {
         }
 
         if record.ts <= self.last_ts {
-            // Overlapping retried segment: verify exact byte-for-byte identity against already
-            // staged record (`docs/design/backup.md`: overlapping segments must agree).
-            let Some(&(off, len)) = self.overlap_spans.get(&record.ts) else {
+            // Overlapping retried segment: verify SHA-256 identity against the staged record
+            // digest (charged to `Use::Chunks`, zero uncharged allocation or extra disk read).
+            let Some((expected_digest, _)) = self.overlap_digests.get(&record.ts) else {
                 return Err(Unrestorable::Malformed {
                     key: key.to_owned(),
                     why: format!(
@@ -1225,29 +1500,8 @@ impl<'a> RedoStager<'a> {
                 }
                 .into());
             };
-            if len != rec_bytes.len() {
-                return Err(Unrestorable::Malformed {
-                    key: key.to_owned(),
-                    why: format!(
-                        "overlapping redo segment length mismatch at ts={}: {} vs {}",
-                        record.ts,
-                        rec_bytes.len(),
-                        len
-                    ),
-                }
-                .into());
-            }
-            let mut prev_bytes = vec![0u8; len];
-            let read_n = self
-                .disk
-                .read_at(File::Redo { lane: 0, turn: 0 }, off, &mut prev_bytes)
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "reading staged redo ts={} for overlap check: {e}",
-                        record.ts
-                    )
-                })?;
-            if read_n != len || prev_bytes.as_slice() != rec_bytes {
+            let actual_digest: [u8; 32] = Sha256::digest(rec_bytes).into();
+            if &actual_digest != expected_digest {
                 return Err(Unrestorable::Malformed {
                     key: key.to_owned(),
                     why: format!(
@@ -1261,7 +1515,7 @@ impl<'a> RedoStager<'a> {
         }
 
         // Write the authenticated record bytes verbatim (preserving serial, 0-op Raft metadata,
-        // `FLAG_EPOCH_MEMBER`, and authentic `Op::EpochSeal` records faithfully).
+        // `FLAG_EPOCH_MEMBER`, `FLAG_LZ4`, and authentic `Op::EpochSeal` records faithfully).
         let hdr_len = redo::header_total_len(*flags);
         let hdr = rec_bytes
             .get(..hdr_len)
@@ -1282,10 +1536,47 @@ impl<'a> RedoStager<'a> {
                 }
                 .into());
             }
-            if members.floor.max(self.snap_ts) == self.verified_durable_ts
-                && members.split_ts <= self.verified_durable_ts
-                && members.above != self.pending_epoch_tally
-            {
+            // Unconditionally enforce exact engine `redo::seal_holds` rules against checkpoint
+            // `t = self.snap_ts` so torn/mismatched seals NEVER slip past staging into silent
+            // engine tail truncation (`AC-T1.12.4`).
+            let (floor, want) = if self.snap_ts >= members.split_ts {
+                (self.snap_ts, Some(members.above))
+            } else {
+                (
+                    members.floor.max(self.snap_ts),
+                    join_tally(members.below, members.above),
+                )
+            };
+            let Some(want) = want else {
+                return Err(Unrestorable::Malformed {
+                    key: key.to_owned(),
+                    why: format!("Op::EpochSeal ts={} member tally overflows", record.ts),
+                }
+                .into());
+            };
+            let got = if floor == self.verified_durable_ts {
+                self.pending_epoch_tally
+            } else if floor == self.snap_ts {
+                self.total_staged_tally
+            } else if floor > self.verified_durable_ts {
+                return Err(Unrestorable::Malformed {
+                    key: key.to_owned(),
+                    why: format!(
+                        "Op::EpochSeal ts={} floor {floor} exceeds verified durable ts {}",
+                        record.ts, self.verified_durable_ts
+                    ),
+                }
+                .into());
+            } else {
+                let prefix = self.tally_staged_range(key, floor, self.verified_durable_ts)?;
+                join_tally(prefix, self.pending_epoch_tally).ok_or_else(|| {
+                    Unrestorable::Malformed {
+                        key: key.to_owned(),
+                        why: format!("Op::EpochSeal ts={} staged tally overflows", record.ts),
+                    }
+                })?
+            };
+            if got != want {
                 return Err(Unrestorable::Malformed {
                     key: key.to_owned(),
                     why: format!(
@@ -1298,19 +1589,28 @@ impl<'a> RedoStager<'a> {
             self.verified_durable_ts = record.ts;
             self.pending_epoch_count = 0;
             self.pending_epoch_tally = Tally::default();
-        } else if (*flags & redo::FLAG_EPOCH_MEMBER) == 0
-            && self.pending_epoch_count == 0
-            && record.ts == self.verified_durable_ts.saturating_add(1)
-        {
-            self.verified_durable_ts = record.ts;
         } else {
-            self.pending_epoch_count = self.pending_epoch_count.saturating_add(1);
-            self.pending_epoch_tally.count = self
-                .pending_epoch_tally
+            self.total_staged_tally.count = self
+                .total_staged_tally
                 .count
                 .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("staged redo tally count overflows"))?;
-            self.pending_epoch_tally.digest ^= digest;
+                .ok_or_else(|| anyhow::anyhow!("staged redo total tally count overflows"))?;
+            self.total_staged_tally.digest ^= digest;
+            if (*flags & redo::FLAG_EPOCH_MEMBER) == 0
+                && self.pending_epoch_count == 0
+                && record.ts == self.verified_durable_ts.saturating_add(1)
+            {
+                self.verified_durable_ts = record.ts;
+            } else {
+                self.pending_epoch_count = self.pending_epoch_count.saturating_add(1);
+                self.pending_epoch_tally.count = self
+                    .pending_epoch_tally
+                    .count
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("staged redo tally count overflows"))?;
+                self.pending_epoch_tally.digest ^= digest;
+            }
+            self.record_cut_progress(key, record.ts, *meta)?;
         }
 
         let write_offset = self.offset;
@@ -1323,11 +1623,176 @@ impl<'a> RedoStager<'a> {
             .retain_overlap_from
             .is_some_and(|floor| record.ts >= floor)
         {
-            self.overlap_spans
-                .insert(record.ts, (write_offset, rec_bytes.len()));
+            let entry_bytes = u64::try_from(std::mem::size_of::<(u64, [u8; 32])>())?;
+            let charge = self.memory.take(Use::Chunks, entry_bytes).map_err(|_| {
+                anyhow::Error::from(Unrestorable::SegmentPastRoom {
+                    key: key.to_owned(),
+                })
+            })?;
+            let sha: [u8; 32] = Sha256::digest(rec_bytes).into();
+            self.overlap_digests.insert(record.ts, (sha, charge));
         }
         self.last_ts = record.ts;
         Ok(())
+    }
+
+    fn record_cut_progress(&mut self, key: &str, ts: u64, meta: CommitMeta) -> anyhow::Result<()> {
+        if self.cut_trimmed {
+            return Ok(());
+        }
+        match self.cut {
+            RecoveryCut::All => {
+                self.last_cut_commit_ts = ts;
+                if let Some(idx) = meta.raft_index {
+                    self.last_cut_raft_index = Some(idx);
+                }
+            }
+            RecoveryCut::CommitTs(cut_ts) => {
+                if ts <= cut_ts {
+                    self.last_cut_commit_ts = ts;
+                    if let Some(idx) = meta.raft_index {
+                        self.last_cut_raft_index = Some(idx);
+                    }
+                } else {
+                    self.cut_trimmed = true;
+                }
+            }
+            RecoveryCut::CommitSec(target_sec) => {
+                let Some(sec) = meta.commit_sec else {
+                    return Err(Unrestorable::Malformed {
+                        key: key.to_owned(),
+                        why: format!("redo commit ts={ts} lacks commit_sec metadata"),
+                    }
+                    .into());
+                };
+                if sec <= target_sec {
+                    self.last_cut_commit_ts = ts;
+                } else {
+                    self.cut_trimmed = true;
+                }
+            }
+            RecoveryCut::RaftIndex(target_idx) => {
+                let Some(idx) = meta.raft_index else {
+                    return Err(Unrestorable::Malformed {
+                        key: key.to_owned(),
+                        why: format!("redo commit ts={ts} lacks raft_index metadata"),
+                    }
+                    .into());
+                };
+                if idx <= target_idx {
+                    self.last_cut_commit_ts = ts;
+                    self.last_cut_raft_index = Some(idx);
+                } else {
+                    self.cut_trimmed = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes the exact non-seal `Tally` over already-staged records in `(after_ts, through_ts]`
+    /// directly from staging `File::Redo { lane: 0, turn: 0 }` using fixed stack buffers (`O(1)`
+    /// RAM, zero heap allocations).
+    fn tally_staged_range(
+        &self,
+        key: &str,
+        after_ts: u64,
+        through_ts: u64,
+    ) -> anyhow::Result<Tally> {
+        const SEAL_OP_RAW_LEN: u32 = 69;
+        const MAX_SEAL_REC_BYTES: usize = MAX_HEAD_V2 + 69;
+        let mut tally = Tally::default();
+        let mut off = 0u64;
+        let mut hdr_buf = [0u8; MAX_HEAD_V2];
+        let mut seal_buf = [0u8; MAX_SEAL_REC_BYTES];
+        while off < self.offset {
+            let rem = self.offset.saturating_sub(off);
+            let want = usize::try_from(rem).unwrap_or(MAX_HEAD_V2).min(MAX_HEAD_V2);
+            let Some(hdr_dst) = hdr_buf.get_mut(..want) else {
+                break;
+            };
+            let n = self
+                .disk
+                .read_at(File::Redo { lane: 0, turn: 0 }, off, hdr_dst)
+                .map_err(|e| anyhow::anyhow!("reading staged redo header at offset {off}: {e}"))?;
+            if n < HEAD_V2 {
+                return Err(Unrestorable::Malformed {
+                    key: key.to_owned(),
+                    why: "truncated staged redo record header".to_owned(),
+                }
+                .into());
+            }
+            let flags = hdr_buf.get(4).copied().unwrap_or(0);
+            let hdr_len = redo::header_total_len(flags);
+            if n < hdr_len {
+                return Err(Unrestorable::Malformed {
+                    key: key.to_owned(),
+                    why: "truncated staged redo extended header".to_owned(),
+                }
+                .into());
+            }
+            let op_count = hdr_buf
+                .get(5..9)
+                .and_then(|s| s.try_into().ok())
+                .map_or(0, u32::from_le_bytes);
+            let raw_len = hdr_buf
+                .get(9..13)
+                .and_then(|s| s.try_into().ok())
+                .map_or(0, u32::from_le_bytes);
+            let body_len = hdr_buf
+                .get(13..17)
+                .and_then(|s| s.try_into().ok())
+                .map_or(0, u32::from_le_bytes);
+            let ts = hdr_buf
+                .get(17..25)
+                .and_then(|s| s.try_into().ok())
+                .map_or(0, u64::from_le_bytes);
+            let total_len = hdr_len
+                .checked_add(usize::try_from(body_len)?)
+                .ok_or_else(|| Unrestorable::Malformed {
+                    key: key.to_owned(),
+                    why: "staged redo record length overflows".to_owned(),
+                })?;
+            let total_u64 = u64::try_from(total_len)?;
+
+            if ts > through_ts {
+                break;
+            }
+            if ts > after_ts {
+                let is_seal = if op_count == 1
+                    && raw_len == SEAL_OP_RAW_LEN
+                    && total_len <= MAX_SEAL_REC_BYTES
+                {
+                    if let Some(rec_dst) = seal_buf.get_mut(..total_len) {
+                        let rn = self
+                            .disk
+                            .read_at(File::Redo { lane: 0, turn: 0 }, off, rec_dst)
+                            .map_err(|e| {
+                                anyhow::anyhow!("reading staged redo seal at offset {off}: {e}")
+                            })?;
+                        rn == total_len
+                            && redo::decode_spans_with_meta(rec_dst).is_ok_and(|spans| {
+                                spans.first().is_some_and(|(r, _, _, _)| {
+                                    r.ops.iter().any(|op| matches!(op, Op::EpochSeal { .. }))
+                                })
+                            })
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !is_seal && let Some(hdr) = hdr_buf.get(..hdr_len) {
+                    tally.count = tally
+                        .count
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("staged range tally count overflows"))?;
+                    tally.digest ^= redo::record_digest_bytes(hdr);
+                }
+            }
+            off = off.saturating_add(total_u64);
+        }
+        Ok(tally)
     }
 
     fn end_segment(
@@ -1336,75 +1801,10 @@ impl<'a> RedoStager<'a> {
         seg_key: &RedoSegmentKey,
         head: &RedoSegmentHead,
     ) -> anyhow::Result<()> {
-        let bad = |why: String| Unrestorable::Malformed {
-            key: key.to_owned(),
-            why,
-        };
-        if head.record_count == 0 {
-            return Err(bad("redo segment has zero records".into()).into());
-        }
-        if head.first_ts != seg_key.first_ts || head.last_ts != seg_key.last_ts {
-            return Err(bad("redo segment header ts range disagrees with key".into()).into());
-        }
-        if self.seg.first_ts != Some(head.first_ts) || self.seg.last_ts != Some(head.last_ts) {
-            return Err(bad(format!(
-                "redo segment actual record ts range {:?}..={:?} disagrees with header {}..={}",
-                self.seg.first_ts, self.seg.last_ts, head.first_ts, head.last_ts
-            ))
-            .into());
-        }
-        match seg_key.marks {
-            None => {
-                if head.min_commit_sec.is_some()
-                    || head.max_commit_sec.is_some()
-                    || head.min_raft_index.is_some()
-                    || head.max_raft_index.is_some()
-                {
-                    return Err(bad(
-                        "partial redo segment key marks disagree with segment header".into(),
-                    )
-                    .into());
-                }
-            }
-            Some((k_lo, k_hi)) => match self.mode {
-                ArchiveMode::Standalone => {
-                    if head.min_commit_sec != Some(k_lo) || head.max_commit_sec != Some(k_hi) {
-                        return Err(bad(
-                            "standalone redo segment header commit_sec range disagrees with key"
-                                .into(),
-                        )
-                        .into());
-                    }
-                    if self.seg.min_sec != Some(k_lo) || self.seg.max_sec != Some(k_hi) {
-                        return Err(bad(
-                            "standalone redo segment record commit_sec range disagrees with header"
-                                .into(),
-                        )
-                        .into());
-                    }
-                }
-                ArchiveMode::Replicated => {
-                    if head.min_raft_index != Some(k_lo) || head.max_raft_index != Some(k_hi) {
-                        return Err(bad(
-                            "replicated redo segment header raft_index range disagrees with key"
-                                .into(),
-                        )
-                        .into());
-                    }
-                    if self.seg.min_idx != Some(k_lo) || self.seg.max_idx != Some(k_hi) {
-                        return Err(bad(
-                            "replicated redo segment record raft_index range disagrees with header"
-                                .into(),
-                        )
-                        .into());
-                    }
-                }
-            },
-        }
-        Ok(())
+        validate_segment_head(key, self.mode, seg_key, head, &self.seg)
     }
 
-    fn finish(self) -> anyhow::Result<()> {
+    fn finish(self) -> anyhow::Result<StagedCut> {
         if self.pending_epoch_count > 0 || self.verified_durable_ts < self.last_ts {
             return Err(Unrestorable::Short {
                 generation: self.gen_id,
@@ -1418,7 +1818,17 @@ impl<'a> RedoStager<'a> {
                 .sync(File::Redo { lane: 0, turn: 0 })
                 .map_err(|e| anyhow::anyhow!("syncing staged redo file: {e}"))?;
         }
-        Ok(())
+        let cut_trimmed = self.cut_trimmed
+            || matches!(self.cut, RecoveryCut::CommitTs(cut_ts) if self.verified_durable_ts > cut_ts);
+        let expected_ts = if cut_trimmed {
+            self.last_cut_commit_ts
+        } else {
+            self.verified_durable_ts
+        };
+        Ok(StagedCut {
+            expected_ts,
+            expected_raft_index: self.last_cut_raft_index,
+        })
     }
 }
 

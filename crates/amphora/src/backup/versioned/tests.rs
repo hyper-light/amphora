@@ -258,8 +258,17 @@ fn pure_keys_and_streaming_opening_verification() {
         through: 1037,
         unknown_from: Some(1035),
         link: Some(Link::Gap),
+        open_epoch: false,
     };
     assert_eq!(RedoSegmentKey::parse("db1", &sk.key("db1")).unwrap(), sk);
+    let sk_open = RedoSegmentKey {
+        open_epoch: true,
+        ..sk
+    };
+    assert_eq!(
+        RedoSegmentKey::parse("db1", &sk_open.key("db1")).unwrap(),
+        sk_open
+    );
 
     let pk = PitrCloseKey {
         close: PitrClose {
@@ -332,6 +341,7 @@ fn pure_replicated_pitr_close_rules() {
         through: 3,
         unknown_from: None,
         link: None,
+        open_epoch: false,
     };
     let closes = vec![
         PitrClose {
@@ -2444,6 +2454,8 @@ fn regression_2_segment_chain_seal_and_overlap_verification() {
         max_raft_index: None,
         through: 1000,
         unknown_from: None,
+        link: Some(Link::Whole(0)),
+        open_epoch: false,
         record_count: 2,
         records: [r1.clone(), r2_good.clone()].concat(),
     };
@@ -2459,6 +2471,8 @@ fn regression_2_segment_chain_seal_and_overlap_verification() {
         max_raft_index: None,
         through: 1001,
         unknown_from: None,
+        link: Some(Link::Whole(1)),
+        open_epoch: false,
         record_count: 2,
         records: [r2_evil, r3.clone()].concat(),
     };
@@ -2471,6 +2485,7 @@ fn regression_2_segment_chain_seal_and_overlap_verification() {
         through: 1000,
         unknown_from: None,
         link: Some(Link::Whole(0)),
+        open_epoch: false,
     }
     .key("r2");
     let key_b = RedoSegmentKey {
@@ -2482,6 +2497,7 @@ fn regression_2_segment_chain_seal_and_overlap_verification() {
         through: 1001,
         unknown_from: None,
         link: Some(Link::Whole(1)),
+        open_epoch: false,
     }
     .key("r2");
     blobs.put_raw(key_a.clone(), format::encode(&seg_a).unwrap());
@@ -3028,4 +3044,1088 @@ fn regression_9_10_11_12_13_shipping_memory_checker_and_paced_unwind() {
     let dst_105 = tmp.path().join("r910_105.db");
     restore_versioned(blobs_s.as_ref(), "r910", 105, &dst_105, deadline()).unwrap();
     assert_eq!(inspect_tree1_keys(&dst_105), vec!["k1", "k2"]);
+}
+
+/// R2 Blocker #1 (`REV-S4A-R2-V1` #1 + `REV-S4A-R2-V2` #2; `safe-to-rerun`, `AC-T1.12.4`):
+/// - Mid-epoch transient `Blobs` outage + shipper restart (`VersionedShipper::open`) keeps
+///   `shipped_ts` / `redo_pin` / `through_key` at the pre-epoch floor and ships authentic seals;
+/// - Live 4-thread SQLite out-of-order multi-stripe flushes (`FLAG_LZ4 | FLAG_EPOCH_MEMBER`) never
+///   drop `Op::EpochSeal` across `ship()` retry;
+/// - Empty/preceding `Op::EpochSeal` ahead of a serial commit advances `epoch_floor` cleanly.
+#[test]
+fn regression_r2_1_multi_lane_mid_epoch_outage_restart_out_of_order_and_empty_seal() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // A. Deterministic 2-lane split + transient Timeout on Seg 2 + fresh VersionedShipper::open.
+    {
+        let src = tmp.path().join("r2_1a.db");
+        let src_dir = versioned_dir_of(&src);
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let disk = Arc::new(Files::open(&src_dir, 2).unwrap());
+        let (now, clock) = fake_sec_clock(1035);
+        let blobs = HookBlobs::new(1150);
+
+        let mut shipper = {
+            let st0 =
+                switch::open_with_disk(src.to_str().unwrap(), false, None, Some(disk.clone()))
+                    .unwrap();
+            st0.set_commit_sec_clock(Arc::clone(&clock));
+            for i in 1..=7u64 {
+                st0.apply_resolved(
+                    &[Op::Put {
+                        tree: 1,
+                        key: format!("k{i}").into_bytes(),
+                        value: format!("v{i}").into_bytes(),
+                    }],
+                    CommitDurability::SyncInline,
+                )
+                .unwrap();
+            }
+            st0.checkpoint(CheckpointMode::Truncate {
+                upper_bound_inclusive: None,
+            })
+            .unwrap();
+            let mut sh = VersionedShipper::open(
+                VersionedShipperConfig {
+                    prefix: "r2_1a".to_owned(),
+                    mode: ArchiveMode::Standalone,
+                    dialect: Some(DialectKind::Sqlite),
+                    clock: Some(Arc::clone(&clock)),
+                    memory: crate::memory::process(),
+                },
+                &st0,
+                &blobs,
+                deadline(),
+            )
+            .unwrap();
+            sh.export_base(&st0, &blobs, 1024, deadline()).unwrap();
+            sh
+        };
+
+        let big_put = |n: u64| {
+            vec![Op::Put {
+                tree: 1,
+                key: format!("k{n}").into_bytes(),
+                value: vec![b'a' + u8::try_from(n % 20).unwrap(); 350],
+            }]
+        };
+        let m9 = redo::encode_epoch_member_with_meta(
+            9,
+            &big_put(9),
+            CommitMeta {
+                commit_sec: Some(1036),
+                raft_index: None,
+            },
+        )
+        .unwrap();
+        let m12 = redo::encode_epoch_member_with_meta(
+            12,
+            &big_put(12),
+            CommitMeta {
+                commit_sec: Some(1037),
+                raft_index: None,
+            },
+        )
+        .unwrap();
+        let m13 = redo::encode_epoch_member_with_meta(
+            13,
+            &big_put(13),
+            CommitMeta {
+                commit_sec: Some(1040),
+                raft_index: None,
+            },
+        )
+        .unwrap();
+        let seal14 = redo::encode(
+            14,
+            &[Op::EpochSeal {
+                from_ts: 7,
+                members: EpochMembers {
+                    floor: 7,
+                    split_ts: 7,
+                    below: Tally::default(),
+                    above: redo::tally([m9.as_slice(), m12.as_slice(), m13.as_slice()]).unwrap(),
+                },
+            }],
+        )
+        .unwrap();
+        disk.write_sync(
+            File::Redo { lane: 0, turn: 1 },
+            0,
+            &[m9, m13, seal14].concat(),
+        )
+        .unwrap();
+        disk.write_sync(File::Redo { lane: 1, turn: 1 }, 0, &m12)
+            .unwrap();
+        let st = switch::open_with_disk(src.to_str().unwrap(), false, None, Some(disk)).unwrap();
+
+        let creates = Arc::new(AtomicUsize::new(0));
+        let creates_c = Arc::clone(&creates);
+        blobs.set_on_create(Some(Arc::new(move |key: &str| {
+            if key.contains("/v2/redo/") && creates_c.fetch_add(1, Ordering::AcqRel) == 1 {
+                return Err(BlobRefusal::Timeout);
+            }
+            Ok(())
+        })));
+        now.store(1041, Ordering::Release);
+        assert!(shipper.ship(&st, &blobs, deadline()).is_err());
+        assert_eq!(shipper.shipped_ts(), 7);
+        blobs.set_on_create(None);
+
+        // Restarting a fresh shipper mid-epoch must ALSO resume at pre-epoch floor 7.
+        let mut restarted = VersionedShipper::open(
+            VersionedShipperConfig {
+                prefix: "r2_1a".to_owned(),
+                mode: ArchiveMode::Standalone,
+                dialect: Some(DialectKind::Sqlite),
+                clock: Some(Arc::clone(&clock)),
+                memory: crate::memory::process(),
+            },
+            &st,
+            &blobs,
+            deadline(),
+        )
+        .unwrap();
+        assert_eq!(restarted.shipped_ts(), 7);
+        restarted
+            .ship_final_through(&st, &blobs, deadline())
+            .unwrap();
+        assert_eq!(restarted.shipped_ts(), 14);
+
+        let dst_1037 = tmp.path().join("r2_1a_1037.db");
+        restore_versioned(&blobs, "r2_1a", 1037, &dst_1037, deadline()).unwrap();
+        let keys_1037 = inspect_tree1_keys(&dst_1037);
+        assert!(keys_1037.contains(&"k9".to_owned()));
+        assert!(keys_1037.contains(&"k12".to_owned()));
+        assert!(!keys_1037.contains(&"k13".to_owned()));
+
+        let dst_1040 = tmp.path().join("r2_1a_1040.db");
+        restore_versioned(&blobs, "r2_1a", 1040, &dst_1040, deadline()).unwrap();
+        assert_eq!(inspect_tree1_keys(&dst_1040).len(), 10);
+    }
+
+    // B. Live 4-thread SQLite multi-writer parallel commits + transient Timeout mid-epoch.
+    {
+        let src = tmp.path().join("r2_1b_real.db");
+        let (db, conn) =
+            open_versioned_database(&src, DialectKind::Sqlite, crate::memory::process()).unwrap();
+        let storage = conn.versioned_storage().unwrap();
+        let _ = storage.observe_causal_sec(1);
+        exec_sql(&conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, pad TEXT)").unwrap();
+        let blobs = HookBlobs::new(1024);
+        let mut shipper = VersionedShipper::open(
+            VersionedShipperConfig {
+                prefix: "r2_1b".to_owned(),
+                mode: ArchiveMode::Standalone,
+                dialect: Some(DialectKind::Sqlite),
+                clock: None,
+                memory: crate::memory::process(),
+            },
+            &storage,
+            &blobs,
+            deadline(),
+        )
+        .unwrap();
+        shipper
+            .export_base(&storage, &blobs, 900, deadline())
+            .unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for tid in 0..4u64 {
+            let b = Arc::clone(&barrier);
+            let db_ref = Arc::clone(&db);
+            handles.push(std::thread::spawn(move || {
+                let c = db_ref.connect(amphora_engine::ConnectOpts::new()).unwrap();
+                let pad = "x".repeat(350);
+                b.wait();
+                for j in 0..4u64 {
+                    let id = tid * 100 + j + 1;
+                    let sql = format!("INSERT INTO t VALUES ({id}, '{pad}')");
+                    loop {
+                        let mut st = c.prepare(&sql).unwrap();
+                        match st.run_with_row_callback(|_| Ok(())) {
+                            Ok(()) => break,
+                            Err(e)
+                                if e.to_string().contains("conflict")
+                                    || e.to_string().contains("busy")
+                                    || e.to_string().contains("locked") =>
+                            {
+                                continue;
+                            }
+                            Err(e) => panic!("unexpected SQL error: {e}"),
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let creates = Arc::new(AtomicUsize::new(0));
+        let creates_c = Arc::clone(&creates);
+        blobs.set_on_create(Some(Arc::new(move |key: &str| {
+            if key.contains("/v2/redo/") && creates_c.fetch_add(1, Ordering::AcqRel) == 1 {
+                return Err(BlobRefusal::Timeout);
+            }
+            Ok(())
+        })));
+        let _ = shipper.ship(&storage, &blobs, deadline());
+        blobs.set_on_create(None);
+        shipper
+            .ship_final_through(&storage, &blobs, deadline())
+            .unwrap();
+        let cut_sec = storage.latest_commit_sec().max(1);
+        let dst = tmp.path().join("r2_1b_restored.db");
+        restore_versioned(&blobs, "r2_1b", cut_sec, &dst, deadline()).unwrap();
+        let (_rdb, rconn) =
+            open_versioned_database(&dst, DialectKind::Sqlite, crate::memory::process()).unwrap();
+        let mut cnt = 0i64;
+        let mut st = rconn.prepare("SELECT COUNT(*) FROM t").unwrap();
+        st.run_with_row_callback(|row| {
+            if let Some(amphora_engine::Value::Numeric(amphora_engine::Numeric::Integer(n))) =
+                row.get_values().next()
+            {
+                cnt = *n;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(cnt, 16);
+    }
+
+    // C. Empty/preceding Op::EpochSeal before a serial commit.
+    {
+        let src = tmp.path().join("r2_1c.db");
+        let src_dir = versioned_dir_of(&src);
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let disk = Arc::new(Files::open(&src_dir, 2).unwrap());
+        let (now, clock) = fake_sec_clock(1035);
+        let blobs = HookBlobs::new(1024 * 1024);
+
+        let mut shipper = {
+            let st = switch::open_with_disk(src.to_str().unwrap(), false, None, Some(disk.clone()))
+                .unwrap();
+            st.set_commit_sec_clock(Arc::clone(&clock));
+            for i in 1..=7u64 {
+                st.apply_resolved(
+                    &[Op::Put {
+                        tree: 1,
+                        key: format!("k{i}").into_bytes(),
+                        value: format!("v{i}").into_bytes(),
+                    }],
+                    CommitDurability::SyncInline,
+                )
+                .unwrap();
+            }
+            st.checkpoint(CheckpointMode::Truncate {
+                upper_bound_inclusive: None,
+            })
+            .unwrap();
+            let mut sh = VersionedShipper::open(
+                VersionedShipperConfig {
+                    prefix: "r2_1c".to_owned(),
+                    mode: ArchiveMode::Standalone,
+                    dialect: Some(DialectKind::Sqlite),
+                    clock: Some(Arc::clone(&clock)),
+                    memory: crate::memory::process(),
+                },
+                &st,
+                &blobs,
+                deadline(),
+            )
+            .unwrap();
+            sh.export_base(&st, &blobs, 256 * 1024, deadline()).unwrap();
+            sh
+        };
+
+        let empty_seal8 = redo::encode(
+            8,
+            &[Op::EpochSeal {
+                from_ts: 7,
+                members: EpochMembers {
+                    floor: 7,
+                    split_ts: 7,
+                    below: Tally::default(),
+                    above: Tally::default(),
+                },
+            }],
+        )
+        .unwrap();
+        let serial9 = redo::encode_with_meta(
+            9,
+            &[Op::Put {
+                tree: 1,
+                key: b"k9_serial".to_vec(),
+                value: b"v9".to_vec(),
+            }],
+            CommitMeta {
+                commit_sec: Some(1036),
+                raft_index: None,
+            },
+        )
+        .unwrap();
+        disk.write_sync(
+            File::Redo { lane: 0, turn: 1 },
+            0,
+            &[empty_seal8, serial9].concat(),
+        )
+        .unwrap();
+        let st2 = switch::open_with_disk(src.to_str().unwrap(), false, None, Some(disk)).unwrap();
+        st2.set_commit_sec_clock(Arc::clone(&clock));
+        now.store(1037, Ordering::Release);
+        shipper
+            .ship_final_through(&st2, &blobs, deadline())
+            .unwrap();
+        let dst = tmp.path().join("r2_1c_restored.db");
+        restore_versioned(&blobs, "r2_1c", 1036, &dst, deadline()).unwrap();
+        assert!(inspect_tree1_keys(&dst).contains(&"k9_serial".to_owned()));
+    }
+}
+
+/// R2 Blocker #2 (`REV-S4A-R2-V2` #1; `AC-T1.12.4`):
+/// `RedoStager` unconditionally enforces exact engine `seal_holds` across `split_ts > verified`
+/// and `floor < verified`, refusing torn seals fail-closed with zero restored files while
+/// admitting valid split-checkpoint seals cleanly.
+#[test]
+fn regression_r2_2_redo_stager_exact_seal_holds_and_post_recovery_cut_verification() {
+    let tmp = tempfile::tempdir().unwrap();
+    let put = |n: u64| {
+        vec![Op::Put {
+            tree: 1,
+            key: format!("k{n}").into_bytes(),
+            value: format!("v{n}").into_bytes(),
+        }]
+    };
+    let m9 = redo::encode_epoch_member_with_meta(
+        9,
+        &put(9),
+        CommitMeta {
+            commit_sec: Some(1036),
+            raft_index: None,
+        },
+    )
+    .unwrap();
+    let m12 = redo::encode_epoch_member_with_meta(
+        12,
+        &put(12),
+        CommitMeta {
+            commit_sec: Some(1037),
+            raft_index: None,
+        },
+    )
+    .unwrap();
+    let m13 = redo::encode_epoch_member_with_meta(
+        13,
+        &put(13),
+        CommitMeta {
+            commit_sec: Some(1040),
+            raft_index: None,
+        },
+    )
+    .unwrap();
+
+    // A. Torn seal with `split_ts = 10 > verified_durable_ts = 7` missing m12 -> Malformed.
+    let (_now, clock) = fake_sec_clock(1035);
+    let src_a = tmp.path().join("r2_2a.db");
+    let blobs_a = HookBlobs::new(1024 * 1024);
+    let st_a = switch::open(src_a.to_str().unwrap(), false, None).unwrap();
+    st_a.set_commit_sec_clock(Arc::clone(&clock));
+    for i in 1..=7u64 {
+        st_a.apply_resolved(&put(i), CommitDurability::SyncInline)
+            .unwrap();
+    }
+    let mut sh_a = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "r2_2a".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: crate::memory::process(),
+        },
+        &st_a,
+        &blobs_a,
+        deadline(),
+    )
+    .unwrap();
+    let base_a = sh_a
+        .export_base(&st_a, &blobs_a, 256 * 1024, deadline())
+        .unwrap();
+    let seal_split = redo::encode(
+        14,
+        &[Op::EpochSeal {
+            from_ts: 7,
+            members: EpochMembers {
+                floor: 7,
+                split_ts: 10,
+                below: redo::tally([m9.as_slice()]).unwrap(),
+                above: redo::tally([m12.as_slice(), m13.as_slice()]).unwrap(),
+            },
+        }],
+    )
+    .unwrap();
+    let seg_key_a = RedoSegmentKey {
+        gen_id: base_a.gen_id,
+        first_ts: 9,
+        last_ts: 14,
+        mode: ArchiveMode::Standalone,
+        marks: Some((1036, 1040)),
+        through: 1040,
+        unknown_from: None,
+        link: Some(Link::Whole(7)),
+        open_epoch: false,
+    };
+    let seg_a = format::RedoSegment {
+        format: format::ARCHIVE_FORMAT,
+        mode: ArchiveMode::Standalone,
+        gen_id: base_a.gen_id,
+        first_ts: 9,
+        last_ts: 14,
+        min_commit_sec: Some(1036),
+        max_commit_sec: Some(1040),
+        min_raft_index: None,
+        max_raft_index: None,
+        through: 1040,
+        unknown_from: None,
+        link: Some(Link::Whole(7)),
+        open_epoch: false,
+        record_count: 3,
+        records: [m9.clone(), m13.clone(), seal_split.clone()].concat(),
+    };
+    blobs_a.put_raw(seg_key_a.key("r2_2a"), format::encode(&seg_a).unwrap());
+    let dst_a = tmp.path().join("r2_2a_dst.db");
+    let err_a = restore_versioned(&blobs_a, "r2_2a", 1040, &dst_a, deadline()).unwrap_err();
+    assert!(
+        matches!(
+            err_a.downcast_ref::<Unrestorable>(),
+            Some(Unrestorable::Malformed { .. })
+        ),
+        "expected Malformed for torn split_ts seal, got {err_a:#}"
+    );
+    assert!(!versioned_dir_of(&dst_a).exists());
+
+    // B. Torn seal with `floor = 6 < verified_durable_ts = 7` (after snap_ts = 0 + serial 1..=7).
+    let src_b = tmp.path().join("r2_2b.db");
+    let blobs_b = HookBlobs::new(1024 * 1024);
+    let st_b = switch::open(src_b.to_str().unwrap(), false, None).unwrap();
+    st_b.set_commit_sec_clock(Arc::clone(&clock));
+    let mut sh_b = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "r2_2b".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: crate::memory::process(),
+        },
+        &st_b,
+        &blobs_b,
+        deadline(),
+    )
+    .unwrap();
+    let _ = sh_b
+        .export_base(&st_b, &blobs_b, 256 * 1024, deadline())
+        .unwrap();
+    for i in 1..=7u64 {
+        st_b.apply_resolved(&put(i), CommitDurability::SyncInline)
+            .unwrap();
+    }
+    sh_b.ship(&st_b, &blobs_b, deadline()).unwrap();
+    let seal_floor = redo::encode(
+        14,
+        &[Op::EpochSeal {
+            from_ts: 7,
+            members: EpochMembers {
+                floor: 6,
+                split_ts: 7,
+                below: Tally::default(),
+                above: redo::tally([m9.as_slice(), m12.as_slice(), m13.as_slice()]).unwrap(),
+            },
+        }],
+    )
+    .unwrap();
+    let seg_b_key = seg_key_a.key("r2_2b");
+    blobs_b.put_raw(
+        seg_b_key.clone(),
+        format::encode(&format::RedoSegment {
+            records: [m9.clone(), m13.clone(), seal_floor].concat(),
+            ..seg_a.clone()
+        })
+        .unwrap(),
+    );
+    let dst_b = tmp.path().join("r2_2b_dst.db");
+    let err_b = restore_versioned(&blobs_b, "r2_2b", 1040, &dst_b, deadline()).unwrap_err();
+    assert!(
+        matches!(
+            err_b.downcast_ref::<Unrestorable>(),
+            Some(Unrestorable::Malformed { .. })
+        ),
+        "expected Malformed for torn floor<verified seal, got {err_b:#}"
+    );
+    assert!(!versioned_dir_of(&dst_b).exists());
+
+    // C. Valid split-checkpoint seal with all members [m9, m12, m13] restores cleanly.
+    blobs_b.put_raw(
+        seg_b_key,
+        format::encode(&format::RedoSegment {
+            record_count: 4,
+            records: [m9, m12, m13, seal_split].concat(),
+            ..seg_a
+        })
+        .unwrap(),
+    );
+    let dst_ok = tmp.path().join("r2_2b_ok.db");
+    let res = restore_versioned(&blobs_b, "r2_2b", 1040, &dst_ok, deadline()).unwrap();
+    assert_eq!(res.restored_ts, 14);
+    assert_eq!(inspect_tree1_keys(&dst_ok).len(), 10);
+}
+
+/// R2 Blockers #3 & #4 (`REV-S4A-R2-V1` #2, #3 + `REV-S4A-R2-V2` #3; `AC-T1.12.1`, `safe-to-rerun`):
+/// - Replicated `expire_versioned` with >= 3 `PitrClose`s anchors `boundary_sec` strictly on
+///   `up_to_index < min_kept_base_idx`, refusing expired cuts with `BeforeArchive`;
+/// - Retrying `record_pitr_close` across an `install_snapshot` generation swap succeeds idempotently.
+#[test]
+fn regression_r2_3_replicated_expiration_3_closes_and_pitr_close_retry_across_gen_swap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let put = |n: u64| {
+        vec![Op::Put {
+            tree: 1,
+            key: format!("k{n}").into_bytes(),
+            value: format!("v{n}").into_bytes(),
+        }]
+    };
+
+    // A. 3-close replicated retention across Base 2 -> expired second 100 refuses BeforeArchive(100).
+    {
+        let src = tmp.path().join("r2_3a.db");
+        let blobs = HookBlobs::new(1024 * 1024);
+        let st = switch::open(src.to_str().unwrap(), false, None).unwrap();
+        let mut sh = VersionedShipper::open(
+            VersionedShipperConfig {
+                prefix: "r2_3a".to_owned(),
+                mode: ArchiveMode::Replicated,
+                dialect: Some(DialectKind::Sqlite),
+                clock: None,
+                memory: crate::memory::process(),
+            },
+            &st,
+            &blobs,
+            deadline(),
+        )
+        .unwrap();
+        st.apply_resolved_with_raft_index(&put(1), CommitDurability::SyncInline, Some(1))
+            .unwrap();
+        sh.export_base(&st, &blobs, 256 * 1024, deadline()).unwrap();
+        sh.record_pitr_close(
+            &st,
+            PitrClose {
+                up_to_index: 1,
+                closed_sec: 100,
+                unknown_from: None,
+            },
+            &blobs,
+            deadline(),
+        )
+        .unwrap();
+        st.apply_resolved_with_raft_index(&put(2), CommitDurability::SyncInline, Some(2))
+            .unwrap();
+        sh.export_base(&st, &blobs, 256 * 1024, deadline()).unwrap();
+        sh.record_pitr_close(
+            &st,
+            PitrClose {
+                up_to_index: 2,
+                closed_sec: 105,
+                unknown_from: None,
+            },
+            &blobs,
+            deadline(),
+        )
+        .unwrap();
+        st.apply_resolved_with_raft_index(&put(3), CommitDurability::SyncInline, Some(3))
+            .unwrap();
+        sh.record_pitr_close(
+            &st,
+            PitrClose {
+                up_to_index: 3,
+                closed_sec: 110,
+                unknown_from: None,
+            },
+            &blobs,
+            deadline(),
+        )
+        .unwrap();
+
+        let _ = expire_versioned(&blobs, "r2_3a", 120, 10, deadline()).unwrap();
+        let err = restore_versioned(
+            &blobs,
+            "r2_3a",
+            100,
+            &tmp.path().join("r2_3a_100.db"),
+            deadline(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<Unrestorable>(),
+            Some(&Unrestorable::BeforeArchive(100))
+        );
+        let dst_105 = tmp.path().join("r2_3a_105.db");
+        restore_versioned(&blobs, "r2_3a", 105, &dst_105, deadline()).unwrap();
+        assert_eq!(inspect_tree1_keys(&dst_105), vec!["k1", "k2"]);
+        let dst_110 = tmp.path().join("r2_3a_110.db");
+        restore_versioned(&blobs, "r2_3a", 110, &dst_110, deadline()).unwrap();
+        assert_eq!(inspect_tree1_keys(&dst_110), vec!["k1", "k2", "k3"]);
+    }
+
+    // B. PitrClose retry after ThroughKey transient Timeout + install_snapshot gen 0 -> gen 1.
+    {
+        let src = tmp.path().join("r2_3b.db");
+        let blobs = HookBlobs::new(1024 * 1024);
+        let st = switch::open(src.to_str().unwrap(), false, None).unwrap();
+        st.apply_resolved_with_raft_index(&put(1), CommitDurability::SyncInline, Some(1))
+            .unwrap();
+        let mut snap = Vec::new();
+        let exp0 = st.export_consistent_base(&mut snap).unwrap();
+        let mut sh = VersionedShipper::open(
+            VersionedShipperConfig {
+                prefix: "r2_3b".to_owned(),
+                mode: ArchiveMode::Replicated,
+                dialect: Some(DialectKind::Sqlite),
+                clock: None,
+                memory: crate::memory::process(),
+            },
+            &st,
+            &blobs,
+            deadline(),
+        )
+        .unwrap();
+        sh.export_base(&st, &blobs, 256 * 1024, deadline()).unwrap();
+
+        let fail_through = Arc::new(AtomicBool::new(true));
+        let fail_c = Arc::clone(&fail_through);
+        blobs.set_on_create(Some(Arc::new(move |key: &str| {
+            if key.contains("/v2/through/") && fail_c.swap(false, Ordering::AcqRel) {
+                return Err(BlobRefusal::Timeout);
+            }
+            Ok(())
+        })));
+        let close = PitrClose {
+            up_to_index: 2,
+            closed_sec: 105,
+            unknown_from: None,
+        };
+        assert!(
+            sh.record_pitr_close(&st, close, &blobs, deadline())
+                .is_err()
+        );
+
+        blobs.set_on_create(None);
+        st.install_snapshot(
+            std::io::Cursor::new(snap.as_slice()),
+            Some(AppliedReadPoint {
+                applied_index: 1,
+                applied_term: 1,
+                closed_micros: 0,
+                mvcc_ts: exp0.snap_ts,
+                gen_id: 1,
+            }),
+            None,
+        )
+        .unwrap();
+        sh.record_pitr_close(&st, close, &blobs, deadline())
+            .unwrap();
+        assert_eq!(sh.last_pitr_close(), Some(close));
+    }
+}
+
+/// R2 Blockers #5 & #6 + P3 fixes (`REV-S4A-R2-V2` #4, #5 + P3 #1, #3; `AC-T1.12.4`, `CLAUDE.md §2`):
+/// - Explicit `open_epoch` preserves real marks on multi-segment parallel epochs after empty base;
+/// - Forged `Link::Whole` (standalone & replicated witnesses), stripped `unknown_from`, and
+///   inflated key `through` with 0 sealed bytes modified are refused `Unrestorable::Malformed`;
+/// - Header-straddling ranged redo restore releases `head_charges` before streaming `rest`;
+/// - `ShipInbox` bounds `sig.closes + in_flight_closes <= closes_cap` under sustained outage.
+#[test]
+fn regression_r2_4_open_epoch_marks_key_auth_witness_straddle_and_inbox_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let put = |n: u64| {
+        vec![Op::Put {
+            tree: 1,
+            key: format!("k{n}").into_bytes(),
+            value: format!("v{n}").into_bytes(),
+        }]
+    };
+
+    // A. Multi-segment parallel epoch after empty base preserves Segment 1's marks (`sec=100`).
+    {
+        let src = tmp.path().join("r2_4a.db");
+        let src_dir = versioned_dir_of(&src);
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let disk = Arc::new(Files::open(&src_dir, 2).unwrap());
+        let (now, clock) = fake_sec_clock(100);
+        let blobs = HookBlobs::new(750);
+        let mut sh = {
+            let st0 =
+                switch::open_with_disk(src.to_str().unwrap(), false, None, Some(disk.clone()))
+                    .unwrap();
+            st0.set_commit_sec_clock(Arc::clone(&clock));
+            let mut sh = VersionedShipper::open(
+                VersionedShipperConfig {
+                    prefix: "r2_4a".to_owned(),
+                    mode: ArchiveMode::Standalone,
+                    dialect: Some(DialectKind::Sqlite),
+                    clock: Some(Arc::clone(&clock)),
+                    memory: crate::memory::process(),
+                },
+                &st0,
+                &blobs,
+                deadline(),
+            )
+            .unwrap();
+            sh.export_base(&st0, &blobs, 750 - 32, deadline()).unwrap();
+            sh
+        };
+        let big_put = |n: u64| {
+            vec![Op::Put {
+                tree: 1,
+                key: format!("k{n}").into_bytes(),
+                value: vec![b'y'; 250],
+            }]
+        };
+        let m1 = redo::encode_epoch_member_with_meta(
+            1,
+            &big_put(1),
+            CommitMeta {
+                commit_sec: Some(100),
+                raft_index: None,
+            },
+        )
+        .unwrap();
+        let m3 = redo::encode_epoch_member_with_meta(
+            3,
+            &big_put(3),
+            CommitMeta {
+                commit_sec: Some(105),
+                raft_index: None,
+            },
+        )
+        .unwrap();
+        let seal4 = redo::encode(
+            4,
+            &[Op::EpochSeal {
+                from_ts: 0,
+                members: EpochMembers {
+                    floor: 0,
+                    split_ts: 0,
+                    below: Tally::default(),
+                    above: redo::tally([m1.as_slice(), m3.as_slice()]).unwrap(),
+                },
+            }],
+        )
+        .unwrap();
+        disk.write_sync(File::Redo { lane: 0, turn: 0 }, 0, &[m1, seal4].concat())
+            .unwrap();
+        disk.write_sync(File::Redo { lane: 1, turn: 0 }, 0, &m3)
+            .unwrap();
+        let st = switch::open_with_disk(src.to_str().unwrap(), false, None, Some(disk)).unwrap();
+        now.store(106, Ordering::Release);
+        sh.ship_final_through(&st, &blobs, deadline()).unwrap();
+
+        let dst = tmp.path().join("r2_4a_100.db");
+        restore_versioned(&blobs, "r2_4a", 100, &dst, deadline()).unwrap();
+        assert_eq!(inspect_tree1_keys(&dst), vec!["k1"]);
+    }
+
+    // B. Authenticated RedoSegmentKey metadata (forged Link::Whole standalone & replicated witness,
+    //    stripped unknown_from, inflated through) with 0 sealed bytes modified -> Malformed.
+    {
+        let src = tmp.path().join("r2_4b_s.db");
+        let blobs = HookBlobs::new(1024 * 1024);
+        let (now, clock) = fake_sec_clock(100);
+        let st = switch::open(src.to_str().unwrap(), false, None).unwrap();
+        st.set_commit_sec_clock(Arc::clone(&clock));
+        st.apply_resolved(&put(1), CommitDurability::SyncInline)
+            .unwrap();
+        let mut sh = VersionedShipper::open(
+            VersionedShipperConfig {
+                prefix: "r2_4b".to_owned(),
+                mode: ArchiveMode::Standalone,
+                dialect: Some(DialectKind::Sqlite),
+                clock: Some(Arc::clone(&clock)),
+                memory: crate::memory::process(),
+            },
+            &st,
+            &blobs,
+            deadline(),
+        )
+        .unwrap();
+        let base = sh.export_base(&st, &blobs, 256 * 1024, deadline()).unwrap();
+        now.store(101, Ordering::Release);
+        st.apply_resolved(&put(2), CommitDurability::SyncInline)
+            .unwrap();
+        sh.ship(&st, &blobs, deadline()).unwrap();
+        now.store(102, Ordering::Release);
+        st.apply_resolved(&put(3), CommitDurability::SyncInline)
+            .unwrap();
+        sh.ship_final_through(&st, &blobs, deadline()).unwrap();
+        let segs = blobs.keys("r2_4b/v2/redo/");
+
+        // Standalone witness forged Link::Whole
+        let blobs_w = HookBlobs::new(1024 * 1024);
+        for (k, v) in blobs.inner.objects.lock().unwrap().iter() {
+            if !k.contains("/v2/through/") {
+                blobs_w.put_raw(k.clone(), v.clone());
+            }
+        }
+        blobs_w.remove_key(&segs[0]);
+        let seg2_bytes = blobs_w
+            .inner
+            .objects
+            .lock()
+            .unwrap()
+            .remove(&segs[1])
+            .unwrap();
+        let mut p2 = RedoSegmentKey::parse("r2_4b", &segs[1]).unwrap();
+        p2.link = Some(Link::Whole(base.snap_ts));
+        blobs_w.put_raw(p2.key("r2_4b"), seg2_bytes.clone());
+        let err_w = restore_versioned(
+            &blobs_w,
+            "r2_4b",
+            101,
+            &tmp.path().join("r2_4b_w.db"),
+            deadline(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_w.downcast_ref::<Unrestorable>(),
+            Some(Unrestorable::Malformed { .. })
+        ));
+
+        // Inflated key `through`
+        let blobs_t = HookBlobs::new(1024 * 1024);
+        for (k, v) in blobs.inner.objects.lock().unwrap().iter() {
+            if !k.contains("/v2/through/") {
+                blobs_t.put_raw(k.clone(), v.clone());
+            }
+        }
+        blobs_t.remove_key(&segs[1]);
+        let mut pt = RedoSegmentKey::parse("r2_4b", &segs[1]).unwrap();
+        pt.through = 9999;
+        blobs_t.put_raw(pt.key("r2_4b"), seg2_bytes);
+        let err_t = restore_versioned(
+            &blobs_t,
+            "r2_4b",
+            5000,
+            &tmp.path().join("r2_4b_t.db"),
+            deadline(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_t.downcast_ref::<Unrestorable>(),
+            Some(Unrestorable::Malformed { .. })
+        ));
+
+        // Replicated witness forged Link::Whole
+        let src_r = tmp.path().join("r2_4b_r.db");
+        let blobs_r = HookBlobs::new(1024 * 1024);
+        let st_r = switch::open(src_r.to_str().unwrap(), false, None).unwrap();
+        let mut sh_r = VersionedShipper::open(
+            VersionedShipperConfig {
+                prefix: "r2_4br".to_owned(),
+                mode: ArchiveMode::Replicated,
+                dialect: Some(DialectKind::Sqlite),
+                clock: None,
+                memory: crate::memory::process(),
+            },
+            &st_r,
+            &blobs_r,
+            deadline(),
+        )
+        .unwrap();
+        let base_r = sh_r
+            .export_base(&st_r, &blobs_r, 256 * 1024, deadline())
+            .unwrap();
+        st_r.apply_resolved_with_raft_index(&put(1), CommitDurability::SyncInline, Some(1))
+            .unwrap();
+        sh_r.record_pitr_close(
+            &st_r,
+            PitrClose {
+                up_to_index: 1,
+                closed_sec: 100,
+                unknown_from: None,
+            },
+            &blobs_r,
+            deadline(),
+        )
+        .unwrap();
+        st_r.apply_resolved_with_raft_index(&put(2), CommitDurability::SyncInline, Some(2))
+            .unwrap();
+        sh_r.record_pitr_close(
+            &st_r,
+            PitrClose {
+                up_to_index: 2,
+                closed_sec: 101,
+                unknown_from: None,
+            },
+            &blobs_r,
+            deadline(),
+        )
+        .unwrap();
+        let rsegs = blobs_r.keys("r2_4br/v2/redo/");
+        blobs_r.remove_key(&rsegs[0]);
+        let rseg2 = blobs_r
+            .inner
+            .objects
+            .lock()
+            .unwrap()
+            .remove(&rsegs[1])
+            .unwrap();
+        let mut rp2 = RedoSegmentKey::parse("r2_4br", &rsegs[1]).unwrap();
+        rp2.link = Some(Link::Whole(base_r.snap_ts));
+        blobs_r.put_raw(rp2.key("r2_4br"), rseg2);
+        for tk in blobs_r.keys("r2_4br/v2/through/") {
+            blobs_r.remove_key(&tk);
+        }
+        let err_r = restore_versioned(
+            &blobs_r,
+            "r2_4br",
+            100,
+            &tmp.path().join("r2_4br_dst.db"),
+            deadline(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_r.downcast_ref::<Unrestorable>(),
+            Some(Unrestorable::Malformed { .. })
+        ));
+
+        // Stripped `unknown_from`
+        let src_u = tmp.path().join("r2_4b_u.db");
+        let blobs_u = HookBlobs::new(1024 * 1024);
+        let (now_u, clock_u) = fake_sec_clock(100);
+        let st_u = switch::open(src_u.to_str().unwrap(), false, None).unwrap();
+        st_u.set_commit_sec_clock(Arc::clone(&clock_u));
+        st_u.apply_resolved(&put(1), CommitDurability::SyncInline)
+            .unwrap();
+        let mut sh_u = VersionedShipper::open(
+            VersionedShipperConfig {
+                prefix: "r2_4bu".to_owned(),
+                mode: ArchiveMode::Standalone,
+                dialect: Some(DialectKind::Sqlite),
+                clock: Some(Arc::clone(&clock_u)),
+                memory: crate::memory::process(),
+            },
+            &st_u,
+            &blobs_u,
+            deadline(),
+        )
+        .unwrap();
+        sh_u.export_base(&st_u, &blobs_u, 256 * 1024, deadline())
+            .unwrap();
+        sh_u.mark_unknown_from(101);
+        now_u.store(101, Ordering::Release);
+        st_u.apply_resolved(&put(2), CommitDurability::SyncInline)
+            .unwrap();
+        sh_u.ship_final_through(&st_u, &blobs_u, deadline())
+            .unwrap();
+        let ukey = blobs_u.keys("r2_4bu/v2/redo/")[0].clone();
+        let ubytes = blobs_u.inner.objects.lock().unwrap().remove(&ukey).unwrap();
+        let mut pu = RedoSegmentKey::parse("r2_4bu", &ukey).unwrap();
+        pu.unknown_from = None;
+        blobs_u.put_raw(pu.key("r2_4bu"), ubytes);
+        let err_u = restore_versioned(
+            &blobs_u,
+            "r2_4bu",
+            101,
+            &tmp.path().join("r2_4bu_dst.db"),
+            deadline(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_u.downcast_ref::<Unrestorable>(),
+            Some(Unrestorable::Malformed { .. })
+        ));
+
+        // C. Header-straddle ranged redo restore under tight `Use::Chunks` room (`room = 82`,
+        //    `part_cap = 41`: part 1 holds 32B SHA-256 + partial RedoSegmentHead, part 2 completes
+        //    head + record payload; without releasing `head_charges` before `rec_buf.stream`,
+        //    this triple-charges `rest` and fails `SegmentPastRoom`).
+        let tight_mem = fixed_memory(82);
+        let tight_stream = tight_mem.stream(Use::Chunks);
+        let tight_room = tight_mem.stream_room(Use::Chunks).unwrap();
+        drop(tight_stream);
+        assert!(
+            tight_room > 64 && tight_room <= 96,
+            "non-vacuity: tight_room={tight_room} must straddle RedoSegmentHead across parts 1 & 2"
+        );
+        let dst_straddle = tmp.path().join("r2_4c_straddle.db");
+        restore_versioned_within(
+            RestoreRequest {
+                blobs: &blobs,
+                prefix: "r2_4b",
+                second: 102,
+                path: &dst_straddle,
+                memory: &tight_mem,
+                until: deadline(),
+            },
+            &mut super::super::drill::Unpaced,
+        )
+        .unwrap();
+        assert_eq!(inspect_tree1_keys(&dst_straddle), vec!["k1", "k2", "k3"]);
+    }
+
+    // D. P3 `ShipInbox` bounds `closes + in_flight_closes <= closes_cap` under sustained outage.
+    {
+        let src = tmp.path().join("r2_4d.db");
+        let blobs = Arc::new(HookBlobs::new(1024 * 1024));
+        let st = switch::open(src.to_str().unwrap(), false, None).unwrap();
+        let handle = VersionedShippingHandle::start(
+            Arc::clone(&st),
+            VersionedArchive {
+                blobs: Arc::clone(&blobs) as Arc<dyn Blobs>,
+                prefix: "r2_4d".to_owned(),
+                mode: ArchiveMode::Replicated,
+                dialect: Some(DialectKind::Sqlite),
+                clock: None,
+                // `memory_cap == size_of::<PitrClose>()` -> `closes_cap == 1`.
+                memory_cap: std::mem::size_of::<PitrClose>(),
+                memory: crate::memory::process(),
+                patience: Duration::from_secs(5),
+                check: CheckPolicy::Off,
+                source_digest: None,
+                source_path: None,
+            },
+            deadline(),
+        )
+        .unwrap();
+        handle
+            .shipping()
+            .wait(deadline(), |s| s.failures >= 1 || s.bases >= 1)
+            .unwrap();
+        blobs.set_on_create(Some(Arc::new(|_| {
+            Err(BlobRefusal::Unavailable("outage".to_owned()))
+        })));
+        handle
+            .record_pitr_close(PitrClose {
+                up_to_index: 1,
+                closed_sec: 100,
+                unknown_from: None,
+            })
+            .unwrap();
+        let prev_failures = handle.shipping().status().unwrap().failures;
+        handle
+            .shipping()
+            .wait(deadline(), |s| s.failures > prev_failures)
+            .unwrap();
+        // Close #1 is now in `ShipWorker::pending_closes` (`in_flight_closes == 1 == closes_cap`).
+        // Enqueuing Close #2 MUST fail closed rather than growing `pending_closes` unboundedly.
+        assert!(
+            handle
+                .record_pitr_close(PitrClose {
+                    up_to_index: 2,
+                    closed_sec: 101,
+                    unknown_from: None,
+                })
+                .is_err()
+        );
+        drop(handle);
+    }
 }

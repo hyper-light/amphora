@@ -263,7 +263,7 @@ pub(super) fn export_base_to_blobs(
         }
         .into());
     };
-    let Some((ckpt_ts, ckpt_commit_sec, _ckpt_raft_index)) = storage
+    let Some(ckpt_info) = storage
         .durable_checkpoint_info_on_gen(gen_id)
         .map_err(|e| anyhow::anyhow!("reading durable checkpoint metadata for base export: {e}"))?
     else {
@@ -273,6 +273,8 @@ pub(super) fn export_base_to_blobs(
         }
         .into());
     };
+    let ckpt_ts = ckpt_info.checkpoint_ts;
+    let ckpt_commit_sec = ckpt_info.commit_sec;
 
     let mut writer = ChunkedBlobWriter::new(
         args.prefix,
