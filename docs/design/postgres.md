@@ -1587,9 +1587,11 @@ exact same path):
      exact PG 19 error-to-`Sync` skip semantics. Under `REPEATABLE READ` / `SERIALIZABLE`, an
      unsynced prefix without a trailing `Sync` declines autocommit batching so any subsequent write
      before `Sync` shares the transaction snapshot and SSI read-set.
-   - Charges batch scratch (`SelectBatchScratch`) against the session's `Budget::lease` (zero picked
-     batch-size constants), bounding batch growth to live budget room and shrinking scratch to `0 B`
-     on idle (`release_idle_lease` / `park` / `retire`).
+   - Charges batch scratch (`SelectBatchScratch`) persistently against the session's `Budget::lease`
+     for exact allocated capacity plus `FormatSpec` heap bytes (zero picked batch-size constants),
+     charging strictly before growth and shrinking empty scratch on OOM or idle
+     (`release_idle_lease` / `park` / `retire` / explicit-transaction `Sync`) before releasing the
+     charge.
 
 2. **Complete-buffered multi-statement `TxnPlan` fusion (`portal.rs`, `execute.rs`).** When a clean
    session (`Block::None`) receives a `Paired` `BEGIN` / `START TRANSACTION`,
@@ -1597,9 +1599,13 @@ exact same path):
    waiting for a future network RTT — 100% safe for non-pipelined `pgbench` waiting per
    `ReadyForQuery` at `pgbench.c:3918`). Only when a complete `BEGIN; <Paired Select/Dml...>; COMMIT;`
    sequence is already buffered does it fuse the transaction into ONE direct engine transaction
-   (`begin_deferred_txn` -> pinned schema generation and single transaction snapshot across inner
-   zero-parse `WireTemplate` / `DirectPlan` steps without per-step `Portal` churn -> `commit_txn`)
-   with ONE durability fence at `COMMIT`:
+   (`begin_deferred_txn` -> per-step zero-parse `WireTemplate` / `DirectPlan` execution without
+   per-step `Portal` churn -> `commit_txn`) with ONE durability fence at `COMMIT`:
+   - Under `READ COMMITTED`, refreshes the statement snapshot (`take_snapshot` / `renew_snapshot`)
+     and schema generation (`schema_generation_now`) before every inner step so concurrent commits
+     and concurrent DDL (`DROP TABLE` / `ALTER TABLE`) landing before step `i` are observed and
+     revalidate cached plans identically to serial execution; snapshot and schema generation are
+     hoisted across inner steps only under `REPEATABLE READ` and `SERIALIZABLE`.
    - Preserves `CURRENT_TIMESTAMP` (`ParamBinding::CurrentTimestamp` / `CurrentTimestampLocal`),
      exact `BindComplete` / `RowDescription` / `NoData` / `DataRow` / `CommandComplete` /
      `ReadyForQuery` wire sequences, statement savepoints (`open_statement` / `close_statement`)
@@ -1614,14 +1620,16 @@ exact same path):
    without `ORDER BY`/`LIMIT`/`DISTINCT`/`GROUP BY`/`HAVING`/locking, rewriting the 1-element
    lowered predicate `IN (?1)` into `= ?1` and verifying `Statement::is_point_select_batch_eligible()`
    so non-PK / non-unique columns fail closed to `lower_without_fields`:
-   - Decodes text and binary 1D integer arrays directly into `Executor::any_keys_scratch` (falling
-     back cleanly to PG 19 `input`/`binary::receive` for multi-dimensional, quoted, or malformed
-     payloads), charges scratch capacity to `Budget::lease` (`53200` on OOM with `0` leaked bytes),
-     ignores `NULL` elements, sorts and deduplicates keys for exact PG 19 set semantics (`NULL`
-     array, `{}`, and `{NULL}` return `0` rows; duplicate keys return each matching row once), and
-     executes ONE AMAC batch via `try_stream_point_batch_fast_in_burst` (autocommit) or
-     `try_stream_point_batch_fast` (in-transaction and non-paired portals) with `0` per-bind
-     `lower()` calls.
+   - Decodes text and binary 1D integer arrays directly into `Executor::any_keys_scratch` after
+     verifying wire-length bounds (`count * 4 <= rest.len()`) before any allocation (falling back
+     cleanly with `0` bytes allocated to PG 19 `input`/`binary::receive` for truncated, malformed,
+     multi-dimensional, or quoted payloads so `08P01`/`22P03`/`22P02` match PG 19 identically),
+     charges scratch capacity persistently to `Budget::lease` (`53200` on OOM with `0` leaked or
+     uncharged bytes), enforces running row-byte budget on non-paired collection, ignores `NULL`
+     elements, sorts and deduplicates keys for exact PG 19 set semantics (`NULL` array, `{}`, and
+     `{NULL}` return `0` rows; duplicate keys return each matching row once), and executes ONE AMAC
+     batch via `try_stream_point_batch_fast_in_burst` (autocommit) or `try_stream_point_batch_fast`
+     (in-transaction and non-paired portals) with `0` per-bind `lower()` calls.
 
 **Evidence.** `tests/postgres_wire_1000x.rs`:
 `w4_b2b_pipelined_point_select_amac_batch_parity_linearizability_and_budget`,
@@ -1630,11 +1638,14 @@ exact same path):
 
 **What would falsify it.** A non-pipelined `BEGIN` stalling for a future RTT; an AMAC read batch
 reading stale data across RTTs after a concurrent commit or leaking an undurable snapshot ahead of
-its durability fence; a `WHERE pk = ANY($1)` query returning duplicate rows for `{1, 1}`, returning
-rows on `NULL`/`{}`/`{NULL}`, dropping rows on a non-PK column, or invoking `lower_without_fields`
-on warm binds; a mid-`TxnPlan` error failing to roll back earlier writes, skipping `25P02`, or
-diverging from PG 19's skip-to-`Sync` wire sequence; or any retained scratch or `Lease` bytes on
-idle or `53200` refusal.
+its durability fence; a `READ COMMITTED` `TxnPlan` missing concurrent commits or mid-transaction
+DDL before an inner step; a truncated huge-`length` binary `ANY($1)` payload allocating before
+wire-length validation or returning `53200` instead of `08P01`; a `WHERE pk = ANY($1)` query
+returning duplicate rows for `{1, 1}`, returning rows on `NULL`/`{}`/`{NULL}`, dropping rows on a
+non-PK column, or invoking `lower_without_fields` on warm binds; a mid-`TxnPlan` error failing to
+roll back earlier writes, skipping `25P02`, or diverging from PG 19's skip-to-`Sync` wire sequence;
+or any uncharged or retained scratch or `Lease` bytes on idle, explicit-txn `Sync`, or `53200`
+refusal.
 
 ## Choices for Ada
 

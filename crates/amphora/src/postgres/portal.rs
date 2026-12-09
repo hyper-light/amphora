@@ -31,8 +31,8 @@ use amphora_pg_parser::gram;
 use amphora_pg_parser::tree::{Node, NodeId, TransactionStmtKind, Tree};
 
 use super::execute::{
-    Block, ChangeSource, Executor, LeasedCharge, Ran, Stop, Undone, aborted, complete, engine,
-    refusal, unparsed,
+    Block, ChangeSource, Executor, LeasedCharge, Ran, ScratchCharge, Stop, Undone, aborted,
+    complete, engine, refusal, unparsed,
 };
 use super::extended::{FormatSpec, Object, Paired, Values, text};
 use super::session::{Flow, whole};
@@ -46,10 +46,11 @@ const INT8ARRAY_OID: u32 = 1016;
 /// `MaxArraySize` (`src/include/utils/array.h:82`, `MaxAllocSize / sizeof(Datum)`).
 const PG_MAX_ARRAY_SIZE: i32 = 0x3fff_ffff / 8;
 
-/// Value source for one target column inside an eligible homogeneous `INSERT` pipeline.
-/// Rows collected by `try_collect_any_point_values` plus any deferred refusal.
-type AnyCollectedRows = (Vec<Vec<Stored>>, Option<PgError>);
+/// Rows collected by `try_collect_any_point_values`, any deferred refusal, and the incremental
+/// session charge already covering those materialized rows.
+type AnyCollectedRows = (Vec<Vec<Stored>>, Option<PgError>, Option<LeasedCharge>);
 
+/// Value source for one target column inside an eligible homogeneous `INSERT` pipeline.
 pub(super) enum FusedCell {
     /// Zero-based index into `Prepared::params`.
     Param(usize),
@@ -409,11 +410,16 @@ pub(super) struct SelectBatchItem {
 }
 
 /// Reusable scratch owned by [`Executor`] for per-session buffered point-`SELECT` AMAC batching.
-/// Cleared on every exit via [`ClearSelectBatchOnDrop`] and shrunk to zero capacity when idle.
+///
+/// Embeds its own persistent [`ScratchCharge`] covering exact `Vec` capacity plus `FormatSpec`
+/// heap bytes at all times (`AC-MB.1.2`): capacity grows only after charging the delta, and
+/// `held` drops only after `.clear()` + `.shrink_to_fit()` reduces capacity to zero.
 #[derive(Default)]
 pub(super) struct SelectBatchScratch {
     keys: Vec<i64>,
     items: Vec<SelectBatchItem>,
+    fmt_heap_bytes: usize,
+    held: ScratchCharge,
 }
 
 impl SelectBatchScratch {
@@ -421,27 +427,11 @@ impl SelectBatchScratch {
         self.keys.is_empty() && self.items.is_empty()
     }
 
-    fn clear(&mut self) {
-        self.keys.clear();
-        self.items.clear();
+    pub(super) fn has_allocation(&self) -> bool {
+        self.exact_heap_bytes() > 0 || self.held.charged_bytes() > 0
     }
 
-    pub(super) fn shrink_to_fit(&mut self) {
-        self.keys.shrink_to_fit();
-        self.items.shrink_to_fit();
-    }
-
-    pub(super) fn clear_and_shrink(&mut self) {
-        self.clear();
-        self.shrink_to_fit();
-    }
-
-    fn held_bytes(&self) -> usize {
-        let fmt_heap = self
-            .items
-            .iter()
-            .map(|item| item.formats.heap_bytes())
-            .fold(0usize, usize::saturating_add);
+    fn exact_heap_bytes(&self) -> usize {
         self.keys
             .capacity()
             .saturating_mul(std::mem::size_of::<i64>())
@@ -450,7 +440,68 @@ impl SelectBatchScratch {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<SelectBatchItem>()),
             )
-            .saturating_add(fmt_heap)
+            .saturating_add(self.fmt_heap_bytes)
+    }
+
+    fn clear_items(&mut self) {
+        self.keys.clear();
+        self.items.clear();
+        self.fmt_heap_bytes = 0;
+        self.held.release_down_to(self.exact_heap_bytes());
+    }
+
+    pub(super) fn clear_and_shrink(&mut self) {
+        self.keys.clear();
+        self.items.clear();
+        self.fmt_heap_bytes = 0;
+        self.keys.shrink_to_fit();
+        self.items.shrink_to_fit();
+        self.held.release_down_to(self.exact_heap_bytes());
+    }
+
+    /// Charges capacity + `item.formats` heap delta BEFORE growing, never dropping prior coverage.
+    fn push_charged(
+        &mut self,
+        exec: &Executor,
+        key: i64,
+        item: SelectBatchItem,
+    ) -> Result<(), PgError> {
+        let next_keys_cap = if self.keys.len() == self.keys.capacity() {
+            self.keys.capacity().saturating_mul(2).max(4)
+        } else {
+            self.keys.capacity()
+        };
+        let next_items_cap = if self.items.len() == self.items.capacity() {
+            self.items.capacity().saturating_mul(2).max(4)
+        } else {
+            self.items.capacity()
+        };
+        let item_fmt_bytes = item.formats.heap_bytes();
+        let next_fmt_heap = self.fmt_heap_bytes.saturating_add(item_fmt_bytes);
+        let needed = next_keys_cap
+            .saturating_mul(std::mem::size_of::<i64>())
+            .saturating_add(next_items_cap.saturating_mul(std::mem::size_of::<SelectBatchItem>()))
+            .saturating_add(next_fmt_heap);
+        exec.ensure_scratch_charge(&mut self.held, needed)?;
+        if next_keys_cap > self.keys.capacity() {
+            let add = next_keys_cap.saturating_sub(self.keys.len());
+            self.keys.reserve_exact(add);
+        }
+        if next_items_cap > self.items.capacity() {
+            let add = next_items_cap.saturating_sub(self.items.len());
+            self.items.reserve_exact(add);
+        }
+        let actual = self.exact_heap_bytes().saturating_add(item_fmt_bytes);
+        if actual > self.held.charged_bytes()
+            && let Err(err) = exec.ensure_scratch_charge(&mut self.held, actual)
+        {
+            self.clear_and_shrink();
+            return Err(err);
+        }
+        self.keys.push(key);
+        self.items.push(item);
+        self.fmt_heap_bytes = next_fmt_heap;
+        Ok(())
     }
 }
 
@@ -462,6 +513,120 @@ pub(super) struct TxnStepRange {
     step_end: usize,
     describe: bool,
     has_sync: bool,
+}
+
+/// Reusable scratch owned by [`Executor`] for complete-buffered `TxnPlan` step offsets,
+/// persistently charged for its exact backing capacity (`AC-MB.1.2`).
+#[derive(Default)]
+pub(super) struct TxnPlanScratch {
+    steps: Vec<TxnStepRange>,
+    held: ScratchCharge,
+}
+
+impl TxnPlanScratch {
+    pub(super) fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+
+    pub(super) fn has_allocation(&self) -> bool {
+        self.exact_heap_bytes() > 0 || self.held.charged_bytes() > 0
+    }
+
+    fn exact_heap_bytes(&self) -> usize {
+        self.steps
+            .capacity()
+            .saturating_mul(std::mem::size_of::<TxnStepRange>())
+    }
+
+    fn clear_items(&mut self) {
+        self.steps.clear();
+    }
+
+    pub(super) fn clear_and_shrink(&mut self) {
+        self.steps.clear();
+        self.steps.shrink_to_fit();
+        self.held.release_down_to(self.exact_heap_bytes());
+    }
+
+    fn push_charged(&mut self, exec: &Executor, step: TxnStepRange) -> Result<(), PgError> {
+        if self.steps.len() == self.steps.capacity() {
+            let next_cap = self.steps.capacity().saturating_mul(2).max(4);
+            let needed = next_cap.saturating_mul(std::mem::size_of::<TxnStepRange>());
+            exec.ensure_scratch_charge(&mut self.held, needed)?;
+            let add = next_cap.saturating_sub(self.steps.len());
+            self.steps.reserve_exact(add);
+            let actual = self.exact_heap_bytes();
+            if actual > self.held.charged_bytes()
+                && let Err(err) = exec.ensure_scratch_charge(&mut self.held, actual)
+            {
+                self.clear_and_shrink();
+                return Err(err);
+            }
+        }
+        self.steps.push(step);
+        Ok(())
+    }
+}
+
+/// Reusable scratch owned by [`Executor`] for `WHERE pk = ANY($1)` deduplicated integer keys,
+/// persistently charged for its exact backing capacity (`AC-MB.1.2`).
+#[derive(Default)]
+pub(super) struct AnyKeysScratch {
+    keys: Vec<i64>,
+    held: ScratchCharge,
+}
+
+impl AnyKeysScratch {
+    pub(super) fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    pub(super) fn has_allocation(&self) -> bool {
+        self.exact_heap_bytes() > 0 || self.held.charged_bytes() > 0
+    }
+
+    fn exact_heap_bytes(&self) -> usize {
+        self.keys
+            .capacity()
+            .saturating_mul(std::mem::size_of::<i64>())
+    }
+
+    fn clear_items(&mut self) {
+        self.keys.clear();
+    }
+
+    pub(super) fn clear_and_shrink(&mut self) {
+        self.keys.clear();
+        self.keys.shrink_to_fit();
+        self.held.release_down_to(self.exact_heap_bytes());
+    }
+
+    fn push_charged_capped(
+        &mut self,
+        exec: &Executor,
+        key: i64,
+        max_cap: Option<usize>,
+    ) -> Result<(), PgError> {
+        if self.keys.len() == self.keys.capacity() {
+            let mut next_cap = self.keys.capacity().saturating_mul(2).max(4);
+            if let Some(cap_limit) = max_cap {
+                next_cap = next_cap.min(cap_limit.max(self.keys.len().saturating_add(1)));
+            }
+            let needed = next_cap.saturating_mul(std::mem::size_of::<i64>());
+            exec.ensure_scratch_charge(&mut self.held, needed)?;
+            let add = next_cap.saturating_sub(self.keys.len());
+            self.keys.reserve_exact(add);
+            let actual = self.exact_heap_bytes();
+            if actual > self.held.charged_bytes()
+                && let Err(err) = exec.ensure_scratch_charge(&mut self.held, actual)
+            {
+                self.clear_and_shrink();
+                return Err(err);
+            }
+        }
+        self.keys.push(key);
+        Ok(())
+    }
 }
 
 /// Pre-lowered point-`SELECT` template for `SELECT <cols> FROM <t> WHERE <pk> = ANY($1)`.
@@ -509,7 +674,8 @@ impl Drop for ClearScratchOnDrop {
     }
 }
 
-/// RAII guard that clears `Executor::select_batch_scratch` on every exit path.
+/// RAII guard that clears `Executor::select_batch_scratch` items on every exit path while keeping
+/// retained `Vec` capacity persistently charged until shrunk.
 struct ClearSelectBatchOnDrop {
     scratch: Rc<RefCell<SelectBatchScratch>>,
 }
@@ -525,18 +691,19 @@ impl ClearSelectBatchOnDrop {
 impl Drop for ClearSelectBatchOnDrop {
     fn drop(&mut self) {
         if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
-            scratch.clear();
+            scratch.clear_items();
         }
     }
 }
 
-/// RAII guard that clears `Executor::txn_plan_scratch` on every exit path.
+/// RAII guard that clears `Executor::txn_plan_scratch` items on every exit path while keeping
+/// retained `Vec` capacity persistently charged until shrunk.
 struct ClearTxnPlanOnDrop {
-    scratch: Rc<RefCell<Vec<TxnStepRange>>>,
+    scratch: Rc<RefCell<TxnPlanScratch>>,
 }
 
 impl ClearTxnPlanOnDrop {
-    fn new(scratch: &Rc<RefCell<Vec<TxnStepRange>>>) -> Self {
+    fn new(scratch: &Rc<RefCell<TxnPlanScratch>>) -> Self {
         Self {
             scratch: Rc::clone(scratch),
         }
@@ -546,18 +713,19 @@ impl ClearTxnPlanOnDrop {
 impl Drop for ClearTxnPlanOnDrop {
     fn drop(&mut self) {
         if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
-            scratch.clear();
+            scratch.clear_items();
         }
     }
 }
 
-/// RAII guard that clears `Executor::any_keys_scratch` on every exit path.
+/// RAII guard that clears `Executor::any_keys_scratch` items on every exit path while keeping
+/// retained `Vec` capacity persistently charged until shrunk.
 struct ClearKeysOnDrop {
-    scratch: Rc<RefCell<Vec<i64>>>,
+    scratch: Rc<RefCell<AnyKeysScratch>>,
 }
 
 impl ClearKeysOnDrop {
-    fn new(scratch: &Rc<RefCell<Vec<i64>>>) -> Self {
+    fn new(scratch: &Rc<RefCell<AnyKeysScratch>>) -> Self {
         Self {
             scratch: Rc::clone(scratch),
         }
@@ -567,7 +735,7 @@ impl ClearKeysOnDrop {
 impl Drop for ClearKeysOnDrop {
     fn drop(&mut self) {
         if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
-            scratch.clear();
+            scratch.clear_items();
         }
     }
 }
@@ -3842,6 +4010,7 @@ impl Executor {
         params: &[Option<Value>],
     ) -> Result<Portal, PgError> {
         let mut held = 0usize;
+        let mut pre_charged: Option<LeasedCharge> = None;
         let mut analyzed = None;
         let run = match (prepared.what, prepared.statement) {
             (What::Empty, _) | (_, None) => Run::Empty,
@@ -3870,13 +4039,10 @@ impl Executor {
                 if let Some(any) = any_point
                     .as_ref()
                     .filter(|a| a.eligible.get() != Some(false))
-                    && let Some((rows, refused)) =
+                    && let Some((rows, refused, rows_charge)) =
                         self.try_collect_any_point_values(prepared, any, &meta, params)?
                 {
-                    held = rows
-                        .iter()
-                        .map(|row| stored_row_bytes(row))
-                        .fold(0, usize::saturating_add);
+                    pre_charged = rows_charge;
                     Run::Rows {
                         rows: rows.into_iter(),
                         refused,
@@ -3957,14 +4123,15 @@ impl Executor {
             meta.as_deref().map_or(0, WireResultMeta::held_bytes),
             held,
         ];
+        let mut portal_held: Vec<LeasedCharge> = pre_charged.into_iter().collect();
+        if let Some(charge) = self.lease_charge(held.into_iter().fold(0, usize::saturating_add))? {
+            portal_held.push(charge);
+        }
         Ok(Portal {
             meta,
             formats: FormatSpec::default(),
             run,
-            _held: self
-                .lease_charge(held.into_iter().fold(0, usize::saturating_add))?
-                .into_iter()
-                .collect(),
+            _held: portal_held,
         })
     }
 
@@ -4246,60 +4413,22 @@ impl Executor {
         })
     }
 
-    /// Grows `keys` with exponential doubling while charging its allocated capacity to `Lease`
-    /// (`AC-MB.1.2`), refusing `53200` deterministically before allocating past the budget.
-    fn push_key_charged(
-        &self,
-        keys: &mut Vec<i64>,
-        charge: &mut Option<LeasedCharge>,
-        key: i64,
-    ) -> Result<(), PgError> {
-        if keys.len() == keys.capacity() {
-            let next_cap = keys.capacity().saturating_mul(2).max(1);
-            let next_bytes = next_cap.saturating_mul(std::mem::size_of::<i64>());
-            drop(charge.take());
-            *charge = self.lease_charge(next_bytes)?;
-            let add = next_cap.saturating_sub(keys.len());
-            keys.reserve_exact(add);
-        }
-        keys.push(key);
-        Ok(())
-    }
-
-    /// Reserves `exact_len` slots in `keys` after charging its byte footprint to `Lease`.
-    fn reserve_keys_charged(
-        &self,
-        keys: &mut Vec<i64>,
-        charge: &mut Option<LeasedCharge>,
-        exact_len: usize,
-    ) -> Result<(), PgError> {
-        if exact_len > keys.capacity() {
-            let next_bytes = exact_len.saturating_mul(std::mem::size_of::<i64>());
-            drop(charge.take());
-            *charge = self.lease_charge(next_bytes)?;
-            let add = exact_len.saturating_sub(keys.len());
-            keys.reserve_exact(add);
-        }
-        Ok(())
-    }
-
     /// Decodes a single `int4[]` or `int8[]` Bind parameter into sorted, deduplicated `i64` keys
     /// inside `self.any_keys_scratch` (zero `lower()`, fast 1D text/binary paths with full PG 19
-    /// fallback for multi-dim, quoted, or malformed payloads).
+    /// fallback for multi-dim, quoted, truncated, or malformed payloads).
     fn decode_int_array_wire_into_scratch(
         &self,
         any: &AnyPointPlan,
         param_formats: &FormatSpec,
         values_after_header: Values<'_>,
-    ) -> Result<(FormatSpec, Option<LeasedCharge>), PgError> {
+    ) -> Result<FormatSpec, PgError> {
         let mut keys = self.any_keys_scratch.try_borrow_mut().map_err(|_| {
             PgError::error(
                 SqlState::INTERNAL_ERROR,
                 "array key scratch buffer already borrowed",
             )
         })?;
-        keys.clear();
-        let mut charge: Option<LeasedCharge> = None;
+        keys.clear_items();
 
         let mut fast_vals = values_after_header;
         let fmt = param_formats.of(0);
@@ -4347,7 +4476,12 @@ impl Executor {
                                     _ => None,
                                 };
                                 match parsed {
-                                    Some(k) => self.push_key_charged(&mut keys, &mut charge, k)?,
+                                    Some(k) => {
+                                        if let Err(err) = keys.push_charged_capped(self, k, None) {
+                                            keys.clear_and_shrink();
+                                            return Err(err);
+                                        }
+                                    }
                                     None => {
                                         ok = false;
                                         break;
@@ -4357,8 +4491,7 @@ impl Executor {
                             if ok {
                                 fast_done = true;
                             } else {
-                                keys.clear();
-                                drop(charge.take());
+                                keys.clear_and_shrink();
                             }
                         }
                     }
@@ -4379,8 +4512,10 @@ impl Executor {
                         && (0..=PG_MAX_ARRAY_SIZE).contains(&length)
                         && lower.checked_add(length).is_some()
                         && let Ok(count) = usize::try_from(length)
+                        && count
+                            .checked_mul(4)
+                            .is_some_and(|min_bytes| min_bytes <= rest.len())
                     {
-                        self.reserve_keys_charged(&mut keys, &mut charge, count)?;
                         let expected_elem_len = if any.elem_oid == type_oid::INT4 { 4 } else { 8 };
                         let mut ok = true;
                         for _ in 0..count {
@@ -4410,7 +4545,13 @@ impl Executor {
                                 <[u8; 8]>::try_from(elem_bytes).ok().map(i64::from_be_bytes)
                             };
                             match val {
-                                Some(k) => keys.push(k),
+                                Some(k) => {
+                                    if let Err(err) = keys.push_charged_capped(self, k, Some(count))
+                                    {
+                                        keys.clear_and_shrink();
+                                        return Err(err);
+                                    }
+                                }
                                 None => {
                                     ok = false;
                                     break;
@@ -4421,8 +4562,7 @@ impl Executor {
                         if ok && rest.is_empty() {
                             fast_done = true;
                         } else {
-                            keys.clear();
-                            drop(charge.take());
+                            keys.clear_and_shrink();
                         }
                     }
                 }
@@ -4443,26 +4583,31 @@ impl Executor {
             let fmts = fallback_vals.formats()?;
             fallback_vals.end()?;
             if let Some(Value::Array(arr)) = value {
-                self.reserve_keys_charged(&mut keys, &mut charge, arr.elements.len())?;
+                let max_cap = arr.elements.len();
                 for elem in arr.elements.into_iter().flatten() {
-                    match elem {
-                        Value::Int4(v) => keys.push(i64::from(v)),
-                        Value::Int8(v) => keys.push(v),
+                    let k = match elem {
+                        Value::Int4(v) => i64::from(v),
+                        Value::Int8(v) => v,
                         _ => {
+                            keys.clear_and_shrink();
                             return Err(PgError::error(
                                 SqlState::INTERNAL_ERROR,
                                 "unexpected array element type in ANY($1) batch",
                             ));
                         }
+                    };
+                    if let Err(err) = keys.push_charged_capped(self, k, Some(max_cap)) {
+                        keys.clear_and_shrink();
+                        return Err(err);
                     }
                 }
             }
             fmts
         };
 
-        keys.sort_unstable();
-        keys.dedup();
-        Ok((result_formats, charge))
+        keys.keys.sort_unstable();
+        keys.keys.dedup();
+        Ok(result_formats)
     }
 
     /// Streams rows returned by a `Statement::try_stream_point_batch_fast[_in_burst]` AMAC batch
@@ -4629,7 +4774,7 @@ impl Executor {
             return Ok(false);
         }
 
-        let (formats, _keys_charge) =
+        let formats =
             match self.decode_int_array_wire_into_scratch(ctx.any, ctx.param_formats, ctx.values) {
                 Ok(decoded) => decoded,
                 Err(err) => {
@@ -4680,15 +4825,15 @@ impl Executor {
                     "array key scratch buffer already borrowed",
                 )
             })?;
-            keys_len = keys.len();
-            if keys.is_empty() {
+            keys_len = keys.keys.len();
+            if keys.keys.is_empty() {
                 if self.conn()?.is_interrupted() {
                     Err(engine(LimboError::Interrupt))
                 } else {
                     Ok(Some(0usize))
                 }
             } else {
-                self.stream_any_batch_rows(&mut statement, &keys, columns, &formats, out)
+                self.stream_any_batch_rows(&mut statement, &keys.keys, columns, &formats, out)
             }
         };
 
@@ -4772,7 +4917,6 @@ impl Executor {
         }
 
         let _clear_keys = ClearKeysOnDrop::new(&self.any_keys_scratch);
-        let mut keys_charge: Option<LeasedCharge> = None;
         let keys_len = {
             let mut keys = self.any_keys_scratch.try_borrow_mut().map_err(|_| {
                 PgError::error(
@@ -4780,45 +4924,52 @@ impl Executor {
                     "array key scratch buffer already borrowed",
                 )
             })?;
-            keys.clear();
+            keys.clear_items();
             if let Some(Some(Value::Array(arr))) = params.first() {
-                if let Err(err) =
-                    self.reserve_keys_charged(&mut keys, &mut keys_charge, arr.elements.len())
-                {
-                    keep.give_back_template(statement);
-                    return Err(err);
-                }
+                let max_cap = arr.elements.len();
                 for elem in arr.elements.iter().flatten() {
-                    match elem {
-                        Value::Int4(v) => keys.push(i64::from(*v)),
-                        Value::Int8(v) => keys.push(*v),
+                    let k = match elem {
+                        Value::Int4(v) => i64::from(*v),
+                        Value::Int8(v) => *v,
                         _ => {
+                            keys.clear_and_shrink();
                             keep.give_back_template(statement);
                             return Ok(None);
                         }
+                    };
+                    if let Err(err) = keys.push_charged_capped(self, k, Some(max_cap)) {
+                        keys.clear_and_shrink();
+                        keep.give_back_template(statement);
+                        return Err(err);
                     }
                 }
-                keys.sort_unstable();
-                keys.dedup();
+                keys.keys.sort_unstable();
+                keys.keys.dedup();
             }
-            keys.len()
+            keys.keys.len()
         };
 
         if keys_len == 0 {
             if self.conn()?.is_interrupted() {
                 drop(statement);
                 drop(keep);
-                return Ok(Some((Vec::new(), Some(engine(LimboError::Interrupt)))));
+                return Ok(Some((
+                    Vec::new(),
+                    Some(engine(LimboError::Interrupt)),
+                    None,
+                )));
             }
             keep.give_back_template(statement);
             self.amac_any_batches
                 .set(self.amac_any_batches.get().saturating_add(1));
-            return Ok(Some((Vec::new(), None)));
+            return Ok(Some((Vec::new(), None, None)));
         }
 
         let mut rows: Vec<Vec<Stored>> = Vec::new();
+        let mut rows_charge = ScratchCharge::default();
+        let mut rows_bytes = 0usize;
         let mut current_key: Option<usize> = None;
-        let mut row_err: Option<PgError> = None;
+        let mut oom_err: Option<PgError> = None;
         let col_count = columns.len();
         let res = {
             let keys = self.any_keys_scratch.try_borrow().map_err(|_| {
@@ -4827,35 +4978,48 @@ impl Executor {
                     "array key scratch buffer already borrowed",
                 )
             })?;
-            statement.try_stream_point_batch_fast(&keys, |key_idx, _col_idx, val| {
+            statement.try_stream_point_batch_fast(&keys.keys, |key_idx, _col_idx, val| {
+                let val_extra = match &val {
+                    ValueRef::Text(text) => text.as_str().len(),
+                    ValueRef::Blob(blob) => blob.len(),
+                    ValueRef::Null | ValueRef::Numeric(_) => 0,
+                };
+                let added = std::mem::size_of::<Stored>().saturating_add(val_extra);
+                let next_bytes = rows_bytes.saturating_add(added);
+                if let Err(err) = self.ensure_scratch_charge(&mut rows_charge, next_bytes) {
+                    oom_err = Some(err);
+                    return Err(LimboError::InternalError("row budget exceeded".to_owned()));
+                }
                 if current_key != Some(key_idx) {
                     rows.push(Vec::with_capacity(col_count));
                     current_key = Some(key_idx);
                 }
                 let owned = Stored::try_from(val).map_err(|_| {
-                    row_err = Some(
+                    oom_err = Some(
                         PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
                             .with_detail("Failed on request for a column's value."),
                     );
                     LimboError::InternalError("column copy OOM".to_owned())
                 })?;
+                rows_bytes = next_bytes;
                 if let Some(last) = rows.last_mut() {
                     last.push(owned);
                 }
                 Ok(())
             })
         };
-        drop(keys_charge);
-        match (res, row_err) {
+        match (res, oom_err) {
             (_, Some(err)) => {
+                drop(rows);
+                drop(rows_charge);
                 drop(statement);
                 drop(keep);
-                Ok(Some((rows, Some(err))))
+                Err(err)
             }
             (Err(err), None) => {
                 drop(statement);
                 drop(keep);
-                Ok(Some((rows, Some(engine(err)))))
+                Ok(Some((rows, Some(engine(err)), rows_charge.into_leased())))
             }
             (Ok(Some(_)), None) => {
                 keep.give_back_template(statement);
@@ -4866,9 +5030,11 @@ impl Executor {
                         .get()
                         .saturating_add(u64::try_from(keys_len).unwrap_or(u64::MAX)),
                 );
-                Ok(Some((rows, None)))
+                Ok(Some((rows, None, rows_charge.into_leased())))
             }
             (Ok(None), None) => {
+                drop(rows);
+                drop(rows_charge);
                 keep.give_back_template(statement);
                 Ok(None)
             }
@@ -4959,7 +5125,6 @@ impl Executor {
         let sync_per_op = first_has_sync;
         let mut last_portal_ends = unit.portal_ends;
         let mut ended_with_sync = first_has_sync;
-        let mut scratch_charge: Option<LeasedCharge>;
 
         {
             let mut scratch = self.select_batch_scratch.try_borrow_mut().map_err(|_| {
@@ -4968,18 +5133,21 @@ impl Executor {
                     "select batch scratch already borrowed",
                 )
             })?;
-            scratch.clear();
-            scratch.keys.push(first_key);
-            scratch.items.push(SelectBatchItem {
-                describe: unit.describe,
-                formats: first_formats,
-                has_sync: first_has_sync,
-            });
-            let init_bytes = scratch.held_bytes();
-            let Ok(charge) = self.lease_charge(init_bytes) else {
+            scratch.clear_items();
+            if scratch
+                .push_charged(
+                    self,
+                    first_key,
+                    SelectBatchItem {
+                        describe: unit.describe,
+                        formats: first_formats,
+                        has_sync: first_has_sync,
+                    },
+                )
+                .is_err()
+            {
                 return Ok(None);
-            };
-            scratch_charge = charge;
+            }
 
             while let Some((tag, body, len)) = whole(rest.get(cursor..).unwrap_or_default()) {
                 if !sync_per_op && tag == b'S' && body.is_empty() {
@@ -5031,56 +5199,23 @@ impl Executor {
                     break;
                 };
                 // Bound scratch growth strictly by live `Budget::lease` room (zero picked cap).
-                let need_grow = scratch.keys.len() == scratch.keys.capacity()
-                    || scratch.items.len() == scratch.items.capacity()
-                    || formats.heap_bytes() > 0;
-                if need_grow {
-                    let next_keys_cap = if scratch.keys.len() == scratch.keys.capacity() {
-                        scratch.keys.capacity().saturating_mul(2).max(2)
-                    } else {
-                        scratch.keys.capacity()
-                    };
-                    let next_items_cap = if scratch.items.len() == scratch.items.capacity() {
-                        scratch.items.capacity().saturating_mul(2).max(2)
-                    } else {
-                        scratch.items.capacity()
-                    };
-                    let next_bytes = next_keys_cap
-                        .saturating_mul(std::mem::size_of::<i64>())
-                        .saturating_add(
-                            next_items_cap.saturating_mul(std::mem::size_of::<SelectBatchItem>()),
-                        )
-                        .saturating_add(formats.heap_bytes())
-                        .saturating_add(
-                            scratch
-                                .items
-                                .iter()
-                                .map(|it| it.formats.heap_bytes())
-                                .fold(0usize, usize::saturating_add),
-                        );
-                    drop(scratch_charge.take());
-                    match self.lease_charge(next_bytes) {
-                        Ok(charge) => scratch_charge = charge,
-                        Err(_) => {
-                            // Restore prior charge coverage or bail to single-op (0-byte point read).
-                            if scratch.items.len() < 2 {
-                                return Ok(None);
-                            }
-                            let cur_bytes = scratch.held_bytes();
-                            scratch_charge = match self.lease_charge(cur_bytes) {
-                                Ok(c) => c,
-                                Err(_) => return Ok(None),
-                            };
-                            break;
-                        }
+                if scratch
+                    .push_charged(
+                        self,
+                        key,
+                        SelectBatchItem {
+                            describe: next_unit.describe,
+                            formats,
+                            has_sync: item_has_sync,
+                        },
+                    )
+                    .is_err()
+                {
+                    if scratch.items.len() < 2 {
+                        return Ok(None);
                     }
+                    break;
                 }
-                scratch.keys.push(key);
-                scratch.items.push(SelectBatchItem {
-                    describe: next_unit.describe,
-                    formats,
-                    has_sync: item_has_sync,
-                });
                 cursor = item_end;
                 last_portal_ends = next_unit.portal_ends || item_has_sync;
                 ended_with_sync = item_has_sync;
@@ -5139,129 +5274,153 @@ impl Executor {
 
         let batch_start = out.len();
         let session = self.analysis(None);
-        let batch_len;
+        let mut batch_len = 0usize;
         let mut last_formats_kept = FormatSpec::default();
-        let stream_outcome: Result<Option<usize>, (Option<PgError>, Option<LimboError>)> = {
-            let scratch = self.select_batch_scratch.try_borrow().map_err(|_| {
-                PgError::error(
-                    SqlState::INTERNAL_ERROR,
-                    "select batch scratch already borrowed",
-                )
-            })?;
-            batch_len = scratch.items.len();
-            if need_kept_portal && let Some(last) = scratch.items.last() {
-                last_formats_kept = last.formats.clone();
-            }
-            let mut emitted = 0usize;
-            let mut open_row: Option<(usize, usize, usize)> = None;
-            let mut refused: Option<PgError> = None;
+        let stream_outcome: Result<Option<usize>, (Option<PgError>, Option<LimboError>)> =
+            match self.select_batch_scratch.try_borrow() {
+                Err(_) => Err((
+                    Some(PgError::error(
+                        SqlState::INTERNAL_ERROR,
+                        "select batch scratch already borrowed",
+                    )),
+                    None,
+                )),
+                Ok(scratch) => {
+                    batch_len = scratch.items.len();
+                    if need_kept_portal && let Some(last) = scratch.items.last() {
+                        last_formats_kept = last.formats.clone();
+                    }
+                    let mut emitted = 0usize;
+                    let mut open_row: Option<(usize, usize, usize)> = None;
+                    let mut refused: Option<PgError> = None;
 
-            let res = statement.try_stream_point_batch_fast_in_burst(
-                &burst,
-                &scratch.keys,
-                |key_idx, col_idx, val| {
-                    if let Some((prev_idx, row_start, written)) = open_row
-                        && prev_idx != key_idx
-                    {
-                        if let Err(err) = frame_row(out, row_start, written) {
-                            refused = Some(err);
-                            return Err(LimboError::InternalError(
-                                "batch row framing refused".to_owned(),
-                            ));
-                        }
-                        out.extend_from_slice(&wire::COMPLETE_SELECT_1);
-                        if scratch.items.get(prev_idx).is_some_and(|it| it.has_sync) {
-                            out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
-                        }
-                        open_row = None;
-                        emitted = prev_idx.saturating_add(1);
-                    }
-                    while emitted < key_idx {
-                        let Some(miss) = scratch.items.get(emitted) else {
-                            break;
-                        };
-                        out.extend_from_slice(&wire::BIND_COMPLETE);
-                        if miss.describe
-                            && let Err(err) = meta.write_row_description(self, out, &miss.formats)
-                        {
-                            refused = Some(err);
-                            return Err(LimboError::InternalError(
-                                "row description refused".to_owned(),
-                            ));
-                        }
-                        out.extend_from_slice(&wire::COMPLETE_SELECT_0);
-                        if miss.has_sync {
-                            out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
-                        }
-                        emitted = emitted.saturating_add(1);
-                    }
-                    let Some(item) = scratch.items.get(key_idx) else {
-                        return Ok(());
-                    };
-                    if open_row.is_none() {
-                        out.extend_from_slice(&wire::BIND_COMPLETE);
-                        if item.describe
-                            && let Err(err) = meta.write_row_description(self, out, &item.formats)
-                        {
-                            refused = Some(err);
-                            return Err(LimboError::InternalError(
-                                "row description refused".to_owned(),
-                            ));
-                        }
-                        let row_start = out.len();
-                        out.push(b'D');
-                        out.extend_from_slice(&[0; 6]);
-                        open_row = Some((key_idx, row_start, 0));
-                    }
-                    let Some(field) = columns.get(col_idx) else {
-                        return Ok(());
-                    };
-                    if let Err(err) =
-                        self.write_column(field, item.formats.of(col_idx), val, &session, out)
-                    {
-                        refused = Some(err);
-                        return Err(LimboError::InternalError("a column was refused".to_owned()));
-                    }
-                    if let Some((_, _, written)) = open_row.as_mut() {
-                        *written = written.saturating_add(1);
-                    }
-                    Ok(())
-                },
-            );
+                    let res = statement.try_stream_point_batch_fast_in_burst(
+                        &burst,
+                        &scratch.keys,
+                        |key_idx, col_idx, val| {
+                            if let Some((prev_idx, row_start, written)) = open_row
+                                && prev_idx != key_idx
+                            {
+                                if let Err(err) = frame_row(out, row_start, written) {
+                                    refused = Some(err);
+                                    return Err(LimboError::InternalError(
+                                        "batch row framing refused".to_owned(),
+                                    ));
+                                }
+                                out.extend_from_slice(&wire::COMPLETE_SELECT_1);
+                                if scratch.items.get(prev_idx).is_some_and(|it| it.has_sync) {
+                                    out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                                }
+                                open_row = None;
+                                emitted = prev_idx.saturating_add(1);
+                            }
+                            while emitted < key_idx {
+                                let Some(miss) = scratch.items.get(emitted) else {
+                                    break;
+                                };
+                                out.extend_from_slice(&wire::BIND_COMPLETE);
+                                if miss.describe
+                                    && let Err(err) =
+                                        meta.write_row_description(self, out, &miss.formats)
+                                {
+                                    refused = Some(err);
+                                    return Err(LimboError::InternalError(
+                                        "row description refused".to_owned(),
+                                    ));
+                                }
+                                out.extend_from_slice(&wire::COMPLETE_SELECT_0);
+                                if miss.has_sync {
+                                    out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                                }
+                                emitted = emitted.saturating_add(1);
+                            }
+                            let Some(item) = scratch.items.get(key_idx) else {
+                                return Ok(());
+                            };
+                            if open_row.is_none() {
+                                out.extend_from_slice(&wire::BIND_COMPLETE);
+                                if item.describe
+                                    && let Err(err) =
+                                        meta.write_row_description(self, out, &item.formats)
+                                {
+                                    refused = Some(err);
+                                    return Err(LimboError::InternalError(
+                                        "row description refused".to_owned(),
+                                    ));
+                                }
+                                let row_start = out.len();
+                                out.push(b'D');
+                                out.extend_from_slice(&[0; 6]);
+                                open_row = Some((key_idx, row_start, 0));
+                            }
+                            let Some(field) = columns.get(col_idx) else {
+                                return Ok(());
+                            };
+                            if let Err(err) = self.write_column(
+                                field,
+                                item.formats.of(col_idx),
+                                val,
+                                &session,
+                                out,
+                            ) {
+                                refused = Some(err);
+                                return Err(LimboError::InternalError(
+                                    "a column was refused".to_owned(),
+                                ));
+                            }
+                            if let Some((_, _, written)) = open_row.as_mut() {
+                                *written = written.saturating_add(1);
+                            }
+                            Ok(())
+                        },
+                    );
 
-            match (res, refused) {
-                (_, Some(pg_err)) => Err((Some(pg_err), None)),
-                (Err(err), None) => Err((None, Some(err))),
-                (Ok(None), None) => Ok(None),
-                (Ok(Some(found)), None) => {
-                    if let Some((prev_idx, row_start, written)) = open_row {
-                        frame_row(out, row_start, written)?;
-                        out.extend_from_slice(&wire::COMPLETE_SELECT_1);
-                        if scratch.items.get(prev_idx).is_some_and(|it| it.has_sync) {
-                            out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                    match (res, refused) {
+                        (_, Some(pg_err)) => Err((Some(pg_err), None)),
+                        (Err(err), None) => Err((None, Some(err))),
+                        (Ok(None), None) => Ok(None),
+                        (Ok(Some(found)), None) => {
+                            let mut flush_err: Option<PgError> = None;
+                            if let Some((prev_idx, row_start, written)) = open_row {
+                                if let Err(err) = frame_row(out, row_start, written) {
+                                    flush_err = Some(err);
+                                } else {
+                                    out.extend_from_slice(&wire::COMPLETE_SELECT_1);
+                                    if scratch.items.get(prev_idx).is_some_and(|it| it.has_sync) {
+                                        out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                                    }
+                                    emitted = prev_idx.saturating_add(1);
+                                }
+                            }
+                            if flush_err.is_none() {
+                                while emitted < scratch.items.len() {
+                                    let Some(miss) = scratch.items.get(emitted) else {
+                                        break;
+                                    };
+                                    out.extend_from_slice(&wire::BIND_COMPLETE);
+                                    if miss.describe
+                                        && let Err(err) =
+                                            meta.write_row_description(self, out, &miss.formats)
+                                    {
+                                        flush_err = Some(err);
+                                        break;
+                                    }
+                                    out.extend_from_slice(&wire::COMPLETE_SELECT_0);
+                                    if miss.has_sync {
+                                        out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
+                                    }
+                                    emitted = emitted.saturating_add(1);
+                                }
+                            }
+                            match flush_err {
+                                Some(err) => Err((Some(err), None)),
+                                None => Ok(Some(found)),
+                            }
                         }
-                        emitted = prev_idx.saturating_add(1);
                     }
-                    while emitted < scratch.items.len() {
-                        let Some(miss) = scratch.items.get(emitted) else {
-                            break;
-                        };
-                        out.extend_from_slice(&wire::BIND_COMPLETE);
-                        if miss.describe {
-                            meta.write_row_description(self, out, &miss.formats)?;
-                        }
-                        out.extend_from_slice(&wire::COMPLETE_SELECT_0);
-                        if miss.has_sync {
-                            out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
-                        }
-                        emitted = emitted.saturating_add(1);
-                    }
-                    Ok(Some(found))
                 }
-            }
-        };
+            };
 
-        drop(scratch_charge);
         match stream_outcome {
             Ok(Some(_found)) => {
                 if let Err(err) = burst.finish() {
@@ -5286,6 +5445,7 @@ impl Executor {
                     self.pipelining = false;
                     self.queried = false;
                     self.portals.clear();
+                    drop(_clear_batch);
                     self.release_idle_lease();
                 } else {
                     self.block = Block::Started;
@@ -5337,9 +5497,12 @@ impl Executor {
     }
 
     /// Executes a complete already-buffered explicit transaction (`BEGIN; <DML/SELECT...>; COMMIT;`)
-    /// inside ONE direct engine transaction (`begin_deferred_txn` -> zero-redundant-parse /
-    /// single-snapshot steps -> `commit_txn`) with ONE durability fence at `COMMIT`
-    /// (`docs/design/postgres.md` §15).
+    /// inside ONE direct engine transaction (`begin_deferred_txn` -> zero-redundant-parse steps ->
+    /// `commit_txn`) with ONE durability fence at `COMMIT` (`docs/design/postgres.md` §15).
+    ///
+    /// Refreshes the statement snapshot (`take_snapshot`) and schema generation
+    /// (`schema_generation_now`) before every inner step under `READ COMMITTED`, hoisting them
+    /// across inner steps only under `REPEATABLE READ` / `SERIALIZABLE`.
     ///
     /// Strictly `pgbench.c:3918`-safe: looks ahead ONLY across complete frames already present in
     /// `unit.pipeline.rest` and returns `Ok(None)` immediately whenever `COMMIT` is not already
@@ -5368,7 +5531,6 @@ impl Executor {
         let begin_end = cursor;
 
         let _clear_plan = ClearTxnPlanOnDrop::new(&self.txn_plan_scratch);
-        let mut plan_charge: Option<LeasedCharge> = None;
         let mut commit_step: Option<TxnStepRange> = None;
         let step_count: usize;
 
@@ -5379,7 +5541,7 @@ impl Executor {
                     "txn plan scratch already borrowed",
                 )
             })?;
-            steps.clear();
+            steps.clear_items();
             while let Some((tag, body, len)) = whole(rest.get(cursor..).unwrap_or_default()) {
                 if tag != b'B' {
                     return Ok(None);
@@ -5426,27 +5588,24 @@ impl Executor {
                         if !(prep.fused.is_some() && !next_unit.describe) => {}
                     _ => return Ok(None),
                 }
-                if steps.len() == steps.capacity() {
-                    let next_cap = steps.capacity().saturating_mul(2).max(1);
-                    let next_bytes = next_cap.saturating_mul(std::mem::size_of::<TxnStepRange>());
-                    drop(plan_charge.take());
-                    match self.lease_charge(next_bytes) {
-                        Ok(charge) => plan_charge = charge,
-                        Err(_) => return Ok(None),
-                    }
-                    let add = next_cap.saturating_sub(steps.len());
-                    steps.reserve_exact(add);
+                if steps
+                    .push_charged(
+                        self,
+                        TxnStepRange {
+                            bind_start: cursor,
+                            exec_end,
+                            step_end,
+                            describe: next_unit.describe,
+                            has_sync,
+                        },
+                    )
+                    .is_err()
+                {
+                    return Ok(None);
                 }
-                steps.push(TxnStepRange {
-                    bind_start: cursor,
-                    exec_end,
-                    step_end,
-                    describe: next_unit.describe,
-                    has_sync,
-                });
                 cursor = step_end;
             }
-            step_count = steps.len();
+            step_count = steps.steps.len();
         }
 
         let Some(commit_step) = commit_step else {
@@ -5472,16 +5631,10 @@ impl Executor {
         }
         pipeline.extra_consumed.set(begin_end);
 
-        // Pin schema generation and transaction snapshot ONCE for the buffered transaction.
-        let schema_gen = match self.schema_generation_now() {
-            Ok(schema_gen) => schema_gen,
-            Err(err) => return self.finish_extended_unit(Err(err), out).map(Some),
-        };
-        if let Err(err) = self.take_snapshot() {
-            return self.finish_extended_unit(Err(err), out).map(Some);
-        }
-
         // 2. Execute each inner buffered statement inside the same explicit engine transaction.
+        // Under READ COMMITTED, renew the statement snapshot and revalidate schema generation
+        // before every inner step; under REPEATABLE READ / SERIALIZABLE, pin them at step 0.
+        let mut step_schema_gen = 0u64;
         for idx in 0..step_count {
             let step = {
                 let steps = self.txn_plan_scratch.try_borrow().map_err(|_| {
@@ -5490,7 +5643,7 @@ impl Executor {
                         "txn plan scratch already borrowed",
                     )
                 })?;
-                let Some(step) = steps.get(idx).copied() else {
+                let Some(step) = steps.steps.get(idx).copied() else {
                     break;
                 };
                 step
@@ -5512,9 +5665,22 @@ impl Executor {
                     return self.finish_extended_unit(Err(err), out).map(Some);
                 }
             };
+            if idx == 0 || self.level == Level::ReadCommitted {
+                if let Err(err) = self.take_snapshot() {
+                    pipeline.extra_consumed.set(step.exec_end);
+                    return self.finish_extended_unit(Err(err), out).map(Some);
+                }
+                step_schema_gen = match self.schema_generation_now() {
+                    Ok(schema_gen) => schema_gen,
+                    Err(err) => {
+                        pipeline.extra_consumed.set(step.exec_end);
+                        return self.finish_extended_unit(Err(err), out).map(Some);
+                    }
+                };
+            }
             match prepared.paired_kind() {
                 Some(PairedKind::Select(id)) => {
-                    match self.run_txn_plan_select(&prepared, id, step_unit, schema_gen, out) {
+                    match self.run_txn_plan_select(&prepared, id, step_unit, step_schema_gen, out) {
                         Ok(()) => {
                             if step.has_sync {
                                 out.extend_from_slice(&wire::READY_FOR_QUERY_TX);
@@ -5528,8 +5694,14 @@ impl Executor {
                     }
                 }
                 Some(PairedKind::Dml(command, id)) => {
-                    match self.run_txn_plan_dml(&prepared, command, id, step_unit, schema_gen, out)
-                    {
+                    match self.run_txn_plan_dml(
+                        &prepared,
+                        command,
+                        id,
+                        step_unit,
+                        step_schema_gen,
+                        out,
+                    ) {
                         Ok(()) => {
                             if step.has_sync {
                                 out.extend_from_slice(&wire::READY_FOR_QUERY_TX);
@@ -5558,9 +5730,11 @@ impl Executor {
             }
         }
 
-        // Release plan scratch charge before `COMMIT` so `release_idle_lease` returns 100% of
-        // spare bytes when the transaction ends.
-        drop(plan_charge);
+        // Clear and shrink plan scratch BEFORE releasing its charge and running `COMMIT`.
+        drop(_clear_plan);
+        if let Ok(mut steps) = self.txn_plan_scratch.try_borrow_mut() {
+            steps.clear_and_shrink();
+        }
 
         // 3. Execute `COMMIT` directly with ONE durability fence.
         out.extend_from_slice(&wire::BIND_COMPLETE);
@@ -5594,9 +5768,9 @@ impl Executor {
         }
     }
 
-    /// Runs one buffered `SELECT` step inside a fused explicit `TxnPlan` at pinned `schema_gen`,
-    /// avoiding redundant `maybe_update_schema()`, `renew_snapshot()`, and intermediate portal
-    /// allocation because the immediately following buffered step overwrites or closes `""`.
+    /// Runs one buffered `SELECT` step inside a fused explicit `TxnPlan` at `schema_gen`
+    /// (refreshed per step under `READ COMMITTED`), avoiding intermediate portal allocation
+    /// because the immediately following buffered step overwrites or closes `""`.
     fn run_txn_plan_select(
         &mut self,
         prepared: &Rc<Prepared>,
@@ -5737,10 +5911,10 @@ impl Executor {
         }
     }
 
-    /// Runs one buffered DML step inside a fused explicit `TxnPlan` at pinned `schema_gen`,
-    /// preserving exact statement savepoints, `RowTaken`/EPQ retries, row-lock `Stop::Wait`
-    /// suspension, and `25P02` error rollbacks without per-step `Portal` churn or redundant
-    /// `renew_snapshot()` calls.
+    /// Runs one buffered DML step inside a fused explicit `TxnPlan` at `schema_gen` (refreshed
+    /// per step under `READ COMMITTED`), preserving exact statement savepoints, `RowTaken`/EPQ
+    /// retries, row-lock `Stop::Wait` suspension, and `25P02` error rollbacks without per-step
+    /// `Portal` churn.
     fn run_txn_plan_dml(
         &mut self,
         prepared: &Rc<Prepared>,

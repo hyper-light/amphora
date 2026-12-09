@@ -45,8 +45,9 @@ use super::coalesce::{
 use super::copy::{CopyIn, Then};
 use super::extended::{FormatSpec, Message, Object, Paired, Values};
 use super::portal::{
-    Compiled, FusedInsertPlan, Keep, PairedKind, Portal, Portals, Prepared, SelectBatchScratch,
-    TxnControl, TxnStepRange, bind_lowered, collect, setting_field, stored_row_bytes,
+    AnyKeysScratch, Compiled, FusedInsertPlan, Keep, PairedKind, Portal, Portals, Prepared,
+    SelectBatchScratch, TxnControl, TxnPlanScratch, bind_lowered, collect, setting_field,
+    stored_row_bytes,
 };
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
 use super::settings::{Settings, Transactional, level_name, level_named};
@@ -230,14 +231,38 @@ impl Drop for Kept {
 
 impl Catalog {
     fn rows(&self, sql: &str, binds: &[Value]) -> Option<Vec<Vec<Value>>> {
-        self.reads.set(self.reads.get().saturating_add(1));
-        let mut statement = self.conn.as_ref()?.prepare(sql).ok()?;
-        for (at, value) in binds.iter().enumerate() {
-            statement
-                .bind_at(NonZero::new(at.checked_add(1)?)?, value.clone())
-                .ok()?;
+        let conn = self.conn.as_ref()?;
+        let mut waited_fence = None;
+        loop {
+            self.reads.set(self.reads.get().saturating_add(1));
+            let mut statement = conn.prepare(sql).ok()?;
+            for (at, value) in binds.iter().enumerate() {
+                statement
+                    .bind_at(NonZero::new(at.checked_add(1)?)?, value.clone())
+                    .ok()?;
+            }
+            match statement.run_collect_rows() {
+                Ok(rows) => return Some(rows),
+                Err(LimboError::SchemaUpdated) => {
+                    drop(statement);
+                    let storage = conn.versioned_storage()?;
+                    let published = storage.latest_published_fence();
+                    if waited_fence == Some(published) {
+                        return None;
+                    }
+                    waited_fence = Some(published);
+                    if storage.durable_fence() < published
+                        && storage.wait_durable_fence(published).is_err()
+                    {
+                        return None;
+                    }
+                    if conn.renew_snapshot().is_err() {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
+            }
         }
-        statement.run_collect_rows().ok()
     }
 
     /// The answers given of the connection's schema as it is now, emptied first when it has
@@ -560,6 +585,73 @@ pub(super) struct LeasedCharge {
 impl Drop for LeasedCharge {
     fn drop(&mut self) {
         self.lease.give(self.bytes);
+    }
+}
+
+/// Persistent session-budget charge embedded inside reusable scratch buffers (`AC-MB.1.2`).
+///
+/// Grows strictly by charging only the positive delta before any heap allocation (never dropping
+/// existing coverage on growth failure) and reduces coverage only after backing capacity shrinks.
+#[derive(Default)]
+pub(super) struct ScratchCharge {
+    held: Option<LeasedCharge>,
+}
+
+impl ScratchCharge {
+    pub(super) fn charged_bytes(&self) -> usize {
+        self.held
+            .as_ref()
+            .map_or(0, |h| usize::try_from(h.bytes).unwrap_or(usize::MAX))
+    }
+
+    /// Charges only `needed - current` against `lease`, leaving prior coverage intact on refusal.
+    pub(super) fn ensure(
+        &mut self,
+        lease: Option<&Rc<Lease>>,
+        needed: usize,
+    ) -> Result<(), PgError> {
+        let Some(lease) = lease else {
+            return Ok(());
+        };
+        let current = self.charged_bytes();
+        if needed <= current {
+            return Ok(());
+        }
+        let delta = needed.saturating_sub(current);
+        let asked = u64::try_from(delta).unwrap_or(u64::MAX);
+        if lease.hold(asked).is_err() {
+            return Err(PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
+                .with_detail(format!("Failed on request of size {delta}.")));
+        }
+        match &mut self.held {
+            Some(held) => held.bytes = held.bytes.saturating_add(asked),
+            None => {
+                self.held = Some(LeasedCharge {
+                    lease: Rc::clone(lease),
+                    bytes: asked,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Refunds coverage down to `actual_bytes` after backing buffers have already been shrunk.
+    pub(super) fn release_down_to(&mut self, actual_bytes: usize) {
+        let Some(held) = self.held.as_mut() else {
+            return;
+        };
+        let target = u64::try_from(actual_bytes).unwrap_or(u64::MAX);
+        if target == 0 {
+            self.held = None;
+        } else if target < held.bytes {
+            let freed = held.bytes.saturating_sub(target);
+            held.lease.give(freed);
+            held.bytes = target;
+        }
+    }
+
+    pub(super) fn into_leased(mut self) -> Option<LeasedCharge> {
+        self.held.take()
     }
 }
 
@@ -1364,19 +1456,22 @@ pub struct Executor {
     budget: Option<Arc<Budget>>,
     /// Per-connection [`Lease`] over `budget` (`Use::Sessions`, `AC-MB.1.2`), serving per-message
     /// charges with zero global atomic traffic in steady state and releasing spare bytes when idle.
-    lease: Option<Rc<Lease>>,
+    pub(super) lease: Option<Rc<Lease>>,
     /// Reusable per-Bind engine parameter buffer (zero alloc on warm `WireTemplate` hits;
     /// cleared immediately after each Bind and shrunk when idle).
     pub(super) stored_scratch: Rc<RefCell<Vec<Value>>>,
     /// Reusable scratch for per-session buffered point-`SELECT` AMAC pipeline batching (cleared on
-    /// every exit via RAII guard and shrunk to zero capacity when idle).
+    /// every exit via RAII guard, persistently charged for exact capacity, and shrunk to zero when
+    /// idle or under budget pressure).
     pub(super) select_batch_scratch: Rc<RefCell<SelectBatchScratch>>,
     /// Reusable scratch for complete-buffered `TxnPlan` step offsets (cleared on every exit via
-    /// RAII guard and shrunk to zero capacity when idle).
-    pub(super) txn_plan_scratch: Rc<RefCell<Vec<TxnStepRange>>>,
+    /// RAII guard, persistently charged for exact capacity, and shrunk to zero when idle or under
+    /// budget pressure).
+    pub(super) txn_plan_scratch: Rc<RefCell<TxnPlanScratch>>,
     /// Reusable scratch for `WHERE pk = ANY($1)` deduplicated integer keys (cleared on every exit
-    /// via RAII guard and shrunk to zero capacity when idle).
-    pub(super) any_keys_scratch: Rc<RefCell<Vec<i64>>>,
+    /// via RAII guard, persistently charged for exact capacity, and shrunk to zero when idle or
+    /// under budget pressure).
+    pub(super) any_keys_scratch: Rc<RefCell<AnyKeysScratch>>,
     /// Bounded commit pool that offloads blocking commits off the event loop when attached; none
     /// when the connection's commits are deferred to its storage's group-commit flusher.
     committer: Option<Committer>,
@@ -1565,8 +1660,8 @@ impl Executor {
             lease: None,
             stored_scratch: Rc::new(RefCell::new(Vec::new())),
             select_batch_scratch: Rc::new(RefCell::new(SelectBatchScratch::default())),
-            txn_plan_scratch: Rc::new(RefCell::new(Vec::new())),
-            any_keys_scratch: Rc::new(RefCell::new(Vec::new())),
+            txn_plan_scratch: Rc::new(RefCell::new(TxnPlanScratch::default())),
+            any_keys_scratch: Rc::new(RefCell::new(AnyKeysScratch::default())),
             committer: None,
             storage,
             coalescer: None,
@@ -1640,12 +1735,10 @@ impl Executor {
             scratch.clear_and_shrink();
         }
         if let Ok(mut scratch) = self.txn_plan_scratch.try_borrow_mut() {
-            scratch.clear();
-            scratch.shrink_to_fit();
+            scratch.clear_and_shrink();
         }
         if let Ok(mut scratch) = self.any_keys_scratch.try_borrow_mut() {
-            scratch.clear();
-            scratch.shrink_to_fit();
+            scratch.clear_and_shrink();
         }
         self.release_idle_lease();
         self.conn = None;
@@ -1786,14 +1879,52 @@ impl Executor {
         })
     }
 
+    /// Shrinks every currently empty, unborrowed scratch buffer down to zero capacity before
+    /// releasing its persistent `ScratchCharge`. Returns `true` if any allocation was reclaimed.
+    pub(super) fn shrink_empty_scratch(&self) -> bool {
+        let mut reclaimed = false;
+        if let Ok(mut scratch) = self.stored_scratch.try_borrow_mut()
+            && scratch.is_empty()
+            && scratch.capacity() > 0
+        {
+            scratch.shrink_to_fit();
+            reclaimed = true;
+        }
+        if let Ok(mut scratch) = self.select_batch_scratch.try_borrow_mut()
+            && scratch.is_empty()
+            && scratch.has_allocation()
+        {
+            scratch.clear_and_shrink();
+            reclaimed = true;
+        }
+        if let Ok(mut scratch) = self.txn_plan_scratch.try_borrow_mut()
+            && scratch.is_empty()
+            && scratch.has_allocation()
+        {
+            scratch.clear_and_shrink();
+            reclaimed = true;
+        }
+        if let Ok(mut scratch) = self.any_keys_scratch.try_borrow_mut()
+            && scratch.is_empty()
+            && scratch.has_allocation()
+        {
+            scratch.clear_and_shrink();
+            reclaimed = true;
+        }
+        reclaimed
+    }
+
     /// `bytes` of the session's charged from the per-connection [`Lease`] (`AC-MB.1.2`), taking
-    /// spare bytes with zero global atomic traffic in steady state and refusing `53200` on OOM.
+    /// spare bytes with zero global atomic traffic in steady state, reclaiming empty scratch
+    /// allocations on budget pressure, and refusing `53200` on OOM.
     pub(super) fn lease_charge(&self, bytes: usize) -> Result<Option<LeasedCharge>, PgError> {
         let Some(lease) = &self.lease else {
             return Ok(None);
         };
         let asked = u64::try_from(bytes).unwrap_or(u64::MAX);
-        if lease.hold(asked).is_err() {
+        if lease.hold(asked).is_err()
+            && (!self.shrink_empty_scratch() || lease.hold(asked).is_err())
+        {
             return Err(PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
                 .with_detail(format!("Failed on request of size {bytes}.")));
         }
@@ -1803,29 +1934,29 @@ impl Executor {
         }))
     }
 
+    /// Ensures `charge` covers `needed` bytes against this session's [`Lease`], reclaiming any
+    /// other empty scratch buffer before refusing `53200`.
+    pub(super) fn ensure_scratch_charge(
+        &self,
+        charge: &mut ScratchCharge,
+        needed: usize,
+    ) -> Result<(), PgError> {
+        if charge.ensure(self.lease.as_ref(), needed).is_ok() {
+            return Ok(());
+        }
+        if self.shrink_empty_scratch() {
+            charge.ensure(self.lease.as_ref(), needed)
+        } else {
+            let delta = needed.saturating_sub(charge.charged_bytes());
+            Err(PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
+                .with_detail(format!("Failed on request of size {delta}.")))
+        }
+    }
+
     /// Returns any idle spare bytes held by this session's [`Lease`] back to `Budget` and shrinks
-    /// empty scratch allocations back to zero.
+    /// empty scratch allocations back to zero before releasing their charges.
     pub(super) fn release_idle_lease(&self) {
-        if let Ok(mut scratch) = self.stored_scratch.try_borrow_mut()
-            && scratch.is_empty()
-        {
-            scratch.shrink_to_fit();
-        }
-        if let Ok(mut scratch) = self.select_batch_scratch.try_borrow_mut()
-            && scratch.is_empty()
-        {
-            scratch.shrink_to_fit();
-        }
-        if let Ok(mut scratch) = self.txn_plan_scratch.try_borrow_mut()
-            && scratch.is_empty()
-        {
-            scratch.shrink_to_fit();
-        }
-        if let Ok(mut scratch) = self.any_keys_scratch.try_borrow_mut()
-            && scratch.is_empty()
-        {
-            scratch.shrink_to_fit();
-        }
+        let _ = self.shrink_empty_scratch();
         if let Some(lease) = &self.lease {
             lease.release();
         }
@@ -3081,12 +3212,10 @@ impl Executor {
             scratch.clear_and_shrink();
         }
         if let Ok(mut scratch) = self.txn_plan_scratch.try_borrow_mut() {
-            scratch.clear();
-            scratch.shrink_to_fit();
+            scratch.clear_and_shrink();
         }
         if let Ok(mut scratch) = self.any_keys_scratch.try_borrow_mut() {
-            scratch.clear();
-            scratch.shrink_to_fit();
+            scratch.clear_and_shrink();
         }
         self.release_idle_lease();
     }
@@ -4326,6 +4455,10 @@ impl Executor {
             }
         } else if self.block != Block::Explicit {
             self.release_idle_lease();
+        } else if self.shrink_empty_scratch()
+            && let Some(lease) = &self.lease
+        {
+            lease.release();
         }
         Ok(Flow::Done)
     }
