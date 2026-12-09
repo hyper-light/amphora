@@ -2431,3 +2431,459 @@ fn cp25_s6_staged_online_unique_index_insert_falls_back_to_vdbe() {
         );
     }
 }
+
+/// W4-B1b (`AC-NS.2.1`, `T-T1.3.1`): Autocommit single-key RMW (`DirectPlan::CommutativeDeltaUpdate`,
+/// `DirectPlan::PointUpdate`, `DirectPlan::PointDelete`, and single-cursor VDBE `UPDATE`/`DELETE`)
+/// opens unsealed without taking `ShardedGate::write()` (`publish_gate_write_count() == 0` across
+/// 16 concurrent threads on disjoint keys), while lazily sealing & renewing whenever a probed key
+/// (table or unique index or graveyard) hits a commit newer than `snap.start` — preserving exact
+/// linearizability across `INSERT->UPDATE`, `UPDATE->UPDATE`, `DELETE->UPDATE`, `INSERT->DELETE`,
+/// `UPDATE->SELECT`, range `UPDATE`, and explicit `BEGIN` transactions.
+#[test]
+fn w4_b1b_unsealed_autocommit_single_key_rmw_zero_publish_gate_writes_and_linearizable_conflicts() {
+    const THREADS: usize = 16;
+    const OPS_PER_THREAD: i64 = 24;
+
+    // Part A: Prove literally ZERO `ShardedGate::write()` acquisitions on disjoint-key autocommit
+    // single-key UPDATE / DELETE across 16 threads for DirectPlan (SQLite Rowid + PG UniqueIntBe8)
+    // and VDBE single-key RMW (SQLite ForceVdbeGuard).
+    let cases = [
+        (Dialect::Sqlite, false, "sqlite-direct"),
+        (Dialect::Postgres, false, "postgres-direct"),
+        (Dialect::Sqlite, true, "sqlite-vdbe"),
+    ];
+    for (dialect, force_vdbe, label) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, setup) = dialect.open(&dir);
+        let int_pk = match dialect {
+            Dialect::Sqlite => "INTEGER PRIMARY KEY",
+            Dialect::Postgres => "INT PRIMARY KEY",
+        };
+        setup
+            .execute(format!("CREATE TABLE t (id {int_pk}, v INT NOT NULL)"))
+            .unwrap();
+        setup.execute("BEGIN").unwrap();
+        for id in 1..=(THREADS as i64 * OPS_PER_THREAD) {
+            setup
+                .execute(format!("INSERT INTO t VALUES ({id}, {})", id * 10))
+                .unwrap();
+        }
+        setup.execute("COMMIT").unwrap();
+        // Ensure prior setup commit is settled before measuring the unsealed RMW burst.
+        let storage = setup.versioned_storage().unwrap();
+        let _ = storage.latest_published();
+
+        let p1 = dialect.param(1);
+        let p2 = dialect.param(2);
+        let delta_sql = match dialect {
+            Dialect::Sqlite => format!("UPDATE t SET v = v + {p1} WHERE id = {p2}"),
+            Dialect::Postgres => {
+                format!("UPDATE \"t\" SET \"v\" = pg_proc_177(\"v\", {p1}) WHERE (\"id\" = {p2})")
+            }
+        };
+        let point_upd_sql = format!("UPDATE t SET v = {p1} WHERE id = {p2}");
+        let point_del_sql = format!("DELETE FROM t WHERE id = {p1}");
+
+        // Warm all connections & prepared statements BEFORE taking the baseline gate-write count.
+        let conns: Vec<Arc<Connection>> = (0..THREADS)
+            .map(|_| {
+                let c = connect(&db);
+                c.set_versioned_deferred_sync(true);
+                if dialect == Dialect::Postgres {
+                    c.set_isolation(Level::ReadCommitted);
+                }
+                warm_cookie(&c, "t");
+                c
+            })
+            .collect();
+
+        // Seal any setup epoch cleanly so the burst starts from a clean epoch.
+        let _ = query_i64(&setup, "SELECT COUNT(*) FROM t");
+        let writes_before = storage.publish_gate_write_count();
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let vdbe_insns = Arc::new(AtomicU64::new(0));
+
+        std::thread::scope(|scope| {
+            for (t_idx, conn) in conns.iter().enumerate() {
+                let barrier = Arc::clone(&barrier);
+                let vdbe_insns = Arc::clone(&vdbe_insns);
+                let delta_sql = delta_sql.clone();
+                let point_upd_sql = point_upd_sql.clone();
+                let point_del_sql = point_del_sql.clone();
+                scope.spawn(move || {
+                    let _guard = force_vdbe.then(|| ForceVdbeGuard::new(conn));
+                    let mut st_delta = conn.prepare(&delta_sql).unwrap();
+                    let mut st_upd = conn.prepare(&point_upd_sql).unwrap();
+                    let mut st_del = conn.prepare(&point_del_sql).unwrap();
+                    barrier.wait();
+
+                    let base = (t_idx as i64) * OPS_PER_THREAD + 1;
+                    for off in 0..OPS_PER_THREAD {
+                        let id = base + off;
+                        match off % 3 {
+                            0 => {
+                                st_delta.reset().unwrap();
+                                st_delta.bind_at(p(1), Value::from_i64(5)).unwrap();
+                                st_delta.bind_at(p(2), Value::from_i64(id)).unwrap();
+                                let (insns, res) = run_dml(&mut st_delta);
+                                res.unwrap();
+                                vdbe_insns.fetch_add(insns, Ordering::Relaxed);
+                            }
+                            1 => {
+                                st_upd.reset().unwrap();
+                                st_upd.bind_at(p(1), Value::from_i64(id * 10 + 7)).unwrap();
+                                st_upd.bind_at(p(2), Value::from_i64(id)).unwrap();
+                                let (insns, res) = run_dml(&mut st_upd);
+                                res.unwrap();
+                                vdbe_insns.fetch_add(insns, Ordering::Relaxed);
+                            }
+                            _ => {
+                                st_del.reset().unwrap();
+                                st_del.bind_at(p(1), Value::from_i64(id)).unwrap();
+                                let (insns, res) = run_dml(&mut st_del);
+                                res.unwrap();
+                                vdbe_insns.fetch_add(insns, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let writes_after = storage.publish_gate_write_count();
+        assert_eq!(
+            writes_after, writes_before,
+            "{label}: disjoint autocommit single-key RMW must acquire 0 ShardedGate::write() locks \
+             (before={writes_before}, after={writes_after})"
+        );
+        if force_vdbe {
+            assert!(
+                vdbe_insns.load(Ordering::Acquire) > 0,
+                "{label}: non-vacuity: ForceVdbeGuard must execute VDBE instructions"
+            );
+        } else {
+            assert_eq!(
+                vdbe_insns.load(Ordering::Acquire),
+                0,
+                "{label}: DirectPlan RMW must execute 0 VDBE instructions"
+            );
+        }
+
+        // Verify exact final state of every updated and deleted row.
+        let remaining = query_i64(&setup, "SELECT COUNT(*) FROM t");
+        let expected_remaining = (THREADS as i64) * (OPS_PER_THREAD * 2 / 3);
+        assert_eq!(remaining, expected_remaining, "{label}: row count mismatch");
+        let sum_v = query_i64(&setup, "SELECT SUM(v) FROM t");
+        let expected_sum: i64 = (0..THREADS as i64)
+            .flat_map(|t_idx| {
+                let base = t_idx * OPS_PER_THREAD + 1;
+                (0..OPS_PER_THREAD).filter_map(move |off| {
+                    let id = base + off;
+                    match off % 3 {
+                        0 => Some(id * 10 + 5),
+                        1 => Some(id * 10 + 7),
+                        _ => None,
+                    }
+                })
+            })
+            .sum();
+        assert_eq!(sum_v, expected_sum, "{label}: final SUM(v) mismatch");
+    }
+
+    // Part B: Exact linearizability & lazy seal+renew on conflicting same-key ops in an unsealed
+    // parallel epoch (both SyncMode::Off where epochs remain unsealed and SyncMode::Full).
+    for (dialect, force_vdbe, label) in cases {
+        for sync_mode in ["OFF", "FULL"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, c1) = dialect.open(&dir);
+            let c2 = connect(&db);
+            let int_pk = match dialect {
+                Dialect::Sqlite => "INTEGER PRIMARY KEY",
+                Dialect::Postgres => "INT PRIMARY KEY",
+            };
+            c1.execute(format!("CREATE TABLE t (id {int_pk}, v INT NOT NULL)"))
+                .unwrap();
+            c1.execute(format!("PRAGMA synchronous = {sync_mode}"))
+                .unwrap();
+            c2.execute(format!("PRAGMA synchronous = {sync_mode}"))
+                .unwrap();
+            if dialect == Dialect::Postgres {
+                c1.set_isolation(Level::ReadCommitted);
+                c2.set_isolation(Level::ReadCommitted);
+            }
+            warm_cookie(&c1, "t");
+            warm_cookie(&c2, "t");
+            let _g1 = force_vdbe.then(|| ForceVdbeGuard::new(&c1));
+            let _g2 = force_vdbe.then(|| ForceVdbeGuard::new(&c2));
+
+            // 1. Unsealed INSERT -> immediate autocommit UPDATE on another connection.
+            c1.execute("INSERT INTO t VALUES (9001, 10)").unwrap();
+            c2.execute("UPDATE t SET v = v + 5 WHERE id = 9001")
+                .unwrap();
+            assert_eq!(
+                c2.changes(),
+                1,
+                "{label}/{sync_mode}: INSERT->UPDATE must see unsealed insert"
+            );
+            assert_eq!(
+                query_i64(&c1, "SELECT v FROM t WHERE id = 9001"),
+                15,
+                "{label}/{sync_mode}: INSERT->UPDATE value mismatch"
+            );
+
+            // 2. Unsealed UPDATE -> immediate autocommit UPDATE (zero lost updates).
+            c1.execute("UPDATE t SET v = 25 WHERE id = 9001").unwrap();
+            c2.execute("UPDATE t SET v = v + 7 WHERE id = 9001")
+                .unwrap();
+            assert_eq!(c2.changes(), 1);
+            assert_eq!(
+                query_i64(&c1, "SELECT v FROM t WHERE id = 9001"),
+                32,
+                "{label}/{sync_mode}: UPDATE->UPDATE lost update"
+            );
+
+            // 3. Unsealed DELETE -> immediate autocommit UPDATE & DELETE (graveyard/tombstone guard).
+            c1.execute("DELETE FROM t WHERE id = 9001").unwrap();
+            assert_eq!(c1.changes(), 1);
+            c2.execute("UPDATE t SET v = 999 WHERE id = 9001").unwrap();
+            assert_eq!(
+                c2.changes(),
+                0,
+                "{label}/{sync_mode}: DELETE->UPDATE must see 0 rows"
+            );
+            c2.execute("DELETE FROM t WHERE id = 9001").unwrap();
+            assert_eq!(
+                c2.changes(),
+                0,
+                "{label}/{sync_mode}: DELETE->DELETE must see 0 rows"
+            );
+            assert_eq!(
+                query_i64(&c1, "SELECT COUNT(*) FROM t WHERE id = 9001"),
+                0,
+                "{label}/{sync_mode}: deleted row must remain absent"
+            );
+
+            // 4. Unsealed INSERT -> immediate autocommit DELETE.
+            c1.execute("INSERT INTO t VALUES (9002, 50)").unwrap();
+            c2.execute("DELETE FROM t WHERE id = 9002").unwrap();
+            assert_eq!(
+                c2.changes(),
+                1,
+                "{label}/{sync_mode}: INSERT->DELETE must delete unsealed row"
+            );
+            assert_eq!(query_i64(&c1, "SELECT COUNT(*) FROM t WHERE id = 9002"), 0);
+
+            // 5. Fail-closed range UPDATE + explicit BEGIN after unsealed commits.
+            c1.execute("INSERT INTO t VALUES (9101, 1)").unwrap();
+            c1.execute("INSERT INTO t VALUES (9102, 2)").unwrap();
+            c1.execute("INSERT INTO t VALUES (9103, 3)").unwrap();
+            c2.execute("UPDATE t SET v = v + 10 WHERE id BETWEEN 9101 AND 9103")
+                .unwrap();
+            assert_eq!(
+                query_i64(&c2, "SELECT SUM(v) FROM t WHERE id BETWEEN 9101 AND 9103"),
+                36,
+                "{label}/{sync_mode}: range UPDATE must see all unsealed commits"
+            );
+            c1.execute("UPDATE t SET v = 100 WHERE id = 9101").unwrap();
+            c2.execute("BEGIN").unwrap();
+            c2.execute("UPDATE t SET v = v + 1 WHERE id = 9101")
+                .unwrap();
+            c2.execute("COMMIT").unwrap();
+            assert_eq!(
+                query_i64(&c1, "SELECT v FROM t WHERE id = 9101"),
+                101,
+                "{label}/{sync_mode}: explicit BEGIN UPDATE must see prior unsealed commit"
+            );
+        }
+    }
+}
+
+/// W4-B1b (`AC-NS.2.1`): Multi-thread SSI / Elle linearizability check mixing unsealed autocommit
+/// single-key RMW (`UPDATE`/`DELETE`/`INSERT`), explicit multi-statement `SERIALIZABLE` write-skew
+/// transactions (`bal(1) + bal(2) >= 0`), and concurrent DDL (`CREATE TABLE` / `DROP TABLE`).
+#[test]
+fn w4_b1b_elle_ssi_mixed_autocommit_rmw_explicit_txns_and_ddl() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, setup) = Dialect::Sqlite.open(&dir);
+    setup
+        .execute("CREATE TABLE accts (id INTEGER PRIMARY KEY, bal INT NOT NULL)")
+        .unwrap();
+    setup
+        .execute("CREATE TABLE kv (id INTEGER PRIMARY KEY, v INT NOT NULL)")
+        .unwrap();
+    setup.execute("BEGIN").unwrap();
+    setup
+        .execute("INSERT INTO accts VALUES (1, 10), (2, 10)")
+        .unwrap();
+    for id in 1..=32i64 {
+        setup
+            .execute(format!("INSERT INTO kv VALUES ({id}, 0)"))
+            .unwrap();
+    }
+    setup.execute("COMMIT").unwrap();
+
+    const RMW_THREADS: usize = 4;
+    const SKEW_THREADS: usize = 4;
+    let barrier = Arc::new(Barrier::new(RMW_THREADS + SKEW_THREADS + 1));
+    let expected_kv_sum = Arc::new(AtomicU64::new(0));
+    let skew_commits = Arc::new(AtomicU64::new(0));
+
+    std::thread::scope(|scope| {
+        // 4 threads doing autocommit single-key RMW on `kv` (overlapping + disjoint keys).
+        for t_idx in 0..RMW_THREADS {
+            let db = Arc::clone(&db);
+            let barrier = Arc::clone(&barrier);
+            let expected_kv_sum = Arc::clone(&expected_kv_sum);
+            scope.spawn(move || {
+                let conn = connect(&db);
+                conn.set_isolation(Level::Serializable);
+                warm_cookie(&conn, "kv");
+                barrier.wait();
+                let mut local_sum = 0i64;
+                for round in 0..40i64 {
+                    let key = ((t_idx as i64 * 7 + round) % 16) + 1;
+                    let delta = (round % 5) + 1;
+                    loop {
+                        match conn
+                            .execute(format!("UPDATE kv SET v = v + {delta} WHERE id = {key}"))
+                        {
+                            Ok(()) => {
+                                local_sum += delta;
+                                break;
+                            }
+                            Err(
+                                LimboError::WriteWriteConflict
+                                | LimboError::SerializationFailure
+                                | LimboError::SchemaConflict
+                                | LimboError::SchemaUpdated,
+                            ) => {
+                                std::thread::yield_now();
+                            }
+                            Err(other) => panic!("RMW thread {t_idx} unexpected error: {other}"),
+                        }
+                    }
+                }
+                expected_kv_sum.fetch_add(local_sum as u64, Ordering::Relaxed);
+            });
+        }
+
+        // 4 threads attempting classic SSI write skew on `accts`: check `bal(1) + bal(2) >= 10`
+        // then withdraw 10 from either id=1 or id=2. Total must NEVER drop below 0!
+        for t_idx in 0..SKEW_THREADS {
+            let db = Arc::clone(&db);
+            let barrier = Arc::clone(&barrier);
+            let skew_commits = Arc::clone(&skew_commits);
+            scope.spawn(move || {
+                let conn = connect(&db);
+                conn.set_isolation(Level::Serializable);
+                barrier.wait();
+                let target_id = if t_idx % 2 == 0 { 1 } else { 2 };
+                for _ in 0..10 {
+                    if conn.execute("BEGIN").is_err() {
+                        continue;
+                    }
+                    let res: Result<bool, LimboError> = (|| {
+                        let mut s1 = conn.prepare("SELECT bal FROM accts WHERE id = 1")?;
+                        let r1 = s1.run_collect_rows()?;
+                        let b1 = r1[0][0].as_int().unwrap();
+                        let mut s2 = conn.prepare("SELECT bal FROM accts WHERE id = 2")?;
+                        let r2 = s2.run_collect_rows()?;
+                        let b2 = r2[0][0].as_int().unwrap();
+                        if b1 + b2 >= 10 {
+                            conn.execute(format!(
+                                "UPDATE accts SET bal = bal - 10 WHERE id = {target_id}"
+                            ))?;
+                            conn.execute("COMMIT")?;
+                            Ok(true)
+                        } else {
+                            conn.execute("ROLLBACK")?;
+                            Ok(false)
+                        }
+                    })();
+                    match res {
+                        Ok(true) => {
+                            skew_commits.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(false) => break,
+                        Err(
+                            LimboError::WriteWriteConflict
+                            | LimboError::RowTaken(_)
+                            | LimboError::SerializationFailure
+                            | LimboError::SchemaConflict
+                            | LimboError::SchemaUpdated,
+                        ) => {
+                            if !conn.get_auto_commit() {
+                                let _ = conn.execute("ROLLBACK");
+                            }
+                            std::thread::yield_now();
+                        }
+                        Err(other) => panic!("SSI thread {t_idx} unexpected error: {other}"),
+                    }
+                }
+            });
+        }
+
+        // 1 thread running concurrent DDL.
+        {
+            let db = Arc::clone(&db);
+            let barrier = Arc::clone(&barrier);
+            scope.spawn(move || {
+                let conn = connect(&db);
+                barrier.wait();
+                for i in 0..5 {
+                    let tbl = format!("ddl_aux_{i}");
+                    for _ in 0..10 {
+                        match conn.execute(format!("CREATE TABLE {tbl} (x INT)")) {
+                            Ok(()) => break,
+                            Err(
+                                LimboError::SchemaConflict
+                                | LimboError::SchemaUpdated
+                                | LimboError::WriteWriteConflict
+                                | LimboError::SerializationFailure
+                                | LimboError::Busy,
+                            ) => std::thread::yield_now(),
+                            Err(e) => panic!("DDL create error: {e}"),
+                        }
+                    }
+                    for _ in 0..10 {
+                        match conn.execute(format!("DROP TABLE IF EXISTS {tbl}")) {
+                            Ok(()) => break,
+                            Err(
+                                LimboError::SchemaConflict
+                                | LimboError::SchemaUpdated
+                                | LimboError::WriteWriteConflict
+                                | LimboError::SerializationFailure
+                                | LimboError::Busy,
+                            ) => std::thread::yield_now(),
+                            Err(e) => panic!("DDL drop error: {e}"),
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // Check zero write skew: total balance of `accts` must be >= 0 and match `20 - 10 * commits`.
+    let b1 = query_i64(&setup, "SELECT bal FROM accts WHERE id = 1");
+    let b2 = query_i64(&setup, "SELECT bal FROM accts WHERE id = 2");
+    let total_accts = b1 + b2;
+    let commits = skew_commits.load(Ordering::Acquire) as i64;
+    assert!(
+        total_accts >= 0,
+        "SSI write skew detected: bal(1)={b1}, bal(2)={b2}, sum={total_accts} < 0"
+    );
+    assert_eq!(
+        total_accts,
+        20 - 10 * commits,
+        "account balance conservation mismatch (b1={b1}, b2={b2}, commits={commits})"
+    );
+    assert!(commits >= 1, "non-vacuity: at least one transfer committed");
+
+    // Check zero lost updates on `kv`.
+    let actual_kv_sum = query_i64(&setup, "SELECT SUM(v) FROM kv");
+    assert_eq!(
+        actual_kv_sum,
+        expected_kv_sum.load(Ordering::Acquire) as i64,
+        "autocommit RMW lost update detected"
+    );
+}

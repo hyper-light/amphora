@@ -2435,20 +2435,24 @@ pub enum Opening {
     /// begins, the connection's own deferred ones among them, so all its reads see that one
     /// snapshot.
     Autocommit,
-    /// Its own (autocommit) transaction, a write whose only read of a row already there is the
-    /// probe of the key it writes (`vdbe::writes_blind`): it begins without sealing the open
-    /// parallel epoch, and that probe, its first access, renews into the epoch if it meets the
-    /// epoch's commits (`Txn::takes_unsealed_renewal`).
-    AutocommitBlindWrite,
+    /// Its own (autocommit) transaction, a single-key write whose only read of a row already
+    /// there is the single-key lookup (plus optional unique-index key resolution) of the key it
+    /// writes (`DirectPlan::{PointInsert, PointUpdate, PointDelete, CommutativeDeltaUpdate}` and
+    /// `vdbe::writes_unsealed_single_key`): it begins without sealing the open parallel epoch,
+    /// and its key probe seals and renews lazily only if it meets a commit newer than its
+    /// snapshot (`Txn::takes_unsealed_renewal`).
+    AutocommitUnsealed,
 }
 
 impl Opening {
-    /// How a write that reads before it writes opens: in the explicit transaction, or its own.
-    fn write(in_txn: bool) -> Self {
+    /// How a single-key autocommit write (or explicit-txn write) opens: in the explicit
+    /// transaction, or an unsealed autocommit transaction that renews lazily on same-key
+    /// cross-epoch conflict.
+    fn write_unsealed(in_txn: bool) -> Self {
         if in_txn {
             Self::InTransactionWrite
         } else {
-            Self::Autocommit
+            Self::AutocommitUnsealed
         }
     }
 
@@ -4538,7 +4542,7 @@ impl Switch {
 
     /// The connection's transaction, begun if none is open (reusing a spare `SharedTxn` shell
     /// when available to avoid per-statement `Arc<Mutex<_>>` heap allocations). Write statements
-    /// (`for_write == true`) begin at `visible` (sealed first unless [`Opening::AutocommitBlindWrite`]),
+    /// (`for_write == true`) begin at `visible` (sealed first unless [`Opening::AutocommitUnsealed`]),
     /// except clean explicit `READ COMMITTED` / `READ UNCOMMITTED` first-write openings
     /// ([`Opening::InTransactionWrite`]); clean read-only `FULL` statements and clean explicit
     /// `Level::statement_snapshots` openings at `FULL` or `Deferred` begin at `durable_visible`
@@ -4650,7 +4654,7 @@ impl Switch {
                                 .rebegin_in_place(
                                     txn,
                                     needs_latest,
-                                    for_write && opening == Opening::AutocommitBlindWrite,
+                                    for_write && opening == Opening::AutocommitUnsealed,
                                 )
                                 .and_then(|()| {
                                     self.lift_above_ssi_fast_reads_on(gen, txn, lift_checked)
@@ -4706,7 +4710,7 @@ impl Switch {
             .take()
             .unwrap_or_else(|| TxnScratch::new(db.v.clock.budget()));
         let mut began = if needs_latest {
-            if for_write && opening == Opening::AutocommitBlindWrite {
+            if for_write && opening == Opening::AutocommitUnsealed {
                 db.begin_with_scratch_unsealed(scratch)?
             } else {
                 db.begin_with_scratch(scratch)?
@@ -8716,10 +8720,10 @@ impl Switch {
                 self.rollback_opened_for_fallback_on(gen, opened_txn)?;
                 return Ok(None);
             };
-            // Only a blind write's probes renew a snapshot begun before the epoch's seal
-            // (`Switch::direct_insert_probe_on`); every other direct write reads at a sealed one.
+            // Only an unsealed single-key write's key probes renew a snapshot begun before the
+            // epoch's seal; every other direct write reads at a sealed snapshot.
             if txn.has_buffered_writes()
-                || (opening != Opening::AutocommitBlindWrite && txn.takes_unsealed_renewal())
+                || (opening != Opening::AutocommitUnsealed && txn.takes_unsealed_renewal())
             {
                 drop(guard);
                 self.rollback_opened_for_fallback_on(gen, opened_txn)?;
@@ -8866,6 +8870,35 @@ impl Switch {
         }
     }
 
+    /// Reads `key` from `tree` at `txn.snapshot()`, probing unsealed parallel-epoch heads and
+    /// graveyard deletes whenever `txn.takes_unsealed_renewal()` is true. Returns
+    /// [`DirectGetState::NewerCommitted`] if the key carries a committed version or delete newer
+    /// than `txn.start` so the caller can lazily seal and renew once before re-reading from Hop 1.
+    fn direct_get_checked_on(
+        db: &VDatabase,
+        d: &mut Descender,
+        txn: &Txn,
+        tree: u64,
+        key: &[u8; 8],
+    ) -> Result<DirectGetState> {
+        let snap = txn.snapshot();
+        let ctx = GetIntoCtx {
+            pool: &db.v.pool,
+            clock: &db.v.clock,
+            snap: &snap,
+            check_unsealed: txn.takes_unsealed_renewal(),
+        };
+        let mut out = Vec::new();
+        match db
+            .v
+            .with_tree_at(tree, &snap, |vt| vt.get_into_checked(ctx, d, key, &mut out))?
+        {
+            GetIntoState::Found => Ok(DirectGetState::Found(out)),
+            GetIntoState::Absent => Ok(DirectGetState::Absent),
+            GetIntoState::NewerCommitted => Ok(DirectGetState::NewerCommitted),
+        }
+    }
+
     fn resolve_direct_write_target_on(
         db: &VDatabase,
         d: &mut Descender,
@@ -8893,13 +8926,17 @@ impl Switch {
                     return Ok(ResolvedWriteTarget::Fallback);
                 };
                 let key8 = rowid_key(key);
-                let found = db.get(d, &txn.snapshot(), index_tree, &key8)?;
-                if txn.tracks_reads() {
-                    db.v.keep_point(txn, index_tree, &key8)?;
-                }
-                match found {
-                    None => Ok(ResolvedWriteTarget::Missing),
-                    Some(val_bytes) => {
+                match Self::direct_get_checked_on(db, d, txn, index_tree, &key8)? {
+                    DirectGetState::NewerCommitted => Ok(ResolvedWriteTarget::NeedsRenewal),
+                    DirectGetState::Absent => {
+                        if txn.tracks_reads() {
+                            db.v.keep_point(txn, index_tree, &key8)?;
+                        }
+                        Ok(ResolvedWriteTarget::Missing)
+                    }
+                    DirectGetState::Found(val_bytes) => {
+                        // Defer `keep_point(index_tree, &key8)` until Hop 2 settles so
+                        // `txn.takes_unsealed_renewal()` stays true across Hop 1 -> Hop 2.
                         let bytes: [u8; 8] = val_bytes.as_slice().try_into().map_err(|_| {
                             LimboError::Corrupt(
                                 "versioned storage: unique integer index value not 8 bytes".into(),
@@ -8943,6 +8980,11 @@ impl Switch {
                 Ok(EscrowApplyOutcome::NotRegistered)
             }
             Err(LimboError::Constraint(_)) => {
+                if txn.takes_unsealed_renewal()
+                    && (db.v.clock.has_unsealed_epoch() || db.v.clock.published() > txn.start)
+                {
+                    db.v.clock.renew(txn)?;
+                }
                 let Some(cur) =
                     db.v.try_escrow_value(txn, table_tree, &rowid8, plan.target_col_idx)?
                 else {
@@ -9052,8 +9094,11 @@ impl Switch {
                 return Ok(DirectWriteOutcome::Fallback);
             }
         }
-        let Some(prep) =
-            self.begin_direct_write_txn_on(&gen, plan.schema_cookie, Opening::write(in_txn))?
+        let Some(prep) = self.begin_direct_write_txn_on(
+            &gen,
+            plan.schema_cookie,
+            Opening::write_unsealed(in_txn),
+        )?
         else {
             return Ok(DirectWriteOutcome::Fallback);
         };
@@ -9065,55 +9110,117 @@ impl Switch {
                 return Ok(DirectWriteOutcome::Fallback);
             };
             let mut d = self.d.lock();
-            match Self::resolve_direct_write_target_on(db, &mut d, txn, plan.route, key) {
-                Err(err) => DeltaStepResult::Error {
-                    err,
-                    rollback_whole_txn: false,
-                },
-                Ok(ResolvedWriteTarget::Fallback) => DeltaStepResult::Fallback,
-                Ok(ResolvedWriteTarget::Missing) => DeltaStepResult::Done(0),
-                Ok(ResolvedWriteTarget::Found {
-                    table_tree, rowid, ..
-                }) => {
-                    let rowid8 = rowid_key(rowid);
-                    if let Some(reg_at) =
-                        db.v.escrow_registered_at(table_tree, &rowid8, plan.target_col_idx)
-                    {
-                        drop(d);
-                        Self::execute_direct_escrow_step_on(
-                            db,
-                            txn,
-                            plan,
-                            DirectEscrowTarget {
-                                table_tree,
-                                rowid,
-                                reg_at,
-                            },
-                            delta,
-                            !in_txn || prep.is_read_committed,
-                        )
-                    } else {
-                        let existing = match db.get(&mut d, &txn.snapshot(), table_tree, &rowid8) {
-                            Ok(row) => row,
-                            Err(err) => {
-                                drop(d);
-                                drop(guard);
-                                self.rollback_direct_write_after_error_on(
-                                    &gen,
-                                    &prep,
-                                    in_txn,
-                                    matches!(
-                                        err,
-                                        LimboError::WriteWriteConflict
-                                            | LimboError::SchemaConflict
-                                            | LimboError::SerializationFailure
-                                    ),
-                                    "execute_direct_delta_update_get",
-                                );
-                                return Err(err);
-                            }
+            loop {
+                match Self::resolve_direct_write_target_on(db, &mut d, txn, plan.route, key) {
+                    Err(err) => {
+                        break DeltaStepResult::Error {
+                            err,
+                            rollback_whole_txn: false,
                         };
+                    }
+                    Ok(ResolvedWriteTarget::NeedsRenewal) => {
+                        if let Err(err) = db.v.clock.renew(txn) {
+                            break DeltaStepResult::Error {
+                                err,
+                                rollback_whole_txn: true,
+                            };
+                        }
+                        continue;
+                    }
+                    Ok(ResolvedWriteTarget::Fallback) => break DeltaStepResult::Fallback,
+                    Ok(ResolvedWriteTarget::Missing) => break DeltaStepResult::Done(0),
+                    Ok(ResolvedWriteTarget::Found {
+                        table_tree,
+                        rowid,
+                        index_tree,
+                    }) => {
+                        let rowid8 = rowid_key(rowid);
+                        if let Some(reg_at) =
+                            db.v.escrow_registered_at(table_tree, &rowid8, plan.target_col_idx)
+                        {
+                            let can_renew = !in_txn || prep.is_read_committed;
+                            if txn.start < reg_at && can_renew && index_tree.is_some() {
+                                if let Err(err) = db.v.clock.renew(txn) {
+                                    break DeltaStepResult::Error {
+                                        err,
+                                        rollback_whole_txn: true,
+                                    };
+                                }
+                                continue;
+                            }
+                            if let Some(idx_tree) = index_tree {
+                                if txn.tracks_reads() {
+                                    let key8 = rowid_key(key);
+                                    if let Err(err) = db.v.keep_point(txn, idx_tree, &key8) {
+                                        break DeltaStepResult::Error {
+                                            err,
+                                            rollback_whole_txn: true,
+                                        };
+                                    }
+                                }
+                            }
+                            drop(d);
+                            break Self::execute_direct_escrow_step_on(
+                                db,
+                                txn,
+                                plan,
+                                DirectEscrowTarget {
+                                    table_tree,
+                                    rowid,
+                                    reg_at,
+                                },
+                                delta,
+                                can_renew,
+                            );
+                        }
+                        let existing =
+                            match Self::direct_get_checked_on(db, &mut d, txn, table_tree, &rowid8)
+                            {
+                                Ok(DirectGetState::NewerCommitted) => {
+                                    if let Err(err) = db.v.clock.renew(txn) {
+                                        break DeltaStepResult::Error {
+                                            err,
+                                            rollback_whole_txn: true,
+                                        };
+                                    }
+                                    continue;
+                                }
+                                Ok(DirectGetState::Found(row)) => Some(row),
+                                Ok(DirectGetState::Absent) => None,
+                                Err(err) => {
+                                    drop(d);
+                                    drop(guard);
+                                    self.rollback_direct_write_after_error_on(
+                                        &gen,
+                                        &prep,
+                                        in_txn,
+                                        matches!(
+                                            err,
+                                            LimboError::WriteWriteConflict
+                                                | LimboError::SchemaConflict
+                                                | LimboError::SerializationFailure
+                                        ),
+                                        "execute_direct_delta_update_get",
+                                    );
+                                    return Err(err);
+                                }
+                            };
                         if txn.tracks_reads() {
+                            if let Some(idx_tree) = index_tree {
+                                let key8 = rowid_key(key);
+                                if let Err(err) = db.v.keep_point(txn, idx_tree, &key8) {
+                                    drop(d);
+                                    drop(guard);
+                                    self.rollback_direct_write_after_error_on(
+                                        &gen,
+                                        &prep,
+                                        in_txn,
+                                        true,
+                                        "execute_direct_delta_update_keep_index_point",
+                                    );
+                                    return Err(err);
+                                }
+                            }
                             if let Err(err) = db.v.keep_point(txn, table_tree, &rowid8) {
                                 drop(d);
                                 drop(guard);
@@ -9127,7 +9234,7 @@ impl Switch {
                                 return Err(err);
                             }
                         }
-                        match existing {
+                        break match existing {
                             None => DeltaStepResult::Done(0),
                             Some(row_bytes) if overflow::continues(&rowid8, &row_bytes) => {
                                 DeltaStepResult::Fallback
@@ -9283,7 +9390,7 @@ impl Switch {
                                     },
                                 }
                             }
-                        }
+                        };
                     }
                 }
             }
@@ -9338,7 +9445,7 @@ impl Switch {
                         let Some(fresh) = self.begin_direct_write_txn_on(
                             &retry_gen,
                             plan.schema_cookie,
-                            Opening::Autocommit,
+                            Opening::AutocommitUnsealed,
                         )?
                         else {
                             return Ok(DirectWriteOutcome::Fallback);
@@ -9466,8 +9573,11 @@ impl Switch {
                 return Ok(DirectWriteOutcome::Fallback);
             }
         }
-        let Some(prep) =
-            self.begin_direct_write_txn_on(&gen, plan.schema_cookie, Opening::write(opts.in_txn))?
+        let Some(prep) = self.begin_direct_write_txn_on(
+            &gen,
+            plan.schema_cookie,
+            Opening::write_unsealed(opts.in_txn),
+        )?
         else {
             return Ok(DirectWriteOutcome::Fallback);
         };
@@ -9479,112 +9589,101 @@ impl Switch {
                 return Ok(DirectWriteOutcome::Fallback);
             };
             let mut d = self.d.lock();
-            match Self::resolve_direct_write_target_on(db, &mut d, txn, plan.route, key) {
-                Err(err) => SimpleWriteStep::Error {
-                    err,
-                    rollback_whole_txn: false,
-                },
-                Ok(ResolvedWriteTarget::Fallback) => SimpleWriteStep::Fallback,
-                Ok(ResolvedWriteTarget::Missing) => SimpleWriteStep::Done(0, None),
-                Ok(ResolvedWriteTarget::Found {
-                    table_tree, rowid, ..
-                }) => {
-                    let rowid8 = rowid_key(rowid);
-                    if db.v.escrow_table().is_some()
-                        && db.v.row_has_active_escrow(table_tree, &rowid8)
-                    {
-                        let own_holds_escrow = txn.holds_escrow();
-                        drop(d);
-                        drop(guard);
-                        let newly_pinned = self.pin_general_write_tree_for_txn(table_tree);
-                        if let Err(err) = self.quiesce_escrow_row_for_write_on(
-                            db,
-                            table_tree,
-                            rowid,
-                            own_holds_escrow,
-                        ) {
-                            self.unpin_newly_pinned_write_tree(table_tree, newly_pinned);
-                            self.rollback_direct_write_after_error_on(
-                                &gen,
-                                &prep,
-                                opts.in_txn,
-                                matches!(
-                                    err,
-                                    LimboError::WriteWriteConflict
-                                        | LimboError::SchemaConflict
-                                        | LimboError::SerializationFailure
-                                ),
-                                "execute_direct_point_update_escrow_quiesce",
-                            );
-                            return Err(err);
-                        }
-                        guard = prep.shared.lock();
-                        let Some(txn_ref) = guard.as_mut() else {
-                            drop(guard);
-                            self.rollback_direct_write_for_fallback_on(&gen, &prep)?;
-                            return Ok(DirectWriteOutcome::Fallback);
+            loop {
+                match Self::resolve_direct_write_target_on(db, &mut d, txn, plan.route, key) {
+                    Err(err) => {
+                        break SimpleWriteStep::Error {
+                            err,
+                            rollback_whole_txn: false,
                         };
-                        if !opts.in_txn || prep.is_read_committed {
-                            if let Err(err) = db.v.clock.renew(txn_ref) {
-                                drop(guard);
+                    }
+                    Ok(ResolvedWriteTarget::NeedsRenewal) => {
+                        if let Err(err) = db.v.clock.renew(txn) {
+                            break SimpleWriteStep::Error {
+                                err,
+                                rollback_whole_txn: true,
+                            };
+                        }
+                        continue;
+                    }
+                    Ok(ResolvedWriteTarget::Fallback) => break SimpleWriteStep::Fallback,
+                    Ok(ResolvedWriteTarget::Missing) => break SimpleWriteStep::Done(0, None),
+                    Ok(ResolvedWriteTarget::Found {
+                        table_tree,
+                        rowid,
+                        index_tree,
+                    }) => {
+                        let rowid8 = rowid_key(rowid);
+                        if db.v.escrow_table().is_some()
+                            && db.v.row_has_active_escrow(table_tree, &rowid8)
+                        {
+                            let own_holds_escrow = txn.holds_escrow();
+                            drop(d);
+                            drop(guard);
+                            let newly_pinned = self.pin_general_write_tree_for_txn(table_tree);
+                            if let Err(err) = self.quiesce_escrow_row_for_write_on(
+                                db,
+                                table_tree,
+                                rowid,
+                                own_holds_escrow,
+                            ) {
+                                self.unpin_newly_pinned_write_tree(table_tree, newly_pinned);
                                 self.rollback_direct_write_after_error_on(
                                     &gen,
                                     &prep,
                                     opts.in_txn,
-                                    true,
-                                    "execute_direct_point_update_renew",
+                                    matches!(
+                                        err,
+                                        LimboError::WriteWriteConflict
+                                            | LimboError::SchemaConflict
+                                            | LimboError::SerializationFailure
+                                    ),
+                                    "execute_direct_point_update_escrow_quiesce",
                                 );
                                 return Err(err);
                             }
+                            guard = prep.shared.lock();
+                            let Some(txn_ref) = guard.as_mut() else {
+                                drop(guard);
+                                self.rollback_direct_write_for_fallback_on(&gen, &prep)?;
+                                return Ok(DirectWriteOutcome::Fallback);
+                            };
+                            let renewed = if !opts.in_txn || prep.is_read_committed {
+                                if let Err(err) = db.v.clock.renew(txn_ref) {
+                                    drop(guard);
+                                    self.rollback_direct_write_after_error_on(
+                                        &gen,
+                                        &prep,
+                                        opts.in_txn,
+                                        true,
+                                        "execute_direct_point_update_renew",
+                                    );
+                                    return Err(err);
+                                }
+                                true
+                            } else {
+                                false
+                            };
+                            txn = txn_ref;
+                            d = self.d.lock();
+                            if renewed && index_tree.is_some() {
+                                continue;
+                            }
                         }
-                        txn = txn_ref;
-                        d = self.d.lock();
-                    }
-                    let existing = match db.get(&mut d, &txn.snapshot(), table_tree, &rowid8) {
-                        Ok(row) => row,
-                        Err(err) => {
-                            drop(d);
-                            drop(guard);
-                            self.rollback_direct_write_after_error_on(
-                                &gen,
-                                &prep,
-                                opts.in_txn,
-                                matches!(
-                                    err,
-                                    LimboError::WriteWriteConflict
-                                        | LimboError::SchemaConflict
-                                        | LimboError::SerializationFailure
-                                ),
-                                "execute_direct_point_update_get",
-                            );
-                            return Err(err);
-                        }
-                    };
-                    if txn.tracks_reads() {
-                        if let Err(err) = db.v.keep_point(txn, table_tree, &rowid8) {
-                            drop(d);
-                            drop(guard);
-                            self.rollback_direct_write_after_error_on(
-                                &gen,
-                                &prep,
-                                opts.in_txn,
-                                true,
-                                "execute_direct_point_update_keep_point",
-                            );
-                            return Err(err);
-                        }
-                    }
-                    match existing {
-                        None => SimpleWriteStep::Done(0, None),
-                        Some(row_bytes) if overflow::continues(&rowid8, &row_bytes) => {
-                            SimpleWriteStep::Fallback
-                        }
-                        Some(row_bytes) => {
-                            let mut existing_vals: SmallVec<[Value; 8]> =
-                                SmallVec::with_capacity(plan.columns.len());
-                            let iter_res = ValueIterator::new(&row_bytes);
-                            let mut iter = match iter_res {
-                                Ok(it) => it,
+                        let existing =
+                            match Self::direct_get_checked_on(db, &mut d, txn, table_tree, &rowid8)
+                            {
+                                Ok(DirectGetState::NewerCommitted) => {
+                                    if let Err(err) = db.v.clock.renew(txn) {
+                                        break SimpleWriteStep::Error {
+                                            err,
+                                            rollback_whole_txn: true,
+                                        };
+                                    }
+                                    continue;
+                                }
+                                Ok(DirectGetState::Found(row)) => Some(row),
+                                Ok(DirectGetState::Absent) => None,
                                 Err(err) => {
                                     drop(d);
                                     drop(guard);
@@ -9592,30 +9691,58 @@ impl Switch {
                                         &gen,
                                         &prep,
                                         opts.in_txn,
-                                        false,
-                                        "execute_direct_point_update_iter",
+                                        matches!(
+                                            err,
+                                            LimboError::WriteWriteConflict
+                                                | LimboError::SchemaConflict
+                                                | LimboError::SerializationFailure
+                                        ),
+                                        "execute_direct_point_update_get",
                                     );
                                     return Err(err);
                                 }
                             };
-                            for col_meta in plan.columns.iter() {
-                                let val = match iter.next() {
-                                    Some(Ok(vref)) => match vref.to_owned() {
-                                        Ok(v) => v,
-                                        Err(_) => {
-                                            drop(d);
-                                            drop(guard);
-                                            self.rollback_direct_write_after_error_on(
-                                                &gen,
-                                                &prep,
-                                                opts.in_txn,
-                                                false,
-                                                "execute_direct_point_update_oom",
-                                            );
-                                            return Err(LimboError::OutOfMemory);
-                                        }
-                                    },
-                                    Some(Err(err)) => {
+                        if txn.tracks_reads() {
+                            if let Some(idx_tree) = index_tree {
+                                let key8 = rowid_key(key);
+                                if let Err(err) = db.v.keep_point(txn, idx_tree, &key8) {
+                                    drop(d);
+                                    drop(guard);
+                                    self.rollback_direct_write_after_error_on(
+                                        &gen,
+                                        &prep,
+                                        opts.in_txn,
+                                        true,
+                                        "execute_direct_point_update_keep_index_point",
+                                    );
+                                    return Err(err);
+                                }
+                            }
+                            if let Err(err) = db.v.keep_point(txn, table_tree, &rowid8) {
+                                drop(d);
+                                drop(guard);
+                                self.rollback_direct_write_after_error_on(
+                                    &gen,
+                                    &prep,
+                                    opts.in_txn,
+                                    true,
+                                    "execute_direct_point_update_keep_point",
+                                );
+                                return Err(err);
+                            }
+                        }
+                        break match existing {
+                            None => SimpleWriteStep::Done(0, None),
+                            Some(row_bytes) if overflow::continues(&rowid8, &row_bytes) => {
+                                SimpleWriteStep::Fallback
+                            }
+                            Some(row_bytes) => {
+                                let mut existing_vals: SmallVec<[Value; 8]> =
+                                    SmallVec::with_capacity(plan.columns.len());
+                                let iter_res = ValueIterator::new(&row_bytes);
+                                let mut iter = match iter_res {
+                                    Ok(it) => it,
+                                    Err(err) => {
                                         drop(d);
                                         drop(guard);
                                         self.rollback_direct_write_after_error_on(
@@ -9623,113 +9750,144 @@ impl Switch {
                                             &prep,
                                             opts.in_txn,
                                             false,
-                                            "execute_direct_point_update_decode",
+                                            "execute_direct_point_update_iter",
                                         );
                                         return Err(err);
                                     }
-                                    None => col_meta.default.clone().unwrap_or(Value::Null),
                                 };
-                                existing_vals.push(val);
-                            }
-                            let mut updates: SmallVec<[(usize, Value); 4]> =
-                                SmallVec::with_capacity(plan.assignments.len());
-                            let mut eval_outcome: Option<SimpleWriteStep> = None;
-                            for (phys_col, expr) in plan.assignments.iter() {
-                                let Some(col_meta) = plan.columns.get(*phys_col) else {
-                                    eval_outcome = Some(SimpleWriteStep::Fallback);
-                                    break;
-                                };
-                                match eval_direct_value(
-                                    expr,
-                                    Some(&existing_vals),
-                                    &get_param,
-                                    plan.is_postgres,
-                                ) {
-                                    Ok(Some(mut new_val)) => {
-                                        match coerce_and_validate_column(
-                                            &plan.table_name,
-                                            col_meta,
-                                            &mut new_val,
-                                            plan.is_postgres,
-                                            plan.is_strict,
-                                            opts.fp_digits,
-                                        ) {
-                                            Ok(true) => updates.push((*phys_col, new_val)),
-                                            Ok(false) => {
-                                                eval_outcome = Some(SimpleWriteStep::Fallback);
-                                                break;
+                                for col_meta in plan.columns.iter() {
+                                    let val = match iter.next() {
+                                        Some(Ok(vref)) => match vref.to_owned() {
+                                            Ok(v) => v,
+                                            Err(_) => {
+                                                drop(d);
+                                                drop(guard);
+                                                self.rollback_direct_write_after_error_on(
+                                                    &gen,
+                                                    &prep,
+                                                    opts.in_txn,
+                                                    false,
+                                                    "execute_direct_point_update_oom",
+                                                );
+                                                return Err(LimboError::OutOfMemory);
                                             }
-                                            Err(err) => {
-                                                eval_outcome = Some(SimpleWriteStep::Error {
-                                                    err,
-                                                    rollback_whole_txn: false,
-                                                });
-                                                break;
-                                            }
+                                        },
+                                        Some(Err(err)) => {
+                                            drop(d);
+                                            drop(guard);
+                                            self.rollback_direct_write_after_error_on(
+                                                &gen,
+                                                &prep,
+                                                opts.in_txn,
+                                                false,
+                                                "execute_direct_point_update_decode",
+                                            );
+                                            return Err(err);
                                         }
-                                    }
-                                    Ok(None) => {
+                                        None => col_meta.default.clone().unwrap_or(Value::Null),
+                                    };
+                                    existing_vals.push(val);
+                                }
+                                let mut updates: SmallVec<[(usize, Value); 4]> =
+                                    SmallVec::with_capacity(plan.assignments.len());
+                                let mut eval_outcome: Option<SimpleWriteStep> = None;
+                                for (phys_col, expr) in plan.assignments.iter() {
+                                    let Some(col_meta) = plan.columns.get(*phys_col) else {
                                         eval_outcome = Some(SimpleWriteStep::Fallback);
                                         break;
-                                    }
-                                    Err(err) => {
-                                        eval_outcome = Some(SimpleWriteStep::Error {
-                                            err,
-                                            rollback_whole_txn: false,
-                                        });
-                                        break;
-                                    }
-                                }
-                            }
-                            if let Some(early) = eval_outcome {
-                                early
-                            } else {
-                                for (phys_col, new_val) in updates {
-                                    if let Some(slot) = existing_vals.get_mut(phys_col) {
-                                        *slot = new_val;
-                                    }
-                                }
-                                match ImmutableRecord::from_values(
-                                    existing_vals.iter(),
-                                    existing_vals.len(),
-                                ) {
-                                    Err(err) => SimpleWriteStep::Error {
-                                        err,
-                                        rollback_whole_txn: false,
-                                    },
-                                    Ok(record) => {
-                                        match db.put(
-                                            &mut d,
-                                            txn,
-                                            table_tree,
-                                            &rowid8,
-                                            record.get_payload(),
-                                        ) {
-                                            Ok(_) => SimpleWriteStep::Done(1, None),
-                                            Err(LimboError::InvalidArgument(_))
-                                                if db
-                                                    .v
-                                                    .row_has_active_escrow(table_tree, &rowid8) =>
-                                            {
-                                                SimpleWriteStep::Error {
-                                                    err: LimboError::WriteWriteConflict,
-                                                    rollback_whole_txn: true,
+                                    };
+                                    match eval_direct_value(
+                                        expr,
+                                        Some(&existing_vals),
+                                        &get_param,
+                                        plan.is_postgres,
+                                    ) {
+                                        Ok(Some(mut new_val)) => {
+                                            match coerce_and_validate_column(
+                                                &plan.table_name,
+                                                col_meta,
+                                                &mut new_val,
+                                                plan.is_postgres,
+                                                plan.is_strict,
+                                                opts.fp_digits,
+                                            ) {
+                                                Ok(true) => updates.push((*phys_col, new_val)),
+                                                Ok(false) => {
+                                                    eval_outcome = Some(SimpleWriteStep::Fallback);
+                                                    break;
+                                                }
+                                                Err(err) => {
+                                                    eval_outcome = Some(SimpleWriteStep::Error {
+                                                        err,
+                                                        rollback_whole_txn: false,
+                                                    });
+                                                    break;
                                                 }
                                             }
-                                            Err(err) => SimpleWriteStep::Error {
-                                                rollback_whole_txn: matches!(
-                                                    err,
-                                                    LimboError::WriteWriteConflict
-                                                        | LimboError::SchemaConflict
-                                                        | LimboError::SerializationFailure
-                                                ),
+                                        }
+                                        Ok(None) => {
+                                            eval_outcome = Some(SimpleWriteStep::Fallback);
+                                            break;
+                                        }
+                                        Err(err) => {
+                                            eval_outcome = Some(SimpleWriteStep::Error {
                                                 err,
-                                            },
+                                                rollback_whole_txn: false,
+                                            });
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(early) = eval_outcome {
+                                    early
+                                } else {
+                                    for (phys_col, new_val) in updates {
+                                        if let Some(slot) = existing_vals.get_mut(phys_col) {
+                                            *slot = new_val;
+                                        }
+                                    }
+                                    match ImmutableRecord::from_values(
+                                        existing_vals.iter(),
+                                        existing_vals.len(),
+                                    ) {
+                                        Err(err) => SimpleWriteStep::Error {
+                                            err,
+                                            rollback_whole_txn: false,
+                                        },
+                                        Ok(record) => {
+                                            match db.put(
+                                                &mut d,
+                                                txn,
+                                                table_tree,
+                                                &rowid8,
+                                                record.get_payload(),
+                                            ) {
+                                                Ok(_) => SimpleWriteStep::Done(1, None),
+                                                Err(LimboError::InvalidArgument(_))
+                                                    if db.v.row_has_active_escrow(
+                                                        table_tree, &rowid8,
+                                                    ) =>
+                                                {
+                                                    SimpleWriteStep::Error {
+                                                        err: LimboError::WriteWriteConflict,
+                                                        rollback_whole_txn: true,
+                                                    }
+                                                }
+                                                Err(err) => SimpleWriteStep::Error {
+                                                    rollback_whole_txn: matches!(
+                                                        err,
+                                                        LimboError::WriteWriteConflict
+                                                            | LimboError::SchemaConflict
+                                                            | LimboError::SerializationFailure
+                                                    ),
+                                                    err,
+                                                },
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
+                        };
                     }
                 }
             }
@@ -9755,8 +9913,11 @@ impl Switch {
                 return Ok(DirectWriteOutcome::Fallback);
             }
         }
-        let Some(prep) =
-            self.begin_direct_write_txn_on(&gen, plan.schema_cookie, Opening::write(in_txn))?
+        let Some(prep) = self.begin_direct_write_txn_on(
+            &gen,
+            plan.schema_cookie,
+            Opening::write_unsealed(in_txn),
+        )?
         else {
             return Ok(DirectWriteOutcome::Fallback);
         };
@@ -9768,124 +9929,208 @@ impl Switch {
                 return Ok(DirectWriteOutcome::Fallback);
             };
             let mut d = self.d.lock();
-            match Self::resolve_direct_write_target_on(db, &mut d, txn, plan.route, key) {
-                Err(err) => SimpleWriteStep::Error {
-                    err,
-                    rollback_whole_txn: false,
-                },
-                Ok(ResolvedWriteTarget::Fallback) => SimpleWriteStep::Fallback,
-                Ok(ResolvedWriteTarget::Missing) => SimpleWriteStep::Done(0, None),
-                Ok(ResolvedWriteTarget::Found {
-                    table_tree,
-                    rowid,
-                    index_tree,
-                }) => {
-                    let rowid8 = rowid_key(rowid);
-                    if db.v.escrow_table().is_some()
-                        && db.v.row_has_active_escrow(table_tree, &rowid8)
-                    {
-                        let own_holds_escrow = txn.holds_escrow();
-                        drop(d);
-                        drop(guard);
-                        let newly_pinned = self.pin_general_write_tree_for_txn(table_tree);
-                        if let Err(err) = self.quiesce_escrow_row_for_write_on(
-                            db,
-                            table_tree,
-                            rowid,
-                            own_holds_escrow,
-                        ) {
-                            self.unpin_newly_pinned_write_tree(table_tree, newly_pinned);
-                            self.rollback_direct_write_after_error_on(
-                                &gen,
-                                &prep,
-                                in_txn,
-                                matches!(
-                                    err,
-                                    LimboError::WriteWriteConflict
-                                        | LimboError::SchemaConflict
-                                        | LimboError::SerializationFailure
-                                ),
-                                "execute_direct_point_delete_escrow_quiesce",
-                            );
-                            return Err(err);
-                        }
-                        guard = prep.shared.lock();
-                        let Some(txn_ref) = guard.as_mut() else {
-                            drop(guard);
-                            self.rollback_direct_write_for_fallback_on(&gen, &prep)?;
-                            return Ok(DirectWriteOutcome::Fallback);
+            loop {
+                match Self::resolve_direct_write_target_on(db, &mut d, txn, plan.route, key) {
+                    Err(err) => {
+                        break SimpleWriteStep::Error {
+                            err,
+                            rollback_whole_txn: false,
                         };
-                        if !in_txn || prep.is_read_committed {
-                            if let Err(err) = db.v.clock.renew(txn_ref) {
-                                drop(guard);
+                    }
+                    Ok(ResolvedWriteTarget::NeedsRenewal) => {
+                        if let Err(err) = db.v.clock.renew(txn) {
+                            break SimpleWriteStep::Error {
+                                err,
+                                rollback_whole_txn: true,
+                            };
+                        }
+                        continue;
+                    }
+                    Ok(ResolvedWriteTarget::Fallback) => break SimpleWriteStep::Fallback,
+                    Ok(ResolvedWriteTarget::Missing) => break SimpleWriteStep::Done(0, None),
+                    Ok(ResolvedWriteTarget::Found {
+                        table_tree,
+                        rowid,
+                        index_tree,
+                    }) => {
+                        let rowid8 = rowid_key(rowid);
+                        if db.v.escrow_table().is_some()
+                            && db.v.row_has_active_escrow(table_tree, &rowid8)
+                        {
+                            let own_holds_escrow = txn.holds_escrow();
+                            drop(d);
+                            drop(guard);
+                            let newly_pinned = self.pin_general_write_tree_for_txn(table_tree);
+                            if let Err(err) = self.quiesce_escrow_row_for_write_on(
+                                db,
+                                table_tree,
+                                rowid,
+                                own_holds_escrow,
+                            ) {
+                                self.unpin_newly_pinned_write_tree(table_tree, newly_pinned);
                                 self.rollback_direct_write_after_error_on(
                                     &gen,
                                     &prep,
                                     in_txn,
-                                    true,
-                                    "execute_direct_point_delete_renew",
+                                    matches!(
+                                        err,
+                                        LimboError::WriteWriteConflict
+                                            | LimboError::SchemaConflict
+                                            | LimboError::SerializationFailure
+                                    ),
+                                    "execute_direct_point_delete_escrow_quiesce",
                                 );
                                 return Err(err);
                             }
-                        }
-                        txn = txn_ref;
-                        d = self.d.lock();
-                    }
-                    let removed_table = db.remove(&mut d, txn, table_tree, &rowid8);
-                    match removed_table {
-                        Ok(Some(_)) => {
-                            if let Some(idx_tree) = index_tree {
-                                let key8 = rowid_key(key);
-                                match db.remove(&mut d, txn, idx_tree, &key8) {
-                                    Ok(_) => SimpleWriteStep::Done(1, None),
-                                    Err(err) => SimpleWriteStep::Error {
-                                        rollback_whole_txn: matches!(
-                                            err,
-                                            LimboError::WriteWriteConflict
-                                                | LimboError::SchemaConflict
-                                                | LimboError::SerializationFailure
-                                        ),
-                                        err,
-                                    },
-                                }
-                            } else {
-                                SimpleWriteStep::Done(1, None)
-                            }
-                        }
-                        Ok(None) => {
-                            if txn.tracks_reads() {
-                                if let Err(err) = db.v.keep_point(txn, table_tree, &rowid8) {
-                                    drop(d);
+                            guard = prep.shared.lock();
+                            let Some(txn_ref) = guard.as_mut() else {
+                                drop(guard);
+                                self.rollback_direct_write_for_fallback_on(&gen, &prep)?;
+                                return Ok(DirectWriteOutcome::Fallback);
+                            };
+                            let renewed = if !in_txn || prep.is_read_committed {
+                                if let Err(err) = db.v.clock.renew(txn_ref) {
                                     drop(guard);
                                     self.rollback_direct_write_after_error_on(
                                         &gen,
                                         &prep,
                                         in_txn,
                                         true,
-                                        "execute_direct_point_delete_keep_point",
+                                        "execute_direct_point_delete_renew",
                                     );
                                     return Err(err);
                                 }
+                                true
+                            } else {
+                                false
+                            };
+                            txn = txn_ref;
+                            d = self.d.lock();
+                            if renewed && index_tree.is_some() {
+                                continue;
                             }
-                            SimpleWriteStep::Done(0, None)
                         }
-                        Err(LimboError::InvalidArgument(_))
-                            if db.v.row_has_active_escrow(table_tree, &rowid8) =>
-                        {
-                            SimpleWriteStep::Error {
-                                err: LimboError::WriteWriteConflict,
-                                rollback_whole_txn: true,
+                        let removed_table = db.remove(&mut d, txn, table_tree, &rowid8);
+                        match removed_table {
+                            Err(LimboError::WriteWriteConflict | LimboError::RowTaken(None))
+                                if txn.takes_unsealed_renewal()
+                                    && (db.v.clock.has_unsealed_epoch()
+                                        || db.v.clock.published() > txn.start) =>
+                            {
+                                if let Err(err) = db.v.clock.renew(txn) {
+                                    break SimpleWriteStep::Error {
+                                        err,
+                                        rollback_whole_txn: true,
+                                    };
+                                }
+                                continue;
+                            }
+                            Ok(Some(_)) => {
+                                if let Some(idx_tree) = index_tree {
+                                    let key8 = rowid_key(key);
+                                    break match db.remove(&mut d, txn, idx_tree, &key8) {
+                                        Ok(_) => {
+                                            // Keep point reads in write order (`table_tree`,
+                                            // `idx_tree`) so FWW subsumption prunes both for
+                                            // lock-free parallel commits even under SERIALIZABLE.
+                                            if txn.tracks_reads() {
+                                                if let Err(err) =
+                                                    db.v.keep_point(txn, table_tree, &rowid8)
+                                                {
+                                                    break SimpleWriteStep::Error {
+                                                        err,
+                                                        rollback_whole_txn: true,
+                                                    };
+                                                }
+                                                if let Err(err) =
+                                                    db.v.keep_point(txn, idx_tree, &key8)
+                                                {
+                                                    break SimpleWriteStep::Error {
+                                                        err,
+                                                        rollback_whole_txn: true,
+                                                    };
+                                                }
+                                            }
+                                            SimpleWriteStep::Done(1, None)
+                                        }
+                                        Err(err) => SimpleWriteStep::Error {
+                                            rollback_whole_txn: matches!(
+                                                err,
+                                                LimboError::WriteWriteConflict
+                                                    | LimboError::SchemaConflict
+                                                    | LimboError::SerializationFailure
+                                            ),
+                                            err,
+                                        },
+                                    };
+                                }
+                                break SimpleWriteStep::Done(1, None);
+                            }
+                            Ok(None) => {
+                                if txn.takes_unsealed_renewal()
+                                    && index_tree.is_some()
+                                    && (db.v.clock.has_unsealed_epoch()
+                                        || db.v.clock.published() > txn.start)
+                                {
+                                    if let Err(err) = db.v.clock.renew(txn) {
+                                        break SimpleWriteStep::Error {
+                                            err,
+                                            rollback_whole_txn: true,
+                                        };
+                                    }
+                                    continue;
+                                }
+                                if txn.tracks_reads() {
+                                    if let Some(idx_tree) = index_tree {
+                                        let key8 = rowid_key(key);
+                                        if let Err(err) = db.v.keep_point(txn, idx_tree, &key8) {
+                                            drop(d);
+                                            drop(guard);
+                                            self.rollback_direct_write_after_error_on(
+                                                &gen,
+                                                &prep,
+                                                in_txn,
+                                                true,
+                                                "execute_direct_point_delete_keep_index_point",
+                                            );
+                                            return Err(err);
+                                        }
+                                    }
+                                    if let Err(err) = db.v.keep_point(txn, table_tree, &rowid8) {
+                                        drop(d);
+                                        drop(guard);
+                                        self.rollback_direct_write_after_error_on(
+                                            &gen,
+                                            &prep,
+                                            in_txn,
+                                            true,
+                                            "execute_direct_point_delete_keep_point",
+                                        );
+                                        return Err(err);
+                                    }
+                                }
+                                break SimpleWriteStep::Done(0, None);
+                            }
+                            Err(LimboError::InvalidArgument(_))
+                                if db.v.row_has_active_escrow(table_tree, &rowid8) =>
+                            {
+                                break SimpleWriteStep::Error {
+                                    err: LimboError::WriteWriteConflict,
+                                    rollback_whole_txn: true,
+                                };
+                            }
+                            Err(err) => {
+                                break SimpleWriteStep::Error {
+                                    rollback_whole_txn: matches!(
+                                        err,
+                                        LimboError::WriteWriteConflict
+                                            | LimboError::SchemaConflict
+                                            | LimboError::SerializationFailure
+                                    ),
+                                    err,
+                                };
                             }
                         }
-                        Err(err) => SimpleWriteStep::Error {
-                            rollback_whole_txn: matches!(
-                                err,
-                                LimboError::WriteWriteConflict
-                                    | LimboError::SchemaConflict
-                                    | LimboError::SerializationFailure
-                            ),
-                            err,
-                        },
                     }
                 }
             }
@@ -9979,11 +10224,7 @@ impl Switch {
             }
         };
         let record = ImmutableRecord::from_values(vals.iter(), vals.len())?;
-        let opening = if opts.in_txn {
-            Opening::InTransactionWrite
-        } else {
-            Opening::AutocommitBlindWrite
-        };
+        let opening = Opening::write_unsealed(opts.in_txn);
         let Some(prep) = self.begin_direct_write_txn_on(&gen, plan.schema_cookie, opening)? else {
             return Ok(DirectWriteOutcome::Fallback);
         };
@@ -10554,6 +10795,12 @@ enum ActiveEscrowRead {
     Snap(Ts),
 }
 
+enum DirectGetState {
+    Found(Vec<u8>),
+    Absent,
+    NewerCommitted,
+}
+
 enum ResolvedWriteTarget {
     Found {
         table_tree: u64,
@@ -10561,6 +10808,7 @@ enum ResolvedWriteTarget {
         index_tree: Option<u64>,
     },
     Missing,
+    NeedsRenewal,
     Fallback,
 }
 

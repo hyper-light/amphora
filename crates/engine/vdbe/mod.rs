@@ -2873,52 +2873,247 @@ pub(crate) fn reads_pager_directly(insns: &[(Insn, usize)]) -> bool {
     })
 }
 
-/// Whether `insns` write blind: the only read of a row already there is one `NotExists` probe of
-/// the key written (`Opening::AutocommitBlindWrite`). Every other instruction is one that reads no
-/// row, runs no loop, and calls out to no function or subprogram that could; any instruction not
-/// named here makes the program reading, which costs at most a seal at its begin.
-pub(crate) fn writes_blind(insns: &[(Insn, usize)]) -> bool {
+/// Resolves a VDBE [`BranchOffset`] to its concrete non-negative instruction index (`None` if
+/// unresolved or negative).
+#[inline]
+fn resolved_branch_pc(offset: BranchOffset) -> Option<usize> {
+    match offset {
+        BranchOffset::Offset(v) => usize::try_from(v).ok(),
+        BranchOffset::Label(_) | BranchOffset::Placeholder => None,
+    }
+}
+
+/// Whether `insns` qualify for [`Opening::AutocommitUnsealed`]: either (a) a blind insert whose
+/// only read of an existing row is at most one `NotExists` probe of the key written, or (b) a
+/// strictly forward-only (zero-loop), single-cursor rowid-table read-modify-write (`UPDATE` or
+/// `DELETE`) that probes at most one key via `SeekRowid` / `NotExists` on that cursor and touches
+/// no secondary indexes, triggers, FKs, subqueries, or functions.
+///
+/// Any unrecognized opcode or backward branch in the body fails closed (`false`), costing at most
+/// one epoch seal at begin.
+pub(crate) fn writes_unsealed_single_key(insns: &[(Insn, usize)]) -> bool {
+    let is_blind_insert = {
+        let mut probed = false;
+        insns.iter().all(|(insn, _)| match insn {
+            Insn::NotExists { .. } => !std::mem::replace(&mut probed, true),
+            Insn::Init { .. }
+            | Insn::Transaction { .. }
+            | Insn::Goto { .. }
+            | Insn::Halt { .. }
+            | Insn::HaltIfNull { .. }
+            | Insn::Noop
+            | Insn::Integer { .. }
+            | Insn::Int64 { .. }
+            | Insn::Real { .. }
+            | Insn::String8 { .. }
+            | Insn::Blob { .. }
+            | Insn::Null { .. }
+            | Insn::Variable { .. }
+            | Insn::Copy { .. }
+            | Insn::Affinity { .. }
+            | Insn::TypeCheck { .. }
+            | Insn::MustBeInt { .. }
+            | Insn::SoftNull { .. }
+            | Insn::RealAffinity { .. }
+            | Insn::Cast { .. }
+            | Insn::NotNull { .. }
+            | Insn::IsNull { .. }
+            | Insn::MakeRecord { .. }
+            | Insn::OpenWrite { .. }
+            | Insn::NewRowid { .. }
+            | Insn::Insert { .. }
+            | Insn::IdxInsert { .. }
+            | Insn::Close { .. } => true,
+            _ => false,
+        })
+    };
+    if is_blind_insert {
+        return true;
+    }
+
+    // Single-cursor, zero-loop rowid-table RMW (`UPDATE` / `DELETE`):
+    // - `pc == 0` must be `Init { target_pc: init_pc }` with `1 < init_pc < insns.len()`.
+    // - Prologue `init_pc..` may only contain `Transaction`, constants/variables, `Noop`, `Halt`,
+    //   and one `Goto { target_pc: 1 }` entering the body.
+    // - Body `1..init_pc` must be strictly forward-branching (`target > pc`) so every instruction
+    //   executes at most once, open strictly one main-DB write cursor (`db == 0`), perform
+    //   strictly one `SeekRowid` or `NotExists` on that cursor, perform either `Insert` (without
+    //   `UPDATE_ROWID_CHANGE` / `EPHEMERAL_TABLE_INSERT`) OR `Delete` (never both) on that cursor,
+    //   and execute only pure scalar / comparison / column-read / halt opcodes.
+    let Some((Insn::Init { target_pc }, _)) = insns.first() else {
+        return false;
+    };
+    let Some(init_pc) = resolved_branch_pc(*target_pc) else {
+        return false;
+    };
+    if init_pc <= 1 || init_pc >= insns.len() {
+        return false;
+    }
+
+    let mut prologue_goto_seen = false;
+    for (insn, _) in insns.get(init_pc..).unwrap_or(&[]) {
+        match insn {
+            Insn::Transaction { .. }
+            | Insn::Noop
+            | Insn::Halt { .. }
+            | Insn::Integer { .. }
+            | Insn::Int64 { .. }
+            | Insn::Real { .. }
+            | Insn::String8 { .. }
+            | Insn::Blob { .. }
+            | Insn::Null { .. }
+            | Insn::Variable { .. } => {}
+            Insn::Goto { target_pc }
+                if !prologue_goto_seen && resolved_branch_pc(*target_pc) == Some(1) =>
+            {
+                prologue_goto_seen = true;
+            }
+            _ => return false,
+        }
+    }
+    if !prologue_goto_seen {
+        return false;
+    }
+
+    let mut target_cursor: Option<CursorID> = None;
     let mut probed = false;
-    insns.iter().all(|(insn, _)| match insn {
-        Insn::NotExists { .. } => !std::mem::replace(&mut probed, true),
-        Insn::Init { .. }
-        | Insn::Transaction { .. }
-        | Insn::Goto { .. }
-        | Insn::Halt { .. }
-        | Insn::HaltIfNull { .. }
-        | Insn::Noop
-        | Insn::Integer { .. }
-        | Insn::Int64 { .. }
-        | Insn::Real { .. }
-        | Insn::String8 { .. }
-        | Insn::Blob { .. }
-        | Insn::Null { .. }
-        | Insn::Variable { .. }
-        | Insn::Copy { .. }
-        | Insn::Affinity { .. }
-        | Insn::TypeCheck { .. }
-        | Insn::MustBeInt { .. }
-        | Insn::SoftNull { .. }
-        | Insn::RealAffinity { .. }
-        | Insn::Cast { .. }
-        | Insn::NotNull { .. }
-        | Insn::IsNull { .. }
-        | Insn::MakeRecord { .. }
-        | Insn::OpenWrite { .. }
-        | Insn::NewRowid { .. }
-        | Insn::Insert { .. }
-        | Insn::IdxInsert { .. }
-        | Insn::Close { .. } => true,
-        _ => false,
-    })
+    let mut has_insert = false;
+    let mut has_delete = false;
+    let body = insns.get(1..init_pc).unwrap_or(&[]);
+    for (offset, (insn, _)) in body.iter().enumerate() {
+        let pc = offset.saturating_add(1);
+        let forward = |off: BranchOffset| -> bool {
+            resolved_branch_pc(off).is_some_and(|dst| dst > pc && dst <= insns.len())
+        };
+        match insn {
+            Insn::OpenWrite { cursor_id, db, .. } => {
+                if *db != 0 || target_cursor.is_some() {
+                    return false;
+                }
+                target_cursor = Some(*cursor_id);
+            }
+            Insn::SeekRowid {
+                cursor_id,
+                target_pc,
+                ..
+            } => {
+                if probed || target_cursor != Some(*cursor_id) || !forward(*target_pc) {
+                    return false;
+                }
+                probed = true;
+            }
+            Insn::NotExists {
+                cursor, target_pc, ..
+            } => {
+                if probed || target_cursor != Some(*cursor) || !forward(*target_pc) {
+                    return false;
+                }
+                probed = true;
+            }
+            Insn::Column { cursor_id, .. }
+            | Insn::ColumnRange { cursor_id, .. }
+            | Insn::RowId { cursor_id, .. }
+            | Insn::Close { cursor_id } => {
+                if target_cursor != Some(*cursor_id) {
+                    return false;
+                }
+            }
+            Insn::Insert { cursor, flag, .. } => {
+                if target_cursor != Some(*cursor)
+                    || has_insert
+                    || has_delete
+                    || flag.has(insn::InsertFlags::UPDATE_ROWID_CHANGE)
+                    || flag.has(insn::InsertFlags::EPHEMERAL_TABLE_INSERT)
+                {
+                    return false;
+                }
+                has_insert = true;
+            }
+            Insn::Delete {
+                cursor_id,
+                is_part_of_update,
+                ..
+            } => {
+                if target_cursor != Some(*cursor_id)
+                    || has_insert
+                    || has_delete
+                    || *is_part_of_update
+                {
+                    return false;
+                }
+                has_delete = true;
+            }
+            Insn::Goto { target_pc }
+            | Insn::Eq { target_pc, .. }
+            | Insn::Ne { target_pc, .. }
+            | Insn::Lt { target_pc, .. }
+            | Insn::Le { target_pc, .. }
+            | Insn::Gt { target_pc, .. }
+            | Insn::Ge { target_pc, .. }
+            | Insn::If { target_pc, .. }
+            | Insn::IfNot { target_pc, .. }
+            | Insn::IfPos { target_pc, .. }
+            | Insn::IfNeg { target_pc, .. }
+            | Insn::IsNull { target_pc, .. }
+            | Insn::NotNull { target_pc, .. } => {
+                if !forward(*target_pc) {
+                    return false;
+                }
+            }
+            Insn::MustBeInt { target_pc, .. } => {
+                if let Some(dst) = *target_pc {
+                    if !forward(dst) {
+                        return false;
+                    }
+                }
+            }
+            Insn::Halt { .. }
+            | Insn::HaltIfNull { .. }
+            | Insn::Noop
+            | Insn::Integer { .. }
+            | Insn::Int64 { .. }
+            | Insn::Real { .. }
+            | Insn::String8 { .. }
+            | Insn::Blob { .. }
+            | Insn::Null { .. }
+            | Insn::Variable { .. }
+            | Insn::Copy { .. }
+            | Insn::Move { .. }
+            | Insn::Affinity { .. }
+            | Insn::TypeCheck { .. }
+            | Insn::SoftNull { .. }
+            | Insn::RealAffinity { .. }
+            | Insn::Cast { .. }
+            | Insn::Add { .. }
+            | Insn::Subtract { .. }
+            | Insn::Multiply { .. }
+            | Insn::Divide { .. }
+            | Insn::Remainder { .. }
+            | Insn::BitAnd { .. }
+            | Insn::BitOr { .. }
+            | Insn::BitNot { .. }
+            | Insn::ShiftLeft { .. }
+            | Insn::ShiftRight { .. }
+            | Insn::AddImm { .. }
+            | Insn::Concat { .. }
+            | Insn::And { .. }
+            | Insn::Or { .. }
+            | Insn::Not { .. }
+            | Insn::IsTrue { .. }
+            | Insn::ZeroOrNull { .. }
+            | Insn::MakeRecord { .. } => {}
+            _ => return false,
+        }
+    }
+    target_cursor.is_some() && probed && (has_insert ^ has_delete)
 }
 
 #[derive(Clone)]
 pub struct Program {
     pub(crate) prepared: Arc<PreparedProgram>,
     pub connection: Arc<Connection>,
-    /// [`writes_blind`] of the program's instructions, decided once as it is bound.
-    writes_blind: bool,
+    /// [`writes_unsealed_single_key`] of the program's instructions, decided once as it is bound.
+    writes_unsealed_single_key: bool,
     /// Unified planner-IR direct OLTP plan (`docs/design/engine.md §16.8`).
     pub(crate) direct_plan: Option<Box<crate::translate::direct::DirectPlan>>,
 }
@@ -3074,11 +3269,12 @@ impl Program {
     }
 
     pub fn from_prepared(prepared: Arc<PreparedProgram>, connection: Arc<Connection>) -> Self {
-        let writes_blind = !prepared.is_readonly() && writes_blind(&prepared.insns);
+        let writes_unsealed_single_key =
+            !prepared.is_readonly() && writes_unsealed_single_key(&prepared.insns);
         Self {
             prepared,
             connection,
-            writes_blind,
+            writes_unsealed_single_key,
             direct_plan: None,
         }
     }
@@ -3110,8 +3306,8 @@ impl Program {
         use crate::storage::versioned::switch::Opening;
         if !self.connection.get_auto_commit() || self.prepared.uses_blob_io {
             Opening::InTransaction
-        } else if self.writes_blind {
-            Opening::AutocommitBlindWrite
+        } else if self.writes_unsealed_single_key {
+            Opening::AutocommitUnsealed
         } else {
             Opening::Autocommit
         }

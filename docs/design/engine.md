@@ -1352,11 +1352,41 @@ row or stored `NULL`, refusing non-integer/out-of-range/chunked/conflicting-doma
 and updated by `Versioned::escrow_add(txn, tree, key, col_idx, EscrowDelta)`:
 a reservation on the column's `EscrowSlot` (O'Neil, ACM TODS 11(4), 1986) admitted against the
 column type's domain (`22003`), its `CHECK` and its `WHERE` bounds, taking no row lock, so
-concurrent writers of one row never meet a `WriteWriteConflict`. The transaction holds it in
-`Txn::escrow` (`SmallVec<[EscrowEntry; 4]>`, one 64-byte line) and logs one
+concurrent writers of one row never meet a `WriteWriteConflict`. Each claimed `EscrowSlot`
+partitions withdrawal/deposit headroom (`neg_quota`, `pos_quota`, `pending_neg`, `pending_pos`),
+held counts, and history-slot capacity quotas (`cap_quota`) across `contention_shard_count()`
+cache-line-isolated 128-byte `EscrowShard`s (`no-shared-writes`, `no-picked-constants`), with its
+linearizable `committed` atomic, slow-path `rebalance` coordinator, and `history` buffer on
+separate 128-byte cache lines under the strict deadlock-free lock hierarchy
+`rebalance -> history -> shards[0..S]`. Steady-state reservations and aborts touch only the
+calling thread's own shard cache line (zero `history.lock()`, zero cross-core cache-line
+bouncing); cross-shard quota borrowing and envelope adjustments rebalance lazily while conserving
+the exact global invariants `env_min + central_neg_pool + sum(neg_quota) == floor` and
+`env_max - central_pos_pool - sum(pos_quota) == ceil` so no temporary bound or domain violation
+can ever occur. Hot registry lookups (`try_escrow_add`, `escrow_registered_at`,
+`escrow_column_for`, `refuse_escrowed_write`, `{tree,row}_has_active_escrow`) read an immutable
+`ArcSwap<ActiveEscrowLookup>` snapshot paired with a per-core `EscrowState::quiesce_gate`
+(`ShardedGate`), eliminating shared `RwLock::read()` cache-line writes across cores while
+`quiesce_one_escrow_key` and `retire_escrow_tree` drain in-flight callers via
+`quiesce_gate.write()` after publishing the updated lookup. Every claimed slot's shard array
+footprint (`escrow_shards_bytes()`) is charged to `Clock::budget` on registration and refunded
+immediately via `EscrowSlot::release_shards()` on quiesce or tree drop (idempotently, without
+affecting pre-quiesce / pre-drop `value_at` reads). The transaction holds each reservation as
+`(slot: EscrowSlotId(u32), shard: u32, delta: i64)` in `Txn::escrow`
+(`SmallVec<[EscrowEntry; 4]>`, still 16 bytes/entry = one 64-byte line) and logs one
 `Op::EscrowAdd { tree, key, col_idx, delta }` in its `RedoBuf`; `Savepoint::escrow_len` lets
 `ROLLBACK TO SAVEPOINT` give back exactly the reservations taken after it, as `ROLLBACK` and a
 dropped transaction give back all of theirs.
+
+**Bounded Bamboo predecessor settlement (`BambooCoordinator`).** When early write-lock retirement
+creates a commit-dependency graph (`retire_early`), each `Node` tracks its redo `commit_ts` and a
+monotonic transitive `max_dep_ts` watermark propagated iteratively across dependents
+(`record_committed`, `max_dep_ts`). Advancing the durable redo watermark
+(`advance_durable_watermark(durable_ts)`) settles the entire covered topological chain in one
+iterative Kahn wave (`settle_covered_wave`) and wakes all blocked `await_predecessors_durable`
+waiters simultaneously — eliminating serial multi-flush daisy-chains while still cascading
+predecessor aborts immediately (`notify_abort`). Independent commutative escrow deltas on the same
+hot row hold no predecessor edges against each other and never wait on each other's durability.
 
 **Wire format.** `kind = 8`: `tree` (`u64`), `8`, `key_len` (`u32`) + `key`, `col_idx` (`u16` LE),
 `delta` (`i64` LE): `13 + key_len + 10` bytes (`redo::escrow_add_encoded_len`).
@@ -1584,6 +1614,28 @@ instead of scraping emitted VDBE bytecode (`rowid_point_lookup.rs` retired; `AC-
      descent through the statement's held tree (`Database::put_if_absent_on_vtree`, the VDBE's
      check-and-insert); when the leaf may hold the key, the insert falls back to the probe and
      the put, so duplicate refusal, blind-write renewal and SSI tracking are unchanged.
+- **Unsealed lazy-seal for autocommit single-key RMW (`Opening::AutocommitUnsealed`, `W4-B1b`).**
+  Autocommit single-key writes — all four write variants of `DirectPlan` (`PointInsert`,
+  `PointUpdate`, `PointDelete`, `CommutativeDeltaUpdate`) and eligible single-cursor,
+  strictly forward-branching (zero-loop) rowid-table VDBE `UPDATE`/`DELETE` programs
+  (`vdbe::writes_unsealed_single_key`, fail-closed for multi-key scans, secondary indexes,
+  triggers, FKs, subqueries, functions, `blob_io`, and explicit transactions) — open as
+  `Opening::AutocommitUnsealed` (`Clock::begin_with_scratch_unsealed` / `rebegin_in_place` with
+  `skip_seal = true`), skipping the 32-shard exclusive `ShardedGate::write()` stop-the-world seal
+  at begin. Every single-key lookup (`Switch::direct_get_checked_on`, `VersionedCursor::seek_rowid_exact`,
+  `Switch::direct_insert_probe_on`) probes `VTree::get_into_checked(..., check_unsealed: true)`
+  (checking cells, inline writers, version heads, undo tops, and graveyard deletes) and lazily
+  seals + renews at most once (`Clock::renew`) ONLY when the probed key actually encounters a
+  committed version or delete newer than `txn.start`. On 2-hop `UniqueIntBe8` routes, Hop 1's
+  `keep_point(index_tree)` is deferred until Hop 2 settles so `Txn::takes_unsealed_renewal()`
+  remains true across both hops and a Hop 2 renewal restarts cleanly from Hop 1 at the single
+  renewed snapshot; on `PointDelete` with `UniqueIntBe8`, point reads are recorded in write order
+  (`table_tree`, `index_tree`) so commit-time FWW subsumption prunes both for parallel commit even
+  under `SERIALIZABLE`. Disjoint autocommit single-key `INSERT`/`UPDATE`/`DELETE` traffic across
+  cores therefore acquires **zero** `ShardedGate::write()` locks while preserving exact
+  linearizability, SSI/Elle serializability, graveyard visibility, and `SyncMode::Full` /
+  `durable_published()` durability (including `held_parallel_commit` and 0-row `end_unwritten`
+  fences).
 - **The transaction a direct write opens (and deferred snapshot scope).** Inside an explicit
   transaction with none open yet, a direct write opens it as `Opening::InTransactionWrite`
   (`Switch::begin_direct_write_txn`), as the VDBE's statement savepoint does
