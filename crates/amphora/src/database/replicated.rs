@@ -3971,12 +3971,42 @@ impl<F: BlockFile + 'static> Actor<F> {
         u64::try_from(self.at.saturating_duration_since(self.started).as_nanos())
             .map_err(unavailable)
     }
+    fn publish_status(&self) -> Result<(), Refusal> {
+        let now = status(&self.replica);
+        self.control
+            .fenced
+            .store(now.fenced.is_some(), Ordering::Release);
+        self.control
+            .bootstrapping
+            .store(now.bootstrapping, Ordering::Release);
+        let fencing = {
+            let mut published = locked(&self.control.status)?;
+            let led = leads_otherwise(&published, &now);
+            let fencing =
+                now.fenced.is_some() && !matches!(&*published, Ok(was) if was.fenced.is_some());
+            *published = Ok(now);
+            // Leader waiters wake on the step that names another leader, term or fence, never on
+            // a timer.
+            if led {
+                self.control.led.notify_all();
+            }
+            fencing
+        };
+        // The member's senders and its host's listener wake on the step that fences, as on the
+        // owner's end (CP-T1.13).
+        if fencing {
+            self.control.listened();
+            self.control.fenced_to_senders();
+        }
+        Ok(())
+    }
     fn refresh(&mut self) -> Result<(), Refusal> {
         // The database's write lock is lent to a session: the refresh reads once it comes back.
         if self.sessions.out {
             return Ok(());
         }
         if self.replica.machine().bootstrap_pending() {
+            self.publish_status()?;
             self.published = self.replica.applied().index;
             return Ok(());
         }
@@ -4057,6 +4087,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 *published_pitr = history.to_vec();
             }
         }
+        self.publish_status()?;
         self.published = self.replica.applied().index;
         Ok(())
     }
@@ -4424,7 +4455,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.settle_chain();
             self.expire_change();
             self.prune_detected();
-            *locked(&self.control.status)? = Ok(status(&self.replica));
+            self.publish_status()?;
             self.observe_flapping()?;
             return Ok(());
         }
@@ -4565,32 +4596,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         let entries = self.replica.applied().index.saturating_sub(applied);
         let took = (self.clock)().saturating_duration_since(at);
         self.spacing.stepped(entries, took, queued)?;
-        let now = status(&self.replica);
-        self.control
-            .fenced
-            .store(now.fenced.is_some(), Ordering::Release);
-        self.control
-            .bootstrapping
-            .store(now.bootstrapping, Ordering::Release);
-        let fencing = {
-            let mut published = locked(&self.control.status)?;
-            let led = leads_otherwise(&published, &now);
-            let fencing =
-                now.fenced.is_some() && !matches!(&*published, Ok(was) if was.fenced.is_some());
-            *published = Ok(now);
-            // Leader waiters wake on the step that names another leader, term or fence, never on
-            // a timer.
-            if led {
-                self.control.led.notify_all();
-            }
-            fencing
-        };
-        // The member's senders and its host's listener wake on the step that fences, as on the
-        // owner's end (CP-T1.13).
-        if fencing {
-            self.control.listened();
-            self.control.fenced_to_senders();
-        }
+        self.publish_status()?;
         self.observe_flapping()?;
         self.publish_closed()?;
         let commits = self.replica.core().raft.commit_stats();
@@ -7006,10 +7012,12 @@ impl<F: BlockFile + 'static> Actor<F> {
         // Publish durable follower and leader state before releasing any result or read.
         if self.replica.applied().index != self.published {
             self.refresh()?;
+        } else if !output.answers.is_empty() || !output.reads.is_empty() {
+            self.publish_status()?;
         }
         // And its applied point, so that a read carrying an answer's token is served here at
         // once (`tokens`).
-        if !output.answers.is_empty() {
+        if !output.answers.is_empty() || !output.reads.is_empty() {
             self.publish_closed()?;
         }
         for applied in output.answers {
