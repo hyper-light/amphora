@@ -441,6 +441,7 @@ pub(crate) enum PreparedExec {
 }
 
 /// A native `ExecReadBatch` / `ExecWriteBatch` frame decoded under live `MemoryBudget` bounds.
+#[derive(Debug)]
 pub(crate) enum DecodedBatch {
     /// All items in `ExecReadBatch` are single `[Value::Integer(k)]` parameters, decoded straight
     /// into `AmacScratch::keys()` with zero `Vec<Vec<Value>>` allocation.
@@ -576,36 +577,27 @@ fn all_single_i64_batch_items(mut rest: &[u8], count: usize) -> bool {
     rest.is_empty()
 }
 
-fn value_heap_bytes(value: &amphora_api::Value) -> usize {
-    match value {
-        amphora_api::Value::Text(s) => s.capacity(),
-        amphora_api::Value::Blob(b) => b.capacity(),
-        amphora_api::Value::Null | amphora_api::Value::Integer(_) | amphora_api::Value::Real(_) => {
-            0
-        }
-    }
-}
-
 fn charge_decoded_delta(
     decoded_bytes: &mut usize,
     add: usize,
-    budget_refused: &mut Option<Refusal>,
     cover: &mut impl FnMut(u64) -> Result<(), Refusal>,
-) -> Result<(), &'static str> {
+) -> Result<(), BatchDecodeError> {
     if add == 0 {
         return Ok(());
     }
-    let next = decoded_bytes
-        .checked_add(add)
-        .ok_or("batch size overflow")?;
+    let next = decoded_bytes.checked_add(add).ok_or_else(|| {
+        BatchDecodeError::Invalid(amphora_api::invalid("SQL request", "batch size overflow"))
+    })?;
     if next > amphora_api::REQUEST_MAX {
-        return Err("batch decoded bytes exceed bound");
+        return Err(BatchDecodeError::Invalid(amphora_api::invalid(
+            "SQL request",
+            "batch decoded bytes exceed bound",
+        )));
     }
-    let charge = u64::try_from(next).map_err(|_| "batch size overflow")?;
-    if let Err(refusal) = cover(charge) {
-        *budget_refused = Some(refusal);
-        return Err("batch exceeds live memory budget");
-    }
+    let charge = u64::try_from(next).map_err(|_| {
+        BatchDecodeError::Invalid(amphora_api::invalid("SQL request", "batch size overflow"))
+    })?;
+    cover(charge).map_err(BatchDecodeError::Budget)?;
     *decoded_bytes = next;
     Ok(())
 }
@@ -615,17 +607,18 @@ fn reserve_exact_charged<T>(
     target_cap: usize,
     charged_cap: &mut usize,
     decoded_bytes: &mut usize,
-    budget_refused: &mut Option<Refusal>,
     cover: &mut impl FnMut(u64) -> Result<(), Refusal>,
-) -> Result<(), &'static str> {
+) -> Result<(), BatchDecodeError> {
     let add_slots = target_cap.saturating_sub(*charged_cap);
     if add_slots == 0 {
         return Ok(());
     }
     let slot_bytes = add_slots
         .checked_mul(std::mem::size_of::<T>())
-        .ok_or("batch size overflow")?;
-    charge_decoded_delta(decoded_bytes, slot_bytes, budget_refused, cover)?;
+        .ok_or_else(|| {
+            BatchDecodeError::Invalid(amphora_api::invalid("SQL request", "batch size overflow"))
+        })?;
+    charge_decoded_delta(decoded_bytes, slot_bytes, cover)?;
     *charged_cap = (*charged_cap).saturating_add(add_slots);
     if target_cap > vec.capacity() {
         vec.reserve_exact(target_cap.saturating_sub(vec.len()));
@@ -635,110 +628,148 @@ fn reserve_exact_charged<T>(
         let extra_slots = actual_cap.saturating_sub(*charged_cap);
         let extra_bytes = extra_slots
             .checked_mul(std::mem::size_of::<T>())
-            .ok_or("batch size overflow")?;
-        charge_decoded_delta(decoded_bytes, extra_bytes, budget_refused, cover)?;
+            .ok_or_else(|| {
+                BatchDecodeError::Invalid(amphora_api::invalid(
+                    "SQL request",
+                    "batch size overflow",
+                ))
+            })?;
+        charge_decoded_delta(decoded_bytes, extra_bytes, cover)?;
         *charged_cap = actual_cap;
     }
     Ok(())
 }
 
-struct BudgetParamsSeed<'a, F> {
-    decoded_bytes: &'a mut usize,
-    budget_refused: &'a mut Option<Refusal>,
-    cover: &'a mut F,
+fn read_batch_payload_len(rest: &mut &[u8], min_tail: usize) -> Result<usize, BatchDecodeError> {
+    let Some(len_u64) = read_canonical_varint(rest) else {
+        return Err(BatchDecodeError::Invalid(amphora_api::invalid(
+            "SQL request",
+            "invalid batch parameter length",
+        )));
+    };
+    let Ok(len) = usize::try_from(len_u64) else {
+        return Err(BatchDecodeError::Invalid(amphora_api::invalid(
+            "SQL request",
+            "batch parameter length exceeds bound",
+        )));
+    };
+    let available = rest.len().checked_sub(min_tail).ok_or_else(|| {
+        BatchDecodeError::Invalid(amphora_api::invalid(
+            "SQL request",
+            "truncated batch request",
+        ))
+    })?;
+    if len > available {
+        return Err(BatchDecodeError::Invalid(amphora_api::invalid(
+            "SQL request",
+            "truncated batch parameter payload",
+        )));
+    }
+    Ok(len)
 }
 
-impl<'de, F> DeserializeSeed<'de> for BudgetParamsSeed<'_, F>
-where
-    F: FnMut(u64) -> Result<(), Refusal>,
-{
-    type Value = Vec<amphora_api::Value>;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        struct ParamsVisitor<'a, F> {
-            decoded_bytes: &'a mut usize,
-            budget_refused: &'a mut Option<Refusal>,
-            cover: &'a mut F,
+/// Decodes one postcard-encoded [`amphora_api::Value`] straight from `rest`, validating length
+/// bounds and UTF-8 and charging `MemoryBudget` before allocating `String` / `Vec<u8>` with exact
+/// capacity.
+fn decode_batch_value(
+    rest: &mut &[u8],
+    min_tail: usize,
+    decoded_bytes: &mut usize,
+    cover: &mut impl FnMut(u64) -> Result<(), Refusal>,
+) -> Result<amphora_api::Value, BatchDecodeError> {
+    let Some(tag) = read_canonical_varint(rest) else {
+        return Err(BatchDecodeError::Invalid(amphora_api::invalid(
+            "SQL request",
+            "invalid batch parameter tag",
+        )));
+    };
+    match tag {
+        NULL => Ok(amphora_api::Value::Null),
+        INTEGER => {
+            let Some(raw) = read_canonical_varint(rest) else {
+                return Err(BatchDecodeError::Invalid(amphora_api::invalid(
+                    "SQL request",
+                    "invalid batch integer parameter",
+                )));
+            };
+            Ok(amphora_api::Value::Integer(unzigzag(raw)))
         }
-
-        impl<'de, F> Visitor<'de> for ParamsVisitor<'_, F>
-        where
-            F: FnMut(u64) -> Result<(), Refusal>,
-        {
-            type Value = Vec<amphora_api::Value>;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "at most {} parameters", amphora_api::TX_MAX)
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut params = Vec::new();
-                let mut charged_cap = 0usize;
-                if let Some(hint) = seq.size_hint() {
-                    if hint > amphora_api::TX_MAX {
-                        return Err(de::Error::custom("transport sequence exceeds bound"));
-                    }
-                    if hint > 0 {
-                        reserve_exact_charged(
-                            &mut params,
-                            hint,
-                            &mut charged_cap,
-                            self.decoded_bytes,
-                            self.budget_refused,
-                            self.cover,
-                        )
-                        .map_err(de::Error::custom)?;
-                    }
-                }
-                for _ in 0..amphora_api::TX_MAX {
-                    let Some(value) = seq.next_element::<amphora_api::Value>()? else {
-                        return Ok(params);
-                    };
-                    if params.len() == params.capacity() {
-                        let next_cap = params
-                            .capacity()
-                            .saturating_mul(2)
-                            .clamp(1, amphora_api::TX_MAX);
-                        reserve_exact_charged(
-                            &mut params,
-                            next_cap,
-                            &mut charged_cap,
-                            self.decoded_bytes,
-                            self.budget_refused,
-                            self.cover,
-                        )
-                        .map_err(de::Error::custom)?;
-                    }
-                    let extra = value_heap_bytes(&value);
-                    charge_decoded_delta(
-                        self.decoded_bytes,
-                        extra,
-                        self.budget_refused,
-                        self.cover,
-                    )
-                    .map_err(de::Error::custom)?;
-                    params.push(value);
-                }
-                if seq.next_element::<de::IgnoredAny>()?.is_some() {
-                    return Err(de::Error::custom("transport sequence exceeds bound"));
-                }
-                Ok(params)
-            }
+        REAL => {
+            let Some((head, tail)) = rest.split_at_checked(std::mem::size_of::<f64>()) else {
+                return Err(BatchDecodeError::Invalid(amphora_api::invalid(
+                    "SQL request",
+                    "truncated batch real parameter",
+                )));
+            };
+            *rest = tail;
+            let mut bits = [0u8; std::mem::size_of::<f64>()];
+            bits.copy_from_slice(head);
+            Ok(amphora_api::Value::Real(f64::from_bits(
+                u64::from_le_bytes(bits),
+            )))
         }
-
-        deserializer.deserialize_seq(ParamsVisitor {
-            decoded_bytes: self.decoded_bytes,
-            budget_refused: self.budget_refused,
-            cover: self.cover,
-        })
+        TEXT => {
+            let len = read_batch_payload_len(rest, min_tail)?;
+            let Some((bytes, tail)) = rest.split_at_checked(len) else {
+                return Err(BatchDecodeError::Invalid(amphora_api::invalid(
+                    "SQL request",
+                    "truncated batch text parameter",
+                )));
+            };
+            *rest = tail;
+            let s = std::str::from_utf8(bytes).map_err(|_| {
+                BatchDecodeError::Invalid(amphora_api::invalid(
+                    "SQL request",
+                    "invalid UTF-8 in batch text parameter",
+                ))
+            })?;
+            if len == 0 {
+                return Ok(amphora_api::Value::Text(String::new()));
+            }
+            charge_decoded_delta(decoded_bytes, len, cover)?;
+            let mut text = String::new();
+            text.reserve_exact(len);
+            let actual_cap = text.capacity();
+            if actual_cap > len {
+                charge_decoded_delta(decoded_bytes, actual_cap.saturating_sub(len), cover)?;
+            }
+            text.push_str(s);
+            Ok(amphora_api::Value::Text(text))
+        }
+        BLOB => {
+            let len = read_batch_payload_len(rest, min_tail)?;
+            let Some((bytes, tail)) = rest.split_at_checked(len) else {
+                return Err(BatchDecodeError::Invalid(amphora_api::invalid(
+                    "SQL request",
+                    "truncated batch blob parameter",
+                )));
+            };
+            *rest = tail;
+            if len == 0 {
+                return Ok(amphora_api::Value::Blob(Vec::new()));
+            }
+            charge_decoded_delta(decoded_bytes, len, cover)?;
+            let mut blob = Vec::new();
+            blob.reserve_exact(len);
+            let actual_cap = blob.capacity();
+            if actual_cap > len {
+                charge_decoded_delta(decoded_bytes, actual_cap.saturating_sub(len), cover)?;
+            }
+            blob.extend_from_slice(bytes);
+            Ok(amphora_api::Value::Blob(blob))
+        }
+        _ => Err(BatchDecodeError::Invalid(amphora_api::invalid(
+            "SQL request",
+            "unknown batch parameter variant",
+        ))),
     }
 }
 
 /// Decodes `SqlRequest::ExecReadBatch` or `SqlRequest::ExecWriteBatch` validating item count
-/// (`<= TX_MAX`), total decoded bytes (`<= REQUEST_MAX`), trailing bytes, and live `MemoryBudget`
-/// room via `cover_bytes` BEFORE allocating per-item storage (zero `Vec::with_capacity` DoS on
-/// hostile varint counts, exact `Vec` capacity charging, zero leaked bytes on refusal). Returns
-/// `None` for other canonical variants.
+/// (`<= TX_MAX`), per-item parameter counts (`<= TX_MAX` and `<= remaining bytes`), total decoded
+/// bytes (`<= REQUEST_MAX`), trailing bytes, and live `MemoryBudget` room via `cover_bytes` BEFORE
+/// allocating any `Vec` or `Value::Text` / `Value::Blob` storage (zero pre-allocation DoS, exact
+/// capacity charging, zero leaked bytes on refusal). Returns `None` for other canonical variants.
 pub(crate) fn decode_prepared_batch(
     payload: &[u8],
     amac: Option<&mut AmacScratch>,
@@ -826,65 +857,92 @@ pub(crate) fn decode_prepared_batch(
     }
 
     let mut decoded_bytes = base_bytes;
-    let mut budget_refused: Option<Refusal> = None;
     let mut batch: Vec<Vec<amphora_api::Value>> = Vec::new();
     let mut outer_charged_cap = 0usize;
     if count > 0
-        && let Err(why) = reserve_exact_charged(
+        && let Err(err) = reserve_exact_charged(
             &mut batch,
             count,
             &mut outer_charged_cap,
             &mut decoded_bytes,
-            &mut budget_refused,
             &mut cover_bytes,
         )
     {
         drop(batch);
-        if let Some(refusal) = budget_refused {
-            return Some(Err(BatchDecodeError::Budget(refusal)));
-        }
-        return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
-            "SQL request",
-            why,
-        ))));
+        return Some(Err(err));
     }
-    let mut de = postcard::Deserializer::from_bytes(rest);
-    for _ in 0..count {
-        let seed = BudgetParamsSeed {
-            decoded_bytes: &mut decoded_bytes,
-            budget_refused: &mut budget_refused,
-            cover: &mut cover_bytes,
+    for item_idx in 0..count {
+        let remaining_items = count.saturating_sub(item_idx.saturating_add(1));
+        let Some(param_count_u64) = read_canonical_varint(&mut rest) else {
+            drop(batch);
+            return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+                "SQL request",
+                "invalid batch parameter count",
+            ))));
         };
-        match seed.deserialize(&mut de) {
-            Ok(params) => batch.push(params),
-            Err(err) => {
-                drop(batch);
-                if let Some(refusal) = budget_refused {
-                    return Some(Err(BatchDecodeError::Budget(refusal)));
+        let Ok(param_count) = usize::try_from(param_count_u64) else {
+            drop(batch);
+            return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+                "SQL request",
+                "transport sequence exceeds bound",
+            ))));
+        };
+        if param_count > amphora_api::TX_MAX {
+            drop(batch);
+            return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+                "SQL request",
+                "transport sequence exceeds bound",
+            ))));
+        }
+        let Some(available_for_item) = rest.len().checked_sub(remaining_items) else {
+            drop(batch);
+            return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+                "SQL request",
+                "truncated batch request",
+            ))));
+        };
+        if param_count > available_for_item {
+            drop(batch);
+            return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+                "SQL request",
+                "truncated batch parameters",
+            ))));
+        }
+        let mut params: Vec<amphora_api::Value> = Vec::new();
+        let mut inner_charged_cap = 0usize;
+        if param_count > 0
+            && let Err(err) = reserve_exact_charged(
+                &mut params,
+                param_count,
+                &mut inner_charged_cap,
+                &mut decoded_bytes,
+                &mut cover_bytes,
+            )
+        {
+            drop(params);
+            drop(batch);
+            return Some(Err(err));
+        }
+        for param_idx in 0..param_count {
+            let remaining_params = param_count.saturating_sub(param_idx.saturating_add(1));
+            let min_tail = remaining_params.saturating_add(remaining_items);
+            match decode_batch_value(&mut rest, min_tail, &mut decoded_bytes, &mut cover_bytes) {
+                Ok(value) => params.push(value),
+                Err(err) => {
+                    drop(params);
+                    drop(batch);
+                    return Some(Err(err));
                 }
-                return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
-                    "SQL request",
-                    &err.to_string(),
-                ))));
             }
         }
+        batch.push(params);
     }
-    match de.finalize() {
-        Ok([]) => {}
-        Ok(_) => {
-            drop(batch);
-            return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
-                "SQL request",
-                "trailing bytes in batch request",
-            ))));
-        }
-        Err(err) => {
-            drop(batch);
-            return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
-                "SQL request",
-                &err.to_string(),
-            ))));
-        }
+    if !rest.is_empty() {
+        drop(batch);
+        return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+            "SQL request",
+            "trailing bytes in batch request",
+        ))));
     }
     Some(Ok(if is_read {
         DecodedBatch::ReadGeneral { id, batch }
@@ -932,7 +990,7 @@ impl<'de> DeserializeSeed<'de> for BoundedParamsInto<'_> {
 /// Decodes a `SqlRequest::ExecRead` or `SqlRequest::ExecWrite` frame straight into `params`,
 /// reusing its backing allocation across frames in a burst while enforcing `amphora_api::TX_MAX`.
 /// Returns `None` for any other `SqlRequest` variant so the caller falls through to
-/// `postcard::from_bytes::<SqlRequest>`.
+/// `decode_strict_request`.
 pub(crate) fn decode_prepared_exec(
     payload: &[u8],
     params: &mut Vec<amphora_api::Value>,
@@ -2990,5 +3048,187 @@ mod tests {
         let mut overlong = vec![0x80 | valid[0], 0x00];
         overlong.extend_from_slice(&valid[1..]);
         assert!(decode_strict_request(&overlong).is_err());
+    }
+
+    /// W4-B3 R3 regressions (`CLAUDE.md §2`, `check-your-boundaries`): direct postcard slice
+    /// decoding in `decode_prepared_batch` matches `postcard` bit-for-bit across all 5 `Value`
+    /// variants, refuses truncated inner param-list hints and truncated/invalid UTF-8 payloads as
+    /// `Invalid` before touching `MemoryBudget`, and charges exact `Value::Blob`/`Value::Text`
+    /// payload bytes before allocating.
+    #[test]
+    fn r3_decode_prepared_batch_matches_postcard_and_charges_blobs_before_allocating() {
+        use crate::serve::SqlRequest;
+
+        // 1. Exact bit-for-bit parity with `postcard` across all 5 Value variants (both Read & Write).
+        let mixed_batch = vec![
+            vec![],
+            vec![
+                Value::Null,
+                Value::Integer(0),
+                Value::Integer(1),
+                Value::Integer(-1),
+                Value::Integer(63),
+                Value::Integer(64),
+                Value::Integer(-64),
+                Value::Integer(-65),
+                Value::Integer(i64::MIN),
+                Value::Integer(i64::MAX),
+            ],
+            vec![
+                Value::Real(0.0),
+                Value::Real(-0.0),
+                Value::Real(1.5),
+                Value::Real(-f64::MIN_POSITIVE),
+                Value::Real(f64::MAX),
+                Value::Real(f64::MIN),
+                Value::Real(f64::INFINITY),
+                Value::Real(f64::NEG_INFINITY),
+                Value::Real(f64::NAN),
+            ],
+            vec![
+                Value::Text(String::new()),
+                Value::Text("hello".to_owned()),
+                Value::Text("é🚀日本語".to_owned()),
+                Value::Blob(Vec::new()),
+                Value::Blob(vec![0]),
+                Value::Blob(vec![0xab; 4097]),
+            ],
+        ];
+        let assert_values_bit_equal = |got: &[Vec<Value>], expected: &[Vec<Value>]| {
+            assert_eq!(got.len(), expected.len());
+            for (g_row, e_row) in got.iter().zip(expected.iter()) {
+                assert_eq!(g_row.len(), e_row.len());
+                for (g, e) in g_row.iter().zip(e_row.iter()) {
+                    match (g, e) {
+                        (Value::Real(a), Value::Real(b)) => assert_eq!(a.to_bits(), b.to_bits()),
+                        _ => assert_eq!(g, e),
+                    }
+                }
+            }
+        };
+        for is_read in [true, false] {
+            let req = if is_read {
+                SqlRequest::ExecReadBatch {
+                    id: 42,
+                    batch: mixed_batch.clone(),
+                }
+            } else {
+                SqlRequest::ExecWriteBatch {
+                    id: 42,
+                    batch: mixed_batch.clone(),
+                }
+            };
+            let wire = postcard::to_allocvec(&req).unwrap();
+            let decoded = decode_prepared_batch(&wire, None, |_| Ok(()))
+                .unwrap()
+                .unwrap();
+            match (is_read, decoded) {
+                (true, DecodedBatch::ReadGeneral { id, batch }) => {
+                    assert_eq!(id, 42);
+                    assert_values_bit_equal(&batch, &mixed_batch);
+                }
+                (false, DecodedBatch::Write { id, batch }) => {
+                    assert_eq!(id, 42);
+                    assert_values_bit_equal(&batch, &mixed_batch);
+                }
+                _ => panic!("unexpected DecodedBatch variant"),
+            }
+        }
+
+        // 2. Truncated inner param-list hint (5-byte frame claiming TX_MAX params) returns Invalid,
+        //    NOT Budget(TooLarge), even under a tiny 64-byte cover limit (R3 P4 Suggestion #2).
+        let mut trunc_hint = vec![u8::try_from(EXEC_READ_BATCH_TAG).unwrap(), 0, 1];
+        varint(&mut trunc_hint, u64::try_from(amphora_api::TX_MAX).unwrap());
+        assert!(trunc_hint.len() <= 6);
+        let mut max_charged_trunc = 0u64;
+        let trunc_err = decode_prepared_batch(&trunc_hint, None, |b| {
+            max_charged_trunc = max_charged_trunc.max(b);
+            if b > 64 {
+                Err(Refusal::TooLarge {
+                    what: "budget".to_owned(),
+                    size: usize::try_from(b).unwrap_or(usize::MAX),
+                    limit: 64,
+                })
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(trunc_err, BatchDecodeError::Invalid(_)),
+            "truncated inner hint must return Invalid, not Budget: {trunc_err:?}"
+        );
+        assert!(
+            max_charged_trunc <= 64,
+            "truncated inner hint must not charge inner param slots: {max_charged_trunc}"
+        );
+
+        // 3. Truncated Value::Blob / Value::Text payload and invalid UTF-8 refuse Invalid with 0
+        //    payload charge before any allocation.
+        let mut trunc_blob = vec![u8::try_from(EXEC_READ_BATCH_TAG).unwrap(), 0, 1, 1];
+        varint(&mut trunc_blob, BLOB);
+        varint(&mut trunc_blob, 1 << 20);
+        trunc_blob.extend_from_slice(&[1, 2, 3]);
+        assert!(matches!(
+            decode_prepared_batch(&trunc_blob, None, |b| {
+                assert!(
+                    b < 1024,
+                    "truncated blob must not charge claimed length {b}"
+                );
+                Ok(())
+            }),
+            Some(Err(BatchDecodeError::Invalid(_)))
+        ));
+
+        let mut bad_utf8 = vec![u8::try_from(EXEC_READ_BATCH_TAG).unwrap(), 0, 1, 1];
+        varint(&mut bad_utf8, TEXT);
+        varint(&mut bad_utf8, 2);
+        bad_utf8.extend_from_slice(&[0xff, 0xfe]);
+        assert!(matches!(
+            decode_prepared_batch(&bad_utf8, None, |b| {
+                assert!(b < 1024);
+                Ok(())
+            }),
+            Some(Err(BatchDecodeError::Invalid(_)))
+        ));
+
+        // 4. Pre-allocation budget refusal on 4 MiB + 1 B Value::Blob and Value::Text:
+        //    exact payload size is charged before allocation (zero 2x Vec<u8> doubling).
+        let big_len = (4 << 20) + 1;
+        for val in [
+            Value::Blob(vec![0xab; big_len]),
+            Value::Text("x".repeat(big_len)),
+        ] {
+            let wire = postcard::to_allocvec(&SqlRequest::ExecReadBatch {
+                id: 7,
+                batch: vec![vec![val]],
+            })
+            .unwrap();
+            let mut charged_attempt = 0u64;
+            let err = decode_prepared_batch(&wire, None, |b| {
+                charged_attempt = b;
+                if b > (2 << 20) {
+                    Err(Refusal::TooLarge {
+                        what: "memory".to_owned(),
+                        size: usize::try_from(b).unwrap_or(usize::MAX),
+                        limit: 2 << 20,
+                    })
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap()
+            .unwrap_err();
+            assert!(
+                matches!(err, BatchDecodeError::Budget(Refusal::TooLarge { .. })),
+                "expected Budget(TooLarge), got {err:?}"
+            );
+            assert!(
+                charged_attempt <= u64::try_from(big_len + 256).unwrap(),
+                "expected exact pre-alloc charge <= {}, got {charged_attempt}",
+                big_len + 256
+            );
+        }
     }
 }

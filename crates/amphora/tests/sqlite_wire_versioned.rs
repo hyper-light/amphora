@@ -5084,8 +5084,12 @@ fn r2_v1_pipelined_exec_read_burst_and_records_enforce_shared_deadline() {
     use amphora::serve::SqlPipe as _;
 
     // Part 1: SqlEngine::Sqlite run_read_burst (AMAC + alternating ExecRead).
+    // Uses <= 8192 pre-encoded frames (~98 KiB, single TCP read) on a raw socket with a tight
+    // 15ms deadline so wire timing excludes client postcard serde and never TCP-splits in debug.
     {
-        const DEADLINE: Duration = Duration::from_millis(50);
+        use std::io::Read as _;
+
+        const DEADLINE: Duration = Duration::from_millis(15);
         let dir = tempfile::tempdir().unwrap();
         let daemon = Daemon::start_versioned(ServerSpec {
             deadline: DEADLINE,
@@ -5097,8 +5101,6 @@ fn r2_v1_pipelined_exec_read_burst_and_records_enforce_shared_deadline() {
             let raw = daemon.sqlite().connect().unwrap();
             raw.execute("CREATE TABLE big_dl (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")
                 .unwrap();
-            raw.execute("CREATE TABLE slow_dl (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)")
-                .unwrap();
             raw.execute("BEGIN").unwrap();
             for i in 1..=256i64 {
                 raw.execute(format!(
@@ -5108,76 +5110,130 @@ fn r2_v1_pipelined_exec_read_burst_and_records_enforce_shared_deadline() {
             }
             raw.execute("COMMIT").unwrap();
         }
-        let mut c = SqlClient::connect(
-            &daemon.native_addr().unwrap().to_string(),
-            &Keys::plain(SECRET.to_vec()),
-            Duration::from_secs(30),
-        )
-        .unwrap();
-        let (sel, _) = c.prepare("SELECT v FROM big_dl WHERE id = ?1").unwrap();
-        let (sel2, _) = c.prepare("SELECT id, v FROM big_dl WHERE id = ?1").unwrap();
-        let (slow_ins, _) = c
-            .prepare(
-                "INSERT INTO slow_dl (id, n) SELECT ?1, count(*) FROM (\
-                 WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?2) \
-                 SELECT x FROM c)",
-            )
-            .unwrap();
-
-        let mut k: i64 = 1000;
-        let mut next_id = 1i64;
-        loop {
-            let t0 = std::time::Instant::now();
-            let ans = c
-                .ask(&SqlRequest::ExecWrite {
-                    id: slow_ins,
-                    params: vec![Value::Integer(next_id), Value::Integer(k)],
+        let mut s = r2_open_raw_q_tcp(daemon.native_addr().unwrap(), SECRET);
+        r2_send_raw(
+            &mut s,
+            &postcard::to_allocvec(&SqlRequest::Hello {
+                oldest: 1,
+                newest: amphora::serve::SQL_VERSION,
+            })
+            .unwrap(),
+        );
+        assert!(matches!(
+            r2_read_answer(&mut s),
+            SqlAnswer::Agreed(amphora::serve::SQL_VERSION)
+        ));
+        let prepare_raw = |s: &mut std::net::TcpStream, sql: &str| -> u32 {
+            r2_send_raw(
+                s,
+                &postcard::to_allocvec(&SqlRequest::Prepare {
+                    sql: sql.to_owned(),
                 })
-                .unwrap();
+                .unwrap(),
+            );
+            match r2_read_answer(s) {
+                SqlAnswer::Prepared { id, .. } => id,
+                other => panic!("prepare {sql}: {other:?}"),
+            }
+        };
+        let sel = prepare_raw(&mut s, "SELECT v FROM big_dl WHERE id = ?1");
+        let sel2 = prepare_raw(&mut s, "SELECT id, v FROM big_dl WHERE id = ?1");
+        // Pure read-only recursive CTE avoids disk F_FULLFSYNC timeouts under the 15ms deadline.
+        let slow_sel = prepare_raw(
+            &mut s,
+            "SELECT count(*) FROM (\
+             WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?1) \
+             SELECT x FROM c)",
+        );
+
+        let read_raw_frame = |s: &mut std::net::TcpStream| -> Vec<u8> {
+            let mut lb = [0u8; 4];
+            s.read_exact(&mut lb).unwrap();
+            let mut body = vec![0u8; u32::from_le_bytes(lb) as usize];
+            s.read_exact(&mut body).unwrap();
+            body
+        };
+
+        let mut k: i64 = 500;
+        for _ in 0..64 {
+            let payload = postcard::to_allocvec(&SqlRequest::ExecRead {
+                id: slow_sel,
+                params: vec![Value::Integer(k)],
+            })
+            .unwrap();
+            let t0 = std::time::Instant::now();
+            r2_send_raw(&mut s, &payload);
+            let ans = r2_read_answer(&mut s);
             let dt = t0.elapsed();
-            next_id += 1;
             match ans {
                 SqlAnswer::Tables(_)
-                    if dt >= Duration::from_millis(28) && dt <= Duration::from_millis(42) =>
+                    if dt >= Duration::from_millis(8) && dt <= Duration::from_millis(12) =>
                 {
                     break;
                 }
-                SqlAnswer::Tables(_) if dt < Duration::from_millis(28) => k = (k * 3) / 2 + 100,
+                SqlAnswer::Tables(_) if dt < Duration::from_millis(8) => k = (k * 3) / 2 + 100,
                 SqlAnswer::Tables(_) => k = (k * 3) / 4,
                 _ => {
                     k /= 2;
-                    assert!(k >= 50, "calibration failed");
+                    assert!(k >= 20, "calibration failed");
                 }
             }
         }
-        for _ in 0..10 {
-            let warm: Vec<SqlRequest> = (0..32768i64)
-                .map(|_| SqlRequest::ExecRead {
-                    id: sel,
-                    params: vec![Value::Integer(999_999)],
-                })
-                .collect();
-            let _ = c.pipeline(&warm).unwrap();
+
+        // Warm FrameReader to >= 100 KiB so <= 8192 frames (~98 KiB) arrive in one TCP read.
+        const BURST_FRAMES: usize = 8192;
+        let warm_one = postcard::to_allocvec(&SqlRequest::ExecRead {
+            id: sel,
+            params: vec![Value::Integer(999_999)],
+        })
+        .unwrap();
+        let mut warm_pipe = Vec::with_capacity(BURST_FRAMES * (warm_one.len() + 4));
+        for _ in 0..BURST_FRAMES {
+            warm_pipe.extend_from_slice(&u32::try_from(warm_one.len()).unwrap().to_le_bytes());
+            warm_pipe.extend_from_slice(&warm_one);
+        }
+        for _ in 0..4 {
+            s.write_all(&warm_pipe).unwrap();
+            s.flush().unwrap();
+            for _ in 0..BURST_FRAMES {
+                let _ = read_raw_frame(&mut s);
+            }
         }
 
-        // Case 1A: slow write + 24576 homogeneous AMAC ExecRead.
-        let mut reqs = Vec::with_capacity(24577);
-        reqs.push(SqlRequest::ExecWrite {
-            id: slow_ins,
-            params: vec![Value::Integer(next_id), Value::Integer(k)],
-        });
-        for i in 0..24576i64 {
-            reqs.push(SqlRequest::ExecRead {
+        // Case 1A: 1 calibrated slow read + 8191 homogeneous AMAC ExecRead (~98 KiB, 1 TCP read).
+        let mut pipe_a = Vec::with_capacity(BURST_FRAMES * 16);
+        let slow_frame = postcard::to_allocvec(&SqlRequest::ExecRead {
+            id: slow_sel,
+            params: vec![Value::Integer(k)],
+        })
+        .unwrap();
+        pipe_a.extend_from_slice(&u32::try_from(slow_frame.len()).unwrap().to_le_bytes());
+        pipe_a.extend_from_slice(&slow_frame);
+        for i in 0..(BURST_FRAMES - 1) {
+            let f = postcard::to_allocvec(&SqlRequest::ExecRead {
                 id: sel,
-                params: vec![Value::Integer((i % 256) + 1)],
-            });
+                params: vec![Value::Integer((i64::try_from(i).unwrap() % 256) + 1)],
+            })
+            .unwrap();
+            pipe_a.extend_from_slice(&u32::try_from(f.len()).unwrap().to_le_bytes());
+            pipe_a.extend_from_slice(&f);
         }
         let t0 = std::time::Instant::now();
-        let ans = c.pipeline(&reqs).unwrap();
+        s.write_all(&pipe_a).unwrap();
+        s.flush().unwrap();
+        let mut raw_replies = Vec::with_capacity(BURST_FRAMES);
+        for _ in 0..BURST_FRAMES {
+            raw_replies.push(read_raw_frame(&mut s));
+        }
         let dt = t0.elapsed();
-        let timeouts = ans
+        let timeouts = raw_replies
             .iter()
-            .filter(|a| matches!(a, SqlAnswer::Refused(Refusal::Timeout)))
+            .filter(|body| {
+                matches!(
+                    postcard::from_bytes::<SqlAnswer>(body).unwrap(),
+                    SqlAnswer::Refused(Refusal::Timeout)
+                )
+            })
             .count();
         assert!(
             timeouts >= 1 || dt <= DEADLINE.saturating_mul(2),
@@ -5185,19 +5241,35 @@ fn r2_v1_pipelined_exec_read_burst_and_records_enforce_shared_deadline() {
             dt.as_millis()
         );
 
-        // Case 1B: 32768 alternating ExecRead frames.
-        let alt: Vec<SqlRequest> = (0..32768i64)
-            .map(|i| SqlRequest::ExecRead {
+        // Case 1B: 1 calibrated slow read + 8191 alternating ExecRead (~98 KiB, 1 TCP read).
+        let mut pipe_b = Vec::with_capacity(BURST_FRAMES * 16);
+        pipe_b.extend_from_slice(&u32::try_from(slow_frame.len()).unwrap().to_le_bytes());
+        pipe_b.extend_from_slice(&slow_frame);
+        for i in 0..(BURST_FRAMES - 1) {
+            let f = postcard::to_allocvec(&SqlRequest::ExecRead {
                 id: if i % 2 == 0 { sel } else { sel2 },
-                params: vec![Value::Integer((i % 256) + 1)],
+                params: vec![Value::Integer((i64::try_from(i).unwrap() % 256) + 1)],
             })
-            .collect();
+            .unwrap();
+            pipe_b.extend_from_slice(&u32::try_from(f.len()).unwrap().to_le_bytes());
+            pipe_b.extend_from_slice(&f);
+        }
         let t0 = std::time::Instant::now();
-        let ans = c.pipeline(&alt).unwrap();
+        s.write_all(&pipe_b).unwrap();
+        s.flush().unwrap();
+        raw_replies.clear();
+        for _ in 0..BURST_FRAMES {
+            raw_replies.push(read_raw_frame(&mut s));
+        }
         let dt = t0.elapsed();
-        let timeouts = ans
+        let timeouts = raw_replies
             .iter()
-            .filter(|a| matches!(a, SqlAnswer::Refused(Refusal::Timeout)))
+            .filter(|body| {
+                matches!(
+                    postcard::from_bytes::<SqlAnswer>(body).unwrap(),
+                    SqlAnswer::Refused(Refusal::Timeout)
+                )
+            })
             .count();
         assert!(
             timeouts >= 1 || dt <= DEADLINE.saturating_mul(2),
@@ -5390,4 +5462,355 @@ fn r2_v1_active_escrow_exec_read_pipeline_scales_linearly() {
         !(ratio > 2.5 && ms_4000 > 300.0),
         "active-escrow ExecRead pipeline scaled quadratically: ratio={ratio:.2}x, ms_4000={ms_4000:.1}ms"
     );
+}
+
+/// W4-B3 R3 regressions (`CLAUDE.md §2`, `AC-MB.1.2`):
+/// 1) `run_read_burst` / `next_burst_read` release each completed `ReadReq::Sql` frame before the
+///    next decode and before `finish_burst_fallback` (no O(N) `Use::Queues` accumulation across
+///    48x32 KiB pipelined reads followed by a 1.28 MiB read).
+/// 2) `params_scratch` releases drained or cleared `Value::Blob`/`Value::Text` payload charges
+///    immediately across `ExecRead`, early-error `ExecRead`, and `ExecWrite` before subsequent
+///    `ExecReadBatch` frames in the same burst.
+/// 3) `decode_prepared_batch` charges exact `Value::Blob` / `Value::Text` payload bytes before
+///    allocating (refusing `4 MiB + 1 B` under `6 MiB` headroom with `size <= 4 MiB + 256 B`,
+///    zero 2x `Vec<u8>` doubling overshoot, and exact `0` `Use::Queues` held afterward).
+#[test]
+fn r3_burst_charge_releases_sql_and_params_blobs_and_batch_charges_blobs_pre_alloc() {
+    use amphora::memory::{Budget, Reading, Readings, Use};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    struct FedLimit(Arc<AtomicU64>);
+    impl Readings for FedLimit {
+        fn read(&self) -> Reading {
+            Reading {
+                limit: Some(self.0.load(Ordering::SeqCst)),
+                resident: Some(0),
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let limit = Arc::new(AtomicU64::new(1 << 40));
+    let budget = Budget::new(Box::new(FedLimit(Arc::clone(&limit))));
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(Arc::clone(&budget)),
+        cores: Some(2),
+        ..spec(dir.path())
+    })
+    .unwrap();
+    let addr = daemon.native_addr().unwrap();
+
+    {
+        let mut setup = tcp(&daemon);
+        let mut stmts = vec![
+            st(
+                "CREATE TABLE pt_r3 (id INTEGER PRIMARY KEY, v TEXT NOT NULL)",
+                vec![],
+            ),
+            st("INSERT INTO pt_r3 (id, v) VALUES (1, 'ok')", vec![]),
+            st(
+                "CREATE TABLE big_r3 (id INTEGER PRIMARY KEY, v BLOB NOT NULL)",
+                vec![],
+            ),
+            st(
+                "CREATE TABLE wr_r3 (id INTEGER PRIMARY KEY, v BLOB NOT NULL)",
+                vec![],
+            ),
+        ];
+        for id in 1..=20i64 {
+            stmts.push(st(
+                "INSERT INTO big_r3 (id, v) VALUES (?1, ?2)",
+                vec![Value::Integer(id), Value::Blob(vec![7u8; 64 << 10])],
+            ));
+        }
+        setup.write(stmts).unwrap();
+    }
+    let wait_idle = |budget: &Budget| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while budget.held(Use::Sessions) != 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    };
+    wait_idle(&budget);
+
+    // 1) Case A: 48x32 KiB SqlRequest::Read + 1.28 MiB fallback Read under 1.75 MiB headroom.
+    {
+        limit.store(1 << 40, Ordering::SeqCst);
+        let mut s = r2_open_raw_q_tcp(addr, SECRET);
+        r2_send_raw(
+            &mut s,
+            &postcard::to_allocvec(&SqlRequest::Hello {
+                oldest: 1,
+                newest: amphora::serve::SQL_VERSION,
+            })
+            .unwrap(),
+        );
+        assert!(matches!(
+            r2_read_answer(&mut s),
+            SqlAnswer::Agreed(amphora::serve::SQL_VERSION)
+        ));
+        let warm_big = postcard::to_allocvec(&SqlRequest::Read(st(
+            "SELECT 1",
+            vec![Value::Blob(vec![0u8; 130 << 10])],
+        )))
+        .unwrap();
+        for _ in 0..2 {
+            r2_send_raw(&mut s, &warm_big);
+            assert!(matches!(r2_read_answer(&mut s), SqlAnswer::Tables(_)));
+        }
+        let mut pt_params = Vec::with_capacity(1000);
+        pt_params.push(Value::Integer(1));
+        pt_params.extend(std::iter::repeat_n(Value::Null, 999));
+        let pt_frame = postcard::to_allocvec(&SqlRequest::Read(st(
+            "SELECT v FROM pt_r3 WHERE id = ?1",
+            pt_params,
+        )))
+        .unwrap();
+        let big_frame = postcard::to_allocvec(&SqlRequest::Read(st(
+            "SELECT v FROM big_r3 ORDER BY id",
+            vec![],
+        )))
+        .unwrap();
+        r2_send_raw(&mut s, &pt_frame);
+        assert!(matches!(r2_read_answer(&mut s), SqlAnswer::Tables(_)));
+
+        let n = 48usize;
+        let mut pipe = Vec::with_capacity(n * (pt_frame.len() + 4) + big_frame.len() + 4);
+        for _ in 0..n {
+            pipe.extend_from_slice(&u32::try_from(pt_frame.len()).unwrap().to_le_bytes());
+            pipe.extend_from_slice(&pt_frame);
+        }
+        pipe.extend_from_slice(&u32::try_from(big_frame.len()).unwrap().to_le_bytes());
+        pipe.extend_from_slice(&big_frame);
+
+        let peak_q = Arc::new(AtomicU64::new(0));
+        let stop_poll = Arc::new(AtomicBool::new(false));
+        let b_poll = Arc::clone(&budget);
+        let pq = Arc::clone(&peak_q);
+        let sp = Arc::clone(&stop_poll);
+        let poller = std::thread::spawn(move || {
+            while !sp.load(Ordering::Relaxed) {
+                pq.fetch_max(b_poll.held(Use::Queues), Ordering::Relaxed);
+                std::hint::spin_loop();
+            }
+        });
+
+        let headroom: u64 = 1_750_000;
+        limit.store(held_total(&budget) + headroom, Ordering::SeqCst);
+        s.write_all(&pipe).unwrap();
+        s.flush().unwrap();
+        for i in 0..n {
+            let ans = r2_read_answer(&mut s);
+            assert!(
+                matches!(ans, SqlAnswer::Tables(_)),
+                "Case A frame {i} failed: {ans:?}"
+            );
+        }
+        let big_ans = r2_read_answer(&mut s);
+        stop_poll.store(true, Ordering::Relaxed);
+        poller.join().unwrap();
+        assert!(
+            matches!(&big_ans, SqlAnswer::Tables(ts) if ts.len() == 1 && ts[0].rows.len() == 20),
+            "Case A Frame 49 must succeed inside 1.75 MiB headroom, got {big_ans:?}"
+        );
+        let peak = peak_q.load(Ordering::Relaxed);
+        assert!(
+            peak <= 128 * 1024,
+            "Case A peak Use::Queues must stay <= 128 KiB (single live ReadReq::Sql), got {peak}"
+        );
+        limit.store(1 << 40, Ordering::SeqCst);
+        drop(s);
+        wait_idle(&budget);
+    }
+
+    // 2) Case B: ExecRead(64 KiB blob) -> ExecRead([]) -> ExecReadBatch(32x1000), plus
+    //    early-error ExecRead(unknown_id, 64 KiB blob) and ExecWrite(64 KiB blob).
+    {
+        limit.store(1 << 40, Ordering::SeqCst);
+        let mut s = r2_open_raw_q_tcp(addr, SECRET);
+        r2_send_raw(
+            &mut s,
+            &postcard::to_allocvec(&SqlRequest::Hello {
+                oldest: 1,
+                newest: amphora::serve::SQL_VERSION,
+            })
+            .unwrap(),
+        );
+        assert!(matches!(
+            r2_read_answer(&mut s),
+            SqlAnswer::Agreed(amphora::serve::SQL_VERSION)
+        ));
+        let prepare_raw = |s: &mut std::net::TcpStream, sql: &str| -> u32 {
+            r2_send_raw(
+                s,
+                &postcard::to_allocvec(&SqlRequest::Prepare {
+                    sql: sql.to_owned(),
+                })
+                .unwrap(),
+            );
+            match r2_read_answer(s) {
+                SqlAnswer::Prepared { id, .. } => id,
+                other => panic!("prepare {sql}: {other:?}"),
+            }
+        };
+        let sel_one = prepare_raw(&mut s, "SELECT 1");
+        let upd_wr = prepare_raw(&mut s, "UPDATE wr_r3 SET v = ?2 WHERE id = ?1");
+        let ins_wr = prepare_raw(&mut s, "INSERT INTO wr_r3 (id, v) VALUES (?1, ?2)");
+
+        let warm_req = postcard::to_allocvec(&SqlRequest::Read(st(
+            "SELECT 1",
+            vec![Value::Blob(vec![0u8; 130 << 10])],
+        )))
+        .unwrap();
+        for _ in 0..2 {
+            r2_send_raw(&mut s, &warm_req);
+            assert!(matches!(r2_read_answer(&mut s), SqlAnswer::Tables(_)));
+        }
+
+        let f_blob_read = postcard::to_allocvec(&SqlRequest::ExecRead {
+            id: sel_one,
+            params: vec![Value::Blob(vec![1u8; 64 << 10])],
+        })
+        .unwrap();
+        let f_empty_read = postcard::to_allocvec(&SqlRequest::ExecRead {
+            id: sel_one,
+            params: vec![],
+        })
+        .unwrap();
+        let f_bad_id_blob = postcard::to_allocvec(&SqlRequest::ExecRead {
+            id: u32::MAX,
+            params: vec![Value::Blob(vec![2u8; 64 << 10])],
+        })
+        .unwrap();
+        let f_blob_write = postcard::to_allocvec(&SqlRequest::ExecWrite {
+            id: upd_wr,
+            params: vec![Value::Integer(-1), Value::Blob(vec![3u8; 64 << 10])],
+        })
+        .unwrap();
+        let f_batch = r2_build_null_batch(8, sel_one, 32, 1000, &[]);
+        let headroom: u64 = 1_060_000;
+
+        // 2a: ExecRead(64 KiB blob) -> ExecRead([]) -> ExecReadBatch(32x1000).
+        let mut pipe = Vec::new();
+        for f in [&f_blob_read, &f_empty_read, &f_batch] {
+            pipe.extend_from_slice(&u32::try_from(f.len()).unwrap().to_le_bytes());
+            pipe.extend_from_slice(f);
+        }
+        limit.store(held_total(&budget) + headroom, Ordering::SeqCst);
+        s.write_all(&pipe).unwrap();
+        s.flush().unwrap();
+        assert!(matches!(r2_read_answer(&mut s), SqlAnswer::Tables(_)));
+        assert!(matches!(r2_read_answer(&mut s), SqlAnswer::Tables(_)));
+        let a3 = r2_read_answer(&mut s);
+        assert!(
+            matches!(&a3, SqlAnswer::Batch(v) if v.len() == 32),
+            "Case B2a ExecReadBatch must succeed after dropped ExecRead blob, got {a3:?}"
+        );
+
+        // 2b: Early-error ExecRead(unknown_id, 64 KiB blob) -> ExecReadBatch(32x1000).
+        limit.store(1 << 40, Ordering::SeqCst);
+        for _ in 0..2 {
+            r2_send_raw(&mut s, &warm_req);
+            assert!(matches!(r2_read_answer(&mut s), SqlAnswer::Tables(_)));
+        }
+        pipe.clear();
+        for f in [&f_bad_id_blob, &f_batch] {
+            pipe.extend_from_slice(&u32::try_from(f.len()).unwrap().to_le_bytes());
+            pipe.extend_from_slice(f);
+        }
+        limit.store(held_total(&budget) + headroom, Ordering::SeqCst);
+        s.write_all(&pipe).unwrap();
+        s.flush().unwrap();
+        assert!(matches!(
+            r2_read_answer(&mut s),
+            SqlAnswer::Refused(Refusal::Invalid { .. })
+        ));
+        let b2 = r2_read_answer(&mut s);
+        assert!(
+            matches!(&b2, SqlAnswer::Batch(v) if v.len() == 32),
+            "Case B2b ExecReadBatch must succeed after early-error ExecRead blob, got {b2:?}"
+        );
+
+        // 2c: ExecWrite(64 KiB blob) -> ExecReadBatch(32x1000).
+        limit.store(1 << 40, Ordering::SeqCst);
+        for _ in 0..2 {
+            r2_send_raw(&mut s, &warm_req);
+            assert!(matches!(r2_read_answer(&mut s), SqlAnswer::Tables(_)));
+        }
+        pipe.clear();
+        for f in [&f_blob_write, &f_batch] {
+            pipe.extend_from_slice(&u32::try_from(f.len()).unwrap().to_le_bytes());
+            pipe.extend_from_slice(f);
+        }
+        limit.store(held_total(&budget) + headroom, Ordering::SeqCst);
+        s.write_all(&pipe).unwrap();
+        s.flush().unwrap();
+        assert!(matches!(r2_read_answer(&mut s), SqlAnswer::Tables(_)));
+        let c2 = r2_read_answer(&mut s);
+        assert!(
+            matches!(&c2, SqlAnswer::Batch(v) if v.len() == 32),
+            "Case B2c ExecReadBatch must succeed after ExecWrite blob, got {c2:?}"
+        );
+        limit.store(1 << 40, Ordering::SeqCst);
+
+        // 3) Blocker 2: 4 MiB + 1 B Value::Blob and Value::Text refused pre-alloc under 6 MiB.
+        let blob_len = (4 << 20) + 1;
+        for (label, req) in [
+            (
+                "ExecReadBatch Blob",
+                SqlRequest::ExecReadBatch {
+                    id: sel_one,
+                    batch: vec![vec![Value::Blob(vec![0xab; blob_len])]],
+                },
+            ),
+            (
+                "ExecReadBatch Text",
+                SqlRequest::ExecReadBatch {
+                    id: sel_one,
+                    batch: vec![vec![Value::Text("x".repeat(blob_len))]],
+                },
+            ),
+            (
+                "ExecWriteBatch Blob",
+                SqlRequest::ExecWriteBatch {
+                    id: ins_wr,
+                    batch: vec![vec![Value::Integer(2), Value::Blob(vec![0xcd; blob_len])]],
+                },
+            ),
+        ] {
+            // Settle FrameReader back down to tiny idle capacity before each 4 MiB test so 6 MiB
+            // headroom covers the 4 MiB wire frame (~2 MiB free) and refuses pre-allocation.
+            limit.store(1 << 40, Ordering::SeqCst);
+            for _ in 0..2 {
+                r2_send_raw(&mut s, &f_empty_read);
+                assert!(matches!(r2_read_answer(&mut s), SqlAnswer::Tables(_)));
+            }
+            let payload = postcard::to_allocvec(&req).unwrap();
+            limit.store(held_total(&budget) + (6 << 20), Ordering::SeqCst);
+            r2_send_raw(&mut s, &payload);
+            let ans = r2_read_answer(&mut s);
+            match ans {
+                SqlAnswer::Refused(Refusal::TooLarge { size, limit, .. }) => {
+                    assert!(
+                        size <= blob_len + 256,
+                        "{label}: expected exact pre-alloc charge <= {}, got size={size} (limit={limit})",
+                        blob_len + 256
+                    );
+                }
+                other => panic!("{label}: expected TooLarge, got {other:?}"),
+            }
+            assert_eq!(
+                budget.held(Use::Queues),
+                0,
+                "{label}: Use::Queues must refund to 0 after refusal"
+            );
+            limit.store(1 << 40, Ordering::SeqCst);
+        }
+
+        drop(s);
+        wait_idle(&budget);
+    }
+    assert_eq!(budget.held(Use::Queues), 0);
 }
