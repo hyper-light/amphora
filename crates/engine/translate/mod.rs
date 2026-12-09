@@ -86,9 +86,7 @@ pub(crate) fn translate(
 ) -> Result<Program> {
     let (input, bridged_ast) = match source {
         pg_bridge::PlanSource::Sql(sql) => (sql, None),
-        pg_bridge::PlanSource::Bridged(bridged) => {
-            ("", Some(bridged.with_schema_version(schema.schema_version)))
-        }
+        pg_bridge::PlanSource::Bridged(bridged) => ("", Some(Arc::clone(bridged))),
     };
     tracing::trace!("querying {}", input);
     let change_cnt_on = matches!(

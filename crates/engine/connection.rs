@@ -3856,15 +3856,11 @@ impl Connection {
         let heap_bytes = crate::translate::pg_bridge::stmt_heap_bytes(&stmt);
         self.sync_versioned_schema_if_idle()?;
         self.maybe_update_schema();
-        let (compiled_schema_version, compiled_schema_fingerprint) = {
-            let schema = self.schema.read();
-            (schema.schema_version, schema.ddl_fingerprint())
-        };
+        let compiled_schema_fingerprint = self.schema.read().ddl_fingerprint();
         let compiled_non_main_fingerprint = self.non_main_ddl_fingerprint();
         let bridged = Arc::new(crate::translate::pg_bridge::BridgedAst::new(
             stmt,
             heap_bytes,
-            compiled_schema_version,
             compiled_schema_fingerprint,
             compiled_non_main_fingerprint,
         ));

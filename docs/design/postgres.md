@@ -1725,10 +1725,9 @@ flowchart LR
    - Each bridged `PreparedProgram` directly owns `bridged_ast: Option<Arc<BridgedAst>>` (holding
      the shared `Arc<ast::Stmt>`, exhaustive iterative `stmt_heap_bytes` including
      `Vec::capacity()` backing buffers, windows, casts, `USING`, and `TableStar`,
-     `compiled_schema_version`, `compiled_schema_fingerprint`, and
-     `compiled_non_main_fingerprint`). There is no connection-global AST map and no synthetic SQL
-     key in `parse_sql`: raw SQL with leading NUL bytes goes strictly through `Dialect::parse` and
-     fails with `LexerError`.
+     `compiled_schema_fingerprint`, and `compiled_non_main_fingerprint`). There is no
+     connection-global AST map and no synthetic SQL key in `parse_sql`: raw SQL with leading NUL
+     bytes goes strictly through `Dialect::parse` and fails with `LexerError`.
    - `PreparedProgram::heap_bytes()` includes `bridged_ast.heap_bytes` directly into
      `Statement::memory_footprint_bytes()` -> `Use::Sessions` `Budget` (`AC-MB.1.2`), `portal.rs`
      deduplicates shared `Arc<ast::Stmt>` accounting between `Analyzed` and `Compiled`, and
@@ -1736,15 +1735,18 @@ flowchart LR
      with zero residual entries. `execute.rs::engine()` maps `LimboError::OutOfMemory` to SQLSTATE
      `53200` and `LimboError::SchemaUpdated` to `40001`.
    - `Statement::reprepare()`, `Statement::choose_plan()`, `compile_cmd` schema retry, and
-     `BackgroundSearch` pass a typed `PlanSource::{Sql, Bridged}`. Zero-parse recompile requires
-     both the connection's `TEMP`/attached schema fingerprint (`non_main_ddl_fingerprint`) to be
-     unchanged and either `schema.schema_version == compiled_schema_version` or the lazily cached
-     canonical `Schema::ddl_fingerprint()` (covering all tables, column `ty_params`/defaults/
-     checks/collations/generated/flags, foreign keys, unique sets, PK layouts, indexes and
-     `where_clause`/column expressions/states, views, triggers, sequences, and `type_registry`,
-     excluding only `sqlite_stat1` and `__turso_internal_column_stats`) to match. Any user/catalog
-     DDL, `CREATE TEMP TABLE`, or `ATTACH DATABASE` fails closed with `LimboError::SchemaUpdated`
-     so PG callers re-analyze against `pg_catalog`.
+     `BackgroundSearch` pass a typed `PlanSource::{Sql, Bridged}`. Zero-parse recompile
+     unconditionally validates both the connection's `TEMP`/attached schema fingerprint
+     (`non_main_ddl_fingerprint`) and the lazily cached canonical `Schema::ddl_fingerprint()`
+     (an `OnceLock<u128>` initialized at prepare time so unchanged `Arc<Schema>` snapshots check
+     it via a single atomic load with zero allocations, covering all tables, column
+     `ty_params`/defaults/checks/collations/generated/flags, foreign keys, unique sets, PK
+     layouts, indexes and `where_clause`/column expressions/index-method identity/states, views,
+     triggers, sequences, and `type_registry`, excluding only `sqlite_stat1` and
+     `__turso_internal_column_stats`). Removing any `schema_version` short-circuit closes
+     `ROLLBACK` ABA and same-cookie `Versioned` generation swaps; any user/catalog DDL,
+     `CREATE TEMP TABLE`, or `ATTACH DATABASE` fails closed with `LimboError::SchemaUpdated` so
+     PG callers re-analyze against `pg_catalog`.
 
 3. **Zero-SQL-round-trip wire execution (`crates/amphora/src/postgres/{execute.rs,portal.rs}`).**
    - Simple Query (`Executor::statement`, `SELECT ... FOR UPDATE`), `WireTemplatePlan` (probing
@@ -1764,12 +1766,18 @@ flowchart LR
   `w4_b4b_pg_bridge_zero_sql_roundtrip_and_pg19_parity`,
   `w4_b4b_pg_bridge_direct_plan_wire_template_txn_plan_and_reprepare` (with non-vacuous assertions
   on `lowerings() == 0`, `txn_plan_commits() > 0`, `amac_any_batches() > 0`,
-  `amac_select_batches() > 0`, and `stmt_status(Reprepare) > 0`), and
+  `amac_select_batches() > 0`, and `stmt_status(Reprepare) > 0`),
   `w4_b4b_pg_bridge_hardening_regressions` (covering `MAX_EXPR_DEPTH` rejection without stack
   overflow, subquery-beside-`NULL` `21000`/`22012`, unconstrained `bpchar` CTE `ANY`/`ALL`,
   `OFFSET` without `LIMIT`, `"\0pg_bridge:1"` non-spoofing, reader `cache_size=200` 3,000-row
   `INSERT` + `Close` zero leak + `Use::Sessions` budget refund, and DDL `SchemaUpdated`
-  invalidation on `Statement::reprepare`).
+  invalidation on `Statement::reprepare`),
+  `w4_b4b_pg_bridge_r2_ddl_temp_depth_and_drop_regressions` (covering `char`/`varchar` typmod,
+  FK/DEFAULT/CHECK/COLLATE, `TEMP`/`ATTACH`, WAL partial-index `WHERE` invalidation, window/cast
+  depth & heap accounting, and iterative `IrSelect::drop`/`PartialEq`), and
+  `w4_b4b_pg_bridge_r3_aba_and_non_dml_dismantle_regressions` (covering `ROLLBACK` + DDL +
+  `ANALYZE` same-`schema_version` ABA rejection across WAL and Versioned storage, and exhaustive
+  non-DML `ast::Stmt` iterative dismantling at depth 50,000 on a 2 MiB thread stack).
 - Full regression suites: `pg_olap_joins`, `postgres_wire_1000x`, `amphora --lib postgres::`,
   `amphora-engine --test direct_plan_oltp`, and `sqlite_wire_versioned`.
 

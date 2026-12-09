@@ -180,7 +180,6 @@ impl std::hash::Hasher for Fnv128 {
 pub(crate) struct BridgedAst {
     pub(crate) stmt: Arc<ast::Stmt>,
     pub(crate) heap_bytes: usize,
-    pub(crate) compiled_schema_version: u32,
     pub(crate) compiled_schema_fingerprint: u128,
     pub(crate) compiled_non_main_fingerprint: u128,
 }
@@ -189,14 +188,12 @@ impl BridgedAst {
     pub(crate) fn new(
         stmt: Arc<ast::Stmt>,
         heap_bytes: usize,
-        compiled_schema_version: u32,
         compiled_schema_fingerprint: u128,
         compiled_non_main_fingerprint: u128,
     ) -> Self {
         Self {
             stmt,
             heap_bytes,
-            compiled_schema_version,
             compiled_schema_fingerprint,
             compiled_non_main_fingerprint,
         }
@@ -205,31 +202,15 @@ impl BridgedAst {
     /// Returns true if `schema` and the connection's `temp`/attached schemas still match the DDL
     /// definitions this AST was analyzed against.
     ///
-    /// Any `temp` or attached database change fails closed unconditionally. For the main schema,
-    /// fast-paths on `schema_version` equality (`choose_plan`, `hand_off`, MVCC root refresh,
-    /// `BackgroundSearch`), and when `schema_version` advanced compares the cached complete
-    /// [`Schema::ddl_fingerprint`] so first-ever `ANALYZE` (which creates `sqlite_stat1` /
-    /// `__turso_internal_column_stats`) still reprepares with zero SQL parses while any user or
-    /// catalog DDL fails closed with [`LimboError::SchemaUpdated`].
+    /// Unconditionally validates both `non_main_fingerprint` (`temp` and attached databases) and
+    /// the lazily cached canonical [`Schema::ddl_fingerprint`] (an `OnceLock<u128>` initialized at
+    /// prepare time so unchanged `Arc<Schema>` snapshots check it in one atomic load with zero
+    /// allocations). This prevents `schema_version` rollback ABA / same-cookie `Versioned` swaps
+    /// from bypassing invalidation while still allowing first-ever `ANALYZE` (which creates
+    /// `sqlite_stat1` / `__turso_internal_column_stats`) to reprepare with zero SQL parses.
     pub(crate) fn matches_schema(&self, schema: &Schema, non_main_fingerprint: u128) -> bool {
         non_main_fingerprint == self.compiled_non_main_fingerprint
-            && (schema.schema_version == self.compiled_schema_version
-                || schema.ddl_fingerprint() == self.compiled_schema_fingerprint)
-    }
-
-    /// Returns an `Arc<Self>` updated to `schema_version` while sharing `self.stmt`.
-    pub(crate) fn with_schema_version(self: &Arc<Self>, schema_version: u32) -> Arc<Self> {
-        if self.compiled_schema_version == schema_version {
-            Arc::clone(self)
-        } else {
-            Arc::new(Self {
-                stmt: Arc::clone(&self.stmt),
-                heap_bytes: self.heap_bytes,
-                compiled_schema_version: schema_version,
-                compiled_schema_fingerprint: self.compiled_schema_fingerprint,
-                compiled_non_main_fingerprint: self.compiled_non_main_fingerprint,
-            })
-        }
+            && schema.ddl_fingerprint() == self.compiled_schema_fingerprint
     }
 }
 
@@ -277,17 +258,27 @@ fn hash_ast_as(h: &mut Fnv128, alias: Option<&ast::As>) {
 /// Iteratively hashes an Engine [`ast::Expr`] into `h` with zero runtime recursion (`CLAUDE.md §11`)
 /// and zero `String` allocations.
 fn hash_ast_expr(h: &mut Fnv128, root: &ast::Expr) {
-    enum HashItem<'a> {
-        Expr(&'a ast::Expr),
-        Select(&'a ast::Select),
-        OneSelect(&'a ast::OneSelect),
-        From(&'a ast::FromClause),
-        Table(&'a ast::SelectTable),
-        With(&'a ast::With),
-        Window(&'a ast::Window),
-        ResultCol(&'a ast::ResultColumn),
-    }
+    hash_ast_items(h, vec![HashItem::Expr(root)]);
+}
 
+/// Iteratively hashes an Engine [`ast::Select`] into `h` with zero runtime recursion (`CLAUDE.md §11`)
+/// and zero `String` allocations.
+fn hash_ast_select(h: &mut Fnv128, root: &ast::Select) {
+    hash_ast_items(h, vec![HashItem::Select(root)]);
+}
+
+enum HashItem<'a> {
+    Expr(&'a ast::Expr),
+    Select(&'a ast::Select),
+    OneSelect(&'a ast::OneSelect),
+    From(&'a ast::FromClause),
+    Table(&'a ast::SelectTable),
+    With(&'a ast::With),
+    Window(&'a ast::Window),
+    ResultCol(&'a ast::ResultColumn),
+}
+
+fn hash_ast_items<'a>(h: &mut Fnv128, mut stack: Vec<HashItem<'a>>) {
     fn push_over<'a>(h: &mut Fnv128, stack: &mut Vec<HashItem<'a>>, tail: &'a ast::FunctionTail) {
         match tail.filter_clause.as_deref() {
             Some(f) => {
@@ -309,7 +300,6 @@ fn hash_ast_expr(h: &mut Fnv128, root: &ast::Expr) {
         }
     }
 
-    let mut stack = vec![HashItem::Expr(root)];
     while let Some(item) = stack.pop() {
         match item {
             HashItem::Expr(e) => match e {
@@ -338,7 +328,13 @@ fn hash_ast_expr(h: &mut Fnv128, root: &ast::Expr) {
                 ast::Expr::TriggerRegister(reg, col) => {
                     h.tag(4);
                     h.usize(*reg);
-                    h.str(&format!("{col:?}"));
+                    match col {
+                        ast::TriggerColumn::Declared { collation } => {
+                            h.tag(1);
+                            h.opt_str(collation.as_deref());
+                        }
+                        ast::TriggerColumn::Rowid => h.tag(2),
+                    }
                 }
                 ast::Expr::Case {
                     base,
@@ -711,6 +707,14 @@ fn hash_ast_expr(h: &mut Fnv128, root: &ast::Expr) {
                 h.tag(43);
                 h.usize(f.joins.len());
                 for j in f.joins.iter().rev() {
+                    match j.operator {
+                        ast::JoinOperator::Comma => h.tag(0),
+                        ast::JoinOperator::TypedJoin(None) => h.tag(1),
+                        ast::JoinOperator::TypedJoin(Some(jt)) => {
+                            h.tag(2);
+                            h.tag(jt.bits());
+                        }
+                    }
                     match j.constraint.as_ref() {
                         None => h.tag(0),
                         Some(ast::JoinConstraint::On(on)) => {
@@ -774,6 +778,11 @@ fn hash_ast_expr(h: &mut Fnv128, root: &ast::Expr) {
                 h.usize(w.ctes.len());
                 for cte in w.ctes.iter().rev() {
                     hash_ast_name(h, &cte.tbl_name);
+                    h.tag(match cte.materialized {
+                        ast::Materialized::Any => 0,
+                        ast::Materialized::Yes => 1,
+                        ast::Materialized::No => 2,
+                    });
                     h.usize(cte.columns.len());
                     for c in &cte.columns {
                         hash_ast_name(h, &c.col_name);
@@ -793,6 +802,13 @@ fn hash_ast_expr(h: &mut Fnv128, root: &ast::Expr) {
                     Some(fc) => {
                         h.tag(1);
                         h.tag(fc.mode as u8);
+                        h.tag(match fc.exclude {
+                            None => 0,
+                            Some(ast::FrameExclude::NoOthers) => 1,
+                            Some(ast::FrameExclude::CurrentRow) => 2,
+                            Some(ast::FrameExclude::Group) => 3,
+                            Some(ast::FrameExclude::Ties) => 4,
+                        });
                         match &fc.start {
                             ast::FrameBound::CurrentRow => h.tag(1),
                             ast::FrameBound::UnboundedPreceding => h.tag(2),
@@ -1018,7 +1034,30 @@ pub(crate) fn schema_ddl_fingerprint_uncached(schema: &Schema) -> u128 {
                 h.bool(idx.has_rowid);
                 h.resolve_type(idx.on_conflict);
                 h.index_state(idx.state);
-                h.bool(idx.index_method.is_some());
+                match idx.index_method.as_ref() {
+                    Some(method) => {
+                        let def = method.definition();
+                        h.tag(1);
+                        h.str(def.method_name);
+                        h.str(def.table_name);
+                        h.str(def.index_name);
+                        h.bool(def.backing_btree);
+                        h.bool(def.results_materialized);
+                        h.tag(match def.mvcc_support {
+                            crate::index_method::IndexMethodMvccSupport::Unsupported => 1,
+                            crate::index_method::IndexMethodMvccSupport::ReadOnly => 2,
+                            crate::index_method::IndexMethodMvccSupport::TransactionalBackingStore => {
+                                3
+                            }
+                            crate::index_method::IndexMethodMvccSupport::ExternalTransactional => 4,
+                        });
+                        h.usize(def.patterns.len());
+                        for pat in def.patterns {
+                            hash_ast_select(&mut h, pat);
+                        }
+                    }
+                    None => h.tag(0),
+                }
                 match idx.where_clause.as_deref() {
                     Some(w) => {
                         h.tag(1);
@@ -3114,6 +3153,52 @@ pub(crate) fn dismantle_stmt_iteratively(stmt: ast::Stmt) {
         }
     };
 
+    let push_type_size = |ty: &mut ast::Type, stack: &mut Vec<DropItem>| {
+        if let Some(size) = ty.size.take() {
+            match size {
+                ast::TypeSize::MaxSize(sz) => stack.push(DropItem::Expr(*sz)),
+                ast::TypeSize::TypeSize(a, b) => {
+                    stack.push(DropItem::Expr(*a));
+                    stack.push(DropItem::Expr(*b));
+                }
+            }
+        }
+    };
+
+    let push_col_def = |mut col: ast::ColumnDefinition, stack: &mut Vec<DropItem>| {
+        if let Some(ty) = col.col_type.as_mut() {
+            push_type_size(ty, stack);
+        }
+        for c in col.constraints {
+            match c.constraint {
+                ast::ColumnConstraint::Check { expr, .. }
+                | ast::ColumnConstraint::Default(expr)
+                | ast::ColumnConstraint::Generated { expr, .. } => {
+                    stack.push(DropItem::Expr(*expr));
+                }
+                ast::ColumnConstraint::PrimaryKey { .. }
+                | ast::ColumnConstraint::NotNull { .. }
+                | ast::ColumnConstraint::Unique(_)
+                | ast::ColumnConstraint::Collate { .. }
+                | ast::ColumnConstraint::ForeignKey { .. } => {}
+            }
+        }
+    };
+
+    let push_table_constraint =
+        |tc: ast::NamedTableConstraint, stack: &mut Vec<DropItem>| match tc.constraint {
+            ast::TableConstraint::PrimaryKey { columns, .. }
+            | ast::TableConstraint::Unique { columns, .. } => {
+                for c in columns {
+                    stack.push(DropItem::Expr(*c.expr));
+                }
+            }
+            ast::TableConstraint::Check { expr, .. } => {
+                stack.push(DropItem::Expr(*expr));
+            }
+            ast::TableConstraint::ForeignKey { .. } => {}
+        };
+
     let mut stack: Vec<DropItem> = Vec::new();
     match stmt {
         ast::Stmt::Select(sel) => stack.push(DropItem::Select(sel)),
@@ -3159,17 +3244,190 @@ pub(crate) fn dismantle_stmt_iteratively(stmt: ast::Stmt) {
             if let Some(w) = with {
                 stack.push(DropItem::With(w));
             }
-            if let ast::InsertBody::Select(sel, upsert) = body {
-                stack.push(DropItem::Select(sel));
-                if let Some(u) = upsert {
-                    stack.push(DropItem::Upsert(*u));
+            match body {
+                ast::InsertBody::Select(sel, upsert) => {
+                    stack.push(DropItem::Select(sel));
+                    if let Some(u) = upsert {
+                        stack.push(DropItem::Upsert(*u));
+                    }
                 }
+                ast::InsertBody::DefaultValues => {}
             }
             for r in returning {
                 stack.push(DropItem::ResultCol(r));
             }
         }
-        _ => {}
+        ast::Stmt::AlterTable(alter) => match alter.body {
+            ast::AlterTableBody::AddColumn(col)
+            | ast::AlterTableBody::AlterColumn { new: col, .. } => {
+                push_col_def(col, &mut stack);
+            }
+            ast::AlterTableBody::AddConstraint(c) => {
+                push_table_constraint(c, &mut stack);
+            }
+            ast::AlterTableBody::RenameTo(_)
+            | ast::AlterTableBody::RenameColumn { .. }
+            | ast::AlterTableBody::DropColumn(_) => {}
+        },
+        ast::Stmt::Attach { expr, db_name, key } => {
+            stack.push(DropItem::Expr(*expr));
+            stack.push(DropItem::Expr(*db_name));
+            if let Some(k) = key {
+                stack.push(DropItem::Expr(*k));
+            }
+        }
+        ast::Stmt::CreateIndex {
+            columns,
+            with_clause,
+            where_clause,
+            ..
+        } => {
+            for c in columns {
+                stack.push(DropItem::Expr(*c.expr));
+            }
+            for (_, e) in with_clause {
+                stack.push(DropItem::Expr(*e));
+            }
+            if let Some(w) = where_clause {
+                stack.push(DropItem::Expr(*w));
+            }
+        }
+        ast::Stmt::CreateTable { body, .. } => match body {
+            ast::CreateTableBody::ColumnsAndConstraints {
+                columns,
+                constraints,
+                ..
+            } => {
+                for col in columns {
+                    push_col_def(col, &mut stack);
+                }
+                for c in constraints {
+                    push_table_constraint(c, &mut stack);
+                }
+            }
+            ast::CreateTableBody::AsSelect(sel) => {
+                stack.push(DropItem::Select(sel));
+            }
+        },
+        ast::Stmt::CreateTrigger {
+            when_clause,
+            commands,
+            ..
+        } => {
+            if let Some(w) = when_clause {
+                stack.push(DropItem::Expr(*w));
+            }
+            for cmd in commands {
+                match cmd {
+                    ast::TriggerCmd::Update {
+                        sets,
+                        from,
+                        where_clause,
+                        ..
+                    } => {
+                        for s in sets {
+                            stack.push(DropItem::Expr(*s.expr));
+                        }
+                        if let Some(f) = from {
+                            stack.push(DropItem::From(f));
+                        }
+                        if let Some(w) = where_clause {
+                            stack.push(DropItem::Expr(*w));
+                        }
+                    }
+                    ast::TriggerCmd::Insert {
+                        select,
+                        upsert,
+                        returning,
+                        ..
+                    } => {
+                        stack.push(DropItem::Select(select));
+                        if let Some(u) = upsert {
+                            stack.push(DropItem::Upsert(*u));
+                        }
+                        for r in returning {
+                            stack.push(DropItem::ResultCol(r));
+                        }
+                    }
+                    ast::TriggerCmd::Delete { where_clause, .. } => {
+                        if let Some(w) = where_clause {
+                            stack.push(DropItem::Expr(*w));
+                        }
+                    }
+                    ast::TriggerCmd::Select(sel) => {
+                        stack.push(DropItem::Select(sel));
+                    }
+                }
+            }
+        }
+        ast::Stmt::CreateView { select, .. } | ast::Stmt::CreateMaterializedView { select, .. } => {
+            stack.push(DropItem::Select(select));
+        }
+        ast::Stmt::CreateType { body, .. } => match body {
+            ast::CreateTypeBody::CustomType {
+                encode,
+                decode,
+                default,
+                ..
+            } => {
+                if let Some(e) = encode {
+                    stack.push(DropItem::Expr(*e));
+                }
+                if let Some(d) = decode {
+                    stack.push(DropItem::Expr(*d));
+                }
+                if let Some(def) = default {
+                    stack.push(DropItem::Expr(*def));
+                }
+            }
+            ast::CreateTypeBody::Struct(fields) | ast::CreateTypeBody::Union(fields) => {
+                for mut f in fields {
+                    push_type_size(&mut f.field_type, &mut stack);
+                }
+            }
+        },
+        ast::Stmt::CreateDomain {
+            default,
+            constraints,
+            ..
+        } => {
+            if let Some(d) = default {
+                stack.push(DropItem::Expr(*d));
+            }
+            for c in constraints {
+                stack.push(DropItem::Expr(*c.check));
+            }
+        }
+        ast::Stmt::Detach { name } => {
+            stack.push(DropItem::Expr(*name));
+        }
+        ast::Stmt::Pragma { body, .. } => {
+            if let Some(ast::PragmaBody::Equals(e) | ast::PragmaBody::Call(e)) = body {
+                stack.push(DropItem::Expr(*e));
+            }
+        }
+        ast::Stmt::Vacuum { into, .. } => {
+            if let Some(e) = into {
+                stack.push(DropItem::Expr(*e));
+            }
+        }
+        ast::Stmt::Analyze { .. }
+        | ast::Stmt::Begin { .. }
+        | ast::Stmt::Commit { .. }
+        | ast::Stmt::CreateVirtualTable(_)
+        | ast::Stmt::DropIndex { .. }
+        | ast::Stmt::DropTable { .. }
+        | ast::Stmt::DropTrigger { .. }
+        | ast::Stmt::DropView { .. }
+        | ast::Stmt::DropType { .. }
+        | ast::Stmt::DropDomain { .. }
+        | ast::Stmt::Reindex { .. }
+        | ast::Stmt::Release { .. }
+        | ast::Stmt::Rollback { .. }
+        | ast::Stmt::Savepoint { .. }
+        | ast::Stmt::Optimize { .. }
+        | ast::Stmt::CreateSequence { .. }
+        | ast::Stmt::DropSequence { .. } => {}
     }
 
     while let Some(item) = stack.pop() {
@@ -3332,14 +3590,8 @@ pub(crate) fn dismantle_stmt_iteratively(stmt: ast::Stmt) {
                 }
                 ast::Expr::Cast { expr, type_name } => {
                     stack.push(DropItem::Expr(std::mem::take(expr.as_mut())));
-                    if let Some(size) = type_name.as_mut().and_then(|t| t.size.take()) {
-                        match size {
-                            ast::TypeSize::MaxSize(sz) => stack.push(DropItem::Expr(*sz)),
-                            ast::TypeSize::TypeSize(a, b) => {
-                                stack.push(DropItem::Expr(*a));
-                                stack.push(DropItem::Expr(*b));
-                            }
-                        }
+                    if let Some(ty) = type_name.as_mut() {
+                        push_type_size(ty, &mut stack);
                     }
                 }
                 ast::Expr::Collate(inner, _)

@@ -4863,3 +4863,468 @@ fn w4_b4b_pg_bridge_r2_ddl_temp_depth_and_drop_regressions() {
         ));
     }
 }
+
+/// Regression tests (`AC-PG.1`, `AC-MB.1.2`, `CLAUDE.md §11`) for `W4-B4b` R3 blockers:
+/// 1. `[P2]` `BridgedAst::matches_schema` unconditionally validates `Schema::ddl_fingerprint()`
+///    without short-circuiting on `schema_version`, closing `ROLLBACK` + DDL + `ANALYZE` ABA
+///    bypasses across both WAL and Versioned storage while preserving zero-parse post-`ANALYZE`
+///    reprepare when no DDL occurred.
+/// 2. `[P2]` `dismantle_stmt_iteratively` exhaustively dismantles every non-DML `ast::Stmt`
+///    variant so `Connection::prepare_pg_ast` rejects deep non-DML ASTs (depth 50,000 on a 2 MiB
+///    thread stack) with `Err(LimboError::ParseError(_))` without stack overflow.
+#[test]
+fn w4_b4b_pg_bridge_r3_aba_and_non_dml_dismantle_regressions() {
+    use amphora_engine::StatementStatusCounter;
+    use amphora_engine::storage::versioned::memory;
+    use amphora_engine_parser::ast;
+
+    const BPCHAR: u32 = 1042;
+
+    struct OneTableRel {
+        table: &'static str,
+        cols: Vec<amphora_pg_analysis::Column>,
+    }
+
+    impl amphora_pg_analysis::Relations for OneTableRel {
+        fn namespace(&self, name: &str) -> Option<u32> {
+            if name == "public" { Some(2200) } else { None }
+        }
+        fn relation(&self, ns: u32, name: &str) -> Option<u32> {
+            if ns == 2200 && name == self.table {
+                Some(16384)
+            } else {
+                None
+            }
+        }
+        fn name(&self, oid: u32) -> Option<(u32, String)> {
+            (oid == 16384).then(|| (2200, self.table.to_owned()))
+        }
+        fn namespace_name(&self, oid: u32) -> Option<String> {
+            (oid == 2200).then(|| "public".to_owned())
+        }
+        fn columns(&self, oid: u32) -> Vec<amphora_pg_analysis::Column> {
+            if oid == 16384 {
+                self.cols.clone()
+            } else {
+                Vec::new()
+            }
+        }
+        fn primary_key(&self, oid: u32) -> Vec<usize> {
+            if oid == 16384 { vec![1] } else { Vec::new() }
+        }
+        fn index(&self, _: u32, _: &str) -> bool {
+            false
+        }
+        fn index_in_namespace(&self, _: u32, _: &str) -> bool {
+            false
+        }
+    }
+
+    let open_mode = |dir: &tempfile::TempDir, name: &str, versioned: bool| -> Arc<Connection> {
+        let path = dir.path().join(name);
+        let db = amphora_engine::Database::open(
+            Arc::new(PlatformIO::new().unwrap()),
+            path.to_str().unwrap(),
+            OpenOptions::new(Arc::new(PostgresDialect::new())).db_opts(
+                DatabaseOpts::new()
+                    .with_generated_columns(true)
+                    .with_attach(true),
+            ),
+        )
+        .unwrap();
+        let opts = if versioned {
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(memory::machine())
+        } else {
+            ConnectOpts::new()
+        };
+        db.connect(opts).unwrap()
+    };
+
+    let schema_version = |conn: &Arc<Connection>| -> i64 {
+        let mut st = conn.prepare("PRAGMA schema_version").unwrap();
+        st.run_collect_rows().unwrap()[0][0].as_int().unwrap()
+    };
+
+    let sp = amphora_pg_catalog::SearchPath::new(&["public"], "ada", None, |n| {
+        if n == "public" { Some(2200) } else { None }
+    });
+    let tz = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+
+    // 1. [P2] schema_version ROLLBACK + DDL + ANALYZE ABA across both WAL and Versioned storage.
+    for versioned in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_mode(&dir, "aba.db", versioned);
+        conn.execute("CREATE TABLE seed_stats (x int)").unwrap();
+        conn.execute("ANALYZE").unwrap();
+
+        // 1A. SELECT v (INT4 -> TEXT) ABA.
+        conn.execute("CREATE TABLE t (id int PRIMARY KEY, v int4)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 42)").unwrap();
+
+        let rel_int = OneTableRel {
+            table: "t",
+            cols: vec![
+                amphora_pg_analysis::Column {
+                    name: "id".into(),
+                    type_oid: INT4,
+                    typmod: -1,
+                    not_null: true,
+                },
+                amphora_pg_analysis::Column {
+                    name: "v".into(),
+                    type_oid: INT4,
+                    typmod: -1,
+                    not_null: false,
+                },
+            ],
+        };
+        let sess_int = amphora_pg_analysis::Session {
+            relations: &rel_int,
+            path: &sp,
+            time_zone: &tz,
+            now: Some(0),
+        };
+        let (tree, stmts) =
+            amphora_pg_parser::gram::parse(b"SELECT v FROM t WHERE id = $1").unwrap();
+        let q = amphora_pg_analysis::analyze(&tree, stmts[0], &sess_int, &[INT4]).unwrap();
+
+        // Positive control: ANALYZE without DDL still reprepares with zero SQL parses.
+        let (mut st_ok, _, _) = conn
+            .prepare_pg_query(
+                &q,
+                &sess_int,
+                &[Some(amphora_pg_analysis::Value::Int4(1))],
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        conn.execute("ANALYZE t").unwrap();
+        assert_eq!(
+            st_ok.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(42)]]
+        );
+        assert_eq!(st_ok.stmt_status(StatementStatusCounter::Reprepare), 1);
+
+        // ABA attack: BEGIN + DROP/CREATE + prepare + ROLLBACK + DROP/CREATE(text) + ANALYZE.
+        conn.execute("BEGIN").unwrap();
+        conn.execute("DROP TABLE t").unwrap();
+        conn.execute("CREATE TABLE t (id int PRIMARY KEY, v int4)")
+            .unwrap();
+        let sv_tx = schema_version(&conn);
+        let (mut st, fields, _) = conn
+            .prepare_pg_query(
+                &q,
+                &sess_int,
+                &[Some(amphora_pg_analysis::Value::Int4(1))],
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(fields[0].type_oid, INT4);
+        conn.execute("ROLLBACK").unwrap();
+
+        conn.execute("DROP TABLE t").unwrap();
+        conn.execute("CREATE TABLE t (id int PRIMARY KEY, v text)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'hijack_text')")
+            .unwrap();
+        conn.execute("ANALYZE t").unwrap();
+        let sv_after = schema_version(&conn);
+        assert_eq!(sv_tx, sv_after, "non-vacuity: schema_version must collide");
+
+        assert!(matches!(
+            st.run_collect_rows(),
+            Err(amphora_engine::LimboError::SchemaUpdated)
+        ));
+        assert_eq!(st.stmt_status(StatementStatusCounter::Reprepare), 0);
+
+        // 1B. UPDATE tc SET c = s (char(8) -> char(4)) ABA.
+        conn.execute("CREATE TABLE tc (id int PRIMARY KEY, c char(8), s bpchar)")
+            .unwrap();
+        conn.execute("INSERT INTO tc VALUES (1, '12', '12345678')")
+            .unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("ALTER TABLE tc ALTER COLUMN c TO c char(8)")
+            .unwrap();
+        let sv_c_tx = schema_version(&conn);
+
+        let rel_c = OneTableRel {
+            table: "tc",
+            cols: vec![
+                amphora_pg_analysis::Column {
+                    name: "id".into(),
+                    type_oid: INT4,
+                    typmod: -1,
+                    not_null: true,
+                },
+                amphora_pg_analysis::Column {
+                    name: "c".into(),
+                    type_oid: BPCHAR,
+                    typmod: 12,
+                    not_null: false,
+                },
+                amphora_pg_analysis::Column {
+                    name: "s".into(),
+                    type_oid: BPCHAR,
+                    typmod: -1,
+                    not_null: false,
+                },
+            ],
+        };
+        let sess_c = amphora_pg_analysis::Session {
+            relations: &rel_c,
+            path: &sp,
+            time_zone: &tz,
+            now: Some(0),
+        };
+        let (tc_tree, tc_stmts) =
+            amphora_pg_parser::gram::parse(b"UPDATE tc SET c = s WHERE id = $1").unwrap();
+        let qc = amphora_pg_analysis::analyze(&tc_tree, tc_stmts[0], &sess_c, &[INT4]).unwrap();
+        let (mut stc, _, _) = conn
+            .prepare_pg_query(
+                &qc,
+                &sess_c,
+                &[Some(amphora_pg_analysis::Value::Int4(1))],
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        conn.execute("ROLLBACK").unwrap();
+        conn.execute("ALTER TABLE tc ALTER COLUMN c TO c char(4)")
+            .unwrap();
+        conn.execute("ANALYZE tc").unwrap();
+        let sv_c_after = schema_version(&conn);
+        assert_eq!(sv_c_tx, sv_c_after, "non-vacuity: char ABA must collide");
+
+        assert!(matches!(
+            stc.run_ignore_rows(),
+            Err(amphora_engine::LimboError::SchemaUpdated)
+        ));
+        assert_eq!(stc.stmt_status(StatementStatusCounter::Reprepare), 0);
+        let mut chk = conn.prepare("SELECT id, c, length(c) FROM tc").unwrap();
+        let rows = chk.run_collect_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0].as_int(), Some(1));
+        assert_eq!(rows[0][1].to_text(), Some("12"));
+        assert_eq!(rows[0][2].as_int(), Some(2));
+    }
+
+    // 2. [P2] Deep non-DML ast::Stmt rejection + iterative dismantle on a 2 MiB thread stack.
+    let dir = tempfile::tempdir().unwrap();
+    let conn = open_mode(&dir, "dismantle.db", true);
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let build_deep_add = |depth: usize| -> ast::Expr {
+                let mut e = ast::Expr::Literal(ast::Literal::Numeric("1".to_owned()));
+                for _ in 0..depth {
+                    e = ast::Expr::Binary(
+                        Box::new(e),
+                        ast::Operator::Add,
+                        Box::new(ast::Expr::Literal(ast::Literal::Numeric("0".to_owned()))),
+                    );
+                }
+                e
+            };
+            let deep_select = |depth: usize| -> ast::Select {
+                ast::Select {
+                    with: None,
+                    body: ast::SelectBody {
+                        select: ast::OneSelect::Select {
+                            distinctness: None,
+                            columns: vec![ast::ResultColumn::Expr(
+                                Box::new(build_deep_add(depth)),
+                                None,
+                            )],
+                            from: None,
+                            where_clause: None,
+                            group_by: None,
+                            window_clause: Vec::new(),
+                        },
+                        compounds: Vec::new(),
+                    },
+                    order_by: Vec::new(),
+                    limit: None,
+                }
+            };
+
+            let depth = 50_000;
+            let cases: Vec<(&str, ast::Stmt)> = vec![
+                ("select_control", ast::Stmt::Select(deep_select(depth))),
+                (
+                    "create_view",
+                    ast::Stmt::CreateView {
+                        temporary: false,
+                        if_not_exists: false,
+                        view_name: ast::QualifiedName::single(ast::Name::exact("v".to_owned())),
+                        columns: Vec::new(),
+                        select: deep_select(depth),
+                    },
+                ),
+                (
+                    "create_mat_view",
+                    ast::Stmt::CreateMaterializedView {
+                        if_not_exists: false,
+                        view_name: ast::QualifiedName::single(ast::Name::exact("mv".to_owned())),
+                        columns: Vec::new(),
+                        select: deep_select(depth),
+                    },
+                ),
+                (
+                    "create_index",
+                    ast::Stmt::CreateIndex {
+                        unique: false,
+                        if_not_exists: false,
+                        idx_name: ast::QualifiedName::single(ast::Name::exact("ix".to_owned())),
+                        tbl_name: ast::Name::exact("t".to_owned()),
+                        using: None,
+                        columns: vec![ast::SortedColumn {
+                            expr: Box::new(build_deep_add(depth)),
+                            order: None,
+                            nulls: None,
+                        }],
+                        with_clause: vec![(
+                            ast::Name::exact("k".to_owned()),
+                            Box::new(build_deep_add(depth)),
+                        )],
+                        where_clause: Some(Box::new(build_deep_add(depth))),
+                    },
+                ),
+                (
+                    "pragma",
+                    ast::Stmt::Pragma {
+                        name: ast::QualifiedName::single(ast::Name::exact("x".to_owned())),
+                        body: Some(ast::PragmaBody::Equals(Box::new(build_deep_add(depth)))),
+                    },
+                ),
+                (
+                    "create_table_cols",
+                    ast::Stmt::CreateTable {
+                        temporary: false,
+                        if_not_exists: false,
+                        tbl_name: ast::QualifiedName::single(ast::Name::exact("ct".to_owned())),
+                        body: ast::CreateTableBody::ColumnsAndConstraints {
+                            columns: vec![ast::ColumnDefinition {
+                                col_name: ast::Name::exact("c".to_owned()),
+                                col_type: Some(ast::Type {
+                                    name: "varchar".to_owned(),
+                                    size: Some(ast::TypeSize::MaxSize(Box::new(build_deep_add(
+                                        depth,
+                                    )))),
+                                    array_dimensions: 0,
+                                }),
+                                constraints: vec![ast::NamedColumnConstraint {
+                                    name: None,
+                                    constraint: ast::ColumnConstraint::Default(Box::new(
+                                        build_deep_add(depth),
+                                    )),
+                                }],
+                            }],
+                            constraints: vec![ast::NamedTableConstraint {
+                                name: None,
+                                constraint: ast::TableConstraint::Check {
+                                    expr: Box::new(build_deep_add(depth)),
+                                    source: None,
+                                },
+                            }],
+                            options: ast::TableOptions::empty(),
+                        },
+                    },
+                ),
+                (
+                    "alter_table",
+                    ast::Stmt::AlterTable(ast::AlterTable {
+                        name: ast::QualifiedName::single(ast::Name::exact("t".to_owned())),
+                        body: ast::AlterTableBody::AddColumn(ast::ColumnDefinition {
+                            col_name: ast::Name::exact("c2".to_owned()),
+                            col_type: None,
+                            constraints: vec![ast::NamedColumnConstraint {
+                                name: None,
+                                constraint: ast::ColumnConstraint::Check {
+                                    expr: Box::new(build_deep_add(depth)),
+                                    source: None,
+                                },
+                            }],
+                        }),
+                    }),
+                ),
+                (
+                    "create_trigger",
+                    ast::Stmt::CreateTrigger {
+                        temporary: false,
+                        if_not_exists: false,
+                        trigger_name: ast::QualifiedName::single(ast::Name::exact("tr".to_owned())),
+                        time: None,
+                        event: ast::TriggerEvent::Insert,
+                        tbl_name: ast::QualifiedName::single(ast::Name::exact("t".to_owned())),
+                        for_each_row: true,
+                        when_clause: Some(Box::new(build_deep_add(depth))),
+                        commands: vec![ast::TriggerCmd::Select(deep_select(depth))],
+                    },
+                ),
+                (
+                    "attach",
+                    ast::Stmt::Attach {
+                        expr: Box::new(build_deep_add(depth)),
+                        db_name: Box::new(build_deep_add(depth)),
+                        key: Some(Box::new(build_deep_add(depth))),
+                    },
+                ),
+                (
+                    "detach",
+                    ast::Stmt::Detach {
+                        name: Box::new(build_deep_add(depth)),
+                    },
+                ),
+                (
+                    "vacuum",
+                    ast::Stmt::Vacuum {
+                        name: None,
+                        into: Some(Box::new(build_deep_add(depth))),
+                    },
+                ),
+                (
+                    "create_type",
+                    ast::Stmt::CreateType {
+                        if_not_exists: false,
+                        type_name: "ty".to_owned(),
+                        body: ast::CreateTypeBody::CustomType {
+                            params: Vec::new(),
+                            base: "integer".to_owned(),
+                            encode: Some(Box::new(build_deep_add(depth))),
+                            decode: None,
+                            operators: Vec::new(),
+                            default: None,
+                        },
+                    },
+                ),
+                (
+                    "create_domain",
+                    ast::Stmt::CreateDomain {
+                        if_not_exists: false,
+                        domain_name: "dom".to_owned(),
+                        base_type: "integer".to_owned(),
+                        default: Some(Box::new(build_deep_add(depth))),
+                        not_null: false,
+                        constraints: vec![ast::DomainConstraint {
+                            name: None,
+                            check: Box::new(build_deep_add(depth)),
+                        }],
+                    },
+                ),
+            ];
+
+            for (label, stmt) in cases {
+                let res = conn.prepare_pg_ast(stmt);
+                assert!(
+                    matches!(res, Err(amphora_engine::LimboError::ParseError(_))),
+                    "expected ParseError for {label}, got {res:?}"
+                );
+            }
+        })
+        .unwrap();
+    handle.join().unwrap();
+}
