@@ -1376,6 +1376,17 @@ impl Storage {
         self.current_gen.load().db.disk()
     }
 
+    /// Cold read-only lookup of the backing [`Disk`] handle strictly on generation `gen_id`,
+    /// returning `None` if a snapshot swap has already moved past `gen_id` (`S4a`).
+    #[must_use]
+    pub fn disk_on_gen(&self, gen_id: u64) -> Option<Arc<dyn Disk>> {
+        let gen = self.current_gen.load();
+        if gen.gen_id != gen_id {
+            return None;
+        }
+        Some(gen.db.disk())
+    }
+
     /// Cold read-only lookup of the durable checkpoint metadata strictly on generation `gen_id`,
     /// returning `Ok(None)` if a snapshot swap has already moved past `gen_id` (`S4a`).
     pub fn durable_checkpoint_info_on_gen(

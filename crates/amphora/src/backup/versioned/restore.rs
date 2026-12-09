@@ -1368,6 +1368,7 @@ struct RedoStager<'a> {
     total_staged_tally: Tally,
     offset: u64,
     overlap_digests: BTreeMap<u64, ([u8; 32], Charge)>,
+    pre_snap_digests: BTreeMap<u64, (u64, Charge)>,
     seg: SegmentValidation,
 }
 
@@ -1398,6 +1399,7 @@ impl<'a> RedoStager<'a> {
             total_staged_tally: Tally::default(),
             offset: 0,
             overlap_digests: BTreeMap::new(),
+            pre_snap_digests: BTreeMap::new(),
             seg: SegmentValidation::default(),
         }
     }
@@ -1484,6 +1486,36 @@ impl<'a> RedoStager<'a> {
         }
 
         if record.ts <= self.snap_ts {
+            if seal_info.is_none() {
+                let hdr_len = redo::header_total_len(*flags);
+                let hdr = rec_bytes
+                    .get(..hdr_len)
+                    .ok_or_else(|| Unrestorable::Malformed {
+                        key: key.to_owned(),
+                        why: "encoded redo header truncated".to_owned(),
+                    })?;
+                let digest = redo::record_digest_bytes(hdr);
+                if let Some(&(existing_digest, _)) = self.pre_snap_digests.get(&record.ts) {
+                    if existing_digest != digest {
+                        return Err(Unrestorable::Malformed {
+                            key: key.to_owned(),
+                            why: format!(
+                                "overlapping pre-snap redo record digest differs at ts={}",
+                                record.ts
+                            ),
+                        }
+                        .into());
+                    }
+                } else {
+                    let entry_bytes = u64::try_from(std::mem::size_of::<(u64, u64, Charge)>())?;
+                    let charge = self.memory.take(Use::Chunks, entry_bytes).map_err(|_| {
+                        anyhow::Error::from(Unrestorable::SegmentPastRoom {
+                            key: key.to_owned(),
+                        })
+                    })?;
+                    self.pre_snap_digests.insert(record.ts, (digest, charge));
+                }
+            }
             return Ok(());
         }
 
@@ -1525,6 +1557,7 @@ impl<'a> RedoStager<'a> {
             })?;
         let digest = redo::record_digest_bytes(hdr);
 
+        let mut staged_wire: Option<Vec<u8>> = None;
         if let Some((from_ts, members)) = seal_info {
             if from_ts > self.verified_durable_ts {
                 return Err(Unrestorable::Malformed {
@@ -1538,12 +1571,16 @@ impl<'a> RedoStager<'a> {
             }
             // Unconditionally enforce exact engine `redo::seal_holds` rules against checkpoint
             // `t = self.snap_ts` so torn/mismatched seals NEVER slip past staging into silent
-            // engine tail truncation (`AC-T1.12.4`).
-            let (floor, want) = if self.snap_ts >= members.split_ts {
-                (self.snap_ts, Some(members.above))
+            // engine tail truncation (`AC-T1.12.4`). When an authentic seal spans `self.snap_ts`
+            // (a pre-existing or cut-recovered mid-epoch base), cryptographically prove
+            // `pre_snap_bridge.join(total_staged_tally) == want` and stage a re-anchored seal at
+            // `self.snap_ts` (mirroring `ship.rs::build_verified_seal_wire`).
+            let (floor, bridge_from, want) = if self.snap_ts >= members.split_ts {
+                (self.snap_ts, members.split_ts, Some(members.above))
             } else {
                 (
                     members.floor.max(self.snap_ts),
+                    members.floor,
                     join_tally(members.below, members.above),
                 )
             };
@@ -1577,14 +1614,40 @@ impl<'a> RedoStager<'a> {
                 })?
             };
             if got != want {
-                return Err(Unrestorable::Malformed {
-                    key: key.to_owned(),
-                    why: format!(
-                        "Op::EpochSeal ts={} member tally disagrees with staged epoch records",
-                        record.ts
-                    ),
+                let bridged_ok = if floor == self.snap_ts && bridge_from < self.snap_ts {
+                    let pre_bridge = self.tally_pre_snap_range(key, bridge_from)?;
+                    pre_bridge.count > 0
+                        && join_tally(pre_bridge, self.total_staged_tally) == Some(want)
+                } else {
+                    false
+                };
+                if !bridged_ok {
+                    return Err(Unrestorable::Malformed {
+                        key: key.to_owned(),
+                        why: format!(
+                            "Op::EpochSeal ts={} member tally disagrees with staged epoch records",
+                            record.ts
+                        ),
+                    }
+                    .into());
                 }
-                .into());
+                staged_wire = Some(
+                    redo::encode(
+                        record.ts,
+                        &[Op::EpochSeal {
+                            from_ts: from_ts.max(self.snap_ts),
+                            members: redo::EpochMembers {
+                                floor: self.snap_ts,
+                                split_ts: self.snap_ts,
+                                below: Tally::default(),
+                                above: self.total_staged_tally,
+                            },
+                        }],
+                    )
+                    .map_err(|e| {
+                        anyhow::anyhow!("re-anchoring Op::EpochSeal ts={}: {e}", record.ts)
+                    })?,
+                );
             }
             self.verified_durable_ts = record.ts;
             self.pending_epoch_count = 0;
@@ -1613,17 +1676,20 @@ impl<'a> RedoStager<'a> {
             self.record_cut_progress(key, record.ts, *meta)?;
         }
 
+        let write_bytes = staged_wire.as_deref().unwrap_or(rec_bytes);
         let write_offset = self.offset;
         self.disk
-            .write_sync(File::Redo { lane: 0, turn: 0 }, write_offset, rec_bytes)
+            .write_sync(File::Redo { lane: 0, turn: 0 }, write_offset, write_bytes)
             .map_err(|e| anyhow::anyhow!("staging redo record ts={}: {e}", record.ts))?;
-        self.offset = self.offset.saturating_add(u64::try_from(rec_bytes.len())?);
+        self.offset = self
+            .offset
+            .saturating_add(u64::try_from(write_bytes.len())?);
         if self
             .seg
             .retain_overlap_from
             .is_some_and(|floor| record.ts >= floor)
         {
-            let entry_bytes = u64::try_from(std::mem::size_of::<(u64, [u8; 32])>())?;
+            let entry_bytes = u64::try_from(std::mem::size_of::<(u64, [u8; 32], Charge)>())?;
             let charge = self.memory.take(Use::Chunks, entry_bytes).map_err(|_| {
                 anyhow::Error::from(Unrestorable::SegmentPastRoom {
                     key: key.to_owned(),
@@ -1634,6 +1700,24 @@ impl<'a> RedoStager<'a> {
         }
         self.last_ts = record.ts;
         Ok(())
+    }
+
+    fn tally_pre_snap_range(&self, key: &str, after_ts: u64) -> anyhow::Result<Tally> {
+        let mut tally = Tally::default();
+        for (_, &(digest, _)) in self.pre_snap_digests.range((
+            std::ops::Bound::Excluded(after_ts),
+            std::ops::Bound::Included(self.snap_ts),
+        )) {
+            tally.count = tally
+                .count
+                .checked_add(1)
+                .ok_or_else(|| Unrestorable::Malformed {
+                    key: key.to_owned(),
+                    why: "pre-snap bridge tally count overflows".to_owned(),
+                })?;
+            tally.digest ^= digest;
+        }
+        Ok(tally)
     }
 
     fn record_cut_progress(&mut self, key: &str, ts: u64, meta: CommitMeta) -> anyhow::Result<()> {

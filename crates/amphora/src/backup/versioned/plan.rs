@@ -704,6 +704,18 @@ pub fn plan_standalone(
         max_through = max_through.max(m.through);
     }
     if target_sec > max_through {
+        let covered_by_unbridged_gap = segments.iter().any(|s| {
+            !s.open_epoch
+                && s.link == Some(Link::Gap)
+                && s.marks
+                    .is_some_and(|(lo, hi)| target_sec >= lo && target_sec <= hi)
+                && !bases
+                    .iter()
+                    .any(|b| b.key.gen_id == s.gen_id && b.key.snap_ts >= s.first_ts)
+        });
+        if covered_by_unbridged_gap {
+            return Err(Unrestorable::NoBase(target_sec));
+        }
         return Err(Unrestorable::NotYetArchived {
             asked: target_sec,
             through: max_through,

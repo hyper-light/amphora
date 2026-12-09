@@ -7189,9 +7189,11 @@ impl Database {
         })
     }
 
-    /// Exports a 100% tear-free logical MVCC backup base (`amphora.snapshot.v2\0`) at a wait-free
-    /// pinned `snap_ts` with ZERO `publish_gate.write()` acquisitions, returning exact redo
-    /// boundary metadata (`snap_ts`, `snap_raft_index`, `gen_id`, `header`, `summary`;
+    /// Exports a 100% tear-free logical MVCC backup base (`amphora.snapshot.v2\0`) at a
+    /// settled durable `snap_ts` pinned directly on `&self.durable_visible` (strictly clamped by
+    /// `seal_fence()` so `snap_ts` can never land inside an unsealed parallel epoch, with ZERO
+    /// `publish_gate.write()` acquisitions when durable), returning exact redo boundary metadata
+    /// (`snap_ts`, `snap_raft_index`, `gen_id`, `header`, `summary`;
     /// `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5).
     pub fn export_consistent_base<W: std::io::Write>(
         &self,
@@ -7203,7 +7205,24 @@ impl Database {
                 self.0.close_snapshot_slot(self.1);
             }
         }
-        let (slot, snap) = self.v.clock.pin_sealed_read_snapshot_at(0, None)?;
+        // Flush any already-settled serial commits not yet synced to disk (e.g., `Deferred`
+        // `apply_resolved_with_raft_index`) without touching `publish_gate.write()`, then pin
+        // strictly on `&self.durable_visible`.
+        let published = self.v.clock.published();
+        if published > self.v.clock.durable_published() && !self.v.clock.has_unsettled_seal() {
+            let _ = self.flush_durable_through(published)?;
+        }
+        let max_attempts = self.v.clock.snap_workers().capacity().max(2);
+        let (slot, snap) = 'pin: {
+            for _ in 0..max_attempts {
+                if let Some(pinned) = self.v.clock.pin_durable_read_snapshot_slot(None)? {
+                    break 'pin pinned;
+                }
+                let want = self.v.clock.published();
+                let _ = self.flush_durable_through(want)?;
+            }
+            return Err(LimboError::BusySnapshot);
+        };
         let _guard = ReadSlotGuard(&self.v.clock, slot);
         let header = self.header_at(snap.start);
         let snap_raft_index = self.raft_index_at(snap.start);

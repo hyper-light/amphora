@@ -222,6 +222,16 @@ impl VersionedShipper {
                 let has_post_base_gap = covered.iter().any(|(s, _)| {
                     s.gen_id == cur_gen && s.link == Some(Link::Gap) && s.first_ts > base_snap_ts
                 });
+                let pending_link = if covered.iter().any(|(s, _)| {
+                    s.gen_id == cur_gen
+                        && s.open_epoch
+                        && s.link == Some(Link::Gap)
+                        && s.first_ts > shipped
+                }) {
+                    Some(Link::Gap)
+                } else {
+                    None
+                };
                 let redo_bytes_since_base = if has_base_on_gen {
                     covered
                         .iter()
@@ -238,14 +248,19 @@ impl VersionedShipper {
                     last_idx,
                     archived_through,
                     through_key,
-                    None,
+                    pending_link,
                     !has_base_on_gen || has_post_base_gap,
                     redo_bytes_since_base,
                 )
             }
             Some(_) => {
                 // Storage moved to a newer generation while shipper was closed (`install_snapshot`).
-                (0, 0, 0, 0, None, Some(Link::Gap), true, 0)
+                let ckpt_ts = storage
+                    .durable_checkpoint_info_on_gen(cur_gen)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |c| c.checkpoint_ts);
+                (ckpt_ts, 0, 0, 0, None, Some(Link::Gap), true, 0)
             }
         };
 
@@ -327,15 +342,20 @@ impl VersionedShipper {
         if cur_gen == self.active_gen_id {
             return false;
         }
+        let ckpt_ts = storage
+            .durable_checkpoint_info_on_gen(cur_gen)
+            .ok()
+            .flatten()
+            .map_or(0, |c| c.checkpoint_ts);
         self.active_gen_id = cur_gen;
-        self.shipped_ts = 0;
+        self.shipped_ts = ckpt_ts;
         self.last_commit_sec = 0;
         self.last_raft_index = 0;
         self.archived_through = 0;
         self.through_key = None;
         self.pending_link = Some(Link::Gap);
         self.needs_base = true;
-        self.redo_pin = storage.pin_redo_floor_on_gen(cur_gen, 1);
+        self.redo_pin = storage.pin_redo_floor_on_gen(cur_gen, ckpt_ts.saturating_add(1));
         true
     }
 
@@ -459,10 +479,16 @@ impl VersionedShipper {
             self.ship_records(storage, blobs, gen_id, durable_before, &records, until)?
         };
 
+        let caught_up_through_before = self.shipped_ts >= latest_published_before
+            || records.is_empty()
+            || records
+                .last()
+                .is_some_and(|e| self.shipped_ts >= e.record.ts);
         if self.mode == ArchiveMode::Standalone
+            && !self.needs_base
             && storage.storage_gen() == gen_id
             && durable_before >= latest_published_before
-            && self.shipped_ts >= latest_published_before
+            && caught_up_through_before
         {
             let whole_through = now_before_sec.saturating_sub(1);
             if whole_through > self.archived_through {
@@ -492,7 +518,10 @@ impl VersionedShipper {
                 })?;
         }
         let mut shipped = self.ship(storage, blobs, until)?;
-        if self.mode == ArchiveMode::Standalone && storage.storage_gen() == self.active_gen_id {
+        if self.mode == ArchiveMode::Standalone
+            && !self.needs_base
+            && storage.storage_gen() == self.active_gen_id
+        {
             let final_sec = self.current_sec(storage);
             let cur_latest = storage.latest_published();
             if storage.durable_published() < cur_latest {
@@ -509,12 +538,37 @@ impl VersionedShipper {
                 shipped.segments = shipped.segments.saturating_add(extra.segments);
                 shipped.bytes = shipped.bytes.saturating_add(extra.bytes);
             }
-            if storage.storage_gen() == self.active_gen_id
-                && storage.durable_published() >= cur_latest
-                && self.shipped_ts >= cur_latest
+            let cur_durable = storage.durable_published();
+            if !self.needs_base
+                && storage.storage_gen() == self.active_gen_id
+                && cur_durable >= cur_latest
                 && final_sec > self.archived_through
             {
-                self.write_through_mark(blobs, final_sec, until)?;
+                let caught_up = if self.shipped_ts >= cur_latest {
+                    true
+                } else {
+                    match storage.read_committed_redo_records(self.shipped_ts, Some(cur_durable)) {
+                        Ok(recs) => recs.is_empty(),
+                        Err(amphora_engine::LimboError::InvalidArgument(_)) => {
+                            self.pending_link = Some(Link::Gap);
+                            self.needs_base = true;
+                            self.shipped_ts = cur_durable;
+                            self.redo_pin = storage.pin_redo_floor_on_gen(
+                                self.active_gen_id,
+                                cur_durable.saturating_add(1),
+                            );
+                            false
+                        }
+                        Err(e) => {
+                            return Err(anyhow::anyhow!(
+                                "verifying trailing redo records before final through mark: {e}"
+                            ));
+                        }
+                    }
+                };
+                if caught_up && !self.needs_base && storage.storage_gen() == self.active_gen_id {
+                    self.write_through_mark(blobs, final_sec, until)?;
+                }
             }
         }
         Ok(shipped)
@@ -664,11 +718,13 @@ impl VersionedShipper {
             .any(|e| (e.flags & redo::FLAG_EPOCH_MEMBER) != 0)
             || has_ts_gap(self.shipped_ts, records);
         let disk_snapshot = if has_epoch_or_gap {
-            Some(collect_authentic_disk_records(
-                storage,
-                self.shipped_ts,
-                durable_cap,
-            )?)
+            match collect_authentic_disk_records(storage, gen_id, self.shipped_ts, durable_cap)? {
+                Some(snap) => Some(snap),
+                None => {
+                    let _ = self.sync_generation(storage);
+                    return Ok(Shipped::default());
+                }
+            }
         } else {
             None
         };
@@ -1198,15 +1254,20 @@ fn has_ts_gap(prev_shipped_ts: u64, records: &[RedoRecordEntry]) -> bool {
     false
 }
 
-/// Scans every redo `(lane, turn)` on `storage` via `.filter` (never `skip_while`/`take_while`,
-/// since parallel stripes flush out of `ts` order within a file) to collect authentic raw
-/// `Op::EpochSeal` records and verbatim raw member bytes covering `(after_ts, through_ts]`.
+/// Scans every redo `(lane, turn)` on `storage` for `gen_id` via `.filter` (never
+/// `skip_while`/`take_while`, since parallel stripes flush out of `ts` order within a file) to
+/// collect authentic raw `Op::EpochSeal` records and verbatim raw member bytes covering
+/// `(after_ts, through_ts]`. Returns `Ok(None)` if `install_snapshot` already swapped past
+/// `gen_id`.
 fn collect_authentic_disk_records(
     storage: &Storage,
+    gen_id: u64,
     after_ts: u64,
     through_ts: u64,
-) -> anyhow::Result<DiskRedoSnapshot> {
-    let disk = storage.active_disk();
+) -> anyhow::Result<Option<DiskRedoSnapshot>> {
+    let Some(disk) = storage.disk_on_gen(gen_id) else {
+        return Ok(None);
+    };
     let mut seals: Vec<AuthenticSeal> = Vec::new();
     let mut raw_records: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     let mut all_digests: Vec<(u64, u64)> = Vec::new();
@@ -1269,11 +1330,11 @@ fn collect_authentic_disk_records(
     seals.dedup_by_key(|s| s.ts);
     all_digests.sort_unstable_by_key(|&(ts, _)| ts);
     all_digests.dedup_by_key(|(ts, _)| *ts);
-    Ok(DiskRedoSnapshot {
+    Ok(Some(DiskRedoSnapshot {
         seals,
         raw_records,
         all_digests,
-    })
+    }))
 }
 
 fn tally_digest_range(

@@ -4129,3 +4129,769 @@ fn regression_r2_4_open_epoch_marks_key_auth_witness_straddle_and_inbox_cap() {
         drop(handle);
     }
 }
+
+/// Regression (`R3 V1 #1`, `AC-T1.12.1`, `AC-T1.12.4`):
+/// Online `export_base` pins strictly on `durable_visible` (never mid-epoch `visible`), so
+/// concurrent deferred and default-FULL parallel writers never produce an un-restorable mid-epoch
+/// `Base 2`, and `expire_versioned` deleting `Base 1` keeps the entire archive restorable.
+#[test]
+fn regression_r3_1_online_export_base_never_pins_mid_epoch_and_survives_expire() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pinned_sec = 2_000_000_000u64;
+
+    // A. Deterministic deferred parallel commit + SELECT before Base 2 + expire_versioned.
+    {
+        let src = tmp.path().join("r3_1a.db");
+        let blob_dir = tmp.path().join("r3_1a_blobs");
+        std::fs::create_dir_all(&blob_dir).unwrap();
+        let blobs = FolderBlobs::open(&blob_dir, 4 * 1024 * 1024).unwrap();
+
+        let (db, conn) =
+            open_versioned_database(&src, DialectKind::Sqlite, crate::memory::process()).unwrap();
+        let storage = conn.versioned_storage().unwrap();
+        let _ = storage.observe_causal_sec(pinned_sec);
+        exec_sql_retry(&conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+        exec_sql_retry(&conn, "INSERT INTO t VALUES (0, 'warmup')");
+
+        let mut shipper = VersionedShipper::open(
+            VersionedShipperConfig {
+                prefix: "r3_1a".to_owned(),
+                mode: ArchiveMode::Standalone,
+                dialect: Some(DialectKind::Sqlite),
+                clock: None,
+                memory: crate::memory::process(),
+            },
+            &storage,
+            &blobs,
+            deadline(),
+        )
+        .unwrap();
+        let b1 = shipper
+            .export_base(&storage, &blobs, 1024 * 1024, deadline())
+            .unwrap();
+
+        let c2 = db.connect(amphora_engine::ConnectOpts::new()).unwrap();
+        c2.set_versioned_deferred_sync(true);
+        exec_sql_retry(&c2, "INSERT INTO t VALUES (1, 'v1')");
+        let cnt = exec_sql_retry(&c2, "SELECT COUNT(*) FROM t");
+        assert_eq!(cnt[0][0], Value::from_i64(2));
+
+        let b2 = shipper
+            .export_base(&storage, &blobs, 1024 * 1024, deadline())
+            .unwrap();
+        assert!(b2.snap_ts > b1.snap_ts);
+        assert_eq!(b2.snap_ts, storage.durable_published());
+
+        let sec2 = pinned_sec + 20;
+        let _ = storage.observe_causal_sec(sec2);
+        exec_sql_retry(&conn, "INSERT INTO t VALUES (2, 'v2')");
+        shipper
+            .ship_final_through(&storage, &blobs, deadline())
+            .unwrap();
+
+        let deleted = expire_versioned(&blobs, "r3_1a", sec2 + 5, 10, deadline()).unwrap();
+        assert!(deleted >= 1);
+        let rem_bases = blobs
+            .list("r3_1a/v2/base/", None, 100, deadline())
+            .unwrap()
+            .objects;
+        assert_eq!(rem_bases.len(), 1);
+
+        let dst = tmp.path().join("r3_1a_restored.db");
+        let restored = restore_versioned(&blobs, "r3_1a", sec2, &dst, deadline()).unwrap();
+        assert_eq!(restored.base, b2.id);
+        let (_rdb, rconn) =
+            open_versioned_database(&dst, DialectKind::Sqlite, crate::memory::process()).unwrap();
+        let rows = exec_sql_retry(&rconn, "SELECT id FROM t ORDER BY id");
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::from_i64(0)],
+                vec![Value::from_i64(1)],
+                vec![Value::from_i64(2)],
+            ]
+        );
+    }
+
+    // B. Default `PRAGMA synchronous = FULL` concurrent 4-writer INSERT + 2-reader UPDATE +
+    //    repeated online `export_base` calls.
+    {
+        let src = tmp.path().join("r3_1b.db");
+        let blob_dir = tmp.path().join("r3_1b_blobs");
+        std::fs::create_dir_all(&blob_dir).unwrap();
+        let blobs = FolderBlobs::open(&blob_dir, 4 * 1024 * 1024).unwrap();
+
+        let (db, conn) =
+            open_versioned_database(&src, DialectKind::Sqlite, crate::memory::process()).unwrap();
+        let storage = conn.versioned_storage().unwrap();
+        let _ = storage.observe_causal_sec(pinned_sec);
+        exec_sql_retry(&conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, pad TEXT)");
+        exec_sql_retry(&conn, "INSERT INTO t VALUES (0, 'warmup')");
+
+        let mut shipper = VersionedShipper::open(
+            VersionedShipperConfig {
+                prefix: "r3_1b".to_owned(),
+                mode: ArchiveMode::Standalone,
+                dialect: Some(DialectKind::Sqlite),
+                clock: None,
+                memory: crate::memory::process(),
+            },
+            &storage,
+            &blobs,
+            deadline(),
+        )
+        .unwrap();
+        let _b1 = shipper
+            .export_base(&storage, &blobs, 1024 * 1024, deadline())
+            .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for tid in 0..4u64 {
+            let db_ref = Arc::clone(&db);
+            let stop_ref = Arc::clone(&stop);
+            handles.push(std::thread::spawn(move || {
+                let c = db_ref.connect(amphora_engine::ConnectOpts::new()).unwrap();
+                let pad = "p".repeat(64);
+                let mut seq = 0u64;
+                while !stop_ref.load(Ordering::Acquire) {
+                    seq += 1;
+                    let id = tid * 100_000 + seq;
+                    exec_sql_retry(&c, &format!("INSERT INTO t VALUES ({id}, '{pad}')"));
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let db_ref = Arc::clone(&db);
+            let stop_ref = Arc::clone(&stop);
+            handles.push(std::thread::spawn(move || {
+                let c = db_ref.connect(amphora_engine::ConnectOpts::new()).unwrap();
+                while !stop_ref.load(Ordering::Acquire) {
+                    let _ = exec_sql(&c, "UPDATE t SET pad = 'u' WHERE id = -1");
+                }
+            }));
+        }
+
+        let mut exported = 0u32;
+        let loop_start = Instant::now();
+        while exported < 8 && loop_start.elapsed() < Duration::from_secs(10) {
+            let prev = storage.latest_published();
+            while storage.latest_published() == prev
+                && loop_start.elapsed() < Duration::from_secs(10)
+            {
+                std::thread::yield_now();
+            }
+            let _ = shipper
+                .export_base(&storage, &blobs, 1024 * 1024, deadline())
+                .unwrap();
+            exported += 1;
+        }
+        stop.store(true, Ordering::Release);
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(exported >= 4, "non-vacuity: exported {exported} bases");
+
+        shipper
+            .ship_final_through(&storage, &blobs, deadline())
+            .unwrap();
+        let live_cnt = exec_sql_retry(&conn, "SELECT COUNT(*) FROM t");
+        let cut_sec = storage.latest_commit_sec().max(1);
+        let dst = tmp.path().join("r3_1b_restored.db");
+        restore_versioned(&blobs, "r3_1b", cut_sec, &dst, deadline()).unwrap();
+        let (_rdb, rconn) =
+            open_versioned_database(&dst, DialectKind::Sqlite, crate::memory::process()).unwrap();
+        let restored_cnt = exec_sql_retry(&rconn, "SELECT COUNT(*) FROM t");
+        assert_eq!(restored_cnt, live_cnt);
+    }
+}
+
+/// Regression (`R3 V2 #2`, `AC-T1.12.4`):
+/// Defense-in-depth `RedoStager` bridges authentic pre-`snap_ts` members of a straddling
+/// `Op::EpochSeal` (both `split_ts < snap_ts` and `floor < snap_ts < split_ts`) and re-anchors
+/// the verified seal at `snap_ts`, while strictly refusing tampered/missing members.
+#[test]
+fn regression_r3_2_redo_stager_straddle_seal_recovery_and_tamper_rejection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let put = |n: u64| {
+        vec![Op::Put {
+            tree: 1,
+            key: format!("k{n}").into_bytes(),
+            value: format!("v{n}").into_bytes(),
+        }]
+    };
+
+    // A. Authentic straddling seal (`floor=0, split_ts=0 < Base2.snap_ts=2`) restores cleanly.
+    {
+        let src = tmp.path().join("r3_2a_src.db");
+        let src_dir = versioned_dir_of(&src);
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let disk = Arc::new(Files::open(&src_dir, 2).unwrap());
+        let (now, clock) = fake_sec_clock(100);
+        let blobs = MemBlobs::new(1024 * 1024);
+
+        let m1 = redo::encode_epoch_member_with_meta(
+            1,
+            &put(1),
+            CommitMeta {
+                commit_sec: Some(101),
+                raft_index: None,
+            },
+        )
+        .unwrap();
+        let m2 = redo::encode_epoch_member_with_meta(
+            2,
+            &put(2),
+            CommitMeta {
+                commit_sec: Some(102),
+                raft_index: None,
+            },
+        )
+        .unwrap();
+        let m3 = redo::encode_epoch_member_with_meta(
+            3,
+            &put(3),
+            CommitMeta {
+                commit_sec: Some(103),
+                raft_index: None,
+            },
+        )
+        .unwrap();
+        let seal4 = redo::encode(
+            4,
+            &[Op::EpochSeal {
+                from_ts: 0,
+                members: EpochMembers {
+                    floor: 0,
+                    split_ts: 0,
+                    below: Tally::default(),
+                    above: redo::tally([m1.as_slice(), m2.as_slice(), m3.as_slice()]).unwrap(),
+                },
+            }],
+        )
+        .unwrap();
+
+        let mut sh = {
+            let st0 =
+                switch::open_with_disk(src.to_str().unwrap(), false, None, Some(disk.clone()))
+                    .unwrap();
+            st0.set_commit_sec_clock(Arc::clone(&clock));
+            let mut sh = VersionedShipper::open(
+                VersionedShipperConfig {
+                    prefix: "r3_2a".to_owned(),
+                    mode: ArchiveMode::Standalone,
+                    dialect: Some(DialectKind::Sqlite),
+                    clock: Some(Arc::clone(&clock)),
+                    memory: crate::memory::process(),
+                },
+                &st0,
+                &blobs,
+                deadline(),
+            )
+            .unwrap();
+            sh.export_base(&st0, &blobs, 256 * 1024, deadline())
+                .unwrap();
+            sh
+        };
+
+        disk.write_sync(
+            File::Redo { lane: 0, turn: 0 },
+            0,
+            &[m1.clone(), m3.clone(), seal4.clone()].concat(),
+        )
+        .unwrap();
+        disk.write_sync(File::Redo { lane: 1, turn: 0 }, 0, &m2)
+            .unwrap();
+
+        let mid_path = tmp.path().join("r3_2a_mid.db");
+        let mid_dir = versioned_dir_of(&mid_path);
+        std::fs::create_dir_all(&mid_dir).unwrap();
+        for entry in std::fs::read_dir(&src_dir).unwrap() {
+            let e = entry.unwrap();
+            std::fs::copy(e.path(), mid_dir.join(e.file_name())).unwrap();
+        }
+        let base2 = {
+            let st_at2 = switch::open_recovering_through(
+                mid_path.to_str().unwrap(),
+                false,
+                None,
+                None,
+                redo::RecoveryCut::CommitTs(2),
+                None,
+            )
+            .unwrap();
+            st_at2.set_commit_sec_clock(Arc::clone(&clock));
+            sh.export_base(&st_at2, &blobs, 256 * 1024, deadline())
+                .unwrap()
+        };
+        assert_eq!(base2.snap_ts, 2);
+
+        let st = switch::open_with_disk(src.to_str().unwrap(), false, None, Some(disk)).unwrap();
+        st.set_commit_sec_clock(Arc::clone(&clock));
+        now.store(104, Ordering::Release);
+        sh.ship_final_through(&st, &blobs, deadline()).unwrap();
+
+        let dst = tmp.path().join("r3_2a_dst103.db");
+        let restored = restore_versioned(&blobs, "r3_2a", 103, &dst, deadline()).unwrap();
+        assert_eq!(restored.base, base2.id);
+        assert_eq!(restored.restored_ts, 4);
+        assert_eq!(inspect_tree1_keys(&dst), vec!["k1", "k2", "k3"]);
+
+        // B. Tampered straddling segment dropping pre-snap `m1@1` MUST refuse `Malformed`.
+        let blobs_tamper = blobs.clone();
+        let seg_keys = blobs_tamper.keys_with_prefix("r3_2a/v2/redo/");
+        assert_eq!(seg_keys.len(), 1);
+        let seg_key = seg_keys[0].clone();
+        let bad_seg = format::RedoSegment {
+            format: format::ARCHIVE_FORMAT,
+            mode: ArchiveMode::Standalone,
+            gen_id: base2.gen_id,
+            first_ts: 2,
+            last_ts: 4,
+            min_commit_sec: Some(102),
+            max_commit_sec: Some(103),
+            min_raft_index: None,
+            max_raft_index: None,
+            through: 103,
+            unknown_from: None,
+            link: Some(Link::Whole(0)),
+            open_epoch: false,
+            record_count: 3,
+            records: [m2.clone(), m3.clone(), seal4.clone()].concat(),
+        };
+        blobs_tamper.objects.lock().unwrap().remove(&seg_key);
+        let bad_key = RedoSegmentKey {
+            gen_id: base2.gen_id,
+            first_ts: 2,
+            last_ts: 4,
+            mode: ArchiveMode::Standalone,
+            marks: Some((102, 103)),
+            through: 103,
+            unknown_from: None,
+            link: Some(Link::Whole(0)),
+            open_epoch: false,
+        }
+        .key("r3_2a");
+        blobs_tamper
+            .create(&bad_key, &format::encode(&bad_seg).unwrap(), deadline())
+            .unwrap();
+        let err_tamper = restore_versioned(
+            &blobs_tamper,
+            "r3_2a",
+            103,
+            &tmp.path().join("r3_2a_tamper.db"),
+            deadline(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_tamper.downcast_ref::<Unrestorable>(),
+                Some(Unrestorable::Malformed { .. })
+            ),
+            "dropping pre-snap member from straddling seal must refuse Malformed, got {err_tamper:#}"
+        );
+
+        // C. Authentic split-epoch straddling seal (`floor=0 < snap_ts=2 < split_ts=3`) also
+        //    proves `pre_bridge.join(total_staged_tally) == below.join(above)` and restores cleanly.
+        let blobs_split = blobs.clone();
+        blobs_split.objects.lock().unwrap().remove(&seg_key);
+        for tk in blobs_split.keys_with_prefix("r3_2a/v2/through/") {
+            blobs_split.objects.lock().unwrap().remove(&tk);
+        }
+        let m4 = redo::encode_epoch_member_with_meta(
+            4,
+            &put(4),
+            CommitMeta {
+                commit_sec: Some(104),
+                raft_index: None,
+            },
+        )
+        .unwrap();
+        let seal5_split = redo::encode(
+            5,
+            &[Op::EpochSeal {
+                from_ts: 0,
+                members: EpochMembers {
+                    floor: 0,
+                    split_ts: 3,
+                    below: redo::tally([m1.as_slice(), m2.as_slice(), m3.as_slice()]).unwrap(),
+                    above: redo::tally([m4.as_slice()]).unwrap(),
+                },
+            }],
+        )
+        .unwrap();
+        let split_seg = format::RedoSegment {
+            format: format::ARCHIVE_FORMAT,
+            mode: ArchiveMode::Standalone,
+            gen_id: base2.gen_id,
+            first_ts: 1,
+            last_ts: 5,
+            min_commit_sec: Some(101),
+            max_commit_sec: Some(104),
+            min_raft_index: None,
+            max_raft_index: None,
+            through: 104,
+            unknown_from: None,
+            link: Some(Link::Whole(0)),
+            open_epoch: false,
+            record_count: 5,
+            records: [m1, m2, m3, m4, seal5_split].concat(),
+        };
+        let split_key = RedoSegmentKey {
+            gen_id: base2.gen_id,
+            first_ts: 1,
+            last_ts: 5,
+            mode: ArchiveMode::Standalone,
+            marks: Some((101, 104)),
+            through: 104,
+            unknown_from: None,
+            link: Some(Link::Whole(0)),
+            open_epoch: false,
+        }
+        .key("r3_2a");
+        blobs_split
+            .create(&split_key, &format::encode(&split_seg).unwrap(), deadline())
+            .unwrap();
+        let dst_split = tmp.path().join("r3_2a_split_dst.db");
+        let r_split =
+            restore_versioned(&blobs_split, "r3_2a", 104, &dst_split, deadline()).unwrap();
+        assert_eq!(r_split.base, base2.id);
+        assert_eq!(r_split.restored_ts, 5);
+        assert_eq!(inspect_tree1_keys(&dst_split), vec!["k1", "k2", "k3", "k4"]);
+    }
+}
+
+/// Regression (`R3 V1 #2`, `R3 V2 #1`, `R3 V1 P3/P4`, `T-T1.12.D2`):
+/// 1. Standalone `ship` / `ship_final_through` never publish `ThroughKey` while `needs_base == true`.
+/// 2. Trailing `Op::EpochSeal` past `shipped_ts` still publishes `ThroughKey` anchored at `shipped_ts`.
+/// 3. `Storage::disk_on_gen` refuses stale generations across `install_snapshot`.
+/// 4. `VersionedShipper::open` preserves `pending_link = Some(Link::Gap)` for an `open_epoch` gap.
+#[test]
+fn regression_r3_3_standalone_through_guards_trailing_seal_disk_on_gen_and_open_gap_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let put = |n: u64| {
+        vec![Op::Put {
+            tree: 1,
+            key: format!("k{n}").into_bytes(),
+            value: format!("v{n}").into_bytes(),
+        }]
+    };
+
+    // A. `!self.needs_base` guard across `InvalidArgument` gap, then mending base recovery.
+    {
+        let src = tmp.path().join("r3_3a.db");
+        let blobs = MemBlobs::new(1024 * 1024);
+        let (now, clock) = fake_sec_clock(100);
+        let st = switch::open(src.to_str().unwrap(), false, None).unwrap();
+        st.set_commit_sec_clock(Arc::clone(&clock));
+        st.apply_resolved(&put(1), CommitDurability::SyncInline)
+            .unwrap();
+        let mut sh = VersionedShipper::open(
+            VersionedShipperConfig {
+                prefix: "r3_3a".to_owned(),
+                mode: ArchiveMode::Standalone,
+                dialect: Some(DialectKind::Sqlite),
+                clock: Some(Arc::clone(&clock)),
+                memory: crate::memory::process(),
+            },
+            &st,
+            &blobs,
+            deadline(),
+        )
+        .unwrap();
+        sh.export_base(&st, &blobs, 256 * 1024, deadline()).unwrap();
+        drop(sh);
+
+        now.store(101, Ordering::Release);
+        for i in 2..=5u64 {
+            st.apply_resolved(&put(i), CommitDurability::SyncInline)
+                .unwrap();
+        }
+        st.checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+        now.store(102, Ordering::Release);
+        for i in 6..=9u64 {
+            st.apply_resolved(&put(i), CommitDurability::SyncInline)
+                .unwrap();
+        }
+        st.checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+
+        let mut sh2 = VersionedShipper::open(
+            VersionedShipperConfig {
+                prefix: "r3_3a".to_owned(),
+                mode: ArchiveMode::Standalone,
+                dialect: Some(DialectKind::Sqlite),
+                clock: Some(Arc::clone(&clock)),
+                memory: crate::memory::process(),
+            },
+            &st,
+            &blobs,
+            deadline(),
+        )
+        .unwrap();
+        now.store(105, Ordering::Release);
+        sh2.ship(&st, &blobs, deadline()).unwrap();
+        assert!(sh2.needs_base());
+        assert!(blobs.keys_with_prefix("r3_3a/v2/through/").is_empty());
+        sh2.ship_final_through(&st, &blobs, deadline()).unwrap();
+        assert!(sh2.needs_base());
+        assert!(blobs.keys_with_prefix("r3_3a/v2/through/").is_empty());
+        assert!(blobs.keys_with_prefix("r3_3a/v2/redo/").is_empty());
+
+        // Mending base clears `needs_base` and lets `ship_final_through` seal the archive cleanly.
+        sh2.export_base(&st, &blobs, 256 * 1024, deadline())
+            .unwrap();
+        assert!(!sh2.needs_base());
+        sh2.ship_final_through(&st, &blobs, deadline()).unwrap();
+        assert_eq!(blobs.keys_with_prefix("r3_3a/v2/through/").len(), 1);
+        let dst = tmp.path().join("r3_3a_restored.db");
+        restore_versioned(&blobs, "r3_3a", 105, &dst, deadline()).unwrap();
+        assert_eq!(inspect_tree1_keys(&dst).len(), 9);
+    }
+
+    // B. Trailing `Op::EpochSeal` past `shipped_ts` publishes `ThroughKey` anchored at `shipped_ts`.
+    {
+        let src = tmp.path().join("r3_3b.db");
+        let src_dir = versioned_dir_of(&src);
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let disk = Arc::new(Files::open(&src_dir, 2).unwrap());
+        let (now, clock) = fake_sec_clock(100);
+        let blobs = MemBlobs::new(1024 * 1024);
+
+        let rec1 = redo::encode_with_meta(
+            1,
+            &put(1),
+            CommitMeta {
+                commit_sec: Some(100),
+                raft_index: None,
+            },
+        )
+        .unwrap();
+        let mut sh = {
+            let st0 =
+                switch::open_with_disk(src.to_str().unwrap(), false, None, Some(disk.clone()))
+                    .unwrap();
+            drop(st0);
+            disk.write_sync(File::Redo { lane: 0, turn: 0 }, 0, &rec1)
+                .unwrap();
+            let st1 =
+                switch::open_with_disk(src.to_str().unwrap(), false, None, Some(disk.clone()))
+                    .unwrap();
+            st1.set_commit_sec_clock(Arc::clone(&clock));
+            let mut sh = VersionedShipper::open(
+                VersionedShipperConfig {
+                    prefix: "r3_3b".to_owned(),
+                    mode: ArchiveMode::Standalone,
+                    dialect: Some(DialectKind::Sqlite),
+                    clock: Some(Arc::clone(&clock)),
+                    memory: crate::memory::process(),
+                },
+                &st1,
+                &blobs,
+                deadline(),
+            )
+            .unwrap();
+            let b1 = sh
+                .export_base(&st1, &blobs, 256 * 1024, deadline())
+                .unwrap();
+            assert_eq!(b1.snap_ts, 1);
+            assert_eq!(sh.shipped_ts(), 1);
+            sh
+        };
+
+        // Write `rec1` followed immediately by trailing empty `Op::EpochSeal(ts=2)` so
+        // `latest_published == 2`, `durable_published == 2`, while `shipped_ts == 1` and
+        // `read_committed_redo_records(1, Some(2))` returns empty.
+        let trailing_seal = redo::encode(
+            2,
+            &[Op::EpochSeal {
+                from_ts: 1,
+                members: EpochMembers {
+                    floor: 1,
+                    split_ts: 1,
+                    below: Tally::default(),
+                    above: Tally::default(),
+                },
+            }],
+        )
+        .unwrap();
+        disk.write_sync(
+            File::Redo { lane: 0, turn: 0 },
+            0,
+            &[rec1, trailing_seal].concat(),
+        )
+        .unwrap();
+
+        let st = switch::open_with_disk(src.to_str().unwrap(), false, None, Some(disk)).unwrap();
+        st.set_commit_sec_clock(Arc::clone(&clock));
+        assert_eq!(st.latest_published(), 2);
+        assert_eq!(st.durable_published(), 2);
+        assert_eq!(sh.shipped_ts(), 1);
+
+        now.store(102, Ordering::Release);
+        sh.ship(&st, &blobs, deadline()).unwrap();
+        assert_eq!(sh.shipped_ts(), 1);
+        let tks_after_ship = blobs.keys_with_prefix("r3_3b/v2/through/");
+        assert_eq!(tks_after_ship.len(), 1);
+        let tk1 = ThroughKey::parse("r3_3b", &tks_after_ship[0]).unwrap();
+        assert_eq!(tk1.last_ts, 1);
+        assert_eq!(tk1.through, 101);
+
+        sh.ship_final_through(&st, &blobs, deadline()).unwrap();
+        assert_eq!(sh.shipped_ts(), 1);
+        let tks_final = blobs.keys_with_prefix("r3_3b/v2/through/");
+        assert_eq!(tks_final.len(), 1);
+        let tk2 = ThroughKey::parse("r3_3b", &tks_final[0]).unwrap();
+        assert_eq!(tk2.last_ts, 1);
+        assert_eq!(tk2.through, 102);
+
+        let dst = tmp.path().join("r3_3b_restored.db");
+        restore_versioned(&blobs, "r3_3b", 102, &dst, deadline()).unwrap();
+        assert_eq!(inspect_tree1_keys(&dst), vec!["k1"]);
+    }
+
+    // C. `Storage::disk_on_gen` enforces exact generation matching across `install_snapshot`.
+    {
+        let src = tmp.path().join("r3_3c.db");
+        let st = switch::open(src.to_str().unwrap(), false, None).unwrap();
+        st.apply_resolved(&put(1), CommitDurability::SyncInline)
+            .unwrap();
+        assert!(st.disk_on_gen(0).is_some());
+        assert!(st.disk_on_gen(1).is_none());
+        let mut snap = Vec::new();
+        let _ = st.export_consistent_base(&mut snap).unwrap();
+        let (new_gen, _) = st
+            .install_snapshot(std::io::Cursor::new(snap.as_slice()), None, None)
+            .unwrap();
+        assert_eq!(new_gen, 1);
+        assert!(st.disk_on_gen(0).is_none());
+        assert!(st.disk_on_gen(1).is_some());
+    }
+
+    // D. `VersionedShipper::open` preserves `pending_link = Some(Link::Gap)` for an `open_epoch`
+    //    `Link::Gap` segment past `base_snap_ts`.
+    {
+        let src = tmp.path().join("r3_3d.db");
+        let src_dir = versioned_dir_of(&src);
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let disk = Arc::new(Files::open(&src_dir, 2).unwrap());
+        let (_now, clock) = fake_sec_clock(100);
+        let blobs = MemBlobs::new(1024 * 1024);
+
+        let m2 = redo::encode_epoch_member_with_meta(
+            2,
+            &put(2),
+            CommitMeta {
+                commit_sec: Some(101),
+                raft_index: None,
+            },
+        )
+        .unwrap();
+        let m3 = redo::encode_epoch_member_with_meta(
+            3,
+            &put(3),
+            CommitMeta {
+                commit_sec: Some(102),
+                raft_index: None,
+            },
+        )
+        .unwrap();
+        let seal4 = redo::encode(
+            4,
+            &[Op::EpochSeal {
+                from_ts: 0,
+                members: EpochMembers {
+                    floor: 0,
+                    split_ts: 0,
+                    below: Tally::default(),
+                    above: redo::tally([m2.as_slice(), m3.as_slice()]).unwrap(),
+                },
+            }],
+        )
+        .unwrap();
+        drop(
+            switch::open_with_disk(src.to_str().unwrap(), false, None, Some(disk.clone())).unwrap(),
+        );
+        disk.write_sync(
+            File::Redo { lane: 0, turn: 0 },
+            0,
+            &[m2.clone(), m3, seal4].concat(),
+        )
+        .unwrap();
+        let st = switch::open_with_disk(src.to_str().unwrap(), false, None, Some(disk)).unwrap();
+        st.set_commit_sec_clock(Arc::clone(&clock));
+
+        // Seed an archive where a crashed prior shipper only wrote an `open_epoch` `Link::Gap`
+        // segment (`2..=2/g/o`) on `gen 0` before dying.
+        let open_gap_seg = format::RedoSegment {
+            format: format::ARCHIVE_FORMAT,
+            mode: ArchiveMode::Standalone,
+            gen_id: 0,
+            first_ts: 2,
+            last_ts: 2,
+            min_commit_sec: Some(101),
+            max_commit_sec: Some(101),
+            min_raft_index: None,
+            max_raft_index: None,
+            through: 0,
+            unknown_from: None,
+            link: Some(Link::Gap),
+            open_epoch: true,
+            record_count: 1,
+            records: m2,
+        };
+        let open_gap_key = RedoSegmentKey {
+            gen_id: 0,
+            first_ts: 2,
+            last_ts: 2,
+            mode: ArchiveMode::Standalone,
+            marks: Some((101, 101)),
+            through: 0,
+            unknown_from: None,
+            link: Some(Link::Gap),
+            open_epoch: true,
+        }
+        .key("r3_3d");
+        blobs
+            .create(
+                &open_gap_key,
+                &format::encode(&open_gap_seg).unwrap(),
+                deadline(),
+            )
+            .unwrap();
+
+        let mut sh = VersionedShipper::open(
+            VersionedShipperConfig {
+                prefix: "r3_3d".to_owned(),
+                mode: ArchiveMode::Standalone,
+                dialect: Some(DialectKind::Sqlite),
+                clock: Some(Arc::clone(&clock)),
+                memory: crate::memory::process(),
+            },
+            &st,
+            &blobs,
+            deadline(),
+        )
+        .unwrap();
+        assert!(sh.needs_base());
+        sh.ship(&st, &blobs, deadline()).unwrap();
+
+        let seg_keys = blobs.keys_with_prefix("r3_3d/v2/redo/");
+        let closed: Vec<RedoSegmentKey> = seg_keys
+            .iter()
+            .map(|k| RedoSegmentKey::parse("r3_3d", k).unwrap())
+            .filter(|k| !k.open_epoch)
+            .collect();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(
+            closed[0].link,
+            Some(Link::Gap),
+            "reopened open_epoch Link::Gap must NOT be rewritten to Link::Whole(0)"
+        );
+    }
+}

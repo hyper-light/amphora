@@ -263,6 +263,19 @@ pub(super) fn export_base_to_blobs(
         }
         .into());
     };
+    let latest_before = storage.latest_published();
+    if storage.durable_published() < latest_before {
+        storage
+            .wait_durable_fence(DurableFence::new(gen_id, latest_before))
+            .map_err(|e| anyhow::anyhow!("syncing source storage before base export: {e}"))?;
+        if storage.storage_gen() != gen_id {
+            return Err(GenerationSwapped {
+                exported_gen: gen_id,
+                active_gen: storage.storage_gen(),
+            }
+            .into());
+        }
+    }
     let Some(ckpt_info) = storage
         .durable_checkpoint_info_on_gen(gen_id)
         .map_err(|e| anyhow::anyhow!("reading durable checkpoint metadata for base export: {e}"))?
