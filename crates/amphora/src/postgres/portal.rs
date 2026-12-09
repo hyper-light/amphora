@@ -1085,8 +1085,11 @@ const fn command_prefix(command: Command) -> &'static [u8] {
     }
 }
 
-/// Distinct valid non-NULL probe values for `type_oid` used to map wire parameters to engine `?k`
-/// bind slots once structural eligibility has been verified.
+/// Two distinct valid non-NULL sentinel values per `type_oid` used strictly as bind-slot
+/// identification markers when matching engine `?k` parameters to `$j` wire parameters.
+/// Because [`build_wire_template`] structurally rejects every non-leaf parameter-bearing
+/// expression lacking a runtime node (`Var` or `Agg`), `lower_without_fields` cannot
+/// constant-fold any parameter-bearing subtree under these markers.
 fn probe_pair(type_oid: u32) -> Option<(Value, Value)> {
     Some(match type_oid {
         type_oid::INT4 => (Value::Int4(101), Value::Int4(202)),
@@ -1151,10 +1154,17 @@ fn build_wire_template(
     if query.locking.is_some() {
         return None;
     }
+    let mut null_safe = true;
     match node {
         Node::SelectStmt(select) => {
             if select.with_clause.is_some() || select.op != 0 || select.limit_offset.is_some() {
                 return None;
+            }
+            // A strict-NULL `HAVING` predicate (e.g. `HAVING amt = $1`) can fold to constant NULL
+            // and short-circuit `WHERE` evaluation (avoiding e.g. `22012` in `WHERE (10 / denom)`),
+            // so `NULL` parameters must fall back to `lower_without_fields`.
+            if select.having_clause.is_some() {
+                null_safe = false;
             }
         }
         Node::InsertStmt {
@@ -1193,10 +1203,10 @@ fn build_wire_template(
     }
 
     let mut has_current_timestamp = false;
-    let mut null_safe = true;
     let mut param_referenced = vec![false; query.params.len()];
     let mut addr_to_idx: BTreeMap<usize, usize> = BTreeMap::new();
     let mut has_param: Vec<bool> = Vec::new();
+    let mut has_runtime: Vec<bool> = Vec::new();
     let mut now_shape: Vec<NowShape> = Vec::new();
     let is_direct_param =
         |id: ExprId| matches!(query.exprs.get(id).map(|e| &e.kind), Ok(ExprKind::Param(_)));
@@ -1215,12 +1225,17 @@ fn build_wire_template(
             let child_idx = resolve_child(id)?;
             has_param.get(child_idx).copied()
         };
+        let child_has_runtime = |id: ExprId| -> Option<bool> {
+            let child_idx = resolve_child(id)?;
+            has_runtime.get(child_idx).copied()
+        };
         let child_now = |id: ExprId| -> Option<NowShape> {
             let child_idx = resolve_child(id)?;
             now_shape.get(child_idx).copied()
         };
 
         let mut node_has_param = false;
+        let mut node_has_runtime = false;
         let mut node_now = NowShape::None;
 
         match &expr.kind {
@@ -1237,15 +1252,21 @@ fn build_wire_template(
                 has_current_timestamp = true;
                 node_now = NowShape::Tz;
             }
-            ExprKind::Const(_) | ExprKind::Var { .. } => {}
+            ExprKind::Const(_) => {}
+            ExprKind::Var { .. } => {
+                node_has_runtime = true;
+            }
             ExprKind::Func { function, args, .. } => {
-                if function.volatile == b'v' {
+                if function.volatile == b'v' || function.src.starts_with("__pg_") {
                     return None;
                 }
                 let mut any_now = false;
                 for &arg in args {
                     if child_has_param(arg)? {
                         return None;
+                    }
+                    if child_has_runtime(arg)? {
+                        node_has_runtime = true;
                     }
                     if child_now(arg)? != NowShape::None {
                         any_now = true;
@@ -1271,6 +1292,9 @@ fn build_wire_template(
                 for &arg in args {
                     if child_now(arg)? != NowShape::None {
                         return None;
+                    }
+                    if child_has_runtime(arg)? {
+                        node_has_runtime = true;
                     }
                     if child_has_param(arg)? {
                         any_param = true;
@@ -1324,6 +1348,7 @@ fn build_wire_template(
                 if child_now(*arg)? != NowShape::None || is_direct_param(*arg) {
                     return None;
                 }
+                node_has_runtime = child_has_runtime(*arg)?;
                 if child_has_param(*arg)? {
                     if matches!(&expr.kind, ExprKind::ViaIo { .. }) {
                         return None;
@@ -1340,14 +1365,14 @@ fn build_wire_template(
                 {
                     return None;
                 }
+                node_has_runtime = child_has_runtime(*left)? || child_has_runtime(*right)?;
                 if child_has_param(*left)? || child_has_param(*right)? {
                     node_has_param = true;
                     null_safe = false;
                 }
             }
-            ExprKind::Agg { args, .. }
-            | ExprKind::Bool { args, .. }
-            | ExprKind::Array { elements: args } => {
+            ExprKind::Agg { args, .. } => {
+                node_has_runtime = true;
                 let mut any_param = false;
                 for &arg in args {
                     if child_now(arg)? != NowShape::None || is_direct_param(arg) {
@@ -1362,10 +1387,35 @@ fn build_wire_template(
                     null_safe = false;
                 }
             }
+            ExprKind::Bool { args, .. } | ExprKind::Array { elements: args } => {
+                let mut any_param = false;
+                for &arg in args {
+                    if child_now(arg)? != NowShape::None || is_direct_param(arg) {
+                        return None;
+                    }
+                    if child_has_runtime(arg)? {
+                        node_has_runtime = true;
+                    }
+                    if child_has_param(arg)? {
+                        any_param = true;
+                    }
+                }
+                if any_param {
+                    node_has_param = true;
+                    null_safe = false;
+                }
+            }
+        }
+
+        // Exact dual of `Exprs::constant()`: any non-`Param` node containing a parameter and no
+        // runtime node (`Var` / `Agg`) is constant-folded by `lower_without_fields`, so reject it.
+        if !matches!(expr.kind, ExprKind::Param(_)) && node_has_param && !node_has_runtime {
+            return None;
         }
 
         addr_to_idx.insert(std::ptr::from_ref(expr).addr(), idx);
         has_param.push(node_has_param);
+        has_runtime.push(node_has_runtime);
         now_shape.push(node_now);
     }
 
@@ -2421,6 +2471,7 @@ impl Executor {
                         }
                         let retry_values = match error {
                             LimboError::RowTaken(Some(holder)) => {
+                                drop(portal_charge);
                                 let values = self.materialize_template_from_scratch(tpl)?;
                                 self.insert_retry_template_portal(
                                     "",
@@ -2452,6 +2503,7 @@ impl Executor {
                             let ran = self.change(running, out);
                             match &ran {
                                 Err(Stop::Wait { running: None, .. }) => {
+                                    drop(portal_charge);
                                     self.insert_retry_template_portal(
                                         "", command, sql, values, prepared,
                                     )?;
@@ -2513,6 +2565,7 @@ impl Executor {
             let ran = self.change(running, out);
             match &ran {
                 Err(Stop::Wait { running: None, .. }) => {
+                    drop(portal_charge);
                     self.insert_retry_template_portal("", command, sql, values, prepared)?;
                 }
                 Err(Stop::Wait {
@@ -2568,6 +2621,7 @@ impl Executor {
         let ran = self.change(running, out);
         match &ran {
             Err(Stop::Wait { running: None, .. }) => {
+                drop(portal_charge);
                 let bytes = std::mem::size_of::<Portal>().saturating_add(change_bytes(&lowered));
                 let held = self.lease_charge(bytes)?.into_iter().collect();
                 self.portals.insert(

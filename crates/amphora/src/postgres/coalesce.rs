@@ -28,10 +28,7 @@ use amphora_pg_analysis::stmt::Command;
 use amphora_pg_catalog::data::type_oid;
 use amphora_pg_parser::tree::{Node, NodeId, SelectStmt, Tree};
 
-use super::execute::{
-    CommitRunner, Committer, Database, DbOpener, PoolShared, TxnControls, TxnOp, engine,
-    run_txn_control_once,
-};
+use super::execute::{CommitRunner, Committer, Database, DbOpener, PoolShared, engine};
 use super::portal::stored_row_bytes;
 use super::wire::{PgError, SqlState};
 use crate::memory::{Budget, Charge, Use};
@@ -234,9 +231,7 @@ enum EntryResult {
 
 /// Reusable staging buffers owned by the single active wave worker to eliminate per-wave
 /// connection setup and `Vec` reallocations across bursts while shrinking cleanly when idle.
-/// `controls` is declared before `conn` so precompiled statements drop before the connection handle.
 struct WaveScratch {
-    controls: Option<Box<TxnControls>>,
     conn: Option<Arc<Connection>>,
     last_schema_version: Option<u32>,
     entries: Vec<WaveEntry>,
@@ -248,7 +243,6 @@ struct WaveScratch {
 impl WaveScratch {
     fn new() -> Self {
         Self {
-            controls: None,
             conn: None,
             last_schema_version: None,
             entries: Vec::new(),
@@ -678,14 +672,8 @@ impl CoalescerInner {
             return;
         };
 
-        let commit_error = execute_wave_on_scratch(
-            &self.opener,
-            runner,
-            key_ref,
-            scratch_ref,
-            &self.budget,
-            &self.stats,
-        );
+        let commit_error =
+            execute_wave_on_scratch(&self.opener, runner, key_ref, scratch_ref, &self.stats);
 
         // Disarm the unwind guard before publishing clean outcomes.
         let key_owned = active.key.take();
@@ -848,7 +836,6 @@ impl Drop for ActiveWaveGuard<'_> {
         let mut wakers = Vec::new();
         let reschedule = if let Some(scratch) = self.scratch.take() {
             // Discard potentially torn connection so subsequent waves open a fresh one.
-            scratch.controls = None;
             scratch.conn = None;
             scratch.last_schema_version = None;
             let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1013,7 +1000,6 @@ fn execute_wave_on_scratch(
     runner: &CommitRunner,
     key: &WaveKey,
     scratch: &mut WaveScratch,
-    budget: &Arc<Budget>,
     stats: &AtomicStats,
 ) -> Option<PgError> {
     let n = scratch.entries.len();
@@ -1029,7 +1015,6 @@ fn execute_wave_on_scratch(
                 conn.set_isolation(
                     amphora_engine::storage::versioned::switch::Level::ReadCommitted,
                 );
-                scratch.controls = None;
                 scratch.conn = Some(conn);
                 scratch.last_schema_version = None;
             }
@@ -1065,13 +1050,13 @@ fn execute_wave_on_scratch(
 
     conn.set_foreign_keys_enabled(key.foreign_keys_enabled);
 
-    if let Err(err) = run_scratch_txn(&conn, &mut scratch.controls, budget, TxnOp::Begin) {
+    if let Err(err) = conn.begin_deferred_txn() {
         mark_all_row_error(&mut scratch.outcomes, &engine(err));
         return None;
     }
 
     if let Err(err) = conn.renew_snapshot() {
-        rollback_quietly(&conn, &mut scratch.controls, budget);
+        rollback_quietly(&conn);
         if is_fallback_error(&err) {
             mark_all_fallback(&mut scratch.outcomes);
             return None;
@@ -1082,7 +1067,7 @@ fn execute_wave_on_scratch(
 
     conn.maybe_update_schema();
     if conn.current_schema().schema_version != key.schema_version {
-        rollback_quietly(&conn, &mut scratch.controls, budget);
+        rollback_quietly(&conn);
         mark_all_fallback(&mut scratch.outcomes);
         return None;
     }
@@ -1118,7 +1103,7 @@ fn execute_wave_on_scratch(
         .unwrap_or(u64::MAX);
 
     if inserted_count == 0 {
-        rollback_quietly(&conn, &mut scratch.controls, budget);
+        rollback_quietly(&conn);
         return None;
     }
 
@@ -1131,7 +1116,7 @@ fn execute_wave_on_scratch(
             None
         }
         Err(err) => {
-            rollback_quietly(&conn, &mut scratch.controls, budget);
+            rollback_quietly(&conn);
             Some(engine(err))
         }
     }
@@ -1223,28 +1208,9 @@ fn mark_all_row_error(outcomes: &mut [EntryResult], err: &PgError) {
     }
 }
 
-fn run_scratch_txn(
-    conn: &Arc<Connection>,
-    controls: &mut Option<Box<TxnControls>>,
-    budget: &Arc<Budget>,
-    op: TxnOp,
-) -> amphora_engine::Result<()> {
-    if controls.is_none() {
-        *controls = TxnControls::new(conn, Some(budget))?.map(Box::new);
-    }
-    match controls.as_mut() {
-        Some(cached) => cached.run(conn, op),
-        None => run_txn_control_once(conn, op),
-    }
-}
-
-fn rollback_quietly(
-    conn: &Arc<Connection>,
-    controls: &mut Option<Box<TxnControls>>,
-    budget: &Arc<Budget>,
-) {
+fn rollback_quietly(conn: &Arc<Connection>) {
     if !conn.get_auto_commit()
-        && let Err(error) = run_scratch_txn(conn, controls, budget, TxnOp::Rollback)
+        && let Err(error) = conn.rollback_txn()
     {
         tracing::warn!(target: TARGET, event = "rollback_failed", %error);
     }
