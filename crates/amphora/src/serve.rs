@@ -791,22 +791,35 @@ fn connection(shared: &Shared, s: TcpStream) -> anyhow::Result<()> {
                 let _ = old.shutdown(std::net::Shutdown::Both);
             }
             let handle = shared.db.replica().ok_or_else(|| anyhow!("no replica"))?;
-            loop {
+            let read_res: anyhow::Result<()> = loop {
                 // The replica's wire record bound in force (QB.1), read at each record.
                 let wire = handle.wire_bytes();
                 let mut len = [0u8; 4];
-                r.read_exact(&mut len)?;
-                let len = usize::try_from(u32::from_le_bytes(len))?;
-                ensure!(
-                    len <= wire,
-                    "a record of {len} bytes, past the replica's {wire}"
-                );
+                if let Err(err) = r.read_exact(&mut len) {
+                    break Err(err.into());
+                }
+                let len = match usize::try_from(u32::from_le_bytes(len)) {
+                    Ok(n) => n,
+                    Err(err) => break Err(err.into()),
+                };
+                if len > wire {
+                    break Err(anyhow!(
+                        "a record of {len} bytes, past the replica's {wire}"
+                    ));
+                }
                 let mut bytes = vec![0u8; len];
-                r.read_exact(&mut bytes)?;
+                if let Err(err) = r.read_exact(&mut bytes) {
+                    break Err(err.into());
+                }
                 if !shared.cut.load(Ordering::Relaxed) {
                     let _ = handle.receive(from, bytes, after(shared.deadline)?);
                 }
+            };
+            if kind[0] == RECORDS {
+                let _ = handle.peer_disconnected(from);
             }
+            read_res?;
+            Ok(())
         }
         [CLIENT] => loop {
             let Some(line) = read_line(&mut r)? else {

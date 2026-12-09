@@ -1,0 +1,157 @@
+Subject: hyper-durable streaming snapshot descriptor and install_streamed seam
+Why: RAFT-V7-S2c: enable O(page_size) wire-chunked streaming Raft snapshots without materializing full-DB Vec<u8> images during Replica::compact, prepare_asked, or install while keeping StateMachine::image/install compatibility and I8 durability ordering intact.
+
+diff --git a/crates/hyper-durable/src/machine.rs b/crates/hyper-durable/src/machine.rs
+index e06963643e5fb3e3da3c23b41c50cbd20d8f34ee..de4eceb34be30b059356332737c1bec58ef5b187 100644
+--- a/crates/hyper-durable/src/machine.rs
++++ b/crates/hyper-durable/src/machine.rs
+@@ -82,6 +82,42 @@ pub trait StateMachine {
+     /// makes it durable before returning: the log's start moves to `at` only after (I8).
+     fn install(&mut self, image: &[u8], at: Point, configuration: &ConfState) -> Result<(), Fatal>;
+ 
++    /// Whether this machine transfers snapshots out-of-band in bounded wire chunks instead of
++    /// materializing the full image into `Snapshot::data`.
++    ///
++    /// When `true`:
++    /// - [`crate::Replica::compact`] and lazy snapshot preparation ask
++    ///   [`StateMachine::snapshot_descriptor`] instead of calling [`StateMachine::image`], keeping
++    ///   only metadata (`Snapshot::data` empty) in memory;
++    /// - an empty-data streaming `Snapshot` accepted by the core commits through
++    ///   [`StateMachine::install_streamed`] before the WAL start advances (I8).
++    fn streams_snapshots(&self) -> bool {
++        false
++    }
++
++    /// Snapshot metadata descriptor `(point, configuration, estimated_bytes)` without
++    /// materializing the state machine's image in memory. Called only when
++    /// [`StateMachine::streams_snapshots`] returns `true`.
++    fn snapshot_descriptor(&mut self) -> Result<(Point, ConfState, u64), Fatal> {
++        Err(Fatal(
++            "streaming state machine does not implement snapshot_descriptor",
++        ))
++    }
++
++    /// Commits a previously streamed snapshot for `at` under `configuration` durably before the
++    /// log's start advances (I8), returning the installed image byte count for compaction
++    /// accounting. Called only when [`StateMachine::streams_snapshots`] returns `true` and an
++    /// empty-data streaming `Snapshot` reaches [`crate::Replica`].
++    fn install_streamed(
++        &mut self,
++        _at: Point,
++        _configuration: &ConfState,
++    ) -> Result<u64, Fatal> {
++        Err(Fatal(
++            "streaming state machine does not implement install_streamed",
++        ))
++    }
++
+     /// Persists metadata (`at` and `configuration`) for a witness replica without applying
+     /// user-data payloads or installing a state-machine image, making [`StateMachine::durable`]
+     /// report `at` and [`StateMachine::configuration`] report `configuration` on reopen.
+diff --git a/crates/hyper-durable/src/replica.rs b/crates/hyper-durable/src/replica.rs
+index 0ab3be860769959075f663c197ef2313d808c044..da417a66839e1d313f8fe8b55789685bfb74f9a6 100644
+--- a/crates/hyper-durable/src/replica.rs
++++ b/crates/hyper-durable/src/replica.rs
+@@ -2519,10 +2519,10 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
+             }
+             _ => None,
+         };
+-        let start = match start {
+-            Some(Ok(point)) => Some(point),
++        let (start, imaged_bytes) = match start {
++            Some(Ok((point, imaged))) => (Some(point), imaged),
+             Some(Err(cause)) => return Err(self.fence(cause)),
+-            None => None,
++            None => (None, None),
+         };
+         let write = Write {
+             start,
+@@ -2536,26 +2536,21 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
+         }
+         let submitted = persist.store.log.submit(&write, waker);
+         if let Some(point) = start {
+-            self.installed(point);
++            self.installed(point, imaged_bytes);
+         }
+         self.submitted_state(submitted)
+     }
+ 
+     /// A snapshot was installed at `point`: it replaces whatever page waited behind the fence,
+     /// which it covers.
+-    fn installed(&mut self, point: Point) {
++    fn installed(&mut self, point: Point, imaged_bytes: Option<u64>) {
+         self.applied = point;
+         self.conf_index = point.index;
+         // The log starts at the image's point, holding nothing applied past it.
+         self.compactable = 0;
+         self.sizes.clear();
+         self.sizes_from = point.index.saturating_add(1);
+-        self.imaged = self
+-            .node
+-            .store()
+-            .snapshot
+-            .as_ref()
+-            .map(|s| bytes(s.data.len()));
++        self.imaged = imaged_bytes;
+         if self.fence.take().is_some() {
+             self.paged = false;
+             if !self.held {
+@@ -2862,6 +2857,20 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
+             self.node.store_mut().snapshot = None;
+             return Ok(0);
+         }
++        if self.machine.streams_snapshots() {
++            let described = self.machine.snapshot_descriptor();
++            let (point, configuration, imaged) = self.machine_did(described)?;
++            let snapshot = Snapshot {
++                data: Vec::new(),
++                metadata: Some(SnapshotMetadata {
++                    conf_state: Some(configuration),
++                    index: point.index,
++                    term: point.term,
++                }),
++            };
++            self.node.store_mut().snapshot = Some(snapshot);
++            return Ok(imaged);
++        }
+         let mut data = Vec::new();
+         let imaged = self.machine.image(&mut data);
+         let (point, configuration) = self.machine_did(imaged)?;
+@@ -3219,7 +3228,7 @@ fn install<L: LogStore, M: StateMachine>(
+     machine: &mut M,
+     snapshot: &Snapshot,
+     witness: bool,
+-) -> Result<Point, Cause> {
++) -> Result<(Point, Option<u64>), Cause> {
+     let metadata = snapshot
+         .metadata
+         .as_ref()
+@@ -3235,14 +3244,26 @@ fn install<L: LogStore, M: StateMachine>(
+             .map_err(Cause::Machine)?;
+         held.configuration = configuration;
+         held.snapshot = None;
+-        return Ok(point);
++        return Ok((point, None));
++    }
++    if machine.streams_snapshots() && snapshot.data.is_empty() {
++        let installed_bytes = machine
++            .install_streamed(point, &configuration)
++            .map_err(Cause::Machine)?;
++        held.configuration = configuration;
++        held.snapshot = Some(Snapshot {
++            data: Vec::new(),
++            metadata: snapshot.metadata.clone(),
++        });
++        return Ok((point, Some(installed_bytes)));
+     }
+     machine
+         .install(&snapshot.data, point, &configuration)
+         .map_err(Cause::Machine)?;
++    let installed_bytes = bytes(snapshot.data.len());
+     held.configuration = configuration;
+     held.snapshot = Some(snapshot.clone());
+-    Ok(point)
++    Ok((point, Some(installed_bytes)))
+ }
+ 
+ /// What the log and the state machine hold when the member opens, made to agree before the core

@@ -126,13 +126,6 @@ fn image_record(image: u64, members: usize) -> u64 {
         .saturating_add(image_framing(members));
     u64::try_from(framed).unwrap_or(u64::MAX)
 }
-/// The most bytes of pages an image may take whose wire record fits `wire`: the record's room less
-/// its framing, less the pages' encoding of that room (an encoding grows with its pages, so that
-/// of the larger room is at least that of the image's).
-fn image_within(wire: usize, members: usize) -> usize {
-    let room = wire.saturating_sub(image_framing(members));
-    room.saturating_sub(crate::replication::image_envelope_for(members))
-}
 // Ticks are the pinned core's documented tick election mode (raft.rs, Elections::Ticks). Its
 // randomized election and heartbeat, in the core's fixed tick counts, use this owner clock, never
 // host votes. The period between ticks is learned where the owner runs (`pace`): this is only
@@ -523,6 +516,71 @@ pub(super) fn wall_micros() -> Result<u64, Refusal> {
         .and_then(|since| u64::try_from(since.as_micros()).ok())
         .ok_or_else(|| unavailable("the wall clock reads before the Unix epoch or past u64"))
 }
+/// Observable streaming snapshot counters and peak single-chunk RAM footprint
+/// (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.3 / `S2c`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SnapshotStreamStats {
+    pub outbound_started: u64,
+    pub outbound_completed: u64,
+    pub outbound_cancelled: u64,
+    pub outbound_chunks: u64,
+    pub outbound_bytes: u64,
+    pub inbound_started: u64,
+    pub inbound_completed: u64,
+    pub inbound_cancelled: u64,
+    pub inbound_rejected: u64,
+    pub inbound_chunks: u64,
+    pub inbound_bytes: u64,
+    pub last_installed_pages_written: u64,
+    pub last_installed_allocated_pages: u64,
+    pub peak_chunk_ram_bytes: u64,
+}
+
+#[derive(Default)]
+struct SnapshotStreamMeter {
+    outbound_started: AtomicU64,
+    outbound_completed: AtomicU64,
+    outbound_cancelled: AtomicU64,
+    outbound_chunks: AtomicU64,
+    outbound_bytes: AtomicU64,
+    inbound_started: AtomicU64,
+    inbound_completed: AtomicU64,
+    inbound_cancelled: AtomicU64,
+    inbound_rejected: AtomicU64,
+    inbound_chunks: AtomicU64,
+    inbound_bytes: AtomicU64,
+    last_installed_pages_written: AtomicU64,
+    last_installed_allocated_pages: AtomicU64,
+    peak_chunk_ram_bytes: AtomicU64,
+}
+
+impl SnapshotStreamMeter {
+    fn observe_peak_ram(&self, bytes: u64) {
+        self.peak_chunk_ram_bytes.fetch_max(bytes, Ordering::AcqRel);
+    }
+
+    fn snapshot(&self) -> SnapshotStreamStats {
+        SnapshotStreamStats {
+            outbound_started: self.outbound_started.load(Ordering::Acquire),
+            outbound_completed: self.outbound_completed.load(Ordering::Acquire),
+            outbound_cancelled: self.outbound_cancelled.load(Ordering::Acquire),
+            outbound_chunks: self.outbound_chunks.load(Ordering::Acquire),
+            outbound_bytes: self.outbound_bytes.load(Ordering::Acquire),
+            inbound_started: self.inbound_started.load(Ordering::Acquire),
+            inbound_completed: self.inbound_completed.load(Ordering::Acquire),
+            inbound_cancelled: self.inbound_cancelled.load(Ordering::Acquire),
+            inbound_rejected: self.inbound_rejected.load(Ordering::Acquire),
+            inbound_chunks: self.inbound_chunks.load(Ordering::Acquire),
+            inbound_bytes: self.inbound_bytes.load(Ordering::Acquire),
+            last_installed_pages_written: self.last_installed_pages_written.load(Ordering::Acquire),
+            last_installed_allocated_pages: self
+                .last_installed_allocated_pages
+                .load(Ordering::Acquire),
+            peak_chunk_ram_bytes: self.peak_chunk_ram_bytes.load(Ordering::Acquire),
+        }
+    }
+}
+
 struct Control {
     /// The command queue's room, and the calls waiting for it.
     room: Arc<Room>,
@@ -577,6 +635,7 @@ struct Control {
     // (`Outgoing::paths`, W3D-3a) are stamped on the same timebase as the owner's steps.
     clock: Clock,
     started: Instant,
+    snapshot_meter: SnapshotStreamMeter,
 }
 impl Control {
     fn now(&self) -> Result<u64, Refusal> {
@@ -1082,6 +1141,21 @@ enum Input {
         until: Instant,
         response: Response<crate::replication::closed::PitrClose>,
     },
+    /// Transport notification that peer `peer`'s log link dropped, cancelling any in-flight
+    /// streaming snapshot with `peer` immediately rather than waiting for an election timeout.
+    PeerDisconnected { peer: u64 },
+    /// Operational log compaction trigger (`ReplicaHandle::compact_log`).
+    CompactLog {
+        keep: u64,
+        until: Instant,
+        response: Response<bool>,
+    },
+    /// Updates the explicit staging disk ceiling for streaming snapshots independently of RAM.
+    SetSnapshotDiskBudget {
+        bytes: u64,
+        until: Instant,
+        response: Response<()>,
+    },
 }
 /// Waiter for a concurrent caller-thread `ReadIndex` barrier (`Input::ReadIndex`).
 struct ReadIndexWaiter {
@@ -1497,6 +1571,68 @@ enum Phase {
         index: u64,
     },
 }
+/// Explicit phase of a leader's per-peer stop-and-wait streaming snapshot (`no-implicit-states`).
+enum OutboundSnapPhase {
+    StartAck {
+        frame: Vec<u8>,
+        _charge: crate::memory::Charge,
+        sent_at: Instant,
+    },
+    NextChunk {
+        next_seq: u64,
+    },
+    ChunkAck {
+        seq: u64,
+        is_final: bool,
+        frame: Vec<u8>,
+        _charge: crate::memory::Charge,
+        sent_at: Instant,
+    },
+}
+
+struct OutboundSnapshot {
+    term: u64,
+    stream_id: u64,
+    export: crate::replication::SnapshotExport,
+    hasher: sha2::Sha256,
+    last_activity: Instant,
+    phase: OutboundSnapPhase,
+    _stream: crate::memory::Stream,
+}
+
+/// Explicit phase of a follower's streaming snapshot receiver (`no-implicit-states`).
+enum InboundSnapPhase {
+    AwaitingChunk,
+    ConsumingChunk { seq: u64 },
+    Finalizing,
+}
+
+struct InboundSnapshot {
+    from: u64,
+    term: u64,
+    stream_id: u64,
+    point: Point,
+    classic: Option<u64>,
+    configuration: ConfState,
+    expected_seq: u64,
+    last_digest: [u8; 32],
+    hasher: sha2::Sha256,
+    bytes_received: u64,
+    max_chunk_bytes: usize,
+    last_activity: Instant,
+    phase: InboundSnapPhase,
+    staged: crate::replication::StagedInstall,
+    _stream: crate::memory::Stream,
+}
+
+struct PendingCompletedAck {
+    to: u64,
+    term: u64,
+    stream_id: u64,
+    final_seq: u64,
+    point: Point,
+}
+
 struct Actor<F: BlockFile + 'static = LogDevice> {
     replica: Durable<F>,
     // Keep the log owner and its exclusive lease until the replica has drained/dropped.
@@ -1663,6 +1799,15 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     pitr_proposed_term: u64,
     // Raft term in which post-election crash-gap disambiguation already ran.
     pitr_term_checked: u64,
+    // Active per-peer streaming snapshot exporters (`leader -> follower`) bounded to 1 chunk in
+    // flight per peer (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.3 / `S2c`).
+    snapshot_out: std::collections::BTreeMap<u64, OutboundSnapshot>,
+    // Active follower streaming snapshot receiver (at most one concurrent install per replica).
+    snapshot_in: Option<InboundSnapshot>,
+    // Completed-ack deferred until `Replica::write_ready` commits the armed staged generation.
+    snapshot_pending_ack: Option<PendingCompletedAck>,
+    // Monotonic per-owner stream identifier separating retries and preventing stale chunk mixing.
+    snapshot_next_id: u64,
     // While set, this owner proposes no class entry (replication.md, "The class stated once per
     // group"): a test's group from before the class was stated.
     #[cfg(test)]
@@ -2177,16 +2322,20 @@ impl Flushing {
     }
 }
 
-/// The most an image of this owner's machine may take now in memory: the memory budget's room for
-/// one (SB.1), held inside its command queue's bound too (`queue_bounds`). On disk it takes no more
-/// than its share beside the replica logs there (`log_bound::image_disk_room`; QB.1), read on the
-/// flushing thread and set on the machine (`Machine::set_image_disk`).
+/// Per-chunk RAM room for one streaming snapshot (`AC-MB.1.2`, `S2c`): bounded to one in-flight
+/// wire chunk (`O(chunk_size + page_size)`) within both `Use::Images` and `wire_room`. Staging disk
+/// headroom for the full logical database is reserved separately via `log_bound::image_disk_room`.
 fn owner_image_room(members: usize) -> Result<usize, Refusal> {
     let room = crate::memory::process().room(crate::memory::Use::Queues)?;
-    let room = usize::try_from(room).unwrap_or(usize::MAX);
-    // The command queue holds the image's wire record beside one application call (`queue_bounds`).
-    let wire = room.saturating_sub(api::REQUEST_MAX);
-    Ok(crate::replication::image_room()?.min(image_within(wire, members)))
+    let wire = usize::try_from(wire_room(room, members)?).unwrap_or(usize::MAX);
+    let payload = crate::replication::snap_wire::chunk_payload_budget(wire)?;
+    if payload == 0 {
+        return Ok(crate::replication::image_room()?
+            .min(crate::replication::snap_wire::MIN_CHUNK_RAM_BYTES));
+    }
+    Ok(payload
+        .saturating_add(crate::replication::snap_wire::DATA_FRAME_OVERHEAD_BYTES)
+        .saturating_add(crate::replication::PAGE_BYTES))
 }
 
 /// The owner's queue bounds now (QB.1).
@@ -2274,10 +2423,14 @@ fn queue_bounds(
 fn wire_room(room: u64, members: usize) -> Result<u64, Refusal> {
     let image = u64::try_from(crate::replication::image_room()?).unwrap_or(u64::MAX);
     let request = u64::try_from(api::REQUEST_MAX).unwrap_or(u64::MAX);
-    Ok(image_record(image, members)
-        .min(room.checked_div(2).unwrap_or(0))
-        .min(room.saturating_sub(request))
-        .min(room))
+    let queue_share = if room > request {
+        room.checked_div(2)
+            .unwrap_or(0)
+            .min(room.saturating_sub(request))
+    } else {
+        room.checked_div(2).unwrap_or(0)
+    };
+    Ok(image_record(image, members).min(queue_share).min(room))
 }
 
 /// The bytes of entries one append carries (the core's page, `Config::max_size_per_msg`) under a
@@ -2328,21 +2481,15 @@ fn room(
     storage: &amphora_engine::storage::versioned::switch::Storage,
     free: &mut crate::replication::FreeSpace,
     share: &LogShare,
-    members: &AtomicUsize,
+    _members: &AtomicUsize,
 ) -> Result<(u64, u64, Option<String>), String> {
     let kept = storage_redo_bytes(storage)?.div_ceil(log_bound::FRAME_BYTES);
     let logs = share.logs().map_err(|e| e.to_string())?;
     Ok(match free() {
         Ok(available) => {
+            // Staging disk headroom is reserved independently of RAM memory_budget (`AC-MB.1.2`).
             let disk = log_bound::image_disk_room(available, logs);
-            let image =
-                owner_image_room(members.load(Ordering::Acquire)).map_err(|e| e.to_string())?;
-            let image = u64::try_from(image).unwrap_or(u64::MAX).min(disk);
-            (
-                log_bound::log_room(available, image, logs, kept),
-                disk,
-                None,
-            )
+            (log_bound::log_room(available, disk, logs, kept), disk, None)
         }
         Err(e) => (
             kept,
@@ -2435,13 +2582,16 @@ impl ReplicaHandle {
             | Input::Transfer { until, .. }
             | Input::CatchUp { until, .. }
             | Input::ReadIndex { until, .. }
-            | Input::ClosePitr { until, .. } => match Room::place(room, bytes, true) {
+            | Input::ClosePitr { until, .. }
+            | Input::CompactLog { until, .. }
+            | Input::SetSnapshotDiskBudget { until, .. } => match Room::place(room, bytes, true) {
                 Ok(place) => (place, None),
                 Err(_) => Room::place_by(room, bytes, *until)?,
             },
-            Input::Receive { .. } | Input::Verdict { .. } | Input::Attest { .. } => {
-                (Room::place(room, bytes, false)?, None)
-            }
+            Input::Receive { .. }
+            | Input::Verdict { .. }
+            | Input::Attest { .. }
+            | Input::PeerDisconnected { .. } => (Room::place(room, bytes, false)?, None),
         };
         let sent = self.sender.send(Envelope {
             command,
@@ -3001,6 +3151,65 @@ impl ReplicaHandle {
     pub fn pitr_history(&self) -> Result<Vec<crate::replication::closed::PitrClose>, Refusal> {
         Ok(locked(&self.shared.pitr_history)?.clone())
     }
+
+    /// Returns lock-free counters and peak single-chunk RAM footprint for wire-chunked streaming
+    /// snapshots (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.3 / `S2c`).
+    #[must_use]
+    pub fn snapshot_stats(&self) -> SnapshotStreamStats {
+        self.shared.snapshot_meter.snapshot()
+    }
+
+    /// Notifies the owner actor that peer `peer`'s transport link dropped so any in-flight
+    /// streaming snapshot with `peer` is cancelled and cleaned up immediately.
+    pub fn peer_disconnected(&self, peer: u64) -> Result<(), Refusal> {
+        self.enqueue(Input::PeerDisconnected { peer }, 0)
+    }
+
+    /// Flushes applied state and compacts the Raft log, keeping `keep` entries, respecting both
+    /// per-chunk RAM and staging disk snapshot admission (`AC-MB.1.2`).
+    pub fn compact_log(&self, keep: u64, until: Instant) -> Result<bool, Refusal> {
+        if Instant::now() >= until {
+            return Err(Refusal::Timeout);
+        }
+        let (response, receiver) = mpsc::sync_channel(1);
+        self.enqueue(
+            Input::CompactLog {
+                keep,
+                until,
+                response,
+            },
+            0,
+        )?;
+        receiver
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => Refusal::Timeout,
+                mpsc::RecvTimeoutError::Disconnected => fenced("replica owner ended"),
+            })?
+    }
+
+    /// Sets an explicit staging disk ceiling (in bytes) for streaming snapshots independently of
+    /// the process RAM memory budget (`AC-MB.1.2`).
+    pub fn set_snapshot_disk_budget(&self, bytes: u64, until: Instant) -> Result<(), Refusal> {
+        if Instant::now() >= until {
+            return Err(Refusal::Timeout);
+        }
+        let (response, receiver) = mpsc::sync_channel(1);
+        self.enqueue(
+            Input::SetSnapshotDiskBudget {
+                bytes,
+                until,
+                response,
+            },
+            0,
+        )?;
+        receiver
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => Refusal::Timeout,
+                mpsc::RecvTimeoutError::Disconnected => fenced("replica owner ended"),
+            })?
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3052,7 +3261,7 @@ fn open(
     validate(&config)?;
     validate_durability(&config, &durability)?;
     let log_owner = exclusive_file_of(log_path, &lease)?;
-    let mut machine = crate::replication::Machine::open_with_owner(
+    let machine = crate::replication::Machine::open_with_owner(
         path,
         ConfState {
             voters: config.voters.clone(),
@@ -3064,17 +3273,9 @@ fn open(
         config.bootstrap.clone(),
         matches!(durability, Durability::Replicated(_)),
     )?;
-    // Nothing drained yet: the room (QB.1), which bounds no peers' least; an image held inside the
-    // command queue's bound.
-    let bound = member_bound(&machine, &config);
-    let first = queue_bounds(
-        &super::drain::Drain::default(),
-        &super::drain::Drain::default(),
-        Duration::ZERO,
-        0,
-        bound,
-    )?;
-    machine.set_snapshot_bytes(image_within(first.wire, bound));
+    // Streaming snapshots decouple full DB disk size from per-chunk RAM / `wire_room` (`AC-MB.1.2`):
+    // `image_cap` stays unbounded by `first.wire` while staging disk headroom (`flushing.image_disk`)
+    // and per-chunk RAM (`MIN_CHUNK_RAM_BYTES`) enforce both limits independently.
     let log_len = match std::fs::metadata(log_path) {
         Ok(meta) => meta.len(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
@@ -3592,6 +3793,7 @@ fn open_on<F: BlockFile + 'static>(
         observed: AtomicU64::new(initial_observed),
         clock: Arc::clone(&clock),
         started: at,
+        snapshot_meter: SnapshotStreamMeter::default(),
     });
     // The members its core was opened for: the voters a leader measures (lane constants-20).
     let members = replica.core().raft.config().limits.members;
@@ -3689,6 +3891,10 @@ fn open_on<F: BlockFile + 'static>(
         pitr_proposed_sec: None,
         pitr_proposed_term: 0,
         pitr_term_checked: 0,
+        snapshot_out: std::collections::BTreeMap::new(),
+        snapshot_in: None,
+        snapshot_pending_ack: None,
+        snapshot_next_id: 0,
         clock,
         started: at,
         wall: wall_micros()?,
@@ -3944,6 +4150,10 @@ fn status<F: BlockFile + 'static>(replica: &Durable<F>) -> ReplicaStatus {
 impl<F: BlockFile + 'static> Drop for Actor<F> {
     fn drop(&mut self) {
         self.control.fenced.store(true, Ordering::Release);
+        self.snapshot_out.clear();
+        let _ = self.snapshot_in.take();
+        let _ = self.snapshot_pending_ack.take();
+        self.replica.machine_mut().cancel_armed_install();
         self.control.local.release();
         self.flushing.stop();
         self.sessions.stop();
@@ -4186,7 +4396,11 @@ impl<F: BlockFile + 'static> Actor<F> {
                 Input::CatchUp { response, .. } => answer(response, Err(reason.clone())),
                 Input::ReadIndex { response, .. } => answer(response, Err(reason.clone())),
                 Input::ClosePitr { response, .. } => answer(response, Err(reason.clone())),
-                Input::Attest { .. } => (),
+                Input::CompactLog { response, .. } => answer(response, Err(reason.clone())),
+                Input::SetSnapshotDiskBudget { response, .. } => {
+                    answer(response, Err(reason.clone()))
+                }
+                Input::Attest { .. } | Input::PeerDisconnected { .. } => (),
             }
         }
         // The ingress channel holds the inputs `commands` counts. Notify callers before closing it.
@@ -4205,7 +4419,11 @@ impl<F: BlockFile + 'static> Actor<F> {
                 Input::CatchUp { response, .. } => answer(response, Err(reason.clone())),
                 Input::ReadIndex { response, .. } => answer(response, Err(reason.clone())),
                 Input::ClosePitr { response, .. } => answer(response, Err(reason.clone())),
-                Input::Attest { .. } => (),
+                Input::CompactLog { response, .. } => answer(response, Err(reason.clone())),
+                Input::SetSnapshotDiskBudget { response, .. } => {
+                    answer(response, Err(reason.clone()))
+                }
+                Input::Attest { .. } | Input::PeerDisconnected { .. } => (),
             }
         }
     }
@@ -4466,6 +4684,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.ran = Some(ran);
         }
         self.resend()?;
+        self.poll_inbound_snapshot()?;
         let mut output = Output::default();
         let nanos = self.now()?;
         let (began, applying) = ((self.clock)(), self.replica.machine().applied_bytes());
@@ -4491,6 +4710,8 @@ impl<F: BlockFile + 'static> Actor<F> {
             locked(stalls)?.wrote(Duration::from_nanos(taken.saturating_sub(submitted)));
         }
         self.release(output)?;
+        self.finish_pending_snapshot_ack()?;
+        self.poll_outbound_snapshots()?;
         self.settle_chain();
         // Inputs a pause kept are taken at once, one a step; so is a close `release` sent since the
         // drive (`send_slot_close`).
@@ -5758,6 +5979,96 @@ impl<F: BlockFile + 'static> Actor<F> {
                     })?;
                 }
             }
+            Input::PeerDisconnected { peer } => {
+                self.cancel_outbound_snapshot(
+                    peer,
+                    false,
+                    true,
+                    crate::replication::snap_wire::AbortReason::Cancelled,
+                );
+                if self
+                    .snapshot_in
+                    .as_ref()
+                    .is_some_and(|inbound| inbound.from == peer)
+                {
+                    self.cancel_inbound_snapshot(
+                        false,
+                        crate::replication::snap_wire::AbortReason::Cancelled,
+                    );
+                }
+            }
+            Input::CompactLog {
+                keep,
+                until,
+                response,
+            } => {
+                if self.at >= until {
+                    answer(response, Err(Refusal::Timeout));
+                } else if self.replica.machine().bootstrap_pending() {
+                    answer(
+                        response,
+                        Err(unavailable(
+                            "the group is taking its seed; compact once it has",
+                        )),
+                    );
+                } else {
+                    let result = (|| -> Result<bool, Refusal> {
+                        if !self.replica.machine_mut().image_fits()? {
+                            let ram = owner_image_room(self.replica.machine().members())?;
+                            api::bound(
+                                "memory for a snapshot chunk",
+                                crate::replication::snap_wire::MIN_CHUNK_RAM_BYTES,
+                                ram,
+                            )?;
+                            let size = usize::try_from(
+                                self.replica.machine().storage().encoded_snapshot_bytes(),
+                            )
+                            .unwrap_or(usize::MAX);
+                            let disk = usize::try_from(self.replica.machine().staging_disk_room())
+                                .unwrap_or(usize::MAX);
+                            api::bound("snapshot staging disk", size, disk)?;
+                            return Ok(false);
+                        }
+                        if let Some(at) = self.replica.machine().unflushed() {
+                            self.replica.machine_mut().flush_durable()?;
+                            self.replica.machine_mut().flushed_through(at);
+                        }
+                        let nanos = self.now()?;
+                        let began = (self.clock)();
+                        let compacted = self
+                            .replica
+                            .compact(keep, nanos, &self.waker)
+                            .map_err(raft_error)?;
+                        if compacted {
+                            let bytes = self.replica.machine().imaged_bytes();
+                            self.compacting
+                                .imaged(bytes, nanos_between(began, (self.clock)()));
+                        }
+                        Ok(compacted)
+                    })();
+                    let fatal = matches!(&result, Err(Refusal::Fenced(_)));
+                    let error = result.as_ref().err().cloned();
+                    answer(response, result);
+                    if fatal && let Some(error) = error {
+                        return Err(error);
+                    }
+                }
+            }
+            Input::SetSnapshotDiskBudget {
+                bytes,
+                until,
+                response,
+            } => {
+                if self.at >= until {
+                    answer(response, Err(Refusal::Timeout));
+                } else {
+                    self.replica
+                        .machine_mut()
+                        .set_snapshot_bytes(usize::try_from(bytes).unwrap_or(usize::MAX));
+                    self.replica.machine_mut().set_image_disk(bytes);
+                    answer(response, Ok(()));
+                }
+            }
         }
         Ok(())
     }
@@ -6066,6 +6377,9 @@ impl<F: BlockFile + 'static> Actor<F> {
     /// is answered Ok, as admission's is ("not a durability ACK"), so no host waits on a slot
     /// (amphora-owner-t1-g-slot-fc28e2d-20261112).
     fn step(&mut self, from: u64, bytes: &[u8], reservation: Reservation) -> Result<(), Refusal> {
+        if crate::replication::snap_wire::is_snapshot_chunk_frame(bytes) {
+            return self.step_snapshot_frame(from, bytes);
+        }
         #[cfg(test)]
         if let Some(stalls) = &self.stalls
             && self.replica.leader() == self.replica.id()
@@ -6087,6 +6401,23 @@ impl<F: BlockFile + 'static> Actor<F> {
             return Err(api::invalid(
                 "replica sender",
                 "sender is not a current member",
+            ));
+        }
+        // Never allow a remote peer to inject a raw metadata-only `MsgSnapshot` over the wire to
+        // bypass chunked streaming validation (`check-your-boundaries`).
+        if message.msg_type == hyper_raft::proto::MessageType::MsgSnapshot
+            && message
+                .snapshot
+                .as_ref()
+                .is_none_or(|snap| snap.data.is_empty())
+        {
+            self.control
+                .snapshot_meter
+                .inbound_rejected
+                .fetch_add(1, Ordering::AcqRel);
+            return Err(api::invalid(
+                "replica wire record",
+                "raw empty MsgSnapshot refused; wire-chunked streaming snapshot required",
             ));
         }
         // What the message measures of its path and its link, at the owner's clock (`pace`).
@@ -7196,13 +7527,16 @@ impl<F: BlockFile + 'static> Actor<F> {
         // The members a shed record was for: told to the core as unreachable, as etcd's
         // transport reports a peer whose stream dropped a message (QB.2).
         let mut unreachable: Vec<u64> = Vec::new();
+        // Streaming snapshot transfers intercepted from metadata-only `MsgSnapshot` emitted by the
+        // core (`S2c`): started outside the `outgoing` lock to avoid lock inversion.
+        let mut start_snapshots: Vec<(u64, u64, Option<u64>)> = Vec::new();
         let mut outgoing = locked(&self.control.outgoing)?;
         let path_now = if output.messages.is_empty() {
             0
         } else {
             self.control.now()?
         };
-        let any = !output.messages.is_empty();
+        let mut any = false;
         for message in output.messages {
             // A record the core passes on for a peer (a follower sends a read or a proposal a peer
             // took it as leader for on to the leader it knows, with the peer as `from`, as raft-rs
@@ -7213,6 +7547,11 @@ impl<F: BlockFile + 'static> Actor<F> {
                 tracing::debug!(target: "amphora.replica", event = "peer_record_not_passed_on", kind = ?message.msg_type, peer = message.from, "a peer's record is not passed on in its name");
                 continue;
             }
+            if message.msg_type == hyper_raft::proto::MessageType::MsgSnapshot {
+                start_snapshots.push((message.to, message.term, message.classic));
+                continue;
+            }
+            any = true;
             self.pace.sent(&message, now, lost);
             let mut bytes = Vec::new();
             message.encode(&mut bytes);
@@ -7300,6 +7639,9 @@ impl<F: BlockFile + 'static> Actor<F> {
         if any {
             self.control.listened();
         }
+        for (peer, term, classic) in start_snapshots {
+            self.start_outbound_snapshot(peer, term, classic)?;
+        }
         // Neither the core nor its durable shell holds a record built before the wire's last
         // rebound: each from here on is held to the wire. The shell holds a member's records
         // behind its log's writes out (hyper-raft's I1: a follower's, and a leader's while its
@@ -7311,6 +7653,1091 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.built = wire;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn has_snapshot_worker_busy(&self) -> bool {
+        let outbound_busy = self
+            .snapshot_out
+            .values()
+            .any(|stream| matches!(stream.phase, OutboundSnapPhase::NextChunk { .. }));
+        let inbound_busy = self.snapshot_in.as_ref().is_some_and(|inbound| {
+            matches!(
+                inbound.phase,
+                InboundSnapPhase::ConsumingChunk { .. } | InboundSnapPhase::Finalizing
+            )
+        });
+        outbound_busy || inbound_busy
+    }
+
+    fn enqueue_snapshot_wire_frame(
+        &mut self,
+        to: u64,
+        route: Route,
+        bytes: Vec<u8>,
+    ) -> Result<bool, Refusal> {
+        let wire = self.control.wire.load(Ordering::Acquire);
+        let bound = wire.max(self.built);
+        if bytes.len() > bound {
+            return Ok(false);
+        }
+        let egress = super::drain::Egress::from_code(self.control.egress.load(Ordering::Acquire));
+        let path_now = self.control.now()?;
+        let mut outgoing = locked(&self.control.outgoing)?;
+        if matches!(egress, super::drain::Egress::Shed) {
+            loop {
+                let held =
+                    u64::try_from(outgoing.bytes.saturating_add(bytes.len())).unwrap_or(u64::MAX);
+                let count = u64::try_from(outgoing.messages.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1);
+                if held <= outgoing.room && !super::drain::past(outgoing.bound, held, count) {
+                    break;
+                }
+                let at = outgoing
+                    .messages
+                    .iter()
+                    .position(|queued| resent(queued.kind));
+                let Some(oldest) = at.and_then(|at| outgoing.messages.remove(at)) else {
+                    break;
+                };
+                outgoing.bytes = outgoing
+                    .bytes
+                    .checked_sub(oldest.outbound.bytes.len())
+                    .ok_or_else(|| fenced("outgoing accounting underflow"))?;
+                outgoing.shed_one(oldest.outbound.to, path_now);
+                outgoing.shed = outgoing.shed.saturating_add(1);
+                outgoing.owed = true;
+            }
+        }
+        let Some(total) = outgoing.bytes.checked_add(bytes.len()) else {
+            return Ok(false);
+        };
+        if u64::try_from(total).unwrap_or(u64::MAX) > outgoing.room {
+            return Ok(false);
+        }
+        outgoing.bytes = total;
+        outgoing.enqueued(to, path_now);
+        outgoing.messages.push_back(Queued {
+            outbound: Outbound { to, bytes, route },
+            kind: hyper_raft::proto::MessageType::MsgSnapshot,
+        });
+        self.control.sent.notify_all();
+        drop(outgoing);
+        self.control.listened();
+        Ok(true)
+    }
+
+    fn send_snapshot_abort(
+        &mut self,
+        to: u64,
+        term: u64,
+        stream_id: u64,
+        reason: crate::replication::snap_wire::AbortReason,
+    ) {
+        let mut buf = Vec::new();
+        let frame = crate::replication::snap_wire::Frame::Abort {
+            from: self.replica.id(),
+            to,
+            term,
+            stream_id,
+            reason,
+        };
+        if crate::replication::snap_wire::encode(&frame, &mut buf).is_ok() {
+            let _ = self.enqueue_snapshot_wire_frame(to, Route::Control, buf);
+        }
+    }
+
+    fn send_snapshot_ack(
+        &mut self,
+        to: u64,
+        term: u64,
+        stream_id: u64,
+        acked_seq: u64,
+        completed: bool,
+    ) -> Result<(), Refusal> {
+        let wire = self.control.wire.load(Ordering::Acquire);
+        let payload_budget = crate::replication::snap_wire::chunk_payload_budget(wire)?;
+        let max_chunk_bytes = u32::try_from(payload_budget).unwrap_or(u32::MAX);
+        let mut buf = Vec::new();
+        let frame = crate::replication::snap_wire::Frame::Ack {
+            from: self.replica.id(),
+            to,
+            term,
+            stream_id,
+            acked_seq,
+            max_chunk_bytes,
+            completed,
+        };
+        crate::replication::snap_wire::encode(&frame, &mut buf)?;
+        let _ = self.enqueue_snapshot_wire_frame(to, Route::Control, buf)?;
+        Ok(())
+    }
+
+    fn start_outbound_snapshot(
+        &mut self,
+        peer: u64,
+        term: u64,
+        classic: Option<u64>,
+    ) -> Result<(), Refusal> {
+        if !self.replica.is_leader()
+            || term != self.replica.term()
+            || !self.replica.core().raft.configuration().contains(peer)
+        {
+            return Ok(());
+        }
+        self.cancel_outbound_snapshot(
+            peer,
+            true,
+            false,
+            crate::replication::snap_wire::AbortReason::Cancelled,
+        );
+        let wire = self.control.wire.load(Ordering::Acquire);
+        let initial_chunk = crate::replication::snap_wire::chunk_payload_budget(wire)?;
+        if initial_chunk == 0 {
+            self.control
+                .snapshot_meter
+                .outbound_cancelled
+                .fetch_add(1, Ordering::AcqRel);
+            let _ = self.replica.report_snapshot(peer, false);
+            return Ok(());
+        }
+        let mem_stream = crate::memory::process().stream(crate::memory::Use::Images);
+        let bell = Arc::clone(&self.control.bell);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || bell.ring());
+        let export = match self
+            .replica
+            .machine_mut()
+            .open_snapshot_export(initial_chunk, wake)
+        {
+            Ok(export) => export,
+            Err(_) => {
+                drop(mem_stream);
+                self.control
+                    .snapshot_meter
+                    .outbound_cancelled
+                    .fetch_add(1, Ordering::AcqRel);
+                let _ = self.replica.report_snapshot(peer, false);
+                return Ok(());
+            }
+        };
+        let mut conf_bytes = Vec::new();
+        export.configuration.encode(&mut conf_bytes);
+        self.snapshot_next_id = self.snapshot_next_id.wrapping_add(1).max(1);
+        let stream_id = self.snapshot_next_id;
+        let start = crate::replication::snap_wire::Frame::Start {
+            from: self.replica.id(),
+            to: peer,
+            term,
+            stream_id,
+            point: export.point,
+            classic,
+            estimated_bytes: export.estimated_bytes,
+            conf_bytes,
+            meta_envelope: export.meta_envelope.clone(),
+        };
+        let mut frame = Vec::new();
+        if crate::replication::snap_wire::encode(&start, &mut frame).is_err() {
+            drop(export);
+            drop(mem_stream);
+            self.control
+                .snapshot_meter
+                .outbound_cancelled
+                .fetch_add(1, Ordering::AcqRel);
+            let _ = self.replica.report_snapshot(peer, false);
+            return Ok(());
+        }
+        let frame_bytes = u64::try_from(frame.len()).unwrap_or(u64::MAX);
+        let frame_charge =
+            match crate::memory::process().take(crate::memory::Use::Images, frame_bytes) {
+                Ok(charge) => charge,
+                Err(_) => {
+                    drop(export);
+                    drop(mem_stream);
+                    self.control
+                        .snapshot_meter
+                        .outbound_cancelled
+                        .fetch_add(1, Ordering::AcqRel);
+                    let _ = self.replica.report_snapshot(peer, false);
+                    return Ok(());
+                }
+            };
+        self.control
+            .snapshot_meter
+            .observe_peak_ram(frame_charge.bytes());
+        let _ = self.enqueue_snapshot_wire_frame(peer, Route::Log, frame.clone())?;
+        self.control
+            .snapshot_meter
+            .outbound_started
+            .fetch_add(1, Ordering::AcqRel);
+        self.snapshot_out.insert(
+            peer,
+            OutboundSnapshot {
+                term,
+                stream_id,
+                export,
+                hasher: sha2::Sha256::default(),
+                last_activity: self.at,
+                phase: OutboundSnapPhase::StartAck {
+                    frame,
+                    _charge: frame_charge,
+                    sent_at: self.at,
+                },
+                _stream: mem_stream,
+            },
+        );
+        Ok(())
+    }
+
+    fn cancel_outbound_snapshot(
+        &mut self,
+        peer: u64,
+        notify_peer: bool,
+        report_failure: bool,
+        reason: crate::replication::snap_wire::AbortReason,
+    ) {
+        if let Some(stream) = self.snapshot_out.remove(&peer) {
+            let (term, stream_id) = (stream.term, stream.stream_id);
+            drop(stream);
+            self.control
+                .snapshot_meter
+                .outbound_cancelled
+                .fetch_add(1, Ordering::AcqRel);
+            if notify_peer {
+                self.send_snapshot_abort(peer, term, stream_id, reason);
+            }
+            if report_failure && self.replica.is_leader() && self.replica.term() == term {
+                let _ = self.replica.report_snapshot(peer, false);
+            }
+        }
+    }
+
+    fn cancel_inbound_snapshot(
+        &mut self,
+        notify_peer: bool,
+        reason: crate::replication::snap_wire::AbortReason,
+    ) {
+        if let Some(inbound) = self.snapshot_in.take() {
+            let (from, term, stream_id) = (inbound.from, inbound.term, inbound.stream_id);
+            drop(inbound);
+            self.control
+                .snapshot_meter
+                .inbound_cancelled
+                .fetch_add(1, Ordering::AcqRel);
+            if notify_peer {
+                self.send_snapshot_abort(from, term, stream_id, reason);
+            }
+        }
+    }
+
+    fn poll_inbound_snapshot(&mut self) -> Result<(), Refusal> {
+        let Some(inbound) = self.snapshot_in.as_ref() else {
+            return Ok(());
+        };
+        let stale = self.replica.term() > inbound.term
+            || (self.replica.term() == inbound.term && self.replica.is_leader());
+        let election_timeout = super::drain::election_timeout(
+            self.replica.core().raft.config().election_tick,
+            self.pace.period(),
+        );
+        let timed_out =
+            self.at.saturating_duration_since(inbound.last_activity) >= election_timeout;
+        if stale || timed_out {
+            self.cancel_inbound_snapshot(
+                true,
+                crate::replication::snap_wire::AbortReason::Cancelled,
+            );
+            return Ok(());
+        }
+        while let Some(inbound) = self.snapshot_in.as_ref() {
+            let event = inbound.staged.poll_event();
+            match event {
+                Ok(crate::replication::InstallEvent::Consumed(seq)) => {
+                    let ack_target = if let Some(inbound) = self.snapshot_in.as_mut() {
+                        inbound.last_activity = self.at;
+                        match inbound.phase {
+                            InboundSnapPhase::ConsumingChunk { seq: waiting } if waiting == seq => {
+                                inbound.phase = InboundSnapPhase::AwaitingChunk;
+                                Some((inbound.from, inbound.term, inbound.stream_id))
+                            }
+                            InboundSnapPhase::AwaitingChunk
+                            | InboundSnapPhase::ConsumingChunk { .. }
+                            | InboundSnapPhase::Finalizing => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((to, term, stream_id)) = ack_target {
+                        self.send_snapshot_ack(to, term, stream_id, seq, false)?;
+                    }
+                }
+                Ok(crate::replication::InstallEvent::Failed(reason)) => {
+                    tracing::warn!(
+                        target: "amphora.replication",
+                        event = "snapshot.inbound_install_failed",
+                        error = %reason,
+                        "streaming snapshot install worker failed before CURRENT swap"
+                    );
+                    self.control
+                        .snapshot_meter
+                        .inbound_rejected
+                        .fetch_add(1, Ordering::AcqRel);
+                    self.cancel_inbound_snapshot(
+                        true,
+                        crate::replication::snap_wire::AbortReason::InstallFailed,
+                    );
+                    break;
+                }
+                Ok(crate::replication::InstallEvent::StagedReady(validated)) => {
+                    let Some(inbound) = self.snapshot_in.take() else {
+                        break;
+                    };
+                    let still_valid = self.replica.term() <= inbound.term
+                        && !(self.replica.term() == inbound.term && self.replica.is_leader())
+                        && !self.replica.machine().has_armed_install();
+                    if !still_valid {
+                        let (from, term, stream_id) =
+                            (inbound.from, inbound.term, inbound.stream_id);
+                        drop(inbound);
+                        self.control
+                            .snapshot_meter
+                            .inbound_cancelled
+                            .fetch_add(1, Ordering::AcqRel);
+                        self.send_snapshot_abort(
+                            from,
+                            term,
+                            stream_id,
+                            crate::replication::snap_wire::AbortReason::Cancelled,
+                        );
+                        break;
+                    }
+                    let final_seq = inbound.expected_seq.saturating_sub(1);
+                    let mut msg = Message {
+                        msg_type: hyper_raft::proto::MessageType::MsgSnapshot,
+                        from: inbound.from,
+                        to: self.replica.id(),
+                        term: inbound.term,
+                        classic: inbound.classic,
+                        snapshot: Some(Box::new(hyper_raft::proto::Snapshot {
+                            data: Vec::new(),
+                            metadata: Some(hyper_raft::proto::SnapshotMetadata {
+                                conf_state: Some(inbound.configuration.clone()),
+                                index: inbound.point.index,
+                                term: inbound.point.term,
+                            }),
+                        })),
+                        ..Message::default()
+                    };
+                    let _ = &mut msg;
+                    self.replica.step(msg).map_err(raft_error)?;
+                    let accepted = self
+                        .replica
+                        .core()
+                        .raft
+                        .log()
+                        .unstable()
+                        .snapshot()
+                        .is_some_and(|snap| {
+                            hyper_raft::proto::snapshot_index(snap) == inbound.point.index
+                                && hyper_raft::proto::snapshot_term(snap) == inbound.point.term
+                        });
+                    if accepted {
+                        let armed = inbound
+                            .staged
+                            .into_armed(validated, inbound.bytes_received, inbound._stream)
+                            .map_err(fenced)?;
+                        self.replica.machine_mut().arm_staged_install(armed);
+                        self.snapshot_pending_ack = Some(PendingCompletedAck {
+                            to: inbound.from,
+                            term: inbound.term,
+                            stream_id: inbound.stream_id,
+                            final_seq,
+                            point: inbound.point,
+                        });
+                        self.driving = true;
+                    } else {
+                        let (from, term, stream_id) =
+                            (inbound.from, inbound.term, inbound.stream_id);
+                        drop(inbound);
+                        self.control
+                            .snapshot_meter
+                            .inbound_rejected
+                            .fetch_add(1, Ordering::AcqRel);
+                        self.send_snapshot_abort(
+                            from,
+                            term,
+                            stream_id,
+                            crate::replication::snap_wire::AbortReason::Rejected,
+                        );
+                    }
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.cancel_inbound_snapshot(
+                        true,
+                        crate::replication::snap_wire::AbortReason::InstallFailed,
+                    );
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_pending_snapshot_ack(&mut self) -> Result<(), Refusal> {
+        if self.snapshot_pending_ack.is_some()
+            && !self.replica.machine().has_armed_install()
+            && let Some(ack) = self.snapshot_pending_ack.take()
+        {
+            self.control
+                .snapshot_meter
+                .inbound_completed
+                .fetch_add(1, Ordering::AcqRel);
+            if let Some(meta) = self.replica.machine().last_installed_meta() {
+                self.control
+                    .snapshot_meter
+                    .last_installed_pages_written
+                    .store(meta.pages_written, Ordering::Release);
+                self.control
+                    .snapshot_meter
+                    .last_installed_allocated_pages
+                    .store(meta.allocated_pages, Ordering::Release);
+            }
+            if self.replica.applied().index >= ack.point.index {
+                self.send_snapshot_ack(ack.to, ack.term, ack.stream_id, ack.final_seq, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_outbound_snapshots(&mut self) -> Result<(), Refusal> {
+        if self.snapshot_out.is_empty() {
+            return Ok(());
+        }
+        let is_leader = self.replica.is_leader();
+        let cur_term = self.replica.term();
+        let config = self.replica.core().raft.config();
+        let heartbeat_ticks = u32::try_from(config.heartbeat_tick).unwrap_or(1).max(1);
+        let heartbeat_span = self.pace.period().saturating_mul(heartbeat_ticks);
+        let election_timeout =
+            super::drain::election_timeout(config.election_tick, self.pace.period());
+
+        let stale_peers: Vec<u64> = self
+            .snapshot_out
+            .iter()
+            .filter_map(|(&peer, stream)| {
+                let invalid = !is_leader
+                    || stream.term != cur_term
+                    || !self.replica.core().raft.configuration().contains(peer);
+                if invalid { Some(peer) } else { None }
+            })
+            .collect();
+        for peer in stale_peers {
+            self.cancel_outbound_snapshot(
+                peer,
+                true,
+                true,
+                crate::replication::snap_wire::AbortReason::Cancelled,
+            );
+        }
+
+        let peers: Vec<u64> = self.snapshot_out.keys().copied().collect();
+        let mut to_cancel: Vec<(u64, crate::replication::snap_wire::AbortReason)> = Vec::new();
+        let mut to_send: Vec<(u64, Vec<u8>)> = Vec::new();
+        for peer in peers {
+            let Some(stream) = self.snapshot_out.get_mut(&peer) else {
+                continue;
+            };
+            match &mut stream.phase {
+                OutboundSnapPhase::NextChunk { next_seq } => match stream.export.try_next() {
+                    Ok(Ok(chunk)) => {
+                        use sha2::Digest as _;
+                        let seq = *next_seq;
+                        stream.hasher.update(&chunk.bytes);
+                        let digest = crate::replication::snap_wire::stream_digest(&stream.hasher);
+                        let payload_len = u64::try_from(chunk.bytes.len()).unwrap_or(u64::MAX);
+                        let is_final = chunk.is_final;
+                        let data_frame = crate::replication::snap_wire::Frame::Data {
+                            from: self.replica.id(),
+                            to: peer,
+                            term: stream.term,
+                            stream_id: stream.stream_id,
+                            seq,
+                            is_final,
+                            stream_digest: digest,
+                            payload: chunk.bytes,
+                        };
+                        let mut encoded = Vec::new();
+                        if crate::replication::snap_wire::encode(&data_frame, &mut encoded).is_err()
+                        {
+                            to_cancel.push((
+                                peer,
+                                crate::replication::snap_wire::AbortReason::InstallFailed,
+                            ));
+                            continue;
+                        }
+                        let encoded_len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+                        let charge = match crate::memory::process()
+                            .take(crate::memory::Use::Images, encoded_len)
+                        {
+                            Ok(charge) => charge,
+                            Err(_) => {
+                                to_cancel.push((
+                                    peer,
+                                    crate::replication::snap_wire::AbortReason::ResourceExhausted,
+                                ));
+                                continue;
+                            }
+                        };
+                        self.control.snapshot_meter.observe_peak_ram(charge.bytes());
+                        self.control
+                            .snapshot_meter
+                            .outbound_chunks
+                            .fetch_add(1, Ordering::AcqRel);
+                        self.control
+                            .snapshot_meter
+                            .outbound_bytes
+                            .fetch_add(payload_len, Ordering::AcqRel);
+                        to_send.push((peer, encoded.clone()));
+                        stream.last_activity = self.at;
+                        stream.phase = OutboundSnapPhase::ChunkAck {
+                            seq,
+                            is_final,
+                            frame: encoded,
+                            _charge: charge,
+                            sent_at: self.at,
+                        };
+                    }
+                    Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                        to_cancel.push((
+                            peer,
+                            crate::replication::snap_wire::AbortReason::InstallFailed,
+                        ));
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        if self.at.saturating_duration_since(stream.last_activity)
+                            >= election_timeout
+                        {
+                            to_cancel.push((
+                                peer,
+                                crate::replication::snap_wire::AbortReason::Cancelled,
+                            ));
+                        }
+                    }
+                },
+                OutboundSnapPhase::StartAck { frame, sent_at, .. }
+                | OutboundSnapPhase::ChunkAck { frame, sent_at, .. } => {
+                    if self.at.saturating_duration_since(stream.last_activity) >= election_timeout {
+                        to_cancel
+                            .push((peer, crate::replication::snap_wire::AbortReason::Cancelled));
+                    } else if self.at.saturating_duration_since(*sent_at) >= heartbeat_span {
+                        to_send.push((peer, frame.clone()));
+                        *sent_at = self.at;
+                    }
+                }
+            }
+        }
+        for (peer, bytes) in to_send {
+            let _ = self.enqueue_snapshot_wire_frame(peer, Route::Log, bytes)?;
+        }
+        for (peer, reason) in to_cancel {
+            self.cancel_outbound_snapshot(peer, true, true, reason);
+        }
+        Ok(())
+    }
+
+    fn step_snapshot_frame(&mut self, from: u64, bytes: &[u8]) -> Result<(), Refusal> {
+        let frame = match crate::replication::snap_wire::decode(bytes) {
+            Ok(frame) => frame,
+            Err(err) => {
+                self.control
+                    .snapshot_meter
+                    .inbound_rejected
+                    .fetch_add(1, Ordering::AcqRel);
+                if self
+                    .snapshot_in
+                    .as_ref()
+                    .is_some_and(|inbound| inbound.from == from)
+                {
+                    self.cancel_inbound_snapshot(
+                        true,
+                        crate::replication::snap_wire::AbortReason::Corrupt,
+                    );
+                }
+                return Err(err);
+            }
+        };
+        let (wire_from, wire_to, term, stream_id) = frame.routing();
+        if wire_from != from || wire_to != self.replica.id() || from == self.replica.id() {
+            return Err(api::invalid(
+                "replica sender",
+                "authenticated sender or destination differs from snapshot record",
+            ));
+        }
+        if from == 0 || !self.replica.core().raft.configuration().contains(from) {
+            return Err(api::invalid(
+                "replica sender",
+                "sender is not a current member",
+            ));
+        }
+        match frame {
+            crate::replication::snap_wire::Frame::Start {
+                point,
+                classic,
+                estimated_bytes,
+                conf_bytes,
+                meta_envelope,
+                ..
+            } => {
+                let cur_term = self.replica.term();
+                if term < cur_term || (term == cur_term && self.replica.is_leader()) {
+                    self.send_snapshot_abort(
+                        from,
+                        term,
+                        stream_id,
+                        crate::replication::snap_wire::AbortReason::Rejected,
+                    );
+                    return Ok(());
+                }
+                if self.replica.machine().has_armed_install() {
+                    self.send_snapshot_abort(
+                        from,
+                        term,
+                        stream_id,
+                        crate::replication::snap_wire::AbortReason::Rejected,
+                    );
+                    return Ok(());
+                }
+                let log = self.replica.core().raft.log();
+                let already_covered = point.index < log.committed();
+                if already_covered {
+                    self.send_snapshot_abort(
+                        from,
+                        term,
+                        stream_id,
+                        crate::replication::snap_wire::AbortReason::Rejected,
+                    );
+                    return Ok(());
+                }
+                if let Some(existing) = self.snapshot_in.as_mut()
+                    && existing.from == from
+                    && existing.term == term
+                    && existing.stream_id == stream_id
+                    && existing.expected_seq == 0
+                {
+                    existing.last_activity = self.at;
+                    return self.send_snapshot_ack(from, term, stream_id, u64::MAX, false);
+                }
+                let configuration = ConfState::decode(&conf_bytes).map_err(|_| {
+                    self.control
+                        .snapshot_meter
+                        .inbound_rejected
+                        .fetch_add(1, Ordering::AcqRel);
+                    self.send_snapshot_abort(
+                        from,
+                        term,
+                        stream_id,
+                        crate::replication::snap_wire::AbortReason::Corrupt,
+                    );
+                    api::invalid("replica snapshot chunk", "invalid snapshot ConfState")
+                })?;
+                let (meta, consumed) = self
+                    .replica
+                    .machine()
+                    .decode_and_check_meta_envelope(&meta_envelope)
+                    .map_err(|err| {
+                        self.control
+                            .snapshot_meter
+                            .inbound_rejected
+                            .fetch_add(1, Ordering::AcqRel);
+                        self.send_snapshot_abort(
+                            from,
+                            term,
+                            stream_id,
+                            crate::replication::snap_wire::AbortReason::Corrupt,
+                        );
+                        api::invalid("replica snapshot chunk", &err.to_string())
+                    })?;
+                if consumed != meta_envelope.len() {
+                    self.control
+                        .snapshot_meter
+                        .inbound_rejected
+                        .fetch_add(1, Ordering::AcqRel);
+                    self.send_snapshot_abort(
+                        from,
+                        term,
+                        stream_id,
+                        crate::replication::snap_wire::AbortReason::Corrupt,
+                    );
+                    return Err(api::invalid(
+                        "replica snapshot chunk",
+                        "trailing bytes in snapshot Start metadata envelope",
+                    ));
+                }
+                // Check per-chunk RAM budget and separate staging disk headroom BEFORE creating
+                // `gen-<N+1>/` (`AC-MB.1.2`).
+                let wire = self.control.wire.load(Ordering::Acquire);
+                let max_chunk_bytes = crate::replication::snap_wire::chunk_payload_budget(wire)?;
+                if max_chunk_bytes < crate::replication::SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES {
+                    self.control
+                        .snapshot_meter
+                        .inbound_rejected
+                        .fetch_add(1, Ordering::AcqRel);
+                    self.send_snapshot_abort(
+                        from,
+                        term,
+                        stream_id,
+                        crate::replication::snap_wire::AbortReason::ResourceExhausted,
+                    );
+                    let ram_room = crate::replication::image_room()?;
+                    return api::bound(
+                        "memory for a snapshot chunk",
+                        crate::replication::snap_wire::MIN_CHUNK_RAM_BYTES,
+                        ram_room,
+                    );
+                }
+                let disk_room = self.replica.machine().staging_disk_room();
+                if estimated_bytes > disk_room {
+                    self.control
+                        .snapshot_meter
+                        .inbound_rejected
+                        .fetch_add(1, Ordering::AcqRel);
+                    self.send_snapshot_abort(
+                        from,
+                        term,
+                        stream_id,
+                        crate::replication::snap_wire::AbortReason::ResourceExhausted,
+                    );
+                    return api::bound(
+                        "snapshot staging disk",
+                        usize::try_from(estimated_bytes).unwrap_or(usize::MAX),
+                        usize::try_from(disk_room).unwrap_or(usize::MAX),
+                    );
+                }
+                self.cancel_inbound_snapshot(
+                    true,
+                    crate::replication::snap_wire::AbortReason::Cancelled,
+                );
+                let mem_stream = crate::memory::process().stream(crate::memory::Use::Images);
+                let bell = Arc::clone(&self.control.bell);
+                let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || bell.ring());
+                let staged = self
+                    .replica
+                    .machine()
+                    .start_staged_install(point, configuration.clone(), meta, wake)
+                    .map_err(|err| {
+                        self.control
+                            .snapshot_meter
+                            .inbound_rejected
+                            .fetch_add(1, Ordering::AcqRel);
+                        self.send_snapshot_abort(
+                            from,
+                            term,
+                            stream_id,
+                            crate::replication::snap_wire::AbortReason::InstallFailed,
+                        );
+                        unavailable(err)
+                    })?;
+                self.control
+                    .snapshot_meter
+                    .inbound_started
+                    .fetch_add(1, Ordering::AcqRel);
+                self.snapshot_in = Some(InboundSnapshot {
+                    from,
+                    term,
+                    stream_id,
+                    point,
+                    classic,
+                    configuration,
+                    expected_seq: 0,
+                    last_digest: [0u8; 32],
+                    hasher: sha2::Sha256::default(),
+                    bytes_received: 0,
+                    max_chunk_bytes,
+                    last_activity: self.at,
+                    phase: InboundSnapPhase::AwaitingChunk,
+                    staged,
+                    _stream: mem_stream,
+                });
+                self.send_snapshot_ack(from, term, stream_id, u64::MAX, false)
+            }
+            crate::replication::snap_wire::Frame::Data {
+                seq,
+                is_final,
+                stream_digest,
+                payload,
+                ..
+            } => {
+                let matches_stream = self.snapshot_in.as_ref().is_some_and(|inbound| {
+                    inbound.from == from && inbound.term == term && inbound.stream_id == stream_id
+                });
+                if !matches_stream {
+                    self.send_snapshot_abort(
+                        from,
+                        term,
+                        stream_id,
+                        crate::replication::snap_wire::AbortReason::Rejected,
+                    );
+                    return Ok(());
+                }
+                // Check duplicate of the immediately preceding acked chunk (idempotent Ack resend).
+                let is_dup = self
+                    .snapshot_in
+                    .as_ref()
+                    .is_some_and(|inbound| seq.checked_add(1) == Some(inbound.expected_seq));
+                if is_dup {
+                    let (digest_ok, resend_ack) =
+                        self.snapshot_in.as_mut().map_or((false, false), |inbound| {
+                            inbound.last_activity = self.at;
+                            (
+                                inbound.last_digest == stream_digest,
+                                matches!(inbound.phase, InboundSnapPhase::AwaitingChunk),
+                            )
+                        });
+                    if !digest_ok {
+                        self.control
+                            .snapshot_meter
+                            .inbound_rejected
+                            .fetch_add(1, Ordering::AcqRel);
+                        self.cancel_inbound_snapshot(
+                            true,
+                            crate::replication::snap_wire::AbortReason::Corrupt,
+                        );
+                        return Err(api::invalid(
+                            "replica snapshot chunk",
+                            "duplicate snapshot chunk digest mismatch",
+                        ));
+                    }
+                    if resend_ack {
+                        self.send_snapshot_ack(from, term, stream_id, seq, false)?;
+                    }
+                    return Ok(());
+                }
+                let seq_expected = self
+                    .snapshot_in
+                    .as_ref()
+                    .map_or(u64::MAX, |inbound| inbound.expected_seq);
+                if seq != seq_expected {
+                    self.control
+                        .snapshot_meter
+                        .inbound_rejected
+                        .fetch_add(1, Ordering::AcqRel);
+                    self.cancel_inbound_snapshot(
+                        true,
+                        crate::replication::snap_wire::AbortReason::Corrupt,
+                    );
+                    return Err(api::invalid(
+                        "replica snapshot chunk",
+                        "out-of-order snapshot chunk sequence",
+                    ));
+                }
+                let max_chunk = self
+                    .snapshot_in
+                    .as_ref()
+                    .map_or(0, |inbound| inbound.max_chunk_bytes);
+                if payload.len() > max_chunk || (payload.is_empty() && !is_final) {
+                    self.control
+                        .snapshot_meter
+                        .inbound_rejected
+                        .fetch_add(1, Ordering::AcqRel);
+                    self.cancel_inbound_snapshot(
+                        true,
+                        crate::replication::snap_wire::AbortReason::Corrupt,
+                    );
+                    return Err(api::invalid(
+                        "replica snapshot chunk",
+                        "snapshot chunk payload length out of bounds",
+                    ));
+                }
+                let mut check_hash = match self.snapshot_in.as_ref() {
+                    Some(inbound) => inbound.hasher.clone(),
+                    None => return Ok(()),
+                };
+                {
+                    use sha2::Digest as _;
+                    check_hash.update(&payload);
+                }
+                let got_digest = crate::replication::snap_wire::stream_digest(&check_hash);
+                if got_digest != stream_digest {
+                    self.control
+                        .snapshot_meter
+                        .inbound_rejected
+                        .fetch_add(1, Ordering::AcqRel);
+                    self.cancel_inbound_snapshot(
+                        true,
+                        crate::replication::snap_wire::AbortReason::Corrupt,
+                    );
+                    return Err(api::invalid(
+                        "replica snapshot chunk",
+                        "snapshot running stream digest mismatch",
+                    ));
+                }
+                let payload_u64 = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+                let disk_room = self.replica.machine().staging_disk_room();
+                let next_total = self
+                    .snapshot_in
+                    .as_ref()
+                    .map_or(0, |inbound| inbound.bytes_received)
+                    .saturating_add(payload_u64);
+                if next_total > disk_room {
+                    self.control
+                        .snapshot_meter
+                        .inbound_rejected
+                        .fetch_add(1, Ordering::AcqRel);
+                    self.cancel_inbound_snapshot(
+                        true,
+                        crate::replication::snap_wire::AbortReason::ResourceExhausted,
+                    );
+                    return api::bound(
+                        "snapshot staging disk",
+                        usize::try_from(next_total).unwrap_or(usize::MAX),
+                        usize::try_from(disk_room).unwrap_or(usize::MAX),
+                    );
+                }
+                let charge =
+                    match crate::memory::process().take(crate::memory::Use::Images, payload_u64) {
+                        Ok(charge) => charge,
+                        Err(err) => {
+                            self.control
+                                .snapshot_meter
+                                .inbound_rejected
+                                .fetch_add(1, Ordering::AcqRel);
+                            self.cancel_inbound_snapshot(
+                                true,
+                                crate::replication::snap_wire::AbortReason::ResourceExhausted,
+                            );
+                            return Err(err);
+                        }
+                    };
+                self.control.snapshot_meter.observe_peak_ram(charge.bytes());
+                let pushed = if let Some(inbound) = self.snapshot_in.as_mut() {
+                    inbound.hasher = check_hash;
+                    inbound.last_digest = got_digest;
+                    inbound.expected_seq = seq.saturating_add(1);
+                    inbound.bytes_received = next_total;
+                    inbound.last_activity = self.at;
+                    self.control
+                        .snapshot_meter
+                        .inbound_chunks
+                        .fetch_add(1, Ordering::AcqRel);
+                    self.control
+                        .snapshot_meter
+                        .inbound_bytes
+                        .fetch_add(payload_u64, Ordering::AcqRel);
+                    if payload.is_empty() && is_final {
+                        drop(charge);
+                        inbound.staged.finish_chunks();
+                        inbound.phase = InboundSnapPhase::Finalizing;
+                        Ok(())
+                    } else {
+                        let res = inbound.staged.push_chunk(seq, payload, charge);
+                        if res.is_ok() {
+                            if is_final {
+                                inbound.staged.finish_chunks();
+                                inbound.phase = InboundSnapPhase::Finalizing;
+                            } else {
+                                inbound.phase = InboundSnapPhase::ConsumingChunk { seq };
+                            }
+                        }
+                        res
+                    }
+                } else {
+                    Ok(())
+                };
+                if pushed.is_err() {
+                    self.control
+                        .snapshot_meter
+                        .inbound_rejected
+                        .fetch_add(1, Ordering::AcqRel);
+                    self.cancel_inbound_snapshot(
+                        true,
+                        crate::replication::snap_wire::AbortReason::InstallFailed,
+                    );
+                    return Err(api::invalid(
+                        "replica snapshot chunk",
+                        "snapshot installer rejected chunk stream",
+                    ));
+                }
+                Ok(())
+            }
+            crate::replication::snap_wire::Frame::Ack {
+                acked_seq,
+                max_chunk_bytes,
+                completed,
+                ..
+            } => {
+                if !self.replica.is_leader() || term != self.replica.term() {
+                    return Ok(());
+                }
+                let matches_out = self
+                    .snapshot_out
+                    .get(&from)
+                    .is_some_and(|stream| stream.term == term && stream.stream_id == stream_id);
+                if !matches_out {
+                    return Ok(());
+                }
+                if completed {
+                    let _ = self.snapshot_out.remove(&from);
+                    self.control
+                        .snapshot_meter
+                        .outbound_completed
+                        .fetch_add(1, Ordering::AcqRel);
+                    let _ = self.replica.report_snapshot(from, true);
+                    return Ok(());
+                }
+                let wire = self.control.wire.load(Ordering::Acquire);
+                let local_budget = crate::replication::snap_wire::chunk_payload_budget(wire)?;
+                let peer_budget = usize::try_from(max_chunk_bytes).unwrap_or(usize::MAX);
+                let negotiated = local_budget.min(peer_budget);
+                if negotiated < crate::replication::SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES {
+                    self.cancel_outbound_snapshot(
+                        from,
+                        true,
+                        true,
+                        crate::replication::snap_wire::AbortReason::ResourceExhausted,
+                    );
+                    return Ok(());
+                }
+                if let Some(stream) = self.snapshot_out.get_mut(&from) {
+                    stream.export.set_chunk_size(negotiated);
+                    stream.last_activity = self.at;
+                    match stream.phase {
+                        OutboundSnapPhase::StartAck { .. } if acked_seq == u64::MAX => {
+                            stream.phase = OutboundSnapPhase::NextChunk { next_seq: 0 };
+                            self.driving = true;
+                        }
+                        OutboundSnapPhase::ChunkAck { seq, is_final, .. }
+                            if acked_seq == seq && !is_final =>
+                        {
+                            stream.phase = OutboundSnapPhase::NextChunk {
+                                next_seq: seq.saturating_add(1),
+                            };
+                            self.driving = true;
+                        }
+                        OutboundSnapPhase::StartAck { .. }
+                        | OutboundSnapPhase::NextChunk { .. }
+                        | OutboundSnapPhase::ChunkAck { .. } => {}
+                    }
+                }
+                Ok(())
+            }
+            crate::replication::snap_wire::Frame::Abort { reason, .. } => {
+                if self
+                    .snapshot_out
+                    .get(&from)
+                    .is_some_and(|stream| stream.term == term && stream.stream_id == stream_id)
+                {
+                    self.cancel_outbound_snapshot(from, false, true, reason);
+                }
+                if self.snapshot_in.as_ref().is_some_and(|inbound| {
+                    inbound.from == from && inbound.term == term && inbound.stream_id == stream_id
+                }) {
+                    self.cancel_inbound_snapshot(false, reason);
+                }
+                Ok(())
+            }
+        }
     }
     /// The replicated class at a follower (replication.md, "A write made at a follower is answered
     /// on the leader's commit"): a write made here is answered once the commit this member has
@@ -11068,17 +12495,33 @@ mod tests {
                 .get(usize::try_from(packet.message.to - 1).unwrap())
                 .unwrap();
             let bytes = packet.message.bytes.len();
-            let decoded = Message::decode(&packet.message.bytes).unwrap();
-            let proposal = decoded.msg_type == hyper_raft::proto::MessageType::MsgPropose;
-            let record = format!(
-                "{:?} from {} (wire {}) to {} (wire {}), term {}",
-                decoded.msg_type,
-                packet.from,
-                decoded.from,
-                packet.message.to,
-                decoded.to,
-                decoded.term
-            );
+            let (proposal, record) =
+                if crate::replication::snap_wire::is_snapshot_chunk_frame(&packet.message.bytes) {
+                    let frame =
+                        crate::replication::snap_wire::decode(&packet.message.bytes).unwrap();
+                    let (wf, wt, term, sid) = frame.routing();
+                    (
+                        false,
+                        format!(
+                            "SnapChunk from {} (wire {}) to {} (wire {}), term {}, stream {}",
+                            packet.from, wf, packet.message.to, wt, term, sid
+                        ),
+                    )
+                } else {
+                    let decoded = Message::decode(&packet.message.bytes).unwrap();
+                    (
+                        decoded.msg_type == hyper_raft::proto::MessageType::MsgPropose,
+                        format!(
+                            "{:?} from {} (wire {}) to {} (wire {}), term {}",
+                            decoded.msg_type,
+                            packet.from,
+                            decoded.from,
+                            packet.message.to,
+                            decoded.to,
+                            decoded.term
+                        ),
+                    )
+                };
             *self.delivered.entry(packet.message.to).or_default() += 1;
             let receipt = peer
                 .handle()
@@ -11156,13 +12599,17 @@ mod tests {
                     }
                     for message in self.clients.get(index).unwrap().handle().drain(1).unwrap() {
                         drained = true;
+                        let is_snap_chunk =
+                            crate::replication::snap_wire::is_snapshot_chunk_frame(&message.bytes);
                         if self.lost.contains(&message.to)
-                            || (self.appends_lost
+                            || (!is_snap_chunk
+                                && self.appends_lost
                                 && Message::decode(&message.bytes).unwrap().msg_type
                                     == hyper_raft::proto::MessageType::MsgAppend)
-                            || self.losing.as_ref().is_some_and(|losing| {
-                                losing(from, &Message::decode(&message.bytes).unwrap())
-                            })
+                            || (!is_snap_chunk
+                                && self.losing.as_ref().is_some_and(|losing| {
+                                    losing(from, &Message::decode(&message.bytes).unwrap())
+                                }))
                         {
                             continue;
                         }
@@ -11178,7 +12625,9 @@ mod tests {
                         };
                         self.records += 1;
                         self.bytes += packet.message.bytes.len();
-                        if let PumpPhase::Captures { leader, held, want } = &mut self.phase {
+                        if !is_snap_chunk
+                            && let PumpPhase::Captures { leader, held, want } = &mut self.phase
+                        {
                             let record = Message::decode(&packet.message.bytes).unwrap();
                             if record.msg_type == hyper_raft::proto::MessageType::MsgPropose {
                                 assert_ne!(index, *leader);
@@ -11201,7 +12650,7 @@ mod tests {
                             admitted += 1;
                             continue;
                         }
-                        if let Some(durable) = self.durable.as_mut() {
+                        if !is_snap_chunk && let Some(durable) = self.durable.as_mut() {
                             let record = Message::decode(&packet.message.bytes).unwrap();
                             if record.msg_type == hyper_raft::proto::MessageType::MsgAppendResponse
                                 && !record.held
@@ -11653,10 +13102,12 @@ mod tests {
                         .get(&at)
                         .is_some_and(|gate| gate.is_held() && gate.waiting());
                     let writes = if parked { 0 } else { owner.replica.in_flight() };
-                    // A session out on the worker ends off this thread too, and rings the bell.
+                    // A session or streaming snapshot worker ends off this thread too, and rings
+                    // the bell.
                     let flush = (matches!(owner.flushing, Flushing::Thread { out: true, .. })
                         && !owner.replica.machine().flush_gate().is_held())
-                        || owner.sessions.out;
+                        || owner.sessions.out
+                        || owner.has_snapshot_worker_busy();
                     if writes != 0 || flush {
                         Some((at, writes, flush))
                     } else {
@@ -22158,21 +23609,11 @@ mod tests {
         LOG_REGISTRY.with(|reg| *reg.borrow_mut() = Some(Arc::new(LogRegistry::default())));
     }
     /// Free bytes that give each of `logs` replica logs on a filesystem `frames` frames past what
-    /// its own file holds (`log_bound::log_room`).
-    /// The image takes the smaller of its memory room and its disk share (QB.1): past the memory
-    /// room's own frames, the free bytes are the logs' frames and that room; below it, the image
-    /// takes one log's share.
+    /// its own file holds (`log_bound::log_room`), reserving one log share for staging disk room
+    /// (`log_bound::image_disk_room`, `AC-MB.1.2`).
     fn free_for(frames: u64, logs: u64) -> u64 {
-        // A voter and a learner (`voter_and_learner`): the bound of their first configuration.
-        let members = crate::replication::members::first(2);
-        let memory = u64::try_from(owner_image_room(members).unwrap()).unwrap();
         let each = log_bound::FRAME_BYTES + crate::db::PAGE_BYTES;
-        let past = memory + frames * logs * each;
-        if memory <= log_bound::image_disk_room(past, logs) {
-            past
-        } else {
-            frames * (logs + 1) * each
-        }
+        frames * (logs + 1) * each
     }
 
     /// The frames owner `owner`'s database log may hold, as it last learned them.

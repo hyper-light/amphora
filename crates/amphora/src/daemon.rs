@@ -2253,6 +2253,7 @@ async fn run_control_loop(
 async fn run_peer_records_loop(
     stream: &mut AsyncStream,
     ctx: &Arc<DaemonContext>,
+    kind: u8,
 ) -> anyhow::Result<()> {
     let mut from_buf = [0u8; 8];
     if !stream.read_exact(&mut from_buf).await? {
@@ -2267,10 +2268,12 @@ async fn run_peer_records_loop(
         .storage
         .replica()
         .ok_or_else(|| anyhow!("no replica configured"))?;
-    loop {
+    let res: anyhow::Result<()> = loop {
         let wire_max = replica.wire_bytes();
-        let Some(bytes) = read_u32_frame(stream, wire_max).await? else {
-            return Ok(());
+        let bytes = match read_u32_frame(stream, wire_max).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break Ok(()),
+            Err(err) => break Err(err),
         };
         let replica_clone = replica.clone();
         let deadline = ctx.deadline;
@@ -2283,7 +2286,11 @@ async fn run_peer_records_loop(
             continue;
         };
         let _ = rx.await;
+    };
+    if kind == RECORDS {
+        let _ = replica.peer_disconnected(from);
     }
+    res
 }
 
 async fn handle_native_connection(tcp: TcpStream, ctx: Arc<DaemonContext>) {
@@ -2337,7 +2344,7 @@ async fn handle_native_connection(tcp: TcpStream, ctx: Arc<DaemonContext>) {
     }
     match kind {
         [RECORDS] | [CONTROL] => {
-            let _ = run_peer_records_loop(&mut stream, &ctx).await;
+            let _ = run_peer_records_loop(&mut stream, &ctx, kind[0]).await;
         }
         [SQL] => {
             let permit = ctx.gate.try_admit(current_core_idx(), Protocol::Native);
