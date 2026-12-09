@@ -314,12 +314,7 @@ fn open_replicated_reopens_its_own_versioned_storage_after_restart() {
         let db = amphora::database::Database::open_replicated(&db_path, &log_path, cfg(), until())
             .expect("fresh Database::open_replicated must succeed");
         let handle = db.replica().unwrap();
-        for _ in 0..500 {
-            if handle.status().is_ok_and(|s| s.leader == 1) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        handle.wait_leader(0, until()).unwrap();
         db.call(until(), amphora::database::AnswerMax::fixed(), |c| {
             c.execute_batch(
                 "CREATE TABLE restarted(id INTEGER PRIMARY KEY, label TEXT); \
@@ -335,12 +330,7 @@ fn open_replicated_reopens_its_own_versioned_storage_after_restart() {
         amphora::database::Database::open_replicated(&db_path, &log_path, cfg(), until())
             .expect("Database::open_replicated must reopen its own versioned storage cleanly");
     let handle = reopened.replica().unwrap();
-    for _ in 0..500 {
-        if handle.status().is_ok_and(|s| s.leader == 1) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    handle.wait_leader(0, until()).unwrap();
     reopened
         .query(until(), amphora::database::AnswerMax::fixed(), |c| {
             let label: String =
@@ -351,4 +341,617 @@ fn open_replicated_reopens_its_own_versioned_storage_after_restart() {
             Ok(())
         })
         .unwrap();
+}
+
+/// R2 Blocker #1a (`RAFT-V7-S2A`, Blueprint V7 §1.3): `Machine::install` validates on disk-backed
+/// `gen-<N+1>/` (`Storage::install_snapshot_validated`, `O(page_size)` RAM) so valid compressible
+/// `.v2` snapshots whose uncompressed B-tree exceeds `image_room()` never OOM-fence followers.
+#[test]
+fn s2a_r2_install_validated_accepts_compressible_snapshot_under_tight_image_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf = configuration();
+    let mut leader = Machine::open(&dir.path().join("leader.db"), conf.clone()).unwrap();
+    let (delta, ()) = leader
+        .prepare(|c| {
+            c.execute_batch("CREATE TABLE blobs(id INTEGER PRIMARY KEY, payload BLOB NOT NULL)")?;
+            for i in 1..=1000i64 {
+                c.execute(
+                    "INSERT INTO blobs(id, payload) VALUES (?1, zeroblob(4096))",
+                    [i],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let applied = apply(&mut leader, 1, &delta.encode().unwrap());
+    assert_eq!(applied.len(), 1);
+    assert!(applied[0].result.is_ok());
+
+    let budget = amphora::memory::process();
+    let target_room: u64 = 2 * 1024 * 1024;
+    let mut charges = Vec::new();
+    for _ in 0..8 {
+        let cur = budget.room(amphora::memory::Use::Images).unwrap();
+        if cur <= target_room + 65_536 {
+            break;
+        }
+        if let Ok(charge) = budget.take(amphora::memory::Use::Queues, cur - target_room) {
+            charges.push(charge);
+        } else {
+            break;
+        }
+    }
+    let observed_room = budget.image_room().unwrap();
+    let mut snap = Vec::new();
+    let (at, snap_conf) = leader.image(&mut snap).unwrap();
+    assert!(
+        snap.len() * 10 < observed_room,
+        "compressed snapshot ({} B) must be << image_room ({observed_room} B)",
+        snap.len()
+    );
+
+    let mut follower = Machine::open(&dir.path().join("follower.db"), conf).unwrap();
+    follower
+        .install(&snap, at, &snap_conf)
+        .expect("disk-backed validated install must accept valid compressible snapshot");
+    drop(charges);
+
+    let count: i64 = follower
+        .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0usize))?))
+        .unwrap();
+    assert_eq!(count, 1000);
+}
+
+/// R2 Blocker #1b (`RAFT-V7-S2A`, Blueprint V7 §0 D1): `Machine::install` validates ALL replicated
+/// system catalogs (`__amphora_pitr`, `__amphora_pitr_state`, `__amphora_closed`,
+/// `__amphora_member_bound`, `__amphora_replica`) BEFORE swapping `CURRENT`, leaving healthy
+/// replicas untouched on hostile/corrupt snapshots.
+#[test]
+fn s2a_r2_install_validated_rejects_corrupt_metadata_without_swapping_current() {
+    #[derive(serde::Serialize)]
+    struct SnapshotMeta {
+        declaration: Option<amphora_api::replication::Bootstrap>,
+        class: Option<amphora_api::replication::Durability>,
+        unproven_floor: bool,
+        closed_micros: Option<u64>,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let victim_path = dir.path().join("victim.db");
+    let conf = configuration();
+    let mut victim = Machine::open(&victim_path, conf.clone()).unwrap();
+    let (delta, ()) = victim
+        .prepare(|c| {
+            c.execute_batch(
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT); \
+                 INSERT INTO items VALUES (1, 'healthy')",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    apply(&mut victim, 1, &delta.encode().unwrap());
+
+    let cases = [
+        (
+            "corrupt_pitr",
+            "CREATE TABLE __amphora_pitr(closed_sec INTEGER PRIMARY KEY, up_to_index INTEGER NOT NULL, unknown_from INTEGER); \
+             INSERT INTO __amphora_pitr VALUES (-1, 1, NULL)",
+        ),
+        (
+            "corrupt_closed",
+            "CREATE TABLE __amphora_closed(id INTEGER PRIMARY KEY CHECK(id = 1), micros INTEGER NOT NULL); \
+             INSERT INTO __amphora_closed VALUES (1, -5)",
+        ),
+        (
+            "corrupt_members",
+            "CREATE TABLE __amphora_member_bound(id INTEGER PRIMARY KEY CHECK(id = 1), bound BLOB NOT NULL); \
+             INSERT INTO __amphora_member_bound VALUES (1, x'dead')",
+        ),
+        (
+            "corrupt_pitr_state",
+            "CREATE TABLE __amphora_pitr_state(id INTEGER PRIMARY KEY CHECK(id = 1), closed_index INTEGER NOT NULL, closed_sec INTEGER, observed_causal_sec INTEGER NOT NULL, last_data_index INTEGER NOT NULL); \
+             INSERT INTO __amphora_pitr_state VALUES (1, -1, NULL, 0, 0)",
+        ),
+        (
+            "corrupt_replica_schema",
+            "CREATE TABLE __amphora_replica(bogus INTEGER PRIMARY KEY)",
+        ),
+    ];
+
+    let vdir = dir.path().join("victim.db-versioned");
+    for (idx, (name, sql)) in cases.iter().enumerate() {
+        let src = dir.path().join(format!("hostile-{name}.db"));
+        let mut inner = Vec::new();
+        {
+            let db = amphora::db::Db::open_versioned(&src).unwrap();
+            db.exec(sql).unwrap();
+            db.flusher()().unwrap();
+            let storage = amphora_engine::storage::versioned::switch::open(
+                src.to_str().unwrap(),
+                false,
+                None,
+            )
+            .unwrap();
+            storage.write_snapshot(&mut inner).unwrap();
+        }
+        let meta = postcard::to_allocvec(&SnapshotMeta {
+            declaration: None,
+            class: None,
+            unproven_floor: false,
+            closed_micros: None,
+        })
+        .unwrap();
+        let mut hostile_snap = Vec::new();
+        hostile_snap
+            .extend_from_slice(amphora_engine::storage::versioned::durable::SNAPSHOT_V2_MAGIC);
+        hostile_snap.extend_from_slice(&u32::try_from(meta.len()).unwrap().to_le_bytes());
+        hostile_snap.extend_from_slice(&meta);
+        hostile_snap.extend_from_slice(&inner);
+
+        assert!(
+            victim
+                .install(
+                    &hostile_snap,
+                    Point {
+                        index: u64::try_from(5 + idx).unwrap(),
+                        term: 2,
+                    },
+                    &conf,
+                )
+                .is_err(),
+            "hostile snapshot case `{name}` must be rejected before swapping CURRENT"
+        );
+        assert!(
+            !vdir.join("CURRENT").exists(),
+            "CURRENT must remain untouched after rejecting `{name}`"
+        );
+    }
+    drop(victim);
+
+    let mut reopened = Machine::open(&victim_path, conf).unwrap();
+    let label: String = reopened
+        .read(|c| {
+            Ok(
+                c.query_row("SELECT label FROM items WHERE id = 1", [], |r| {
+                    r.get(0usize)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(label, "healthy");
+}
+
+/// R2 Blocker #2 + V1 P3 #1 (`RAFT-V7-S2A`): `Database::open_replicated` fails closed without
+/// mutating disk over an existing populated legacy `Store` DB, and retries cleanly after a
+/// pre-log crash once `<path>-versioned/` already holds replica metadata.
+#[test]
+fn s2a_r2_open_replicated_refuses_legacy_store_db_and_recovers_pre_log_replica() {
+    use amphora::database::{AnswerMax, Database};
+    use amphora_api::{Refusal, replication::ReplicaConfig};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let until = || Instant::now() + Duration::from_secs(15);
+    let cfg = || ReplicaConfig {
+        node_id: 1,
+        voters: vec![1],
+        learners: Vec::new(),
+        bootstrap: None,
+    };
+
+    // Part A: populated legacy `Database::open` DB must be refused fail-closed without mutation.
+    let legacy_db = dir.path().join("legacy.db");
+    let legacy_log = dir.path().join("legacy.raft.log");
+    {
+        let db = Database::open(&legacy_db, until()).unwrap();
+        db.call(until(), AnswerMax::fixed(), |c| {
+            c.execute_batch(
+                "CREATE TABLE important(id INTEGER PRIMARY KEY, secret TEXT); \
+                 INSERT INTO important VALUES (1, 'do-not-lose')",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let refused = Database::open_replicated(&legacy_db, &legacy_log, cfg(), until());
+    assert!(
+        matches!(refused, Err(Refusal::Invalid { ref what, .. }) if what == "database storage"),
+        "expected Refusal::Invalid(database storage), got {:?}",
+        refused.as_ref().map(|_| "Ok")
+    );
+    assert!(!dir.path().join("legacy.db-versioned").exists());
+    assert!(!legacy_log.exists());
+    {
+        let db = Database::open(&legacy_db, until()).unwrap();
+        db.query(until(), AnswerMax::fixed(), |c| {
+            let secret: String =
+                c.query_row("SELECT secret FROM important WHERE id = 1", [], |r| {
+                    r.get(0usize)
+                })?;
+            assert_eq!(secret, "do-not-lose");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    // Part B: crash between `Machine::open_with_owner` (applied=0) and creating `log_path`.
+    let crashed_db = dir.path().join("pre_log_crash.db");
+    let crashed_log = dir.path().join("pre_log_crash.raft.log");
+    {
+        let m = Machine::open(
+            &crashed_db,
+            ConfState {
+                voters: vec![1],
+                ..ConfState::default()
+            },
+        )
+        .unwrap();
+        drop(m);
+    }
+    assert!(dir.path().join("pre_log_crash.db-versioned").exists());
+    assert!(!crashed_log.exists());
+    let recovered = Database::open_replicated(&crashed_db, &crashed_log, cfg(), until())
+        .expect("retrying open_replicated on existing applied=0 replica must succeed");
+    recovered
+        .replica()
+        .unwrap()
+        .wait_leader(0, until())
+        .unwrap();
+    recovered
+        .call(until(), AnswerMax::fixed(), |c| {
+            c.execute_batch("CREATE TABLE ok(v INT); INSERT INTO ok VALUES (7)")?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// R2 Blocker #4 (`RAFT-V7-S2A`): `bootstrap::is_replica` and `bootstrap::inspect_source`
+/// recognize durable `gen-N/__amphora_replica` after a post-`install_snapshot`, pre-flush crash.
+#[test]
+fn s2a_r2_bootstrap_is_replica_and_inspect_source_honor_durable_marker_file() {
+    use amphora::db::Db;
+    use amphora::replication::bootstrap;
+    use amphora_api::Refusal;
+    use amphora_engine::storage::versioned::switch::AppliedReadPoint;
+    use amphora_engine::{
+        ConnectOpts, Database as EngineDatabase, DatabaseOpts, OpenOptions, PlatformIO,
+        SqliteDialect,
+    };
+    use hyper_raft::wire::Record;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    #[derive(serde::Serialize)]
+    struct ReplicaMarkerFile {
+        applied_index: u64,
+        applied_term: u64,
+        #[serde(with = "serde_bytes_wire")]
+        configuration: Vec<u8>,
+        closed_micros: Option<u64>,
+    }
+    mod serde_bytes_wire {
+        pub fn serialize<S: serde::Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_bytes(bytes)
+        }
+    }
+    #[derive(serde::Serialize)]
+    struct ReplicaMarkerBaseline {
+        declaration: Option<amphora_api::replication::Bootstrap>,
+        baseline_complete: bool,
+    }
+
+    let open_storage = |p: &std::path::Path| {
+        let io: Arc<dyn amphora_engine::IO> = Arc::new(PlatformIO::new().unwrap());
+        let opts = OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(
+                DatabaseOpts::new()
+                    .with_without_rowid(true)
+                    .with_views(true),
+            )
+            .with_versioned_storage();
+        let db = EngineDatabase::do_open(io, p.to_str().unwrap(), opts).unwrap();
+        db.connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap()
+            .versioned_storage()
+            .unwrap()
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.db");
+    {
+        let db = Db::open_versioned(&src).unwrap();
+        db.exec("CREATE TABLE retained(id INTEGER PRIMARY KEY, label TEXT); INSERT INTO retained VALUES (1, 'seeded')").unwrap();
+        db.flusher()().unwrap();
+    }
+    let decl = bootstrap::inspect_source(&src, 1).unwrap();
+    let mut snap = Vec::new();
+    open_storage(&src).write_snapshot(&mut snap).unwrap();
+
+    let mut conf_bytes = Vec::new();
+    configuration().encode(&mut conf_bytes);
+    let make_marker = |declaration: Option<amphora_api::replication::Bootstrap>| {
+        let base = postcard::to_allocvec(&ReplicaMarkerFile {
+            applied_index: 3,
+            applied_term: 1,
+            configuration: conf_bytes.clone(),
+            closed_micros: Some(1_000_000),
+        })
+        .unwrap();
+        postcard::to_extend(
+            &ReplicaMarkerBaseline {
+                declaration,
+                baseline_complete: true,
+            },
+            base,
+        )
+        .unwrap()
+    };
+    let ap = AppliedReadPoint {
+        applied_index: 3,
+        applied_term: 1,
+        closed_micros: 1_000_000,
+        mvcc_ts: 0,
+        gen_id: 1,
+    };
+
+    // Case A: marker carries durable baseline declaration for source_node=1.
+    let declared_db = dir.path().join("crashed_declared.db");
+    open_storage(&declared_db)
+        .install_snapshot(
+            Cursor::new(&snap),
+            Some(ap),
+            Some(&make_marker(Some(decl.clone()))),
+        )
+        .unwrap();
+    assert!(bootstrap::is_replica(&declared_db).unwrap());
+    assert_eq!(bootstrap::inspect_source(&declared_db, 1).unwrap(), decl);
+    assert!(matches!(
+        bootstrap::inspect_source(&declared_db, 2),
+        Err(Refusal::Fenced(_))
+    ));
+
+    // Case B: marker carries declaration=None (non-bootstrap replica snapshot install).
+    let plain_db = dir.path().join("crashed_plain.db");
+    open_storage(&plain_db)
+        .install_snapshot(Cursor::new(&snap), Some(ap), Some(&make_marker(None)))
+        .unwrap();
+    assert!(bootstrap::is_replica(&plain_db).unwrap());
+    assert!(matches!(
+        bootstrap::inspect_source(&plain_db, 1),
+        Err(Refusal::Fenced(_))
+    ));
+}
+
+/// R2 Blocker #3 (`RAFT-V7-S2A`, `AC-T1.12.4`): a forwarded `MsgPropose` carrying a causally-jumped
+/// write (`W@s0+40`) arriving at a newly elected leader before its term-N no-op applies is deferred
+/// until `pitr_ready()`, then sealed by a pre-jump `PitrClose(s0+39)` before `W` appends so
+/// `resolve_pitr_cut(s0+37)` returns `PitrCut::Exact { up_to_index < w_index }`.
+#[test]
+fn s2a_r2_post_election_step_forward_seals_pre_jump_pitr_cut() {
+    use amphora::database::{AnswerMax, Database};
+    use amphora::replication::{PitrCut, resolve_pitr_cut};
+    use amphora_api::replication::ReplicaConfig;
+    use hyper_raft::proto::{Message, MessageType};
+    use hyper_raft::wire::Record;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    let until = || Instant::now() + Duration::from_secs(30);
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let dir = tempfile::tempdir().unwrap();
+    let mut dbs = Vec::new();
+    for node_id in 1..=3u64 {
+        dbs.push(
+            Database::open_replicated(
+                &dir.path().join(format!("c-{node_id}.db")),
+                &dir.path().join(format!("c-{node_id}.log")),
+                ReplicaConfig {
+                    node_id,
+                    voters: vec![1, 2, 3],
+                    learners: Vec::new(),
+                    bootstrap: None,
+                },
+                until(),
+            )
+            .unwrap(),
+        );
+    }
+    let handles: Vec<_> = dbs.iter().map(|d| d.replica().unwrap()).collect();
+    let isolate_node = Arc::new(AtomicU64::new(0));
+    let pause_from = Arc::new(AtomicU64::new(0));
+    let capture_propose_from = Arc::new(AtomicU64::new(0));
+    let captured_propose = Arc::new(std::sync::Mutex::new(None::<(u64, Vec<u8>)>));
+    let stop = Arc::new(AtomicBool::new(false));
+    let relay = {
+        let handles = handles.clone();
+        let isolate_node = Arc::clone(&isolate_node);
+        let pause_from = Arc::clone(&pause_from);
+        let capture_propose_from = Arc::clone(&capture_propose_from);
+        let captured_propose = Arc::clone(&captured_propose);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut held: Vec<(u64, u64, Vec<u8>)> = Vec::new();
+            while !stop.load(Ordering::Acquire) {
+                let mut moved = false;
+                let isolated = isolate_node.load(Ordering::Acquire);
+                let paused = pause_from.load(Ordering::Acquire);
+                let cap_from = capture_propose_from.load(Ordering::Acquire);
+                if paused == 0 && !held.is_empty() {
+                    for (from, to, payload) in std::mem::take(&mut held) {
+                        if from != isolated && to != isolated {
+                            let _ = handles[usize::try_from(to - 1).unwrap()].receive(
+                                from,
+                                payload,
+                                until(),
+                            );
+                            moved = true;
+                        }
+                    }
+                }
+                for (idx, h) in handles.iter().enumerate() {
+                    let from = u64::try_from(idx + 1).unwrap();
+                    if from == isolated {
+                        let _ = h.drain(64);
+                        continue;
+                    }
+                    if let Ok(msgs) = h.drain(64) {
+                        for msg in msgs {
+                            moved = true;
+                            if cap_from == from
+                                && let Ok(decoded) = Message::decode(&msg.bytes)
+                                && decoded.msg_type == MessageType::MsgPropose
+                            {
+                                *captured_propose.lock().unwrap() = Some((from, msg.bytes));
+                                continue;
+                            }
+                            if msg.to == isolated {
+                                continue;
+                            }
+                            if from == paused {
+                                held.push((from, msg.to, msg.bytes));
+                                continue;
+                            }
+                            let _ = handles[usize::try_from(msg.to - 1).unwrap()].receive(
+                                from,
+                                msg.bytes,
+                                until(),
+                            );
+                        }
+                    }
+                }
+                if !moved {
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+            }
+        })
+    };
+
+    let leader_id = handles[0].wait_leader(0, until()).unwrap().leader;
+    let leader = usize::try_from(leader_id - 1).unwrap();
+    let follower = (leader + 1) % 3;
+    let follower_id = u64::try_from(follower + 1).unwrap();
+
+    dbs[leader]
+        .call(until(), AnswerMax::fixed(), |c| {
+            c.execute_batch("CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT)")?;
+            Ok(())
+        })
+        .unwrap();
+    let s0 = now_sec;
+    let _c0 = handles[leader].close_pitr_second(s0, until()).unwrap();
+    let s0_applied = handles[leader].status().unwrap().applied;
+    let deadline = until();
+    while !handles
+        .iter()
+        .all(|h| h.status().is_ok_and(|s| s.applied >= s0_applied))
+    {
+        assert!(Instant::now() < deadline, "followers failed to apply s0");
+        std::thread::park_timeout(Duration::from_millis(5));
+    }
+
+    let jump_sec = s0 + 40;
+    capture_propose_from.store(follower_id, Ordering::Release);
+    let db_f = dbs[follower].clone();
+    let f_thread = std::thread::spawn(move || {
+        db_f.call(until(), AnswerMax::fixed(), |c| {
+            c.execute_batch("INSERT INTO items VALUES (1, 'decision-at-s0+40')")?;
+            Ok(())
+        })
+    });
+    let (propose_from, raw_propose) = loop {
+        if let Some(cap) = captured_propose.lock().unwrap().take() {
+            break cap;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "follower did not emit MsgPropose"
+        );
+        std::thread::park_timeout(Duration::from_millis(2));
+    };
+    capture_propose_from.store(0, Ordering::Release);
+
+    let old_leader_id = u64::try_from(leader + 1).unwrap();
+    let old_term = handles[leader].status().unwrap().term;
+    isolate_node.store(old_leader_id, Ordering::Release);
+
+    let (nl_idx, nl_status) = loop {
+        if let Some(found) = handles.iter().enumerate().find_map(|(idx, h)| {
+            if idx == leader {
+                return None;
+            }
+            let s = h.status().ok()?;
+            if s.term > old_term && s.leader == s.node_id {
+                Some((idx, s))
+            } else {
+                None
+            }
+        }) {
+            pause_from.store(found.1.node_id, Ordering::Release);
+            break found;
+        }
+        assert!(Instant::now() < deadline, "survivor did not win election");
+        std::thread::park_timeout(Duration::from_millis(2));
+    };
+    let nl_id = nl_status.node_id;
+    let sender_id = if propose_from == nl_id {
+        (1..=3u64)
+            .find(|&id| id != old_leader_id && id != nl_id)
+            .unwrap()
+    } else {
+        propose_from
+    };
+    let mut msg = Message::decode(&raw_propose).unwrap();
+    msg.from = sender_id;
+    msg.to = nl_id;
+    msg.term = nl_status.term;
+    for entry in &mut msg.entries {
+        if entry.context.len() >= 8 {
+            entry.context[..8].copy_from_slice(&sender_id.to_le_bytes());
+        }
+        const TIME_MAGIC: &[u8] = b"amphora.time.v1\0";
+        if entry.data.starts_with(TIME_MAGIC) && entry.data.len() >= TIME_MAGIC.len() + 8 {
+            let stamp_micros = jump_sec * 1_000_000;
+            entry.data[TIME_MAGIC.len()..TIME_MAGIC.len() + 8]
+                .copy_from_slice(&stamp_micros.to_le_bytes());
+        }
+    }
+    let mut forwarded_bytes = Vec::new();
+    msg.encode(&mut forwarded_bytes);
+    handles[nl_idx]
+        .receive(sender_id, forwarded_bytes, until())
+        .unwrap();
+    pause_from.store(0, Ordering::Release);
+
+    while dbs[nl_idx]
+        .query(until(), AnswerMax::fixed(), |c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM items", [], |r| {
+                r.get::<_, i64>(0usize)
+            })?)
+        })
+        .unwrap_or(0)
+        != 1
+    {
+        assert!(
+            Instant::now() < deadline,
+            "forwarded write W@s0+40 did not apply"
+        );
+        std::thread::park_timeout(Duration::from_millis(5));
+    }
+    let w_index = handles[nl_idx].status().unwrap().applied;
+    let _ = handles[nl_idx].close_pitr_second(s0 + 39, until());
+    let history = handles[nl_idx].pitr_history().unwrap();
+    let cut_37 = resolve_pitr_cut(&history, s0 + 37);
+
+    stop.store(true, Ordering::Release);
+    let _ = f_thread.join();
+    relay.join().unwrap();
+
+    assert!(
+        matches!(cut_37, PitrCut::Exact { up_to_index, .. } if up_to_index < w_index),
+        "expected Exact cut excluding W@s0+40 (w_index={w_index}), got {cut_37:?}; history={history:?}"
+    );
 }

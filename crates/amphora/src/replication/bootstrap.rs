@@ -52,6 +52,37 @@ fn versioned_dir(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn is_replica_db(db: &Db) -> Result<bool, Refusal> {
+    if let Some(storage) = db.versioned_storage()
+        && super::load_replica_marker_file(&storage)?.is_some()
+    {
+        return Ok(true);
+    }
+    let mut marked = false;
+    db.query(
+        "SELECT 1 FROM sqlite_schema WHERE name IN ('__amphora_replica', '__amphora_baseline') LIMIT 1",
+        [],
+        |_| {
+            marked = true;
+            Ok(false)
+        },
+    )
+    .map_err(unavailable)?;
+    Ok(marked)
+}
+
+/// Zero-mutation read-only check used by `Database::owner` before taking a lease file so refusing
+/// a standalone `Versioned` database leaves its parent directory byte-unchanged.
+pub(crate) fn is_replica_unleased(path: &Path) -> Result<bool, Refusal> {
+    let has_path = path.try_exists().map_err(unavailable)?;
+    let has_dir = versioned_dir(path).try_exists().map_err(unavailable)?;
+    if !has_path && !has_dir {
+        return Ok(false);
+    }
+    let db = Db::open_versioned_readonly(path).map_err(unavailable)?;
+    is_replica_db(&db)
+}
+
 /// Inspect ownership before a startup importer opens the local writer. A pending baseline also
 /// counts: a crash can occur after retaining the source but before the replica table is created.
 /// Callers must still let the local open recheck under its own lease before writing.
@@ -69,17 +100,7 @@ pub fn is_replica(path: &Path) -> Result<bool, Refusal> {
     );
     let mut db = Db::open_versioned_readonly(path).map_err(unavailable)?;
     db.hold_owner(owner);
-    let mut marked = false;
-    db.query(
-        "SELECT 1 FROM sqlite_schema WHERE name IN ('__amphora_replica', '__amphora_baseline') LIMIT 1",
-        [],
-        |_| {
-            marked = true;
-            Ok(false)
-        },
-    )
-    .map_err(unavailable)?;
-    Ok(marked)
+    is_replica_db(&db)
 }
 
 /// Inspect the explicitly chosen source under the product lease. Persist the returned declaration
@@ -121,6 +142,22 @@ pub fn inspect_source(path: &Path, source_node: u64) -> Result<Bootstrap, Refusa
             return Err(conflict("inspection requested a different source node"));
         }
         return Ok(declaration);
+    }
+    if let Some(storage) = db.versioned_storage()
+        && let Some(marker) = super::load_replica_marker_file(&storage)?
+    {
+        return match marker.declaration {
+            Some(declaration) => {
+                if declaration.source_node != source_node {
+                    Err(conflict("inspection requested a different source node"))
+                } else {
+                    Ok(declaration)
+                }
+            }
+            None => Err(conflict(
+                "an existing replica cannot be declared as a new source",
+            )),
+        };
     }
     let mut replica = false;
     db.query(

@@ -823,6 +823,10 @@ pub struct Machine {
     /// Durable replicated PITR state and committed `PitrClose` history (`§1.5`).
     pitr_state: closed::PitrState,
     pitr_history: Vec<PitrClose>,
+    /// Raft term of `pitr_state.last_data_index` and highest applied data index from any strictly
+    /// earlier term, so post-election crash-gap disambiguation checks only entries from `< term`.
+    last_data_term: u64,
+    prev_term_data_index: u64,
     #[cfg(test)]
     lifted: u64,
     /// The group's class as its log recorded it last, and the class this owner stated.
@@ -984,24 +988,33 @@ fn encode_replica_marker_file(
     .map_err(unavailable)
 }
 
-fn read_replica_marker_file(storage: &VersionedStorage) -> Option<RecoveredReplicaMarker> {
-    let bytes = storage
+fn load_replica_marker_file(
+    storage: &VersionedStorage,
+) -> Result<Option<RecoveredReplicaMarker>, Refusal> {
+    let Some(bytes) = storage
         .active_disk()
         .read_file("__amphora_replica")
-        .ok()??;
-    let (file, rest): (ReplicaMarkerFile, &[u8]) = postcard::take_from_bytes(&bytes).ok()?;
-    let conf = ConfState::decode(&file.configuration).ok()?;
+        .map_err(unavailable)?
+    else {
+        return Ok(None);
+    };
+    let (file, rest): (ReplicaMarkerFile, &[u8]) = postcard::take_from_bytes(&bytes)
+        .map_err(|_| Refusal::Fenced("durable replica marker is corrupt".into()))?;
+    let conf = ConfState::decode(&file.configuration)
+        .map_err(|_| Refusal::Fenced("durable replica marker configuration is corrupt".into()))?;
     let (declaration, baseline_complete) = if rest.is_empty() {
         (None, true)
     } else {
-        let (ext, trailing): (ReplicaMarkerBaseline, &[u8]) =
-            postcard::take_from_bytes(rest).ok()?;
+        let (ext, trailing): (ReplicaMarkerBaseline, &[u8]) = postcard::take_from_bytes(rest)
+            .map_err(|_| Refusal::Fenced("durable replica marker baseline is corrupt".into()))?;
         if !trailing.is_empty() {
-            return None;
+            return Err(Refusal::Fenced(
+                "durable replica marker has trailing bytes".into(),
+            ));
         }
         (ext.declaration, ext.baseline_complete)
     };
-    Some(RecoveredReplicaMarker {
+    Ok(Some(RecoveredReplicaMarker {
         point: Point {
             index: file.applied_index,
             term: file.applied_term,
@@ -1010,7 +1023,55 @@ fn read_replica_marker_file(storage: &VersionedStorage) -> Option<RecoveredRepli
         closed_micros: file.closed_micros,
         declaration,
         baseline_complete,
-    })
+    }))
+}
+
+fn validate_staged_system_tables(db: &Db, has_baseline: bool) -> anyhow::Result<()> {
+    let mut has_replica = false;
+    let mut has_baseline_table = false;
+    let mut has_restore = false;
+    db.query(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('__amphora_replica', '__amphora_baseline', '__amphora_restore')",
+        [],
+        |row| {
+            match row.get::<String>(0)?.as_str() {
+                "__amphora_replica" => has_replica = true,
+                "__amphora_baseline" => has_baseline_table = true,
+                "__amphora_restore" => has_restore = true,
+                _ => {}
+            }
+            Ok(true)
+        },
+    )?;
+    if has_replica {
+        db.query(
+            "SELECT id, applied, term, configuration FROM __amphora_replica LIMIT 1",
+            [],
+            |_| Ok(false),
+        )?;
+    }
+    if has_baseline && has_baseline_table {
+        db.query(
+            "SELECT id, source, identity, complete, received, total, image FROM __amphora_baseline LIMIT 1",
+            [],
+            |_| Ok(false),
+        )?;
+    }
+    if has_restore {
+        let mut incomplete = false;
+        db.query(
+            "SELECT 1 FROM __amphora_restore WHERE done = 0 LIMIT 1",
+            [],
+            |_| {
+                incomplete = true;
+                Ok(false)
+            },
+        )?;
+        if incomplete {
+            anyhow::bail!("snapshot contains an incomplete pinned restore");
+        }
+    }
+    Ok(())
 }
 
 struct CountingWriter(u64);
@@ -1210,7 +1271,7 @@ impl Machine {
                 ));
             }
         }
-        let file_marker = read_replica_marker_file(&storage);
+        let file_marker = load_replica_marker_file(&storage)?;
         let recovered_baseline = file_marker
             .as_ref()
             .map(|marker| (marker.declaration.clone(), marker.baseline_complete));
@@ -1364,6 +1425,12 @@ impl Machine {
             time,
             pitr_state,
             pitr_history,
+            last_data_term: if pitr_state.last_data_index > 0 {
+                point.term
+            } else {
+                0
+            },
+            prev_term_data_index: 0,
             #[cfg(test)]
             lifted: 0,
             class: recorded,
@@ -1501,10 +1568,16 @@ impl Machine {
         self.pitr_state.observed_causal_sec
     }
 
-    /// Highest Raft index of any applied user/data delta (excluding empty entries and `PitrClose`).
+    /// Highest Raft index of any applied user/data delta from a term strictly earlier than `term`
+    /// (excluding empty entries and `PitrClose`), so a newly elected leader's own term-`term`
+    /// writes applied in the same batch as its no-op never trigger a spurious crash gap.
     #[must_use]
-    pub(crate) fn last_data_index(&self) -> u64 {
-        self.pitr_state.last_data_index
+    pub(crate) fn last_data_index_before_term(&self, term: u64) -> u64 {
+        if self.last_data_term < term {
+            self.pitr_state.last_data_index
+        } else {
+            self.prev_term_data_index
+        }
     }
 
     /// Whether a logical snapshot of this database fits within the machine's snapshot budget.
@@ -2347,6 +2420,7 @@ impl StateMachine for Machine {
             }
         }
 
+        let before_last_data_index = self.pitr_state.last_data_index;
         let mut next_pitr = self.pitr_state;
         let mut pitr_dirty = false;
         if applied_data {
@@ -2373,6 +2447,10 @@ impl StateMachine for Machine {
             Ok(())
         })?;
         self.pitr_state = next_pitr;
+        if applied_data && at.term > self.last_data_term {
+            self.prev_term_data_index = before_last_data_index;
+            self.last_data_term = at.term;
+        }
         self.record_lifted(next);
         if !data.is_empty() {
             answers.push(Applied {
@@ -2521,31 +2599,6 @@ impl StateMachine for Machine {
             ));
         }
 
-        // Validate candidate snapshot's real inner catalog (`unproven_floor`, `class`) inside a
-        // bounded purely in-memory staging instance BEFORE touching `self.storage` or swapping
-        // `CURRENT` on disk (Blueprint V7 §0 D1: fail closed before mutating any state).
-        {
-            let stage_budget = image_room().map_err(failed)?;
-            let mut stage_db = Db::open_versioned_memory(stage_budget).map_err(failed)?;
-            let stage_storage = stage_db
-                .versioned_storage()
-                .ok_or_else(|| failed("snapshot staging requires versioned storage"))?;
-            stage_storage
-                .install_snapshot(Cursor::new(storage_stream), None, None)
-                .map_err(failed)?;
-            stage_db.clear_statement_cache().map_err(failed)?;
-            unproven_floor(&stage_db).map_err(failed)?;
-            let staged_class = class::recorded(&stage_db).map_err(failed)?;
-            if let (Some(stated), Some(record)) = (&self.stated, &staged_class)
-                && !class::compatible(stated, record)
-            {
-                tracing::error!(target: "amphora.replication", event = "class_refused", stated = ?stated, recorded = ?record);
-                return Err(Fatal(
-                    "the group's log states another replicated class than this member's",
-                ));
-            }
-        }
-
         let marker_bytes = encode_replica_marker_file(
             at,
             configuration,
@@ -2562,18 +2615,92 @@ impl StateMachine for Machine {
             mvcc_ts: 0,
             gen_id: next_gen_hint,
         };
-        let (new_gen_id, _) = self
-            .storage
-            .install_snapshot(
-                Cursor::new(storage_stream),
-                Some(install_rp),
-                Some(&marker_bytes),
-            )
-            .map_err(failed)?;
+
+        struct ValidatedSnapshot {
+            class: Option<api::replication::Durability>,
+            bound: Option<usize>,
+            time: Option<u64>,
+            pitr_state: closed::PitrState,
+            pitr_history: Vec<PitrClose>,
+        }
+        let mut validated: Option<ValidatedSnapshot> = None;
+        let mut validation_fatal: Option<Fatal> = None;
+        let stated = self.stated.clone();
+        let has_baseline = self.baseline.declaration().is_some();
+
+        // Stream directly into disk-backed `gen-<N+1>/` (`1x` write amplification, `O(page_size)`
+        // RAM) and validate ALL replicated catalogs/metadata strictly BEFORE swapping `CURRENT`
+        // (Blueprint V7 §0 D1 & §1.3). On any validation error, `StagedDirGuard` removes
+        // `gen-<N+1>/` and advances `attempted_gen`, leaving the live replica untouched.
+        let install_res = self.storage.install_snapshot_validated(
+            Cursor::new(storage_stream),
+            Some(install_rp),
+            Some(&marker_bytes),
+            |staged_storage| {
+                let staged_db = Db::open_versioned_staged(Arc::clone(staged_storage))
+                    .map_err(|e| amphora_engine::LimboError::Corrupt(e.to_string()))?;
+                let checked = (|| -> Result<ValidatedSnapshot, Fatal> {
+                    unproven_floor(&staged_db).map_err(failed)?;
+                    let staged_class = class::recorded(&staged_db).map_err(failed)?;
+                    if let (Some(stated), Some(record)) = (&stated, &staged_class)
+                        && !class::compatible(stated, record)
+                    {
+                        tracing::error!(
+                            target: "amphora.replication",
+                            event = "class_refused",
+                            stated = ?stated,
+                            recorded = ?record
+                        );
+                        return Err(Fatal(
+                            "the group's log states another replicated class than this member's",
+                        ));
+                    }
+                    let staged_bound = members::recorded(&staged_db).map_err(failed)?;
+                    let staged_time = closed::recorded(&staged_db).map_err(failed)?;
+                    let staged_pitr_state = closed::pitr_load_state(&staged_db).map_err(failed)?;
+                    let staged_pitr_history =
+                        closed::pitr_load_history(&staged_db).map_err(failed)?;
+                    for mark in &staged_pitr_history {
+                        if let Some(unknown_from) = mark.unknown_from
+                            && unknown_from > mark.closed_sec
+                        {
+                            return Err(failed(
+                                "snapshot __amphora_pitr entry has unknown_from > closed_sec",
+                            ));
+                        }
+                    }
+                    validate_staged_system_tables(&staged_db, has_baseline).map_err(failed)?;
+                    staged_db.warm_schema_tree_orders(false).map_err(failed)?;
+                    Ok(ValidatedSnapshot {
+                        class: staged_class,
+                        bound: staged_bound,
+                        time: staged_time,
+                        pitr_state: staged_pitr_state,
+                        pitr_history: staged_pitr_history,
+                    })
+                })();
+                drop(staged_db);
+                match checked {
+                    Ok(snapshot) => {
+                        validated = Some(snapshot);
+                        Ok(())
+                    }
+                    Err(fatal) => {
+                        validation_fatal = Some(fatal);
+                        Err(amphora_engine::LimboError::Constraint(
+                            "snapshot catalog validation failed".into(),
+                        ))
+                    }
+                }
+            },
+        );
+        let (new_gen_id, _) = match install_res {
+            Ok(installed) => installed,
+            Err(err) => return Err(validation_fatal.unwrap_or_else(|| failed(err))),
+        };
+        let validated = validated.ok_or_else(|| failed("snapshot validation returned no state"))?;
         self.db.clear_statement_cache().map_err(failed)?;
 
-        // Defense-in-depth post-install validation against restored catalog/tables.
-        unproven_floor(&self.db).map_err(failed)?;
         self.db
             .transaction(|db| {
                 db.exec(META)?;
@@ -2600,14 +2727,20 @@ impl StateMachine for Machine {
         self.configuration = configuration.clone();
         self.configuration_at = at.index;
         self.baseline.completed();
-        self.class = class::recorded(&self.db).map_err(failed)?;
-        self.bound = members::recorded(&self.db).map_err(failed)?;
+        self.class = validated.class;
+        self.bound = validated.bound;
         if let Some(bound) = self.bound {
             self.members.fetch_max(bound, Ordering::AcqRel);
         }
-        self.time = closed::recorded(&self.db).map_err(failed)?;
-        self.pitr_state = closed::pitr_load_state(&self.db).map_err(failed)?;
-        self.pitr_history = closed::pitr_load_history(&self.db).map_err(failed)?;
+        self.time = validated.time;
+        self.pitr_state = validated.pitr_state;
+        self.pitr_history = validated.pitr_history;
+        self.last_data_term = if self.pitr_state.last_data_index > 0 {
+            at.term
+        } else {
+            0
+        };
+        self.prev_term_data_index = 0;
         self.hold_to_class()?;
         self.publish_read_point(self.storage.latest_sealed());
         #[cfg(test)]
@@ -2834,21 +2967,22 @@ mod envelope_tests {
     #[test]
     fn envelope_a_command_at_its_widest_fits_its_bound_exactly() {
         let key = vec![0xAAu8; 8];
-        let mut header_delta = HeaderDelta::default();
-        header_delta.mask = u16::MAX;
-        header_delta.values = amphora_engine::storage::versioned::txn_arena::HeaderMetadata {
-            schema_cookie: u32::MAX,
-            user_version: -1,
-            application_id: -1,
-            pg_next_oid: u32::MAX,
-            database_format: u32::MAX,
-            default_page_cache_size: -1,
-            largest_root_page_number: u32::MAX,
-            text_encoding: u32::MAX,
-            incremental_vacuum: u32::MAX,
-            version_valid_for: u32::MAX,
-            free_page_count: u32::MAX,
-            page_size: u32::MAX,
+        let header_delta = HeaderDelta {
+            mask: u16::MAX,
+            values: amphora_engine::storage::versioned::txn_arena::HeaderMetadata {
+                schema_cookie: u32::MAX,
+                user_version: -1,
+                application_id: -1,
+                pg_next_oid: u32::MAX,
+                database_format: u32::MAX,
+                default_page_cache_size: -1,
+                largest_root_page_number: u32::MAX,
+                text_encoding: u32::MAX,
+                incremental_vacuum: u32::MAX,
+                version_valid_for: u32::MAX,
+                free_page_count: u32::MAX,
+                page_size: u32::MAX,
+            },
         };
         let empty_put_overhead = postcard::to_allocvec(&WireOp::Put {
             tree: u64::MAX,

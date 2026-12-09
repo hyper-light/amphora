@@ -451,19 +451,24 @@ fn t_t1_9_r30_a_member_that_applies_its_log_again_keeps_the_vote_it_answered() {
     // Measure exact Simulated disk operation counts from post-schema flush (`before`) through
     // applying and flushing lock@2, other@3, and resolve@4 (`flushed`) so every single disk write
     // across `before..=flushed` is exhaustively crash-tested.
-    let total_ops = {
+    let (total_ops, lock_flushed_op) = {
         let probe = Arc::new(Simulated::new(1, 1).unwrap());
         let mut member = open(Arc::clone(&probe), "probe");
         assert!(land(&mut member, 1, 49, &schema)[0].result.is_ok());
         member.flush_durable().unwrap();
         let before = probe.operations();
+        let mut lock_flushed = 0u64;
         for (index, proposed, entry) in log {
             assert!(land(&mut member, index, proposed, entry)[0].result.is_ok());
             member.flush_durable().unwrap();
+            if index == 2 {
+                lock_flushed = probe.operations().saturating_sub(before);
+            }
         }
-        probe.operations().saturating_sub(before)
+        (probe.operations().saturating_sub(before), lock_flushed)
     };
     assert!(total_ops > 0);
+    assert!(lock_flushed_op > 0 && lock_flushed_op <= total_ops);
 
     let mut met: BTreeMap<(&str, u64), u64> = BTreeMap::new();
     for at in 0..=total_ops {
@@ -502,6 +507,12 @@ fn t_t1_9_r30_a_member_that_applies_its_log_again_keeps_the_vote_it_answered() {
         let state = left(&held, 50);
         let from = member.applied().index;
         assert!(from >= 1, "flushed schema@1 lost at op {at}: from={from}");
+        if at >= lock_flushed_op {
+            assert!(
+                from >= 2 && state != "nothing",
+                "flushed lock@2 lost at op {at} (lock_flushed_op={lock_flushed_op}): from={from} state={state}"
+            );
+        }
         for (index, proposed, entry) in log {
             if index > from {
                 assert!(

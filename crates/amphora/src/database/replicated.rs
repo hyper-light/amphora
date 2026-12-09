@@ -1654,6 +1654,9 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     // Explicit `ClosePitr` requests deferred until the newly elected leader commits its term no-op
     // and completes crash-gap disambiguation (`pitr_term_checked == term && applied.term == term`).
     pitr_pending_closes: VecDeque<PendingPitrClose>,
+    // Forwarded `MsgPropose` records deferred until `pitr_ready()` completes in the leader's term,
+    // bounded by each record's existing `Reservation` against the queue memory budget.
+    pitr_pending_forwards: VecDeque<(u64, u64, Message, Reservation)>,
     // Highest `closed_sec` already proposed by this leader in `pitr_proposed_term` (prevents
     // duplicate `PitrClose` proposals for the same second before the first applies).
     pitr_proposed_sec: Option<u64>,
@@ -3682,6 +3685,7 @@ fn open_on<F: BlockFile + 'static>(
         read_index_waiters: std::collections::BTreeMap::new(),
         pitr_close_waiters: std::collections::BTreeMap::new(),
         pitr_pending_closes: VecDeque::new(),
+        pitr_pending_forwards: VecDeque::new(),
         pitr_proposed_sec: None,
         pitr_proposed_term: 0,
         pitr_term_checked: 0,
@@ -4469,6 +4473,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         if self.replica.applied().index != self.published {
             self.refresh()?;
         }
+        self.keep_pitr()?;
         self.decide()?;
         self.expire()?;
         self.settle_chain();
@@ -4478,7 +4483,6 @@ impl<F: BlockFile + 'static> Actor<F> {
         self.settle_transfer();
         self.bootstrap()?;
         self.propose_class()?;
-        self.keep_pitr()?;
         self.raise_waiting();
         self.keep_member_bound();
         self.prune_detected();
@@ -6097,93 +6101,115 @@ impl<F: BlockFile + 'static> Actor<F> {
             }
             tracing::warn!(target: "amphora.replica", event = "quorum_patience_refused", error = %unmeasured, "an answer gap was not learned for the leader's quorum patience");
         }
-        // The write slot holds what would refuse its member's retry, past the sender's checks.
-        if self.replica.is_leader() && !self.slot_off() {
-            match message.msg_type {
-                hyper_raft::proto::MessageType::MsgPropose => {
-                    if let Some(entry) = message.entries.last()
-                        && let Some(identity) = entry.context.get(..CONTEXT_BYTES)
-                    {
-                        self.forwarded.insert(from, identity.to_vec());
-                    }
-                    let forward = self.slots.forward(from, self.at, (message, reservation));
-                    if let Some(unmeasured) = forward.unmeasured {
-                        tracing::warn!(target: "amphora.replication", event = "write_slot_unmeasured", error = %unmeasured, "a retry's gap was not learned for the write slot");
-                    }
-                    self.slot_ended(forward.ended);
-                    let stepped = match forward.step {
-                        Some((message, _reservation)) => self.step_forward(from, message),
-                        None => Ok(()),
-                    };
-                    self.step_ready()?;
-                    return stepped;
-                }
-                hyper_raft::proto::MessageType::MsgReadIndex => {
-                    // A follower's write prepares in a slot from its first try, so no base it
-                    // prepares on is passed before its write appends (CP-T1.8, lane V8). A barrier
-                    // for work that writes nothing asks for none (lane V11).
-                    let marked = message
-                        .entries
-                        .first()
-                        .is_some_and(|entry| reads(&entry.data));
-                    let read = if marked {
-                        // The close behind a forward this leader stepped has nothing left to do:
-                        // its forward ended its slot, and nothing here reads its answer (lane V18).
-                        let behind = message.entries.first().is_some_and(|entry| {
-                            self.forwarded
-                                .get(&from)
-                                .is_some_and(|forward| follows(forward, &entry.data))
-                        });
-                        let mut taken = self.slots.pass(from, self.at, (message, reservation));
-                        if behind {
-                            taken.step = None;
-                        }
-                        taken
-                    } else {
-                        let stated = message
-                            .entries
-                            .first()
-                            .and_then(|entry| stated_deadline(&entry.data));
-                        self.slots.ask(from);
-                        self.slots
-                            .read(from, self.at, (message, reservation), stated)
-                    };
-                    self.slot_ended(read.ended);
-                    let stepped = match read.step {
-                        Some((message, _reservation)) => {
-                            self.replica.step(message).map_err(raft_error)
-                        }
-                        None => Ok(()),
-                    };
-                    self.start_slot()?;
-                    self.step_ready()?;
-                    return stepped;
-                }
-                _ => {}
-            }
-        }
-        let mut message = message;
         if self.replica.is_leader()
             && message.msg_type == hyper_raft::proto::MessageType::MsgPropose
         {
-            let log = self.replica.core().raft.log();
-            let last = log.last_index().map_err(unavailable)?;
-            let before = Point {
-                index: last,
-                term: log.term(last).map_err(unavailable)?,
+            if !self.replica.machine().bootstrap_pending() && !self.pitr_ready() {
+                self.pitr_pending_forwards.push_back((
+                    from,
+                    self.replica.term(),
+                    message,
+                    reservation,
+                ));
+                return Ok(());
+            }
+            return self.step_leader_propose(from, message, reservation);
+        }
+        // The write slot holds what would refuse its member's retry, past the sender's checks.
+        if self.replica.is_leader()
+            && !self.slot_off()
+            && message.msg_type == hyper_raft::proto::MessageType::MsgReadIndex
+        {
+            // A follower's write prepares in a slot from its first try, so no base it
+            // prepares on is passed before its write appends (CP-T1.8, lane V8). A barrier
+            // for work that writes nothing asks for none (lane V11).
+            let marked = message
+                .entries
+                .first()
+                .is_some_and(|entry| reads(&entry.data));
+            let read = if marked {
+                // The close behind a forward this leader stepped has nothing left to do:
+                // its forward ended its slot, and nothing here reads its answer (lane V18).
+                let behind = message.entries.first().is_some_and(|entry| {
+                    self.forwarded
+                        .get(&from)
+                        .is_some_and(|forward| follows(forward, &entry.data))
+                });
+                let mut taken = self.slots.pass(from, self.at, (message, reservation));
+                if behind {
+                    taken.step = None;
+                }
+                taken
+            } else {
+                let stated = message
+                    .entries
+                    .first()
+                    .and_then(|entry| stated_deadline(&entry.data));
+                self.slots.ask(from);
+                self.slots
+                    .read(from, self.at, (message, reservation), stated)
             };
-            self.rebase_forward(&mut message, before)?;
+            self.slot_ended(read.ended);
+            let stepped = match read.step {
+                Some((message, _reservation)) => self.replica.step(message).map_err(raft_error),
+                None => Ok(()),
+            };
+            self.start_slot()?;
+            self.step_ready()?;
+            return stepped;
         }
         self.replica.step(message).map_err(raft_error)
     }
-    /// Steps a member's forwarded proposal into the leading core, and tells the slot what it
-    /// appended: each entry's verdict is decided from the entry before it, as its apply will
-    /// decide (`replication::verdict`), and a write refused as stale queues its member for a
-    /// slot. A leader never displaces an entry of its own term (Raft's Leader Append-Only
-    /// property, Ongaro and Ousterhout, USENIX ATC 2014, figure 3) and the slots die with the
-    /// term, so the refusal seen at the append is the one the commit decides; seen here, it
-    /// comes before any member can learn of it (amphora-seam-owner-2's ruling, Q2).
-    fn step_forward(&mut self, from: u64, mut message: Message) -> Result<(), Refusal> {
+    /// Processes a leader's forwarded `MsgPropose` (either through the write slot or directly when
+    /// `slot_off`), strictly after `pitr_ready()` has completed in the current term.
+    fn step_leader_propose(
+        &mut self,
+        from: u64,
+        mut message: Message,
+        reservation: Reservation,
+    ) -> Result<(), Refusal> {
+        if !self.slot_off() {
+            if let Some(entry) = message.entries.last()
+                && let Some(identity) = entry.context.get(..CONTEXT_BYTES)
+            {
+                self.forwarded.insert(from, identity.to_vec());
+            }
+            let forward = self.slots.forward(from, self.at, (message, reservation));
+            if let Some(unmeasured) = forward.unmeasured {
+                tracing::warn!(target: "amphora.replication", event = "write_slot_unmeasured", error = %unmeasured, "a retry's gap was not learned for the write slot");
+            }
+            self.slot_ended(forward.ended);
+            let stepped = match forward.step {
+                Some((message, _reservation)) => self.step_forward(from, message),
+                None => Ok(()),
+            };
+            self.step_ready()?;
+            return stepped;
+        }
+        if !self.ensure_forward_pitr_pre_jump(from, &message)? {
+            return Ok(());
+        }
+        let log = self.replica.core().raft.log();
+        let last = log.last_index().map_err(unavailable)?;
+        let before = Point {
+            index: last,
+            term: log.term(last).map_err(unavailable)?,
+        };
+        self.rebase_forward(&mut message, before)?;
+        self.replica.step(message).map_err(raft_error)
+    }
+    /// Ensures any causal/clock jump carried by a forwarded `MsgPropose` is sealed by a preceding
+    /// pre-jump `PitrClose` before the forwarded entries append. Returns `Ok(false)` if the
+    /// pre-jump could not be proposed transiently so the caller drops the forward instead of
+    /// appending unsealed post-jump entries.
+    fn ensure_forward_pitr_pre_jump(
+        &mut self,
+        from: u64,
+        message: &Message,
+    ) -> Result<bool, Refusal> {
+        if !self.replica.machine().bootstrap_pending() && !self.pitr_ready() {
+            return Ok(false);
+        }
         let mut max_stamp_sec: u64 = self.control.observed.load(Ordering::Acquire) / 1_000_000;
         for entry in &message.entries {
             if let Ok((Some(stamp), _)) = crate::replication::closed::open(&entry.data) {
@@ -6203,9 +6229,22 @@ impl<F: BlockFile + 'static> Actor<F> {
                         ?refusal,
                         "dropping forwarded proposal because pre-jump PitrClose could not be proposed"
                     );
-                    return Ok(());
+                    return Ok(false);
                 }
             }
+        }
+        Ok(true)
+    }
+    /// Steps a member's forwarded proposal into the leading core, and tells the slot what it
+    /// appended: each entry's verdict is decided from the entry before it, as its apply will
+    /// decide (`replication::verdict`), and a write refused as stale queues its member for a
+    /// slot. A leader never displaces an entry of its own term (Raft's Leader Append-Only
+    /// property, Ongaro and Ousterhout, USENIX ATC 2014, figure 3) and the slots die with the
+    /// term, so the refusal seen at the append is the one the commit decides; seen here, it
+    /// comes before any member can learn of it (amphora-seam-owner-2's ruling, Q2).
+    fn step_forward(&mut self, from: u64, mut message: Message) -> Result<(), Refusal> {
+        if !self.ensure_forward_pitr_pre_jump(from, &message)? {
+            return Ok(());
         }
         let log = self.replica.core().raft.log();
         let last = log.last_index().map_err(unavailable)?;
@@ -6815,6 +6854,12 @@ impl<F: BlockFile + 'static> Actor<F> {
         self.pitr_proposed_term = self.replica.term();
         Ok(Some((context, close)))
     }
+    /// Whether this leader has committed and applied in its own term and completed post-election
+    /// crash-gap disambiguation for the current term (`§1.5`).
+    fn pitr_ready(&self) -> bool {
+        self.pitr_term_checked == self.replica.term()
+            && self.replica.applied().term == self.replica.term()
+    }
     /// Emits a pre-jump `PitrClose { up_to_index: commit_index, closed_sec: target_sec - 1,
     /// unknown_from: None }` BEFORE advancing causal/wall floor past `prev_closed_sec + 1` or
     /// proposing a causally-dependent entry ahead of the local wall clock (§1.5 invariant #3).
@@ -6822,8 +6867,6 @@ impl<F: BlockFile + 'static> Actor<F> {
         if !self.replica.is_leader()
             || self.replica.machine().bootstrap_pending()
             || target_sec == 0
-            || self.pitr_term_checked != self.replica.term()
-            || self.replica.applied().term != self.replica.term()
         {
             return Ok(false);
         }
@@ -6836,6 +6879,11 @@ impl<F: BlockFile + 'static> Actor<F> {
         if !need_close {
             return Ok(false);
         }
+        if !self.pitr_ready() {
+            return Err(unavailable(
+                "leader must apply its term entry before sealing a PITR jump",
+            ));
+        }
         let proposed = self.propose_pitr_close(close_target, None)?;
         if proposed.is_some() {
             self.chain = None;
@@ -6845,17 +6893,20 @@ impl<F: BlockFile + 'static> Actor<F> {
     }
     /// Leader PITR maintenance (§1.5):
     /// 1. Post-election crash-gap disambiguation: once a newly elected leader has committed and
-    ///    applied in its own term and observes unclosed data (`last_data_index > pitr_closed_index`),
-    ///    emits `PitrClose { up_to_index: commit_index, closed_sec, unknown_from: Some(...) }`
+    ///    applied in its own term and observes unclosed data from `< term`
+    ///    (`last_data_index_before_term(term) > pitr_closed_index`), emits
+    ///    `PitrClose { up_to_index: commit_index, closed_sec, unknown_from: Some(...) }`
     ///    (handling both `pitr_closed_sec == Some(prev)` -> `prev + 1` and first-leader crash
     ///    `pitr_closed_sec == None` -> `0`).
-    /// 2. Drains explicit `ClosePitr` requests deferred until step 1 completes.
+    /// 2. Drains explicit `ClosePitr` requests and forwarded `MsgPropose` records deferred until
+    ///    step 1 completes.
     /// 3. Pre-jump closure when `control.observed` jumps past the previous closed second or wall
     ///    clock (strictly gated on step 1 completion).
     fn keep_pitr(&mut self) -> Result<(), Refusal> {
         if !self.replica.is_leader() || self.replica.machine().bootstrap_pending() {
             if !self.replica.is_leader() {
                 self.pitr_proposed_sec = None;
+                self.pitr_pending_forwards.clear();
             }
             return Ok(());
         }
@@ -6874,7 +6925,8 @@ impl<F: BlockFile + 'static> Actor<F> {
                     .observed
                     .fetch_max(persisted_causal, Ordering::AcqRel);
             }
-            if self.replica.machine().last_data_index() > self.replica.machine().pitr_closed_index()
+            if self.replica.machine().last_data_index_before_term(term)
+                > self.replica.machine().pitr_closed_index()
             {
                 let unknown_from = self
                     .replica
@@ -6897,6 +6949,36 @@ impl<F: BlockFile + 'static> Actor<F> {
         }
         while let Some(pending) = self.pitr_pending_closes.pop_front() {
             self.handle_close_pitr(pending)?;
+        }
+        let mut drained_forwards = false;
+        while let Some((from, msg_term, message, reservation)) =
+            self.pitr_pending_forwards.pop_front()
+        {
+            if !self.replica.is_leader() || !self.pitr_ready() {
+                self.pitr_pending_forwards.clear();
+                break;
+            }
+            if msg_term != term {
+                continue;
+            }
+            match self.step_leader_propose(from, message, reservation) {
+                Ok(()) => {
+                    drained_forwards = true;
+                }
+                Err(fenced @ Refusal::Fenced(_)) => return Err(fenced),
+                Err(refusal) => {
+                    tracing::warn!(
+                        target: "amphora.replication",
+                        event = "pitr_deferred_forward_refused",
+                        from,
+                        ?refusal,
+                        "a forwarded proposal deferred behind leader PITR readiness was refused"
+                    );
+                }
+            }
+        }
+        if drained_forwards {
+            self.driving = true;
         }
         if !self.sessions.out {
             let obs_sec = self.control.observed.load(Ordering::Acquire) / 1_000_000;
@@ -7641,7 +7723,7 @@ impl<F: BlockFile + 'static> Actor<F> {
     }
     /// Proposes `stamped`, an entry `closed::stamp` made, alone, after the log's last entry.
     fn propose_stamped(&mut self, context: &[u8], stamped: Vec<u8>) -> Result<(), Refusal> {
-        let entry = self.stamped(context.len(), stamped, None)?;
+        let entry = self.stamped(context.len(), stamped, None, None)?;
         self.propose_entries(vec![(context.to_vec(), entry)])
     }
     /// `stamped`, an entry `closed::stamp` made, ready to propose with `context_len` context bytes
@@ -7653,6 +7735,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         context_len: usize,
         mut stamped: Vec<u8>,
         after: Option<Point>,
+        fixed_now: Option<u64>,
     ) -> Result<Vec<u8>, Refusal> {
         let entry = stamped
             .len()
@@ -7664,11 +7747,17 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.entry_room(context_len)?,
         )?;
         // The receive rule (Kulkarni et al., OPODIS 2014): past every stamp a step carried in.
-        let observed = self.control.observed.load(Ordering::Acquire);
-        let now = self.wall_now()?.max(observed.saturating_add(1));
-        if self.replica.is_leader() && after.is_none() {
-            let _ = self.ensure_pitr_pre_jump(now / 1_000_000)?;
-        }
+        let now = match fixed_now {
+            Some(now) => now,
+            None => {
+                let observed = self.control.observed.load(Ordering::Acquire);
+                let now = self.wall_now()?.max(observed.saturating_add(1));
+                if self.replica.is_leader() && after.is_none() {
+                    let _ = self.ensure_pitr_pre_jump(now / 1_000_000)?;
+                }
+                now
+            }
+        };
         crate::replication::closed::restamp(now, &mut stamped)?;
         // The leader's own write appends right after its last entry, as a member's forward does
         // (`step_forward`), and prepared on its applied state, behind the forwards its log holds
@@ -7703,6 +7792,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         context_len: usize,
         mut stamped: Vec<u8>,
         after: Point,
+        fixed_now: Option<u64>,
     ) -> Result<Vec<u8>, Refusal> {
         let entry = stamped
             .len()
@@ -7713,8 +7803,13 @@ impl<F: BlockFile + 'static> Actor<F> {
             entry,
             self.entry_room(context_len)?,
         )?;
-        let observed = self.control.observed.load(Ordering::Acquire);
-        let now = self.wall_now()?.max(observed.saturating_add(1));
+        let now = match fixed_now {
+            Some(now) => now,
+            None => {
+                let observed = self.control.observed.load(Ordering::Acquire);
+                self.wall_now()?.max(observed.saturating_add(1))
+            }
+        };
         crate::replication::closed::restamp(now, &mut stamped)?;
         if let Some(write) = crate::replication::readsets::Write::decode(&stamped)
             && let Some(rebased) = write.rebased(&stamped, after)
@@ -8510,17 +8605,22 @@ impl<F: BlockFile + 'static> Actor<F> {
         let on_log = pre_pitr_last == back.at && (!laid || extends);
         let mut pitr_pre_jumped = false;
         let mut pitr_refusal: Option<Refusal> = None;
-        if !moved && self.replica.is_leader() {
+        let batch_now = if !moved && self.replica.is_leader() {
             let observed = self.control.observed.load(Ordering::Acquire);
-            if let Ok(wall_now) = self.wall_now() {
-                let now = wall_now.max(observed.saturating_add(1));
-                match self.ensure_pitr_pre_jump(now / 1_000_000) {
-                    Ok(jumped) => pitr_pre_jumped = jumped,
-                    Err(refusal @ Refusal::Fenced(_)) => return refuse(self, pending, refusal),
-                    Err(refusal) => pitr_refusal = Some(refusal),
-                }
+            let wall_now = match self.wall_now() {
+                Ok(now) => now,
+                Err(refusal) => return refuse(self, pending, refusal),
+            };
+            let now = wall_now.max(observed.saturating_add(1));
+            match self.ensure_pitr_pre_jump(now / 1_000_000) {
+                Ok(jumped) => pitr_pre_jumped = jumped,
+                Err(refusal @ Refusal::Fenced(_)) => return refuse(self, pending, refusal),
+                Err(refusal) => pitr_refusal = Some(refusal),
             }
-        }
+            Some(now)
+        } else {
+            None
+        };
         let (last, room) = match self
             .last_point()
             .and_then(|last| Ok((last, self.batch_room()?)))
@@ -8655,9 +8755,9 @@ impl<F: BlockFile + 'static> Actor<F> {
                             staged.context.len()
                         };
                         let stamped = if pitr_pre_jumped && on_log {
-                            self.stamped_shifted_empty(context_len, entry, after)
+                            self.stamped_shifted_empty(context_len, entry, after, batch_now)
                         } else {
-                            self.stamped(context_len, entry, Some(after))
+                            self.stamped(context_len, entry, Some(after), batch_now)
                         };
                         stamped.map(|entry| (entry, context_len, Point { index, term }))
                     }

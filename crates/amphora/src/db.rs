@@ -380,14 +380,13 @@ fn log_room(frames: u64, page_bytes: u64) -> Option<u64> {
         .and_then(|bytes| bytes.checked_add(LOG_HEADER_BYTES))
 }
 
-/// Copy-on-write read-only [`VersionedDisk`] backed by an optional real source directory
-/// (`None` for purely in-memory snapshot staging).
+/// Copy-on-write read-only [`VersionedDisk`] backed by a real source directory.
 ///
 /// Opens source files strictly read-only (`std::fs::File::open`) and absorbs any open-time
-/// recovery/trim or staging writes into a bounded in-memory overlay whose byte budget is shared
+/// recovery/trim writes into a bounded in-memory overlay whose byte budget is shared
 /// across the root directory and all opened subdirectories.
 struct ReadOnlyOverlayDisk {
-    dir: Option<PathBuf>,
+    dir: PathBuf,
     lanes: usize,
     budget: usize,
     held_bytes: Arc<std::sync::atomic::AtomicUsize>,
@@ -420,46 +419,32 @@ impl Drop for ReadOnlyOverlayDisk {
 impl ReadOnlyOverlayDisk {
     fn open_dir(dir: PathBuf, min_lanes: usize, budget: usize) -> amphora_engine::Result<Self> {
         Self::open_dir_with_shared(
-            Some(dir),
+            dir,
             min_lanes,
             budget,
             Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         )
     }
 
-    fn new_memory(min_lanes: usize, budget: usize) -> Self {
-        Self {
-            dir: None,
-            lanes: min_lanes.max(1),
-            budget,
-            held_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            overlay: std::sync::Mutex::new(ReadOnlyOverlayState::default()),
-        }
-    }
-
     fn open_dir_with_shared(
-        dir: Option<PathBuf>,
+        dir: PathBuf,
         min_lanes: usize,
         budget: usize,
         held_bytes: Arc<std::sync::atomic::AtomicUsize>,
     ) -> amphora_engine::Result<Self> {
         let mut lanes = min_lanes.max(1);
-        if let Some(ref root) = dir {
-            match std::fs::read_dir(root) {
-                Ok(entries) => {
-                    for entry in entries {
-                        let entry = entry.map_err(|e| Self::io_err("read_dir", e))?;
-                        if let Some(lane) =
-                            entry.file_name().to_str().and_then(Self::parse_redo_lane)
-                        {
-                            let next = lane.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-                            lanes = lanes.max(next);
-                        }
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(|e| Self::io_err("read_dir", e))?;
+                    if let Some(lane) = entry.file_name().to_str().and_then(Self::parse_redo_lane) {
+                        let next = lane.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                        lanes = lanes.max(next);
                     }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(Self::io_err("read_dir", err)),
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(Self::io_err("read_dir", err)),
         }
         Ok(Self {
             dir,
@@ -564,42 +549,38 @@ impl ReadOnlyOverlayDisk {
         name: &str,
     ) -> amphora_engine::Result<&'a mut Vec<u8>> {
         if !state.files.contains_key(name) {
-            let initial = if let Some(ref dir) = self.dir {
-                let path = dir.join(name);
-                match std::fs::metadata(&path) {
-                    Ok(meta) => {
-                        let meta_len =
-                            usize::try_from(meta.len()).map_err(|_| LimboError::OutOfMemory)?;
-                        self.account_growth(meta_len)?;
-                        match std::fs::read(&path) {
-                            Ok(bytes) => {
-                                if bytes.len() > meta_len {
-                                    if let Err(err) =
-                                        self.account_growth(bytes.len().saturating_sub(meta_len))
-                                    {
-                                        self.account_shrink(meta_len);
-                                        return Err(err);
-                                    }
-                                } else if bytes.len() < meta_len {
-                                    self.account_shrink(meta_len.saturating_sub(bytes.len()));
+            let path = self.dir.join(name);
+            let initial = match std::fs::metadata(&path) {
+                Ok(meta) => {
+                    let meta_len =
+                        usize::try_from(meta.len()).map_err(|_| LimboError::OutOfMemory)?;
+                    self.account_growth(meta_len)?;
+                    match std::fs::read(&path) {
+                        Ok(bytes) => {
+                            if bytes.len() > meta_len {
+                                if let Err(err) =
+                                    self.account_growth(bytes.len().saturating_sub(meta_len))
+                                {
+                                    self.account_shrink(meta_len);
+                                    return Err(err);
                                 }
-                                bytes
+                            } else if bytes.len() < meta_len {
+                                self.account_shrink(meta_len.saturating_sub(bytes.len()));
                             }
-                            Err(err) => {
-                                self.account_shrink(meta_len);
-                                if err.kind() == std::io::ErrorKind::NotFound {
-                                    Vec::new()
-                                } else {
-                                    return Err(Self::io_err("read", err));
-                                }
+                            bytes
+                        }
+                        Err(err) => {
+                            self.account_shrink(meta_len);
+                            if err.kind() == std::io::ErrorKind::NotFound {
+                                Vec::new()
+                            } else {
+                                return Err(Self::io_err("read", err));
                             }
                         }
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                    Err(err) => return Err(Self::io_err("metadata", err)),
                 }
-            } else {
-                Vec::new()
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(err) => return Err(Self::io_err("metadata", err)),
             };
             state.files.insert(name.to_owned(), Some(initial));
         }
@@ -643,10 +624,7 @@ impl VersionedDisk for ReadOnlyOverlayDisk {
                 return Ok(n);
             }
         }
-        let Some(ref dir) = self.dir else {
-            return Ok(0);
-        };
-        let mut handle = match std::fs::File::open(dir.join(&name)) {
+        let mut handle = match std::fs::File::open(self.dir.join(&name)) {
             Ok(f) => f,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(err) => return Err(Self::io_err("open", err)),
@@ -717,10 +695,7 @@ impl VersionedDisk for ReadOnlyOverlayDisk {
                 };
             }
         }
-        let Some(ref dir) = self.dir else {
-            return Ok(0);
-        };
-        match std::fs::metadata(dir.join(&name)) {
+        match std::fs::metadata(self.dir.join(&name)) {
             Ok(meta) => Ok(meta.len()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
             Err(err) => Err(Self::io_err("metadata", err)),
@@ -793,8 +768,8 @@ impl VersionedDisk for ReadOnlyOverlayDisk {
                 )),
             };
         }
-        let sub_path = self.dir.as_ref().map(|dir| dir.join(name));
-        let exists_on_disk = sub_path.as_ref().is_some_and(|p| p.is_dir());
+        let sub_path = self.dir.join(name);
+        let exists_on_disk = sub_path.is_dir();
         if !exists_on_disk && !state.created_dirs.contains(name) {
             return Err(Self::io_err(
                 "open_subdir",
@@ -848,10 +823,7 @@ impl VersionedDisk for ReadOnlyOverlayDisk {
                 return Ok(entry.clone());
             }
         }
-        let Some(ref dir) = self.dir else {
-            return Ok(None);
-        };
-        match std::fs::read(dir.join(name)) {
+        match std::fs::read(self.dir.join(name)) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(Self::io_err("read_file", err)),
@@ -894,19 +866,17 @@ impl VersionedDisk for ReadOnlyOverlayDisk {
 
     fn list_entries(&self) -> amphora_engine::Result<Vec<String>> {
         let mut names = std::collections::BTreeSet::new();
-        if let Some(ref dir) = self.dir {
-            match std::fs::read_dir(dir) {
-                Ok(entries) => {
-                    for entry in entries {
-                        let entry = entry.map_err(|e| Self::io_err("list_entries", e))?;
-                        if let Some(s) = entry.file_name().to_str() {
-                            names.insert(s.to_owned());
-                        }
+        match std::fs::read_dir(&self.dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(|e| Self::io_err("list_entries", e))?;
+                    if let Some(s) = entry.file_name().to_str() {
+                        names.insert(s.to_owned());
                     }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(Self::io_err("list_entries", err)),
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(Self::io_err("list_entries", err)),
         }
         let state = self.lock_overlay()?;
         for k in &state.created_dirs {
@@ -931,6 +901,60 @@ impl VersionedDisk for ReadOnlyOverlayDisk {
 
     fn sync_dir(&self) -> amphora_engine::Result<()> {
         Ok(())
+    }
+}
+
+/// Read-only in-memory [`IO`] shim that binds [`Database::do_open`] directly to an existing
+/// staged [`VersionedStorage`] without opening any host files, touching the process registry, or
+/// allocating a second storage instance.
+struct StagedStorageIo {
+    inner: MemoryIO,
+    storage: Arc<VersionedStorage>,
+}
+
+impl amphora_engine::io::Clock for StagedStorageIo {
+    fn current_time_monotonic(&self) -> amphora_engine::io::clock::MonotonicInstant {
+        self.inner.current_time_monotonic()
+    }
+
+    fn current_time_wall_clock(&self) -> amphora_engine::io::clock::WallClockInstant {
+        self.inner.current_time_wall_clock()
+    }
+}
+
+impl IO for StagedStorageIo {
+    fn open_file(
+        &self,
+        path: &str,
+        flags: OpenFlags,
+        direct: bool,
+    ) -> amphora_engine::Result<Arc<dyn amphora_engine::io::File>> {
+        self.inner
+            .open_file(path, flags | OpenFlags::Create, direct)
+    }
+
+    fn remove_file(&self, path: &str) -> amphora_engine::Result<()> {
+        self.inner.remove_file(path)
+    }
+
+    fn is_memory(&self) -> bool {
+        true
+    }
+
+    fn page_read_backend(&self) -> Option<&'static str> {
+        self.inner.page_read_backend()
+    }
+
+    fn versioned_kept(&self, _path: &str) -> bool {
+        true
+    }
+
+    fn versioned_beside(
+        &self,
+        _path: &str,
+        _make: &mut dyn FnMut() -> amphora_engine::Result<Arc<VersionedStorage>>,
+    ) -> amphora_engine::Result<Option<Arc<VersionedStorage>>> {
+        Ok(Some(Arc::clone(&self.storage)))
     }
 }
 
@@ -992,12 +1016,44 @@ impl Db {
         Self::open_versioned_made(path)
     }
 
-    /// Opens an ephemeral purely in-memory `Versioned` staging database bounded by `budget` bytes,
-    /// touching zero real filesystem paths (used for fail-closed pre-swap snapshot validation).
-    pub(crate) fn open_versioned_memory(budget: usize) -> anyhow::Result<Self> {
-        let overlay: Arc<dyn VersionedDisk> = Arc::new(ReadOnlyOverlayDisk::new_memory(1, budget));
-        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-        Self::open_versioned_any(Path::new(":memory-stage:"), io, Some(overlay), true)
+    /// Opens a read-only SQL handle bound directly to an unpublished disk-backed staged
+    /// [`VersionedStorage`] generation (used inside `Storage::install_snapshot_validated` to
+    /// validate snapshot catalogs before swapping `CURRENT`, with `O(page_size)` RAM and `1x`
+    /// write amplification). Callers must drop this handle before returning from the validator so
+    /// no reference to the staged storage escapes.
+    pub(crate) fn open_versioned_staged(storage: Arc<VersionedStorage>) -> anyhow::Result<Self> {
+        let io: Arc<dyn IO> = Arc::new(StagedStorageIo {
+            inner: MemoryIO::new(),
+            storage,
+        });
+        let opts = OpenOptions::new(Arc::new(SqliteDialect))
+            .flags(OpenFlags::ReadOnly)
+            .db_opts(
+                DatabaseOpts::new()
+                    .with_without_rowid(true)
+                    .with_views(true),
+            )
+            .with_versioned_storage()
+            .with_memory(Arc::new(crate::memory::StorageMemory(
+                crate::memory::process(),
+            )));
+        let db = Database::do_open(Arc::clone(&io), ":memory:", opts).map_err(fail)?;
+        let conn = connect_versioned(&db).map_err(fail)?;
+        conn.set_statement_journals(false);
+        conn.set_query_only(true);
+        Ok(Self {
+            io,
+            db,
+            conn,
+            path: PathBuf::from(":staged:"),
+            statements: cache::Cache::default(),
+            owner: None,
+            fenced: Arc::new(AtomicBool::new(false)),
+            log_kept: log_kept(),
+            backup: None,
+            lock: None,
+            in_read_only_snap: false,
+        })
     }
 
     /// Opens a database directly on `Versioned` storage in an existing directory (`SyncMode::Full`
@@ -2657,8 +2713,17 @@ impl Db {
             for index in list {
                 if let Ok(tree) = u64::try_from(index.root_page) {
                     let unique_int_be8 = schema.index_is_unique_int_be8(index);
+                    let physical_index;
+                    let target_index = if !index.has_rowid
+                        && let Some(table) = schema.get_btree_table(&index.table_name)
+                    {
+                        physical_index = index.physical_index(table.as_ref()).map_err(fail)?;
+                        &physical_index
+                    } else {
+                        index.as_ref()
+                    };
                     let info = Arc::new(
-                        IndexInfo::new_from_index(index)
+                        IndexInfo::new_from_index(target_index)
                             .map_err(|e| anyhow::anyhow!("index info allocation: {e}"))?
                             .with_unique_int_be8(unique_int_be8),
                     );
@@ -2834,6 +2899,7 @@ impl Db {
         match first {
             Ok(inner) => inner,
             Err(_) if use_min_ts && cell.is_some() && storage.storage_gen() > target_gen => {
+                self.clear_statement_cache()?;
                 run_once(self, None, &mut cell).map_err(fail)?
             }
             Err(err) => Err(fail(err)),
