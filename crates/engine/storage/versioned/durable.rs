@@ -14394,24 +14394,34 @@ mod seal_settlement_tests {
         {
             let db = Arc::new(Database::open(disk.clone(), 2_000, 1, cmp).unwrap());
             db.set_routing_lanes(3).unwrap();
-            let mut d = Descender::new();
 
-            // Round 1 (direct `flush_durable_through`): populate lanes 0, 1, 2 into one parallel epoch.
+            // Round 1 (direct `flush_durable_through`): populate lanes 0, 1, 2 into one parallel
+            // epoch across distinct OS threads so `allocate_parallel_ts` lane indices cover all 3
+            // residues mod 3 deterministically.
             let mut hit_lanes = [false; 3];
             let mut max_ts = 0u64;
             for i in 0..24u8 {
+                let db_t = Arc::clone(&db);
                 let k = format!("r1-{i:02}").into_bytes();
                 let v = format!("v1-{i:02}").into_bytes();
-                let mut p = db.begin().unwrap();
-                db.put(&mut d, &mut p, 0, &k, &v).unwrap();
-                let (ts, lane, _) = db
-                    .commit_opt_with_routed_returning_scratch(
-                        p,
-                        &mut d,
-                        CommitDurability::GroupFlusher,
-                        None::<fn() -> Result<()>>,
-                    )
-                    .unwrap();
+                let k_t = k.clone();
+                let v_t = v.clone();
+                let (ts, lane) = std::thread::spawn(move || {
+                    let mut d = Descender::new();
+                    let mut p = db_t.begin().unwrap();
+                    db_t.put(&mut d, &mut p, 0, &k_t, &v_t).unwrap();
+                    let (ts, lane, _) = db_t
+                        .commit_opt_with_routed_returning_scratch(
+                            p,
+                            &mut d,
+                            CommitDurability::GroupFlusher,
+                            None::<fn() -> Result<()>>,
+                        )
+                        .unwrap();
+                    (ts, lane)
+                })
+                .join()
+                .unwrap();
                 hit_lanes[lane.index()] = true;
                 max_ts = max_ts.max(ts);
                 expected.insert(k, v);
@@ -14445,8 +14455,8 @@ mod seal_settlement_tests {
             // Re-syncing already durable watermark performs 0 extra syncs.
             let after_r1: [u64; 4] = std::array::from_fn(|l| wave_disk.lane_syncs(l));
             db.sync_through(db.durable_published()).unwrap();
-            for l in 0..4 {
-                assert_eq!(wave_disk.lane_syncs(l), after_r1[l]);
+            for (l, &before_syncs) in after_r1.iter().enumerate() {
+                assert_eq!(wave_disk.lane_syncs(l), before_syncs);
             }
 
             // Round 2 (through live `DurableFlusher::run_loop`): hold flusher while queuing all 3
@@ -14466,18 +14476,27 @@ mod seal_settlement_tests {
             let mut hit_r2 = [false; 3];
             let mut max_r2 = 0u64;
             for i in 0..24u8 {
+                let db_t = Arc::clone(&db);
                 let k = format!("r2-{i:02}").into_bytes();
                 let v = format!("v2-{i:02}").into_bytes();
-                let mut p = db.begin().unwrap();
-                db.put(&mut d, &mut p, 0, &k, &v).unwrap();
-                let (ts, lane, _) = db
-                    .commit_opt_with_routed_returning_scratch(
-                        p,
-                        &mut d,
-                        CommitDurability::GroupFlusher,
-                        None::<fn() -> Result<()>>,
-                    )
-                    .unwrap();
+                let k_t = k.clone();
+                let v_t = v.clone();
+                let (ts, lane) = std::thread::spawn(move || {
+                    let mut d = Descender::new();
+                    let mut p = db_t.begin().unwrap();
+                    db_t.put(&mut d, &mut p, 0, &k_t, &v_t).unwrap();
+                    let (ts, lane, _) = db_t
+                        .commit_opt_with_routed_returning_scratch(
+                            p,
+                            &mut d,
+                            CommitDurability::GroupFlusher,
+                            None::<fn() -> Result<()>>,
+                        )
+                        .unwrap();
+                    (ts, lane)
+                })
+                .join()
+                .unwrap();
                 hit_r2[lane.index()] = true;
                 max_r2 = max_r2.max(ts);
                 expected.insert(k, v);
@@ -14645,18 +14664,19 @@ mod seal_settlement_tests {
         let split_checkpoints = AtomicU64::new(0);
         let short_prefixes = AtomicU64::new(0);
 
+        type CommittedMap = BTreeMap<Ts, (Vec<u8>, Vec<u8>)>;
         let run_workload = |seed: u64,
                             disk: &Arc<Simulated>,
                             crash_at: Option<u64>,
                             multi_lane_waves: &AtomicU64,
                             split_checkpoints: &AtomicU64|
-         -> (BTreeMap<Ts, (Vec<u8>, Vec<u8>)>, Ts) {
+         -> (CommittedMap, Ts) {
             let mut rng = SeedRng::new(seed ^ 0xb1a0_5eed);
             let db = Arc::new(Database::open(disk.clone(), 512, 1, cmp).unwrap());
             if let Some(at) = crash_at {
                 disk.crash_after(at);
             }
-            let committed = Arc::new(Mutex::new(BTreeMap::<Ts, (Vec<u8>, Vec<u8>)>::new()));
+            let committed = Arc::new(Mutex::new(CommittedMap::new()));
             let mut acked_ts: Ts = 0;
             let waves = 3 + rng.below(3);
             for wave in 0..waves {

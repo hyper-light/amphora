@@ -1939,6 +1939,20 @@ impl StripeTurn {
         !spare.index.is_empty()
     }
 
+    /// Discards every pending record with `ts <= ceiling` from this turn buffer so commits already
+    /// durably covered by a checkpoint (`Redo::cut`) are never flushed behind newer records later.
+    fn drop_through(&mut self, ceiling: u64) {
+        if self.index.is_empty() || self.first_ts > ceiling {
+            return;
+        }
+        if self.last_ts <= ceiling {
+            self.clear_reset();
+            return;
+        }
+        let mut discarded = Self::new();
+        let _ = self.take_through_reusing(ceiling, &mut discarded);
+    }
+
     fn earliest_above(&self, lane_durable: u64) -> Option<u64> {
         if self.index.is_empty() || self.last_ts <= lane_durable {
             return None;
@@ -5820,6 +5834,12 @@ impl Redo {
                         .is_some_and(|f| f.load(Ordering::Acquire));
                     if has_other || bucket.dirty_since_ts.load(Ordering::Acquire) <= d {
                         let mut p = bucket.pending.lock();
+                        if let Some(tb) = p.turns.get_mut(other) {
+                            tb.drop_through(d);
+                            if let Some(flag) = bucket.has_pending.get(other) {
+                                flag.store(!tb.index.is_empty(), Ordering::Release);
+                            }
+                        }
                         let next_dirty = p.earliest_undurable(d);
                         bucket.dirty_since_ts.store(next_dirty, Ordering::Release);
                     }
@@ -8173,7 +8193,7 @@ mod tests {
             let _ = redo.flip_epoch_parity(6);
 
             let (tx, rx) = std::sync::mpsc::channel();
-            let (d_t, r_t) = (disk.clone(), redo.clone());
+            let (d_t, r_t) = (disk, redo);
             let h = std::thread::spawn(move || {
                 tx.send(r_t.sync_all_arc_with_seal(&d_t, 6, Some((0, 6))))
                     .unwrap();
@@ -8199,7 +8219,7 @@ mod tests {
             let _ = redo.flip_epoch_parity(6);
 
             let (tx, rx) = std::sync::mpsc::channel();
-            let (d_t, r_t) = (disk.clone(), redo.clone());
+            let (d_t, r_t) = (disk.clone(), redo);
             let h = std::thread::spawn(move || {
                 tx.send(r_t.sync_all_arc_with_seal(&d_t, 6, Some((0, 6))))
                     .unwrap();
@@ -8394,6 +8414,64 @@ mod tests {
                 .map(|r| r.ts)
                 .collect::<Vec<_>>(),
             vec![1]
+        );
+    }
+
+    /// Do: simulate a refused checkpoint switching turn `0 -> 1`, buffer un-flushed parallel
+    /// commits `(20, 21)` in `turn 1`, complete a later checkpoint at `30` whose `Redo::cut` cuts
+    /// `turn 0` while advancing `durable` through `30`, flip parity back, append post-cut commits
+    /// `(50, 51)` in `turn 1`, and flush `turn 1` (`T-T1.3.1`).
+    /// Expect: `Redo::cut` evicts the already-checkpointed `(20, 21)` records from `turn 1`'s
+    /// stripe buffer so flushing `(50, 51)` writes ONLY `[40, 50, 51]` (never zombie `<= 30`
+    /// records that would cause `merge` at checkpoint `30` to truncate `[50, 51]`).
+    #[test]
+    fn w4_b1a_cut_evicts_checkpointed_records_from_other_turn_preventing_zombie_tail_loss() {
+        let disk: Arc<dyn Disk> = Arc::new(Simulated::new(171, 2).unwrap());
+        let redo = Arc::new(Redo::new(vec![[0, 0]; 2], 0, 0, 0).unwrap());
+        // Wave 0 in turn 0, parity 0 (held across a refused checkpoint switch `0 -> 1`).
+        parallel(&redo, 0, 10, 0);
+        let switched_refused = redo.switch(10).unwrap();
+        assert_eq!(switched_refused, 0);
+        assert_eq!(redo.current_turn(), 1);
+        let _ = redo.flip_epoch_parity(11);
+        redo.sync_all_arc_with_seal(&disk, 11, Some((0, 11)))
+            .unwrap();
+
+        // Wave 1 un-flushed commits `(20, 21)` land in turn 1, parity 1.
+        parallel(&redo, 1, 20, 1);
+        parallel(&redo, 1, 21, 1);
+
+        // Live checkpoint at 30 switches onto old turn 0 (held > 0), then cuts turn 0 at 30.
+        let cut_turn = redo.switch(30).unwrap();
+        assert_eq!(cut_turn, 0);
+        assert_eq!(redo.current_turn(), 1);
+        redo.held_by_checkpoint(30);
+        redo.cut(&*disk, cut_turn, 30).unwrap();
+        let _ = redo.flip_epoch_parity(31);
+        redo.sync_all_arc_with_seal(&disk, 31, Some((11, 31)))
+            .unwrap();
+
+        // Wave 2 on parity 0 flushes `40` into turn 1 (lane 1), then seals at `41`.
+        parallel(&redo, 1, 40, 1);
+        let _ = redo.flip_epoch_parity(41);
+        redo.sync_all_arc_with_seal(&disk, 41, Some((31, 41)))
+            .unwrap();
+
+        // Wave 3 returns to parity 1 and appends `(50, 51)` into turn 1 (lane 1), then seals.
+        parallel(&redo, 1, 50, 1);
+        parallel(&redo, 1, 51, 1);
+        let _ = redo.flip_epoch_parity(52);
+        redo.sync_all_arc_with_seal(&disk, 52, Some((41, 52)))
+            .unwrap();
+
+        // Lane 1 turn 1 must hold ONLY post-checkpoint commits `[40, 50, 51]` (zero zombie
+        // `20`/`21`), and recovery from checkpoint `30` must admit the full Wave 3 seal `52`.
+        assert_eq!(held(&*disk, 1, 1), vec![40, 50, 51]);
+        let replay = merge(read(&*disk).unwrap(), 2, 30).unwrap();
+        assert_eq!(replay.newest, 52);
+        assert_eq!(
+            replay.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
+            vec![40, 50, 51]
         );
     }
 }
