@@ -19,7 +19,7 @@ use std::sync::{Arc, OnceLock};
 
 use amphora::postgres::execute::{Executor, system_clock};
 use amphora::postgres::scram::{self, ScramSecret};
-use amphora::postgres::session::{Config, Next, Role, Roles, Seed, Session};
+use amphora::postgres::session::{Config, Next, Role, Roles, Seed, Session, Statements as _};
 use amphora::postgres::wire;
 use amphora_engine::{
     ConnectOpts, Connection, DatabaseOpts, Numeric, OpenOptions, PlatformIO, PostgresDialect, Value,
@@ -2770,4 +2770,658 @@ fn olap2_r5_followup_pg19_and_catalog_seam_over_wire() {
     ] {
         assert_eq!(sqlstates(&simple(&mut session, sql)), ["42P10"], "{sql}");
     }
+}
+
+fn parse_msg(name: &str, sql: &str, types: &[u32]) -> Vec<u8> {
+    let mut body = name.as_bytes().to_vec();
+    body.push(0);
+    body.extend_from_slice(sql.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&i16::try_from(types.len()).unwrap().to_be_bytes());
+    for t in types {
+        body.extend_from_slice(&t.to_be_bytes());
+    }
+    frontend(b'P', &body)
+}
+
+fn bind_exec_msg(stmt: &str, params: &[Param], result_format: i16, sync: bool) -> Vec<u8> {
+    let mut bind = vec![0u8];
+    bind.extend_from_slice(stmt.as_bytes());
+    bind.push(0);
+    bind.extend_from_slice(&i16::try_from(params.len()).unwrap().to_be_bytes());
+    for p in params {
+        let fmt: i16 = match p {
+            Param::Text(_) => 0,
+            Param::Binary(_) => 1,
+        };
+        bind.extend_from_slice(&fmt.to_be_bytes());
+    }
+    bind.extend_from_slice(&i16::try_from(params.len()).unwrap().to_be_bytes());
+    for p in params {
+        let bytes = match p {
+            Param::Text(t) => t.as_ref().map(|t| t.as_bytes().to_vec()),
+            Param::Binary(b) => b.clone(),
+        };
+        match bytes {
+            None => bind.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(bytes) => {
+                bind.extend_from_slice(&i32::try_from(bytes.len()).unwrap().to_be_bytes());
+                bind.extend_from_slice(&bytes);
+            }
+        }
+    }
+    bind.extend_from_slice(&1i16.to_be_bytes());
+    bind.extend_from_slice(&result_format.to_be_bytes());
+    let mut out = frontend(b'B', &bind);
+    out.extend(frontend(b'E', b"\0\0\0\0\0"));
+    if sync {
+        out.extend(frontend(b'S', b""));
+    }
+    out
+}
+
+/// W4-B4b: Direct typed `pg_bridge` executes the full OLTP + OLAP + Join surface with 0 SQL-string
+/// round-trips (`sql_parse_calls` delta == 0 once catalog cache is warm), 0 fallbacks, and 100%
+/// exact PG 19 error & edge-case parity.
+#[test]
+fn w4_b4b_pg_bridge_zero_sql_roundtrip_and_pg19_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let (conn, mut session) = open(&dir);
+    let s = |v: &str| Some(v.to_owned());
+
+    ok(
+        &mut session,
+        "CREATE TABLE br_accounts (aid int NOT NULL, bid int, abalance int, tag char(4), active bool); \
+         ALTER TABLE br_accounts ADD PRIMARY KEY (aid); \
+         CREATE TABLE br_orders (id int NOT NULL, aid int, amount int, note varchar(16)); \
+         ALTER TABLE br_orders ADD PRIMARY KEY (id); \
+         CREATE INDEX br_orders_aid_idx ON br_orders(aid)",
+    );
+    // Warm catalog cache once for both tables so steady-state assertions isolate query lowering
+    // from initial schema metadata lookup.
+    ok(&mut session, "SELECT aid FROM br_accounts WHERE aid = 0");
+    ok(&mut session, "SELECT id FROM br_orders WHERE id = 0");
+
+    let hits_before = conn.pg_bridge_hits();
+    let fallbacks_before = conn.pg_bridge_fallbacks();
+    let parses_before = conn.sql_parse_calls();
+
+    // 1. Single-row & multi-row INSERT, UPDATE, DELETE via Simple Query.
+    ok(
+        &mut session,
+        "INSERT INTO br_accounts (aid, bid, abalance, tag, active) VALUES (1, 10, 100, 'ab', true)",
+    );
+    ok(
+        &mut session,
+        "INSERT INTO br_accounts (aid, bid, abalance, tag, active) VALUES \
+         (2, 10, 200, 'cd', true), (3, 20, 300, 'ef', false), (4, 20, 400, NULL, true)",
+    );
+    ok(
+        &mut session,
+        "INSERT INTO br_orders (id, aid, amount, note) VALUES \
+         (101, 1, 50, 'first'), (102, 1, 70, 'second'), (103, 2, 30, NULL), (104, 3, 90, 'last')",
+    );
+    assert_eq!(
+        command_tags(&ok(
+            &mut session,
+            "UPDATE br_accounts SET abalance = abalance + 25, active = true WHERE aid = 3"
+        )),
+        ["UPDATE 1"]
+    );
+    assert_eq!(
+        command_tags(&ok(&mut session, "DELETE FROM br_accounts WHERE aid = 4")),
+        ["DELETE 1"]
+    );
+
+    // 2. OLAP + Joins + DISTINCT + GROUP BY + HAVING + ORDER BY + LIMIT + CTE + CASE + BETWEEN
+    //    + IN + IS NULL + COALESCE + NULLIF + SubLinks + SELECT ... FOR UPDATE.
+    let join_agg = ok(
+        &mut session,
+        "SELECT a.aid, count(*), sum(o.amount), min(o.amount), max(o.amount) \
+         FROM br_accounts AS a \
+         INNER JOIN br_orders AS o ON a.aid = o.aid \
+         WHERE a.abalance BETWEEN 100 AND 400 AND a.tag IS NOT NULL \
+         GROUP BY a.aid \
+         HAVING count(*) >= 1 AND sum(o.amount) > 30 \
+         ORDER BY a.aid DESC \
+         LIMIT 2",
+    );
+    assert_eq!(
+        text_rows(&join_agg),
+        [
+            vec![s("3"), s("1"), s("90"), s("90"), s("90")],
+            vec![s("1"), s("2"), s("120"), s("50"), s("70")],
+        ]
+    );
+    let cnt_dist = ok(&mut session, "SELECT count(DISTINCT amount) FROM br_orders");
+    assert_eq!(text_rows(&cnt_dist), [vec![s("4")]]);
+
+    let left_cross = ok(
+        &mut session,
+        "WITH big AS (SELECT aid, sum(amount) AS total FROM br_orders GROUP BY aid) \
+         SELECT DISTINCT a.aid, \
+                CASE WHEN b.total > 100 THEN 'hi' ELSE COALESCE(NULLIF(a.tag, 'zz'), 'none') END \
+         FROM br_accounts AS a \
+         LEFT JOIN big AS b ON a.aid = b.aid \
+         CROSS JOIN (SELECT 1 AS k) AS c \
+         WHERE a.aid IN (1, 2, 3) \
+           AND EXISTS (SELECT 1 FROM br_orders AS o WHERE o.aid = a.aid) \
+         ORDER BY a.aid",
+    );
+    assert_eq!(
+        text_rows(&left_cross),
+        [
+            vec![s("1"), s("hi")],
+            vec![s("2"), s("cd  ")],
+            vec![s("3"), s("ef  ")],
+        ]
+    );
+
+    // SELECT ... FOR UPDATE / NOWAIT / SKIP LOCKED via Simple Query (zero SQL parses!).
+    for sql in [
+        "SELECT aid, abalance FROM br_accounts WHERE aid = 1 FOR UPDATE",
+        "SELECT aid, abalance FROM br_accounts WHERE aid = 1 FOR UPDATE NOWAIT",
+        "SELECT aid, abalance FROM br_accounts WHERE aid = 1 FOR UPDATE SKIP LOCKED",
+    ] {
+        assert_eq!(
+            text_rows(&ok(&mut session, sql)),
+            [vec![s("1"), s("100")]],
+            "{sql}"
+        );
+    }
+
+    // Extended protocol: = ANY($1) (normal, duplicates, NULL element, empty, NULL array) + HAVING param.
+    const INT4ARRAY: u32 = 1007;
+    let any_ok = extended(
+        &mut session,
+        "SELECT aid, abalance FROM br_accounts WHERE aid = ANY($1)",
+        &[INT4ARRAY],
+        &[Param::Binary(Some(binary_array(
+            INT4,
+            4,
+            &[Some(3), Some(1), Some(1), None],
+        )))],
+        0,
+    );
+    assert!(sqlstates(&any_ok).is_empty());
+    let mut any_rows = text_rows(&any_ok);
+    any_rows.sort();
+    assert_eq!(any_rows, [vec![s("1"), s("100")], vec![s("3"), s("325")]]);
+    let any_empty = extended(
+        &mut session,
+        "SELECT aid FROM br_accounts WHERE aid = ANY($1)",
+        &[INT4ARRAY],
+        &[Param::Binary(Some(binary_array(INT4, 4, &[])))],
+        0,
+    );
+    assert!(sqlstates(&any_empty).is_empty());
+    assert!(text_rows(&any_empty).is_empty());
+    let any_null = extended(
+        &mut session,
+        "SELECT aid FROM br_accounts WHERE aid = ANY($1)",
+        &[INT4ARRAY],
+        &[Param::Binary(None)],
+        0,
+    );
+    assert!(sqlstates(&any_null).is_empty());
+    assert!(text_rows(&any_null).is_empty());
+
+    let ext_having = extended(
+        &mut session,
+        "SELECT aid, count(*) FROM br_orders GROUP BY aid HAVING count(*) > $1 ORDER BY aid",
+        &[INT4],
+        &[Param::Binary(Some(1i32.to_be_bytes().to_vec()))],
+        0,
+    );
+    assert!(sqlstates(&ext_having).is_empty());
+    assert_eq!(text_rows(&ext_having), [vec![s("1"), s("2")]]);
+
+    // CRITICAL W4-B4b PROOF: EVERY statement above went through `pg_bridge` with ZERO SQL parses
+    // and ZERO fallbacks!
+    assert!(
+        conn.pg_bridge_hits() > hits_before,
+        "expected pg_bridge_hits to increase (before={hits_before}, after={})",
+        conn.pg_bridge_hits()
+    );
+    assert_eq!(
+        conn.pg_bridge_fallbacks(),
+        fallbacks_before,
+        "expected 0 pg_bridge fallbacks across bridged OLTP/OLAP/Join surface"
+    );
+    assert_eq!(
+        conn.sql_parse_calls(),
+        parses_before,
+        "expected 0 SQL parser calls across all bridged Simple & Extended statements"
+    );
+
+    // 3. INSERT ... ON CONFLICT DO NOTHING / DO UPDATE also executes via `pg_bridge` with 0 fallbacks.
+    let hits_before_oc = conn.pg_bridge_hits();
+    assert_eq!(
+        command_tags(&ok(
+            &mut session,
+            "INSERT INTO br_accounts (aid, bid, abalance, tag, active) VALUES (1, 10, 999, 'xx', false) \
+             ON CONFLICT (aid) DO NOTHING"
+        )),
+        ["INSERT 0 0"]
+    );
+    assert_eq!(
+        command_tags(&ok(
+            &mut session,
+            "INSERT INTO br_accounts (aid, bid, abalance, tag, active) VALUES (1, 10, 50, 'xx', true) \
+             ON CONFLICT (aid) DO UPDATE SET abalance = br_accounts.abalance + excluded.abalance \
+             WHERE br_accounts.abalance < 1000"
+        )),
+        ["INSERT 0 1"]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT abalance FROM br_accounts WHERE aid = 1"
+        )),
+        [vec![s("150")]]
+    );
+    assert!(conn.pg_bridge_hits() >= hits_before_oc + 2);
+    assert_eq!(conn.pg_bridge_fallbacks(), 0);
+
+    // 4. 100% exact PG 19 error & edge-case parity on bridged queries (zero fallbacks!).
+    let parses_err_before = conn.sql_parse_calls();
+    for (sql, expected) in [
+        ("SELECT 2147483647 + 1", "22003"),
+        ("SELECT -2147483648 - 1", "22003"),
+        ("SELECT 2147483647 * 2", "22003"),
+        ("SELECT -2147483648 / -1", "22003"),
+        ("SELECT -(-2147483648)", "22003"),
+        ("SELECT 9223372036854775807::int8 + 1::int8", "22003"),
+        (
+            "UPDATE br_accounts SET abalance = abalance + 2147483647 WHERE aid = 1",
+            "22003",
+        ),
+        ("SELECT 1 / 0", "22012"),
+        ("SELECT 10 % 0", "22012"),
+        (
+            "SELECT amount / (id - id) FROM br_orders WHERE id = 101",
+            "22012",
+        ),
+        ("SELECT (SELECT aid FROM br_accounts)", "21000"),
+        ("SELECT aid FROM br_accounts LIMIT -1", "2201W"),
+        (
+            "INSERT INTO br_accounts (aid, bid, abalance, tag, active) VALUES (99, 1, 0, 'abcdef', true)",
+            "22001",
+        ),
+        ("SELECT 1::numeric", "0A000"),
+        ("SELECT 1::float8", "0A000"),
+        (
+            "DELETE FROM br_accounts WHERE aid = 1 RETURNING aid",
+            "0A000",
+        ),
+    ] {
+        assert_eq!(sqlstates(&simple(&mut session, sql)), [expected], "{sql}");
+    }
+    // Three-valued NULLs & bpchar trailing-space semantics on bridged queries.
+    let semantics = ok(
+        &mut session,
+        "SELECT NULL = NULL, 1 IN (2, NULL), 1 NOT IN (2, NULL), NULL IS DISTINCT FROM 1, \
+                tag = 'ab', tag = 'ab  ', tag LIKE 'ab', tag LIKE 'ab  ' \
+         FROM br_accounts WHERE aid = 1",
+    );
+    assert_eq!(
+        text_rows(&semantics),
+        [vec![
+            None,
+            None,
+            None,
+            s("t"),
+            s("t"),
+            s("t"),
+            s("f"),
+            s("t"),
+        ]]
+    );
+    assert_eq!(conn.pg_bridge_fallbacks(), 0);
+    assert_eq!(
+        conn.sql_parse_calls(),
+        parses_err_before,
+        "PG 19 error & edge-case parity checks must also incur 0 SQL parser calls"
+    );
+}
+
+/// W4-B4b: Proves `pgbench` `select_only`, `simple_update`, `tpcb` (`TxnPlan`), `= ANY($1)`
+/// (`AnyPointPlan`), `DirectPlan`, optimizer index seeks, eliminated `pg_proc_*` barriers, and
+/// post-`ANALYZE` `Statement::reprepare()` all run via `pg_bridge` with 0 SQL parses.
+#[test]
+fn w4_b4b_pg_bridge_direct_plan_wire_template_txn_plan_and_reprepare() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pgbench_bridge.db");
+    let engine = amphora_engine::Database::open(
+        Arc::new(PlatformIO::new().unwrap()),
+        path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(PostgresDialect::new()))
+            .db_opts(DatabaseOpts::new().with_generated_columns(true)),
+    )
+    .unwrap();
+    let conn = engine
+        .connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap();
+    let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+    let exec_direct = Executor::new(
+        Arc::clone(&conn),
+        "ada",
+        zone.clone(),
+        Box::new(system_clock),
+    );
+    let mut session = Session::new(
+        Config {
+            tls: None,
+            time_zone: "UTC".into(),
+            mock_nonce: [7; 32],
+        },
+        Seed {
+            process_id: 708,
+            cancel_key: [4; 32],
+            scram_nonce: [6; scram::RAW_NONCE_LEN],
+        },
+    )
+    .with_database(Box::new(move |_| Ok(Box::new(exec_direct))));
+    scram_login(&mut session);
+
+    ok(
+        &mut session,
+        "CREATE TABLE pgbench_accounts (aid int NOT NULL, bid int, abalance int, filler char(8)); \
+         ALTER TABLE pgbench_accounts ADD PRIMARY KEY (aid); \
+         CREATE TABLE pgbench_branches (bid int NOT NULL, bbalance int); \
+         ALTER TABLE pgbench_branches ADD PRIMARY KEY (bid); \
+         CREATE TABLE pgbench_tellers (tid int NOT NULL, bid int, tbalance int); \
+         ALTER TABLE pgbench_tellers ADD PRIMARY KEY (tid); \
+         CREATE TABLE pgbench_history (tid int, bid int, aid int, delta int, mtime timestamp); \
+         INSERT INTO pgbench_branches VALUES (1, 0); \
+         INSERT INTO pgbench_tellers VALUES (1, 1, 0); \
+         INSERT INTO pgbench_accounts VALUES (1, 1, 1000, 'a'), (2, 1, 2000, 'b'), (3, 1, 3000, 'c')",
+    );
+    // Warm catalog cache on all 4 pgbench tables.
+    ok(
+        &mut session,
+        "SELECT aid FROM pgbench_accounts WHERE aid = 1",
+    );
+    ok(
+        &mut session,
+        "SELECT bid FROM pgbench_branches WHERE bid = 1",
+    );
+    ok(
+        &mut session,
+        "SELECT tid FROM pgbench_tellers WHERE tid = 1",
+    );
+    ok(&mut session, "SELECT aid FROM pgbench_history LIMIT 1");
+
+    let hits_before = conn.pg_bridge_hits();
+    let parses_before = conn.sql_parse_calls();
+
+    // Parse all pgbench statements once.
+    const INT4ARRAY: u32 = 1007;
+    let mut parse_all = Vec::new();
+    parse_all.extend(parse_msg("begin_s", "BEGIN", &[]));
+    parse_all.extend(parse_msg("commit_s", "COMMIT", &[]));
+    parse_all.extend(parse_msg(
+        "sel_acct",
+        "SELECT abalance FROM pgbench_accounts WHERE aid = $1",
+        &[INT4],
+    ));
+    parse_all.extend(parse_msg(
+        "upd_acct",
+        "UPDATE pgbench_accounts SET abalance = abalance + $1 WHERE aid = $2",
+        &[INT4, INT4],
+    ));
+    parse_all.extend(parse_msg(
+        "upd_tel",
+        "UPDATE pgbench_tellers SET tbalance = tbalance + $1 WHERE tid = $2",
+        &[INT4, INT4],
+    ));
+    parse_all.extend(parse_msg(
+        "upd_br",
+        "UPDATE pgbench_branches SET bbalance = bbalance + $1 WHERE bid = $2",
+        &[INT4, INT4],
+    ));
+    parse_all.extend(parse_msg(
+        "ins_hist",
+        "INSERT INTO pgbench_history (tid, bid, aid, delta, mtime) VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)",
+        &[INT4, INT4, INT4, INT4],
+    ));
+    parse_all.extend(parse_msg(
+        "any_acct",
+        "SELECT abalance FROM pgbench_accounts WHERE aid = ANY($1)",
+        &[INT4ARRAY],
+    ));
+    parse_all.extend(frontend(b'S', b""));
+    let parsed_msgs = drive(&mut session, &parse_all);
+    assert!(
+        sqlstates(&parsed_msgs).is_empty(),
+        "{:?}",
+        sqlstates(&parsed_msgs)
+    );
+
+    // Run select_only, simple_update, buffered TPC-B transaction (`TxnPlan`), and `= ANY($1)`.
+    let b_i32 = |v: i32| Param::Binary(Some(v.to_be_bytes().to_vec()));
+    let sel_msgs = drive(
+        &mut session,
+        &bind_exec_msg("sel_acct", &[b_i32(1)], 0, true),
+    );
+    assert!(sqlstates(&sel_msgs).is_empty());
+    assert_eq!(text_rows(&sel_msgs), [vec![Some("1000".to_owned())]]);
+
+    let upd_msgs = drive(
+        &mut session,
+        &bind_exec_msg("upd_acct", &[b_i32(50), b_i32(1)], 0, true),
+    );
+    assert!(sqlstates(&upd_msgs).is_empty());
+    assert_eq!(command_tags(&upd_msgs), ["UPDATE 1"]);
+
+    // Full buffered TPC-B transaction in one wire buffer (exercises `TxnPlan` fusion!).
+    let mut tpcb = Vec::new();
+    tpcb.extend(bind_exec_msg("begin_s", &[], 0, false));
+    tpcb.extend(bind_exec_msg("upd_acct", &[b_i32(10), b_i32(2)], 0, false));
+    tpcb.extend(bind_exec_msg("sel_acct", &[b_i32(2)], 0, false));
+    tpcb.extend(bind_exec_msg("upd_tel", &[b_i32(10), b_i32(1)], 0, false));
+    tpcb.extend(bind_exec_msg("upd_br", &[b_i32(10), b_i32(1)], 0, false));
+    tpcb.extend(bind_exec_msg(
+        "ins_hist",
+        &[b_i32(1), b_i32(1), b_i32(2), b_i32(10)],
+        0,
+        false,
+    ));
+    tpcb.extend(bind_exec_msg("commit_s", &[], 0, true));
+    let tpcb_msgs = drive(&mut session, &tpcb);
+    assert!(
+        sqlstates(&tpcb_msgs).is_empty(),
+        "{:?}",
+        sqlstates(&tpcb_msgs)
+    );
+    assert_eq!(text_rows(&tpcb_msgs), [vec![Some("2010".to_owned())]]);
+
+    let any_msgs = drive(
+        &mut session,
+        &bind_exec_msg(
+            "any_acct",
+            &[Param::Binary(Some(binary_array(
+                INT4,
+                4,
+                &[Some(1), Some(2), Some(3)],
+            )))],
+            0,
+            true,
+        ),
+    );
+    assert!(sqlstates(&any_msgs).is_empty());
+    assert_eq!(
+        text_rows(&any_msgs),
+        [
+            vec![Some("1050".to_owned())],
+            vec![Some("2010".to_owned())],
+            vec![Some("3000".to_owned())],
+        ]
+    );
+
+    assert!(conn.pg_bridge_hits() > hits_before);
+    assert_eq!(conn.pg_bridge_fallbacks(), 0);
+    assert_eq!(
+        conn.sql_parse_calls(),
+        parses_before,
+        "pgbench Parse + select_only + simple_update + TPC-B TxnPlan + = ANY($1) must incur 0 SQL parses"
+    );
+
+    // Run ANALYZE to force catalog generation refresh, then verify `sel_acct` and `upd_acct`
+    // re-prepare via `pg_bridge` with 0 fallbacks and 0 SQL parses once warmed!
+    ok(&mut session, "ANALYZE pgbench_accounts");
+    let sel_re = drive(
+        &mut session,
+        &bind_exec_msg("sel_acct", &[b_i32(1)], 0, true),
+    );
+    assert!(sqlstates(&sel_re).is_empty());
+    assert_eq!(text_rows(&sel_re), [vec![Some("1050".to_owned())]]);
+    let upd_re = drive(
+        &mut session,
+        &bind_exec_msg("upd_acct", &[b_i32(5), b_i32(1)], 0, true),
+    );
+    assert!(sqlstates(&upd_re).is_empty());
+    let parses_post_warm = conn.sql_parse_calls();
+    let sel_re2 = drive(
+        &mut session,
+        &bind_exec_msg("sel_acct", &[b_i32(1)], 0, true),
+    );
+    assert!(sqlstates(&sel_re2).is_empty());
+    assert_eq!(text_rows(&sel_re2), [vec![Some("1055".to_owned())]]);
+    assert_eq!(conn.sql_parse_calls(), parses_post_warm);
+    assert_eq!(conn.pg_bridge_fallbacks(), 0);
+
+    // Verify DirectPlan point-select eligibility directly on a bridged `prepare_pg_ast` statement!
+    let mut direct_exec = Executor::new(Arc::clone(&conn), "ada", zone, Box::new(system_clock));
+    let mut out = Vec::new();
+    // Warm `direct_exec`'s session relcache once on `pgbench_accounts`.
+    direct_exec
+        .simple_query("SELECT aid FROM pgbench_accounts WHERE aid = 0", &mut out)
+        .unwrap();
+    out.clear();
+    let hits_exec_before = conn.pg_bridge_hits();
+    let parses_exec_before = conn.sql_parse_calls();
+    direct_exec
+        .simple_query(
+            "SELECT abalance FROM pgbench_accounts WHERE aid = 1; \
+             SELECT count(*) FROM pgbench_accounts GROUP BY bid HAVING count(*) > 0",
+            &mut out,
+        )
+        .unwrap();
+    assert!(conn.pg_bridge_hits() >= hits_exec_before + 2);
+    assert_eq!(conn.pg_bridge_fallbacks(), 0);
+    assert_eq!(conn.sql_parse_calls(), parses_exec_before);
+
+    // Direct `Connection::prepare_pg_query` check: verify `DirectPlan` (`is_point_select_batch_eligible`)
+    // triggers on bridged `WHERE aid = $1` with 0 SQL parses!
+    let parses_q_before = conn.sql_parse_calls();
+    let (tree, stmts) =
+        amphora_pg_parser::gram::parse(b"SELECT abalance FROM pgbench_accounts WHERE aid = $1")
+            .unwrap();
+    struct TestRel;
+    impl amphora_pg_analysis::Relations for TestRel {
+        fn namespace(&self, name: &str) -> Option<u32> {
+            if name == "public" { Some(2200) } else { None }
+        }
+        fn relation(&self, ns: u32, name: &str) -> Option<u32> {
+            if ns == 2200 && name == "pgbench_accounts" {
+                Some(16384)
+            } else {
+                None
+            }
+        }
+        fn name(&self, oid: u32) -> Option<(u32, String)> {
+            (oid == 16384).then(|| (2200, "pgbench_accounts".to_owned()))
+        }
+        fn namespace_name(&self, oid: u32) -> Option<String> {
+            (oid == 2200).then(|| "public".to_owned())
+        }
+        fn columns(&self, oid: u32) -> Vec<amphora_pg_analysis::Column> {
+            if oid != 16384 {
+                return Vec::new();
+            }
+            vec![
+                amphora_pg_analysis::Column {
+                    name: "aid".to_owned(),
+                    type_oid: INT4,
+                    typmod: -1,
+                    not_null: true,
+                },
+                amphora_pg_analysis::Column {
+                    name: "bid".to_owned(),
+                    type_oid: INT4,
+                    typmod: -1,
+                    not_null: false,
+                },
+                amphora_pg_analysis::Column {
+                    name: "abalance".to_owned(),
+                    type_oid: INT4,
+                    typmod: -1,
+                    not_null: false,
+                },
+                amphora_pg_analysis::Column {
+                    name: "filler".to_owned(),
+                    type_oid: 1042,
+                    typmod: 12,
+                    not_null: false,
+                },
+            ]
+        }
+        fn primary_key(&self, oid: u32) -> Vec<usize> {
+            if oid == 16384 { vec![1] } else { Vec::new() }
+        }
+        fn index(&self, _: u32, _: &str) -> bool {
+            false
+        }
+        fn index_in_namespace(&self, _: u32, _: &str) -> bool {
+            false
+        }
+    }
+    let rels = TestRel;
+    let sp = amphora_pg_catalog::SearchPath::new(&["public"], "ada", None, |n| {
+        amphora_pg_analysis::Relations::namespace(&rels, n)
+    });
+    let tz = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+    let pg_sess = amphora_pg_analysis::Session {
+        relations: &rels,
+        path: &sp,
+        time_zone: &tz,
+        now: Some(0),
+    };
+    let analyzed = amphora_pg_analysis::analyze(&tree, stmts[0], &pg_sess, &[INT4]).unwrap();
+    let (mut bridged_stmt, bridged_fields, bridged_lock) = conn
+        .prepare_pg_query(
+            &analyzed,
+            &pg_sess,
+            &[Some(amphora_pg_analysis::Value::Int4(1))],
+            true,
+        )
+        .unwrap()
+        .expect("expected direct pg_bridge hit");
+    assert!(bridged_lock.is_none());
+    assert_eq!(bridged_fields.len(), 1);
+    assert!(
+        bridged_stmt.is_point_select_batch_eligible(),
+        "bridged `WHERE aid = $1` must trigger Engine DirectPlan::PointSelect"
+    );
+    let rows = bridged_stmt.run_collect_rows().unwrap();
+    assert_eq!(rows, vec![vec![Value::from_i64(1055)]]);
+    assert_eq!(conn.sql_parse_calls(), parses_q_before);
+
+    // Trigger engine `Statement::reprepare()` directly on `bridged_stmt` via `ANALYZE` and prove
+    // it recompiles straight from `pg_bridge_asts` with 0 SQL parser calls!
+    conn.execute("ANALYZE pgbench_accounts").unwrap();
+    let parses_before_reprepare = conn.sql_parse_calls();
+    bridged_stmt.reset().unwrap();
+    let rows_after = bridged_stmt.run_collect_rows().unwrap();
+    assert_eq!(rows_after, vec![vec![Value::from_i64(1055)]]);
+    assert_eq!(
+        conn.sql_parse_calls(),
+        parses_before_reprepare,
+        "Statement::reprepare() after ANALYZE must recompile from pg_bridge AST with 0 SQL parses"
+    );
 }

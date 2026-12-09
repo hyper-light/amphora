@@ -30,6 +30,7 @@ pub(crate) mod main_loop;
 pub(crate) mod optimizer;
 pub(crate) mod order_by;
 pub(crate) mod parallel;
+pub(crate) mod pg_bridge;
 pub(crate) mod plan;
 pub(crate) mod planner;
 pub(crate) mod pragma;
@@ -341,6 +342,11 @@ pub fn translate(
         if valid {
             built.set_direct_plan(Some(plan));
         }
+    }
+    if let Some(bridge_id) = pg_bridge::parse_bridge_sql_id(input) {
+        built
+            .connection
+            .attach_pg_bridge_program(bridge_id, Arc::downgrade(&built.prepared));
     }
     Ok(built)
 }

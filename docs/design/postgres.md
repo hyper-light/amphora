@@ -1652,6 +1652,89 @@ roll back earlier writes, skipping `25P02`, or diverging from PG 19's skip-to-`S
 or any uncharged or retained scratch or `Lease` bytes on idle, explicit-txn `Sync`, or `53200`
 refusal.
 
+## 16. Direct typed `pg_bridge` engine IR (zero SQL-string round-trip, lane W4-B4b)
+
+**The decision.** Analyzed PostgreSQL 19 queries (`amphora_pg_analysis::Query`) lower directly into
+typed Engine AST (`amphora_engine_parser::ast::Stmt`) and prepare directly on `Connection` without
+formatting SQL text or invoking `amphora_engine_parser::Parser`.
+
+```mermaid
+flowchart LR
+  PG["PG 19 Query (amphora-pg-analysis)"] --> IR["lower::ir::lower_ir[_without_fields] / any_point_select_ir (iterative IrBuilder)"]
+  IR --> AST["pg_bridge::ir_stmt_to_ast (iterative AstConverter)"]
+  AST --> PREP["Connection::prepare_pg_ast (AST registry + compile_cmd)"]
+  PREP --> EXEC["DirectPlan / WireTemplate / AnyPointPlan / TxnPlan / VDBE"]
+  PREP -. "Statement::reprepare / choose_plan" .-> AST
+```
+
+1. **Typed lowering IR (`crates/pg-analysis/src/lower.rs`, `pub mod ir`) and iterative AST bridge
+   (`crates/engine/translate/pg_bridge.rs`).**
+   - `lower_ir`, `lower_ir_without_fields`, and `any_point_select_ir` reuse `lower.rs`'s planner
+     (`plan_statement`, lifted aggregate rewrite, CTE pull-up/materialization, `SELECT ... FOR
+     UPDATE` row-lock lowering, strict left-to-right `?1..=?N` bind ordering) through flat heap
+     stacks (`IrBuilder`, zero runtime recursion) to emit typed `IrStmt` / `IrExpr` trees directly.
+   - `pg_bridge::ir_stmt_to_ast` (`AstConverter`, zero runtime recursion) lowers `IrStmt` directly
+     into `ast::Stmt` using exact unquoted `Name::exact(...)` identifiers (preserving `excluded` in
+     `ON CONFLICT` and avoiding double-quoted string fallback), escaped string literals matching
+     `sanitize_string`, and `Unary(Negative, Numeric)` matching `DirectPlan` recognition.
+   - **Eliminated `pg_proc_*` opacity barriers with 100% PG 19 semantic fidelity:**
+     - Native Engine comparison operators (`=`, `<>`, `<`, `<=`, `>`, `>=`) emit directly for all
+       non-`bpchar` exact-order PG types (`int4`, `int8`, `bool`, `text`, `varchar`, `oid`,
+       `regclass`, `name`, `char`, `timestamp`, `timestamptz`) regardless of operand shape
+       (including `HAVING count(*) > $1`, `sum(x) >= 10`, `a + b = 10`, `COALESCE(...) = ...`,
+       and subquery comparisons), exposing clean predicates to the optimizer, index seek,
+       `DirectPlan`, `copy_patch`, and columnar pushdown. `bpchar` comparisons emit native
+       operators only when both operands are stripped (`plain`), retaining `pg_proc_*` (`bpchar*`)
+       whenever unstripped padding could affect equality or ordering.
+     - Zero-cost storage-identity casts (`int48`, `oidtoi8`, `name_text`, `int4up`, `int8up`)
+       unwrap directly and `textcat` lowers to native `||`.
+     - Checked PG 19 arithmetic (`int4pl`/`int4mi`/`int4mul`/`int4div`/`int4mod`/`int4um`,
+       `int8*`), `bpchar` length/padding checks, and special functions remain exact `pg_proc_<oid>`
+       call nodes directly inside `ast::Expr::FunctionCall` (already recognized by `DirectPlan` and
+       `copy_patch` JIT stencils), preserving bit-identical `22003` overflow, `22012`
+       division-by-zero, `22001` truncation, and `21000` cardinality errors.
+
+2. **Connection-local `reprepare` AST registry & observability (`crates/engine/connection.rs`,
+   `crates/engine/translate/mod.rs`).**
+   - `Connection::prepare_pg_ast` and `Connection::prepare_pg_query` compile directly via
+     `compile_cmd` with identical `PrepareOptions::fast_search` and `hand_off_exact_search()`
+     semantics as `prepare_with_parser`, recording `pg_bridge_hits()` (and `pg_bridge_fallbacks()`
+     if any statement declines to `lower()`).
+   - Each bridged program registers its `ast::Cmd` under an internal `"\0pg_bridge:<id>"` key in
+     `TempDbContext::pg_bridge_asts` tracked by `Weak<PreparedProgram>` handles attached in
+     `translate()` strictly after `Arc::get_mut(&mut built.prepared)`. `Statement::reprepare()`
+     (post-`ANALYZE`, `SchemaUpdated`, statistics drift), `Statement::choose_plan()`, and adaptive
+     `hand_off()` resolve `parse_sql` straight from that AST entry with `0` SQL parser calls,
+     prune dead weak handles automatically, bound registry memory by
+     `pager.statement_memory_budget()`, and clear on `Connection::close()`.
+
+3. **Zero-SQL-round-trip wire execution (`crates/amphora/src/postgres/{execute.rs,portal.rs}`).**
+   - Simple Query (`Executor::statement`, `SELECT ... FOR UPDATE`), `WireTemplatePlan` (probing
+     typed `IrStmt` equality directly), `AnyPointPlan` (`any_point_select_ir` without string suffix
+     editing), `FusedInsertPlan`, non-templated `Bind`, and `TxnPlan` all carry `StmtSource::Bridged`
+     (`Rc<ast::Stmt>` with iterative `Connection::pg_stmt_heap_bytes` `Budget::lease` accounting)
+     and fall back cleanly to `StmtSource::Sql` only on `FallbackToLower`.
+
+**Evidence.**
+- `crates/pg-analysis/src/lower.rs`:
+  `w4_b4b_lower_ir_eliminates_comparison_barriers_and_preserves_checked_ops` (plus all existing
+  `amphora-pg-analysis` tests).
+- `crates/amphora/tests/pg_olap_joins.rs`:
+  `w4_b4b_pg_bridge_zero_sql_roundtrip_and_pg19_parity` and
+  `w4_b4b_pg_bridge_direct_plan_wire_template_txn_plan_and_reprepare` (proving `pg_bridge_hits > 0`,
+  `pg_bridge_fallbacks == 0`, `sql_parse_calls` delta `== 0` across Simple Query, Extended Protocol,
+  `pgbench` `select_only`/`simple_update`/`tpcb` `TxnPlan`, `= ANY($1)`, `DirectPlan` eligibility,
+  and post-`ANALYZE` `Statement::reprepare()`, plus exact PG 19 error parity).
+- Full regression suites: `pg_olap_joins`, `postgres_wire_1000x`, `amphora --lib postgres::`,
+  `amphora-engine --test direct_plan_oltp`, and `sqlite_wire_versioned`.
+
+**What would falsify it.** Any bridged OLTP, OLAP, Join, `WireTemplate`, `AnyPointPlan`, `TxnPlan`,
+or post-`ANALYZE` `reprepare()` statement incrementing `sql_parse_calls()` or `pg_bridge_fallbacks()`;
+any `DirectPlan` regression on bridged `WHERE aid = $1` or `UPDATE ... SET abalance = abalance + $1
+WHERE aid = $2`; any silent overflow (`22003`), division-by-zero (`22012`), 3VL `NULL`, `bpchar`
+padding, or `ON CONFLICT` divergence from PostgreSQL 19; or any leaked AST entry in
+`pg_bridge_asts` after `Statement` drop.
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

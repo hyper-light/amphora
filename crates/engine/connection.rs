@@ -98,6 +98,113 @@ pub(crate) struct TempDatabase {
 /// access patterns differ: `database` is read on every temp-qualified
 /// lookup while `committed_schema` is only touched at commit/rollback
 /// boundaries, and `schema_did_change` is flipped from inside `SetCookie`.
+/// Output tuple of [`Connection::prepare_pg_query`]: bound statement, result fields, and optional
+/// row-locking update IR for `SELECT ... FOR UPDATE`.
+pub type PreparedPgTuple = (
+    Statement,
+    Vec<amphora_pg_analysis::Field>,
+    Option<Box<amphora_pg_analysis::lower::ir::IrRowLock>>,
+);
+
+struct PgBridgeAstEntry {
+    cmd: Cmd,
+    weaks: smallvec::SmallVec<[crate::sync::Weak<crate::vdbe::PreparedProgram>; 2]>,
+    bytes: usize,
+    compiling: bool,
+}
+
+pub(crate) struct PgBridgeAstCache {
+    next_id: u64,
+    entries: HashMap<u64, PgBridgeAstEntry>,
+    live_bytes: usize,
+}
+
+impl PgBridgeAstCache {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            entries: HashMap::default(),
+            live_bytes: 0,
+        }
+    }
+
+    fn prune_dead(&mut self) {
+        let mut freed = 0usize;
+        self.entries.retain(|_, entry| {
+            if entry.compiling {
+                return true;
+            }
+            entry.weaks.retain(|w| w.strong_count() > 0);
+            if entry.weaks.is_empty() {
+                freed = freed.saturating_add(entry.bytes);
+                false
+            } else {
+                true
+            }
+        });
+        self.live_bytes = self.live_bytes.saturating_sub(freed);
+    }
+
+    fn register(&mut self, cmd: Cmd, bytes: usize, budget: Option<usize>) -> Result<u64> {
+        self.prune_dead();
+        if let Some(limit) = budget {
+            if self.live_bytes.saturating_add(bytes) > limit {
+                return Err(LimboError::OutOfMemory);
+            }
+        }
+        let id = self.next_id;
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| LimboError::InternalError("pg_bridge AST id overflow".to_owned()))?;
+        self.entries.insert(
+            id,
+            PgBridgeAstEntry {
+                cmd,
+                weaks: smallvec::SmallVec::new(),
+                bytes,
+                compiling: true,
+            },
+        );
+        self.live_bytes = self.live_bytes.saturating_add(bytes);
+        Ok(id)
+    }
+
+    fn attach_program(&mut self, id: u64, weak: crate::sync::Weak<crate::vdbe::PreparedProgram>) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.weaks.retain(|w| w.strong_count() > 0);
+            entry.weaks.push(weak);
+        }
+    }
+
+    fn finish_compile(&mut self, id: u64, ok: bool) {
+        let drop_entry = if !ok {
+            true
+        } else if let Some(entry) = self.entries.get_mut(&id) {
+            entry.compiling = false;
+            entry.weaks.retain(|w| w.strong_count() > 0);
+            entry.weaks.is_empty()
+        } else {
+            false
+        };
+        if drop_entry {
+            if let Some(removed) = self.entries.remove(&id) {
+                self.live_bytes = self.live_bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+
+    fn lookup(&self, id: u64) -> Option<Cmd> {
+        self.entries.get(&id).map(|e| e.cmd.clone())
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.live_bytes = 0;
+    }
+}
+
+/// Per-connection state for the `TEMP` schema and `pg_bridge` AST reprepare cache.
 pub(crate) struct TempDbContext {
     /// Per-connection temp database (`TEMP_DB_ID`/schema `temp`).
     /// Lazily initialized on first temp DDL.
@@ -119,6 +226,15 @@ pub(crate) struct TempDbContext {
     pub(crate) main_schema_generation: AtomicU64,
     /// Active main-schema mutation count; prevents readers from caching torn state.
     pub(crate) main_schema_mutations_in_flight: AtomicU64,
+    /// Connection-local AST registry for `pg_bridge` statements so `Statement::reprepare`,
+    /// `choose_plan`, and adaptive `hand_off` recompile directly from AST with zero SQL parsing.
+    pub(crate) pg_bridge_asts: RwLock<PgBridgeAstCache>,
+    /// Statements compiled via direct typed `pg_bridge` (zero SQL-string round-trip).
+    pub(crate) pg_bridge_hits: AtomicU64,
+    /// PG statements that fell back from `pg_bridge` to SQL-string `lower()`.
+    pub(crate) pg_bridge_fallbacks: AtomicU64,
+    /// Calls to `Dialect::parse` (`amphora_engine_parser::Parser`) on this connection.
+    pub(crate) sql_parse_calls: AtomicU64,
     #[cfg(test)]
     pub(crate) dependent_views_schema_reads: AtomicU64,
     #[cfg(test)]
@@ -135,6 +251,10 @@ impl TempDbContext {
             schema_did_change: AtomicBool::new(false),
             main_schema_generation: AtomicU64::new(0),
             main_schema_mutations_in_flight: AtomicU64::new(0),
+            pg_bridge_asts: RwLock::new(PgBridgeAstCache::new()),
+            pg_bridge_hits: AtomicU64::new(0),
+            pg_bridge_fallbacks: AtomicU64::new(0),
+            sql_parse_calls: AtomicU64::new(0),
             #[cfg(test)]
             dependent_views_schema_reads: AtomicU64::new(0),
             #[cfg(test)]
@@ -3601,6 +3721,7 @@ impl Connection {
 
             let (cmd, byte_offset_end) = {
                 crate::stack::trace_stack!("parse");
+                self.temp.sql_parse_calls.fetch_add(1, Ordering::Relaxed);
                 parse(sql)?
             };
             let cmd = match cmd {
@@ -3681,6 +3802,137 @@ impl Connection {
         prepare_options: &PrepareOptions,
     ) -> Result<Statement> {
         self.prepare_cmd_with_input_and_origin(cmd, input, StatementOrigin::Root, prepare_options)
+    }
+
+    /// Number of statements prepared via direct typed `pg_bridge` (zero SQL-string round-trip).
+    pub fn pg_bridge_hits(&self) -> u64 {
+        self.temp.pg_bridge_hits.load(Ordering::Relaxed)
+    }
+
+    /// Number of PG statements that fell back from `pg_bridge` to SQL-string `lower()`.
+    pub fn pg_bridge_fallbacks(&self) -> u64 {
+        self.temp.pg_bridge_fallbacks.load(Ordering::Relaxed)
+    }
+
+    /// Records a `pg_bridge` fallback to SQL-string `lower()` on this connection.
+    pub fn record_pg_bridge_fallback(&self) {
+        self.temp
+            .pg_bridge_fallbacks
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Number of times `Dialect::parse` (`amphora_engine_parser::Parser`) ran on this connection.
+    pub fn sql_parse_calls(&self) -> u64 {
+        self.temp.sql_parse_calls.load(Ordering::Relaxed)
+    }
+
+    /// Converts a typed PostgreSQL lowered IR statement directly into an Engine [`ast::Stmt`].
+    pub fn pg_ir_to_ast(stmt: &amphora_pg_analysis::lower::ir::IrStmt) -> Result<ast::Stmt> {
+        crate::translate::pg_bridge::ir_stmt_to_ast(stmt)
+    }
+
+    /// Estimates owned heap bytes of an Engine [`ast::Stmt`] iteratively (`CLAUDE.md §2`).
+    pub fn pg_stmt_heap_bytes(stmt: &ast::Stmt) -> usize {
+        crate::translate::pg_bridge::stmt_heap_bytes(stmt)
+    }
+
+    /// Attaches a compiled `PreparedProgram` weak handle to its connection-local `pg_bridge` AST
+    /// entry so `Statement::reprepare`, `choose_plan`, and adaptive `hand_off` keep it alive
+    /// without leaking after `Statement` drop.
+    pub(crate) fn attach_pg_bridge_program(
+        &self,
+        id: u64,
+        weak: crate::sync::Weak<crate::vdbe::PreparedProgram>,
+    ) {
+        self.temp.pg_bridge_asts.write().attach_program(id, weak);
+    }
+
+    /// Prepares a PostgreSQL [`ast::Stmt`] directly into an Engine [`Statement`] without SQL-string
+    /// formatting or invoking `amphora_engine_parser::Parser`.
+    pub fn prepare_pg_ast(self: &Arc<Connection>, stmt: ast::Stmt) -> Result<Statement> {
+        if self.is_closed() {
+            return Err(LimboError::InternalError("Connection closed".to_string()));
+        }
+        let cmd = ast::Cmd::Stmt(stmt);
+        let ast_bytes = match &cmd {
+            ast::Cmd::Stmt(s) => crate::translate::pg_bridge::stmt_heap_bytes(s),
+            _ => 0,
+        };
+        let budget_bytes = self.get_pager().statement_memory_budget();
+        let budget = if budget_bytes > 0 {
+            Some(budget_bytes)
+        } else {
+            None
+        };
+        let id = self
+            .temp
+            .pg_bridge_asts
+            .write()
+            .register(cmd.clone(), ast_bytes, budget)?;
+        let key = crate::translate::pg_bridge::format_bridge_sql_key(id);
+        let prepare_options = PrepareOptions {
+            fast_search: self.background_search() != BackgroundSearch::Off,
+            ..PrepareOptions::default()
+        };
+        let mut prepared = self.prepare_cmd_with_input_and_origin(
+            cmd,
+            &key,
+            StatementOrigin::Root,
+            &prepare_options,
+        );
+        self.temp
+            .pg_bridge_asts
+            .write()
+            .finish_compile(id, prepared.is_ok());
+        if let Ok(stmt) = prepared.as_mut() {
+            stmt.hand_off_exact_search();
+            self.temp.pg_bridge_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        prepared
+    }
+
+    /// Prepares a typed PostgreSQL lowered IR statement directly without SQL-string round-trip.
+    pub fn prepare_pg_ir(
+        self: &Arc<Connection>,
+        stmt: &amphora_pg_analysis::lower::ir::IrStmt,
+    ) -> Result<Statement> {
+        let ast = crate::translate::pg_bridge::ir_stmt_to_ast(stmt)?;
+        self.prepare_pg_ast(ast)
+    }
+
+    /// Lowers and prepares an analyzed PostgreSQL 19 [`amphora_pg_analysis::Query`] directly into
+    /// a bound Engine [`Statement`] without SQL-string formatting or re-parsing.
+    ///
+    /// Returns `Ok(None)` when the query falls back to SQL-string `lower()` (incrementing
+    /// [`Self::pg_bridge_fallbacks`]).
+    pub fn prepare_pg_query(
+        self: &Arc<Connection>,
+        query: &amphora_pg_analysis::Query,
+        session: &amphora_pg_analysis::Session<'_>,
+        params: &[Option<amphora_pg_analysis::Value>],
+        include_fields: bool,
+    ) -> Result<Option<PreparedPgTuple>> {
+        match crate::translate::pg_bridge::bridge_query(query, session, params, include_fields)? {
+            crate::translate::pg_bridge::BridgeOutcome::FallbackToLower => {
+                self.record_pg_bridge_fallback();
+                Ok(None)
+            }
+            crate::translate::pg_bridge::BridgeOutcome::Bridged(bridged) => {
+                let mut stmt = self.prepare_pg_ast(bridged.stmt)?;
+                for (at, value) in bridged.binds.into_iter().enumerate() {
+                    let index = at
+                        .checked_add(1)
+                        .and_then(std::num::NonZero::new)
+                        .ok_or_else(|| {
+                            LimboError::InternalError(
+                                "a statement has too many parameters".to_owned(),
+                            )
+                        })?;
+                    stmt.bind_at(index, value)?;
+                }
+                Ok(Some((stmt, bridged.fields, bridged.lock)))
+            }
+        }
     }
 
     #[amphora_engine_macros::trace_stack]
@@ -6056,6 +6308,15 @@ impl Connection {
     }
 
     pub(crate) fn parse_sql(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+        if let Some(id) = crate::translate::pg_bridge::parse_bridge_sql_id(sql) {
+            if let Some(cmd) = self.temp.pg_bridge_asts.read().lookup(id) {
+                return Ok((Some(cmd), sql.len()));
+            }
+            return Err(LimboError::InternalError(
+                "pg_bridge AST entry missing during reprepare".to_owned(),
+            ));
+        }
+        self.temp.sql_parse_calls.fetch_add(1, Ordering::Relaxed);
         self.db.dialect().parse(sql)
     }
 
@@ -6838,6 +7099,7 @@ impl Connection {
         }
         self.index_methods_on_transaction_rolled_back();
         self.clear_mvcc_log_meta();
+        self.temp.pg_bridge_asts.write().clear();
 
         let is_memory_db = is_memory_like(&self.db.path);
         let should_checkpoint_on_close = pager
