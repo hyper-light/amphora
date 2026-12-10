@@ -66,6 +66,11 @@ pub(crate) const OFF_BA_HEAD: usize = 512;
 /// Byte offset of Peer->Creator ring consumer parked flag (`AtomicU32`), cache line 4.
 pub(crate) const OFF_BA_CONS_PARKED: usize = 520;
 
+/// Byte offset of what the creator says of itself ([`SaidOffsets`]), cache line 5.
+pub(crate) const OFF_CREATOR_SAYS: usize = 640;
+/// Byte offset of what the peer says of itself ([`SaidOffsets`]), cache line 6.
+pub(crate) const OFF_PEER_SAYS: usize = 768;
+
 /// Format: size of the fixed binary control-socket handshake payload `[magic: u64, version: u32, ring_bytes: u32]`.
 pub(crate) const HANDSHAKE_BYTES: usize = 16;
 
@@ -185,7 +190,45 @@ pub(crate) struct RingOffsets {
     pub(crate) data: usize,
 }
 
+/// Offsets of what one side says of itself, in a line it alone writes, and only when it rings its peer or
+/// changes its mind. Zero is nothing said, so a side that says nothing is waited for as if it stayed awake.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SaidOffsets {
+    /// When it last rang its peer, by the host's clock (`AtomicU64`).
+    pub(crate) rang_ns: usize,
+    /// Since when it had been awake as it did (`AtomicU64`).
+    pub(crate) awake_ns: usize,
+    /// Whether it sleeps as soon as it finds nothing (`AtomicU32`).
+    pub(crate) sleeps: usize,
+}
+
+impl SaidOffsets {
+    const fn at(line: usize) -> Self {
+        Self {
+            rang_ns: line,
+            awake_ns: line.saturating_add(8),
+            sleeps: line.saturating_add(16),
+        }
+    }
+}
+
 impl RingSide {
+    /// Offsets of what this endpoint says of itself.
+    pub(crate) const fn own_says(self) -> SaidOffsets {
+        match self {
+            Self::Creator => SaidOffsets::at(OFF_CREATOR_SAYS),
+            Self::Peer => SaidOffsets::at(OFF_PEER_SAYS),
+        }
+    }
+
+    /// Offsets of what the peer endpoint says of itself.
+    pub(crate) const fn peer_says(self) -> SaidOffsets {
+        match self {
+            Self::Creator => Self::Peer.own_says(),
+            Self::Peer => Self::Creator.own_says(),
+        }
+    }
+
     /// Offsets of the outbound (TX) ring for this endpoint.
     pub(crate) const fn tx_offsets(self, ring_bytes: usize) -> RingOffsets {
         match self {

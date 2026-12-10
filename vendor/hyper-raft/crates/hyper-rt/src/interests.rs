@@ -129,7 +129,7 @@ fn route_deregister(packed_holder: u64, raw: i32, generation: u32) {
 /// Per-socket readiness registration metadata owned by crate-managed OS sockets (`tcpsys::Stream`,
 /// `netsys::Socket`): tracks a unique non-zero generation, the owning persistent-driver shard
 /// incarnation (for local or off-shard deregistration), and the shard wait epoch at which each
-/// direction last observed `WouldBlock`/`EAGAIN`.
+/// direction was last found with nothing left ([`SocketRegistration::note_eagain`]).
 #[derive(Debug)]
 pub(crate) struct SocketRegistration {
     raw: i32,
@@ -167,8 +167,9 @@ impl SocketRegistration {
         }
     }
 
-    /// Records that a non-blocking syscall in `direction` returned `WouldBlock`/`EAGAIN` during the
-    /// current shard wait epoch. No-op on non-persistent drivers or off-shard threads.
+    /// Records that a non-blocking syscall in `direction` left nothing there during the current shard
+    /// wait epoch: it returned `WouldBlock`/`EAGAIN`, or it was a stream's read that came back short.
+    /// No-op on non-persistent drivers or off-shard threads.
     #[inline]
     pub(crate) fn note_eagain(&self, direction: Readiness) {
         let Some(slot) = self.eagain_slot(direction) else {

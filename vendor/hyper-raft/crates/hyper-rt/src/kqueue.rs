@@ -1,18 +1,21 @@
-//! The kqueue driver (macOS, BSD): `EVFILT_USER` for kicks, `kevent` with a timeout for the wait
-//! [B: kqueue(2)], through rustix's wrappers. macOS has no completion I/O, so later phases drive
-//! sockets by readiness through the same `wait`.
+//! The kqueue driver (macOS, BSD): `EVFILT_USER` for kicks, the kernel's wait for events
+//! [B: kqueue(2)]. macOS has no completion I/O, so later phases drive sockets by readiness through the
+//! same `wait`. BSD's calls are rustix's `kevent`; macOS's are all [`kevent64`], XNU serving a queue one
+//! record format (`EINVAL` for another).
 //!
-//! On macOS a timed wait is a one-shot `EVFILT_TIMER` with `NOTE_CRITICAL` in the wait's own
-//! `kevent` call, the wait itself untimed: XNU coalesces a `kevent` timeout as it sees fit, so a
-//! 1 ms wait ended at 1.3 ms at the median and a 5 ms one at 6.3 ms, where the critical timer ended
-//! within 0.05 ms of its deadline (measured 2026-10-16, docs/runtime.md §3.6). The shard's tick,
-//! the most a wait may end late, would be `kevent64`'s `NOTE_LEEWAY`, but XNU serves a kqueue one
-//! record format (`EINVAL` for another, `kevent_internal`'s `KQ_KEV32`), the kick's and the
-//! readiness registrations are `kevent`'s, and the tick on Apple silicon is a few microseconds, so
-//! the timer takes none. rustix's timer filter sets no `NOTE_CRITICAL`, so this call is libc's.
+//! On macOS a wait that may not block passes `KEVENT_FLAG_IMMEDIATE`. The loop of a busy shard asks what is
+//! ready once a quantum, and `kevent` with a zero timeout that found nothing slept until a deadline
+//! already past: 14.5 µs a call, 1.9 µs of it CPU, where the flag answers in 0.15 µs (M5 Max, macOS 26.4,
+//! measured 2026-12-10).
+//!
+//! On macOS a timed wait is a one-shot `EVFILT_TIMER` with `NOTE_CRITICAL` in the wait's own call, the
+//! wait itself untimed: XNU coalesces a `kevent` timeout as it sees fit, so a 1 ms wait ended at 1.3 ms at
+//! the median and a 5 ms one at 6.3 ms, where the critical timer ended within 0.05 ms of its deadline
+//! (measured 2026-10-16, docs/runtime.md §3.6). The shard's tick, the most a wait may end late, could be
+//! the timer's `NOTE_LEEWAY`; it is a few microseconds on Apple silicon, so the timer takes none.
 //!
 //! On macOS a readiness arm makes no system call of its own: what it changes rides in the next wait's
-//! `kevent` call, which the loop makes anyway, beside the timer's change.
+//! call, which the loop makes anyway, beside the timer's change.
 //!
 //! - A socket this crate opened is registered for reads once, `EV_ADD | EV_CLEAR`, by its first read wait,
 //!   and the edges are kept in user space ([`crate::epoll_state::EdgeTable`], as the epoll driver keeps
@@ -29,9 +32,7 @@
 //! The queue is created and its kick event registered by [`prepare`] on whatever thread builds
 //! the shard's seed (the registry owns the descriptor and pins each foreign borrow);
 //! the driver itself, which holds an event buffer of raw kernel records, is built on the shard's
-//! own thread by [`KqueueDriver::from_prepared`]. rustix marks `kevent` unsafe because the
-//! output buffer is filled by the kernel; the three calls here pass a change list of valid
-//! events and a buffer with the capacity the call may fill.
+//! own thread by [`KqueueDriver::from_prepared`].
 #![allow(unsafe_code)]
 
 use std::os::fd::OwnedFd;
@@ -40,9 +41,10 @@ use crate::driver::KickFd;
 #[cfg(not(target_os = "macos"))]
 use std::time::Duration;
 
-use rustix::event::kqueue::{
-    Event, EventFilter, EventFlags, UserDefinedFlags, UserFlags, kevent, kqueue,
-};
+use rustix::event::kqueue::kqueue;
+#[cfg(not(target_os = "macos"))]
+use rustix::event::kqueue::{Event, EventFilter, EventFlags, UserDefinedFlags, UserFlags, kevent};
+use rustix::io::Errno;
 
 use crate::driver::{Completion, Driver, DriverKind, Kick, nanos_since, refused};
 #[cfg(target_os = "macos")]
@@ -54,6 +56,10 @@ use crate::interests::{HandleNews, Readiness};
 use rustix::event::{FdSetElement, FdSetIter, fd_set_insert, fd_set_num_elements};
 
 /// Format: the identifier of the kick event on the queue.
+#[cfg(target_os = "macos")]
+const KICK_IDENT: u64 = 0;
+/// Format: the identifier of the kick event on the queue.
+#[cfg(not(target_os = "macos"))]
 const KICK_IDENT: isize = 0;
 
 /// Shape: events drained per wait; a wait that fills the buffer returns and the next wait drains
@@ -63,7 +69,7 @@ const EVENTS_PER_WAIT: usize = 64;
 /// Format: the identifier of a timed wait's timer on the queue (macOS); filters keep their own
 /// identifiers, so the kick's 0 is not in its way.
 #[cfg(target_os = "macos")]
-const TIMER_IDENT: usize = 1;
+const TIMER_IDENT: u64 = 1;
 
 /// The driver.
 pub struct KqueueDriver {
@@ -72,9 +78,9 @@ pub struct KqueueDriver {
     epoch: u64,
     #[cfg(not(target_os = "macos"))]
     events: Vec<Event>,
-    /// The records the wait's `kevent` fills (macOS).
+    /// The records the wait's call fills (macOS).
     #[cfg(target_os = "macos")]
-    events: Vec<libc::kevent>,
+    events: Vec<libc::kevent64_s>,
     nops: Vec<u64>,
     /// A timed wait's timer (macOS).
     #[cfg(target_os = "macos")]
@@ -94,9 +100,9 @@ pub struct KqueueDriver {
     reads: Vec<FdSetElement>,
     #[cfg(target_os = "macos")]
     writes: Vec<FdSetElement>,
-    /// Readiness changes the next wait's `kevent` call makes (macOS), at most [`KqueueDriver::change_room`].
+    /// Readiness changes the next wait's call makes (macOS), at most [`KqueueDriver::change_room`].
     #[cfg(target_os = "macos")]
-    changes: Vec<libc::kevent>,
+    changes: Vec<libc::kevent64_s>,
     /// The refusals of changes made early (`flush_changes`), one a descriptor whatever its tag, which the
     /// next wait returns (macOS); at most `handle_bound`.
     #[cfg(target_os = "macos")]
@@ -106,7 +112,7 @@ pub struct KqueueDriver {
     syscalls: Syscalls,
 }
 
-/// The system calls a driver made (macOS): its `kevent` calls and its descriptor-kind checks (`fstat`).
+/// The system calls a driver made (macOS): its `kevent64` calls and its descriptor-kind checks (`fstat`).
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Syscalls {
@@ -135,7 +141,7 @@ struct Held {
 #[derive(Clone, Copy)]
 enum Path {
     Fifo,
-    Queue { ident: usize },
+    Queue { ident: u64 },
 }
 
 /// A timed wait's one-shot timer: whether one a wait armed has not yet fired, and when it does.
@@ -169,22 +175,93 @@ fn names_one_socket(raw: i32, tag: u64) -> bool {
 /// Whether `change` is a one-shot arm's, which the next arm of its descriptor takes back; a socket's one
 /// registration, and its deletion, are not.
 #[cfg(target_os = "macos")]
-fn is_one_shot(change: &libc::kevent) -> bool {
+fn is_one_shot(change: &libc::kevent64_s) -> bool {
     change.flags & libc::EV_ONESHOT != 0
 }
 
 /// The change that arms (`EV_ADD | EV_ONESHOT`, replacing one armed) or removes (`EV_DELETE`) the
 /// timer, `ns` from now.
 #[cfg(target_os = "macos")]
-fn timer_change(flags: u16, ns: u64) -> libc::kevent {
-    libc::kevent {
-        ident: TIMER_IDENT,
-        filter: libc::EVFILT_TIMER,
-        flags,
+fn timer_change(flags: u16, ns: u64) -> libc::kevent64_s {
+    libc::kevent64_s {
         fflags: libc::NOTE_NSECONDS | libc::NOTE_CRITICAL,
-        data: isize::try_from(ns).unwrap_or(isize::MAX),
-        udata: std::ptr::null_mut(),
+        data: i64::try_from(ns).unwrap_or(i64::MAX),
+        ..change(TIMER_IDENT, libc::EVFILT_TIMER, flags, 0)
     }
+}
+
+/// A change to the registration of `filter` on `ident`, whose events carry `udata`.
+#[cfg(target_os = "macos")]
+const fn change(ident: u64, filter: i16, flags: u16, udata: u64) -> libc::kevent64_s {
+    libc::kevent64_s {
+        ident,
+        filter,
+        flags,
+        fflags: 0,
+        data: 0,
+        udata,
+        ext: [0; 2],
+    }
+}
+
+/// Whether a [`kevent64`] call may sleep until an event.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wait {
+    /// Until the first event.
+    Event,
+    /// Not at all (`KEVENT_FLAG_IMMEDIATE`).
+    Never,
+}
+
+/// Every call on a queue (macOS): makes `changes` in order, then fills `events`, emptied first, with at most
+/// `room` records, the changes' errors and receipts ahead of what is ready, waiting for the first as `wait`
+/// says. An error of a change with no room left for its record is the call's.
+#[cfg(target_os = "macos")]
+fn kevent64(
+    kq: &OwnedFd,
+    changes: &[libc::kevent64_s],
+    events: &mut Vec<libc::kevent64_s>,
+    room: usize,
+    wait: Wait,
+) -> Result<(), Errno> {
+    use std::os::fd::AsRawFd;
+    events.clear();
+    let room = room.min(events.capacity());
+    let flags = match wait {
+        Wait::Event => libc::KEVENT_FLAG_NONE,
+        Wait::Never => libc::KEVENT_FLAG_IMMEDIATE,
+    };
+    let (Ok(nchanges), Ok(nevents)) = (
+        libc::c_int::try_from(changes.len()),
+        libc::c_int::try_from(room),
+    ) else {
+        return Err(Errno::INVAL);
+    };
+    // SAFETY: `changes` is `nchanges` valid records the kernel reads; `events` has room for `nevents`
+    // records (at most its capacity), which the kernel fills at most; a null timeout is none.
+    let filled = unsafe {
+        libc::kevent64(
+            kq.as_raw_fd(),
+            changes.as_ptr(),
+            nchanges,
+            events.as_mut_ptr(),
+            nevents,
+            flags,
+            std::ptr::null(),
+        )
+    };
+    let Ok(filled) = usize::try_from(filled) else {
+        let code = std::io::Error::last_os_error().raw_os_error();
+        return Err(Errno::from_raw_os_error(code.unwrap_or(0)));
+    };
+    if filled > room {
+        return Err(Errno::INVAL);
+    }
+    // SAFETY: the kernel wrote `filled` records, at most the buffer's capacity (checked), into its first
+    // places.
+    unsafe { events.set_len(filled) };
+    Ok(())
 }
 
 impl std::fmt::Debug for KqueueDriver {
@@ -197,8 +274,37 @@ impl std::fmt::Debug for KqueueDriver {
     }
 }
 
-fn user_event(flags: UserFlags, event_flags: EventFlags) -> Event {
-    Event::new(
+/// What the kick event is asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KickChange {
+    /// To be on the queue, each kick told once (`EV_CLEAR`).
+    Register,
+    /// To fire.
+    Trigger,
+}
+
+/// Makes `asked` of the queue's kick event.
+#[cfg(target_os = "macos")]
+fn change_kick(kq: &OwnedFd, asked: KickChange) -> Result<(), Errno> {
+    let (flags, fflags) = match asked {
+        KickChange::Register => (libc::EV_ADD | libc::EV_CLEAR, 0),
+        KickChange::Trigger => (0, libc::NOTE_TRIGGER),
+    };
+    let kick = libc::kevent64_s {
+        fflags,
+        ..change(KICK_IDENT, libc::EVFILT_USER, flags, 0)
+    };
+    kevent64(kq, &[kick], &mut Vec::new(), 0, Wait::Never)
+}
+
+/// Makes `asked` of the queue's kick event.
+#[cfg(not(target_os = "macos"))]
+fn change_kick(kq: &OwnedFd, asked: KickChange) -> Result<(), Errno> {
+    let (flags, event_flags) = match asked {
+        KickChange::Register => (UserFlags::empty(), EventFlags::ADD | EventFlags::CLEAR),
+        KickChange::Trigger => (UserFlags::TRIGGER, EventFlags::empty()),
+    };
+    let kick = Event::new(
         EventFilter::User {
             ident: KICK_IDENT,
             flags,
@@ -206,30 +312,24 @@ fn user_event(flags: UserFlags, event_flags: EventFlags) -> Event {
         },
         event_flags,
         std::ptr::null_mut(),
-    )
+    );
+    let mut none: Vec<Event> = Vec::new();
+    // SAFETY: the change list is one valid event; the empty output vector receives nothing.
+    unsafe { kevent(kq, &[kick], &mut none, None) }.map(|_| ())
 }
 
 /// Creates the queue and registers the kick event; the descriptor is owned by the registry slot
 /// that the shard registers into (closed at unregistration, never leaked).
 pub fn prepare() -> Result<OwnedFd, RtError> {
     let kq = kqueue().map_err(|e| refused("kqueue", e))?;
-    let register = user_event(UserFlags::empty(), EventFlags::ADD | EventFlags::CLEAR);
-    let mut none: Vec<Event> = Vec::new();
-    // SAFETY: the change list is one valid event; the empty output vector receives nothing.
-    unsafe { kevent(&kq, &[register], &mut none, None) }
-        .map_err(|e| refused("kevent(EV_ADD EVFILT_USER)", e))?;
+    change_kick(&kq, KickChange::Register).map_err(|e| refused("kevent(EV_ADD EVFILT_USER)", e))?;
     Ok(kq)
 }
 
 /// Triggers the kick event on `kq`; safe from any thread. A closed slot (the shard unregistered)
-/// makes it a no-op.
+/// makes it a no-op, and a closed queue's error is ignored.
 pub fn trigger(kq: &KickFd) {
-    let _ = kq.with(|kq| {
-        let trigger = user_event(UserFlags::TRIGGER, EventFlags::empty());
-        let mut none: Vec<Event> = Vec::new();
-        // SAFETY: one valid change record on an open queue; a closed queue returns an error we ignore.
-        let _ = unsafe { kevent(kq, &[trigger], &mut none, None) };
-    });
+    let _ = kq.with(|kq| change_kick(kq, KickChange::Trigger));
 }
 
 impl KqueueDriver {
@@ -299,8 +399,7 @@ impl KqueueDriver {
             }
             return Ok(Path::Fifo);
         }
-        let ident =
-            usize::try_from(raw).map_err(|_| refused("kevent(EV_ADD)", rustix::io::Errno::BADF))?;
+        let ident = u64::try_from(raw).map_err(|_| refused("kevent(EV_ADD)", Errno::BADF))?;
         let needed = [Readiness::READ, Readiness::WRITE]
             .into_iter()
             .filter(|direction| want.contains(*direction))
@@ -327,7 +426,7 @@ impl KqueueDriver {
     /// Makes early the queued changes but `ident`'s `same` one-shot ones, which the arm of `ident` takes
     /// back: they leave the queue unmade, and come back to it when the call fails.
     #[cfg(target_os = "macos")]
-    fn flush_others(&mut self, ident: usize, same: usize) -> Result<(), RtError> {
+    fn flush_others(&mut self, ident: u64, same: usize) -> Result<(), RtError> {
         // An arm queues one change a direction and takes back those before it (`disarm`).
         let mut saved = [None; 2];
         if same > saved.len() {
@@ -356,21 +455,14 @@ impl KqueueDriver {
     /// Queues `ident`'s one-shot registration in each direction `want` names for the next wait's call, in
     /// the room [`KqueueDriver::path`] made.
     #[cfg(target_os = "macos")]
-    fn queue_changes(&mut self, ident: usize, want: Readiness, tag: u64) {
-        let udata = core::ptr::without_provenance_mut(usize::try_from(tag).unwrap_or(usize::MAX));
+    fn queue_changes(&mut self, ident: u64, want: Readiness, tag: u64) {
         for (direction, filter) in [
             (Readiness::READ, libc::EVFILT_READ),
             (Readiness::WRITE, libc::EVFILT_WRITE),
         ] {
             if want.contains(direction) {
-                self.changes.push(libc::kevent {
-                    ident,
-                    filter,
-                    flags: libc::EV_ADD | libc::EV_ONESHOT,
-                    fflags: 0,
-                    data: 0,
-                    udata,
-                });
+                self.changes
+                    .push(change(ident, filter, libc::EV_ADD | libc::EV_ONESHOT, tag));
             }
         }
     }
@@ -378,7 +470,7 @@ impl KqueueDriver {
     /// Queues `flags` on `ident`'s read filter, registered under `data`, for the next wait's call; the
     /// changes queued before it are made early when the call has no room for one more.
     #[cfg(target_os = "macos")]
-    fn queue_read_filter(&mut self, ident: usize, flags: u16, data: u64) -> Result<(), RtError> {
+    fn queue_read_filter(&mut self, ident: u64, flags: u16, data: u64) -> Result<(), RtError> {
         let room = self.change_room();
         if room == 0 {
             return Err(RtError::Capacity {
@@ -389,14 +481,8 @@ impl KqueueDriver {
         if self.changes.len() >= room {
             self.flush_changes()?;
         }
-        self.changes.push(libc::kevent {
-            ident,
-            filter: libc::EVFILT_READ,
-            flags,
-            fflags: 0,
-            data: 0,
-            udata: core::ptr::without_provenance_mut(usize::try_from(data).unwrap_or(usize::MAX)),
-        });
+        self.changes
+            .push(change(ident, libc::EVFILT_READ, flags, data));
         Ok(())
     }
 
@@ -404,8 +490,7 @@ impl KqueueDriver {
     /// on one queued now for a socket the table does not know, or whose number an earlier socket held.
     #[cfg(target_os = "macos")]
     fn arm_read_edge(&mut self, raw: i32, tag: u64) -> Result<(), RtError> {
-        let ident =
-            usize::try_from(raw).map_err(|_| refused("kevent(EV_ADD)", rustix::io::Errno::BADF))?;
+        let ident = u64::try_from(raw).map_err(|_| refused("kevent(EV_ADD)", Errno::BADF))?;
         let data = match self.edges.arm(raw, Readiness::READ, tag)? {
             ArmAction::None => return Ok(()),
             ArmAction::Add { data } | ArmAction::Replace { data } => data,
@@ -417,7 +502,7 @@ impl KqueueDriver {
 
     /// Takes back a registration of `ident` queued and not yet made; whether there was one.
     #[cfg(target_os = "macos")]
-    fn forget_queued_registration(&mut self, ident: usize) -> bool {
+    fn forget_queued_registration(&mut self, ident: u64) -> bool {
         let queued = self.changes.len();
         self.changes
             .retain(|change| change.ident != ident || change.flags & libc::EV_CLEAR == 0);
@@ -431,7 +516,7 @@ impl KqueueDriver {
         if let Ok(index) = self.fifos.binary_search_by_key(&raw, |f| f.raw) {
             self.fifos.remove(index);
         }
-        if let Ok(ident) = usize::try_from(raw) {
+        if let Ok(ident) = u64::try_from(raw) {
             self.changes
                 .retain(|change| change.ident != ident || !is_one_shot(change));
         }
@@ -473,7 +558,6 @@ impl KqueueDriver {
     /// fails leaves every change queued: each is safe to make twice, in the order queued.
     #[cfg(target_os = "macos")]
     fn flush_changes(&mut self) -> Result<(), RtError> {
-        use std::os::fd::AsRawFd;
         let made = self.changes.len();
         if made > self.events.capacity() {
             return Err(RtError::Capacity {
@@ -481,54 +565,22 @@ impl KqueueDriver {
                 bound: self.events.capacity(),
             });
         }
-        let room = libc::c_int::try_from(made).map_err(|_| RtError::Capacity {
-            what: "kevent receipts",
-            bound: self.events.capacity(),
-        })?;
         for change in &mut self.changes {
             change.flags |= libc::EV_RECEIPT;
         }
-        let zero = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        let changes = self.changes.as_ptr();
-        self.events.clear();
-        let receipts = self.events.as_mut_ptr();
-        let outcome = self.kq.with(|kq| {
-            // SAFETY: the change list is `room` valid records; the output buffer has room for `room`
-            // records (checked against its capacity above), which the kernel fills at most; the zero
-            // timeout is a live timespec read during the call.
-            let filled = unsafe {
-                libc::kevent(
-                    kq.as_raw_fd(),
-                    changes,
-                    room,
-                    receipts,
-                    room,
-                    &raw const zero,
-                )
-            };
-            usize::try_from(filled).map_err(|_| std::io::Error::last_os_error())
-        });
+        let queue = self.kq;
+        let outcome =
+            queue.with(|kq| kevent64(kq, &self.changes, &mut self.events, made, Wait::Never));
         for change in &mut self.changes {
             change.flags &= !libc::EV_RECEIPT;
         }
         let outcome = outcome.ok_or(RtError::DriverLost)?;
         self.syscalls.kevent = self.syscalls.kevent.saturating_add(1);
-        let filled = outcome.map_err(|error| {
-            match rustix::io::Errno::from_raw_os_error(error.raw_os_error().unwrap_or(0)) {
-                rustix::io::Errno::BADF => RtError::DriverLost,
-                other => refused("kevent(EV_RECEIPT)", other),
-            }
+        outcome.map_err(|errno| match errno {
+            Errno::BADF => RtError::DriverLost,
+            other => refused("kevent(EV_RECEIPT)", other),
         })?;
-        if filled > made {
-            return Err(refused("kevent(EV_RECEIPT)", rustix::io::Errno::INVAL));
-        }
         self.changes.clear();
-        // SAFETY: the kernel wrote `filled` records, at most the buffer's capacity (checked), into its
-        // first places.
-        unsafe { self.events.set_len(filled) };
         let mut kept = Ok(());
         for receipt in &self.events {
             if receipt.flags & libc::EV_ERROR == 0 || receipt.data == 0 {
@@ -540,7 +592,7 @@ impl KqueueDriver {
                 .unwrap_or(libc::EINVAL);
             // Each change names a descriptor taken from an `i32` (`path`).
             let held = i32::try_from(receipt.ident)
-                .map_err(|_| refused("kevent(EV_RECEIPT)", rustix::io::Errno::INVAL))
+                .map_err(|_| refused("kevent(EV_RECEIPT)", Errno::INVAL))
                 .and_then(|raw| match refused_change(&mut self.edges, receipt, code) {
                     Some(refusal) => hold(&mut self.held, self.handle_bound, raw, refusal),
                     None => Ok(()),
@@ -579,8 +631,8 @@ impl KqueueDriver {
             .ok_or(RtError::DriverLost)?;
         if let Err(e) = outcome {
             return match e {
-                rustix::io::Errno::INTR => Ok(()),
-                rustix::io::Errno::BADF => Err(RtError::DriverLost),
+                Errno::INTR => Ok(()),
+                Errno::BADF => Err(RtError::DriverLost),
                 other => Err(refused("kevent", other)),
             };
         }
@@ -615,7 +667,6 @@ impl KqueueDriver {
         out: &mut Vec<Completion>,
         from: usize,
     ) -> Result<bool, RtError> {
-        use std::os::fd::AsRawFd;
         let due_ns = match timeout_ns {
             None | Some(0) => None,
             Some(ns) => Some(self.now_ns().saturating_add(ns)),
@@ -629,47 +680,30 @@ impl KqueueDriver {
         };
         // Room for it: the readiness changes stop one short of the buffer (`change_room`).
         self.changes.extend(timer);
-        let zero = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        let timeout = if dont_wait || timeout_ns == Some(0) {
-            std::ptr::from_ref(&zero)
+        let wait = if dont_wait || timeout_ns == Some(0) {
+            Wait::Never
         } else {
-            std::ptr::null()
+            Wait::Event
         };
-        let changes = self.changes.as_ptr();
-        let nchanges = libc::c_int::try_from(self.changes.len()).unwrap_or(0);
-        self.events.clear();
-        let capacity = libc::c_int::try_from(self.events.capacity()).unwrap_or(libc::c_int::MAX);
-        let events = self.events.as_mut_ptr();
-        let outcome = self
-            .kq
-            .with(|kq| {
-                // SAFETY: the change list is `nchanges` valid records; the output buffer has room
-                // for `capacity` records, which the kernel fills at most; the timeout, when given,
-                // is a live timespec read during the call.
-                let filled = unsafe {
-                    libc::kevent(kq.as_raw_fd(), changes, nchanges, events, capacity, timeout)
-                };
-                usize::try_from(filled).map_err(|_| std::io::Error::last_os_error())
-            })
+        let room = self.events.capacity();
+        let queue = self.kq;
+        let outcome = queue
+            .with(|kq| kevent64(kq, &self.changes, &mut self.events, room, wait))
             .ok_or(RtError::DriverLost)?;
         self.syscalls.kevent = self.syscalls.kevent.saturating_add(1);
-        if let Err(error) = &outcome {
-            let errno = rustix::io::Errno::from_raw_os_error(error.raw_os_error().unwrap_or(0));
-            if errno != rustix::io::Errno::INTR {
-                // The call failed outright, so which changes it made is unknown: each readiness change is
-                // safe to make twice and stays for the next wait; the timer's goes, and the timer is as it
-                // was.
-                if timer.is_some() {
-                    self.changes.pop();
-                }
-                return Err(match errno {
-                    rustix::io::Errno::BADF => RtError::DriverLost,
-                    other => refused("kevent", other),
-                });
+        if let Err(errno) = outcome
+            && errno != Errno::INTR
+        {
+            // The call failed outright, so which changes it made is unknown: each readiness change is
+            // safe to make twice and stays for the next wait; the timer's goes, and the timer is as it
+            // was.
+            if timer.is_some() {
+                self.changes.pop();
             }
+            return Err(match errno {
+                Errno::BADF => RtError::DriverLost,
+                other => refused("kevent", other),
+            });
         }
         // A change is applied before the call waits, so an interrupted wait applied it too.
         self.changes.clear();
@@ -677,15 +711,9 @@ impl KqueueDriver {
             self.timer.armed = due_ns.is_some();
             self.timer.due_ns = due_ns.unwrap_or(0);
         }
-        let Ok(filled) = outcome else {
+        if outcome.is_err() {
             return Ok(true);
-        };
-        if filled > self.events.capacity() {
-            return Err(refused("kevent", rustix::io::Errno::INVAL));
         }
-        // SAFETY: the kernel wrote `filled` records, at most the buffer's capacity (checked), into
-        // its first places.
-        unsafe { self.events.set_len(filled) };
         for ev in &self.events {
             if ev.filter == libc::EVFILT_TIMER && ev.ident == TIMER_IDENT {
                 // The timeout passed (or, `EV_ERROR`, a timer already fired was not there to
@@ -701,10 +729,7 @@ impl KqueueDriver {
                     .unwrap_or(libc::EINVAL);
                 if !readiness {
                     // The timer and the readiness registrations are the only changes made here.
-                    return Err(refused(
-                        "kevent change",
-                        rustix::io::Errno::from_raw_os_error(code),
-                    ));
+                    return Err(refused("kevent change", Errno::from_raw_os_error(code)));
                 }
                 // A readiness registration the OS refused, which refuses the handle's waits in the
                 // directions it names (`Driver::arm`).
@@ -719,12 +744,17 @@ impl KqueueDriver {
                 libc::EVFILT_WRITE => Readiness::WRITE,
                 _ => Readiness::READ,
             };
-            let user_data = u64::try_from(ev.udata.addr()).unwrap_or(0);
             let done = if ev.flags & libc::EV_CLEAR != 0 {
-                self.edges.on_kernel_event(user_data, fired)
+                // The end of the stream is told once, in the edge it came with, its last bytes' too.
+                let ended = if ev.flags & libc::EV_EOF != 0 {
+                    fired
+                } else {
+                    Readiness::NONE
+                };
+                self.edges.on_kernel_event(ev.udata, fired, ended)
             } else {
                 Some(Completion {
-                    user_data,
+                    user_data: ev.udata,
                     result: fired.bits(),
                 })
             };
@@ -732,7 +762,7 @@ impl KqueueDriver {
                 report(out, from, done);
             }
         }
-        Ok(filled != 0)
+        Ok(!self.events.is_empty())
     }
 
     /// Waits into `out`, whose completions past `from` are this wait's: each handle's once (`report`).
@@ -787,7 +817,7 @@ impl KqueueDriver {
                     )
                 } {
                     Ok(_) => Ok(true),
-                    Err(rustix::io::Errno::INTR) => Ok(false),
+                    Err(Errno::INTR) => Ok(false),
                     Err(error) => Err(refused("select(FIFO)", error)),
                 }
             })
@@ -849,7 +879,7 @@ impl KqueueDriver {
         if unsafe { libc::fstat(raw, stat.as_mut_ptr()) } < 0 {
             return Err(refused(
                 "fstat(readiness)",
-                rustix::io::Errno::from_raw_os_error(
+                Errno::from_raw_os_error(
                     std::io::Error::last_os_error()
                         .raw_os_error()
                         .unwrap_or(libc::EBADF),
@@ -925,15 +955,14 @@ fn hold(
 /// nothing for a deletion (a socket closed before its deletion was made took its registration with it) or
 /// for a registration whose socket is gone, else the refusal, under the tag the waits are known by.
 #[cfg(target_os = "macos")]
-fn refused_change(edges: &mut EdgeTable, ev: &libc::kevent, code: i32) -> Option<Completion> {
+fn refused_change(edges: &mut EdgeTable, ev: &libc::kevent64_s, code: i32) -> Option<Completion> {
     if ev.flags & libc::EV_DELETE != 0 {
         return None;
     }
-    let udata = u64::try_from(ev.udata.addr()).unwrap_or(0);
     let tag = if ev.flags & libc::EV_CLEAR != 0 {
-        edges.refuse(i32::try_from(ev.ident).ok()?, udata)?
+        edges.refuse(i32::try_from(ev.ident).ok()?, ev.udata)?
     } else {
-        udata
+        ev.udata
     };
     Some(refusal(ev, tag, code))
 }
@@ -943,7 +972,7 @@ fn refused_change(edges: &mut EdgeTable, ev: &libc::kevent, code: i32) -> Option
 /// kqueue's own descriptor takes a read filter alone, so its write filter is refused while its read filter
 /// stands).
 #[cfg(target_os = "macos")]
-fn refusal(ev: &libc::kevent, tag: u64, code: i32) -> Completion {
+fn refusal(ev: &libc::kevent64_s, tag: u64, code: i32) -> Completion {
     let directions = if code == libc::EBADF {
         Readiness::READ.union(Readiness::WRITE)
     } else if ev.filter == libc::EVFILT_WRITE {
@@ -1106,7 +1135,7 @@ impl Driver for KqueueDriver {
         if !self.edges.deregister(raw, tag) {
             return;
         }
-        if let Ok(ident) = usize::try_from(raw)
+        if let Ok(ident) = u64::try_from(raw)
             && !self.forget_queued_registration(ident)
         {
             let _ = self.queue_read_filter(ident, libc::EV_DELETE, 0);
@@ -1267,6 +1296,65 @@ mod tests {
             return Err("wrong fixture driver".into());
         };
         Ok((KqueueDriver::from_prepared(fd), registration, kick))
+    }
+
+    /// The context switches this process has made, which macOS counts a process and not a thread
+    /// (`getrusage`): a thread that sleeps makes one.
+    fn switches() -> i64 {
+        // SAFETY: zeroed rusage is a valid out-parameter, which getrusage fills for this process.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) },
+            0
+        );
+        usage.ru_nvcsw + usage.ru_nivcsw
+    }
+
+    /// Do: in a process of its own, where no other thread runs, ask a driver with a socket registered what is
+    /// ready, without waiting, while nothing is. Expect: fewer context switches than asks: a zero timeout given
+    /// to `kevent` slept at every one, 13 to 19 µs of a busy shard's time each.
+    #[test]
+    fn asking_what_is_ready_never_sleeps() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::fd::AsRawFd as _;
+        /// Format: the variable that tells the child it is the run alone.
+        const ALONE: &str = "HYPER_RT_KQUEUE_ALONE";
+        /// Shape: asks, so that a switch each stands far past the few any process makes in their time.
+        const ASKS: i64 = 1_000;
+        if std::env::var_os(ALONE).is_none() {
+            let name = "kqueue::tests::asking_what_is_ready_never_sleeps";
+            let run = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", name, "--test-threads=1", "--nocapture"])
+                .env(ALONE, "1")
+                .output()?;
+            let told = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                run.status.success() && told.contains("1 passed"),
+                "{told}{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return Ok(());
+        }
+        let (ours, _peer) = std::os::unix::net::UnixStream::pair()?;
+        let (mut driver, registration, _kick) = fixture()?;
+        let raw = ours.as_raw_fd();
+        driver.arm(
+            raw,
+            Readiness::READ,
+            crate::interests::socket_tag_of_gen(raw, 1),
+        )?;
+        let mut out = Vec::new();
+        driver.wait(Some(0), &mut out)?;
+        let before = switches();
+        for _ in 0..ASKS {
+            driver.wait(Some(0), &mut out)?;
+        }
+        let made = switches() - before;
+        assert!(out.is_empty(), "nothing was ready: {out:?}");
+        assert!(made < ASKS, "{ASKS} asks made {made} context switches");
+        drop(driver);
+        drop(registration);
+        Ok(())
     }
 
     /// Do: round after round, find a socket empty, arm it, have its peer send a byte, wait, read it, first
@@ -1616,10 +1704,7 @@ mod tests {
     /// refuses: a kqueue takes a read filter alone (XNU `kqueue_kqfilter`: `EINVAL` for any other).
     fn readable_queue() -> Result<OwnedFd, Box<dyn std::error::Error>> {
         let queue = prepare()?;
-        let fire = user_event(UserFlags::TRIGGER, EventFlags::empty());
-        let mut none: Vec<Event> = Vec::new();
-        // SAFETY: one valid change record on an open queue; the empty output vector receives nothing.
-        unsafe { kevent(&queue, &[fire], &mut none, None) }?;
+        change_kick(&queue, KickChange::Trigger)?;
         Ok(queue)
     }
 
@@ -1897,42 +1982,19 @@ mod tests {
     }
 
     /// A kernel record's descriptor, filter and tag.
-    type Record = (usize, i16, u64);
+    type Record = (u64, i16, u64);
 
     /// What the kernel holds ready on the driver's queue, drained by a call of the test's own that makes no
     /// change and waits for nothing: each registration made that fired.
     fn ready_on_queue(driver: &KqueueDriver) -> Result<Vec<Record>, Box<dyn std::error::Error>> {
-        use std::os::fd::AsRawFd as _;
-        let mut ready: Vec<libc::kevent> = Vec::with_capacity(EVENTS_PER_WAIT);
-        let capacity = libc::c_int::try_from(ready.capacity())?;
-        let buffer = ready.as_mut_ptr();
-        let zero = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        let filled = driver
+        let mut ready = Vec::with_capacity(EVENTS_PER_WAIT);
+        driver
             .kq
-            .with(|kq| {
-                // SAFETY: no changes; the buffer has room for `capacity` records; the zero timeout is a live
-                // timespec read during the call.
-                let filled = unsafe {
-                    libc::kevent(
-                        kq.as_raw_fd(),
-                        std::ptr::null(),
-                        0,
-                        buffer,
-                        capacity,
-                        &raw const zero,
-                    )
-                };
-                usize::try_from(filled).map_err(|_| std::io::Error::last_os_error())
-            })
+            .with(|kq| kevent64(kq, &[], &mut ready, EVENTS_PER_WAIT, Wait::Never))
             .ok_or("the driver's queue is open")??;
-        // SAFETY: the kernel wrote `filled` records, at most `capacity`, into the buffer's first places.
-        unsafe { ready.set_len(filled) };
         Ok(ready
             .iter()
-            .map(|ev| (ev.ident, ev.filter, u64::try_from(ev.udata.addr()).unwrap()))
+            .map(|ev| (ev.ident, ev.filter, ev.udata))
             .collect())
     }
 
@@ -2014,13 +2076,7 @@ mod tests {
             let queued: Vec<Record> = driver
                 .changes
                 .iter()
-                .map(|change| {
-                    (
-                        change.ident,
-                        change.filter,
-                        u64::try_from(change.udata.addr()).unwrap(),
-                    )
-                })
+                .map(|change| (change.ident, change.filter, change.udata))
                 .collect();
             let mut out = Vec::new();
             driver.wait(Some(0), &mut out)?;
@@ -2047,7 +2103,7 @@ mod tests {
                 );
                 assert_eq!(
                     queued,
-                    [(usize::try_from(raw)?, libc::EVFILT_WRITE, old_tag)],
+                    [(u64::try_from(raw)?, libc::EVFILT_WRITE, old_tag)],
                     "the socket's change queued as the arm found it"
                 );
                 assert_eq!(
@@ -2474,23 +2530,15 @@ mod tests {
     #[test]
     fn a_timed_wait_is_a_critical_timer_for_its_own_timeout() {
         let change = timer_change(libc::EV_ADD | libc::EV_ONESHOT, WAIT_NS);
-        // Copied out: `kevent` is packed on some targets, so its fields are not borrowed.
-        let (ident, filter, flags, fflags, data) = (
-            change.ident,
-            change.filter,
-            change.flags,
-            change.fflags,
-            change.data,
-        );
-        assert_eq!(filter, libc::EVFILT_TIMER);
-        assert_eq!(ident, TIMER_IDENT);
-        assert_eq!(flags, libc::EV_ADD | libc::EV_ONESHOT);
+        assert_eq!(change.filter, libc::EVFILT_TIMER);
+        assert_eq!(change.ident, TIMER_IDENT);
+        assert_eq!(change.flags, libc::EV_ADD | libc::EV_ONESHOT);
         assert_eq!(
-            fflags & (libc::NOTE_NSECONDS | libc::NOTE_CRITICAL),
+            change.fflags & (libc::NOTE_NSECONDS | libc::NOTE_CRITICAL),
             libc::NOTE_NSECONDS | libc::NOTE_CRITICAL,
             "nanoseconds, critical: no coalescing"
         );
-        assert_eq!(data, WAIT_NS as isize);
+        assert_eq!(change.data, i64::try_from(WAIT_NS).unwrap());
         let kq = prepare().unwrap();
         let registration =
             crate::registry::register(2, 1, crate::runtime::register_kick(Some(kq))).unwrap();

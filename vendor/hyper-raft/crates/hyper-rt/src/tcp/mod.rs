@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::error::RtError;
 use crate::interests::Readiness;
 use crate::netsys::{Family, Io};
-use crate::readiness::ready;
+use crate::readiness::{Target, ready};
 use crate::sync::cell::{CellRef, claim};
 use crate::tcpsys::{self, Stream};
 
@@ -449,7 +449,7 @@ impl TcpStream {
     pub fn try_read(&self, buf: &mut [u8]) -> Result<Option<usize>, RtError> {
         Ok(match tcpsys::read(&self.stream, buf)? {
             Io::Ready(n) => {
-                self.stream.note_ready(Readiness::READ);
+                self.note_read(n, buf.len());
                 Some(n)
             }
             Io::WouldBlock => {
@@ -463,10 +463,35 @@ impl TcpStream {
     /// Reads into `buf`, awaiting readability when nothing is ready: the byte count, or zero at end of
     /// stream (the peer closed its write half).
     pub async fn read(&self, buf: &mut [u8]) -> Result<usize, RtError> {
+        self.read_with(buf.len(), || tcpsys::read(&self.stream, buf))
+            .await
+    }
+
+    /// Reads into `bufs` in order, in one call, awaiting readability when nothing is ready.
+    pub async fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize, RtError> {
+        let room = bufs
+            .iter()
+            .fold(0usize, |room, buf| room.saturating_add(buf.len()));
+        self.read_with(room, || tcpsys::read_vectored(&self.stream, bufs))
+            .await
+    }
+
+    /// Reads with `take`, which offers the kernel `room` bytes, awaiting readability when nothing is ready. A
+    /// stream its last read emptied ([`TcpStream::note_read`]), with no wait of the driver's since, is
+    /// awaited first: asking it would only find it empty.
+    async fn read_with(
+        &self,
+        room: usize,
+        mut take: impl FnMut() -> Result<Io<usize>, RtError>,
+    ) -> Result<usize, RtError> {
+        let target = self.stream.target(Readiness::READ);
+        if room > 0 && matches!(target, Target::Socket { clear_epoch, .. } if clear_epoch != 0) {
+            ready(target, false).await?;
+        }
         loop {
-            match tcpsys::read(&self.stream, buf)? {
+            match take()? {
                 Io::Ready(n) => {
-                    self.stream.note_ready(Readiness::READ);
+                    self.note_read(n, room);
                     return Ok(n);
                 }
                 Io::WouldBlock => {
@@ -478,20 +503,17 @@ impl TcpStream {
         }
     }
 
-    /// Reads into `bufs` in order, in one call, awaiting readability when nothing is ready.
-    pub async fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize, RtError> {
-        loop {
-            match tcpsys::read_vectored(&self.stream, bufs)? {
-                Io::Ready(n) => {
-                    self.stream.note_ready(Readiness::READ);
-                    return Ok(n);
-                }
-                Io::WouldBlock => {
-                    self.stream.note_eagain(Readiness::READ);
-                    self.readable().await?;
-                }
-                Io::Interrupted | Io::Astray => {}
-            }
+    /// Notes what a read that took `n` of the `room` bytes offered left behind. One that came back short
+    /// emptied the stream (epoll(7), Q9: "if you call read(2) by asking to read a certain amount of data and
+    /// read(2) returns a lower number of bytes, you can be sure of having exhausted the read I/O space"), so
+    /// what comes next, the end included, is an edge, as after `EAGAIN`. A peer that marks its stream, with
+    /// TCP urgent data or descriptors passed on a local socket, ends a read at the mark: these reads carry
+    /// neither, and what follows the mark in the same edge is told with the next.
+    fn note_read(&self, n: usize, room: usize) {
+        if n > 0 && n < room {
+            self.stream.note_eagain(Readiness::READ);
+        } else {
+            self.stream.note_ready(Readiness::READ);
         }
     }
 

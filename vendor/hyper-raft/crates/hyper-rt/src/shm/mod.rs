@@ -31,7 +31,12 @@
 //! ends the sleep at once. On a shard the socket is registered with an edge-triggered driver once, and its
 //! doorbells are left unread but for a buffer of them; before a sleep it is asked for the peer's end unless a
 //! ring of the peer's just found it open, since an end that came in a doorbell's own edge is told only once.
-//! Where the OS keeps no fine per-thread CPU clock (Windows), a side sleeps without the second look.
+//!
+//! A side looks only while looking costs its waits no more than sleeping would: where its peer takes longer over
+//! an answer than a sleep costs, as over a long pipeline, it sleeps at once, and says so in the mapping, where
+//! its peer, which would then have to wake it, does the same. Each learns it from its own waits, slept through
+//! or not, since a side that rings says when it did and since when it had been awake. Where the OS keeps no fine
+//! per-thread CPU clock (Windows), a side always sleeps at once.
 
 mod layout;
 mod os;

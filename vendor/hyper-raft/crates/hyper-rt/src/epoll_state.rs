@@ -68,6 +68,9 @@ struct EdgeEntry {
     tag: u64,
     wanted: Readiness,
     ready: Readiness,
+    /// Directions the kernel told the end of, which no later edge tells again: ready for as long as the
+    /// socket is registered, whatever its reads found.
+    ended: Readiness,
     occupied: bool,
 }
 
@@ -79,6 +82,7 @@ impl EdgeEntry {
             tag: 0,
             wanted: Readiness::NONE,
             ready: Readiness::NONE,
+            ended: Readiness::NONE,
             occupied: false,
         }
     }
@@ -170,7 +174,8 @@ impl EdgeTable {
         self.stats
     }
 
-    /// Clears cached readiness for `raw` in `direction` after the caller observed `WouldBlock`/`EAGAIN`.
+    /// Clears cached readiness for `raw` in `direction` after the caller found nothing left there
+    /// (`WouldBlock`/`EAGAIN`, or a stream read that came back short), except the end of it, which stays.
     pub(crate) fn clear_readiness(&mut self, raw: i32, direction: Readiness, tag: u64) {
         let Some(slot) = self.find_slot(raw) else {
             return;
@@ -179,7 +184,7 @@ impl EdgeTable {
             return;
         };
         if entry.occupied && entry.tag == tag {
-            entry.ready = entry.ready.difference(direction);
+            entry.ready = entry.ready.difference(direction).union(entry.ended);
         }
     }
 
@@ -238,6 +243,7 @@ impl EdgeTable {
         entry.tag = tag;
         entry.wanted = want;
         entry.ready = Readiness::NONE;
+        entry.ended = Readiness::NONE;
         #[cfg(test)]
         {
             self.stats.replaces = self.stats.replaces.saturating_add(1);
@@ -269,6 +275,7 @@ impl EdgeTable {
             tag,
             wanted: want,
             ready: Readiness::NONE,
+            ended: Readiness::NONE,
             occupied: true,
         };
         let slot_u32 = u32::try_from(slot).unwrap_or(u32::MAX);
@@ -348,9 +355,15 @@ impl EdgeTable {
         true
     }
 
-    /// Processes a kernel edge event carrying packed `data` and `fired` directions in O(1).
+    /// Processes a kernel edge event carrying packed `data` in O(1): the directions that `fired`, and those
+    /// of them that `ended` for good (the peer closed its half, or the connection is gone).
     /// Discards stale events (mismatched `entry_gen` or unoccupied slot).
-    pub(crate) fn on_kernel_event(&mut self, data: u64, fired: Readiness) -> Option<Completion> {
+    pub(crate) fn on_kernel_event(
+        &mut self,
+        data: u64,
+        fired: Readiness,
+        ended: Readiness,
+    ) -> Option<Completion> {
         let (slot_u32, ev_gen) = unpack_data(data);
         let slot = usize::try_from(slot_u32).ok()?;
         let entry = self.entries.get_mut(slot)?;
@@ -362,6 +375,7 @@ impl EdgeTable {
             return None;
         }
         entry.ready = entry.ready.union(fired);
+        entry.ended = entry.ended.union(ended);
         let deliverable = entry.wanted.intersection(entry.ready);
         if deliverable.is_empty() {
             return None;
@@ -401,6 +415,7 @@ impl EdgeTable {
             entry.entry_gen = next_entry_gen(entry.entry_gen);
             entry.wanted = Readiness::NONE;
             entry.ready = Readiness::NONE;
+            entry.ended = Readiness::NONE;
         }
         self.live = self.live.saturating_sub(1);
         if self.free.try_reserve(1).is_ok() {
@@ -563,7 +578,7 @@ mod tests {
 
         for _ in 0..64 {
             let completion = table
-                .on_kernel_event(data, Readiness::READ)
+                .on_kernel_event(data, Readiness::READ, Readiness::NONE)
                 .expect("wanted READ must deliver");
             assert_eq!(completion.user_data, tag);
             assert_eq!(completion.result, Readiness::READ.bits());
@@ -590,7 +605,9 @@ mod tests {
             panic!("expected ADD");
         };
         // Kernel reports READ; entry.ready caches READ.
-        let c1 = table.on_kernel_event(data, Readiness::READ).unwrap();
+        let c1 = table
+            .on_kernel_event(data, Readiness::READ, Readiness::NONE)
+            .unwrap();
         assert_eq!(c1.result, Readiness::READ.bits());
 
         // Caller did a partial read without hitting EAGAIN, then awaits readable() again.
@@ -625,7 +642,11 @@ mod tests {
         };
         table.disarm(15);
         // Kernel edge arriving while nobody is waiting caches readiness without waking anyone.
-        assert!(table.on_kernel_event(data, Readiness::READ).is_none());
+        assert!(
+            table
+                .on_kernel_event(data, Readiness::READ, Readiness::NONE)
+                .is_none()
+        );
 
         // Subsequent re-arm costs zero epoll_ctl and sees the cached edge immediately.
         let action = table.arm(15, Readiness::READ, tag).unwrap();
@@ -654,11 +675,17 @@ mod tests {
         assert_ne!(old_data, new_data);
 
         // In-flight stale event carrying old_data must be discarded.
-        assert!(table.on_kernel_event(old_data, Readiness::READ).is_none());
+        assert!(
+            table
+                .on_kernel_event(old_data, Readiness::READ, Readiness::NONE)
+                .is_none()
+        );
         assert_eq!(table.stats().stale_events, 1);
 
         // Fresh event carrying new_data delivers new_tag.
-        let done = table.on_kernel_event(new_data, Readiness::READ).unwrap();
+        let done = table
+            .on_kernel_event(new_data, Readiness::READ, Readiness::NONE)
+            .unwrap();
         assert_eq!(done.user_data, new_tag);
         assert_eq!(done.result, Readiness::READ.bits());
     }
@@ -675,7 +702,11 @@ mod tests {
         };
         // Rollback after a failed kernel ADD frees the slot cleanly and advances generation.
         table.rollback_add(9, data);
-        assert!(table.on_kernel_event(data, Readiness::READ).is_none());
+        assert!(
+            table
+                .on_kernel_event(data, Readiness::READ, Readiness::NONE)
+                .is_none()
+        );
         let ArmAction::Add { data } = table.arm(9, Readiness::READ, tag1).unwrap() else {
             panic!("expected ADD after rollback");
         };
@@ -685,7 +716,11 @@ mod tests {
         assert_eq!(table.stats().dels, 1);
 
         // Stale kernel event from before deregister is ignored.
-        assert!(table.on_kernel_event(data, Readiness::READ).is_none());
+        assert!(
+            table
+                .on_kernel_event(data, Readiness::READ, Readiness::NONE)
+                .is_none()
+        );
         assert_eq!(table.stats().stale_events, 2);
     }
 
@@ -699,7 +734,11 @@ mod tests {
             panic!("expected ADD");
         };
         // Initial EPOLLOUT arrives while only READ is wanted -> cached silently.
-        assert!(table.on_kernel_event(data, Readiness::WRITE).is_none());
+        assert!(
+            table
+                .on_kernel_event(data, Readiness::WRITE, Readiness::NONE)
+                .is_none()
+        );
 
         // Later a writer arms READ | WRITE -> WRITE fires immediately while READ stays wanted.
         let action = table
@@ -713,9 +752,82 @@ mod tests {
 
         // Peer closes / resets (ERR | HUP maps to READ | WRITE): READ waiter is woken.
         let done = table
-            .on_kernel_event(data, Readiness::READ.union(Readiness::WRITE))
+            .on_kernel_event(
+                data,
+                Readiness::READ.union(Readiness::WRITE),
+                Readiness::NONE,
+            )
             .unwrap();
         assert_eq!(done.result, Readiness::READ.bits());
+    }
+
+    /// Do: tell a socket's last bytes and its stream's end in one edge, clear the readiness as a read that
+    /// came back short does, and wait again, twice; then give the number to another socket. Expect: each wait
+    /// is answered at once, no edge being left to tell the end, and the next socket inherits none of it.
+    #[test]
+    fn an_end_told_with_the_last_bytes_outlives_the_reads_that_empty_the_socket() {
+        let mut table = EdgeTable::new();
+        table.reserve_handles(16);
+        let tag = socket_tag_of_gen(12, 6);
+        let ArmAction::Add { data } = table.arm(12, Readiness::READ, tag).unwrap() else {
+            panic!("expected ADD");
+        };
+        let done = table
+            .on_kernel_event(data, Readiness::READ, Readiness::READ)
+            .unwrap();
+        assert_eq!(done.result, Readiness::READ.bits());
+        for _ in 0..2 {
+            table.clear_readiness(12, Readiness::READ, tag);
+            assert_eq!(
+                table.arm(12, Readiness::READ, tag).unwrap(),
+                ArmAction::None
+            );
+            let mut out = Vec::new();
+            assert!(table.drain_pending(&mut out), "the end is still there");
+            assert_eq!(out[0].user_data, tag);
+            assert_eq!(out[0].result, Readiness::READ.bits());
+        }
+
+        let next = socket_tag_of_gen(12, 7);
+        assert!(matches!(
+            table.arm(12, Readiness::READ, next).unwrap(),
+            ArmAction::Replace { .. }
+        ));
+        assert!(
+            !table.has_pending(),
+            "another socket's end is not this one's"
+        );
+        assert!(table.deregister(12, next));
+        table.arm(12, Readiness::READ, tag).unwrap();
+        assert!(
+            !table.has_pending(),
+            "nor does a registration made anew have one"
+        );
+    }
+
+    /// Do: tell an edge that ends nothing (data, or an error a datagram socket lives through), clear the
+    /// readiness after the read that found no more, and wait again. Expect: the wait goes on, so a receive
+    /// loop sleeps after an error instead of asking for ever.
+    #[test]
+    fn an_edge_that_ends_nothing_is_cleared_by_the_read_that_finds_no_more() {
+        let mut table = EdgeTable::new();
+        table.reserve_handles(16);
+        let tag = socket_tag_of_gen(13, 2);
+        let ArmAction::Add { data } = table.arm(13, Readiness::READ, tag).unwrap() else {
+            panic!("expected ADD");
+        };
+        assert!(
+            table
+                .on_kernel_event(
+                    data,
+                    Readiness::READ.union(Readiness::WRITE),
+                    Readiness::NONE
+                )
+                .is_some()
+        );
+        table.clear_readiness(13, Readiness::READ, tag);
+        table.arm(13, Readiness::READ, tag).unwrap();
+        assert!(!table.has_pending());
     }
 
     #[test]

@@ -277,8 +277,19 @@ impl Driver for EpollDriver {
                     fired = fired.union(Readiness::WRITE);
                 }
                 if raw_data & HANDLE_TAG == 0 {
-                    // Persistent generation-tagged EPOLLET socket token (bit 63 clear).
-                    if let Some(completion) = self.edges.on_kernel_event(raw_data, fired) {
+                    // Persistent generation-tagged EPOLLET socket token (bit 63 clear). The peer's
+                    // half-close ends the reads, and a hang-up both directions (epoll_ctl(2)); each is
+                    // told once, in the edge it came with. An error alone ends nothing: a datagram
+                    // socket lives through it.
+                    let hung_up = flags.contains(EventFlags::HUP);
+                    let mut ended = Readiness::NONE;
+                    if hung_up || flags.contains(EventFlags::RDHUP) {
+                        ended = ended.union(Readiness::READ);
+                    }
+                    if hung_up {
+                        ended = ended.union(Readiness::WRITE);
+                    }
+                    if let Some(completion) = self.edges.on_kernel_event(raw_data, fired, ended) {
                         out.push(completion);
                     }
                 } else {
