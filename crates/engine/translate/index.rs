@@ -502,6 +502,68 @@ pub(crate) fn emit_refill_index(
         });
         program.preassign_label_to_next_insn(loop_end_label);
     } else {
+        let sorted_loop_end = program.allocate_label();
+        let can_try_direct = clear_existing_root.is_none()
+            && where_clause.is_none()
+            && tbl.has_rowid
+            && !physical_columns.is_empty()
+            && !tbl.columns().iter().any(|c| c.is_virtual_generated())
+            && physical_columns
+                .iter()
+                .all(|c| c.expr.is_none() && c.pos_in_table < tbl.columns().len());
+
+        if can_try_direct {
+            let mut col_positions = Vec::new();
+            let mut col_is_rowid_alias = Vec::new();
+            for col in columns.iter() {
+                col_positions.push(col.pos_in_table);
+                let is_alias = tbl
+                    .columns()
+                    .get(col.pos_in_table)
+                    .is_some_and(|c| c.is_rowid_alias());
+                col_is_rowid_alias.push(is_alias);
+            }
+            let index_info = Arc::new(crate::types::IndexInfo::new_from_index(idx)?);
+            program.emit_insn(Insn::OpenRead {
+                cursor_id: table_cursor_id,
+                root_page: tbl.root_page,
+                db: database_id,
+            });
+            program.emit_insn(Insn::OpenWrite {
+                cursor_id: index_cursor_id,
+                root_page: index_root_page,
+                db: database_id,
+            });
+            program.emit_insn(Insn::BulkInsert {
+                data: Box::new(crate::storage::bulk_insert::BulkInsertData {
+                    database_id,
+                    table_cursor_id,
+                    table_name: idx.name.clone(),
+                    columns: Vec::new(),
+                    rowid_input: crate::storage::bulk_insert::BulkRowidInput::Auto,
+                    indices: Vec::new(),
+                    unique_indices: Vec::new(),
+                    child_fks: Vec::new(),
+                    checks: Vec::new(),
+                    fk_check_mode: crate::FkCheckMode::PostBatch,
+                    policy: crate::storage::bulk_insert::BulkConflictPolicy::Abort,
+                    tracked_cols: Vec::new(),
+                    col_to_tracked_slot: Vec::new(),
+                    source: crate::storage::bulk_insert::BulkBatchSource::FreshIndexDirect(
+                        Box::new(crate::storage::bulk_insert::FreshIndexDirectSpec {
+                            index_cursor_id,
+                            col_positions,
+                            col_is_rowid_alias,
+                            index_info,
+                            unique: idx.unique,
+                            unique_err_desc: format_unique_violation_desc(tbl_name.as_str(), idx),
+                            pc_done: sorted_loop_end,
+                        }),
+                    ),
+                }),
+            });
+        }
+
         let order_collations_nulls = physical_columns
             .iter()
             .map(|c| (c.order, c.collation, c.nulls_order))
@@ -619,12 +681,41 @@ pub(crate) fn emit_refill_index(
         });
 
         let sorted_loop_start = program.allocate_label();
-        let sorted_loop_end = program.allocate_label();
 
         program.emit_insn(Insn::SorterSort {
             cursor_id: sorter_cursor_id,
             pc_if_empty: sorted_loop_end,
         });
+
+        if clear_existing_root.is_none() {
+            program.emit_insn(Insn::BulkInsert {
+                data: Box::new(crate::storage::bulk_insert::BulkInsertData {
+                    database_id,
+                    table_cursor_id,
+                    table_name: idx.name.clone(),
+                    columns: Vec::new(),
+                    rowid_input: crate::storage::bulk_insert::BulkRowidInput::Auto,
+                    indices: Vec::new(),
+                    unique_indices: Vec::new(),
+                    child_fks: Vec::new(),
+                    checks: Vec::new(),
+                    fk_check_mode: crate::FkCheckMode::PostBatch,
+                    policy: crate::storage::bulk_insert::BulkConflictPolicy::Abort,
+                    tracked_cols: Vec::new(),
+                    col_to_tracked_slot: Vec::new(),
+                    source: crate::storage::bulk_insert::BulkBatchSource::FreshIndexFromSorter(
+                        Box::new(crate::storage::bulk_insert::FreshIndexSorterSpec {
+                            sorter_cursor_id,
+                            index_cursor_id,
+                            unique: idx.unique,
+                            num_key_cols: idx.columns.len(),
+                            unique_err_desc: format_unique_violation_desc(tbl_name.as_str(), idx),
+                            pc_done: sorted_loop_end,
+                        }),
+                    ),
+                }),
+            });
+        }
 
         if idx.unique {
             let goto_label = program.allocate_label();

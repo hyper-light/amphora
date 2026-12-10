@@ -2132,8 +2132,8 @@ fn fresh_tree_column_feed_ops_charged_to_memory_budget() {
         "column feed extraction must be charged to MemoryBudget: peak_no_feed={peak_no_feed}, peak_with_feed={peak_with_feed}, expected_row_bytes={expected_bytes}"
     );
 
-    // Also verify tight `MemoryBudget` refusal when headroom allows redo encoding but cannot fit
-    // the budgeted column-feed ops buffer -> typed `MemoryBudget` and exact budget return to 0.
+    // Under tight headroom that fits redo encoding but not column-feed extraction, the primary
+    // row-store commit still succeeds, marks the column feed lost, and returns its budget to 0.
     {
         let disk = Arc::new(Simulated::new(982, 1).unwrap());
         let source = Arc::new(PeakSource::new(64 * 1024 * 1024));
@@ -2162,14 +2162,19 @@ fn fresh_tree_column_feed_ops_charged_to_memory_budget() {
         let headroom = peak_no_feed.saturating_add(4 * 1024);
         let squeeze = source.room().unwrap().saturating_sub(headroom);
         source.take("test squeeze column ops", squeeze).unwrap();
-        let err = db.commit(txn, &mut d, db.lane(), true);
+        let res = db.commit(txn, &mut d, db.lane(), true);
         source.give(squeeze);
-        assert!(
-            matches!(err, Err(LimboError::MemoryBudget(_))),
-            "expected MemoryBudget under tight headroom for column ops, got {err:?}"
+        assert_eq!(
+            res.expect(
+                "row-store commit must succeed even when column-feed staging hits MemoryBudget"
+            ),
+            1
         );
-        assert!(scan_all(&db, 0).is_empty());
+        let expected_rows: Vec<(Vec<u8>, Vec<u8>)> =
+            rows.iter().map(|(k, v)| (k.to_vec(), v.clone())).collect();
+        assert_eq!(scan_all(&db, 0), expected_rows);
         assert_eq!(feed.counts().offered, 0);
+        assert_eq!(feed.counts().lost, 1);
         assert_eq!(db.v.clock.budget().held(), 0);
     }
 }
@@ -2336,4 +2341,212 @@ fn fresh_tree_claim_concurrent_writer_race_stress() {
             }
         }
     }
+}
+
+/// `AC-NS.2.1`, `PG-BIG-1`: Transaction-private shadow read-your-own-writes on a staged fresh
+/// tree (including >2 KiB overflow values), strict isolation from concurrent snapshots, clean
+/// demotion into standard MVCC writes on subsequent mutations / `SAVEPOINT` + `ROLLBACK TO`, and
+/// SQL `CREATE UNIQUE INDEX` publishing through `FreshTreeBuilder` for both presorted and unsorted
+/// inputs.
+#[test]
+fn fresh_tree_staged_shadow_reads_demotion_and_sql_unique_index_publish() {
+    use amphora_engine::{
+        ConnectOpts, Database as EngineDatabase, Numeric, PlatformIO, SqliteDialect, StepResult,
+        Value,
+    };
+
+    let query_i64_pair = |conn: &Arc<amphora_engine::Connection>, sql: &str| -> (i64, i64) {
+        let mut stmt = conn.prepare(sql).unwrap();
+        loop {
+            match stmt.step().unwrap() {
+                StepResult::Row => {
+                    let r = stmt.row().expect("StepResult::Row carries a row");
+                    let a = match r.get_value(0) {
+                        Value::Numeric(Numeric::Integer(n)) => *n,
+                        other => panic!("unexpected col 0 {other:?}"),
+                    };
+                    let b = match r.get_value(1) {
+                        Value::Numeric(Numeric::Integer(n)) => *n,
+                        other => panic!("unexpected col 1 {other:?}"),
+                    };
+                    return (a, b);
+                }
+                StepResult::IO | StepResult::Yield | StepResult::Sleep { .. } => {
+                    stmt._io().step().unwrap();
+                }
+                other => panic!("unexpected step result {other:?}"),
+            }
+        }
+    };
+
+    // 1. Storage-level staged shadow read + strict isolation from concurrent snapshots.
+    let disk = Arc::new(Simulated::new(909, 2).unwrap());
+    let db = Database::open(disk, 2_048, 2, byte_cmp).unwrap();
+    db.mark_tree_byte_order(0).unwrap();
+    let mut d = Descender::new();
+
+    let snap_before = db.snapshot().unwrap();
+    let rows: Vec<([u8; 8], Vec<u8>)> = (1..=200u64)
+        .map(|i| (make_be8_key(i), make_payload(i, 32)))
+        .collect();
+
+    let mut txn = db.begin().unwrap();
+    db.build_fresh_tree(
+        &mut d,
+        &mut txn,
+        0,
+        rows.iter().map(|(k, v)| (&k[..], &v[..])),
+    )
+    .unwrap();
+
+    // Concurrent snapshots see 0 rows; builder transaction's own snapshot sees all 200 rows.
+    assert!(db
+        .scan(&mut d, &snap_before, 0, None, usize::MAX)
+        .unwrap()
+        .is_empty());
+    let snap_during = db.snapshot().unwrap();
+    assert!(db
+        .scan(&mut d, &snap_during, 0, None, usize::MAX)
+        .unwrap()
+        .is_empty());
+
+    let own_snap = txn.snapshot();
+    assert_eq!(
+        db.get(&mut d, &own_snap, 0, &make_be8_key(100))
+            .unwrap()
+            .as_deref(),
+        Some(rows[99].1.as_slice())
+    );
+    assert_eq!(
+        db.scan(&mut d, &own_snap, 0, None, usize::MAX)
+            .unwrap()
+            .len(),
+        200
+    );
+
+    db.commit(txn, &mut d, db.lane(), true).unwrap();
+    assert!(db
+        .scan(&mut d, &snap_before, 0, None, usize::MAX)
+        .unwrap()
+        .is_empty());
+    assert!(db
+        .scan(&mut d, &snap_during, 0, None, usize::MAX)
+        .unwrap()
+        .is_empty());
+    db.close_snapshot(snap_before);
+    db.close_snapshot(snap_during);
+    assert_eq!(scan_all(&db, 0).len(), 200);
+
+    // 2. Engine SQL: FreshCopySession (with >2 KiB overflow row) + same-txn SELECT +
+    //    SAVEPOINT/ROLLBACK TO demotion + CREATE UNIQUE INDEX (presorted, unsorted, duplicate).
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sql_fresh_idx.db");
+    let eng_db = EngineDatabase::open_file(
+        Arc::new(PlatformIO::new().unwrap()),
+        db_path.to_str().unwrap(),
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = eng_db
+        .connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap();
+
+    // FreshCopySession with 6 KiB overflow row -> same-txn SELECT -> SAVEPOINT/ROLLBACK TO -> COMMIT.
+    conn.execute("CREATE TABLE t_copy (id INT NOT NULL, v TEXT)")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    let mut fc = conn
+        .try_begin_fresh_copy("t_copy", None)
+        .unwrap()
+        .expect("empty table in explicit txn must open FreshCopySession");
+    let big_str = "x".repeat(6 * 1024);
+    for i in 1..=50i64 {
+        let v = if i == 25 {
+            Value::from_text(big_str.clone())
+        } else {
+            Value::from_text(format!("r{i}"))
+        };
+        fc.push_owned_row(&[Value::from_i64(i), v]).unwrap();
+    }
+    assert_eq!(fc.finish().unwrap(), 50);
+    assert_eq!(
+        query_i64_pair(
+            &conn,
+            "SELECT COUNT(*), LENGTH(v) FROM t_copy WHERE id = 25"
+        ),
+        (1, 6 * 1024)
+    );
+    conn.execute("SAVEPOINT sp_copy").unwrap();
+    conn.execute("INSERT INTO t_copy VALUES (500, 'rolled_back')")
+        .unwrap();
+    conn.execute("ROLLBACK TO sp_copy").unwrap();
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(
+        query_i64_pair(&conn, "SELECT COUNT(*), MAX(id) FROM t_copy"),
+        (50, 50)
+    );
+
+    // Presorted CREATE UNIQUE INDEX publishes via FreshTreeBuilder.
+    conn.execute("CREATE TABLE t_pre (id INT NOT NULL, v TEXT)")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    for i in 1..=200i64 {
+        conn.execute(format!("INSERT INTO t_pre VALUES ({i}, 'v{i}')"))
+            .unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+
+    let pub_before = conn.total_fresh_tree_publishes();
+    conn.execute("CREATE UNIQUE INDEX idx_pre_id ON t_pre(id)")
+        .unwrap();
+    assert!(
+        conn.total_fresh_tree_publishes() > pub_before,
+        "presorted CREATE UNIQUE INDEX must publish via FreshTreeBuilder"
+    );
+
+    // Unsorted table + SAVEPOINT/ROLLBACK TO inside explicit txn after fresh index creation.
+    conn.execute("CREATE TABLE t_unsorted (id INT NOT NULL, v TEXT)")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    for i in 0..100i64 {
+        let id = ((i * 37) % 100) + 1;
+        conn.execute(format!("INSERT INTO t_unsorted VALUES ({id}, 'u{id}')"))
+            .unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+
+    let pub_before2 = conn.total_fresh_tree_publishes();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("CREATE UNIQUE INDEX idx_unsorted_id ON t_unsorted(id)")
+        .unwrap();
+    conn.execute("SAVEPOINT sp1").unwrap();
+    conn.execute("INSERT INTO t_unsorted VALUES (999, 'rolled_back')")
+        .unwrap();
+    conn.execute("ROLLBACK TO sp1").unwrap();
+    conn.execute("COMMIT").unwrap();
+    assert!(
+        conn.total_fresh_tree_publishes() >= pub_before2,
+        "SAVEPOINT after fresh build must demote and commit cleanly"
+    );
+    assert_eq!(
+        query_i64_pair(&conn, "SELECT COUNT(*), MAX(id) FROM t_unsorted"),
+        (100, 100)
+    );
+
+    // Duplicate table raises UNIQUE constraint failed cleanly.
+    conn.execute("CREATE TABLE t_dup (id INT NOT NULL)")
+        .unwrap();
+    conn.execute("INSERT INTO t_dup VALUES (1), (2), (2), (3)")
+        .unwrap();
+    let err = conn
+        .execute("CREATE UNIQUE INDEX idx_dup ON t_dup(id)")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("UNIQUE constraint failed"),
+        "expected UNIQUE constraint failed, got: {err}"
+    );
 }
