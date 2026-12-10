@@ -31,6 +31,7 @@ use hyper_rt::futures::sleep;
 #[cfg(unix)]
 use hyper_rt::local::LocalStream;
 use hyper_rt::runtime::Runtime;
+use hyper_rt::shm::ShmError;
 use hyper_rt::tcp::{ConnectionBudget, Serving, TcpListener, TcpStream};
 use hyper_tls::pki_types::pem::PemObject;
 use hyper_tls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -41,6 +42,7 @@ use super::coalesce::{Coalescer, has_non_default_startup_gucs};
 use super::execute::{Committer, Database, Executor, SessionRole};
 use super::scram::{self, Binding, ScramSecret};
 use super::session::{Config, Next, Role, Roles, Seed, Session, direct_tls_alpn};
+use super::shm::{PgShmServing, ShmStream, serve_pg_shm};
 use super::unix::{PgUnixServing, serve_pg_unix};
 use super::wire::{self, PgError, SqlState};
 #[cfg(feature = "cli")]
@@ -63,7 +65,7 @@ static PG_TLS_PROVIDER: LazyLock<hyper_tls::crypto::CryptoProvider> =
     LazyLock::new(hyper_tls::crypto::aws_lc_rs::default_provider);
 
 #[cfg(feature = "cli")]
-pub const USAGE: &str = "usage: amphora postgres --listen <addr> --roles <file> --database <file> [--pg-unix-dir <dir>] [--cert <pem> --key <pem>] [--max-connections <n>]\n";
+pub const USAGE: &str = "usage: amphora postgres --listen <addr> --roles <file> --database <file> [--pg-unix-dir <dir>] [--pg-shm <path>] [--cert <pem> --key <pem>] [--max-connections <n>]\n";
 
 /// Immutable snapshot of validated PostgreSQL server TLS credentials and its RFC 5929 §4.1
 /// `tls-server-end-point` channel-binding digest.
@@ -212,6 +214,7 @@ impl PgTls {
 #[derive(Debug)]
 pub(crate) enum TlsIoError {
     Socket(RtError),
+    Ring(ShmError),
     Tls(String),
     Alpn(PgError),
     PeerClosed,
@@ -374,10 +377,10 @@ impl AsyncTlsStream {
     }
 }
 
-/// One Apple Silicon L1/L2 cache line (two 64-byte x86/ARM lines): inline wake read buffer for
-/// parked Unix domain socket sessions so a single-query `Bind + Execute + Sync` arrives in one
-/// `read()` syscall while keeping zero idle heap allocation (`AC-MB.1.2`).
-const UNIX_WAKE_PEEK_BYTES: usize = 128;
+/// One Apple Silicon L1/L2 cache line (two 64-byte x86/ARM lines): the inline buffer a parked session's
+/// next bytes are read into, so a single-query `Bind + Execute + Sync` arrives in one read and takes no
+/// heap buffer and no charge for one, and an idle session holds neither (`AC-MB.1.2`).
+const WAKE_PEEK_BYTES: usize = 128;
 
 #[cfg(unix)]
 async fn try_read_unix(local: &LocalStream, dst: &mut [u8]) -> Result<Option<usize>, TlsIoError> {
@@ -410,26 +413,16 @@ async fn take_unread_unix(local: &LocalStream, limit: usize) -> Result<usize, Rt
 }
 
 /// Active transport under one PostgreSQL wire session: plaintext TCP before upgrade, TLS after,
-/// or a local Unix domain socket stream.
+/// a local Unix domain socket stream, or a local client's shared-memory rings.
 pub(crate) enum PgTransport {
     Plain(TcpStream),
     Tls(Box<AsyncTlsStream>),
     #[cfg(unix)]
     Unix(LocalStream),
+    Shm(Box<ShmStream>),
 }
 
 impl PgTransport {
-    fn is_unix(&self) -> bool {
-        #[cfg(unix)]
-        {
-            matches!(self, Self::Unix(_))
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
-    }
-
     pub(crate) async fn flush(&mut self, out: &mut Vec<u8>) -> Result<(), TlsIoError> {
         if out.is_empty() {
             return Ok(());
@@ -445,6 +438,7 @@ impl PgTransport {
             Self::Tls(tls) => tls.write_all(bytes).await,
             #[cfg(unix)]
             Self::Unix(local) => local.write_all(bytes).await.map_err(TlsIoError::Socket),
+            Self::Shm(shm) => shm.write_all(bytes).await.map_err(TlsIoError::Ring),
         }
     }
 
@@ -467,6 +461,11 @@ impl PgTransport {
                 let _ = local.shutdown(hyper_rt::tcp::Shutdown::Write);
                 Ok(())
             }
+            // A ring's close loses nothing sent before it, read or not.
+            Self::Shm(shm) => {
+                shm.close();
+                Ok(())
+            }
         }
     }
 
@@ -478,25 +477,24 @@ impl PgTransport {
             Self::Tls(tls) => tls.try_read(dst),
             #[cfg(unix)]
             Self::Unix(local) => try_read_unix(local, dst).await,
+            Self::Shm(shm) => shm.try_read(dst).map_err(TlsIoError::Ring),
         }
     }
 
-    /// Waits until the socket is readable (or, on Unix domain sockets, reads the first wake chunk
-    /// directly into `peek` in one syscall so parked sessions hold zero heap bytes).
+    /// Waits for the client's next bytes and reads the first of them into `peek`, so a parked session
+    /// holds no heap bytes: how many, zero at the peer's end. `None` on TLS, whose records are opened
+    /// into a buffer of their own: the socket is readable.
     async fn wait_readable(&mut self, peek: &mut [u8]) -> Result<Option<usize>, TlsIoError> {
         match self {
-            Self::Plain(stream) => {
-                let _ = peek;
-                stream.readable().await.map_err(TlsIoError::Socket)?;
-                Ok(None)
-            }
-            Self::Tls(tls) => {
-                let _ = peek;
-                tls.readable().await?;
-                Ok(None)
-            }
+            Self::Plain(stream) => stream
+                .read(peek)
+                .await
+                .map(Some)
+                .map_err(TlsIoError::Socket),
+            Self::Tls(tls) => tls.readable().await.map(|()| None),
             #[cfg(unix)]
             Self::Unix(local) => local.read(peek).await.map(Some).map_err(TlsIoError::Socket),
+            Self::Shm(shm) => shm.read(peek).await.map(Some).map_err(TlsIoError::Ring),
         }
     }
 
@@ -508,13 +506,13 @@ impl PgTransport {
     }
 }
 
-/// A session's receive buffer (docs/design/daemon.md section 3): small single-query Unix wake
-/// chunks (`< UNIX_WAKE_PEEK_BYTES`) stay in `inline` with zero heap allocation and zero budget
+/// A session's receive buffer (docs/design/daemon.md section 3): small single-query wake
+/// chunks (`< WAKE_PEEK_BYTES`) stay in `inline` with zero heap allocation and zero budget
 /// syscalls; larger frames or bursts promote to `buf`, charged to the memory budget before growth.
 /// When `buf` is empty, unread bytes live in `inline[head..tail]`; otherwise in `buf[head..tail]`.
 /// Empty, it holds no heap buffer at all ([`Self::release`]).
 struct Inbox {
-    inline: [u8; UNIX_WAKE_PEEK_BYTES],
+    inline: [u8; WAKE_PEEK_BYTES],
     buf: Vec<u8>,
     head: usize,
     tail: usize,
@@ -523,7 +521,7 @@ struct Inbox {
 impl Default for Inbox {
     fn default() -> Self {
         Self {
-            inline: [0u8; UNIX_WAKE_PEEK_BYTES],
+            inline: [0u8; WAKE_PEEK_BYTES],
             buf: Vec::new(),
             head: 0,
             tail: 0,
@@ -557,7 +555,7 @@ impl Inbox {
         }
     }
 
-    /// Inline buffer passed to [`PgTransport::wait_readable`] on Unix domain sockets.
+    /// Inline buffer passed to [`PgTransport::wait_readable`].
     fn peek_buf(&mut self) -> &mut [u8] {
         &mut self.inline
     }
@@ -751,6 +749,7 @@ pub(crate) enum Ended {
     AuthTimeout,
     Unwritable(PgError),
     Socket(RtError),
+    Ring(ShmError),
     NoRandomness(getrandom::Error),
 }
 
@@ -942,6 +941,28 @@ impl Listener {
         })
     }
 
+    /// Serves the clients that connect to `path` over shared-memory rings ([`super::shm`]) through the
+    /// same [`drive_pg_session`] path and process-wide `max_connections` limit as [`Self::serve_all`].
+    pub fn serve_shm(
+        self: Arc<Self>,
+        runtime: &Runtime,
+        path: &Path,
+    ) -> anyhow::Result<PgShmServing> {
+        let open = u64::try_from(self.max_connections.saturating_mul(2))
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let connections = ConnectionBudget::new(open)
+            .map_err(|e| anyhow!("PG shared-memory connection budget: {e}"))?;
+        let budget = Arc::clone(&self.budget);
+        serve_pg_shm(runtime, path, budget, connections, move |stream| {
+            let listener = Arc::clone(&self);
+            async move {
+                let transport = PgTransport::Shm(Box::new(stream));
+                log_ended(None, listener.session(transport, false).await);
+            }
+        })
+    }
+
     /// Accepts `tcp`'s connections on the caller's shard until accepting fails, each session a
     /// task of its own there.
     pub async fn serve(self: Rc<Self>, tcp: TcpListener) -> Result<(), RtError> {
@@ -1067,6 +1088,9 @@ pub(crate) fn log_ended(peer: Option<std::net::SocketAddr>, ended: Ended) {
         Ended::Socket(error) => {
             tracing::info!(target: TARGET, event = "socket", ?peer, %error);
         }
+        Ended::Ring(error) => {
+            tracing::info!(target: TARGET, event = "ring", ?peer, %error);
+        }
         Ended::NoRandomness(error) => {
             tracing::warn!(target: TARGET, event = "no_randomness", ?peer, %error);
         }
@@ -1076,6 +1100,7 @@ pub(crate) fn log_ended(peer: Option<std::net::SocketAddr>, ended: Ended) {
 fn map_tls_err(err: TlsIoError) -> Ended {
     match err {
         TlsIoError::Socket(socket) => Ended::Socket(socket),
+        TlsIoError::Ring(ring) => Ended::Ring(ring),
         TlsIoError::Tls(reason) => Ended::Tls(reason),
         TlsIoError::Alpn(pg) => Ended::Logged(pg),
         TlsIoError::PeerClosed => Ended::PeerClosed { partial: true },
@@ -1106,8 +1131,8 @@ where
 }
 
 /// Shared PostgreSQL 19 event-loop session driver supporting plaintext TCP, `SSLRequest` TLS
-/// upgrade, direct TLS with ALPN `postgresql`, and local Unix domain sockets through one unified
-/// state machine.
+/// upgrade, direct TLS with ALPN `postgresql`, local Unix domain sockets and shared-memory rings
+/// through one unified state machine.
 pub(crate) async fn drive_pg_session<R: Roles>(
     transport_init: PgTransport,
     mut session: Session,
@@ -1213,51 +1238,110 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                 let Some(conn) = transport.as_mut() else {
                     return Ended::Tls("missing transport".to_owned());
                 };
-                // After a short read that already drained the socket buffer, send the completed
-                // reply immediately so the client receives it before any trailing EAGAIN probe or
-                // park; full reads keep coalescing pipelines without flushing early.
-                if inbox.is_empty() && !out.is_empty() && last_read_short {
-                    if let Err(ended) = send(conn, &mut out, &mut fences, &mut session).await {
-                        return ended;
+                // A read shorter than the room it had took all the client had sent: once that is
+                // answered the answers leave and the session waits, where asking again would only find
+                // the socket empty. With nothing answered the client may still be sending, and is asked.
+                let answered = inbox.is_empty() && !out.is_empty() && last_read_short;
+                if !answered {
+                    // Each read takes at least what PostgreSQL's one read takes
+                    // (`PQ_RECV_BUFFER_SIZE`), so the frames a client sent together are stepped from
+                    // one read, and bytes sent with an encryption request are read with it and refused
+                    // FATAL 08P01 whatever the answer (`ProcessStartupPacket`,
+                    // src/backend/tcop/backend_startup.c).
+                    let len = inbox.wanted(total, PQ_RECV_BUFFER_SIZE);
+                    if policy.charge_frames
+                        && let Err((charge, refusal)) = charge_inbox(budget, &mut held, len)
+                    {
+                        let unread = total.saturating_sub(inbox.len());
+                        inbox.release();
+                        let refused = Refused {
+                            charge,
+                            unread,
+                            refusal,
+                        };
+                        return refuse_frame(conn, &mut out, &mut fences, &mut session, refused)
+                            .await;
                     }
-                    if conn.is_unix() {
-                        park(&mut inbox, &mut held, &mut out, conn, &mut session);
-                        match race_auth_deadline(
-                            conn.wait_readable(inbox.peek_buf()),
-                            &mut auth_timer,
-                        )
-                        .await
-                        {
-                            Some(Ok(Some(0))) => return Ended::PeerClosed { partial: false },
-                            Some(Ok(Some(n))) => {
-                                if n < UNIX_WAKE_PEEK_BYTES {
-                                    inbox.filled_inline(n);
-                                    last_read_short = true;
-                                    continue;
-                                }
-                                let len = inbox.wanted(total.max(n), PQ_RECV_BUFFER_SIZE);
-                                if policy.charge_frames
-                                    && let Err((charge, refusal)) =
-                                        charge_inbox(budget, &mut held, len)
-                                {
-                                    let unread = total.saturating_sub(n);
-                                    inbox.release();
-                                    let refused = Refused {
-                                        charge,
-                                        unread,
-                                        refusal,
-                                    };
-                                    return refuse_frame(
-                                        conn,
-                                        &mut out,
-                                        &mut fences,
-                                        &mut session,
-                                        refused,
-                                    )
-                                    .await;
-                                }
-                                inbox.make_room(len, total.max(n), PQ_RECV_BUFFER_SIZE);
-                                inbox.append_peek(n);
+                    inbox.make_room(len, total, PQ_RECV_BUFFER_SIZE);
+                    let spare_len = inbox.spare().len();
+                    match conn.try_read(inbox.spare()).await {
+                        // The client closed its side: what was answered still leaves, each answer once
+                        // the commit it waits on is durable, before this side closes.
+                        Ok(Some(0)) => {
+                            let partial = !inbox.is_empty();
+                            if send(conn, &mut out, &mut fences, &mut session)
+                                .await
+                                .is_ok()
+                            {
+                                let _ = conn.shutdown(0).await;
+                            }
+                            return Ended::PeerClosed { partial };
+                        }
+                        Ok(Some(n)) => {
+                            last_read_short = n < spare_len;
+                            inbox.filled(n);
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            // The alert rustls queued for what it refused goes out before the close.
+                            if let PgTransport::Tls(tls) = conn {
+                                let _ = tls.flush_tls().await;
+                            }
+                            return map_tls_err(error);
+                        }
+                    }
+                }
+                // What was answered goes out in one write before the session waits, and a session
+                // that waits holds no buffer it is not using.
+                if let Err(ended) = send(conn, &mut out, &mut fences, &mut session).await {
+                    return ended;
+                }
+                park(&mut inbox, &mut held, &mut out, conn, &mut session);
+                match race_auth_deadline(conn.wait_readable(inbox.peek_buf()), &mut auth_timer)
+                    .await
+                {
+                    Some(Ok(None)) => {}
+                    Some(Ok(Some(0))) => {
+                        return Ended::PeerClosed {
+                            partial: !inbox.is_empty(),
+                        };
+                    }
+                    Some(Ok(Some(n))) => {
+                        if inbox.is_empty() && n < WAKE_PEEK_BYTES {
+                            inbox.filled_inline(n);
+                            last_read_short = true;
+                        } else {
+                            let len = inbox.wanted(
+                                total.max(inbox.len().saturating_add(n)),
+                                PQ_RECV_BUFFER_SIZE,
+                            );
+                            if policy.charge_frames
+                                && let Err((charge, refusal)) = charge_inbox(budget, &mut held, len)
+                            {
+                                let unread = total.saturating_sub(inbox.len().saturating_add(n));
+                                inbox.release();
+                                let refused = Refused {
+                                    charge,
+                                    unread,
+                                    refusal,
+                                };
+                                return refuse_frame(
+                                    conn,
+                                    &mut out,
+                                    &mut fences,
+                                    &mut session,
+                                    refused,
+                                )
+                                .await;
+                            }
+                            inbox.make_room(
+                                len,
+                                total.max(inbox.len().saturating_add(n)),
+                                PQ_RECV_BUFFER_SIZE,
+                            );
+                            inbox.append_peek(n);
+                            if n == WAKE_PEEK_BYTES {
                                 let spare_len = inbox.spare().len();
                                 match conn.try_read(inbox.spare()).await {
                                     Ok(Some(more)) if more > 0 => {
@@ -1267,132 +1351,13 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                                     Ok(_) => last_read_short = true,
                                     Err(error) => return map_tls_err(error),
                                 }
-                                continue;
+                            } else {
+                                last_read_short = true;
                             }
-                            Some(Ok(None)) => continue,
-                            Some(Err(error)) => return map_tls_err(error),
-                            None => return Ended::AuthTimeout,
                         }
                     }
-                }
-                // Each read takes at least what PostgreSQL's one read takes
-                // (`PQ_RECV_BUFFER_SIZE`), so the frames a client sent together are stepped from
-                // one read, and bytes sent with an encryption request are read with it and refused
-                // FATAL 08P01 whatever the answer (`ProcessStartupPacket`,
-                // src/backend/tcop/backend_startup.c).
-                let len = inbox.wanted(total, PQ_RECV_BUFFER_SIZE);
-                if policy.charge_frames
-                    && let Err((charge, refusal)) = charge_inbox(budget, &mut held, len)
-                {
-                    let unread = total.saturating_sub(inbox.len());
-                    inbox.release();
-                    let refused = Refused {
-                        charge,
-                        unread,
-                        refusal,
-                    };
-                    return refuse_frame(conn, &mut out, &mut fences, &mut session, refused).await;
-                }
-                inbox.make_room(len, total, PQ_RECV_BUFFER_SIZE);
-                let spare_len = inbox.spare().len();
-                match conn.try_read(inbox.spare()).await {
-                    // The client closed its side: what was answered still leaves, each answer once
-                    // the commit it waits on is durable, before this side closes.
-                    Ok(Some(0)) => {
-                        let partial = !inbox.is_empty();
-                        if send(conn, &mut out, &mut fences, &mut session)
-                            .await
-                            .is_ok()
-                        {
-                            let _ = conn.shutdown(0).await;
-                        }
-                        return Ended::PeerClosed { partial };
-                    }
-                    Ok(Some(n)) => {
-                        last_read_short = n < spare_len;
-                        inbox.filled(n);
-                    }
-                    // Nothing more has come: what was answered goes out in one write before the
-                    // session waits, and a session that waits holds no buffer it is not using.
-                    Ok(None) => {
-                        if let Err(ended) = send(conn, &mut out, &mut fences, &mut session).await {
-                            return ended;
-                        }
-                        park(&mut inbox, &mut held, &mut out, conn, &mut session);
-                        match race_auth_deadline(
-                            conn.wait_readable(inbox.peek_buf()),
-                            &mut auth_timer,
-                        )
-                        .await
-                        {
-                            Some(Ok(None)) => {}
-                            Some(Ok(Some(0))) => {
-                                return Ended::PeerClosed {
-                                    partial: !inbox.is_empty(),
-                                };
-                            }
-                            Some(Ok(Some(n))) => {
-                                if inbox.is_empty() && n < UNIX_WAKE_PEEK_BYTES {
-                                    inbox.filled_inline(n);
-                                    last_read_short = true;
-                                } else {
-                                    let len = inbox.wanted(
-                                        total.max(inbox.len().saturating_add(n)),
-                                        PQ_RECV_BUFFER_SIZE,
-                                    );
-                                    if policy.charge_frames
-                                        && let Err((charge, refusal)) =
-                                            charge_inbox(budget, &mut held, len)
-                                    {
-                                        let unread =
-                                            total.saturating_sub(inbox.len().saturating_add(n));
-                                        inbox.release();
-                                        let refused = Refused {
-                                            charge,
-                                            unread,
-                                            refusal,
-                                        };
-                                        return refuse_frame(
-                                            conn,
-                                            &mut out,
-                                            &mut fences,
-                                            &mut session,
-                                            refused,
-                                        )
-                                        .await;
-                                    }
-                                    inbox.make_room(
-                                        len,
-                                        total.max(inbox.len().saturating_add(n)),
-                                        PQ_RECV_BUFFER_SIZE,
-                                    );
-                                    inbox.append_peek(n);
-                                    if n == UNIX_WAKE_PEEK_BYTES {
-                                        let spare_len = inbox.spare().len();
-                                        match conn.try_read(inbox.spare()).await {
-                                            Ok(Some(more)) if more > 0 => {
-                                                last_read_short = more < spare_len;
-                                                inbox.filled(more);
-                                            }
-                                            Ok(_) => last_read_short = true,
-                                            Err(error) => return map_tls_err(error),
-                                        }
-                                    } else {
-                                        last_read_short = true;
-                                    }
-                                }
-                            }
-                            Some(Err(error)) => return map_tls_err(error),
-                            None => return Ended::AuthTimeout,
-                        }
-                    }
-                    Err(error) => {
-                        // The alert rustls queued for what it refused goes out before the close.
-                        if let PgTransport::Tls(tls) = conn {
-                            let _ = tls.flush_tls().await;
-                        }
-                        return map_tls_err(error);
-                    }
+                    Some(Err(error)) => return map_tls_err(error),
+                    None => return Ended::AuthTimeout,
                 }
             }
             Next::StartTls | Next::StartDirectTls => {
@@ -1511,7 +1476,7 @@ const PQ_RECV_BUFFER_SIZE: usize = 8192;
 
 /// The answers a PostgreSQL backend holds before it sends them unasked (`PQ_SEND_BUFFER_SIZE`,
 /// REL_19_0 src/backend/libpq/pqcomm.c).
-const PQ_SEND_BUFFER_SIZE: usize = 8192;
+pub(super) const PQ_SEND_BUFFER_SIZE: usize = 8192;
 
 /// Whether the client sent bytes along with its `SSLRequest`: read ahead into `input`, or already
 /// waiting in the socket. A client sends nothing more until it reads the request's answer, so a
@@ -1919,6 +1884,12 @@ fn listen(rest: &[String], ready: impl FnOnce(SocketAddr) + 'static) -> anyhow::
         )?),
         _ => None,
     };
+    let pg_shm = match flag("--pg-shm") {
+        Some(path) if path != "off" && path != "none" => {
+            Some(Arc::clone(&listener).serve_shm(&runtime, Path::new(path))?)
+        }
+        _ => None,
+    };
     // Signals are taken before the listener reports ready, so a supervisor's SIGTERM or SIGHUP
     // sent on the ready line stops or reloads it rather than killing it.
     let lifecycle = Arc::new(crate::lifecycle::Lifecycle::new());
@@ -1938,6 +1909,7 @@ fn listen(rest: &[String], ready: impl FnOnce(SocketAddr) + 'static) -> anyhow::
     })?;
     ready(serving.local_addr());
     lifecycle.wait_for_shutdown();
+    drop(pg_shm);
     drop(pg_unix);
     drop(serving);
     runtime.shutdown()?;

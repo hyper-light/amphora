@@ -4,7 +4,8 @@
 //! Integrated directly into `hyper-rt` via [`hyper_rt::local::serve`] so accepted Unix connections
 //! distribute across every shard of the runtime identically to TCP and execute on the single
 //! unified [`super::listener::drive_pg_session`] path (zero `unsafe`, clean non-Unix stub for
-//! Windows amd64/arm64 parity).
+//! Windows amd64/arm64 parity). [`SocketFile`] is the path a local listener binds, this one's and the
+//! shared-memory one's ([`super::shm`]).
 
 use std::path::{Path, PathBuf};
 
@@ -37,34 +38,61 @@ mod imp {
     /// shard accept loop first and unlinks `.s.PGSQL.<port>` only if it is still the socket inode
     /// this handle bound.
     pub struct PgUnixServing {
-        serving: Option<Serving<PathBuf>>,
-        path: PathBuf,
-        identity: Option<(u64, u64)>,
+        // Dropped in this order: the accept loop, then the path.
+        _serving: Serving<PathBuf>,
+        file: SocketFile,
     }
 
     impl PgUnixServing {
         /// Filesystem path of the bound `.s.PGSQL.<port>` socket.
         #[must_use]
         pub fn socket_path(&self) -> &Path {
+            self.file.path()
+        }
+    }
+
+    /// The path a local listener binds. Claimed before the bind, it names nothing or a dead listener's
+    /// socket no longer there; bound, it is unlinked when dropped if it is still the inode bound.
+    pub struct SocketFile {
+        path: PathBuf,
+        identity: Option<(u64, u64)>,
+    }
+
+    impl SocketFile {
+        /// Claims `path`, removing a socket no one listens on. Refused when it holds anything else.
+        pub(crate) fn claim(path: &Path) -> Result<Self> {
+            clear_dead_socket(path)?;
+            Ok(Self {
+                path: path.to_path_buf(),
+                identity: None,
+            })
+        }
+
+        /// The path once a listener bound it.
+        pub(crate) fn bound(mut self) -> Self {
+            self.identity = std::fs::symlink_metadata(&self.path)
+                .ok()
+                .filter(|meta| meta.file_type().is_socket())
+                .map(|meta| (meta.dev(), meta.ino()));
+            self
+        }
+
+        pub(crate) fn path(&self) -> &Path {
             &self.path
         }
     }
 
-    impl Drop for PgUnixServing {
+    impl Drop for SocketFile {
         fn drop(&mut self) {
-            self.serving.take();
+            let Some(bound) = self.identity else {
+                return;
+            };
             let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
                 return;
             };
-            if !meta.file_type().is_socket() {
-                return;
+            if meta.file_type().is_socket() && (meta.dev(), meta.ino()) == bound {
+                let _ = std::fs::remove_file(&self.path);
             }
-            if let Some((dev, ino)) = self.identity
-                && (meta.dev(), meta.ino()) != (dev, ino)
-            {
-                return;
-            }
-            let _ = std::fs::remove_file(&self.path);
         }
     }
 
@@ -86,25 +114,28 @@ mod imp {
             )
         })?;
         let sock_path = pg_unix_socket_path(dir, port);
-        match std::fs::symlink_metadata(&sock_path) {
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(sock_path),
-            Err(err) => Err(err).with_context(|| {
-                format!(
-                    "inspecting PostgreSQL Unix socket path {}",
-                    sock_path.display()
-                )
-            }),
+        clear_dead_socket(&sock_path)?;
+        Ok(sock_path)
+    }
+
+    /// Leaves nothing at `path`: a socket no one listens on is removed. Refuses any other file, and a
+    /// socket a listener answers on.
+    fn clear_dead_socket(path: &Path) -> Result<()> {
+        match std::fs::symlink_metadata(path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err)
+                .with_context(|| format!("inspecting PostgreSQL socket path {}", path.display())),
             Ok(meta) => {
                 if !meta.file_type().is_socket() {
                     bail!(
                         "refusing to overwrite non-socket file at {}",
-                        sock_path.display()
+                        path.display()
                     );
                 }
-                match StdUnixStream::connect(&sock_path) {
+                match StdUnixStream::connect(path) {
                     Ok(_) => bail!(
                         "another PostgreSQL listener is already active at {}",
-                        sock_path.display()
+                        path.display()
                     ),
                     Err(err)
                         if matches!(
@@ -112,19 +143,12 @@ mod imp {
                             ErrorKind::ConnectionRefused | ErrorKind::NotFound
                         ) =>
                     {
-                        std::fs::remove_file(&sock_path).with_context(|| {
-                            format!(
-                                "removing stale PostgreSQL Unix socket {}",
-                                sock_path.display()
-                            )
-                        })?;
-                        Ok(sock_path)
+                        std::fs::remove_file(path).with_context(|| {
+                            format!("removing stale PostgreSQL socket {}", path.display())
+                        })
                     }
                     Err(err) => Err(err).with_context(|| {
-                        format!(
-                            "probing existing PostgreSQL Unix socket {}",
-                            sock_path.display()
-                        )
+                        format!("probing existing PostgreSQL socket {}", path.display())
                     }),
                 }
             }
@@ -145,22 +169,20 @@ mod imp {
         H: Fn(LocalStream) -> F + Clone + Send + 'static,
         F: Future<Output = ()> + 'static,
     {
-        let sock_path = prepare_pg_unix_socket_path(dir, port)?;
-        let serving = hyper_rt::local::serve(runtime, &sock_path, backlog, budget, handler)
+        let file = SocketFile {
+            path: prepare_pg_unix_socket_path(dir, port)?,
+            identity: None,
+        };
+        let serving = hyper_rt::local::serve(runtime, file.path(), backlog, budget, handler)
             .map_err(|e| {
                 anyhow::anyhow!(
                     "binding PostgreSQL Unix socket {}: {e}",
-                    sock_path.display()
+                    file.path().display()
                 )
             })?;
-        let identity = std::fs::symlink_metadata(&sock_path)
-            .ok()
-            .filter(|m| m.file_type().is_socket())
-            .map(|m| (m.dev(), m.ino()));
         Ok(PgUnixServing {
-            serving: Some(serving),
-            path: sock_path,
-            identity,
+            _serving: serving,
+            file: file.bound(),
         })
     }
 }
@@ -170,7 +192,7 @@ mod imp {
     use std::future::Future;
     use std::path::{Path, PathBuf};
 
-    use anyhow::{Result, bail};
+    use anyhow::{Context, Result, bail};
     use hyper_rt::local::LocalStream;
     use hyper_rt::runtime::Runtime;
     use hyper_rt::tcp::ConnectionBudget;
@@ -185,6 +207,47 @@ mod imp {
         #[must_use]
         pub fn socket_path(&self) -> &Path {
             &self.path
+        }
+    }
+
+    /// The path a local listener binds, unlinked when dropped once bound.
+    pub struct SocketFile {
+        path: PathBuf,
+        bound: bool,
+    }
+
+    impl SocketFile {
+        /// Claims `path`. Refused when it holds anything: Windows tells a dead listener's socket from no
+        /// other file here.
+        pub(crate) fn claim(path: &Path) -> Result<Self> {
+            if path
+                .try_exists()
+                .with_context(|| format!("inspecting PostgreSQL socket path {}", path.display()))?
+            {
+                bail!("refusing to overwrite the file at {}", path.display());
+            }
+            Ok(Self {
+                path: path.to_path_buf(),
+                bound: false,
+            })
+        }
+
+        /// The path once a listener bound it.
+        pub(crate) fn bound(mut self) -> Self {
+            self.bound = true;
+            self
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for SocketFile {
+        fn drop(&mut self) {
+            if self.bound {
+                let _ = std::fs::remove_file(&self.path);
+            }
         }
     }
 
@@ -219,4 +282,4 @@ mod imp {
     }
 }
 
-pub use imp::{PgUnixServing, prepare_pg_unix_socket_path, serve_pg_unix};
+pub use imp::{PgUnixServing, SocketFile, prepare_pg_unix_socket_path, serve_pg_unix};

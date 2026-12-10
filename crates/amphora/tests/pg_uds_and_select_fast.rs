@@ -1,9 +1,11 @@
 //! Red-first behavioral verification for PG-BIG-3:
 //! 1. First-class PostgreSQL 19 Unix domain socket transport (`.s.PGSQL.<port>` via
-//!    `amphora::postgres::unix` and `Daemon::start_versioned_with_pg_unix`), real `psql` and
+//!    `amphora::postgres::unix` and `Daemon::start_versioned_with_pg_local`), real `psql` and
 //!    prepared extended-protocol `SELECT`/`INSERT`/`UPDATE` + 64-op pipelining, clean shutdown
 //!    unlinking, refusal to overwrite non-socket files, stale socket recovery, and live collision
-//!    refusal (`#[cfg(unix)]`).
+//!    refusal (`#[cfg(unix)]`). The same protocol over shared-memory rings (`amphora::postgres::shm`):
+//!    SCRAM, prepared statements, pipelines, frames past a ring's room, `max_connections` and the
+//!    memory budget.
 //! 2. Single-integer unique-index / PG `PRIMARY KEY` lookup exactness across sequential, offset,
 //!    shuffled, negative, `i64::MIN`/`i64::MAX`, `NULL` keys, `INSERT`/`UPDATE` (including PK
 //!    mutation)/`DELETE`/re-`INSERT`, concurrent writers, and DDL (`DROP INDEX`/`ALTER TABLE`)
@@ -44,13 +46,19 @@ mod unix_pg_tests {
     use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::time::Duration;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
 
-    use amphora::daemon::{Daemon, ServerSpec};
-    use amphora::postgres::listener::StoredRoles;
+    use amphora::daemon::{Daemon, PgLocal, ServerSpec};
+    use amphora::memory::{Budget, Reading, Readings, Use};
+    use amphora::postgres::listener::{Listener, StoredRoles};
     use amphora::postgres::scram;
     use amphora::postgres::unix::{pg_unix_socket_path, prepare_pg_unix_socket_path};
+    use amphora::sqlite_wire::SqliteVersionedDb;
     use hmac::{Hmac, Mac};
+    use hyper_rt::runtime::{Runtime, RuntimeConfig};
+    use hyper_rt::shm::{ShmChannel, ShmError};
     use sha2::Sha256;
 
     const PG_USER: &str = "amphora";
@@ -164,9 +172,69 @@ mod unix_pg_tests {
         out
     }
 
-    struct UnixPgClient {
-        stream: StdUnixStream,
+    /// A PostgreSQL client over any stream of bytes.
+    struct PgClient<S> {
+        stream: S,
         buf: Vec<u8>,
+    }
+
+    type UnixPgClient = PgClient<StdUnixStream>;
+    type ShmPgClient = PgClient<Ring>;
+
+    /// Shape: a hang guard, far past any answer these tests wait for.
+    const HANG: Duration = Duration::from_secs(10);
+
+    /// A shared-memory channel read and written as a stream of bytes.
+    struct Ring {
+        channel: ShmChannel,
+        frame: Vec<u8>,
+        at: usize,
+    }
+
+    impl Read for Ring {
+        fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+            if self.at == self.frame.len() {
+                self.at = 0;
+                self.frame.resize(self.channel.max_message_bytes(), 0);
+                let got = match self.channel.recv_blocking(&mut self.frame, Some(HANG)) {
+                    Ok(got) => got,
+                    Err(ShmError::PeerDisconnected) => 0,
+                    Err(error) => return Err(std::io::Error::other(error)),
+                };
+                self.frame.truncate(got);
+            }
+            let n = dst.len().min(self.frame.len() - self.at);
+            dst[..n].copy_from_slice(&self.frame[self.at..self.at + n]);
+            self.at += n;
+            Ok(n)
+        }
+    }
+
+    impl Write for Ring {
+        fn write(&mut self, src: &[u8]) -> std::io::Result<usize> {
+            let n = src.len().min(self.channel.max_message_bytes());
+            self.channel
+                .send_blocking(&src[..n], Some(HANG))
+                .map_err(std::io::Error::other)?;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ShmPgClient {
+        fn attach(path: &Path) -> Self {
+            Self {
+                stream: Ring {
+                    channel: ShmChannel::connect_blocking(path).unwrap(),
+                    frame: Vec::new(),
+                    at: 0,
+                },
+                buf: Vec::new(),
+            }
+        }
     }
 
     impl UnixPgClient {
@@ -181,6 +249,22 @@ mod unix_pg_tests {
             Self {
                 stream,
                 buf: Vec::new(),
+            }
+        }
+    }
+
+    impl<S: Read + Write> PgClient<S> {
+        /// Sends `bytes`, then everything answered up to ReadyForQuery: the rows, or the error's SQLSTATE.
+        fn ask(&mut self, bytes: &[u8]) -> Result<Vec<Vec<Option<String>>>, String> {
+            self.send(bytes);
+            let (mut rows, mut refused) = (Vec::new(), None);
+            loop {
+                match self.recv() {
+                    (b'D', body) => rows.push(decode_data_row(&body)),
+                    (b'E', body) => refused = refused.or(Some(sqlstate(&body))),
+                    (b'Z', _) => return refused.map_or(Ok(rows), Err),
+                    _ => {}
+                }
             }
         }
 
@@ -301,6 +385,263 @@ mod unix_pg_tests {
         }
     }
 
+    /// The SQLSTATE of an ErrorResponse's body.
+    fn sqlstate(body: &[u8]) -> String {
+        body.split(|byte| *byte == 0)
+            .find_map(|field| field.strip_prefix(b"C"))
+            .map(|code| String::from_utf8(code.to_vec()).unwrap())
+            .unwrap()
+    }
+
+    fn query(sql: &str) -> Vec<u8> {
+        frontend(b'Q', &[sql.as_bytes(), b"\0"].concat())
+    }
+
+    fn shm_only(path: &Path) -> PgLocal {
+        PgLocal {
+            unix_dir: None,
+            shm: Some(path.to_path_buf()),
+        }
+    }
+
+    /// A daemon serving PostgreSQL at `dir`'s shared-memory path alone, and that path.
+    fn shm_daemon(
+        dir: &Path,
+        edit: impl FnOnce(&mut ServerSpec),
+    ) -> (Daemon<Arc<SqliteVersionedDb>>, PathBuf) {
+        let path = dir.join("pg.ring");
+        let mut spec = uds_spec(&dir.join("data"));
+        spec.pg_listen = None;
+        edit(&mut spec);
+        let daemon = Daemon::start_versioned_with_pg_local(spec, shm_only(&path)).unwrap();
+        assert_eq!(daemon.pg_shm_path(), Some(path.as_path()));
+        (daemon, path)
+    }
+
+    /// T-PG.10.1 over shared memory. Do: log in with SCRAM through the rings, and with a wrong password;
+    /// prepare a SELECT and an UPDATE, run each alone, then 64 in one burst, then a value longer than a
+    /// ring both ways; terminate, and shut the daemon down. Expect: the password refused `28P01`, every
+    /// answer PostgreSQL's, the long value whole in each direction, and the path gone with the daemon,
+    /// which a client still connected hears as its stream's end.
+    #[test]
+    fn t_pg_shm_serves_scram_prepared_statements_pipelines_and_frames_past_a_rings_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, path) = shm_daemon(dir.path(), |_| {});
+
+        let mut stranger = ShmPgClient::attach(&path);
+        stranger.send(&startup_packet(PG_USER));
+        assert_eq!(stranger.recv().0, b'R');
+        let first = "n,,n=amphora,r=uds-client-nonce-0123456789";
+        let mut sasl = b"SCRAM-SHA-256\0".to_vec();
+        sasl.extend_from_slice(&i32::try_from(first.len()).unwrap().to_be_bytes());
+        sasl.extend_from_slice(first.as_bytes());
+        stranger.send(&frontend(b'p', &sasl));
+        let (tag, body) = stranger.recv();
+        assert_eq!(tag, b'R');
+        let nonce = String::from_utf8(body[4..].to_vec()).unwrap();
+        let nonce = nonce.split(',').next().unwrap().to_owned();
+        let proof = scram::base64_encode(&[0u8; 32]);
+        stranger.send(&frontend(
+            b'p',
+            format!("c=biws,{nonce},p={proof}").as_bytes(),
+        ));
+        let (tag, body) = stranger.recv();
+        assert_eq!((tag, sqlstate(&body).as_str()), (b'E', "28P01"));
+        assert_eq!(
+            stranger.stream.read(&mut [0u8; 1]).unwrap(),
+            0,
+            "then closed"
+        );
+
+        let mut client = ShmPgClient::attach(&path);
+        client.login(PG_USER, PG_PASS);
+        for sql in [
+            "CREATE TABLE rings (id INT NOT NULL, n INT NOT NULL, long TEXT)",
+            "ALTER TABLE rings ADD PRIMARY KEY (id)",
+            "INSERT INTO rings SELECT g, g * 100, NULL FROM generate_series(1, 64) AS g",
+        ] {
+            assert_eq!(client.ask(&query(sql)), Ok(vec![]), "{sql}");
+        }
+        let prepared = [
+            parse_frame("sel", "SELECT n FROM rings WHERE id = $1", &[23]),
+            parse_frame(
+                "upd",
+                "UPDATE rings SET n = n + $1 WHERE id = $2",
+                &[23, 23],
+            ),
+            parse_frame("put", "UPDATE rings SET long = $1 WHERE id = $2", &[25, 23]),
+            parse_frame("get", "SELECT long FROM rings WHERE id = $1", &[23]),
+            sync_frame(),
+        ];
+        assert_eq!(client.ask(&prepared.concat()), Ok(vec![]));
+        let run = |statement: &str, params: &[Option<&str>]| {
+            [bind_text_frame("", statement, params), execute_frame("", 0)].concat()
+        };
+        let one = |frames: Vec<u8>| [frames, sync_frame()].concat();
+
+        assert_eq!(
+            client.ask(&one(run("upd", &[Some("55"), Some("10")]))),
+            Ok(vec![])
+        );
+        let tenth = client.ask(&one(run("sel", &[Some("10")])));
+        assert_eq!(tenth, Ok(vec![vec![Some("1055".to_owned())]]));
+
+        let ids: Vec<String> = (1..=64).map(|id: i32| id.to_string()).collect();
+        let burst: Vec<u8> = ids.iter().flat_map(|id| run("sel", &[Some(id)])).collect();
+        let expected: Vec<_> = (1..=64)
+            .map(|id: i32| vec![Some(if id == 10 { 1055 } else { id * 100 }.to_string())])
+            .collect();
+        assert_eq!(client.ask(&one(burst)), Ok(expected));
+
+        // Past a ring whole, so each side waits for the other to make room, several times over.
+        let ring = client.stream.channel.capacity();
+        let long: String = ('a'..='z').cycle().take(5 * ring + 7).collect();
+        assert_eq!(
+            client.ask(&one(run("put", &[Some(&long), Some("3")]))),
+            Ok(vec![])
+        );
+        assert_eq!(
+            client.ask(&one(run("get", &[Some("3")]))),
+            Ok(vec![vec![Some(long)]])
+        );
+
+        client.send(&frontend(b'X', &[]));
+        assert_eq!(
+            client.stream.read(&mut [0u8; 1]).unwrap(),
+            0,
+            "Terminate ends it"
+        );
+        let mut idle = ShmPgClient::attach(&path);
+        idle.login(PG_USER, PG_PASS);
+        assert!(daemon.shutdown().unwrap().drained);
+        assert!(!path.exists(), "the path goes with its listener");
+        while idle.stream.read(&mut [0u8; 4096]).unwrap() > 0 {}
+    }
+
+    /// A memory limit the test moves while sessions run.
+    struct Movable(Arc<AtomicU64>);
+
+    impl Readings for Movable {
+        fn read(&self) -> Reading {
+            Reading {
+                limit: Some(self.0.load(Ordering::Acquire)),
+                resident: None,
+            }
+        }
+    }
+
+    /// Waits until what the sessions hold of `budget` is as `wanted` says: the fact the server's shards
+    /// reach.
+    fn until_held(budget: &Budget, wanted: impl Fn(u64) -> bool) {
+        let guard = Instant::now() + HANG;
+        while !wanted(budget.held(Use::Sessions)) {
+            assert!(
+                Instant::now() < guard,
+                "{} held",
+                budget.held(Use::Sessions)
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// `max_connections` (T-PG.2.2) and AC-MB.1.1 over shared memory. Do: serve two connections at most on
+    /// three shards; log two clients in and have a third send its startup packet; let one leave and log
+    /// another in. Then leave the sessions less room than one client's rings take, connect once more, let a
+    /// client leave and log one in. Expect: the third told `53300`; the one after a place came free served;
+    /// the one there is no room for closed with nothing answered, and the next served; and once every client
+    /// left the sessions hold nothing.
+    #[test]
+    fn t_pg_shm_holds_max_connections_and_the_memory_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pg.ring");
+        let limit = Arc::new(AtomicU64::new(u64::MAX));
+        let budget = Budget::new(Box::new(Movable(Arc::clone(&limit))));
+        let database = amphora::postgres::execute::Database::open(
+            dir.path().join("postgres.db").to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let roles = StoredRoles::single_user(PG_USER, PG_PASS, true).unwrap();
+        let listener = Listener::new(roles, database, Arc::clone(&budget), 2).unwrap();
+        let runtime = Runtime::start(&RuntimeConfig {
+            shards: 3,
+            tasks_per_shard: 64,
+            timers_per_shard: 64,
+            interests_per_shard: 64,
+            ring_entries: 64,
+            step_budget_ns: 1_000_000,
+            timer_tick_ns: 100_000,
+            batch: 64,
+            pin: false,
+            cores: Vec::new(),
+            page_bytes: 4096,
+            spin_ns: 0,
+            wake_tracking: None,
+            latency_objective_ns: None,
+        })
+        .unwrap();
+        let serving = Arc::new(listener).serve_shm(&runtime, &path).unwrap();
+        assert_eq!(serving.path(), path);
+        let login = || {
+            let mut client = ShmPgClient::attach(&path);
+            client.login(PG_USER, PG_PASS);
+            client
+        };
+        let leave = |mut client: ShmPgClient| {
+            client.send(&frontend(b'X', &[]));
+            assert_eq!(client.stream.read(&mut [0u8; 1]).unwrap(), 0);
+        };
+        let seven = Ok(vec![vec![Some("7".to_owned())]]);
+
+        let first = login();
+        let one = budget.held(Use::Sessions);
+        let mut second = login();
+        let mut third = ShmPgClient::attach(&path);
+        third.send(&startup_packet(PG_USER));
+        let (tag, body) = third.recv();
+        assert_eq!((tag, sqlstate(&body).as_str()), (b'E', "53300"));
+        drop(third);
+        leave(first);
+        until_held(&budget, |held| held < 2 * one);
+        let fourth = login();
+        assert_eq!(second.ask(&query("SELECT 7")), seven);
+        leave(fourth);
+        until_held(&budget, |held| held < 2 * one);
+
+        // Room for what a session takes while it logs in (PostgreSQL's 8 KiB read), not for two rings.
+        let rings = 2 * u64::try_from(second.stream.channel.capacity()).unwrap();
+        limit.store(budget.held(Use::Sessions) + rings, Ordering::Release);
+        let mut crowded = ShmPgClient::attach(&path);
+        assert_eq!(crowded.stream.read(&mut [0u8; 1]).unwrap(), 0, "unanswered");
+        leave(second);
+        until_held(&budget, |held| held == 0);
+        let mut last = login();
+        assert_eq!(last.ask(&query("SELECT 7")), seven);
+        leave(last);
+        until_held(&budget, |held| held == 0);
+        drop(serving);
+        assert!(!path.exists());
+        runtime.shutdown().unwrap();
+    }
+
+    /// Do: start a daemon whose shared-memory path names a file. Expect: refused, the file untouched.
+    #[test]
+    fn t_pg_shm_refuses_a_path_that_holds_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pg.ring");
+        std::fs::write(&path, b"do-not-delete").unwrap();
+        let spec = uds_spec(&dir.path().join("data"));
+        assert!(Daemon::start_versioned_with_pg_local(spec, shm_only(&path)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"do-not-delete");
+    }
+
+    fn unix_only(dir: &Path) -> PgLocal {
+        PgLocal {
+            unix_dir: Some(dir.to_path_buf()),
+            shm: None,
+        }
+    }
+
     fn uds_spec(data_dir: &Path) -> ServerSpec {
         let mut spec = ServerSpec::local(data_dir.to_path_buf());
         spec.pg_listen = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
@@ -337,7 +678,7 @@ mod unix_pg_tests {
         let unix_dir = dir.path().join("run");
 
         let daemon =
-            Daemon::start_versioned_with_pg_unix(uds_spec(&data_dir), Some(unix_dir.clone()))
+            Daemon::start_versioned_with_pg_local(uds_spec(&data_dir), unix_only(&unix_dir))
                 .unwrap();
         let port = daemon.pg_addr().unwrap().port();
         let expected_sock = pg_unix_socket_path(&unix_dir, port);
@@ -576,7 +917,7 @@ mod unix_pg_tests {
                 .file_type()
                 .is_socket()
         );
-        let daemon = Daemon::start_versioned_with_pg_unix(spec, Some(unix_dir.clone())).unwrap();
+        let daemon = Daemon::start_versioned_with_pg_local(spec, unix_only(&unix_dir)).unwrap();
         assert_eq!(daemon.pg_unix_path(), Some(stale_path.as_path()));
 
         // 3. Live listener collision must fail closed without harming daemon #1.

@@ -262,6 +262,9 @@ struct Core {
     /// where it does not park. A loop that does neither finds the driver asked once a quantum, as a
     /// busy turn does.
     harvest_owed: bool,
+    /// Whether the loop waits in the driver after every idle turn ([`Shard::run`]), so an idle turn never
+    /// asks it: the wait that follows answers with what is ready, in the same one call.
+    parks_when_idle: bool,
     /// The counter's scale where the shard reads a counter on real time (`machine::clock::counter_scale`):
     /// each step's reading of the driver's clock is carried forward by it (`ShardContext::carried`).
     counter_scale: Option<u64>,
@@ -392,7 +395,7 @@ impl Shard {
         driver.set_timer_slack_ns(config.timer_tick_ns.max(1))?;
         registry::bind_cleanup_thread(seed.holder)?;
         let is_sim = driver.kind() == DriverKind::Simulation;
-        let persistent_sockets = driver.kind() == DriverKind::Epoll;
+        let persistent_sockets = matches!(driver.kind(), DriverKind::Epoll | DriverKind::Kqueue);
         let generation_base = registry::entry(seed.id).map_or(0, |entry| entry.generation_base);
         let desk = Box::new(ShardContext::new(
             seed.id,
@@ -451,6 +454,7 @@ impl Shard {
             },
             last_driver_ns: now_ns,
             harvest_owed: false,
+            parks_when_idle: false,
             real_time: !is_sim,
             attribution: Tracker::default(),
             deferred: Vec::with_capacity(config.batch.max(1)),
@@ -891,6 +895,7 @@ impl Shard {
     /// last activity opened, the shard spins out the window checking its inboxes and driver before it parks;
     /// outside every window it parks at once.
     pub fn run(&mut self) {
+        self.core.parks_when_idle = true;
         loop {
             let outcome = self.step();
             if outcome.exit {
@@ -936,8 +941,9 @@ impl Shard {
     /// Every nonblocking turn services registered driver work. Native busy turns share the measured
     /// quantum; an idle turn leaves the driver to the park that follows, whose wait returns at once with
     /// what is ready (`harvest_owed`): asked here as well, an idle turn made two system calls where the
-    /// park's one does. Simulation has no elapsed CPU time to cross a quantum, so a registered
-    /// deterministic event is retrieved on its next turn without advancing virtual time.
+    /// park's one does. Only a loop that steps without parking has an idle turn ask, once a quantum, as a
+    /// busy one does: nothing else would. Simulation has no elapsed CPU time to cross a quantum, so a
+    /// registered deterministic event is retrieved on its next turn without advancing virtual time.
     fn harvest_turn(&mut self) -> bool {
         if self.core.driver_lost || self.core.exited {
             return false;
@@ -949,15 +955,15 @@ impl Shard {
             return false;
         }
         let now = self.desk.now_ns.get();
+        let idle = self.desk.local.is_empty();
+        let left_to_park = idle && self.core.parks_when_idle && !pending;
         if !self.core.real_time
-            || pending
-            || now.saturating_sub(self.core.last_driver_ns) >= self.quantum_ns()
+            || (!left_to_park
+                && (pending || now.saturating_sub(self.core.last_driver_ns) >= self.quantum_ns()))
         {
             return self.harvest_io(now);
         }
-        if self.desk.local.is_empty() {
-            self.core.harvest_owed = true;
-        }
+        self.core.harvest_owed |= idle;
         false
     }
 
