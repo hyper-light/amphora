@@ -402,16 +402,11 @@ async fn look_on_shard(bell: &ParkCost, moved: impl Fn() -> bool) -> bool {
     let mut until = None;
     loop {
         let turn = crate::registry::with_current(|ctx| {
-            let wanted = ctx.wanted();
-            let now = ctx.now_ns();
-            if wanted && now >= ctx.due_ns.get() {
-                answer_the_next_harvest(ctx);
-            }
             let window = match ctx.live.park_cost_ns.get() {
                 0 => 0,
                 park => park.saturating_add(bell),
             };
-            (wanted, now, window)
+            (ctx.wanted(), ctx.now_ns(), window)
         });
         let Some((wanted, now, window)) = turn else {
             return false;
@@ -426,18 +421,6 @@ async fn look_on_shard(bell: &ParkCost, moved: impl Fn() -> bool) -> bool {
             return false;
         }
         std::hint::spin_loop();
-    }
-}
-
-/// Gives the harvest the shard is about to make something to find. A `kevent` with a zero timeout that finds
-/// nothing sleeps until a deadline already past, 13 to 19 µs on an M5 Max (macOS 26.4) where one exchange
-/// over a ring takes 3; one that finds the shard's own kick returns with it and whatever else is ready, 0.4 µs
-/// for the two calls. The other drivers' zero-timeout waits do not sleep.
-fn answer_the_next_harvest(ctx: &crate::shard::ShardContext) {
-    if cfg!(target_os = "macos")
-        && let Some(entry) = ctx.entry
-    {
-        entry.kick.kick();
     }
 }
 

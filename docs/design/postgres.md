@@ -110,9 +110,11 @@ with the same SCRAM, `max_connections` and memory budget:
 `off` or `none` leaves a local transport unserved, as leaving its flag out does.
 
 - **One read and one write a query.** A read shorter than its buffer took all the client had sent, so
-  the answer leaves at once and the session waits. The bytes that wake it are read into a 128-byte
-  buffer in the session, so a single `Bind`, `Execute` and `Sync` takes no heap buffer and no charge
-  for one, on TCP as on a Unix socket; a longer message, or a fuller burst, moves to a charged buffer.
+  the answer leaves at once and the session waits, and the wait asks the socket nothing it just told
+  (epoll(7), question 9): the next bytes are an edge of the shard's driver, and so is the client's end,
+  which the driver keeps when it came in the last bytes' own edge. The bytes that wake it are read into
+  a 128-byte buffer in the session, so a single `Bind`, `Execute` and `Sync` takes no heap buffer and no
+  charge for one, on TCP as on a Unix socket; a longer message, or a fuller burst, moves to a charged buffer.
 - **Shared memory.** The client must run as the server's OS user (the kernel's word, not the client's);
   any other is closed unanswered. A channel holds two 32 KiB rings, one a direction: room for two of
   PostgreSQL's 8 KiB sends and their headers, rounded up to the power of two a ring takes. It is charged
