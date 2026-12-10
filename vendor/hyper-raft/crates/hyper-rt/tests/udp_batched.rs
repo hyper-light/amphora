@@ -1000,6 +1000,36 @@ fn a_socket_without_stamps_takes_the_bytes_it_held() {
     assert!(second.0.whole);
 }
 
+/// Sends `count` datagrams of one byte and waits until the kernel holds them all for `receiver`. macOS
+/// hands loopback datagrams over on a thread of its own, so the sends return, and the socket turns
+/// readable, before the last is queued; there the socket counts every one's bytes
+/// (`UdpSocket::queued_bytes`), all alike. Linux queues each within its send.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn queue_all(sender: &UdpSocket, receiver: &Batched, to: SocketAddr, count: u8) {
+    /// Shape: a hang guard, far past a loopback delivery: it ends a lost datagram, never a slow one.
+    const HANG_NS: u64 = 10_000_000_000;
+    let held = || receiver.socket().queued_bytes().unwrap();
+    let before = held();
+    let mut each = 0;
+    for index in 0..count {
+        sender.send_to(&[index], to).unwrap();
+        if cfg!(target_os = "macos") && (index == 0 || index + 1 == count) {
+            let sent = usize::from(index) + 1;
+            hyper_rt::futures::within(HANG_NS, async {
+                while held() < before + (each * sent).max(1) {
+                    hyper_rt::futures::yield_now().await;
+                }
+            })
+            .await
+            .unwrap()
+            .expect("every datagram sent is queued");
+            if index == 0 {
+                each = held() - before;
+            }
+        }
+    }
+}
+
 /// Do: on loopback, five datagrams queued and taken by receives of a ring of one place: one bound
 /// to two calls and begun after every stamp, then one that empties the socket; where the kernel
 /// stamps, three more sent after a receive began; on Linux, a socket without stamps. Expect: a
@@ -1018,10 +1048,7 @@ fn a_receive_is_whole_when_it_took_all_that_was_queued_as_it_began() {
         let mut receiver = Batched::bind_lent(loopback, true).unwrap();
         let mut ring = Ring::new(Io { batch: 1 }).unwrap();
         let to = receiver.local_addr().unwrap();
-        for index in 0..5u8 {
-            sender.send_to(&[index], to).unwrap();
-        }
-        receiver.readable().await.unwrap();
+        queue_all(&sender, &receiver, to, 5).await;
         let (cut, ended) = receiver
             .receive_queued(&mut ring, u64::MAX, 2, |_, _| {})
             .unwrap();
@@ -1032,10 +1059,7 @@ fn a_receive_is_whole_when_it_took_all_that_was_queued_as_it_began() {
         assert_eq!((rest.datagrams, rest.whole), (3, true));
         if receiver.stats().kernel_stamps {
             let began = now_ns();
-            for index in 0..3u8 {
-                sender.send_to(&[index], to).unwrap();
-            }
-            receiver.readable().await.unwrap();
+            queue_all(&sender, &receiver, to, 3).await;
             let (past, ended) = receiver
                 .receive_queued(&mut ring, began, 16, |_, _| {})
                 .unwrap();
