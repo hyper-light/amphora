@@ -3221,12 +3221,10 @@ fn build_columnar_walk_plans(
             | Insn::HashNext {
                 target_pc: pc_if_next,
                 ..
-            } => {
-                if pc_if_next.is_offset() {
-                    if let Ok(start_idx) = usize::try_from(pc_if_next.as_offset_int()) {
-                        if start_idx < pc_idx {
-                            enclosing_loops.push((start_idx, pc_idx));
-                        }
+            } if pc_if_next.is_offset() => {
+                if let Ok(start_idx) = usize::try_from(pc_if_next.as_offset_int()) {
+                    if start_idx < pc_idx {
+                        enclosing_loops.push((start_idx, pc_idx));
                     }
                 }
             }
