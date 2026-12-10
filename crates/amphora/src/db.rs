@@ -1398,11 +1398,14 @@ impl Db {
     /// schema after `apply_resolved` DDL or snapshot `install()` so sibling connections immediately
     /// observe the new schema version, table definitions, and `pg_class` OIDs.
     pub(crate) fn refresh_schema_from_versioned(&self, force: bool) -> anyhow::Result<()> {
+        // Run `maybe_reparse_schema` first so `Switch::refresh_if_needed()` synchronizes any
+        // `install_snapshot` generation advance (`schema_gen_stale` + `replace_schema_for_gen`)
+        // before `force_reparse_schema` scans `sqlite_schema`.
+        self.conn.maybe_reparse_schema().map_err(fail)?;
         if force {
             self.conn.force_reparse_schema().map_err(fail)?;
-        } else {
-            self.conn.maybe_reparse_schema().map_err(fail)?;
         }
+        self.conn.maybe_update_schema();
         Ok(())
     }
 

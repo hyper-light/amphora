@@ -3472,6 +3472,17 @@ impl ReplicaHandle {
     }
 }
 
+/// Parameters for opening a Raft-replicated `Versioned` replica group.
+pub(crate) struct ReplicaOpen<'a> {
+    pub path: &'a Path,
+    pub log_path: &'a Path,
+    pub config: ReplicaConfig,
+    pub durability: Durability,
+    pub policy: QuorumPolicy,
+    pub lease: Owned,
+    pub until: Instant,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start(
     path: &Path,
@@ -3484,14 +3495,16 @@ pub(super) fn start(
     until: Instant,
 ) -> Result<Client, Refusal> {
     let (client, mut actor, receiver) = open_with_dialect(
-        path,
-        log_path,
-        config,
-        durability,
-        policy,
+        ReplicaOpen {
+            path,
+            log_path,
+            config,
+            durability,
+            policy,
+            lease,
+            until,
+        },
         changed,
-        lease,
-        until,
         Arc::new(Instant::now),
         crate::db::MachineDialect::Sqlite,
     )?;
@@ -3502,27 +3515,12 @@ pub(super) fn start(
     Ok(client)
 }
 
-/// Starts a dedicated Raft-replicated PostgreSQL 19 `Versioned` replica group on `path`
-/// (`postgres.db`) + `log_path` (`postgres-raft.log`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn start_postgres(
-    path: &Path,
-    log_path: &Path,
-    config: ReplicaConfig,
-    durability: Durability,
-    policy: QuorumPolicy,
-    lease: Owned,
-    until: Instant,
-) -> Result<ReplicaHandle, Refusal> {
+/// Starts a dedicated Raft-replicated PostgreSQL 19 `Versioned` replica group on `open.path`
+/// (`postgres.db`) + `open.log_path` (`postgres-raft.log`).
+pub(crate) fn start_postgres(open: ReplicaOpen<'_>) -> Result<ReplicaHandle, Refusal> {
     let (client, mut actor, receiver) = open_with_dialect(
-        path,
-        log_path,
-        config,
-        durability,
-        policy,
+        open,
         Arc::new(Changed::default()),
-        lease,
-        until,
         Arc::new(Instant::now),
         crate::db::MachineDialect::Postgres,
     )?;
@@ -3549,32 +3547,36 @@ fn open(
     clock: Clock,
 ) -> Result<(Client, Actor, mpsc::Receiver<Envelope>), Refusal> {
     open_with_dialect(
-        path,
-        log_path,
-        config,
-        durability,
-        policy,
+        ReplicaOpen {
+            path,
+            log_path,
+            config,
+            durability,
+            policy,
+            lease,
+            until,
+        },
         changed,
-        lease,
-        until,
         clock,
         crate::db::MachineDialect::Sqlite,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn open_with_dialect(
-    path: &Path,
-    log_path: &Path,
-    config: ReplicaConfig,
-    durability: Durability,
-    policy: QuorumPolicy,
+    open: ReplicaOpen<'_>,
     changed: Arc<Changed>,
-    lease: Owned,
-    until: Instant,
     clock: Clock,
     dialect: crate::db::MachineDialect,
 ) -> Result<(Client, Actor, mpsc::Receiver<Envelope>), Refusal> {
+    let ReplicaOpen {
+        path,
+        log_path,
+        config,
+        durability,
+        policy,
+        lease,
+        until,
+    } = open;
     if Instant::now() >= until {
         return Err(Refusal::Timeout);
     }

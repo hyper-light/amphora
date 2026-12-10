@@ -26,6 +26,19 @@ pub struct PgRuntime {
     pub require_tls: bool,
 }
 
+/// Parameters for opening a Raft-replicated PostgreSQL 19 [`PgRuntime`].
+pub(crate) struct ReplicatedPgOpen<'a> {
+    pub path: &'a Path,
+    pub log_path: &'a Path,
+    pub config: ReplicaConfig,
+    pub durability: Durability,
+    pub policy: QuorumPolicy,
+    pub budget: &'a Arc<Budget>,
+    pub require_tls: bool,
+    pub deadline: Duration,
+    pub until: Instant,
+}
+
 impl PgRuntime {
     /// Opens a standalone PostgreSQL database at `path`, its memory charged to `budget`, with a
     /// commit stack sized for `session_limit` sessions.
@@ -53,45 +66,46 @@ impl PgRuntime {
         })
     }
 
-    /// Opens a Raft-replicated PostgreSQL 19 database at `path` (`postgres.db`) + `log_path`
-    /// (`postgres-raft.log`) on the unified `Versioned` Raft `Machine`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_replicated(
-        path: &Path,
-        log_path: &Path,
-        config: ReplicaConfig,
-        durability: Durability,
-        policy: QuorumPolicy,
-        budget: &Arc<Budget>,
-        require_tls: bool,
-        deadline: Duration,
-        until: Instant,
-    ) -> anyhow::Result<Self> {
+    /// Opens a Raft-replicated PostgreSQL 19 database at `open.path` (`postgres.db`) +
+    /// `open.log_path` (`postgres-raft.log`) on the unified `Versioned` Raft `Machine`.
+    pub(crate) fn open_replicated(open: ReplicatedPgOpen<'_>) -> anyhow::Result<Self> {
         let descriptor = crate::descriptors::process()
             .map_err(|e| anyhow!("postgres replica descriptor budget: {e}"))?
             .take("open descriptors", 1)
             .map_err(|e| anyhow!("postgres replica descriptor budget: {e}"))?;
-        let lock_file = crate::database::exclusive_file(path)
-            .map_err(|e| anyhow!("locking postgres database {}: {e}", path.display()))?;
+        let lock_file = crate::database::exclusive_file(open.path)
+            .map_err(|e| anyhow!("locking postgres database {}: {e}", open.path.display()))?;
         let lease = crate::database::Owned::new(Arc::new(lock_file), descriptor, None);
-        let replica = crate::database::replicated::start_postgres(
-            path, log_path, config, durability, policy, lease, until,
-        )
-        .map_err(|e| anyhow!("starting replicated postgres group: {e}"))?;
+        let replica =
+            crate::database::replicated::start_postgres(crate::database::replicated::ReplicaOpen {
+                path: open.path,
+                log_path: open.log_path,
+                config: open.config,
+                durability: open.durability,
+                policy: open.policy,
+                lease,
+                until: open.until,
+            })
+            .map_err(|e| anyhow!("starting replicated postgres group: {e}"))?;
         let db = Arc::new(
             Database::from_replicated(
                 replica.clone(),
-                deadline,
-                Arc::new(StorageMemory(Arc::clone(budget))),
+                open.deadline,
+                Arc::new(StorageMemory(Arc::clone(open.budget))),
             )
-            .with_context(|| format!("opening replicated postgres database {}", path.display()))?,
+            .with_context(|| {
+                format!(
+                    "opening replicated postgres database {}",
+                    open.path.display()
+                )
+            })?,
         );
         Ok(Self {
             db,
             commits: None,
             coalescer: None,
             replica: Some(replica),
-            require_tls,
+            require_tls: open.require_tls,
         })
     }
 }

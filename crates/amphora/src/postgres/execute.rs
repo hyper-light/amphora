@@ -2202,22 +2202,21 @@ impl Executor {
         let Some(rep) = &self.replica else {
             return;
         };
+        if self.replicated_spec.is_some() {
+            return;
+        }
         let epoch = rep.catalog_epoch.load(AtomicOrdering::Acquire);
         let gen_id = self.storage.as_ref().map_or(0, |s| s.storage_gen());
         if epoch == self.replicated_catalog_epoch && gen_id == self.replicated_storage_gen {
             return;
         }
-        let gen_changed = gen_id != self.replicated_storage_gen;
         self.replicated_catalog_epoch = epoch;
         self.replicated_storage_gen = gen_id;
-        if let Some(conn) = &self.conn
-            && self.replicated_spec.is_none()
-        {
-            if gen_changed {
-                let _ = conn.force_reparse_schema();
-            } else {
-                let _ = conn.maybe_reparse_schema();
-            }
+        if let Some(conn) = &self.conn {
+            // `maybe_reparse_schema` runs `Switch::refresh_if_needed()`, adopts or reparses any
+            // new snapshot generation cleanly, and synchronizes `schema_gen_stale` without
+            // tripping `CheckSchemaCookie -> SchemaUpdated`.
+            let _ = conn.maybe_reparse_schema();
             conn.maybe_update_schema();
         }
         self.catalog.invalidate();
@@ -2375,7 +2374,11 @@ impl Executor {
             .storage
             .as_ref()
             .map_or(0, |s| s.header_metadata().pg_next_oid);
-        (spent > spec.initial_pg_next_oid && spent > committed).then_some(spent)
+        if spent > spec.initial_pg_next_oid && spent > committed {
+            Some(spent)
+        } else {
+            None
+        }
     }
 
     /// Runs `BEGIN`, `COMMIT`, or `ROLLBACK` directly on the session's engine connection with

@@ -49,7 +49,9 @@ use hyper_rt::local::LocalStream;
 use hyper_rt::machine::calibration::{Calibration, Policy};
 use hyper_rt::runtime::{LocalRuntime, Runtime, RuntimeConfig};
 use hyper_rt::sync::{OneshotReceiver, OneshotSender, oneshot};
-use hyper_rt::tcp::{ConnectionBudget, Serving, TcpStream};
+#[cfg(windows)]
+use hyper_rt::tcp::Serving;
+use hyper_rt::tcp::{ConnectionBudget, TcpStream};
 use hyper_tls::pki_types::pem::PemObject;
 use hyper_tls::pki_types::{CertificateDer, PrivateKeyDer};
 use hyper_tls::server::WebPkiClientVerifier;
@@ -83,7 +85,7 @@ use crate::postgres::listener::{
     PgExecutorContext, PgSessionPolicy, PgTls, PgTlsMaterial, StoredRoles, drive_pg_session,
     log_ended, open_pg_executor, pg_seed, session_bytes,
 };
-use crate::postgres::runtime::PgRuntime;
+use crate::postgres::runtime::{PgRuntime, ReplicatedPgOpen};
 use crate::postgres::session::{
     Config as PgSessionConfig, Copy as PgCopy, Flow, Session as PgSession, Statements, TxStatus,
     WaitLimits,
@@ -2543,6 +2545,186 @@ impl Future for ReplicaDrainReady<'_> {
     }
 }
 
+enum ServedTcp {
+    #[cfg(windows)]
+    Runtime(Serving),
+    #[cfg(unix)]
+    Addr(SocketAddr),
+}
+
+impl ServedTcp {
+    fn local_addr(&self) -> SocketAddr {
+        match self {
+            #[cfg(windows)]
+            Self::Runtime(serving) => serving.local_addr(),
+            #[cfg(unix)]
+            Self::Addr(addr) => *addr,
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+struct ShardConnGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(all(unix, not(target_os = "linux")))]
+impl Drop for ShardConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(unix)]
+fn bind_reusable_tcp(
+    addr: SocketAddr,
+    backlog: u32,
+    reuse_port: bool,
+) -> anyhow::Result<hyper_rt::tcp::TcpListener> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .map_err(|e| anyhow!("creating TCP socket for {addr}: {e}"))?;
+    if addr.is_ipv6() {
+        socket
+            .set_only_v6(true)
+            .map_err(|e| anyhow!("setting IPV6_V6ONLY on {addr}: {e}"))?;
+    }
+    // POSIX SO_REUSEADDR allows an immediate daemon restart to rebind over kernel TIME_WAIT
+    // sockets while still refusing duplicate active LISTEN binds.
+    socket
+        .set_reuse_address(true)
+        .map_err(|e| anyhow!("setting SO_REUSEADDR on {addr}: {e}"))?;
+    #[cfg(target_os = "linux")]
+    if reuse_port {
+        socket
+            .set_reuse_port(true)
+            .map_err(|e| anyhow!("setting SO_REUSEPORT on {addr}: {e}"))?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = reuse_port;
+    socket
+        .bind(&addr.into())
+        .map_err(|e| anyhow!("the OS refused bind on {addr}: {e}"))?;
+    let listen_backlog = i32::try_from(backlog).unwrap_or(i32::MAX).max(1);
+    socket
+        .listen(listen_backlog)
+        .map_err(|e| anyhow!("listening on {addr}: {e}"))?;
+    let owned: hyper_rt::tcp::OwnedStream = std::os::fd::OwnedFd::from(socket);
+    hyper_rt::tcp::TcpListener::from_owned(owned, backlog)
+        .map_err(|e| anyhow!("adopting TCP listener on {addr}: {e}"))
+}
+
+#[cfg(windows)]
+fn serve_tcp_reusable<H, F>(
+    runtime: &Runtime,
+    addr: SocketAddr,
+    backlog: u32,
+    budget: ConnectionBudget,
+    handler: H,
+) -> anyhow::Result<ServedTcp>
+where
+    H: Fn(TcpStream) -> F + Clone + Send + 'static,
+    F: std::future::Future<Output = ()> + 'static,
+{
+    let serving = hyper_rt::tcp::serve(runtime, addr, backlog, budget, handler)
+        .map_err(|e| anyhow!("{e}"))?;
+    Ok(ServedTcp::Runtime(serving))
+}
+
+#[cfg(target_os = "linux")]
+fn serve_tcp_reusable<H, F>(
+    runtime: &Runtime,
+    addr: SocketAddr,
+    backlog: u32,
+    budget: ConnectionBudget,
+    handler: H,
+) -> anyhow::Result<ServedTcp>
+where
+    H: Fn(TcpStream) -> F + Clone + Send + 'static,
+    F: std::future::Future<Output = ()> + 'static,
+{
+    let shards = runtime.shard_ids();
+    if shards.is_empty() {
+        bail!("cannot serve {addr} on runtime with zero shards");
+    }
+    let mut bound = addr;
+    let mut listeners = Vec::with_capacity(shards.len());
+    for _ in shards {
+        let listener = bind_reusable_tcp(bound, backlog, true)?.with_budget(budget.clone());
+        bound = listener
+            .local_addr()
+            .map_err(|e| anyhow!("reading local address for {bound}: {e}"))?;
+        listeners.push(listener);
+    }
+    for (shard, listener) in shards.iter().copied().zip(listeners) {
+        let handler = handler.clone();
+        runtime
+            .spawn_on(shard, async move {
+                while let Ok(stream) = listener.accept().await {
+                    let _ = hyper_rt::futures::spawn_detached(handler(stream));
+                }
+            })
+            .map_err(|e| anyhow!("spawning accept loop on shard {}: {e}", shard.0))?;
+    }
+    Ok(ServedTcp::Addr(bound))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn serve_tcp_reusable<H, F>(
+    runtime: &Runtime,
+    addr: SocketAddr,
+    backlog: u32,
+    budget: ConnectionBudget,
+    handler: H,
+) -> anyhow::Result<ServedTcp>
+where
+    H: Fn(TcpStream) -> F + Clone + Send + 'static,
+    F: std::future::Future<Output = ()> + 'static,
+{
+    let shards = runtime.shard_ids();
+    let Some(&first_shard) = shards.first() else {
+        bail!("cannot serve {addr} on runtime with zero shards");
+    };
+    let mut targets = Vec::with_capacity(shards.len());
+    for &shard in shards {
+        let holder = runtime
+            .holder_of(shard)
+            .ok_or_else(|| anyhow!("missing slot holder for shard {}", shard.0))?;
+        targets.push((holder, Arc::new(std::sync::atomic::AtomicUsize::new(0))));
+    }
+    let listener = bind_reusable_tcp(addr, backlog, false)?.with_budget(budget);
+    let bound = listener
+        .local_addr()
+        .map_err(|e| anyhow!("reading local address for {addr}: {e}"))?;
+    runtime
+        .spawn_on(first_shard, async move {
+            while let Ok(stream) = listener.accept().await {
+                let Some((holder, count)) = targets
+                    .iter()
+                    .min_by_key(|(_, c)| c.load(Ordering::Acquire))
+                else {
+                    continue;
+                };
+                count.fetch_add(1, Ordering::AcqRel);
+                let guard = ShardConnGuard(Arc::clone(count));
+                let (owned, slot) = stream.into_parts();
+                let handler = handler.clone();
+                let launch = async move {
+                    if let Ok(stream) = TcpStream::from_parts(owned, slot) {
+                        let _ = hyper_rt::futures::spawn_detached(async move {
+                            let _guard = guard;
+                            handler(stream).await;
+                        });
+                    }
+                };
+                let _ = hyper_rt::runtime::submit_to_holder(*holder, launch);
+            }
+        })
+        .map_err(|e| anyhow!("spawning accept loop on shard {}: {e}", first_shard.0))?;
+    Ok(ServedTcp::Addr(bound))
+}
+
 /// Running unified thread-per-core Amphora daemon hosting PG wire (over `<data_dir>/postgres.db`
 /// via the real PostgreSQL 19 [`Executor`]), native `Q`/`C`/`R`/`H`, local `AF_UNIX` owner socket
 /// (over `<data_dir>/state.db`), and `/metrics` on one shared `hyper-rt` multi-shard runtime.
@@ -2552,9 +2734,9 @@ impl Future for ReplicaDrainReady<'_> {
 pub struct Daemon<S = Arc<Database>> {
     storage: S,
     ctx: Arc<DaemonContext>,
-    pg_serving: Option<Serving>,
-    native_serving: Option<Serving>,
-    metrics_serving: Option<Serving>,
+    pg_serving: Option<ServedTcp>,
+    native_serving: Option<ServedTcp>,
+    metrics_serving: Option<ServedTcp>,
     local_path: Option<PathBuf>,
     pg_db_path: Option<PathBuf>,
     runtime: Option<Runtime>,
@@ -2882,17 +3064,17 @@ impl<S> Daemon<S> {
                     } else {
                         QuorumPolicy::default()
                     };
-                    PgRuntime::open_replicated(
-                        &path,
-                        &pg_log,
-                        replica_cfg,
-                        durability.clone(),
+                    PgRuntime::open_replicated(ReplicatedPgOpen {
+                        path: &path,
+                        log_path: &pg_log,
+                        config: replica_cfg,
+                        durability: durability.clone(),
                         policy,
-                        &budget,
+                        budget: &budget,
                         require_tls,
-                        spec.deadline,
+                        deadline: spec.deadline,
                         until,
-                    )?
+                    })?
                 }
                 ClusterMode::SingleVoterLocal => {
                     PgRuntime::open(&path, &budget, session_limit, require_tls)?
@@ -2963,7 +3145,7 @@ impl<S> Daemon<S> {
                     .map_err(|e| anyhow!("PG connection budget: {e}"))?;
                 let handler_ctx = Arc::clone(&ctx);
                 let serving =
-                    hyper_rt::tcp::serve(&runtime, addr, backlog, conn_budget, move |stream| {
+                    serve_tcp_reusable(&runtime, addr, backlog, conn_budget, move |stream| {
                         handle_pg_connection(stream, Arc::clone(&handler_ctx))
                     })
                     .map_err(|e| anyhow!("binding PG listener on {addr}: {e}"))?;
@@ -2978,7 +3160,7 @@ impl<S> Daemon<S> {
                     .map_err(|e| anyhow!("native connection budget: {e}"))?;
                 let handler_ctx = Arc::clone(&ctx);
                 let serving =
-                    hyper_rt::tcp::serve(&runtime, addr, backlog, conn_budget, move |stream| {
+                    serve_tcp_reusable(&runtime, addr, backlog, conn_budget, move |stream| {
                         handle_native_connection(stream, Arc::clone(&handler_ctx))
                     })
                     .map_err(|e| anyhow!("binding native listener on {addr}: {e}"))?;
@@ -2998,7 +3180,7 @@ impl<S> Daemon<S> {
                     replica: ctx.storage.replica(),
                 });
                 let metrics_deadline = ctx.deadline;
-                let serving = hyper_rt::tcp::serve(
+                let serving = serve_tcp_reusable(
                     &runtime,
                     addr,
                     metrics_backlog,
@@ -3156,17 +3338,17 @@ impl<S> Daemon<S> {
 
     #[must_use]
     pub fn pg_addr(&self) -> Option<SocketAddr> {
-        self.pg_serving.as_ref().map(Serving::local_addr)
+        self.pg_serving.as_ref().map(ServedTcp::local_addr)
     }
 
     #[must_use]
     pub fn native_addr(&self) -> Option<SocketAddr> {
-        self.native_serving.as_ref().map(Serving::local_addr)
+        self.native_serving.as_ref().map(ServedTcp::local_addr)
     }
 
     #[must_use]
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
-        self.metrics_serving.as_ref().map(Serving::local_addr)
+        self.metrics_serving.as_ref().map(ServedTcp::local_addr)
     }
 
     #[must_use]

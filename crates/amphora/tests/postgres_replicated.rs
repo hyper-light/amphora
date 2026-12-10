@@ -451,6 +451,12 @@ struct PgCluster {
 
 impl PgCluster {
     fn start() -> Self {
+        if std::env::var_os("RUST_LOG").is_some() {
+            let _ = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_test_writer()
+                .try_init();
+        }
         let dir = tempfile::tempdir().unwrap();
         let native_ports = [free_port(), free_port(), free_port()];
         let members: Vec<serve::Member> = (0..3)
@@ -508,23 +514,9 @@ impl PgCluster {
     }
 
     fn start_node(&mut self, idx: usize) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let spec = self.node_spec(idx);
-            match Daemon::start(spec) {
-                Ok(d) => {
-                    self.daemons[idx] = Some(d);
-                    return;
-                }
-                Err(e)
-                    if Instant::now() < deadline
-                        && format!("{e:#}").contains("the OS refused bind") =>
-                {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => panic!("starting node {}: {e:#}", idx + 1),
-            }
-        }
+        let spec = self.node_spec(idx);
+        let d = Daemon::start(spec).unwrap_or_else(|e| panic!("starting node {}: {e:#}", idx + 1));
+        self.daemons[idx] = Some(d);
     }
 
     /// Abruptly kills a node by dropping its `Daemon` without graceful leadership transfer.
@@ -540,69 +532,60 @@ impl PgCluster {
         self.daemons[idx].as_ref().unwrap().pg_replica().unwrap()
     }
 
+    /// Whether live member `idx` names `leader` in `term`. `ReplicaHandle::wait_leader` is woken
+    /// by the member's owner on each leader, term or fence change (no timer), and refuses a
+    /// fenced member.
+    fn names_leader(&self, idx: usize, leader: u64, term: u64, until: Instant) -> bool {
+        self.daemons[idx]
+            .as_ref()
+            .and_then(|d| d.pg_replica())
+            .and_then(|rep| rep.wait_leader(term - 1, until).ok())
+            .is_some_and(|st| st.leader == leader && st.term == term)
+    }
+
+    /// The first word of a leader in a term past `past`, from the first live member not `skip`;
+    /// panics with the member's refusal (a fence, or the deadline).
+    fn leader_word(&self, skip: Option<usize>, past: u64, until: Instant) -> (usize, u64) {
+        let word = (0..3)
+            .filter(|&idx| Some(idx) != skip)
+            .find_map(|idx| self.daemons[idx].as_ref().and_then(|d| d.pg_replica()))
+            .expect("a live PG member to ask")
+            .wait_leader(past, until)
+            .unwrap_or_else(|e| panic!("no PG Raft leader past term {past}: {e}"));
+        (usize::try_from(word.leader - 1).unwrap(), word.term)
+    }
+
+    /// A leader whose own replica names it, with at least one other member agreeing on its term.
     fn wait_pg_leader(&self, timeout: Duration) -> (usize, u64) {
-        let deadline = Instant::now() + timeout;
+        let until = Instant::now() + timeout;
+        let mut past = 0;
         loop {
-            for idx in 0..3 {
-                if let Some(d) = &self.daemons[idx]
-                    && let Some(rep) = d.pg_replica()
-                    && let Ok(st) = rep.status()
-                    && st.leader == (idx as u64) + 1
-                    && st.term > 0
-                {
-                    // Ensure at least one follower also observes this leader & term.
-                    let mut followers_agree = 0usize;
-                    for other in 0..3 {
-                        if other != idx
-                            && let Some(od) = &self.daemons[other]
-                            && let Some(orep) = od.pg_replica()
-                            && let Ok(ost) = orep.status()
-                            && ost.leader == st.leader
-                            && ost.term == st.term
-                        {
-                            followers_agree += 1;
-                        }
-                    }
-                    if followers_agree >= 1 {
-                        return (idx, st.term);
-                    }
-                }
+            let (leader, term) = self.leader_word(None, past, until);
+            let id = (leader as u64) + 1;
+            if self.names_leader(leader, id, term, until)
+                && (0..3).any(|idx| idx != leader && self.names_leader(idx, id, term, until))
+            {
+                return (leader, term);
             }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for PG Raft group leader election"
-            );
-            std::thread::sleep(Duration::from_millis(25));
+            past = term;
         }
     }
 
+    /// A leader other than `old_leader`, in a term past `old_term`, whose own replica names it.
     fn wait_new_pg_leader(
         &self,
         old_leader: usize,
         old_term: u64,
         timeout: Duration,
     ) -> (usize, u64) {
-        let deadline = Instant::now() + timeout;
+        let until = Instant::now() + timeout;
+        let mut past = old_term;
         loop {
-            for idx in 0..3 {
-                if idx == old_leader {
-                    continue;
-                }
-                if let Some(d) = &self.daemons[idx]
-                    && let Some(rep) = d.pg_replica()
-                    && let Ok(st) = rep.status()
-                    && st.leader == (idx as u64) + 1
-                    && st.term > old_term
-                {
-                    return (idx, st.term);
-                }
+            let (leader, term) = self.leader_word(Some(old_leader), past, until);
+            if leader != old_leader && self.names_leader(leader, (leader as u64) + 1, term, until) {
+                return (leader, term);
             }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for new PG leader after killing node {}",
-                old_leader + 1
-            );
-            std::thread::sleep(Duration::from_millis(25));
+            past = term;
         }
     }
 
@@ -943,7 +926,9 @@ fn replicated_pg_catalog_and_portal_invalidation_across_ddl_snapshot_and_failove
         .assert_ok("INSERT v1");
 
     // Warm PgCatalog, Prepared::analyzed (WireTemplatePlan), and Prepared::compiled (BridgedAst)
-    // on ALL 3 long-lived sessions.
+    // on ALL 3 long-lived sessions with BOTH a `SELECT *` (result type changes on DDL -> PG 19
+    // `0A000` cached plan must not change result type) AND a fixed-projection `SELECT id, a`
+    // (same result type -> transparent recompile onto the new table OID & root page).
     for c in [&mut c_leader, &mut c_f1, &mut c_f2] {
         c.parse_sync("q_all", "SELECT * FROM evolve ORDER BY id")
             .assert_ok("Parse q_all");
@@ -951,14 +936,26 @@ fn replicated_pg_catalog_and_portal_invalidation_across_ddl_snapshot_and_failove
         warm.assert_ok("warm SELECT *");
         assert_eq!(warm.columns, vec!["id", "a"]);
         assert_eq!(warm.rows, vec![vec![Some("1".into()), Some("v1".into())]]);
+
+        c.parse_sync("q_proj", "SELECT id, a FROM evolve ORDER BY id")
+            .assert_ok("Parse q_proj");
+        let warm_proj = c.bind_describe_execute_sync("", "q_proj", &[]);
+        warm_proj.assert_ok("warm SELECT id, a");
+        assert_eq!(warm_proj.columns, vec!["id", "a"]);
+        assert_eq!(
+            warm_proj.rows,
+            vec![vec![Some("1".into()), Some("v1".into())]]
+        );
     }
 
-    // (a) DDL invalidation on existing sessions across leader + followers
-    c_f1.simple("ALTER TABLE evolve ADD COLUMN b integer")
-        .assert_ok("follower ALTER TABLE ADD COLUMN");
+    // (a) DDL invalidation on existing sessions across leader + followers (replace table with a
+    //     wider 3-column schema using supported pg-analysis DDL so OID, columns, and root page all
+    //     change under existing prepared statements and cached catalogs).
+    c_f1.simple("DROP TABLE IF EXISTS evolve; CREATE TABLE evolve (id integer NOT NULL, a text, b integer); ALTER TABLE evolve ADD PRIMARY KEY (id)")
+        .assert_ok("follower recreate evolve with column b");
     c_leader
-        .simple("INSERT INTO evolve (id, a, b) VALUES (2, 'v2', 42)")
-        .assert_ok("INSERT with new column");
+        .simple("INSERT INTO evolve (id, a, b) VALUES (1, 'v1', NULL); INSERT INTO evolve (id, a, b) VALUES (2, 'v2', 42)")
+        .assert_ok("INSERT into recreated table with column b");
 
     for (name, c) in [
         ("leader", &mut c_leader),
@@ -973,15 +970,42 @@ fn replicated_pg_catalog_and_portal_invalidation_across_ddl_snapshot_and_failove
                 vec![Some("1".into()), Some("v1".into()), None],
                 vec![Some("2".into()), Some("v2".into()), Some("42".into())],
             ],
-            "{name} must observe ALTER TABLE column immediately"
+            "{name} must observe recreated 3-column table immediately"
         );
-        // Existing prepared statement `SELECT *` must re-analyze against invalidated catalog!
-        let re_exec = c.bind_describe_execute_sync("", "q_all", &[]);
-        re_exec.assert_ok(name);
+        // Existing `SELECT *` prepared statement must invalidate and reject the changed result
+        // type with PostgreSQL 19 SQLSTATE `0A000` (`plancache.c:RevalidateCachedQuery`).
+        let re_star = c.bind_describe_execute_sync("", "q_all", &[]);
         assert_eq!(
-            re_exec.columns,
-            vec!["id", "a", "b"],
-            "{name} prepared statement must drop stale WireTemplate/RowDesc after DDL"
+            re_star.first_sqlstate(),
+            Some("0A000"),
+            "{name} stale SELECT * prepared plan must fail with 0A000 on result-type change, got {:?}",
+            re_star.errors
+        );
+        // Existing same-result-type prepared statement must seamlessly re-plan against the new
+        // table OID and root page without stale `WireTemplatePlan` or `BridgedAst`.
+        let re_proj = c.bind_describe_execute_sync("", "q_proj", &[]);
+        re_proj.assert_ok(name);
+        assert_eq!(re_proj.columns, vec!["id", "a"]);
+        assert_eq!(
+            re_proj.rows,
+            vec![
+                vec![Some("1".into()), Some("v1".into())],
+                vec![Some("2".into()), Some("v2".into())],
+            ],
+            "{name} same-shape prepared statement must return rows from recreated table"
+        );
+        // Fresh Parse of `SELECT *` immediately sees all 3 columns.
+        c.parse_sync("q_all_v2", "SELECT * FROM evolve ORDER BY id")
+            .assert_ok(name);
+        let fresh_star = c.bind_describe_execute_sync("", "q_all_v2", &[]);
+        fresh_star.assert_ok(name);
+        assert_eq!(fresh_star.columns, vec!["id", "a", "b"]);
+        assert_eq!(
+            fresh_star.rows,
+            vec![
+                vec![Some("1".into()), Some("v1".into()), None],
+                vec![Some("2".into()), Some("v2".into()), Some("42".into())],
+            ]
         );
     }
 
@@ -1014,18 +1038,9 @@ fn replicated_pg_catalog_and_portal_invalidation_across_ddl_snapshot_and_failove
     );
 
     cluster.start_node(f2);
-    let snap_deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if cluster.pg_replica(f2).snapshot_stats().inbound_completed > 0 {
-            break;
-        }
-        assert!(
-            Instant::now() < snap_deadline,
-            "restarted lagging follower f2 did not complete streaming snapshot install"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
-
+    // f2's reads wait (`ReadIndex`) until it applied through the leader's commit. The leader's
+    // log was compacted past every entry f2 missed, so the rows below reach f2 only through an
+    // installed snapshot.
     let mut c_f2 = PgClient::log_in_alice(cluster.pg_addr(f2));
     let snap_check = c_f2.simple("SELECT k, label FROM post_snap");
     snap_check.assert_ok("f2 post-snapshot SELECT");
@@ -1102,16 +1117,23 @@ fn replicated_pg_aborted_ddl_spent_oid_survives_immediate_leader_kill() {
 
     // Bring leader1 back so all 3 nodes are healthy before testing Path B.
     cluster.start_node(leader1);
-    let rejoin_deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < rejoin_deadline {
-        if let Ok(st) = cluster.pg_replica(leader1).status()
-            && st.leader == (leader2 as u64) + 1
-            && st.applied >= cluster.pg_replica(leader2).status().unwrap().applied
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    assert!(
+        cluster.names_leader(
+            leader1,
+            (leader2 as u64) + 1,
+            term2,
+            Instant::now() + Duration::from_secs(15)
+        ),
+        "restarted node {} must follow leader {} in term {term2}",
+        leader1 + 1,
+        leader2 + 1
+    );
+    // Its read waits (`ReadIndex`) until it applied everything leader2 committed.
+    let mut c_rejoined = PgClient::log_in_alice(cluster.pg_addr(leader1));
+    let rejoined = c_rejoined.simple("SELECT id FROM survivor_a");
+    rejoined.assert_ok("rejoined node reads survivor_a");
+    assert!(rejoined.rows.is_empty());
+    drop(c_rejoined);
 
     // Path B: `BEGIN; CREATE TABLE doomed_err; SELECT 1/0;` -> abort error enters 25P02
     //         and replicates spent_pg_next_oid BEFORE client receives ErrorResponse ->
