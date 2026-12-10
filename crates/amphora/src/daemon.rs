@@ -1394,6 +1394,7 @@ pub(crate) struct DaemonContext {
     peer_addrs: BTreeMap<u64, String>,
     peer_link_seq: AtomicU64,
     peer_links: std::sync::Mutex<BTreeMap<(u64, u8), u64>>,
+    secret_refusals: crate::serve::SecretRefusals,
     pub(crate) deadline: Duration,
     mock_nonce: [u8; 32],
     time_zone: String,
@@ -2391,6 +2392,7 @@ async fn run_peer_records_loop(
 }
 
 async fn handle_native_connection(tcp: TcpStream, ctx: Arc<DaemonContext>) {
+    let from = tcp.peer_addr().ok();
     let mut stream = match &ctx.native_mtls {
         Some(mtls) => {
             let Ok(material) = mtls.snapshot() else {
@@ -2437,6 +2439,7 @@ async fn handle_native_connection(tcp: TcpStream, ctx: Arc<DaemonContext>) {
     check.update(&nonce);
     check.update(&kind);
     if check.verify_slice(&tag).is_err() {
+        ctx.secret_refusals.refused(from);
         return;
     }
     match kind {
@@ -3000,6 +3003,7 @@ impl<S> Daemon<S> {
             peer_addrs,
             peer_link_seq: AtomicU64::new(1),
             peer_links: std::sync::Mutex::new(BTreeMap::new()),
+            secret_refusals: crate::serve::SecretRefusals::default(),
             deadline: spec.deadline,
             mock_nonce,
             time_zone: std::env::var("TZ").unwrap_or_else(|_| "UTC".to_owned()),

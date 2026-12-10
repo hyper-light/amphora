@@ -11,14 +11,18 @@
 //! on post-image, zero non-escrow/DDL/other-column/schema mutations). Any conflict leaves the write
 //! un-rebased so it fails deterministically before mutation — never `Fatal` on apply.
 
-use std::collections::BTreeSet;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 
+use amphora_engine::ValueRef;
+use amphora_engine::schema::Schema;
 use amphora_engine::storage::versioned::escrow_bamboo::{
     EscrowSpec, IntDomain, patch_record_int_column,
 };
 use amphora_engine::storage::versioned::redo::{self, HEADER_DELTA_TREE, Op};
 use amphora_engine::storage::versioned::txn_arena::{HeaderDelta, HeaderMetadata};
 use amphora_engine::storage::versioned::version::{SpeculativeReadRange, SpeculativeReadSet};
+use amphora_engine::types::{ImmutableRecordRef, IndexInfo, KeyInfo, compare_immutable_iter};
 use hyper_durable::Point;
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +64,84 @@ impl From<&SpeculativeReadSet> for LogicalReadSet {
             schema_cookie_read: set.schema_cookie_read,
         }
     }
+}
+
+impl LogicalReadSet {
+    /// What the commit of a READ COMMITTED transaction that wrote `ops`, its statements planned at
+    /// `schema_cookie`, is checked for. PostgreSQL validates none of a statement's reads at this
+    /// level (REL_19_0 doc/src/sgml/mvcc.sgml, "Read Committed Isolation Level"), but a foreign
+    /// key's check reads the rows as they are when it runs, whatever the snapshot
+    /// (src/backend/utils/adt/ri_triggers.c, `RI_FKey_check` and `ri_restrict`): those probes are
+    /// kept, and everything `read` holds if the keys can't be resolved. A unique key needs none of
+    /// them: two writes of one key conflict as writes ([`claims_a_taken_key`]).
+    pub(crate) fn of_constraints(
+        read: &SpeculativeReadSet,
+        ops: &[Op],
+        schema: &Schema,
+        schema_cookie: u32,
+    ) -> Self {
+        let mut kept = Self::from(read);
+        kept.schema_cookie_read = Some(kept.schema_cookie_read.unwrap_or(schema_cookie));
+        if let Ok(probed) = foreign_key_probes(ops, schema) {
+            kept.read_keys.retain(|(tree, _)| probed.contains(tree));
+            kept.read_ranges
+                .retain(|range| probed.contains(&range.tree));
+        }
+        kept
+    }
+}
+
+/// The trees the foreign-key checks of a transaction that wrote `ops` look in: the referenced key's,
+/// for a table it put rows in, and the referencing table's and its indexes', for a key it took away.
+fn foreign_key_probes(ops: &[Op], schema: &Schema) -> anyhow::Result<BTreeSet<u64>> {
+    let (mut put, mut removed) = (BTreeSet::new(), BTreeSet::new());
+    for op in ops {
+        match op {
+            Op::Put { tree, .. } | Op::EscrowAdd { tree, .. } => put.insert(*tree),
+            Op::Remove { tree, .. } => removed.insert(*tree),
+            _ => continue,
+        };
+    }
+    let mut probed = BTreeSet::new();
+    for table in schema.tables.values() {
+        let Some(child) = table.btree().filter(|child| !child.foreign_keys.is_empty()) else {
+            continue;
+        };
+        let rows = u64::try_from(child.root_page)?;
+        for key in schema.resolved_fks_for_child(&child.name)? {
+            let referenced = match &key.parent_unique_index {
+                Some(index) => index.root_page,
+                None => {
+                    schema
+                        .get_btree_table(&key.fk.parent_table)
+                        .ok_or_else(|| anyhow::anyhow!("no table {}", key.fk.parent_table))?
+                        .root_page
+                }
+            };
+            let referenced = u64::try_from(referenced)?;
+            if put.contains(&rows) {
+                probed.insert(referenced);
+            }
+            if removed.contains(&referenced) {
+                probed.insert(rows);
+                for index in schema.get_indices(&child.name) {
+                    probed.insert(u64::try_from(index.root_page)?);
+                }
+            }
+        }
+    }
+    Ok(probed)
+}
+
+/// The part of a READ COMMITTED transaction first written under a later statement's snapshot than
+/// its delta's base (docs/design/postgres.md, "Decision (`RAFT-V7-S2B`...)").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Step {
+    /// The log index that snapshot covers: only an entry past it can conflict with the step.
+    pub(crate) base_index: u64,
+    /// How many of the delta's ops are the step's, the steps' ops one after another at its end.
+    pub(crate) ops: u64,
+    pub(crate) read_set: LogicalReadSet,
 }
 
 /// Wire-serializable [`EscrowSpec`] carrying unshifted pre-image `WHERE` bounds and post-image
@@ -157,6 +239,8 @@ pub(crate) struct Write {
     pub(crate) escrow_specs: Vec<EscrowSpec>,
     pub(crate) orig_schema_cookie: u32,
     pub(crate) read_set: LogicalReadSet,
+    /// Its later steps, each a write of its own with its own base; `ops` are the first's.
+    pub(crate) later: Vec<Write>,
     /// Byte offset of the 16-byte fixed little-endian `(base_index, base_term)` pair inside the
     /// raw (possibly `closed::stamp`-wrapped) entry slice.
     base_offset: usize,
@@ -185,16 +269,36 @@ impl Write {
             (false, Some(read_set)) => (false, read_set),
             _ => (true, LogicalReadSet::default()),
         };
+        let mut ops = prepared.ops;
+        let mut later = Vec::with_capacity(prepared.later.len());
+        for step in prepared.later.into_iter().rev() {
+            let at = ops.len().checked_sub(usize::try_from(step.ops).ok()?)?;
+            later.push(Self {
+                base: Point {
+                    index: step.base_index,
+                    term: prepared.base_term,
+                },
+                ops: ops.split_off(at),
+                header_delta: prepared.header_delta,
+                escrow_specs: Vec::new(),
+                orig_schema_cookie: prepared.orig_schema_cookie,
+                read_set: step.read_set,
+                later: Vec::new(),
+                base_offset,
+                empty_only,
+            });
+        }
         Some(Self {
             base: Point {
                 index: prepared.base_index,
                 term: prepared.base_term,
             },
-            ops: prepared.ops,
+            ops,
             header_delta: prepared.header_delta,
             escrow_specs: prepared.escrow_specs,
             orig_schema_cookie: prepared.orig_schema_cookie,
             read_set,
+            later,
             base_offset,
             empty_only,
         })
@@ -216,10 +320,11 @@ impl Write {
     }
 
     /// Checks whether this write's non-escrow reads/writes are untouched by a single intervening
-    /// entry `wrote`. (Escrow validation across the full intervening log slice is performed by
-    /// [`validate_rebase`].)
+    /// entry `wrote`, at `index` in the log. (Escrow validation across the full intervening log
+    /// slice is performed by [`validate_rebase`].)
     pub(crate) fn untouched_by(
         &self,
+        index: u64,
         wrote: &Wrote,
         internal_trees: &[u64],
         is_byte_order: &impl Fn(u64) -> bool,
@@ -230,6 +335,18 @@ impl Write {
             Wrote::Delta { .. } if self.empty_only => false,
             Wrote::Delta { ops, header_delta } => {
                 self.disjoint_from_delta(ops, *header_delta, internal_trees, is_byte_order)
+                    && self
+                        .later
+                        .iter()
+                        .filter(|step| index > step.base.index)
+                        .all(|step| {
+                            step.disjoint_from_delta(
+                                ops,
+                                *header_delta,
+                                internal_trees,
+                                is_byte_order,
+                            )
+                        })
             }
         }
     }
@@ -379,6 +496,9 @@ pub(crate) struct RebaseContext<'a, FByte, FRow> {
     pub(crate) prior_unapplied: &'a [(u64, Wrote)],
     pub(crate) internal_trees: &'a [u64],
     pub(crate) is_byte_order: FByte,
+    /// The unique indexes the writes put entries in, by tree, whose entries end in their row's
+    /// rowid ([`claims_a_taken_key`]).
+    pub(crate) unique: &'a BTreeMap<u64, IndexInfo>,
     pub(crate) read_applied_row: FRow,
 }
 
@@ -399,6 +519,8 @@ where
     // Any tree whose order or existence changed in an unapplied entry cannot be assumed to use
     // applied storage's raw byte order.
     let mut unapplied_order_trees: Vec<u64> = Vec::new();
+    // Nor is it known what an index made or changed there keeps unique. A table's tree has no order.
+    let mut unapplied_indexes: BTreeSet<u64> = BTreeSet::new();
     for (_, wrote) in ctx.prior_unapplied.iter().chain(ctx.intervening.iter()) {
         if let Wrote::Delta { ops, .. } = wrote {
             for op in ops {
@@ -407,22 +529,27 @@ where
                 {
                     unapplied_order_trees.push(*tree);
                 }
+                if let Op::Ordered { tree, .. } = op {
+                    unapplied_indexes.insert(*tree);
+                }
             }
         }
     }
     let effective_byte_order =
         |tree: u64| !unapplied_order_trees.contains(&tree) && (ctx.is_byte_order)(tree);
 
-    for (_, wrote) in ctx.intervening {
+    for (index, wrote) in ctx.intervening {
         if matches!(wrote, Wrote::Opaque) {
             return false;
         }
-        if writes
-            .iter()
-            .any(|write| !write.untouched_by(wrote, ctx.internal_trees, &effective_byte_order))
-        {
+        if writes.iter().any(|write| {
+            !write.untouched_by(*index, wrote, ctx.internal_trees, &effective_byte_order)
+        }) {
             return false;
         }
+    }
+    if claims_a_taken_key(writes, ctx.intervening, ctx.unique, &unapplied_indexes) {
+        return false;
     }
 
     // Validate every `EscrowSpec` in `writes` against the exact log-ordered intervening ops.
@@ -464,11 +591,121 @@ where
             }
         }
         intra_batch_ops.extend(write.ops.iter().cloned());
+        for step in &write.later {
+            intra_batch_ops.extend(step.ops.iter().cloned());
+        }
         if let Some(delta) = write.header_delta {
             intra_batch_headers.push(delta);
         }
     }
     true
+}
+
+/// Whether a write puts an entry in a unique index under a key an intervening entry put another
+/// row's under since the write's snapshot. Such an index keys a row by its columns and its rowid, so
+/// the two entries differ as bytes: a conflict between writes, whatever either transaction read.
+/// Each step's own keys are sorted once, so the cost is `(own + intervening) * log own`.
+fn claims_a_taken_key(
+    writes: &[Write],
+    intervening: &[(u64, Wrote)],
+    unique: &BTreeMap<u64, IndexInfo>,
+    unapplied_indexes: &BTreeSet<u64>,
+) -> bool {
+    let put_since = |since: Option<u64>, tree: u64| {
+        intervening
+            .iter()
+            .filter(move |(index, _)| since.is_none_or(|since| *index > since))
+            .filter_map(|(_, wrote)| match wrote {
+                Wrote::Delta { ops, .. } => Some(ops),
+                Wrote::Empty | Wrote::Opaque => None,
+            })
+            .flatten()
+            .filter_map(move |op| match op {
+                Op::Put { tree: t, key, .. } if *t == tree => Some(key.as_slice()),
+                _ => None,
+            })
+    };
+    let steps = writes.iter().flat_map(|write| {
+        std::iter::once((None, &write.ops)).chain(
+            write
+                .later
+                .iter()
+                .map(|step| (Some(step.base.index), &step.ops)),
+        )
+    });
+    for (since, ops) in steps {
+        let mut own: BTreeMap<u64, Vec<&[u8]>> = BTreeMap::new();
+        for op in ops {
+            if let Op::Put { tree, key, .. } = op
+                && (unique.contains_key(tree) || unapplied_indexes.contains(tree))
+            {
+                own.entry(*tree).or_default().push(key);
+            }
+        }
+        for (tree, mut keys) in own {
+            let Some(index) = unique
+                .get(&tree)
+                .filter(|_| !unapplied_indexes.contains(&tree))
+            else {
+                if put_since(since, tree).next().is_some() {
+                    return true;
+                }
+                continue;
+            };
+            // A key that can't be read is taken for one another holds.
+            let mut unreadable = false;
+            keys.retain(|key| {
+                !has_null(index, key).unwrap_or_else(|_| {
+                    unreadable = true;
+                    false
+                })
+            });
+            let mut order = |a: &[u8], b: &[u8]| {
+                compare_columns(index, a, b).unwrap_or_else(|_| {
+                    unreadable = true;
+                    Ordering::Equal
+                })
+            };
+            keys.sort_unstable_by(|a, b| order(a, b));
+            let taken = put_since(since, tree)
+                .any(|key| keys.binary_search_by(|own| order(own, key)).is_ok());
+            if taken || unreadable {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The key columns of a unique index's entries: all but the rowid that ends them.
+fn unique_columns(index: &IndexInfo) -> &[KeyInfo] {
+    index
+        .key_info
+        .split_last()
+        .map_or(&[], |(_rowid, columns)| columns)
+}
+
+/// Whether a key column of the entry is NULL: such a key is never another's (NULLS DISTINCT, 19's
+/// default).
+fn has_null(index: &IndexInfo, key: &[u8]) -> amphora_engine::Result<bool> {
+    let columns = unique_columns(index).len();
+    for value in ImmutableRecordRef::from_bin_record(key)
+        .iter()?
+        .take(columns)
+    {
+        if matches!(value?, ValueRef::Null) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn compare_columns(index: &IndexInfo, a: &[u8], b: &[u8]) -> amphora_engine::Result<Ordering> {
+    compare_immutable_iter(
+        ImmutableRecordRef::from_bin_record(a).iter()?,
+        ImmutableRecordRef::from_bin_record(b).iter()?,
+        unique_columns(index),
+    )
 }
 
 fn validate_single_escrow_spec<FByte, FRow>(
@@ -783,6 +1020,7 @@ mod tests {
             escrow_specs,
             orig_schema_cookie: 1,
             read_set,
+            later: Vec::new(),
             base_offset: 0,
             empty_only: false,
         }
@@ -813,8 +1051,9 @@ mod tests {
         let byte_order = |_: u64| true;
 
         // Disjoint key, outside range, internal bookkeeping, and Empty/PitrClose all pass.
-        assert!(w.untouched_by(&Wrote::Empty, &internal, &byte_order));
+        assert!(w.untouched_by(2, &Wrote::Empty, &internal, &byte_order));
         assert!(w.untouched_by(
+            2,
             &Wrote::Delta {
                 ops: vec![
                     put(10, b"k9", b"v9"),
@@ -830,6 +1069,7 @@ mod tests {
 
         // Overlapping key read fails.
         assert!(!w.untouched_by(
+            2,
             &Wrote::Delta {
                 ops: vec![put(10, b"k1", b"mut")],
                 header_delta: None,
@@ -840,6 +1080,7 @@ mod tests {
 
         // Overlapping write-write key fails.
         assert!(!w.untouched_by(
+            2,
             &Wrote::Delta {
                 ops: vec![put(10, b"k2", b"mut")],
                 header_delta: None,
@@ -850,6 +1091,7 @@ mod tests {
 
         // Phantom insert inside range fails.
         assert!(!w.untouched_by(
+            2,
             &Wrote::Delta {
                 ops: vec![put(11, b"c", b"phantom")],
                 header_delta: None,
@@ -860,6 +1102,7 @@ mod tests {
 
         // Matching header field read fails.
         assert!(!w.untouched_by(
+            2,
             &Wrote::Delta {
                 ops: Vec::new(),
                 header_delta: Some(HeaderDelta::user_version(9)),
@@ -870,6 +1113,7 @@ mod tests {
 
         // Schema cookie change fails.
         assert!(!w.untouched_by(
+            2,
             &Wrote::Delta {
                 ops: Vec::new(),
                 header_delta: Some(HeaderDelta::schema_cookie(2)),
@@ -879,7 +1123,7 @@ mod tests {
         ));
 
         // Opaque entry fails.
-        assert!(!w.untouched_by(&Wrote::Opaque, &internal, &byte_order));
+        assert!(!w.untouched_by(2, &Wrote::Opaque, &internal, &byte_order));
     }
 
     /// AC-T1.8.R3: `amphora.delta.v2\0` fixed-offset base rebasing preserves length, stamp, ops,
@@ -1002,6 +1246,7 @@ mod tests {
                 prior_unapplied: &[],
                 internal_trees: &[],
                 is_byte_order: byte_order,
+                unique: &BTreeMap::new(),
                 read_applied_row: |_: u64, _: &[u8]| Some(rec_100.clone()),
             },
         ));
@@ -1040,6 +1285,7 @@ mod tests {
                 prior_unapplied: &[],
                 internal_trees: &[],
                 is_byte_order: byte_order,
+                unique: &BTreeMap::new(),
                 read_applied_row: |_: u64, _: &[u8]| Some(rec_100.clone()),
             },
         ));
@@ -1073,8 +1319,139 @@ mod tests {
                 prior_unapplied: &[],
                 internal_trees: &[],
                 is_byte_order: byte_order,
+                unique: &BTreeMap::new(),
                 read_applied_row: |_: u64, _: &[u8]| Some(rec_100.clone()),
             },
         ));
+    }
+
+    /// A unique index on one text column and the rowid, and an entry of it.
+    fn text_index() -> IndexInfo {
+        let column = || KeyInfo {
+            sort_order: amphora_engine_parser::ast::SortOrder::Asc,
+            collation: Default::default(),
+            nulls_order: None,
+        };
+        IndexInfo::new(vec![column(), column()], true, 2, true).unwrap()
+    }
+
+    fn entry(key: Option<&str>, rowid: i64) -> Vec<u8> {
+        let key = key.map_or(amphora_engine::Value::Null, |key| {
+            amphora_engine::Value::build_text(key.to_owned())
+        });
+        amphora_engine::types::ImmutableRecord::from_values(
+            &[key, amphora_engine::Value::from_i64(rowid)],
+            2,
+        )
+        .unwrap()
+        .get_payload()
+        .to_vec()
+    }
+
+    fn lands(write: Write, intervening: &[(u64, Wrote)]) -> bool {
+        validate_rebase(
+            &[write],
+            &RebaseContext {
+                orig_base_index: 1,
+                applied_index: 1,
+                intervening,
+                prior_unapplied: &[],
+                internal_trees: &[],
+                is_byte_order: |tree| tree == 10,
+                unique: &BTreeMap::from([(20, text_index())]),
+                read_applied_row: |_, _: &[u8]| None,
+            },
+        )
+    }
+
+    fn wrote_ops(ops: Vec<Op>) -> Wrote {
+        Wrote::Delta {
+            ops,
+            header_delta: None,
+        }
+    }
+
+    /// Do: rebase a write that read nothing over one that puts another row under its unique text key,
+    /// another key, or a NULL one, and over the index's own making. Expect: only the same key, and an
+    /// index whose columns no applied schema tells, refuse it.
+    #[test]
+    fn two_rows_under_one_unique_key_conflict_whatever_was_read() {
+        let base = Point { index: 1, term: 1 };
+        let own = |key| {
+            write_with(
+                base,
+                vec![put(20, &entry(key, 4), b"")],
+                LogicalReadSet::default(),
+                Vec::new(),
+                None,
+            )
+        };
+        let other = |key| vec![(2, wrote_ops(vec![put(20, &entry(key, 5), b"")]))];
+        assert!(!lands(own(Some("same")), &other(Some("same"))));
+        assert!(lands(own(Some("same")), &other(Some("other"))));
+        assert!(lands(own(None), &other(None)));
+        assert!(lands(
+            own(Some("same")),
+            &[(
+                2,
+                wrote_ops(vec![Op::Remove {
+                    tree: 20,
+                    key: entry(Some("same"), 5),
+                }])
+            )]
+        ));
+        let made = wrote_ops(vec![Op::Ordered {
+            tree: 20,
+            order: Vec::new(),
+        }]);
+        let mut later = own(Some("same"));
+        later.ops = vec![put(21, &entry(Some("same"), 4), b"")];
+        assert!(lands(later, &[(2, made)]));
+    }
+
+    /// Do: rebase a delta of two steps, the second on a snapshot that covers entry 2, over a write of
+    /// the second step's row at entry 2, at entry 3, and of the first step's at entry 2; encoded and
+    /// decoded between. Expect: refused but for the write the second step's snapshot had seen.
+    #[test]
+    fn each_step_of_a_delta_conflicts_only_past_its_own_snapshot() {
+        let prepared = super::super::Prepared {
+            later: vec![Step {
+                base_index: 2,
+                ops: 1,
+                read_set: LogicalReadSet::default(),
+            }],
+            ..super::super::Prepared::for_test(
+                Point { index: 1, term: 1 },
+                vec![put(10, b"first", b"v"), put(10, b"second", b"v")],
+                Some(LogicalReadSet::default()),
+            )
+        };
+        let data = prepared.encode().unwrap();
+        let write = || Write::decode(&data).unwrap();
+        assert_eq!(write().ops, vec![put(10, b"first", b"v")]);
+        let wrote = |key: &[u8]| wrote_ops(vec![put(10, key, b"other")]);
+        assert!(lands(write(), &[(2, wrote(b"second"))]));
+        assert!(!lands(write(), &[(2, Wrote::Empty), (3, wrote(b"second"))]));
+        assert!(!lands(write(), &[(2, wrote(b"first"))]));
+        assert!(
+            super::super::Prepared::decode(&[data.as_slice(), b"\x00"].concat()).is_err(),
+            "bytes past the steps are refused"
+        );
+        let overcounted = super::super::Prepared {
+            later: vec![Step {
+                base_index: 2,
+                ops: 3,
+                read_set: LogicalReadSet::default(),
+            }],
+            ..super::super::Prepared::for_test(
+                Point { index: 1, term: 1 },
+                vec![put(10, b"first", b"v"), put(10, b"second", b"v")],
+                Some(LogicalReadSet::default()),
+            )
+        };
+        assert!(
+            super::super::Prepared::decode(&overcounted.encode().unwrap()).is_err(),
+            "steps that count more operations than there are"
+        );
     }
 }

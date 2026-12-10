@@ -108,6 +108,7 @@ Every flag in [`crates/amphora/src/daemon.rs`](../crates/amphora/src/daemon.rs):
 ├── postgres.db       # PostgresDialect + versioned MVCC storage (standalone or Raft-replicated PG 19 wire)
 ├── raft.log          # hyper-log durable Raft WAL for state.db (barrier-ordered frames, W3D-3b)
 ├── postgres-raft.log # hyper-log durable Raft WAL for postgres.db (present when --peers + --pg are enabled)
+├── secret            # Shared cluster secret, at least 32 bytes: the same file on every node (see "Share the cluster secret")
 └── amphora.sock      # Authenticated AF_UNIX local owner handoff socket
 ```
 
@@ -127,7 +128,29 @@ amphora start \
 psql "postgresql://amphora:amphora@127.0.0.1:5432/postgres"
 ```
 
-#### 2. Production 3-Node Multi-Fate Replicated Cluster (Post-Quantum mTLS)
+#### 2. Share the cluster secret
+Before two nodes exchange a record, each proves to the other that it holds the cluster's secret (HMAC-SHA256 over a fresh challenge; the secret never crosses the link). `amphora start` reads it from `<data>/secret`, and **makes a random one if the file is missing**. Nodes that each made their own refuse each other, the cluster elects no leader, and every query ends at its `--deadline-ms`. So make the file once and copy it into every node's data folder before the first start:
+
+```bash
+# On one machine: 64 hex characters, readable by you alone
+(umask 077 && openssl rand -hex 32 > secret)
+
+# To each node, as the user that runs amphora
+for host in 10.0.1.11 10.0.2.12 10.0.3.13; do
+  ssh "$host" 'umask 077 && mkdir -p /var/lib/amphora && cat > /var/lib/amphora/secret' < secret
+done
+rm secret
+```
+
+For three nodes on one machine, [README.md](../README.md) has the commands. mTLS (`--cert`, `--key`, `--roots`) is proved as well as the secret, never in its place. A node that refuses a connection for its secret says so on standard error, at the first refusal and again each time their count doubles:
+
+```text
+amphora: refused a connection from 10.0.2.12:52344: it doesn't hold this cluster's secret. Every node needs the same `secret` file in its data folder (1 refused so far)
+```
+
+To repair it, stop the nodes, copy one node's `secret` over the others', and start them again.
+
+#### 3. Production 3-Node Multi-Fate Replicated Cluster (Post-Quantum mTLS)
 Run one instance per independent physical host / rack / Availability Zone:
 
 ```bash
@@ -271,3 +294,4 @@ Enabling `--metrics 127.0.0.1:9090` serves three lock-free HTTP endpoints direct
 | **8** | **Clients see `UnknownOutcome` (`08007`)** | Correlate with leader transfer, crash, or network blip timestamps | Leader failed or connection dropped *after* write submission and before acknowledgement | Expected under crash/partition — confirm application uses idempotency keys (see [SDKS.md §6](SDKS.md#6-error-model-postgresql-19-sqlstates--safe-retries)) |
 | **9** | **TLS certificate rotation failing** | `amphora_daemon_tls_reloads_total{outcome="error"} > 0` | New PEM file unreadable, key/cert mismatch, or expired CA chain (daemon kept previous valid cert live!) | Inspect error log (`native_mtls_failed` / reload error), fix PEM permissions/chain, re-trigger reload before old cert expires |
 | **10** | **`Record::Uncertain` or `Corrupt` logged** | Storage / `hyper-log` error logs | Silent disk bit-rot or non-power-safe storage cache violating write barriers | **Take node offline immediately** (add replacement learner → promote → remove bad node); run SMART/NVMe diagnostics on hardware |
+| **11** | **A new cluster never elects a leader; every query times out** | `refused a connection ... doesn't hold this cluster's secret` on standard error (event `cluster_secret_refused`) | The nodes hold different `<data>/secret` files: each made its own at its first start | Copy one node's `secret` into every data folder and restart ([Share the cluster secret](#2-share-the-cluster-secret)) |

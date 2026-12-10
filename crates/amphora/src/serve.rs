@@ -524,6 +524,34 @@ fn after(deadline: Duration) -> anyhow::Result<Instant> {
 }
 
 /// What one member's connections share.
+/// The connections a node refused for not proving the cluster's secret. A node started with a secret
+/// of its own looks like this from every other, and its group answers nothing until they share one,
+/// so the operator is told, on standard error too: the shipped binary subscribes to no events. Told
+/// at the first and then whenever the count has doubled, for a refused peer dials again for ever.
+#[derive(Default)]
+pub(crate) struct SecretRefusals(AtomicU64);
+
+impl SecretRefusals {
+    pub(crate) fn refused(&self, from: Option<std::net::SocketAddr>) {
+        let count = self.0.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        if !count.is_power_of_two() {
+            return;
+        }
+        let from = from.map_or_else(|| "an unknown address".to_owned(), |from| from.to_string());
+        tracing::warn!(
+            target: "amphora.daemon",
+            event = "cluster_secret_refused",
+            %from,
+            count,
+            "refused a connection that doesn't hold the cluster's secret"
+        );
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "amphora: refused a connection from {from}: it doesn't hold this cluster's secret. Every node needs the same `secret` file in its data folder ({count} refused so far)"
+        );
+    }
+}
+
 struct Shared {
     node: u64,
     ids: BTreeSet<u64>,
@@ -542,6 +570,7 @@ struct Shared {
     /// Each peer's active connection of each kind (`RECORDS`, `CONTROL`), keyed with its monotonic
     /// `conn_id`, to close it when the peer opens another of that kind.
     links: Mutex<BTreeMap<(u64, u8), (u64, TcpStream)>>,
+    secret_refusals: SecretRefusals,
 }
 
 struct QueuedPeerRecord {
@@ -747,6 +776,7 @@ pub fn serve(config: &Config, ready: impl FnOnce(&str)) -> anyhow::Result<()> {
             .collect(),
         next_link_id: AtomicU64::new(1),
         links: Mutex::new(BTreeMap::new()),
+        secret_refusals: SecretRefusals::default(),
     });
     // Each peer's two paths, one sender each: its log's records and its control records.
     let mut peers: BTreeMap<(u64, Route), Arc<PeerQueue>> = BTreeMap::new();
@@ -864,9 +894,10 @@ fn connection(shared: &Shared, s: TcpStream) -> anyhow::Result<()> {
     let mut check = keyed(&shared.keys.secret)?;
     check.update(&nonce);
     check.update(&kind);
-    check
-        .verify_slice(&tag)
-        .map_err(|_| anyhow!("a connection without the cluster's secret"))?;
+    if check.verify_slice(&tag).is_err() {
+        shared.secret_refusals.refused(socket.peer_addr().ok());
+        bail!("a connection without the cluster's secret");
+    }
     // Past the proof, a link waits as long as its other side is quiet: a peer between heartbeats, a
     // pooled client between requests. A dead peer's link is closed when it opens its next.
     socket.set_read_timeout(None)?;
@@ -3909,7 +3940,52 @@ mod tests {
             addrs: BTreeMap::new(),
             next_link_id: AtomicU64::new(1),
             links: Mutex::new(BTreeMap::new()),
+            secret_refusals: SecretRefusals::default(),
         })
+    }
+
+    /// Do: dial a member three times with another cluster's secret, as a node started with a `secret`
+    /// file of its own does. Expect: each refused, and the member's log to name the cause at the first
+    /// and the second, not the third: a peer that dials for ever costs a line each time the count doubles.
+    #[test]
+    fn a_peer_with_another_secret_is_refused_and_the_log_says_why() {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<Mutex<Vec<u8>>>);
+        impl Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let shared = member_of_one(dir.path(), crate::transport::HANG);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let lines = Lines::default();
+        let sink = lines.clone();
+        let log = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        let told = || {
+            let lines = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+            lines.matches("cluster_secret_refused").count()
+        };
+        tracing::subscriber::with_default(log, || {
+            for (dials, want) in [(1, 1), (2, 2), (3, 2)] {
+                let addr = addr.clone();
+                let stranger = std::thread::spawn(move || {
+                    let keys = Keys::plain(vec![9; 32]);
+                    let _ = open(&addr, &keys, crate::transport::HANG, RECORDS);
+                });
+                let (dialed, _) = listener.accept().unwrap();
+                assert!(connection(&shared, dialed).is_err());
+                stranger.join().unwrap();
+                assert_eq!(told(), want, "after {dials} dials");
+            }
+        });
     }
 
     /// What `waits` ("a frame": a `Q` request's; "its values": decoded, its frame held; "a call" on the

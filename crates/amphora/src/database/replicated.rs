@@ -3415,7 +3415,11 @@ impl ReplicaHandle {
             };
             acc.saturating_add(add)
         });
-        let read_set_bytes = prepared.read_set.as_ref().map_or(0usize, |rs| {
+        let read_sets = prepared
+            .read_set
+            .iter()
+            .chain(prepared.later.iter().map(|step| &step.read_set));
+        let read_set_bytes = read_sets.fold(0usize, |acc, rs| {
             let keys = rs.read_keys.iter().fold(0usize, |acc, (_, key)| {
                 acc.saturating_add(std::mem::size_of::<(u64, Vec<u8>)>())
                     .saturating_add(key.len())
@@ -3427,7 +3431,7 @@ impl ReplicaHandle {
                 .saturating_add(range.start.as_ref().map_or(0, Vec::len))
                 .saturating_add(range.end.as_ref().map_or(0, Vec::len))
             });
-            keys.saturating_add(ranges)
+            acc.saturating_add(keys).saturating_add(ranges)
         });
         let escrow_bytes = prepared.escrow_specs.iter().fold(0usize, |acc, spec| {
             acc.saturating_add(std::mem::size_of_val(spec))
@@ -7400,6 +7404,10 @@ impl<F: BlockFile + 'static> Actor<F> {
             }
             let machine = self.replica.machine();
             let internal_trees = machine.internal_trees();
+            let Ok(unique) = machine.unique_indexes(&writes) else {
+                Self::read_set_event("unknown_schema", orig_base, before);
+                return Ok(None);
+            };
             let ctx = readsets::RebaseContext {
                 orig_base_index: orig_base.index,
                 applied_index,
@@ -7407,6 +7415,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 prior_unapplied: &prior_unapplied,
                 internal_trees: &internal_trees,
                 is_byte_order: |tree: u64| machine.tree_is_byte_order(tree),
+                unique: &unique,
                 read_applied_row: |tree: u64, key: &[u8]| machine.read_applied_row(tree, key),
             };
             if !readsets::validate_rebase(&writes, &ctx) {
