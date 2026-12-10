@@ -1,6 +1,6 @@
 //! The thread's CPU clock (a system call) is read to learn what a park costs only by a shard that learns it,
-//! and only around a wait the shard makes: two readings a measured park, none for a shard that does not
-//! learn (`Counters::park_cost_reads`; mantle `docs/design/event-loop.md` D2). A reading after every park,
+//! and only around a wait the shard makes: two readings a measured park, every one measured until the cost's
+//! spread is known and one in each sample window after, none for a shard that does not learn (`Counters::park_cost_reads`; mantle `docs/design/event-loop.md` D2). A reading after every park,
 //! learning or not, doubled the cost of the loop item the runtime calibrates its poll batch by, and halved
 //! every shard's batch (`benchmark-results/rtloop-async-fill-bisect-20261010`).
 
@@ -37,11 +37,11 @@ fn config(learns: bool) -> RuntimeConfig {
     }
 }
 
-/// Runs the sleeps on a shard configured by `learns` and hands back its counters.
-fn parks(learns: bool) -> hyper_rt::shard_loop::Counters {
+/// Runs `sleeps` sleeps on a shard configured by `learns` and hands back its counters.
+fn parks(learns: bool, sleeps: u64) -> hyper_rt::shard_loop::Counters {
     let mut rt = LocalRuntime::new(&config(learns)).unwrap();
-    rt.block_on(async {
-        for _ in 0..SLEEPS {
+    rt.block_on(async move {
+        for _ in 0..sleeps {
             sleep(SLEEP_NS).await.unwrap();
         }
     })
@@ -51,24 +51,38 @@ fn parks(learns: bool) -> hyper_rt::shard_loop::Counters {
 
 #[test]
 fn a_shard_that_does_not_learn_reads_no_cpu_clock_when_it_parks() {
-    let counters = parks(false);
+    let counters = parks(false, SLEEPS);
     assert!(counters.waits >= SLEEPS, "{counters:?}");
     assert_eq!(counters.park_cost_reads, 0, "{counters:?}");
 }
 
 #[test]
 fn a_learning_shard_reads_its_cpu_clock_twice_a_measured_park() {
-    let counters = parks(true);
+    let counters = parks(true, SLEEPS);
     assert!(counters.waits >= SLEEPS, "{counters:?}");
-    if cfg!(any(target_os = "linux", target_os = "macos")) {
-        assert!(counters.park_samples > 0, "{counters:?}");
-        assert_eq!(
-            counters.park_cost_reads,
-            2 * counters.park_samples,
-            "{counters:?}"
-        );
-    } else {
-        // No fine per-thread clock (Windows): one reading a wait, which answers nothing, and no sample.
-        assert_eq!(counters.park_samples, 0, "{counters:?}");
-    }
+    assert!(counters.park_samples > 0, "{counters:?}");
+    assert_eq!(
+        counters.park_cost_reads,
+        2 * counters.park_samples,
+        "{counters:?}"
+    );
+}
+
+/// Do: park a learning shard ten times as often as its warm-up measures. Expect: the warm-up's parks measured,
+/// then at most one in as many more: a window is never shorter than the warm-up.
+#[test]
+fn a_shard_that_has_learned_measures_one_park_a_window() {
+    let warm = u64::try_from(hyper_rt::machine::bench::MIN_SAMPLES).unwrap();
+    let counters = parks(true, 10 * warm);
+    assert!(counters.waits >= 10 * warm, "{counters:?}");
+    let past = (counters.waits - warm).div_ceil(warm);
+    assert!(
+        (warm..=warm + past).contains(&counters.park_samples),
+        "{counters:?}"
+    );
+    assert_eq!(
+        counters.park_cost_reads,
+        2 * counters.park_samples,
+        "{counters:?}"
+    );
 }

@@ -115,6 +115,23 @@ with the same SCRAM, `max_connections` and memory budget:
   which the driver keeps when it came in the last bytes' own edge. The bytes that wake it are read into
   a 128-byte buffer in the session, so a single `Bind`, `Execute` and `Sync` takes no heap buffer and no
   charge for one, on TCP as on a Unix socket; a longer message, or a fuller burst, moves to a charged buffer.
+- **How a socket waits.** A shard that has served a client and has nothing left to run looks for more before it
+  sleeps: it asks its driver without blocking (`kevent64` with `KEVENT_FLAG_IMMEDIATE`, `epoll_wait` with a
+  zero timeout, `GetQueuedCompletionStatusEx` with one), and asks again as long after each ask as it took. It
+  looks for at most twice the CPU a sleep costs it, the bound spin-then-block holds a wait to (Karlin and
+  others, SOSP 1991), and only while looking pays. A look that finds work earns the sleep it saved and the wake
+  the client would have waited for, less what it spent; one that runs out costs a sleep's worth; and a shard
+  looks while it has a sleep's worth, of two at most. Waits slept through are judged the same way, so it starts
+  again when clients answer soon. An idle shard sleeps and stays asleep.
+- **On macOS a shard looks only while every other shard sleeps.** Each call that names a descriptor takes the
+  process's one descriptor-table lock there, so a shard that looks slows the others' reads and writes: with one
+  at a time looking beside 32 clients the server answered 0.92 of what it did with none. Each shard says in a
+  flag of its own whether it is awake. Linux and Windows share no such lock, so every shard may look there.
+- **What a sleep costs is measured now and then.** Measuring it takes two reads of the thread's CPU clock, each a
+  system call, so past a warm-up of 59 sleeps one is measured in each sample window, and a query over a socket
+  takes three system calls where it took five. Windows counts a thread's CPU in cycles
+  (`QueryThreadCycleTime`), which do not convert to time, so a look is charged in cycles as a sleep is
+  (`vendor/hyper-raft`, patch `0028`). Neither Linux nor Windows is measured.
 - **Shared memory.** The client must run as the server's OS user (the kernel's word, not the client's);
   any other is closed unanswered. A channel holds two 32 KiB rings, one a direction: room for two of
   PostgreSQL's 8 KiB sends and their headers, rounded up to the power of two a ring takes. It is charged
@@ -124,7 +141,7 @@ with the same SCRAM, `max_connections` and memory budget:
   a peer that sleeps. The bytes are the v3 protocol's, so a driver needs a transport for the ring, not a
   new protocol; libpq has none, so `psql` and `pgbench` connect over TCP or the Unix socket.
 - **How a ring waits.** A side that finds its ring empty looks again for as long as sleeping would cost it,
-  in CPU it measured on itself (the rule the shards' idle spin follows), then sleeps in the kernel at no CPU.
+  in CPU it measured on itself, then sleeps in the kernel at no CPU.
   It says in shared memory that it sleeps, and only then does the other side ring it, once a sleep, with a
   byte on the local socket they share; that socket also ends when a side is killed, which ends the other's
   sleep. So while both keep up, an exchange makes no system call.
@@ -132,9 +149,8 @@ with the same SCRAM, `max_connections` and memory budget:
   that pipelines waits for a whole batch, so after two answers running that came later a side sleeps at once,
   and says so in shared memory, where its peer does the same; two that come sooner start both looking again.
   A side that rings says when it did and since when it had been awake, so a wait slept through is judged by
-  the time the answer took and not by the peer's own wake. On Windows, which keeps no fine per-thread CPU
-  clock, a side always sleeps at once and each exchange rings twice (`vendor/hyper-raft`, patches `0025` and
-  `0027`).
+  the time the answer took and not by the peer's own wake (`vendor/hyper-raft`, patches `0025`, `0027` and
+  `0028`).
 - **Which shard serves a ring.** Each shard accepts, and a new client goes to the accepting shard with the
   fewest rings open, as a socket's does.
 - **Use the rings for speed.** One client program, over each in turn against one server, made 1.05M point

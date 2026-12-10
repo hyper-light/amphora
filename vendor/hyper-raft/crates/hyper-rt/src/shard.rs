@@ -472,8 +472,12 @@ pub struct ShardContext {
     /// What a task slot's desk side starts from: the registry slot's next generation at the build.
     generation_base: u32,
     // What admission, the root, the clock's overrun, spawns and the simulation touch.
-    /// When the server last served a client's work here, opening the idle window (`note_activity`).
+    /// When the server last served a client's work here (`note_activity`), until the shard has waited since,
+    /// where it looks before it sleeps while looking pays; a configured spin is counted from it.
     pub(crate) activity_ns: Cell<Option<u64>>,
+    /// What a sleep costs the shard, its sender's kick included, in what its thread's CPU is counted in
+    /// (`crate::park_cost`), published by the loop; 0 before it has measured one.
+    pub(crate) blocking_cost: Cell<u64>,
     /// The measured scheduler overrun, published by the loop.
     pub(crate) scheduler_overrun_ns: Cell<u64>,
     /// The timer wheel's tick: a deadline is kept on the tick after it.
@@ -561,6 +565,7 @@ impl ShardContext {
             accepting: Cell::new(true),
             now_ns: Cell::new(0),
             activity_ns: Cell::new(None),
+            blocking_cost: Cell::new(0),
             activity_noted: Cell::new(false),
             quantum_ns: Cell::new(1),
             due_ns: Cell::new(u64::MAX),
@@ -733,10 +738,11 @@ impl ShardContext {
         self.is_sim
     }
 
-    /// Notes that a client's request was just served here (slates §4.7): the shard spins out the idle window
-    /// before it parks, so the client's next request within it costs no kernel wake. Every path that hands a
-    /// request to a task marks it (docs/runtime.md §3.4). Marked during a poll, the window opens where that
-    /// poll ends; marked between polls, it opens at the time the loop last published.
+    /// Notes that a client's request was just served here (slates §4.7): the shard looks for more before it
+    /// parks, so the client's next request within the look costs no kernel wake. Every path that hands a
+    /// request to a task marks it (docs/runtime.md §3.4), a stream's read that took bytes among them
+    /// ([`crate::tcp::TcpStream::read`]). Marked during a poll, the look is counted from where that poll ends;
+    /// marked between polls, from the time the loop last published.
     pub fn note_activity(&self) {
         self.activity_ns.set(Some(self.now_ns.get()));
         self.activity_noted.set(true);
