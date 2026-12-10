@@ -37,8 +37,9 @@ give their bytes back when they drop. A lease owns an `Arc` of its budget, taken
 made, so it may live in a `'static` holder (a session's executor, a `COPY`'s state behind a
 `Box<dyn ...>`); its count of live charges is the holder's alone (`Send`, not `Sync`).
 
-The bytes a lease holds past its live charges are its spare, in an `AtomicU64` the budget also
-holds (`Budget::leases`, one entry per live lease, removed when it drops).
+The bytes a lease holds past its live charges are its spare, in a `Spare { bytes: AtomicU64,
+leaving: Mutex<()> }` the budget also holds (`Budget::leases`, one entry per live lease, removed
+when it drops).
 
 - **A charge within the spare.** One compare-and-swap on the lease's own counter: no reading of
   the system and no touch of the budget's shared counters.
@@ -54,16 +55,20 @@ holds (`Budget::leases`, one entry per live lease, removed when it drops).
   a charge given back goes straight to the budget, and a lease short of bytes takes only the
   charge's. The lease adds to its spare before it looks for a waiter, and the waiter is counted
   before it reclaims, all four sequentially consistent, so either the lease sees the waiter or
-  the reclaim takes the bytes. A spare taken back, by a reclaim, `Lease::release`, a lease's
-  charge past its spare or its drop, leaves the lease and its use's count together under the
-  budget's lock on its leases, and the waiters are woken past the lock: a holder whose reclaim
-  finds a spare gone finds its bytes gone from the count too, so its next look sees their room.
-  A lease reads its own spare to give it back only under that lock, even where it looks empty: a
-  reclaim empties the spare before it takes the bytes from the count, so a release that returned
-  on a spare read empty past the lock could leave them counted.
-  `Budget::hold` and `Budget::try_take` never reclaim, since the sweep takes that lock: an async
-  task's thread may call them, and past the room they are refused with leases' spares not taken
-  back.
+  the reclaim takes the bytes. A spare taken back by a reclaim, `Lease::release`, or a lease's
+  charge past its spare leaves the lease and its use's count together under that lease's own
+  `Spare::leaving` lock (`Budget::take_back`), and the waiters are woken past the lock: a lease's
+  owner meets only a reclaim here, never another lease. `Budget::reclaim` walks `Budget::leases`
+  under the budget's leases lock and calls `Budget::take_back` per lease; `Lease::drop` removes its
+  entry and gives back its live charges and spare together under `Budget::leases` so no reclaim
+  races its drop. A holder whose reclaim finds a spare gone finds its bytes gone from the count
+  too, so its next look sees their room. A lease reads its own spare to give it back only under
+  `Spare::leaving`, even where it looks empty: a reclaim empties the spare before it takes the
+  bytes from the count, so a release that returned on a spare read empty past the lock could leave
+  them counted.
+  `Budget::hold` and `Budget::try_take` never reclaim, since the sweep takes `Budget::leases` and
+  each `Spare::leaving`: an async task's thread may call them, and past the room they are refused
+  with leases' spares not taken back.
 - **Nothing held.** A lease that holds nothing reads the system even for a charge of no bytes, so
   it is refused as `Budget::take` of none is (`Unavailable` with no limit read, `TooLarge` past the
   room).
@@ -117,3 +122,22 @@ whose limit can't be read is refused `Unavailable` from it
 (`mb1_a_wait_past_the_limit_is_refused_from_one_reading_and_the_ask_again_takes_back_spare`). A
 take that succeeds reads it once, as before. A use's room reads each use's charged bytes once (`Budget::room_in`): its own, and the sum
 of the others'.
+
+## Decision 4: inline Unix wake peek avoids heap allocation and budget readings for short queries
+
+On Unix domain sockets (`crates/amphora/src/postgres/listener.rs`), a parked PostgreSQL session's
+`Inbox` holds a fixed `inline: [u8; UNIX_WAKE_PEEK_BYTES]` (`128 B`, one Apple Silicon L1/L2 cache
+line / two 64-byte x86/ARM lines) alongside its heap `buf: Vec<u8>`. When a parked session wakes
+readable (`PgTransport::wait_readable`), it reads directly into `inline`:
+
+- **Short wake (`< 128 B` with empty `Inbox`):** single-query `Bind + Execute + Sync` frames stay
+  in `inline` (`Inbox::filled_inline`) with zero heap allocation and zero `Budget` readings or
+  charges (`AC-MB.1.2`), while keeping idle heap allocation at zero (`Inbox::release` frees `buf`).
+- **Larger frame or burst (`>= 128 B`, or unread bytes already buffered):** `Inbox` charges `Budget`
+  for the full `PQ_RECV_BUFFER_SIZE`-rounded heap length before growing `buf` (`Inbox::make_room`),
+  copies the peeked bytes (`Inbox::append_peek`), and drains any remaining socket bytes via
+  `try_read`. A refusal (`TooLarge` / `Unavailable`) still fires before heap allocation.
+
+- **What would falsify it.** A `< 128 B` single-query wake on a Unix domain socket allocating
+  `Inbox::buf` or taking a `Budget` reading; or a `>= 128 B` frame growing `Inbox::buf` without a
+  prior `Budget` charge.

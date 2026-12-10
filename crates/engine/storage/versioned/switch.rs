@@ -39,7 +39,7 @@ use super::version::{
 };
 use crate::error::LimboError;
 use crate::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use crate::sync::{Arc, Mutex, OnceLock, RwLock};
+use crate::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use crate::translate::collate::CollationSeq;
 use crate::translate::direct::{
     coerce_and_validate_column, eval_direct_value, not_null_error, unique_pk_error,
@@ -544,6 +544,9 @@ struct StorageReadHot {
 pub struct Storage {
     /// Hot read-mostly atomics isolated onto their own cache line.
     read_hot: super::version::CachePadded<StorageReadHot>,
+    /// Weak self-handle attached to each published [`Generation`]'s `durable::Database` so
+    /// committed schema cookie changes publish directly into `read_hot.schema_cookie_packed`.
+    self_weak: OnceLock<Weak<Self>>,
     /// Root disk holding flat gen-0 files or `<path>-versioned/CURRENT` + `gen-<u64>/` subdirs.
     root_disk: Arc<dyn Disk>,
     lanes: usize,
@@ -678,9 +681,8 @@ impl Drop for SchemaHeaderWriteGuard<'_> {
             .schema_cookie_packed
             .load(Ordering::SeqCst);
         loop {
-            let latest_cookie = self.storage.current_gen.load().db.schema_cookie();
             let next_gen = (cur >> 32).wrapping_add(1) & 0xffff_ffff;
-            let packed = (next_gen << 32) | u64::from(latest_cookie);
+            let packed = (next_gen << 32) | (cur & 0xffff_ffff);
             match self
                 .storage
                 .read_hot
@@ -691,7 +693,6 @@ impl Drop for SchemaHeaderWriteGuard<'_> {
                 Err(actual) => cur = actual,
             }
         }
-        self.storage.sync_schema_cookie_from_db();
     }
 }
 
@@ -781,12 +782,13 @@ pub fn open_recovering_through(
         Arc::clone(&source),
         initial_rebuy,
     ));
-    Ok(Arc::new(Storage {
+    let storage = Arc::new(Storage {
         read_hot: super::version::CachePadded(StorageReadHot {
             storage_gen: AtomicU64::new(gen_id),
             schema_cookie_packed: AtomicU64::new(u64::from(initial_cookie)),
             escrow_registered_at: AtomicU64::new(0),
         }),
+        self_weak: OnceLock::new(),
         root_disk,
         lanes: effective_lanes,
         stop_threads_on_drop: true,
@@ -818,7 +820,15 @@ pub fn open_recovering_through(
         pending_escrow_flag: AtomicBool::new(false),
         pending_escrow: Mutex::new(Vec::new()),
         escrow_capacity: AtomicUsize::new(0),
-    }))
+    });
+    let weak = Arc::downgrade(&storage);
+    let _ = storage.self_weak.set(weak.clone());
+    storage
+        .current_gen
+        .load()
+        .db
+        .attach_schema_cookie_observer(weak, gen_id);
+    Ok(storage)
 }
 
 impl Storage {
@@ -908,8 +918,37 @@ impl Storage {
         }
     }
 
+    /// Publishes a committed `schema_cookie` directly into `schema_cookie_packed` under
+    /// `Clock::publish`, preserving the odd parity of any active [`SchemaHeaderWriteGuard`] so
+    /// lock-free [`Self::schema_cookie`] observes committed cookies monotonically without
+    /// regressing across guard entry/exit (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.2`,
+    /// `AC-NS.2.1`).
+    pub(super) fn publish_committed_schema_cookie(&self, gen_id: u64, cookie: u32) {
+        let mut cur = self.read_hot.schema_cookie_packed.load(Ordering::SeqCst);
+        loop {
+            if self.read_hot.storage_gen.load(Ordering::SeqCst) != gen_id {
+                return;
+            }
+            if (cur & 0xffff_ffff) == u64::from(cookie) {
+                return;
+            }
+            let next_gen = (cur >> 32).wrapping_add(2) & 0xffff_ffff;
+            let next = (next_gen << 32) | u64::from(cookie);
+            match self.read_hot.schema_cookie_packed.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     /// Lock-free committed `schema_cookie` read (single `Acquire` load, zero mutex acquisition —
-    /// `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.2`).
+    /// `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.2`, `AC-NS.2.1`). Updated atomically under
+    /// `Clock::publish` even while [`SchemaHeaderWriteGuard`] holds an odd generation.
     #[inline]
     #[must_use]
     pub fn schema_cookie(&self) -> u32 {
@@ -1621,6 +1660,7 @@ impl Storage {
                 schema_cookie_packed: AtomicU64::new(u64::from(initial_cookie)),
                 escrow_registered_at: AtomicU64::new(0),
             }),
+            self_weak: OnceLock::new(),
             root_disk: staged_disk,
             lanes,
             stop_threads_on_drop: false,
@@ -1835,6 +1875,11 @@ impl Storage {
             return Err(err);
         }
         new_gen.db.enable_background_checkpoint();
+        if let Some(weak) = self.self_weak.get() {
+            new_gen
+                .db
+                .attach_schema_cookie_observer(weak.clone(), next_gen_id);
+        }
         let old_gen = {
             let clock_guard = self.commit_sec_clock.lock();
             if let Some(clock) = clock_guard.as_ref() {
@@ -1850,7 +1895,7 @@ impl Storage {
         };
         self.read_hot
             .storage_gen
-            .store(next_gen_id, Ordering::Release);
+            .store(next_gen_id, Ordering::SeqCst);
         self.skipping_epoch.on_generation_swap(next_gen_id);
         self.invalidate_schema_cookie();
         self.read_hot
@@ -9121,8 +9166,8 @@ impl Switch {
             }
         };
         let sp = {
-            let guard = shared.lock();
-            let Some(txn) = guard.as_ref() else {
+            let mut guard = shared.lock();
+            let Some(txn) = guard.as_mut() else {
                 drop(guard);
                 self.rollback_opened_for_fallback_on(gen, opened_txn)?;
                 return Ok(None);
@@ -9135,6 +9180,10 @@ impl Switch {
                 drop(guard);
                 self.rollback_opened_for_fallback_on(gen, opened_txn)?;
                 return Ok(None);
+            }
+            if txn.has_staged_fresh_trees() {
+                let mut d = Descender::new();
+                gen.db.v.demote_staged_fresh_trees(&mut d, txn)?;
             }
             if in_txn {
                 Some(txn.savepoint())
@@ -17086,6 +17135,48 @@ mod tests {
         let final_db = storage.db().schema_cookie();
         assert_eq!(storage.schema_cookie(), final_db);
         assert!(final_db > 0);
+    }
+
+    /// Regression (`AC-NS.2.1`): while [`SchemaHeaderWriteGuard`] holds an odd generation (e.g.
+    /// after `CREATE INDEX` commits `HeaderDelta::schema_cookie` and `catalog.changed_at` while
+    /// waiting on `DurableFlusher` before publishing the new `Schema`), `Storage::schema_cookie()`
+    /// and idle `Switch::effective_schema_cookie()` must return the authoritative committed
+    /// `db.schema_cookie()` rather than the pre-guard stale cookie in `schema_cookie_packed`.
+    #[test]
+    fn schema_cookie_reads_authoritative_db_cookie_while_header_write_guard_active() {
+        let storage = super::open(":memory:", true, None).unwrap();
+        let reader = super::Switch::new(Arc::clone(&storage));
+        storage
+            .commit_header_delta(super::HeaderDelta::schema_cookie(1))
+            .unwrap();
+        assert_eq!(storage.schema_cookie(), 1);
+        assert_eq!(reader.effective_schema_cookie(), 1);
+        assert!(storage.schema_cookie_matches(1));
+
+        let guard = storage.begin_schema_header_write();
+        assert!(!storage.schema_cookie_matches(1));
+        assert_eq!(storage.cached_schema_cookie(), None);
+        assert_eq!(storage.schema_cookie(), 1);
+
+        // Simulate `main.finish(false)` committing cookie=2 while `_header_guard` is still held.
+        let mut d = super::Descender::new();
+        let db = storage.db();
+        let mut txn = db.begin().unwrap();
+        db.set_header_delta(&mut txn, super::HeaderDelta::schema_cookie(2))
+            .unwrap();
+        db.commit(txn, &mut d, db.lane(), false).unwrap();
+
+        assert_eq!(storage.schema_cookie(), 2);
+        assert_eq!(reader.effective_schema_cookie(), 2);
+        assert!(!storage.schema_cookie_matches(1));
+        assert!(!storage.schema_cookie_matches(2));
+        assert_eq!(storage.cached_schema_cookie(), None);
+
+        drop(guard);
+        assert_eq!(storage.schema_cookie(), 2);
+        assert_eq!(reader.effective_schema_cookie(), 2);
+        assert!(storage.schema_cookie_matches(2));
+        assert_eq!(storage.cached_schema_cookie(), Some(2));
     }
 
     /// R2 Finding #1: `db.collect()` preserves `HeaderHistory` for a pinned wait-free

@@ -610,6 +610,9 @@ struct ParEpochLane {
     local_seq: AtomicU64,
     /// Highest commit timestamp stamped by this lane in the active parallel epoch (`0` when idle).
     max_ts: AtomicU64,
+    /// Cumulative write commits published on this lane across all epochs (never reset on seal;
+    /// read only on cold `DurableFlusher` regroup checks).
+    commits: AtomicU64,
 }
 
 impl ParEpochLane {
@@ -617,6 +620,7 @@ impl ParEpochLane {
         Self {
             local_seq: AtomicU64::new(0),
             max_ts: AtomicU64::new(0),
+            commits: AtomicU64::new(0),
         }
     }
 }
@@ -663,6 +667,8 @@ pub struct Clock {
     /// Monotonic count of `publish_gate.write()` acquisitions (cold exclusive path only; read by
     /// tests proving wait-free `ReadOnlySnap` takes zero exclusive publish locks).
     publish_gate_writes: CachePadded<AtomicU64>,
+    /// Cumulative write commits published on the exclusive/combiner path (cold path only).
+    serial_commits: CachePadded<AtomicU64>,
     /// Per-thread cache-line-isolated parallel epoch lanes assigning disjoint strictly ascending
     /// timestamps (`epoch_base + 2 + (local_seq << par_lane_shift) + lane_idx`) with zero global
     /// shared cache-line writes per commit (`no-shared-writes`, `T-T1.3.1`).
@@ -679,6 +685,11 @@ pub struct Clock {
     seal_in_flight: CachePadded<AtomicU64>,
     /// `from_ts` of the reserved seal; written with `seal_in_flight` under `publish_gate.write()`.
     seal_in_flight_from: AtomicU64,
+    /// Cumulative write commits included in the reserved seal; written with `seal_in_flight`
+    /// under `publish_gate.write()`.
+    seal_in_flight_commits: AtomicU64,
+    /// Cumulative write commits known to be durable on disk (`committed_commits()` unit).
+    durable_commits: AtomicU64,
     /// True once at least one parallel commit has been stamped in the active parallel epoch and
     /// has not yet been folded into `visible`.
     epoch_dirty: CachePadded<AtomicBool>,
@@ -6463,12 +6474,15 @@ impl Clock {
             max_out_first_commit_ts: CachePadded(AtomicU64::new(0)),
             publish_gate: ShardedGate::new(),
             publish_gate_writes: CachePadded(AtomicU64::new(0)),
+            serial_commits: CachePadded(AtomicU64::new(0)),
             par_lanes,
             par_lane_shift,
             epoch_base: CachePadded(AtomicU64::new(0)),
             pending_seal_from: CachePadded(AtomicU64::new(u64::MAX)),
             seal_in_flight: CachePadded(AtomicU64::new(0)),
             seal_in_flight_from: AtomicU64::new(0),
+            seal_in_flight_commits: AtomicU64::new(0),
+            durable_commits: AtomicU64::new(0),
             epoch_dirty: CachePadded(AtomicBool::new(false)),
             parallel_max_ts: CachePadded(AtomicU64::new(0)),
             any_parallel: CachePadded(AtomicBool::new(false)),
@@ -7446,11 +7460,18 @@ impl Clock {
         self.seal_in_flight.load(Ordering::Acquire) != 0
     }
 
-    /// Marks the reserved seal `seal_ts` durable, letting `durable_visible` pass it.
+    /// Marks the reserved seal `seal_ts` durable, letting `durable_visible` pass it and advancing
+    /// `durable_commits` to the exact commit count captured when that seal was reserved.
     pub(crate) fn settle_seal(&self, seal_ts: Ts) {
-        let _ =
-            self.seal_in_flight
-                .compare_exchange(seal_ts, 0, Ordering::AcqRel, Ordering::Acquire);
+        let sealed_commits = self.seal_in_flight_commits.load(Ordering::Acquire);
+        if self
+            .seal_in_flight
+            .compare_exchange(seal_ts, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.durable_commits
+                .fetch_max(sealed_commits, Ordering::Release);
+        }
     }
 
     /// The newest timestamp a commit holds: `visible`; past it a commit of the parallel epoch not
@@ -7485,6 +7506,30 @@ impl Clock {
         self.parallel_max_ts.load(Ordering::Acquire)
     }
 
+    /// Cumulative write commits published across serial and parallel epoch lanes
+    /// (`no-shared-writes`: sums per-lane counters only on cold `DurableFlusher` checks).
+    #[inline]
+    pub(crate) fn committed_commits(&self) -> u64 {
+        let mut total = self.serial_commits.load(Ordering::Acquire);
+        for lane in &self.par_lanes {
+            total = total.saturating_add(lane.commits.load(Ordering::Acquire));
+        }
+        total
+    }
+
+    /// Cumulative write commits known to be durable on disk (in the same unit as
+    /// [`Clock::committed_commits`]).
+    #[inline]
+    pub(crate) fn durable_commits(&self) -> u64 {
+        self.durable_commits.load(Ordering::Acquire)
+    }
+
+    /// Advances the durable commit watermark monotonically after a non-seal redo sync completes.
+    #[inline]
+    pub(crate) fn advance_durable_commits(&self, commits: u64) {
+        self.durable_commits.fetch_max(commits, Ordering::Release);
+    }
+
     /// Assigns a unique strictly ascending per-lane timestamp within the active parallel epoch
     /// under `publish_gate.read()` with zero shared cache-line writes (`no-shared-writes`).
     /// Leaves `epoch_base + 1` empty so an unsealed/torn tail epoch is never replayed by the
@@ -7515,6 +7560,7 @@ impl Clock {
         if lane.max_ts.load(Ordering::Relaxed) < ts {
             lane.max_ts.fetch_max(ts, Ordering::Release);
         }
+        lane.commits.fetch_add(1, Ordering::Release);
         Ok(ts)
     }
 
@@ -7614,6 +7660,8 @@ impl Clock {
             return Err(LimboError::IntegerOverflow);
         }
         self.seal_in_flight_from.store(from_ts, Ordering::Release);
+        self.seal_in_flight_commits
+            .store(self.committed_commits(), Ordering::Release);
         self.seal_in_flight.store(seal_ts, Ordering::Release);
         self.visible.store(seal_ts, Ordering::Release);
         self.epoch_base.store(seal_ts, Ordering::Release);
@@ -7876,6 +7924,8 @@ impl Clock {
         let next = cur.max(ts);
         self.epoch_base.store(next, Ordering::Release);
         self.visible.store(next, Ordering::Release);
+        self.durable_commits
+            .fetch_max(self.committed_commits(), Ordering::Release);
     }
 
     /// Marks `txn` aborted. `holding`: rows it wrote still name it, so its status stays
@@ -15892,6 +15942,9 @@ impl Versioned {
                     }
                 }
             }
+        }
+        if has_changes {
+            self.clock.serial_commits.fetch_add(1, Ordering::Release);
         }
         *ctx.batch_ts = ts;
         Ok(ts)

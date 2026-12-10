@@ -4148,3 +4148,500 @@ fn concurrent_drop_table_during_warm_direct_writes_never_surfaces_no_tree_intern
         "concurrent DROP TABLE during warm direct PointUpdate surfaced non-schema error: {bad_errors:?}"
     );
 }
+
+/// Regression (`AC-NS.2.1`): concurrent `CREATE INDEX` during warm autocommit `PointInsert` and
+/// `PointUpdate` must never commit rows after the DDL timestamp without maintaining the new
+/// secondary index (never `Corrupt("IdxDelete: no matching index entry found...")` or
+/// `table != INDEXED BY`).
+#[test]
+fn concurrent_create_index_with_warm_direct_point_writes_never_corrupts_index() {
+    use amphora_engine::MemoryIO;
+    use std::sync::atomic::AtomicBool;
+
+    let p1 = NonZeroUsize::new(1).unwrap();
+    let p2 = NonZeroUsize::new(2).unwrap();
+
+    for trial in 0..40usize {
+        let db = Database::open(
+            Arc::new(MemoryIO::new()),
+            ":memory:",
+            OpenOptions::new(Arc::new(SqliteDialect)),
+        )
+        .unwrap();
+        let setup = connect(&db);
+        setup
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+            .unwrap();
+        setup
+            .execute("INSERT INTO t VALUES (1, 10), (2, 20)")
+            .unwrap();
+
+        let bar = Arc::new(Barrier::new(4));
+        let stop = Arc::new(AtomicBool::new(false));
+        let errs: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut hs = Vec::new();
+
+        // Warm PointInsert writer
+        {
+            let db2 = Arc::clone(&db);
+            let b = Arc::clone(&bar);
+            let stop2 = Arc::clone(&stop);
+            let errs2 = Arc::clone(&errs);
+            hs.push(std::thread::spawn(move || {
+                let c = connect(&db2);
+                let mut s = c.prepare("INSERT INTO t VALUES (?1, ?2)").unwrap();
+                s.bind_at(p1, Value::from_i64(100)).unwrap();
+                s.bind_at(p2, Value::from_i64(100)).unwrap();
+                let (warm_insns, warm_res) = run_dml(&mut s);
+                warm_res.unwrap();
+                assert_eq!(warm_insns, 0, "warm PointInsert must run 0-VDBE");
+                b.wait();
+                let mut id = 101i64;
+                while !stop2.load(Ordering::Relaxed) && id < 600 {
+                    s.reset().unwrap();
+                    s.bind_at(p1, Value::from_i64(id)).unwrap();
+                    s.bind_at(p2, Value::from_i64(id * 10)).unwrap();
+                    match run_dml(&mut s).1 {
+                        Ok(())
+                        | Err(
+                            LimboError::SchemaConflict
+                            | LimboError::WriteWriteConflict
+                            | LimboError::SerializationFailure
+                            | LimboError::Busy,
+                        ) => {}
+                        Err(e) => errs2
+                            .lock()
+                            .unwrap()
+                            .push(format!("ins t{trial} id{id}: {e:?}")),
+                    }
+                    id += 1;
+                }
+            }));
+        }
+
+        // Warm PointUpdate writer
+        {
+            let db2 = Arc::clone(&db);
+            let b = Arc::clone(&bar);
+            let stop2 = Arc::clone(&stop);
+            let errs2 = Arc::clone(&errs);
+            hs.push(std::thread::spawn(move || {
+                let c = connect(&db2);
+                let mut s = c.prepare("UPDATE t SET v = ?1 WHERE id = ?2").unwrap();
+                s.bind_at(p1, Value::from_i64(11)).unwrap();
+                s.bind_at(p2, Value::from_i64(1)).unwrap();
+                let (warm_insns, warm_res) = run_dml(&mut s);
+                warm_res.unwrap();
+                assert_eq!(warm_insns, 0, "warm PointUpdate must run 0-VDBE");
+                b.wait();
+                let mut k = 12i64;
+                while !stop2.load(Ordering::Relaxed) && k < 600 {
+                    s.reset().unwrap();
+                    s.bind_at(p1, Value::from_i64(k)).unwrap();
+                    s.bind_at(p2, Value::from_i64(1)).unwrap();
+                    match run_dml(&mut s).1 {
+                        Ok(())
+                        | Err(
+                            LimboError::SchemaConflict
+                            | LimboError::WriteWriteConflict
+                            | LimboError::SerializationFailure
+                            | LimboError::Busy,
+                        ) => {}
+                        Err(e) => errs2
+                            .lock()
+                            .unwrap()
+                            .push(format!("upd t{trial} k{k}: {e:?}")),
+                    }
+                    k += 1;
+                }
+            }));
+        }
+
+        // Concurrent CREATE INDEX DDL thread
+        {
+            let db2 = Arc::clone(&db);
+            let b = Arc::clone(&bar);
+            let stop2 = Arc::clone(&stop);
+            let errs2 = Arc::clone(&errs);
+            hs.push(std::thread::spawn(move || {
+                let c = connect(&db2);
+                b.wait();
+                loop {
+                    match c.execute("CREATE INDEX idx_v ON t(v)") {
+                        Ok(()) => break,
+                        Err(
+                            LimboError::WriteWriteConflict
+                            | LimboError::SerializationFailure
+                            | LimboError::SchemaConflict
+                            | LimboError::Busy,
+                        ) => continue,
+                        Err(e) => {
+                            errs2.lock().unwrap().push(format!("ddl t{trial}: {e:?}"));
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                stop2.store(true, Ordering::SeqCst);
+            }));
+        }
+
+        bar.wait();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let errs = errs.lock().unwrap();
+        assert!(
+            errs.is_empty(),
+            "trial {trial}: unexpected errors during concurrent CREATE INDEX: {errs:?}"
+        );
+        let full_rows = setup
+            .prepare("SELECT id, v FROM t ORDER BY id")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        let idx_rows = setup
+            .prepare("SELECT id, v FROM t INDEXED BY idx_v ORDER BY id")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            full_rows, idx_rows,
+            "trial {trial}: table scan diverged from INDEXED BY idx_v"
+        );
+    }
+}
+
+/// Regression (`AC-NS.2.1`): `DirectPlan::{PointUpdate, PointDelete, PointInsert,
+/// CommutativeDeltaUpdate}` inside an explicit transaction after `FreshCopySession` stages a
+/// fresh tree must demote staged fresh trees before mutating so updates/deletes/inserts never
+/// miss staged rows or get lost on `COMMIT` / reopen.
+#[test]
+fn direct_plan_mutations_in_explicit_txn_after_staged_fresh_copy_demote_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("staged_fresh_direct.db");
+    let path_str = db_path.to_str().unwrap();
+
+    let p1 = NonZeroUsize::new(1).unwrap();
+    let p2 = NonZeroUsize::new(2).unwrap();
+
+    // Helper: stage 10 fresh-copied rows (ids 1..=10, v = 10..=100) inside an explicit txn.
+    let stage_fresh = |conn: &Arc<Connection>, table: &str| {
+        conn.execute("BEGIN").unwrap();
+        let mut fc = conn
+            .try_begin_fresh_copy(table, Some(&["v"]))
+            .unwrap()
+            .expect("empty table in explicit txn must open FreshCopySession");
+        for i in 1..=10i64 {
+            fc.push_owned_row(&[Value::from_i64(i * 10)]).unwrap();
+        }
+        assert_eq!(fc.finish().unwrap(), 10);
+    };
+
+    {
+        let db = Database::open(
+            Arc::new(PlatformIO::new().unwrap()),
+            path_str,
+            OpenOptions::new(Arc::new(SqliteDialect)),
+        )
+        .unwrap();
+        let conn = connect(&db);
+
+        // 1. PointUpdate immediately after staged FreshCopySession in same explicit txn.
+        conn.execute("CREATE TABLE t_upd (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+            .unwrap();
+        let mut upd = conn
+            .prepare("UPDATE t_upd SET v = ?1 WHERE id = ?2")
+            .unwrap();
+        stage_fresh(&conn, "t_upd");
+        upd.bind_at(p1, Value::from_i64(999)).unwrap();
+        upd.bind_at(p2, Value::from_i64(1)).unwrap();
+        let (insns, res) = run_dml(&mut upd);
+        res.unwrap();
+        assert_eq!(
+            insns, 0,
+            "PointUpdate after fresh copy must stay on DirectPlan"
+        );
+        assert_eq!(conn.changes(), 1);
+        conn.execute("COMMIT").unwrap();
+
+        // 2. PointDelete immediately after staged FreshCopySession in same explicit txn.
+        conn.execute("CREATE TABLE t_del (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+            .unwrap();
+        let mut del = conn.prepare("DELETE FROM t_del WHERE id = ?1").unwrap();
+        stage_fresh(&conn, "t_del");
+        del.bind_at(p1, Value::from_i64(2)).unwrap();
+        let (insns, res) = run_dml(&mut del);
+        res.unwrap();
+        assert_eq!(
+            insns, 0,
+            "PointDelete after fresh copy must stay on DirectPlan"
+        );
+        assert_eq!(conn.changes(), 1);
+        conn.execute("COMMIT").unwrap();
+
+        // 3. PointInsert (explicit AND auto-rowid) immediately after staged FreshCopySession.
+        conn.execute("CREATE TABLE t_ins (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+            .unwrap();
+        let mut ins_exp = conn
+            .prepare("INSERT INTO t_ins (id, v) VALUES (?1, ?2)")
+            .unwrap();
+        let mut ins_auto = conn.prepare("INSERT INTO t_ins (v) VALUES (?1)").unwrap();
+        stage_fresh(&conn, "t_ins");
+        ins_exp.bind_at(p1, Value::from_i64(20)).unwrap();
+        ins_exp.bind_at(p2, Value::from_i64(200)).unwrap();
+        let (insns, res) = run_dml(&mut ins_exp);
+        res.unwrap();
+        assert_eq!(
+            insns, 0,
+            "explicit PointInsert after fresh copy must stay on DirectPlan"
+        );
+        ins_auto.bind_at(p1, Value::from_i64(210)).unwrap();
+        let (insns, res) = run_dml(&mut ins_auto);
+        res.unwrap();
+        assert_eq!(
+            insns, 0,
+            "auto-rowid PointInsert after fresh copy must stay on DirectPlan"
+        );
+        conn.execute("COMMIT").unwrap();
+
+        // 4. CommutativeDeltaUpdate immediately after staged FreshCopySession.
+        conn.execute("CREATE TABLE t_delta (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+            .unwrap();
+        let mut delta = conn
+            .prepare("UPDATE t_delta SET v = v + ?1 WHERE id = ?2")
+            .unwrap();
+        stage_fresh(&conn, "t_delta");
+        delta.bind_at(p1, Value::from_i64(7)).unwrap();
+        delta.bind_at(p2, Value::from_i64(3)).unwrap();
+        let (insns, res) = run_dml(&mut delta);
+        res.unwrap();
+        assert_eq!(
+            insns, 0,
+            "CommutativeDeltaUpdate after fresh copy must stay on DirectPlan"
+        );
+        assert_eq!(conn.changes(), 1);
+        conn.execute("COMMIT").unwrap();
+    }
+
+    // Reopen from disk to prove redo and durable storage match exact post-mutation rows.
+    let db = Database::open(
+        Arc::new(PlatformIO::new().unwrap()),
+        path_str,
+        OpenOptions::new(Arc::new(SqliteDialect)),
+    )
+    .unwrap();
+    let conn = connect(&db);
+
+    let upd_rows = conn
+        .prepare("SELECT id, v FROM t_upd ORDER BY id")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(upd_rows.len(), 10);
+    assert_eq!(upd_rows[0], vec![Value::from_i64(1), Value::from_i64(999)]);
+    assert_eq!(upd_rows[9], vec![Value::from_i64(10), Value::from_i64(100)]);
+
+    let del_rows = conn
+        .prepare("SELECT id, v FROM t_del ORDER BY id")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(del_rows.len(), 9);
+    assert!(del_rows.iter().all(|r| r[0] != Value::from_i64(2)));
+
+    let ins_rows = conn
+        .prepare("SELECT id, v FROM t_ins ORDER BY id")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(ins_rows.len(), 12);
+    assert_eq!(
+        ins_rows[10],
+        vec![Value::from_i64(20), Value::from_i64(200)]
+    );
+    assert_eq!(
+        ins_rows[11],
+        vec![Value::from_i64(21), Value::from_i64(210)]
+    );
+
+    let delta_rows = conn
+        .prepare("SELECT id, v FROM t_delta ORDER BY id")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(delta_rows.len(), 10);
+    assert_eq!(delta_rows[2], vec![Value::from_i64(3), Value::from_i64(37)]);
+}
+
+/// Regression (`T-PG.9.3`, `AC-NS.2.1`): mixing multi-row VDBE `INSERT`, warm
+/// `DirectPlan::PointInsert`, and `FreshCopySession` on a PK-less PostgreSQL table must share
+/// one rowid allocator (`VTree::rowid_alloc`) and never collide or overwrite existing rows.
+#[test]
+fn postgres_dialect_mixed_vdbe_direct_and_fresh_copy_auto_rowids_never_collide() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = Dialect::Postgres.open(&dir);
+    let p1 = NonZeroUsize::new(1).unwrap();
+    let p2 = NonZeroUsize::new(2).unwrap();
+
+    // Case 1: VDBE multi-row -> DirectPlan::PointInsert -> FreshCopySession (live wave) -> VDBE multi-row.
+    conn.execute("CREATE TABLE pg_mix (a INTEGER NOT NULL, tag TEXT NOT NULL)")
+        .unwrap();
+    conn.execute("INSERT INTO pg_mix VALUES (1, 'v1'), (2, 'v2')")
+        .unwrap();
+
+    let mut direct_ins = conn.prepare("INSERT INTO pg_mix VALUES (?1, ?2)").unwrap();
+    for (a, tag) in [(3i64, "d3"), (4, "d4")] {
+        direct_ins.reset().unwrap();
+        direct_ins.bind_at(p1, Value::from_i64(a)).unwrap();
+        direct_ins.bind_at(p2, Value::from_text(tag)).unwrap();
+        let (insns, res) = run_dml(&mut direct_ins);
+        res.unwrap();
+        assert_eq!(insns, 0, "DirectPlan::PointInsert must run 0-VDBE");
+    }
+
+    conn.execute("BEGIN").unwrap();
+    let mut fc = conn
+        .try_begin_fresh_copy("pg_mix", None)
+        .unwrap()
+        .expect("PK-less PG table must open FreshCopySession");
+    fc.push_owned_row(&[Value::from_i64(5), Value::from_text("c5")])
+        .unwrap();
+    fc.push_owned_row(&[Value::from_i64(6), Value::from_text("c6")])
+        .unwrap();
+    assert_eq!(fc.finish().unwrap(), 2);
+    conn.execute("COMMIT").unwrap();
+
+    // Multi-row VDBE INSERT after DirectPlan + FreshCopySession must NOT collide on rowids 3..6.
+    conn.execute("INSERT INTO pg_mix VALUES (7, 'v7'), (8, 'v8')")
+        .unwrap();
+
+    let rows = conn
+        .prepare("SELECT a, tag FROM pg_mix ORDER BY a")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    let expected: Vec<Vec<Value>> = [
+        (1, "v1"),
+        (2, "v2"),
+        (3, "d3"),
+        (4, "d4"),
+        (5, "c5"),
+        (6, "c6"),
+        (7, "v7"),
+        (8, "v8"),
+    ]
+    .into_iter()
+    .map(|(a, t)| vec![Value::from_i64(a), Value::from_text(t)])
+    .collect();
+    assert_eq!(rows, expected);
+
+    // Case 2: Empty table -> FreshCopySession fresh tree -> VDBE multi-row -> DirectPlan -> VDBE.
+    conn.execute("CREATE TABLE pg_fresh (a INTEGER NOT NULL, tag TEXT NOT NULL)")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    let mut fc2 = conn
+        .try_begin_fresh_copy("pg_fresh", None)
+        .unwrap()
+        .expect("empty PK-less PG table must open FreshCopySession");
+    for i in 1..=4i64 {
+        fc2.push_owned_row(&[Value::from_i64(i), Value::from_text(format!("f{i}"))])
+            .unwrap();
+    }
+    assert_eq!(fc2.finish().unwrap(), 4);
+    conn.execute("COMMIT").unwrap();
+
+    conn.execute("INSERT INTO pg_fresh VALUES (5, 'v5'), (6, 'v6')")
+        .unwrap();
+    let mut direct_ins2 = conn
+        .prepare("INSERT INTO pg_fresh VALUES (?1, ?2)")
+        .unwrap();
+    direct_ins2.bind_at(p1, Value::from_i64(7)).unwrap();
+    direct_ins2.bind_at(p2, Value::from_text("d7")).unwrap();
+    let (insns, res) = run_dml(&mut direct_ins2);
+    res.unwrap();
+    assert_eq!(
+        insns, 0,
+        "DirectPlan::PointInsert on pg_fresh must run 0-VDBE"
+    );
+    conn.execute("INSERT INTO pg_fresh VALUES (8, 'v8'), (9, 'v9')")
+        .unwrap();
+
+    let rows2 = conn
+        .prepare("SELECT a, tag FROM pg_fresh ORDER BY a")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(rows2.len(), 9);
+    for (idx, row) in rows2.iter().enumerate() {
+        assert_eq!(row[0], Value::from_i64(i64::try_from(idx + 1).unwrap()));
+    }
+
+    // Case 3 (P0 exact silent-overwrite repro): PG table with PRIMARY KEY (a):
+    // bulk_insert_rows (1 row) -> DirectPlan::PointInsert (1 row) -> bulk_insert_rows (300 rows)
+    // must yield 302 rows with every PK lookup matching the exact row (zero silent overwrite).
+    conn.execute("CREATE TABLE led (a INTEGER NOT NULL PRIMARY KEY, b INTEGER, src TEXT)")
+        .unwrap();
+    let bulk_opts = amphora_engine::BulkInsertOpts::default();
+    let copy1 = [vec![
+        Value::from_i64(1),
+        Value::from_i64(1),
+        Value::from_text("copy"),
+    ]];
+    let out1 = conn
+        .bulk_insert_rows("led", None, &copy1, bulk_opts)
+        .unwrap();
+    assert_eq!(out1.rows_inserted, 1);
+
+    let p3 = NonZeroUsize::new(3).unwrap();
+    let mut pk_ins = conn.prepare("INSERT INTO led VALUES (?1, ?2, ?3)").unwrap();
+    pk_ins.bind_at(p1, Value::from_i64(1001)).unwrap();
+    pk_ins.bind_at(p2, Value::from_i64(1001)).unwrap();
+    pk_ins.bind_at(p3, Value::from_text("insert")).unwrap();
+    let (insns, res) = run_dml(&mut pk_ins);
+    res.unwrap();
+    assert_eq!(insns, 0, "PG PK PointInsert must run 0-VDBE");
+
+    let copy300: Vec<Vec<Value>> = (2001..2301i64)
+        .map(|i| {
+            vec![
+                Value::from_i64(i),
+                Value::from_i64(i),
+                Value::from_text("copy"),
+            ]
+        })
+        .collect();
+    let out2 = conn
+        .bulk_insert_rows("led", None, &copy300, bulk_opts)
+        .unwrap();
+    assert_eq!(out2.rows_inserted, 300);
+
+    let total_rows = conn
+        .prepare("SELECT COUNT(*) FROM led")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(total_rows, vec![vec![Value::from_i64(302)]]);
+
+    let inserted_row = conn
+        .prepare("SELECT a, b, src FROM led WHERE a = 1001")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        inserted_row,
+        vec![vec![
+            Value::from_i64(1001),
+            Value::from_i64(1001),
+            Value::from_text("insert"),
+        ]]
+    );
+    for key in [1i64, 1001, 2001, 2150, 2300] {
+        let got = conn
+            .prepare(format!("SELECT a, b FROM led WHERE a = {key}"))
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(got, vec![vec![Value::from_i64(key), Value::from_i64(key)]]);
+    }
+}
