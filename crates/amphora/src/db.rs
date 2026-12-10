@@ -382,22 +382,85 @@ fn widen_internal_table_body(
 /// PostgreSQL 19 [`Dialect`] adapter for a Raft-replicated `Versioned` `Machine`:
 /// - keeps Amphora's internal `__amphora_*` Raft metadata tables out of `pg_class` / `pg_attribute`
 ///   with zero `pg_next_oid` consumption (`SqliteDialect` storage SQL);
-/// - guards [`Dialect::next_rowid`] with per-table atomic counters (no global lock across B-tree
-///   seeks, pruned on DDL/snapshot install) so a promoted follower never collides with rows applied
-///   from a prior leader via `apply_resolved`;
+/// - gives hidden rowids from this node's own [`RowidShare`], past both the table's largest and a
+///   per-table atomic counter (no global lock across B-tree seeks, pruned on DDL/snapshot install),
+///   so rows two nodes insert at once, or a promoted follower inserts, never share one;
 /// - serializes `pg_next_oid` raises against `CREATE TABLE` OID allocation so concurrent DDL can
 ///   never have its allocated OID overwritten by a stale `sync_pg_dialect(false)`.
 struct ReplicatedPostgresDialect {
     inner: PostgresDialect,
-    rowids: std::sync::Mutex<std::collections::HashMap<i64, Arc<std::sync::atomic::AtomicI64>>>,
+    rowids: std::sync::Mutex<Rowids>,
     oid_mu: std::sync::Mutex<()>,
+}
+
+/// What [`Dialect::next_rowid`] numbers rows by: this node's share, and the last rowid it gave in
+/// each table, by root page.
+struct Rowids {
+    share: RowidShare,
+    given: std::collections::HashMap<i64, Arc<std::sync::atomic::AtomicI64>>,
+}
+
+/// The hidden rowids one node gives: those whose remainder by `members` is `place`, the node's rank
+/// among the members of the configuration its replica applied. The members of one configuration so
+/// never give the same rowid, whatever their IDs. Nor do two configurations: the change between them
+/// is an entry no write prepared before it is rebased past (`readsets::Wrote::Opaque`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RowidShare {
+    place: u32,
+    members: std::num::NonZeroU32,
+}
+
+impl RowidShare {
+    /// Every rowid: what a database no configuration shares numbers its rows by, and a node its
+    /// configuration doesn't name, whose writes the group refuses.
+    const WHOLE: Self = Self {
+        place: 0,
+        members: std::num::NonZeroU32::MIN,
+    };
+
+    pub(crate) fn of(node: u64, configuration: &hyper_raft::proto::ConfState) -> Self {
+        let members: std::collections::BTreeSet<u64> = [
+            &configuration.voters,
+            &configuration.learners,
+            &configuration.voters_outgoing,
+            &configuration.learners_next,
+        ]
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect();
+        let place = members
+            .iter()
+            .position(|member| *member == node)
+            .and_then(|place| u32::try_from(place).ok());
+        let count = u32::try_from(members.len())
+            .ok()
+            .and_then(std::num::NonZeroU32::new);
+        match (place, count) {
+            (Some(place), Some(members)) => Self { place, members },
+            _ => Self::WHOLE,
+        }
+    }
+
+    /// The share's first rowid past `last`; `None` past the largest rowid there is.
+    fn after(self, last: i64) -> Option<i64> {
+        let members = i64::from(self.members.get());
+        let next = last.checked_add(1)?;
+        let ahead = i64::from(self.place)
+            .checked_sub(next.checked_rem_euclid(members)?)?
+            .checked_rem_euclid(members)?;
+        next.checked_add(ahead)
+    }
 }
 
 impl ReplicatedPostgresDialect {
     fn new() -> Self {
         Self {
             inner: PostgresDialect::new(),
-            rowids: std::sync::Mutex::new(std::collections::HashMap::new()),
+            rowids: std::sync::Mutex::new(Rowids {
+                share: RowidShare::WHOLE,
+                given: std::collections::HashMap::new(),
+            }),
             oid_mu: std::sync::Mutex::new(()),
         }
     }
@@ -430,7 +493,13 @@ impl ReplicatedPostgresDialect {
     /// by the live schema (`CLAUDE.md §2`).
     fn prune_rowids(&self, live_roots: &std::collections::HashSet<i64>) {
         if let Ok(mut rowids) = self.rowids.lock() {
-            rowids.retain(|root, _| live_roots.contains(root));
+            rowids.given.retain(|root, _| live_roots.contains(root));
+        }
+    }
+
+    fn share_rowids(&self, share: RowidShare) {
+        if let Ok(mut rowids) = self.rowids.lock() {
+            rowids.share = share;
         }
     }
 }
@@ -502,24 +571,24 @@ impl Dialect for ReplicatedPostgresDialect {
         root_page: i64,
         largest: &mut dyn FnMut() -> amphora_engine::Result<Option<i64>>,
     ) -> amphora_engine::Result<Option<i64>> {
-        let counter = {
+        let (share, counter) = {
             let mut rowids = self.rowids.lock().map_err(|_| {
                 LimboError::InternalError(
                     "replicated postgres rowid table lock was poisoned".to_owned(),
                 )
             })?;
-            Arc::clone(
-                rowids
-                    .entry(root_page)
-                    .or_insert_with(|| Arc::new(std::sync::atomic::AtomicI64::new(0))),
-            )
+            let share = rowids.share;
+            let counter = rowids
+                .given
+                .entry(root_page)
+                .or_insert_with(|| Arc::new(std::sync::atomic::AtomicI64::new(0)));
+            (share, Arc::clone(counter))
         };
         let on_disk = largest()?.unwrap_or(0);
         let mut cur = counter.load(Ordering::Acquire);
         loop {
-            let next = cur
-                .max(on_disk)
-                .checked_add(1)
+            let next = share
+                .after(cur.max(on_disk))
                 .ok_or(LimboError::DatabaseFull)?;
             match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => return Ok(Some(next)),
@@ -1463,6 +1532,13 @@ impl Db {
         }
     }
 
+    /// Numbers the rows this node inserts from here on by its place in `configuration`.
+    pub(crate) fn share_rowids(&self, node: u64, configuration: &hyper_raft::proto::ConfState) {
+        if let Some(pg) = &self.pg_dialect {
+            pg.share_rowids(RowidShare::of(node, configuration));
+        }
+    }
+
     /// Reparses `sqlite_schema` from live `Versioned` storage into the shared engine `Database`
     /// schema after `apply_resolved` DDL or snapshot `install()` so sibling connections immediately
     /// observe the new schema version, table definitions, and `pg_class` OIDs, and prunes
@@ -1749,6 +1825,29 @@ impl Db {
             return Some(false);
         }
         Some(!generation.db.has_recorded_order(tree))
+    }
+
+    /// The unique indexes among `trees` whose entries end in their row's rowid, so that two rows'
+    /// entries under one key are different keys of the tree. An integer key's are the same key.
+    pub(crate) fn unique_indexes(
+        &self,
+        trees: &std::collections::BTreeSet<u64>,
+    ) -> anyhow::Result<std::collections::BTreeMap<u64, amphora_engine::types::IndexInfo>> {
+        let schema = self.conn.current_schema();
+        let mut unique = std::collections::BTreeMap::new();
+        for index in schema.indexes.values().flatten() {
+            let tree = u64::try_from(index.root_page)?;
+            if index.unique
+                && index.has_rowid
+                && trees.contains(&tree)
+                && !schema.index_is_unique_int_be8(index)
+            {
+                let info = amphora_engine::types::IndexInfo::new_from_index(index)
+                    .map_err(|e| anyhow::anyhow!("index info allocation: {e}"))?;
+                unique.insert(tree, info);
+            }
+        }
+        Ok(unique)
     }
 
     #[cfg(test)]
@@ -3450,6 +3549,39 @@ mod tests {
         fn wake_by_ref(self: &Arc<Self>) {
             self.wakes.fetch_add(1, Ordering::SeqCst);
             self.thread.unpark();
+        }
+    }
+
+    /// Do: number rows on every member of configurations whose IDs run from 1 to `u64::MAX`, each from
+    /// the same largest rowid. Expect: no two members give one rowid, each member's rise, and the
+    /// last rowid there is is never passed. A node its configuration doesn't name numbers alone.
+    #[test]
+    fn rowid_shares_of_one_configuration_never_meet() {
+        use super::RowidShare;
+        use hyper_raft::proto::ConfState;
+        for voters in [vec![1], vec![1, 2, 3], vec![7, u64::MAX, 1 << 40, 2, 900]] {
+            let configuration = ConfState {
+                learners: vec![5_000_000_000],
+                voters: voters.clone(),
+                ..ConfState::default()
+            };
+            let mut given = std::collections::BTreeSet::new();
+            let mut count = 0;
+            for member in voters.iter().chain(&configuration.learners) {
+                let share = RowidShare::of(*member, &configuration);
+                let mut last = 41;
+                for _ in 0..100 {
+                    let next = share.after(last).unwrap();
+                    assert!(next > last);
+                    assert!(given.insert(next), "two members gave rowid {next}");
+                    last = next;
+                    count += 1;
+                }
+                assert_eq!(share.after(i64::MAX), None);
+            }
+            assert_eq!(given.len(), count);
+            let stranger = RowidShare::of(4, &configuration);
+            assert_eq!(stranger.after(41), Some(42));
         }
     }
 

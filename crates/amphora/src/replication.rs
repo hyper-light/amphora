@@ -925,8 +925,21 @@ pub struct Prepared {
     pub(crate) header_delta: Option<HeaderDelta>,
     pub(crate) escrow_specs: Vec<EscrowSpec>,
     pub(crate) read_set: Option<readsets::LogicalReadSet>,
+    /// The steps after the first of a READ COMMITTED transaction whose statements read snapshots of
+    /// their own: none for any other.
+    pub(crate) later: Vec<readsets::Step>,
     /// Frozen budget-charged `VersionedOverlay` chainable under the next write in a `C4` batch.
     overlay: Option<Arc<VersionedOverlay>>,
+}
+
+/// What the statements of one snapshot wrote in a PostgreSQL transaction, and what its commit is
+/// checked for since that snapshot.
+#[derive(Debug)]
+pub(crate) struct Written {
+    /// The log index the snapshot covers.
+    pub(crate) base_index: u64,
+    pub(crate) ops: Vec<Op>,
+    pub(crate) read_set: readsets::LogicalReadSet,
 }
 
 /// The state a session is prepared at (`Machine::session_base`).
@@ -986,32 +999,90 @@ pub(crate) fn prepare_at<R>(
         header_delta: resolved.header_delta,
         escrow_specs: resolved.escrow_specs,
         read_set,
+        later: Vec::new(),
         overlay: Some(resolved.overlay),
     };
     Ok((prepared, answer))
 }
 
 impl Prepared {
-    /// Constructs a proposable [`Prepared`] delta from a PostgreSQL 19 speculative capture
-    /// (`Connection::finish_speculative`) pinned at committed Raft `base`.
+    /// Constructs a proposable [`Prepared`] delta from the last speculative capture of a PostgreSQL
+    /// 19 transaction (`Connection::finish_speculative`), its commit checked for `read_set`, and
+    /// what its statements wrote under the snapshots before that one, `earlier`, the first of them
+    /// taken at committed Raft `base`. A key written again keeps its first writer's snapshot, since
+    /// which no other commit may have changed it, and its last value.
     pub(crate) fn from_resolved_pg(
         base: Point,
         orig_schema_cookie: u32,
-        resolved: ResolvedCommit,
-    ) -> Self {
-        let read_set = Some(readsets::LogicalReadSet::from(&resolved.read_set));
-        Self {
+        earlier: Vec<Written>,
+        last: (u64, ResolvedCommit, readsets::LogicalReadSet),
+    ) -> Result<Self, Refusal> {
+        let (last_index, resolved, last_reads) = last;
+        let mut steps = earlier;
+        steps.push(Written {
+            base_index: last_index,
+            ops: resolved.ops,
+            read_set: last_reads,
+        });
+        let mut ops: Vec<Op> = Vec::new();
+        let mut written: std::collections::HashMap<(u64, Vec<u8>), usize> =
+            std::collections::HashMap::new();
+        let mut read_set = None;
+        let mut later = Vec::new();
+        let alone = steps.len() == 1;
+        for step in steps {
+            let before = ops.len();
+            if alone {
+                ops = step.ops;
+            } else {
+                for op in step.ops {
+                    let key = match &op {
+                        Op::Put { tree, key, .. } | Op::Remove { tree, key } => {
+                            Some((*tree, key.clone()))
+                        }
+                        Op::EscrowAdd { .. } => {
+                            return Err(api::invalid(
+                                "replicated transaction",
+                                "a commutative update in a transaction of several snapshots",
+                            ));
+                        }
+                        _ => None,
+                    };
+                    let first = key.as_ref().and_then(|key| written.get(key)).copied();
+                    if let Some(slot) = first.and_then(|at| ops.get_mut(at)) {
+                        *slot = op;
+                        continue;
+                    }
+                    if let Some(key) = key {
+                        written.insert(key, ops.len());
+                    }
+                    ops.push(op);
+                }
+            }
+            if read_set.is_none() {
+                read_set = Some(step.read_set);
+            } else {
+                let added = ops.len().saturating_sub(before);
+                later.push(readsets::Step {
+                    base_index: step.base_index,
+                    ops: u64::try_from(added).map_err(unavailable)?,
+                    read_set: step.read_set,
+                });
+            }
+        }
+        Ok(Self {
             base_index: base.index,
             base_term: base.term,
             baseline: None,
             lock: None,
             orig_schema_cookie,
-            ops: resolved.ops,
+            ops,
             header_delta: resolved.header_delta,
             escrow_specs: resolved.escrow_specs,
             read_set,
+            later,
             overlay: Some(resolved.overlay),
-        }
+        })
     }
 
     #[cfg(test)]
@@ -1030,6 +1101,7 @@ impl Prepared {
             header_delta: None,
             escrow_specs: Vec::new(),
             read_set,
+            later: Vec::new(),
             overlay: None,
         }
     }
@@ -1071,7 +1143,8 @@ impl Prepared {
 
     /// Encodes this resolved delta prefixed with [`DELTA_V2_MAGIC`] and fixed 16-byte LE
     /// `(base_index, base_term)`. If including `read_set` would exceed the command byte bound,
-    /// drops `read_set` cleanly so the exact base fence decides it.
+    /// drops `read_set` cleanly so the exact base fence decides it. The later steps of a
+    /// transaction that has them follow the body, so every other delta is the body alone.
     pub fn encode(&self) -> Result<Vec<u8>, Refusal> {
         let bound = COMMAND_BYTES.saturating_add(COMMAND_ENVELOPE);
         let ops: Vec<WireOp> = self
@@ -1100,7 +1173,11 @@ impl Prepared {
             bytes.extend_from_slice(DELTA_V2_MAGIC);
             bytes.extend_from_slice(&self.base_index.to_le_bytes());
             bytes.extend_from_slice(&self.base_term.to_le_bytes());
-            postcard::to_extend(&body, bytes).map_err(unavailable)
+            let bytes = postcard::to_extend(&body, bytes).map_err(unavailable)?;
+            if body.read_set.is_none() || self.later.is_empty() {
+                return Ok(bytes);
+            }
+            postcard::to_extend(&self.later, bytes).map_err(unavailable)
         };
 
         let with_reads = encode_body(self.read_set.clone())?;
@@ -1186,12 +1263,30 @@ impl Prepared {
         );
         let (body, trailing): (WireDeltaBody, &[u8]) = postcard::take_from_bytes(body_bytes)
             .map_err(|e| api::invalid("replicated command", &e.to_string()))?;
-        if !trailing.is_empty() {
-            return Err(api::invalid(
-                "replicated command",
-                "trailing bytes after amphora.delta.v2 payload",
-            ));
-        }
+        let later = if trailing.is_empty() {
+            Vec::new()
+        } else {
+            let (later, trailing): (Vec<readsets::Step>, &[u8]) =
+                postcard::take_from_bytes(trailing)
+                    .map_err(|e| api::invalid("replicated command", &e.to_string()))?;
+            let counted = later
+                .iter()
+                .try_fold(0u64, |ops, step| ops.checked_add(step.ops));
+            let held = u64::try_from(body.ops.len()).map_err(unavailable)?;
+            if counted.is_none_or(|ops| ops > held) {
+                return Err(api::invalid(
+                    "replicated command",
+                    "the steps count more operations than the delta holds",
+                ));
+            }
+            if !trailing.is_empty() || later.is_empty() || body.read_set.is_none() {
+                return Err(api::invalid(
+                    "replicated command",
+                    "trailing bytes after amphora.delta.v2 payload",
+                ));
+            }
+            later
+        };
         let ops: Vec<Op> = body.ops.into_iter().map(Op::from).collect();
         let escrow_specs: Vec<EscrowSpec> = body
             .escrow_specs
@@ -1208,6 +1303,7 @@ impl Prepared {
             header_delta: body.header_delta.map(HeaderDelta::from),
             escrow_specs,
             read_set: body.read_set,
+            later,
             overlay: None,
         })
     }
@@ -1302,6 +1398,8 @@ pub struct Machine {
     published: Arc<PublishedReadPoint>,
     /// The replicated class (`Durability::Replicated`).
     replicated: bool,
+    /// This member's ID.
+    node: u64,
     configuration: ConfState,
     baseline: bootstrap::Baseline,
     /// The group's closed time at the last entry applied (`None` before first stamped entry).
@@ -2401,6 +2499,7 @@ impl Machine {
         }
         if dialect == MachineDialect::Postgres {
             db.sync_pg_dialect(true);
+            db.share_rowids(node_id, &configuration);
         }
         let opened_bytes = if baseline.pending() {
             storage.encoded_snapshot_bytes()
@@ -2436,6 +2535,7 @@ impl Machine {
             unflushed_bytes: 0,
             published,
             replicated,
+            node: node_id,
             configuration,
             baseline,
             time,
@@ -3015,7 +3115,7 @@ impl Machine {
         self.unflushed_bytes = 0;
         self.opened_bytes = installed_bytes;
         self.last_installed_meta = Some(restored);
-        self.configuration = configuration.clone();
+        self.take_configuration(configuration);
         self.configuration_at = at.index;
         self.baseline.completed();
         self.class = validated.class;
@@ -3276,6 +3376,7 @@ impl Machine {
                         header_delta: resolved.header_delta,
                         escrow_specs: resolved.escrow_specs,
                         read_set: None,
+                        later: Vec::new(),
                         overlay: None,
                     };
                     let encoded = prepared.encode()?;
@@ -3355,6 +3456,23 @@ impl Machine {
     /// Reads one raw row record at the currently applied snapshot (for pure `EscrowSpec` rebase).
     pub(crate) fn read_applied_row(&self, tree: u64, key: &[u8]) -> Option<Vec<u8>> {
         self.db.read_versioned_row(tree, key).ok().flatten()
+    }
+
+    /// The unique indexes `writes` put entries in ([`Db::unique_indexes`]).
+    pub(crate) fn unique_indexes(
+        &self,
+        writes: &[readsets::Write],
+    ) -> Result<std::collections::BTreeMap<u64, amphora_engine::types::IndexInfo>, Refusal> {
+        let trees = writes
+            .iter()
+            .flat_map(|write| std::iter::once(write).chain(&write.later))
+            .flat_map(|step| &step.ops)
+            .filter_map(|op| match op {
+                Op::Put { tree, .. } => Some(*tree),
+                _ => None,
+            })
+            .collect();
+        self.db.unique_indexes(&trees).map_err(unavailable)
     }
 
     /// Whether `tree` uses lexicographic byte order (`Rowid` or `UniqueIntBe8`).
@@ -3484,12 +3602,21 @@ impl Machine {
             self.watermarks.push(outcome.ts, at);
         }
         self.point = at;
-        self.configuration = configuration.clone();
+        self.take_configuration(configuration);
         self.time = next_time;
         self.publish_read_point(outcome.ts);
         #[cfg(test)]
         self.record_digest(at.index)?;
         Ok(outcome.ts)
+    }
+
+    /// The configuration the entries applied from here on were proposed under. Taken before the read
+    /// point it belongs to is published, so a write prepared at that point numbers its rows by it.
+    fn take_configuration(&mut self, configuration: &ConfState) {
+        if self.configuration != *configuration {
+            self.configuration = configuration.clone();
+            self.db.share_rowids(self.node, configuration);
+        }
     }
 
     fn advance(
@@ -4431,6 +4558,7 @@ mod envelope_tests {
                 header_delta: None,
                 escrow_specs: Vec::new(),
                 read_set: None,
+                later: Vec::new(),
                 overlay: None,
             };
             let unlocked = prepared.encode().unwrap();
@@ -4514,6 +4642,7 @@ mod envelope_tests {
             header_delta: Some(header_delta),
             escrow_specs: Vec::new(),
             read_set: None,
+            later: Vec::new(),
             overlay: None,
         };
         let bytes = prepared.encode().unwrap();
@@ -4566,6 +4695,7 @@ mod envelope_tests {
                 header_delta: None,
                 escrow_specs: Vec::new(),
                 read_set: None,
+                later: Vec::new(),
                 overlay: None,
             };
             assert_eq!(prepared.encode().unwrap().len(), bytes);
@@ -4591,6 +4721,7 @@ mod envelope_tests {
                 header_fields_read: 0,
                 schema_cookie_read: Some(1),
             }),
+            later: Vec::new(),
             overlay: None,
         };
         assert!(wider.encode().unwrap().len() > Prepared::min_encoded_len(&at));

@@ -132,6 +132,8 @@ struct QueryResult {
     tags: Vec<String>,
     errors: Vec<Vec<(u8, String)>>,
     tx_status: u8,
+    /// The type byte of every message, in the order they came.
+    order: String,
 }
 
 impl QueryResult {
@@ -151,6 +153,7 @@ impl QueryResult {
 fn decode_messages(msgs: Vec<(u8, Vec<u8>)>) -> QueryResult {
     let mut res = QueryResult::default();
     for (tag, body) in msgs {
+        res.order.push(char::from(tag));
         match tag {
             b'T' => {
                 let count = u16::from_be_bytes([body[0], body[1]]) as usize;
@@ -1709,7 +1712,10 @@ fn replicated_pg_extended_flush_pipeline_begin_and_reserved_amphora_names() {
     c0.send(&abort_wire);
     let aborted = c0.read_until_rfq();
     assert_eq!(aborted.first_sqlstate(), Some("22012"));
-    assert!(aborted.tags.is_empty());
+    assert_eq!(
+        aborted.order, "C1EZ",
+        "the held INSERT's reply, then the failing Parse and Bind's, as a standalone server sends them"
+    );
     let rows = c1.simple("SELECT id FROM t_ext");
     rows.assert_ok("verify empty");
     assert!(rows.rows.is_empty(), "aborted implicit write leaked rows");
@@ -1726,6 +1732,7 @@ fn replicated_pg_extended_flush_pipeline_begin_and_reserved_amphora_names() {
     let piped = c0.read_until_rfq();
     piped.assert_ok("extended INSERT + BEGIN + Sync");
     assert_eq!(piped.tags, vec!["INSERT 0 1", "BEGIN"]);
+    assert_eq!(piped.order, "12C12CZ");
     assert_eq!(piped.tx_status, b'T');
     c0.simple("ROLLBACK").assert_ok("rollback piped tx");
 
@@ -1873,5 +1880,451 @@ fn replicated_pg_snapshot_install_refreshes_schema_and_prunes_rowids() {
         ]
     );
 
+    cluster.shutdown_all();
+}
+
+// =============================================================================
+// READ COMMITTED on every node, constraints between nodes, pipelined reply order
+// =============================================================================
+
+fn pg_msg_describe_portal() -> Vec<u8> {
+    pg_frontend(b'D', b"P\0")
+}
+
+/// Runs `statement(writer, turn)` for `turns` turns on each of `writers` sessions, spread over every
+/// node, all started together: how many were answered, and the SQLSTATEs of those refused.
+fn on_every_node(
+    cluster: &PgCluster,
+    writers: usize,
+    turns: usize,
+    statement: impl Fn(usize, usize) -> String + Send + Sync + 'static,
+) -> (usize, Vec<String>) {
+    let statement = std::sync::Arc::new(statement);
+    let start = std::sync::Arc::new(std::sync::Barrier::new(writers));
+    let sessions: Vec<_> = (0..writers)
+        .map(|writer| {
+            let addr = cluster.pg_addr(writer % 3);
+            let (statement, start) = (statement.clone(), start.clone());
+            std::thread::spawn(move || {
+                let mut session = PgClient::log_in_alice(addr);
+                start.wait();
+                (0..turns)
+                    .map(|turn| {
+                        let answer = session.simple(&statement(writer, turn));
+                        answer.first_sqlstate().map(str::to_owned)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let answers: Vec<_> = sessions
+        .into_iter()
+        .flat_map(|session| session.join().unwrap())
+        .collect();
+    let refused: Vec<String> = answers.iter().flatten().cloned().collect();
+    (answers.len() - refused.len(), refused)
+}
+
+fn one_value(session: &mut PgClient, sql: &str) -> String {
+    let answer = session.simple(sql);
+    answer.assert_ok(sql);
+    answer.rows[0][0].clone().unwrap()
+}
+
+/// Do: at READ COMMITTED, from sessions on the leader and both followers at once, insert distinct
+/// rows, update keyed rows beside inserts into the same table, and add one to a single row. Expect:
+/// none refused (19 never answers 40001 at this level), every row there, and the single row up by
+/// the number of statements answered. Two SERIALIZABLE transactions on two nodes that skew a write
+/// are still refused one.
+#[test]
+fn replicated_pg_read_committed_statements_on_every_node_are_never_refused() {
+    let cluster = PgCluster::start();
+    let mut first = PgClient::log_in_alice(cluster.pg_addr(0));
+    first
+        .simple(
+            "CREATE TABLE rc (id bigint NOT NULL, v bigint); ALTER TABLE rc ADD PRIMARY KEY (id)",
+        )
+        .assert_ok("create rc");
+
+    let inserted = on_every_node(&cluster, 16, 8, |writer, turn| {
+        format!("INSERT INTO rc VALUES ({}, 0)", writer * 8 + turn)
+    });
+    assert_eq!(inserted, (128, Vec::new()), "distinct rows, every node");
+    assert_eq!(one_value(&mut first, "SELECT count(*) FROM rc"), "128");
+
+    let mixed = on_every_node(&cluster, 6, 12, |writer, turn| {
+        if writer < 3 {
+            format!("UPDATE rc SET v = v + 1 WHERE id = {}", writer * 12 + turn)
+        } else {
+            format!("INSERT INTO rc VALUES ({}, 0)", 1000 + writer * 12 + turn)
+        }
+    });
+    assert_eq!(mixed, (72, Vec::new()), "keyed updates beside inserts");
+    assert_eq!(
+        one_value(&mut first, "SELECT count(*) FROM rc WHERE v = 1"),
+        "36"
+    );
+
+    let counted = on_every_node(&cluster, 3, 20, |_, _| {
+        "UPDATE rc SET v = v + 1 WHERE id = 127".to_owned()
+    });
+    assert_eq!(counted, (60, Vec::new()), "one row from every node");
+    assert_eq!(
+        one_value(&mut first, "SELECT v FROM rc WHERE id = 127"),
+        "60",
+        "every answered update counts once"
+    );
+
+    let mut second = PgClient::log_in_alice(cluster.pg_addr(1));
+    for session in [&mut first, &mut second] {
+        session
+            .simple("BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .assert_ok("begin");
+        session
+            .simple("SELECT count(*) FROM rc WHERE v = 0")
+            .assert_ok("read");
+    }
+    first
+        .simple("UPDATE rc SET v = 9 WHERE id = 100")
+        .assert_ok("skew 1");
+    second
+        .simple("UPDATE rc SET v = 9 WHERE id = 101")
+        .assert_ok("skew 2");
+    first.simple("COMMIT").assert_ok("first commit");
+    assert_eq!(second.simple("COMMIT").first_sqlstate(), Some("40001"));
+    cluster.shutdown_all();
+}
+
+/// Do: run one extended-protocol `UPDATE v = v + 1` a cycle on one row from every node, then race
+/// `INSERT`s of the same keys. Expect: every update answered whole and counted once, though some ran
+/// again, and each key inserted once, the others refused 23505, what they meet when run again.
+#[test]
+fn replicated_pg_a_refused_autocommit_execute_runs_again_whole() {
+    let cluster = PgCluster::start();
+    let mut setup = PgClient::log_in_alice(cluster.pg_addr(0));
+    setup
+        .simple("CREATE TABLE n (id bigint NOT NULL, v bigint); ALTER TABLE n ADD PRIMARY KEY (id)")
+        .assert_ok("create n");
+    setup
+        .simple("INSERT INTO n VALUES (1, 0)")
+        .assert_ok("seed n");
+    let start = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let sessions: Vec<_> = (0..3)
+        .map(|node| {
+            let addr = cluster.pg_addr(node);
+            let start = start.clone();
+            std::thread::spawn(move || {
+                let mut session = PgClient::log_in_alice(addr);
+                session
+                    .parse_sync("add", "UPDATE n SET v = v + 1 WHERE id = 1 ")
+                    .assert_ok("parse add");
+                session
+                    .parse_sync("put", "INSERT INTO n VALUES ($1, 0)")
+                    .assert_ok("parse put");
+                start.wait();
+                for _ in 0..20 {
+                    let answer = session.bind_describe_execute_sync("", "add", &[]);
+                    answer.assert_ok("add");
+                    assert_eq!(
+                        (answer.order.as_str(), &answer.tags[..]),
+                        ("2nCZ", &["UPDATE 1".to_owned()][..])
+                    );
+                }
+                (100..110)
+                    .map(|key| {
+                        start.wait();
+                        let key = format!("{key}");
+                        let answer = session.bind_describe_execute_sync("", "put", &[Some(&key)]);
+                        answer.first_sqlstate().map(str::to_owned)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let puts: Vec<_> = sessions
+        .into_iter()
+        .flat_map(|session| session.join().unwrap())
+        .collect();
+    let count = |want: Option<&str>| puts.iter().filter(|put| put.as_deref() == want).count();
+    assert_eq!(
+        (count(None), count(Some("23505"))),
+        (10, 20),
+        "one of three wins each key: {puts:?}"
+    );
+    assert_eq!(one_value(&mut setup, "SELECT v FROM n WHERE id = 1"), "60");
+    cluster.shutdown_all();
+}
+
+/// Do: at READ COMMITTED on two nodes, write what only a constraint keeps apart: one text key twice,
+/// a child of a parent being deleted, an index of a table being written, and a row beside one held
+/// FOR UPDATE. Expect: whichever commits second is refused, and no duplicate, orphan or short index
+/// is left. A NULL key is never another's, and a parent's other columns are no child's concern.
+#[test]
+fn replicated_pg_constraints_hold_between_nodes_at_read_committed() {
+    let cluster = PgCluster::start();
+    let mut a = PgClient::log_in_alice(cluster.pg_addr(0));
+    let mut b = PgClient::log_in_alice(cluster.pg_addr(1));
+    for ddl in [
+        "CREATE TABLE named (k text NOT NULL, v bigint)",
+        "ALTER TABLE named ADD PRIMARY KEY (k)",
+        "CREATE TABLE loose (k text, v bigint)",
+        "CREATE UNIQUE INDEX loose_k ON loose (k)",
+        "CREATE TABLE parent (id bigint NOT NULL, v bigint)",
+        "ALTER TABLE parent ADD PRIMARY KEY (id)",
+        "CREATE TABLE child (id bigint NOT NULL, parent bigint)",
+        "ALTER TABLE child ADD PRIMARY KEY (id)",
+        "ALTER TABLE child ADD FOREIGN KEY (parent) REFERENCES parent",
+        "INSERT INTO parent VALUES (1, 0), (2, 0), (3, 0)",
+    ] {
+        a.simple(ddl).assert_ok(ddl);
+    }
+    // Both write in a block of their own; `a` commits first. What each COMMIT answers.
+    let mut both = |one: &str, other: &str| {
+        for (session, sql) in [(&mut a, one), (&mut b, other)] {
+            session.simple("BEGIN").assert_ok("begin");
+            session.simple(sql).assert_ok(sql);
+        }
+        let first = a.simple("COMMIT").first_sqlstate().map(str::to_owned);
+        let second = b.simple("COMMIT").first_sqlstate().map(str::to_owned);
+        (first, second)
+    };
+    let refused = (None, Some("40001".to_owned()));
+
+    assert_eq!(
+        both(
+            "INSERT INTO named VALUES ('same', 1)",
+            "INSERT INTO named VALUES ('same', 2)"
+        ),
+        refused,
+        "one text key"
+    );
+    assert_eq!(
+        both(
+            "INSERT INTO named VALUES ('left', 1)",
+            "INSERT INTO named VALUES ('right', 2)"
+        ),
+        (None, None),
+        "two text keys"
+    );
+    assert_eq!(
+        both(
+            "INSERT INTO loose VALUES (NULL, 1)",
+            "INSERT INTO loose VALUES (NULL, 2)"
+        ),
+        (None, None),
+        "two NULL keys"
+    );
+    assert_eq!(
+        both(
+            "DELETE FROM parent WHERE id = 1",
+            "INSERT INTO child VALUES (10, 1)"
+        ),
+        refused,
+        "a child of a deleted parent"
+    );
+    assert_eq!(
+        both(
+            "INSERT INTO child VALUES (20, 2)",
+            "DELETE FROM parent WHERE id = 2"
+        ),
+        refused,
+        "the parent of a new child"
+    );
+    assert_eq!(
+        both(
+            "UPDATE parent SET v = 1 WHERE id = 3",
+            "INSERT INTO child VALUES (30, 3)"
+        ),
+        (None, None),
+        "a child of a parent whose other column changed"
+    );
+    assert_eq!(
+        both(
+            "INSERT INTO parent VALUES (7, 700)",
+            "CREATE INDEX parent_v ON parent (v)"
+        ),
+        refused,
+        "an index built beside a write"
+    );
+    assert_eq!(
+        one_value(&mut a, "SELECT count(*) FROM named WHERE k = 'same'"),
+        "1"
+    );
+    assert_eq!(
+        one_value(&mut a, "SELECT count(*) FROM child WHERE parent = 1"),
+        "0"
+    );
+
+    a.simple("BEGIN").assert_ok("begin lock");
+    a.simple("SELECT v FROM parent WHERE id = 3 FOR UPDATE")
+        .assert_ok("lock");
+    b.simple("UPDATE parent SET v = 2 WHERE id = 3")
+        .assert_ok("change the locked row");
+    a.simple("INSERT INTO named VALUES ('under lock', 1)")
+        .assert_ok("write under lock");
+    assert_eq!(a.simple("COMMIT").first_sqlstate(), Some("40001"));
+    cluster.shutdown_all();
+}
+
+/// Do: in a READ COMMITTED block that has written, on one node, read and write again after another
+/// node's commits, by both protocols. Expect: each statement sees those commits and the block's own
+/// uncommitted writes, its write to a row changed before it lands on the new version, and the block
+/// commits; a row it wrote before another changed it is refused at COMMIT. REPEATABLE READ keeps its
+/// first snapshot throughout.
+#[test]
+fn replicated_pg_read_committed_block_reads_later_commits_after_its_own_write() {
+    let cluster = PgCluster::start();
+    let mut block = PgClient::log_in_alice(cluster.pg_addr(0));
+    let mut other = PgClient::log_in_alice(cluster.pg_addr(1));
+    block
+        .simple("CREATE TABLE seen (id bigint NOT NULL, v bigint); ALTER TABLE seen ADD PRIMARY KEY (id)")
+        .assert_ok("create seen");
+    block
+        .simple("INSERT INTO seen VALUES (1, 10), (2, 20), (3, 30)")
+        .assert_ok("seed seen");
+    let row = |id: &str, v: &str| vec![Some(id.to_owned()), Some(v.to_owned())];
+
+    block.simple("BEGIN").assert_ok("begin");
+    block
+        .simple("UPDATE seen SET v = 11 WHERE id = 1")
+        .assert_ok("own write");
+    other
+        .simple("INSERT INTO seen VALUES (4, 40)")
+        .assert_ok("other insert");
+    let simple = block.simple("SELECT id, v FROM seen ORDER BY id");
+    simple.assert_ok("simple read");
+    assert_eq!(
+        simple.rows,
+        [
+            row("1", "11"),
+            row("2", "20"),
+            row("3", "30"),
+            row("4", "40")
+        ]
+    );
+    other
+        .simple("UPDATE seen SET v = 21 WHERE id = 2")
+        .assert_ok("other update");
+    block
+        .parse_sync("by_id", "SELECT id, v FROM seen WHERE id = 2")
+        .assert_ok("parse read");
+    let extended = block.bind_describe_execute_sync("", "by_id", &[]);
+    extended.assert_ok("extended read");
+    assert_eq!(extended.rows, [row("2", "21")]);
+    block
+        .parse_sync("bump", "UPDATE seen SET v = v + 1 WHERE id = 2")
+        .assert_ok("parse write");
+    block
+        .bind_describe_execute_sync("", "bump", &[])
+        .assert_ok("extended write");
+    block
+        .simple("UPDATE seen SET v = v + 1 WHERE id = 1")
+        .assert_ok("own row again");
+    block.simple("COMMIT").assert_ok("commit");
+    let after = other.simple("SELECT id, v FROM seen ORDER BY id");
+    assert_eq!(
+        after.rows,
+        [
+            row("1", "12"),
+            row("2", "22"),
+            row("3", "30"),
+            row("4", "40")
+        ]
+    );
+
+    block.simple("BEGIN").assert_ok("begin 2");
+    block
+        .simple("UPDATE seen SET v = v + 100 WHERE id = 3")
+        .assert_ok("own write 2");
+    other
+        .simple("UPDATE seen SET v = v + 1 WHERE id = 3")
+        .assert_ok("other write 2");
+    block
+        .simple("SELECT count(*) FROM seen")
+        .assert_ok("read past the change");
+    assert_eq!(block.simple("COMMIT").first_sqlstate(), Some("40001"));
+    assert_eq!(
+        one_value(&mut other, "SELECT v FROM seen WHERE id = 3"),
+        "31",
+        "neither write lost nor doubled"
+    );
+
+    block
+        .simple("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .assert_ok("begin rr");
+    block
+        .simple("UPDATE seen SET v = 0 WHERE id = 1")
+        .assert_ok("rr write");
+    other
+        .simple("INSERT INTO seen VALUES (5, 50)")
+        .assert_ok("other insert 2");
+    assert_eq!(one_value(&mut block, "SELECT count(*) FROM seen"), "4");
+    block.simple("ROLLBACK").assert_ok("rollback rr");
+    cluster.shutdown_all();
+}
+
+/// Do: pipeline INSERT, SELECT and SELECT before one Sync, then three INSERTs whose second is a
+/// duplicate, on every node. Expect: each request's replies in its turn, the RowDescription before
+/// its rows, and the ErrorResponse after the replies of the statement before it, with nothing of the
+/// refused pipeline kept (protocol.sgml, "Pipelining").
+#[test]
+fn replicated_pg_pipelined_replies_keep_the_order_of_their_requests() {
+    let cluster = PgCluster::start();
+    let mut setup = PgClient::log_in_alice(cluster.pg_addr(0));
+    setup
+        .simple("CREATE TABLE piped (id bigint NOT NULL, v text); ALTER TABLE piped ADD PRIMARY KEY (id)")
+        .assert_ok("create piped");
+    for node in 0..3usize {
+        let mut session = PgClient::log_in_alice(cluster.pg_addr(node));
+        let id = 10 * (node + 1);
+        let mut wire = Vec::new();
+        for sql in [
+            format!("INSERT INTO piped VALUES ({id}, 'one')"),
+            format!("SELECT id, v FROM piped WHERE id = {id}"),
+            "SELECT count(*) AS n FROM piped".to_owned(),
+        ] {
+            wire.extend(pg_msg_parse("", &sql));
+            wire.extend(pg_msg_bind("", ""));
+            wire.extend(pg_msg_describe_portal());
+            wire.extend(pg_msg_execute("", 0));
+        }
+        wire.extend(pg_frontend(b'S', &[]));
+        session.send(&wire);
+        let answer = session.read_until_rfq();
+        assert_eq!(answer.order, "12nC12TDC12TDCZ", "node {}", node + 1);
+        assert_eq!(
+            answer.rows,
+            [
+                vec![Some(id.to_string()), Some("one".to_owned())],
+                vec![Some((node + 1).to_string())],
+            ]
+        );
+
+        let mut wire = Vec::new();
+        for key in [id + 1, id, id + 2] {
+            wire.extend(pg_msg_parse(
+                "",
+                &format!("INSERT INTO piped VALUES ({key}, 'two')"),
+            ));
+            wire.extend(pg_msg_bind("", ""));
+            wire.extend(pg_msg_execute("", 0));
+        }
+        wire.extend(pg_frontend(b'S', &[]));
+        session.send(&wire);
+        let refused = session.read_until_rfq();
+        assert_eq!(refused.order, "12C12EZ", "node {}", node + 1);
+        assert_eq!(refused.first_sqlstate(), Some("23505"));
+
+        let query = session.simple(&format!(
+            "INSERT INTO piped VALUES ({}, 'three'); SELECT 1; INSERT INTO piped VALUES ({id}, 'three'); SELECT 2",
+            id + 3
+        ));
+        assert_eq!(query.order, "CTDCEZ", "node {}", node + 1);
+        assert_eq!(
+            one_value(&mut session, "SELECT count(*) FROM piped"),
+            (node + 1).to_string(),
+            "nothing of a refused transaction is kept"
+        );
+    }
     cluster.shutdown_all();
 }

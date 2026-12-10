@@ -1112,6 +1112,9 @@ enum Run {
     Utility(Rc<Prepared>),
     /// Nothing: it ran, or its transaction failed (`PORTAL_DONE`, `PORTAL_FAILED`).
     Done,
+    /// A change that ran, kept as it was for its transaction's commit to be tried again
+    /// ([`Executor::try_again`]).
+    Ran(Box<Run>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1260,7 +1263,36 @@ impl Portal {
 
     /// Whether it waits to be run, or to go on (`PORTAL_READY`).
     pub(super) fn is_ready(&self) -> bool {
-        !matches!(self.run, Run::Done)
+        !matches!(self.run, Run::Done | Run::Ran(_))
+    }
+
+    /// Whether it runs a statement when it is executed, not when it was bound: no transaction's end.
+    pub(super) fn runs_at_execute(&self) -> bool {
+        match &self.run {
+            Run::Change(..) | Run::ChangeTemplate { .. } | Run::FusedInsert { .. } => true,
+            Run::Utility(prepared) => !prepared.what.is_exit(),
+            Run::Empty
+            | Run::Rows { .. }
+            | Run::Show(_)
+            | Run::Txn(_)
+            | Run::Refused(_)
+            | Run::Done
+            | Run::Ran(_) => false,
+        }
+    }
+
+    /// Makes a change that ran one to run again; whether it was one.
+    pub(super) fn rewind(&mut self) -> bool {
+        match std::mem::replace(&mut self.run, Run::Done) {
+            Run::Ran(run) => {
+                self.run = *run;
+                true
+            }
+            run => {
+                self.run = run;
+                false
+            }
+        }
     }
 
     /// The program kept on the prepared statement it runs, taken out: none where it runs none.
@@ -1275,7 +1307,8 @@ impl Portal {
             | Run::FusedInsert { .. }
             | Run::Txn(_)
             | Run::Refused(_)
-            | Run::Done => None,
+            | Run::Done
+            | Run::Ran(_) => None,
         }
     }
 
@@ -2683,6 +2716,11 @@ impl Executor {
     }
 
     /// `FetchPreparedStatement` (src/backend/commands/prepare.c), and the unnamed statement.
+    pub(super) fn is_select(&self, name: &str) -> bool {
+        self.fetched(name)
+            .is_ok_and(|prepared| matches!(prepared.what, What::Optimizable(Command::Select)))
+    }
+
     pub(super) fn fetched(&self, name: &str) -> Result<Rc<Prepared>, PgError> {
         let found = if name.is_empty() {
             self.unnamed.as_ref()
@@ -4500,6 +4538,8 @@ impl Executor {
                 if let Err(Stop::Wait { running: None, .. }) = &ran {
                     // Undone: to be run again, whole, once the wait has ended.
                     portal.run = Run::Change(command, lowered, prepared);
+                } else if ran.is_ok() && self.may_try_again() {
+                    portal.run = Run::Ran(Box::new(Run::Change(command, lowered, prepared)));
                 }
                 ran
             }
@@ -4521,6 +4561,13 @@ impl Executor {
                         values,
                         prepared,
                     };
+                } else if ran.is_ok() && self.may_try_again() {
+                    portal.run = Run::Ran(Box::new(Run::ChangeTemplate {
+                        command,
+                        source,
+                        values,
+                        prepared,
+                    }));
                 }
                 ran
             }
@@ -4540,11 +4587,13 @@ impl Executor {
                 Some(id) => self.statement(&prepared.sql, &prepared.tree, id, out),
                 None => Ok(()),
             },
-            Run::Empty | Run::Rows { .. } | Run::Show(_) | Run::Done => Err(PgError::error(
-                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                format!("portal \"{name}\" cannot be run"),
-            )
-            .into()),
+            Run::Empty | Run::Rows { .. } | Run::Show(_) | Run::Done | Run::Ran(_) => {
+                Err(PgError::error(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("portal \"{name}\" cannot be run"),
+                )
+                .into())
+            }
         }
     }
 
