@@ -5664,6 +5664,92 @@ impl Connection {
         crate::storage::bulk_insert::program_builds(self.skipping_id())
     }
 
+    /// Cumulative fresh trees atomically published via `FreshTreeBuilder` on main versioned storage.
+    pub fn total_fresh_tree_publishes(&self) -> u64 {
+        self.main_versioned().map_or(0, |s| {
+            s.pinned_generation().db.v.total_fresh_tree_publishes()
+        })
+    }
+
+    /// Attempts to open a streaming bottom-up [`crate::vdbe::execute::FreshCopySession`] targeting
+    /// an empty versioned rowid table with no secondary indexes, FKs, or CHECK constraints (`L4`).
+    /// Returns `Ok(None)` when the table is non-empty, ineligible, or non-versioned so callers
+    /// fall back cleanly to wave-buffered [`Connection::bulk_insert_rows`].
+    pub fn try_begin_fresh_copy(
+        self: &Arc<Connection>,
+        table: &str,
+        columns: Option<&[&str]>,
+    ) -> Result<Option<crate::storage::versioned::version::FreshCopySession>> {
+        use crate::storage::bulk_insert::{BulkEligibility, BulkRowidInput, FreshCopySession};
+        use crate::storage::versioned::{page::PAGE_SIZE, switch::Reading};
+
+        let Some(switch) = self.main_versioned() else {
+            return Ok(None);
+        };
+        if switch.is_speculative() {
+            return Ok(None);
+        }
+        let col_slice: &[&str] = columns.unwrap_or(&[]);
+        let target = self.resolve_bulk_insert_target(table, col_slice)?;
+        if target.database_id != crate::MAIN_DB_ID {
+            return Ok(None);
+        }
+        let BulkEligibility::Eligible(plan) =
+            self.analyze_bulk_insert_eligibility(&target, col_slice)?
+        else {
+            return Ok(None);
+        };
+        if !plan.indices.is_empty()
+            || !plan.child_fks.is_empty()
+            || !plan.checks.is_empty()
+            || !matches!(plan.rowid_input, BulkRowidInput::Auto)
+        {
+            return Ok(None);
+        }
+        let root_page = plan.table.root_page;
+        let Ok(tree) = u64::try_from(root_page) else {
+            return Ok(None);
+        };
+
+        let gen = switch.pinned_generation();
+        let db = &gen.db;
+        if self.get_auto_commit() {
+            return Ok(None);
+        }
+        if switch.txn_id().is_none() {
+            switch.pager_read_begins();
+        }
+        let is_empty = match switch.reading(false)? {
+            Reading::Txn(shared_txn) => {
+                let guard = shared_txn.lock();
+                guard
+                    .as_ref()
+                    .is_some_and(|txn| db.v.is_empty_for_fresh_build(txn, tree))
+            }
+            Reading::Own(own) => {
+                switch.close_reading(own)?;
+                false
+            }
+        };
+        if !is_empty {
+            return Ok(None);
+        }
+
+        // Derive the packed-buffer ceiling from the database buffer pool's byte capacity (no picked
+        // constant): keep at most 1/4 of pool bytes before spilling to live leaf batches.
+        let pool_bytes = db.v.pool.capacity().saturating_mul(PAGE_SIZE);
+        let max_packed_bytes = (pool_bytes / 4).max(PAGE_SIZE.saturating_mul(4));
+        Ok(Some(FreshCopySession::new(
+            Arc::clone(self),
+            plan.table.name.clone(),
+            root_page,
+            tree,
+            plan.columns,
+            plan.input_width,
+            max_packed_bytes,
+        )))
+    }
+
     /// Runs `batch`. A program the run found compiled against a stale schema (it refreshed the
     /// connection's from the database's before taking the rows) is compiled once more from the
     /// refreshed schema; a batch that finds the schema changed again is refused.

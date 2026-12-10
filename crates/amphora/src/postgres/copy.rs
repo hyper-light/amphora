@@ -7,18 +7,25 @@ use std::borrow::Cow;
 use std::num::NonZero;
 use std::sync::Arc;
 
+use amphora_engine::Numeric as EngineNumeric;
 use amphora_engine::dialect::postgres::to_engine;
 use amphora_engine::schema::allow_user_dml;
 use amphora_engine::storage::machine_profile::MachineProfile;
 use amphora_engine::storage::sqlite3_ondisk::varint_len;
 use amphora_engine::storage::versioned::page::PAGE_SIZE;
-use amphora_engine::types::{AsValueRef, Record, SerialType};
+use amphora_engine::storage::versioned::version::FreshCopySession;
+use amphora_engine::types::{
+    AsValueRef, Record, SerialType, TextRef as EngineTextRef, TextSubtype as EngineTextSubtype,
+    ValueRef as EngineValueRef,
+};
 use amphora_engine::{
     BulkInsertOpts, Connection, FkCheckMode, LimboError, Statement, Value as EngineValue,
 };
 use amphora_engine_parser::ast::{self, Expr, Literal, UnaryOperator};
 use amphora_pg_analysis::Value;
-use amphora_pg_analysis::copy::{CopyFormat, CopyIn as Spec, Event, Reader, Refused, copy_in};
+use amphora_pg_analysis::copy::{
+    CopyFormat, CopyIn as Spec, Event, HeaderMode, Reader, Refused, copy_in,
+};
 use amphora_pg_catalog::data::type_oid;
 use amphora_pg_parser::tree::{NodeId, Tree};
 
@@ -260,6 +267,17 @@ pub(super) struct CopyIn {
     releases_before_make_record: bool,
     single_layout: SingleRowLayout,
     rows: Vec<BufferedRow>,
+    /// Active bottom-up fresh-tree COPY session for empty tables with no secondary indexes, FKs,
+    /// or CHECK constraints (`L4`); declared before `wave_held` so Drop frees its packed buffer
+    /// before refunding `Memory::Budget`.
+    fresh_copy: Option<FreshCopySession>,
+    /// True when `spec` uses plain `FORMAT text` without header and only fast-parseable scalar
+    /// column types, allowing zero-allocation line decoding directly from CopyData frames.
+    fresh_text_fast: bool,
+    /// Lines consumed directly by the fast text path outside `reader`.
+    fast_text_lines: u64,
+    /// True once a `\.` end-of-data line was consumed by the fast text path.
+    fast_text_eof: bool,
     /// Schema-derived transient staging layout for `Connection::bulk_insert_rows`, or `None` when
     /// this COPY streams row-by-row through `copy.insert`.
     bulk_layout: Option<BulkStagingLayout>,
@@ -689,6 +707,220 @@ fn extract_single_row_layout(conn: &Arc<Connection>, spec: &Spec) -> SingleRowLa
     }
 }
 
+/// Returns `true` when `spec` is eligible for zero-allocation direct text line decoding.
+fn supports_fast_text_parse(spec: &Spec) -> bool {
+    if !matches!(
+        spec.format,
+        CopyFormat::Text {
+            header: HeaderMode::None,
+            ..
+        }
+    ) || spec.fields.is_empty()
+    {
+        return false;
+    }
+    spec.fields.iter().all(|&col_idx| {
+        spec.columns.get(col_idx).is_some_and(|col| {
+            matches!(
+                col.type_oid,
+                type_oid::INT2
+                    | type_oid::INT4
+                    | type_oid::INT8
+                    | type_oid::TEXT
+                    | type_oid::VARCHAR
+                    | type_oid::BPCHAR
+            )
+        })
+    })
+}
+
+/// Parses an unpadded ASCII signed base-10 integer into `i64` without UTF-8 or locale overhead.
+#[inline]
+fn parse_ascii_i64(bytes: &[u8]) -> Option<i64> {
+    let (&first, rest) = bytes.split_first()?;
+    let (negative, digits) = if first == b'-' {
+        if rest.is_empty() {
+            return None;
+        }
+        (true, rest)
+    } else if first == b'+' {
+        if rest.is_empty() {
+            return None;
+        }
+        (false, rest)
+    } else {
+        (false, bytes)
+    };
+    let mut acc = 0i64;
+    if negative {
+        for &b in digits {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            let d = i64::from(b.checked_sub(b'0')?);
+            acc = acc.checked_mul(10)?.checked_sub(d)?;
+        }
+    } else {
+        for &b in digits {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            let d = i64::from(b.checked_sub(b'0')?);
+            acc = acc.checked_mul(10)?.checked_add(d)?;
+        }
+    }
+    Some(acc)
+}
+
+/// Attempts zero-allocation parsing of one unescaped `FORMAT text` line into `out`.
+/// Returns `false` on any escape, carriage return, NULL on NOT NULL, field count mismatch, parse
+/// error, or length overflow so callers fall back identically to `spec.row(...)`.
+fn try_parse_fast_text_line<'a>(
+    spec: &Spec,
+    line: &'a [u8],
+    delimiter: u8,
+    null_bytes: &[u8],
+    out: &mut Vec<EngineValueRef<'a>>,
+) -> bool {
+    if line.iter().any(|&b| b == b'\\' || b == b'\r' || b == 0) {
+        return false;
+    }
+    out.clear();
+    let expected = spec.fields.len();
+    let mut start = 0usize;
+    let mut field_idx = 0usize;
+    let len = line.len();
+    loop {
+        let Some(&col_idx) = spec.fields.get(field_idx) else {
+            return false;
+        };
+        let Some(col) = spec.columns.get(col_idx) else {
+            return false;
+        };
+        let tail = match line.get(start..) {
+            Some(t) => t,
+            None => return false,
+        };
+        let (field, next_start) = match tail.iter().position(|&b| b == delimiter) {
+            Some(rel) => {
+                let end = match start.checked_add(rel) {
+                    Some(e) => e,
+                    None => return false,
+                };
+                let next = match end.checked_add(1) {
+                    Some(n) => n,
+                    None => return false,
+                };
+                match line.get(start..end) {
+                    Some(f) => (f, Some(next)),
+                    None => return false,
+                }
+            }
+            None => (tail, None),
+        };
+        if field == null_bytes {
+            if col.not_null {
+                return false;
+            }
+            out.push(EngineValueRef::Null);
+        } else {
+            let val = match col.type_oid {
+                type_oid::INT2 => {
+                    let Some(v) = parse_ascii_i64(field) else {
+                        return false;
+                    };
+                    if i16::try_from(v).is_err() {
+                        return false;
+                    }
+                    EngineValueRef::Numeric(EngineNumeric::Integer(v))
+                }
+                type_oid::INT4 => {
+                    let Some(v) = parse_ascii_i64(field) else {
+                        return false;
+                    };
+                    if i32::try_from(v).is_err() {
+                        return false;
+                    }
+                    EngineValueRef::Numeric(EngineNumeric::Integer(v))
+                }
+                type_oid::INT8 => {
+                    let Some(v) = parse_ascii_i64(field) else {
+                        return false;
+                    };
+                    EngineValueRef::Numeric(EngineNumeric::Integer(v))
+                }
+                type_oid::BPCHAR => {
+                    let trimmed = {
+                        let mut end = field.len();
+                        while end > 0 {
+                            let prev = end.saturating_sub(1);
+                            if field.get(prev) == Some(&b' ') {
+                                end = prev;
+                            } else {
+                                break;
+                            }
+                        }
+                        match field.get(..end) {
+                            Some(t) => t,
+                            None => return false,
+                        }
+                    };
+                    let Ok(s) = std::str::from_utf8(trimmed) else {
+                        return false;
+                    };
+                    if let Some(max_chars) = col.typmod.checked_sub(4).filter(|&n| n > 0) {
+                        let Ok(limit) = usize::try_from(max_chars) else {
+                            return false;
+                        };
+                        let chars = if trimmed.is_ascii() {
+                            trimmed.len()
+                        } else {
+                            s.chars().count()
+                        };
+                        if chars > limit {
+                            return false;
+                        }
+                    }
+                    EngineValueRef::Text(EngineTextRef::new(s, EngineTextSubtype::Text))
+                }
+                type_oid::TEXT | type_oid::VARCHAR => {
+                    let Ok(s) = std::str::from_utf8(field) else {
+                        return false;
+                    };
+                    if col.type_oid == type_oid::VARCHAR
+                        && let Some(max_chars) = col.typmod.checked_sub(4).filter(|&n| n > 0)
+                    {
+                        let Ok(limit) = usize::try_from(max_chars) else {
+                            return false;
+                        };
+                        let chars = if field.is_ascii() {
+                            field.len()
+                        } else {
+                            s.chars().count()
+                        };
+                        if chars > limit {
+                            return false;
+                        }
+                    }
+                    EngineValueRef::Text(EngineTextRef::new(s, EngineTextSubtype::Text))
+                }
+                _ => return false,
+            };
+            out.push(val);
+        }
+        field_idx = match field_idx.checked_add(1) {
+            Some(n) => n,
+            None => return false,
+        };
+        match next_start {
+            Some(next) if next <= len => start = next,
+            None => break,
+            _ => return false,
+        }
+    }
+    field_idx == expected
+}
+
 /// Returns the byte offset immediately after the first line ending (`\r\n`, `\n`, or `\r`) in
 /// `bytes`, keeping CRLF pairs intact.
 fn first_eol_end(bytes: &[u8]) -> Option<usize> {
@@ -1069,6 +1301,49 @@ impl Executor {
                 ));
             }
         }
+        let mut fresh_copy = None;
+        let mut wave_fixed_bytes = 0usize;
+        let mut wave_charged = 0usize;
+        let mut wave_held = Vec::new();
+        if let Some(layout) = bulk_layout
+            && let Some(fixed) = layout.fixed_wave_bytes()
+        {
+            match self.charge(fixed) {
+                Ok(charge) => {
+                    let col_names: Result<Vec<&str>, PgError> = spec
+                        .fields
+                        .iter()
+                        .map(|&col_idx| {
+                            spec.columns
+                                .get(col_idx)
+                                .map(|col| col.name.as_str())
+                                .ok_or_else(|| {
+                                    PgError::error(
+                                        SqlState::INTERNAL_ERROR,
+                                        "a column of the copied table is missing",
+                                    )
+                                })
+                        })
+                        .collect();
+                    let col_names = col_names?;
+                    let conn = Arc::clone(&insert.get_program().connection);
+                    let maybe_fresh = conn
+                        .try_begin_fresh_copy(&spec.relname, Some(&col_names))
+                        .map_err(engine)?;
+                    if let Some(session) = maybe_fresh {
+                        if let Some(charge) = charge {
+                            wave_held.push(charge);
+                        }
+                        wave_fixed_bytes = fixed;
+                        wave_charged = fixed;
+                        fresh_copy = Some(session);
+                    }
+                }
+                Err(err) if err.code == SqlState::OUT_OF_MEMORY => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let fresh_text_fast = supports_fast_text_parse(spec);
         let reader = spec.reader();
         Ok(Box::new(CopyIn {
             spec: spec.clone(),
@@ -1079,13 +1354,17 @@ impl Executor {
             releases_before_make_record,
             single_layout,
             rows: Vec::new(),
+            fresh_copy,
+            fresh_text_fast,
+            fast_text_lines: 0,
+            fast_text_eof: false,
             bulk_layout,
             wave_cap: wave_cap(),
-            wave_fixed_bytes: 0,
+            wave_fixed_bytes,
             wave_var_bytes: 0,
             wave_peak_scratch: 0,
-            wave_charged: 0,
-            wave_held: Vec::new(),
+            wave_charged,
+            wave_held,
             input_charged: 0,
             input_held: Vec::new(),
             copied: 0,
@@ -1115,7 +1394,14 @@ impl Executor {
                 SqlState::new("57014"),
                 format!("COPY from stdin failed: {reason}"),
             )
-            .with_context(copy.spec.at_line(copy.reader.number().saturating_add(1)))),
+            .with_context(
+                copy.spec.at_line(
+                    copy.reader
+                        .number()
+                        .saturating_add(copy.fast_text_lines)
+                        .saturating_add(1),
+                ),
+            )),
             Copy::Done => self.copy_done(&mut copy, out),
         };
         match (ended, then) {
@@ -1194,8 +1480,10 @@ impl Executor {
                 Err(err) => return Err(err),
             }
         }
-        if !copy.rows.is_empty() || copy.wave_charged > 0 {
+        if !copy.rows.is_empty() || (copy.fresh_copy.is_none() && copy.wave_charged > 0) {
             self.flush_wave(copy)?;
+        } else if copy.fresh_copy.is_some() {
+            self.flush_fresh_copy_live(copy)?;
         }
         if let Some(charge) = self.charge(deficit)? {
             copy.input_held.push(charge);
@@ -1207,13 +1495,134 @@ impl Executor {
         Ok(())
     }
 
-    /// Releases input charges once the streaming reader has drained every buffered byte.
+    /// Compacts drained input buffers while keeping small (`<= wave_cap`) input leases warm across
+    /// one-row `CopyData` messages so `COPY` avoids per-message `Budget::room()` syscalls.
     fn release_drained_input(copy: &mut CopyIn) {
+        copy.reader.compact_if_empty();
+        if copy.reader.buffered_bytes() == 0 && copy.input_charged > copy.wave_cap {
+            copy.input_held.clear();
+            copy.input_charged = 0;
+        }
+    }
+
+    /// Releases all input budget charges whenever the streaming reader holds zero buffered bytes.
+    fn release_input_charges(copy: &mut CopyIn) {
         copy.reader.compact_if_empty();
         if copy.reader.buffered_bytes() == 0 {
             copy.input_held.clear();
             copy.input_charged = 0;
         }
+    }
+
+    /// Flushes a `FreshCopySession`'s packed run to live leaf batches under memory pressure and
+    /// refunds its variable budget charges while keeping `wave_fixed_bytes` intact.
+    fn flush_fresh_copy_live(&mut self, copy: &mut CopyIn) -> Result<(), PgError> {
+        let Some(fresh) = copy.fresh_copy.as_mut() else {
+            return Ok(());
+        };
+        if fresh.buffered_rows() == 0 {
+            return Ok(());
+        }
+        let _ = fresh.flush_live_wave().map_err(engine)?;
+        let fixed = copy.wave_fixed_bytes;
+        Self::release_wave_charges(copy);
+        if fixed > 0
+            && let Ok(charge) = self.charge(fixed)
+        {
+            if let Some(charge) = charge {
+                copy.wave_held.push(charge);
+            }
+            copy.wave_fixed_bytes = fixed;
+            copy.wave_charged = fixed;
+        }
+        Ok(())
+    }
+
+    /// Pushes one borrowed row into `copy.fresh_copy`, charging packed buffer capacity growth
+    /// geometrically against `Memory::Budget` and spilling to live leaf batches if tight.
+    fn push_fresh_row_refs(
+        &mut self,
+        copy: &mut CopyIn,
+        number: u64,
+        refs: &[EngineValueRef<'_>],
+    ) -> Result<(), PgError> {
+        let (packed_cap, should_spill) = {
+            let Some(fresh) = copy.fresh_copy.as_mut() else {
+                return Err(PgError::error(
+                    SqlState::INTERNAL_ERROR,
+                    "fresh COPY session missing",
+                ));
+            };
+            match fresh.push_borrowed_refs(refs) {
+                Ok(cap) => (cap, fresh.should_spill()),
+                Err(error) => {
+                    copy.fresh_copy = None;
+                    return Err(copy_engine_error(&copy.spec.relname, error)
+                        .with_context(copy.spec.at_line(number)));
+                }
+            }
+        };
+        copy.copied = copy
+            .copied
+            .checked_add(1)
+            .ok_or_else(|| PgError::error(SqlState::INTERNAL_ERROR, "COPY row count overflow"))?;
+        let needed = copy
+            .wave_fixed_bytes
+            .checked_add(packed_cap)
+            .ok_or_else(Self::oom_overflow)?;
+        if needed > copy.wave_charged {
+            let deficit = needed
+                .checked_sub(copy.wave_charged)
+                .ok_or_else(Self::oom_overflow)?;
+            let var_charged = copy.wave_charged.saturating_sub(copy.wave_fixed_bytes);
+            let grant = deficit.max(var_charged);
+            let charged = match self.charge(grant) {
+                Ok(c) => Ok((grant, c)),
+                Err(err) if err.code == SqlState::OUT_OF_MEMORY => {
+                    Self::release_input_charges(copy);
+                    if grant > deficit {
+                        self.charge(deficit).map(|c| (deficit, c))
+                    } else {
+                        self.charge(grant).map(|c| (grant, c))
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            match charged {
+                Ok((actual, charge)) => {
+                    if let Some(charge) = charge {
+                        copy.wave_held.push(charge);
+                    }
+                    copy.wave_charged = copy
+                        .wave_charged
+                        .checked_add(actual)
+                        .ok_or_else(Self::oom_overflow)?;
+                }
+                Err(err) if err.code == SqlState::OUT_OF_MEMORY => {
+                    self.flush_fresh_copy_live(copy)?;
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if should_spill {
+            self.flush_fresh_copy_live(copy)?;
+        }
+        Ok(())
+    }
+
+    /// Pushes one owned row into `copy.fresh_copy` (CSV, BINARY, or escaped/split TEXT rows).
+    fn push_fresh_row_owned(
+        &mut self,
+        copy: &mut CopyIn,
+        number: u64,
+        values: &[EngineValue],
+    ) -> Result<(), PgError> {
+        let mut refs: Vec<EngineValueRef<'_>> = Vec::with_capacity(values.len());
+        for v in values {
+            refs.push(v.as_value_ref());
+        }
+        self.push_fresh_row_refs(copy, number, &refs)
     }
 
     /// Releases held wave budget charges once row/statement buffers have been dropped.
@@ -1362,6 +1771,22 @@ impl Executor {
                 Ok(())
             }
             Err(err) if err.code == SqlState::OUT_OF_MEMORY => {
+                // Retry once after releasing any warm drained input lease before falling back.
+                if copy.reader.buffered_bytes() == 0 && copy.input_charged > 0 {
+                    Self::release_input_charges(copy);
+                    if let Ok(charge) = self.charge(fresh_total) {
+                        Self::reserve_rows_slots(&mut copy.rows, 1)?;
+                        if let Some(charge) = charge {
+                            copy.wave_held.push(charge);
+                        }
+                        copy.wave_charged = fresh_total;
+                        copy.wave_fixed_bytes = fresh_fixed;
+                        copy.wave_var_bytes = fresh_var;
+                        copy.wave_peak_scratch = fresh_peak_scratch;
+                        copy.rows.push(row);
+                        return Ok(());
+                    }
+                }
                 // Bulk staging exceeded the remaining budget: stream this row directly through the
                 // single-row path under its exact single-row peak footprint.
                 self.insert_single_row(copy, row.number, row.values)
@@ -1405,7 +1830,8 @@ impl Executor {
                         .checked_add(grant)
                         .ok_or_else(Self::oom_overflow)?;
                 }
-                Err(err) if err.code == SqlState::OUT_OF_MEMORY && grant > deficit => {
+                Err(err) if err.code == SqlState::OUT_OF_MEMORY => {
+                    Self::release_input_charges(copy);
                     if let Some(charge) = self.charge(deficit)? {
                         copy.wave_held.push(charge);
                     }
@@ -1434,7 +1860,81 @@ impl Executor {
     /// flushed when full ([`Self::reserve_wave`], [`Self::reserve_input`]), before a refused row's
     /// error ([`Self::copy_drain`]), and at CopyDone; a CopyFail drops it unflushed.
     fn copy_data(&mut self, copy: &mut CopyIn, data: &[u8]) -> Result<(), PgError> {
+        if copy.fast_text_eof {
+            return Ok(());
+        }
         let mut remaining = data;
+        if copy.fresh_copy.is_some()
+            && copy.fresh_text_fast
+            && copy.reader.buffered_bytes() == 0
+            && let CopyFormat::Text {
+                delimiter,
+                ref null,
+                header: HeaderMode::None,
+            } = copy.spec.format
+        {
+            let null_bytes = null.as_bytes().to_vec();
+            let mut field_refs: Vec<EngineValueRef<'_>> =
+                Vec::with_capacity(copy.spec.fields.len());
+            while let Some(nl_pos) = remaining.iter().position(|&b| b == b'\n') {
+                let Some(line) = remaining.get(..nl_pos) else {
+                    break;
+                };
+                if line.contains(&b'\r') {
+                    break;
+                }
+                let next_start = match nl_pos.checked_add(1) {
+                    Some(n) => n,
+                    None => break,
+                };
+                let rest = match remaining.get(next_start..) {
+                    Some(r) => r,
+                    None => break,
+                };
+                if line == b"\\." {
+                    copy.fast_text_eof = true;
+                    return Ok(());
+                }
+                let line_number = copy
+                    .fast_text_lines
+                    .saturating_add(copy.reader.number())
+                    .saturating_add(1);
+                if try_parse_fast_text_line(
+                    &copy.spec,
+                    line,
+                    delimiter,
+                    &null_bytes,
+                    &mut field_refs,
+                ) {
+                    copy.fast_text_lines = copy.fast_text_lines.saturating_add(1);
+                    self.push_fresh_row_refs(copy, line_number, &field_refs)?;
+                    remaining = rest;
+                } else {
+                    let parsed = {
+                        let session = self.analysis(Some(self.began));
+                        copy.spec.row(line_number, line, &session)
+                    };
+                    match parsed {
+                        Ok(values) => {
+                            copy.fast_text_lines = copy.fast_text_lines.saturating_add(1);
+                            let converted = convert_row(&copy.spec, values).map_err(|error| {
+                                copy.fresh_copy = None;
+                                error.with_context(copy.spec.at_line(line_number))
+                            })?;
+                            self.push_fresh_row_owned(copy, line_number, &converted)?;
+                            remaining = rest;
+                        }
+                        Err(Refused { error, context }) => {
+                            copy.fresh_copy = None;
+                            return Err(refusal(error, "").with_context(context));
+                        }
+                    }
+                }
+            }
+            if remaining.is_empty() {
+                return Ok(());
+            }
+        }
         let line_oriented = matches!(
             copy.spec.format,
             CopyFormat::Text { .. } | CopyFormat::Csv { .. }
@@ -1467,9 +1967,9 @@ impl Executor {
             Self::release_drained_input(copy);
             remaining = rest;
         }
-        // Only a wave of buffered rows outlives its message: a row streamed alone was inserted
-        // and its bindings cleared ([`Self::copy_insert`]), so its charge goes back now.
-        if copy.rows.is_empty() && copy.wave_charged > 0 {
+        // Only a wave of buffered rows or an active fresh-tree session outlives its message: a row
+        // streamed alone was inserted and its bindings cleared, so its charge goes back now.
+        if copy.rows.is_empty() && copy.fresh_copy.is_none() && copy.wave_charged > 0 {
             Self::release_wave_charges(copy);
         }
         Ok(())
@@ -1486,34 +1986,49 @@ impl Executor {
                 Ok(Event::More) => return Ok(()),
                 Ok(Event::End) => {
                     Self::release_drained_input(copy);
+                    if copy.fresh_copy.is_some() {
+                        return Ok(());
+                    }
                     return self.flush_wave(copy);
                 }
                 Ok(Event::Row { number, values, .. }) => {
                     // Release/compact the reader's input buffer immediately whenever this row
                     // drained all buffered bytes so input capacity never overlaps row execution.
                     Self::release_drained_input(copy);
+                    let true_number = number.saturating_add(copy.fast_text_lines);
                     let converted = match convert_row(&copy.spec, values) {
                         Ok(converted) => converted,
                         Err(error) => {
+                            copy.fresh_copy = None;
                             if !copy.rows.is_empty() || copy.wave_charged > 0 {
                                 self.flush_wave(copy)?;
                             }
-                            return Err(error.with_context(copy.spec.at_line(number)));
+                            return Err(error.with_context(copy.spec.at_line(true_number)));
                         }
                     };
-                    if copy.bulk_layout.is_none() {
-                        self.insert_single_row(copy, number, converted)?;
+                    if copy.fresh_copy.is_some() {
+                        self.push_fresh_row_owned(copy, true_number, &converted)?;
+                    } else if copy.bulk_layout.is_none() {
+                        self.insert_single_row(copy, true_number, converted)?;
                     } else {
                         self.reserve_wave(
                             copy,
                             BufferedRow {
-                                number,
+                                number: true_number,
                                 values: converted,
                             },
                         )?;
                     }
                 }
-                Err(Refused { error, context }) => {
+                Err(Refused { error, mut context }) => {
+                    if copy.fast_text_lines > 0 {
+                        let reader_num = copy.reader.number();
+                        let adjusted = reader_num.saturating_add(copy.fast_text_lines);
+                        let old_tag = format!("line {reader_num}");
+                        let new_tag = format!("line {adjusted}");
+                        context = context.replacen(&old_tag, &new_tag, 1);
+                    }
+                    copy.fresh_copy = None;
                     if !copy.rows.is_empty() || copy.wave_charged > 0 {
                         self.flush_wave(copy)?;
                     }
@@ -1528,6 +2043,7 @@ impl Executor {
     /// exact PG 19 `CONTEXT: COPY <table>, line <N>` attribution) and releases `Memory::Budget`
     /// charges strictly after dropping the row buffers (`free-before-refund`).
     fn flush_wave(&mut self, copy: &mut CopyIn) -> Result<(), PgError> {
+        Self::release_input_charges(copy);
         if copy.rows.is_empty() {
             copy.insert.clear_bindings();
             Self::release_wave_charges(copy);
@@ -1683,11 +2199,22 @@ impl Executor {
         }
     }
 
-    /// CopyDone: drains remaining rows, flushes the final wave, commits own transaction, and emits `COPY <N>`.
+    /// CopyDone: drains remaining rows, flushes the final wave or publishes the fresh tree,
+    /// commits own transaction, and emits `COPY <N>`.
     fn copy_done(&mut self, copy: &mut CopyIn, out: &mut Vec<u8>) -> Result<(), PgError> {
-        self.copy_drain(copy, true)?;
-        Self::release_drained_input(copy);
-        self.flush_wave(copy)?;
+        if !copy.fast_text_eof {
+            self.copy_drain(copy, true)?;
+        }
+        Self::release_input_charges(copy);
+        if let Some(fresh) = copy.fresh_copy.take() {
+            let res = fresh
+                .finish()
+                .map_err(|err| copy_engine_error(&copy.spec.relname, err));
+            Self::release_wave_charges(copy);
+            let _ = res?;
+        } else {
+            self.flush_wave(copy)?;
+        }
         if copy.own {
             self.conn_commit()?;
         }

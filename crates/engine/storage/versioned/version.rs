@@ -42,6 +42,8 @@
 //! readers, writers, rollbacks, cleanups, collections and validations never wait on each other in
 //! a cycle.
 
+pub use crate::storage::bulk_insert::FreshCopySession;
+
 use super::blink::{
     Cell, Change, Descender, FreshMemoryMeter, FreshPageAllocator, FreshTreeBuilder,
     FreshTreeBuilt, InlineStampHint, LeafBatchOutcome, Tree, TreeStructureStats,
@@ -2095,6 +2097,23 @@ impl VFreshTreeSession<'_> {
         };
         let page_count =
             u64::try_from(built.allocated_pages.len()).map_err(|_| LimboError::IntegerOverflow)?;
+        let shadow_vt = match self.v.with_tree_for_txn(self.tree, txn.id, |old| {
+            Ok(Arc::new(old.new_from_existing(built.root_page)))
+        }) {
+            Ok(vt) => vt,
+            Err(err) => {
+                self.v.page_free_list().push_pages(&built.allocated_pages);
+                if built.allocated_cap_charged > 0 {
+                    self.v
+                        .clock
+                        .budget
+                        .credit_budget()
+                        .give(built.allocated_cap_charged);
+                }
+                self.release_on_failure();
+                return Err(err);
+            }
+        };
         let summary = FreshTreeSummary {
             tree: self.tree,
             root_page: built.root_page,
@@ -2102,7 +2121,17 @@ impl VFreshTreeSession<'_> {
             key_count: built.key_count,
             page_count,
         };
-        txn.push_staged_fresh(self.tree, built, overflow_chunks, self.v.page_free_list());
+        self.v
+            .provisional
+            .insert_staged_fresh(self.tree, txn.id, shadow_vt);
+        self.v.catalog_epoch.fetch_add(1, Ordering::AcqRel);
+        txn.push_staged_fresh(
+            self.tree,
+            built,
+            overflow_chunks,
+            self.v.page_free_list(),
+            &self.v.provisional,
+        );
         self.disarmed = true;
         Ok(summary)
     }
@@ -2943,6 +2972,10 @@ pub struct Txn {
     /// Shared page recycler attached only when staging a fresh tree build (zero `Arc` churn on
     /// regular transactions).
     page_free_list: Option<Arc<PageFreeList>>,
+    /// Weak handle to `Versioned::provisional` attached only when staging a fresh tree build so
+    /// rollback/abort/drop removes transaction-private shadow roots and releases provisional
+    /// `fresh_builder` locks.
+    provisional_staged: Option<Weak<ProvisionalTrees>>,
 }
 
 /// Cold DDL and header-delta buffers boxed lazily behind [`Txn::cold_ddl`].
@@ -2973,6 +3006,11 @@ pub(super) struct ProvisionalTrees {
     /// commit and discarded cleanly on abort.
     reordered: RwLock<FxHashMap<u64, (u64, Arc<VTree>)>>,
     has_reordered: AtomicBool,
+    /// Transaction-private shadow [`VTree`]s pointing to uncommitted [`StagedFreshTree`] roots so
+    /// same-transaction reads (`snap.own == Some(owner)`) see freshly built rows before commit
+    /// while concurrent snapshots remain isolated (`I1`).
+    staged_fresh: RwLock<FxHashMap<u64, (u64, Arc<VTree>)>>,
+    has_staged_fresh: AtomicBool,
     /// Provisional trees discarded from `Txn::drop` (without `&Pool`), drained to reclaim their
     /// pool pages on the next DDL, collect, or checkpoint pass.
     orphaned: Mutex<Vec<Arc<VTree>>>,
@@ -2986,8 +3024,51 @@ impl ProvisionalTrees {
             has_any: AtomicBool::new(false),
             reordered: RwLock::new(FxHashMap::default()),
             has_reordered: AtomicBool::new(false),
+            staged_fresh: RwLock::new(FxHashMap::default()),
+            has_staged_fresh: AtomicBool::new(false),
             orphaned: Mutex::new(Vec::new()),
             has_orphaned: AtomicBool::new(false),
+        }
+    }
+
+    fn insert_staged_fresh(&self, tree: u64, owner: u64, vt: Arc<VTree>) {
+        let mut map = self.staged_fresh.write();
+        map.insert(tree, (owner, vt));
+        self.has_staged_fresh.store(true, Ordering::Release);
+    }
+
+    fn remove_staged_fresh(&self, owner: u64, tree: u64) {
+        if !self.has_staged_fresh.load(Ordering::Acquire) {
+            return;
+        }
+        let mut map = self.staged_fresh.write();
+        if map.get(&tree).is_some_and(|(o, _)| *o == owner) {
+            map.remove(&tree);
+        }
+        self.has_staged_fresh
+            .store(!map.is_empty(), Ordering::Release);
+    }
+
+    #[inline]
+    fn get_staged_fresh(&self, tree: u64, owner: u64) -> Option<Arc<VTree>> {
+        if !self.has_staged_fresh.load(Ordering::Acquire) {
+            return None;
+        }
+        let map = self.staged_fresh.read();
+        map.get(&tree)
+            .filter(|(o, _)| *o == owner)
+            .map(|(_, vt)| Arc::clone(vt))
+    }
+
+    fn release_provisional_fresh_builder(&self, owner: u64, tree: u64) {
+        if !self.has_any.load(Ordering::Acquire) {
+            return;
+        }
+        let map = self.trees.read();
+        if let Some((o, vt)) = map.get(&tree) {
+            if *o == owner {
+                vt.release_fresh_builder(owner);
+            }
         }
     }
 
@@ -4426,7 +4507,7 @@ impl Txn {
     }
 
     #[inline]
-    pub(super) fn has_staged_fresh_trees(&self) -> bool {
+    pub(crate) fn has_staged_fresh_trees(&self) -> bool {
         !self.staged_fresh.is_empty()
     }
 
@@ -4436,7 +4517,7 @@ impl Txn {
     }
 
     #[inline]
-    pub(super) fn has_staged_fresh_overflow(&self) -> bool {
+    pub(crate) fn has_staged_fresh_overflow(&self) -> bool {
         self.staged_fresh
             .iter()
             .any(|s| s.overflow_chunks.as_ref().is_some_and(|c| !c.is_empty()))
@@ -4460,9 +4541,13 @@ impl Txn {
         built: FreshTreeBuilt,
         overflow_chunks: Option<StagedOverflowChunks>,
         free_list: &Arc<PageFreeList>,
+        provisional: &Arc<ProvisionalTrees>,
     ) {
         if self.page_free_list.is_none() {
             self.page_free_list = Some(Arc::clone(free_list));
+        }
+        if self.provisional_staged.is_none() {
+            self.provisional_staged = Some(Arc::downgrade(provisional));
         }
         self.staged_fresh.push(StagedFreshTree {
             tree,
@@ -4479,15 +4564,21 @@ impl Txn {
     }
 
     /// Discards staged fresh trees from `keep..`, releasing their `fresh_builder` owner tokens,
-    /// returning every allocated page to `page_free_list`, and refunding their budget charges.
+    /// removing transaction-private shadow roots, returning every allocated page to
+    /// `page_free_list`, and refunding their budget charges.
     fn discard_staged_fresh_from(&mut self, keep: usize) {
         if self.staged_fresh.len() <= keep {
             return;
         }
         let table = self.rowid_table.as_ref().and_then(Weak::upgrade);
+        let provisional = self.provisional_staged.as_ref().and_then(Weak::upgrade);
         let free_list = self.page_free_list.as_ref();
         let mut refunded = 0u64;
         for staged in self.staged_fresh.drain(keep..) {
+            if let Some(ref prov) = provisional {
+                prov.remove_staged_fresh(self.id, staged.tree);
+                prov.release_provisional_fresh_builder(self.id, staged.tree);
+            }
             if let Some(ref table) = table {
                 if let Some(slot_id) = staged.tree.checked_add(1) {
                     if let Some(entry) = table.get_initialized_unpinned(slot_id) {
@@ -4509,6 +4600,7 @@ impl Txn {
         if self.staged_fresh.is_empty() {
             self.staged_fresh = Vec::new();
             self.page_free_list = None;
+            self.provisional_staged = None;
         }
     }
 
@@ -7156,6 +7248,7 @@ impl Clock {
             escrow_state: None,
             staged_fresh: Vec::new(),
             page_free_list: None,
+            provisional_staged: None,
         })
     }
 
@@ -8856,6 +8949,11 @@ impl VTree {
     #[inline]
     pub(super) fn has_active_fresh_builder(&self) -> bool {
         self.fresh_builder.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_byte_order(&self) -> bool {
+        self.tree.is_byte_order()
     }
 
     fn verify_empty_for_fresh_publish(
@@ -13184,6 +13282,8 @@ pub struct Versioned {
     pending_replace_count: AtomicUsize,
     /// Recycled unreachable pool pages returned by aborted/rolled-back/replaced fresh tree builds.
     page_free_list: Arc<PageFreeList>,
+    /// Cumulative fresh trees published atomically through [`FreshTreeBuilder`] (`L4`/`L5`).
+    fresh_tree_publishes: AtomicU64,
     /// Monotonic count of mutations to `trees`, bumped under `tree_ddl`.
     catalog_epoch: AtomicU64,
     validation: Validation,
@@ -13289,6 +13389,7 @@ impl Versioned {
             pending_replacements: Mutex::new(Vec::new()),
             pending_replace_count: AtomicUsize::new(0),
             page_free_list: Arc::new(PageFreeList::new()),
+            fresh_tree_publishes: AtomicU64::new(0),
             catalog_epoch: AtomicU64::new(0),
             validation: Validation::default(),
             recent: RwLock::new(RecentLog::default()),
@@ -13382,6 +13483,7 @@ impl Versioned {
             pending_replacements: Mutex::new(Vec::new()),
             pending_replace_count: AtomicUsize::new(0),
             page_free_list: Arc::new(PageFreeList::new()),
+            fresh_tree_publishes: AtomicU64::new(0),
             catalog_epoch: AtomicU64::new(0),
             validation: Validation::default(),
             recent: RwLock::new(RecentLog::default()),
@@ -13549,6 +13651,11 @@ impl Versioned {
         snap: &Snapshot,
         f: impl FnOnce(&VTree) -> Result<R>,
     ) -> Result<R> {
+        if let Some(owner) = snap.own {
+            if let Some(vt) = self.provisional.get_staged_fresh(id, owner) {
+                return f(&vt);
+            }
+        }
         let guard = self.clock.op_workers.enter_reclaim_epoch()?;
         let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
         if let Some(entry) = self
@@ -14318,6 +14425,17 @@ impl Versioned {
     /// once the tree is dropped for `snap`.
     pub(crate) fn tree_arc(&self, id: u64, snap: &Snapshot) -> Result<HeldTree> {
         let catalog_epoch = self.catalog_epoch();
+        if let Some(owner) = snap.own {
+            if let Some(vtree) = self.provisional.get_staged_fresh(id, owner) {
+                return Ok(HeldTree {
+                    id,
+                    vtree,
+                    catalog_epoch,
+                    dropped_at: TREE_NOT_DROPPED,
+                    historical: false,
+                });
+            }
+        }
         let guard = self.clock.op_workers.enter_reclaim_epoch()?;
         let slot_id = id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
         if let Some(entry) = self.trees.get(slot_id, &guard) {
@@ -14382,6 +14500,239 @@ impl Versioned {
     #[must_use]
     pub fn total_reused_pages(&self) -> u64 {
         self.page_free_list.reused_total()
+    }
+
+    /// Cumulative fresh trees atomically published via [`FreshTreeBuilder`].
+    #[inline]
+    #[must_use]
+    pub fn total_fresh_tree_publishes(&self) -> u64 {
+        self.fresh_tree_publishes.load(Ordering::Relaxed)
+    }
+
+    /// Read-only eligibility check for [`Self::begin_fresh_tree_build`] without claiming ownership.
+    #[must_use]
+    pub fn is_empty_for_fresh_build(&self, txn: &Txn, id: u64) -> bool {
+        if txn.id == 0 {
+            return false;
+        }
+        self.with_tree_for_txn(id, txn.id, |t| {
+            let pub_at = t.published_at.load(Ordering::Acquire);
+            if t.fresh_builder.load(Ordering::Acquire) != 0
+                || t.replaced_at.load(Ordering::Acquire) != 0
+                || (pub_at != 0 && pub_at > txn.start)
+            {
+                return Ok(false);
+            }
+            Ok(t.verify_empty_for_fresh_publish(&self.pool, false).is_ok())
+        })
+        .unwrap_or(false)
+    }
+
+    /// Materializes staged overflow chunks of uncommitted [`StagedFreshTree`]s into their overflow
+    /// tree so same-transaction reads of large (> inline) rows observe exact bytes before commit.
+    pub(crate) fn materialize_staged_fresh_overflow_for_read(
+        &self,
+        d: &mut Descender,
+        txn: &mut Txn,
+    ) -> Result<()> {
+        if !txn.has_staged_fresh_overflow() {
+            return Ok(());
+        }
+        let count = txn.staged_fresh.len();
+        for idx in 0..count {
+            let Some(chunks) = txn.take_staged_fresh_overflow_at(idx) else {
+                continue;
+            };
+            if chunks.is_empty() {
+                continue;
+            }
+            for op in super::redo::OpIter::new(chunks.as_bytes()) {
+                if let super::redo::OpRef::Put {
+                    tree, key, value, ..
+                } = op?
+                {
+                    self.with_tree(tree, |store| {
+                        let _ = store.put(&self.pool, d, &self.clock, txn, key, value)?;
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Demotes all uncommitted [`StagedFreshTree`]s on `txn` into standard MVCC writes before a
+    /// subsequent write statement or `SAVEPOINT` opens, preserving exact savepoint rollback and
+    /// read-your-own-writes semantics in explicit transactions (`never-trade-functionality`).
+    pub(crate) fn demote_staged_fresh_trees(&self, d: &mut Descender, txn: &mut Txn) -> Result<()> {
+        if txn.staged_fresh.is_empty() {
+            return Ok(());
+        }
+        let staged_list = std::mem::take(&mut txn.staged_fresh);
+        txn.page_free_list = None;
+        txn.provisional_staged = None;
+
+        let mut pending_reclaim: Vec<(Vec<u64>, u64)> = Vec::new();
+        let mut first_err: Option<LimboError> = None;
+        for mut staged in staged_list {
+            self.provisional.remove_staged_fresh(txn.id, staged.tree);
+            self.provisional
+                .release_provisional_fresh_builder(txn.id, staged.tree);
+            let _ = self.with_tree_or_dropped_unpinned(staged.tree, |t| {
+                t.release_fresh_builder(txn.id);
+            });
+            let overflow_chunks = staged.overflow_chunks.take();
+            let alloc_pages = std::mem::take(&mut staged.allocated_pages);
+            let alloc_charged = staged.alloc_cap_charged;
+            if first_err.is_none() {
+                let step_res: Result<()> = (|| {
+                    for &pool_page in &alloc_pages {
+                        let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                        {
+                            let r = self.pool.read(pool_page)?;
+                            if page::kind(&r)? != page::Kind::Leaf {
+                                continue;
+                            }
+                            let count = page::count(&r)?;
+                            rows.try_reserve_exact(count)
+                                .map_err(|_| LimboError::OutOfMemory)?;
+                            for i in 0..count {
+                                rows.push((
+                                    page::key(&r, i)?.to_vec(),
+                                    page::value(&r, i)?.to_vec(),
+                                ));
+                            }
+                        }
+                        if !rows.is_empty() {
+                            self.with_tree_for_txn(staged.tree, txn.id, |vt| {
+                                for (k, v) in &rows {
+                                    let _ = vt.put(&self.pool, d, &self.clock, txn, k, v)?;
+                                }
+                                Ok(())
+                            })?;
+                        }
+                    }
+                    if let Some(chunks) = overflow_chunks {
+                        for op in super::redo::OpIter::new(chunks.as_bytes()) {
+                            if let super::redo::OpRef::Put {
+                                tree, key, value, ..
+                            } = op?
+                            {
+                                self.with_tree(tree, |store| {
+                                    let _ =
+                                        store.put(&self.pool, d, &self.clock, txn, key, value)?;
+                                    Ok(())
+                                })?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = step_res {
+                    first_err = Some(err);
+                }
+            }
+            pending_reclaim.push((alloc_pages, alloc_charged));
+        }
+
+        let mut refunded = 0u64;
+        for (pages, charged) in pending_reclaim {
+            self.page_free_list.push_pages(&pages);
+            refunded = refunded.saturating_add(charged);
+        }
+        if refunded > 0 {
+            self.clock.budget.credit_budget().give(refunded);
+        }
+        self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Zero-copy leftmost-to-rightmost leaf visitor over committed clean leaves of `tree` for
+    /// presorted bottom-up index building (`L5`). Returns `Ok(true)` if every row in `tree` was
+    /// visited cleanly, or `Ok(false)` if any page has uncommitted/newer versions, tombstones,
+    /// overflow chains, or the visitor signaled early stop (`ControlFlow::Break`).
+    pub(crate) fn try_visit_clean_committed_leaves<F, I>(
+        &self,
+        snap: &Snapshot,
+        tree: u64,
+        mut interrupted: I,
+        mut visit: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(&[u8], &[u8]) -> Result<std::ops::ControlFlow<()>>,
+        I: FnMut() -> bool,
+    {
+        self.with_tree_at(tree, snap, |vt| {
+            if vt.needs_graveyard(snap.start) || vt.has_any_heads() || vt.has_active_fresh_builder()
+            {
+                return Ok(false);
+            }
+            let mut page_no = vt.tree.root();
+            for _ in 0..super::blink::MAX_LEVELS {
+                let r = self.pool.read(page_no)?;
+                match page::kind(&r)? {
+                    page::Kind::Leaf => break,
+                    page::Kind::Inner => {
+                        if page::count(&r)? == 0 {
+                            return Ok(false);
+                        }
+                        page_no = page::child(&r, 0)?;
+                    }
+                }
+            }
+            let max_pages = self.pool.capacity().saturating_add(1);
+            let mut visited_pages = 0usize;
+            loop {
+                if interrupted() {
+                    return Err(LimboError::Interrupt);
+                }
+                let r = self.pool.read(page_no)?;
+                if page::kind(&r)? != page::Kind::Leaf {
+                    return Ok(false);
+                }
+                let count = page::count(&r)?;
+                for i in 0..count {
+                    let (flags, inline_writer, val) = page::leaf_cell(&r, i)?;
+                    if flags.removed || flags.versioned {
+                        return Ok(false);
+                    }
+                    if let Some(w) = inline_writer {
+                        if !vt.inline_writer_seen(&self.clock, snap, w)? {
+                            return Ok(false);
+                        }
+                    }
+                    let key = page::key(&r, i)?;
+                    if super::overflow::continues(key, val) {
+                        return Ok(false);
+                    }
+                    if matches!(visit(key, val)?, std::ops::ControlFlow::Break(())) {
+                        return Ok(false);
+                    }
+                }
+                let next = page::right(&r)?;
+                drop(r);
+                match next {
+                    Some(n) => {
+                        visited_pages = visited_pages.saturating_add(1);
+                        if visited_pages > max_pages && max_pages > 0 {
+                            // Pool may evict/reload disk-backed pages beyond RAM capacity; allow
+                            // disk-backed trees up to u64 page count while guarding against cycles.
+                            if n == page_no {
+                                return Err(LimboError::Corrupt(
+                                    "versioned storage: self-referencing leaf right link".into(),
+                                ));
+                            }
+                        }
+                        page_no = n;
+                    }
+                    None => break,
+                }
+            }
+            Ok(true)
+        })
     }
 
     /// Verifies every B-link structural invariant of live tree `id`.
@@ -14511,17 +14862,24 @@ impl Versioned {
             return;
         }
         let mut repls = self.pending_replacements.lock();
-        for (_tree, slot_id, new_vt) in prepared {
+        let mut published_count = 0u64;
+        for (tree, slot_id, new_vt) in prepared {
+            self.provisional.remove_staged_fresh(txn.id, tree);
             if let Some(entry) = self.trees.get_live_unpinned(slot_id) {
                 if let Some(old_vt) = entry.install_replaced(new_vt, ts) {
                     old_vt.release_fresh_builder(txn.id);
                     repls.push((slot_id, ts));
+                    published_count = published_count.saturating_add(1);
                 }
             }
         }
         self.pending_replace_count
             .store(repls.len(), Ordering::Release);
         drop(repls);
+        if published_count > 0 {
+            self.fresh_tree_publishes
+                .fetch_add(published_count, Ordering::Relaxed);
+        }
         self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
 
         let mut refunded = 0u64;
@@ -14531,6 +14889,7 @@ impl Versioned {
         }
         txn.staged_fresh = Vec::new();
         txn.page_free_list = None;
+        txn.provisional_staged = None;
         if refunded > 0 {
             self.clock.budget.credit_budget().give(refunded);
         }
@@ -17164,7 +17523,7 @@ impl Versioned {
     /// reads (`cursor.rs`, T-G8.4.1): without them SQL on this storage was snapshot isolation, and
     /// Elle's histories through SQL showed G2. A span that continues the last one kept (a cursor's
     /// walk from row to row, either way) joins it, so a walk keeps one span.
-    pub(super) fn keep_read(
+    pub(crate) fn keep_read(
         &self,
         txn: &mut Txn,
         tree: u64,

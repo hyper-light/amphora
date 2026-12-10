@@ -1422,6 +1422,56 @@ fn ensure_index_method_context(
     Ok(context)
 }
 
+fn demote_versioned_staged_fresh(conn: &Connection) -> Result<()> {
+    conn.each_versioned(|switch| {
+        if switch.is_speculative()
+            || switch.is_idle_clean()
+            || switch.txn_id().is_none()
+            || !switch.wrote()
+        {
+            return Ok(());
+        }
+        let gen = switch.pinned_generation();
+        if let crate::storage::versioned::switch::Reading::Txn(shared_txn) =
+            switch.reading(false)?
+        {
+            let mut guard = shared_txn.lock();
+            if let Some(txn) = guard.as_mut() {
+                if txn.has_staged_fresh_trees() {
+                    let mut d = crate::storage::versioned::blink::Descender::new();
+                    gen.db.v.demote_staged_fresh_trees(&mut d, txn)?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn materialize_versioned_staged_fresh_overflow(
+    switch: &crate::storage::versioned::switch::Switch,
+) -> Result<()> {
+    if switch.is_speculative()
+        || switch.is_idle_clean()
+        || switch.txn_id().is_none()
+        || !switch.wrote()
+    {
+        return Ok(());
+    }
+    let gen = switch.pinned_generation();
+    if let crate::storage::versioned::switch::Reading::Txn(shared_txn) = switch.reading(false)? {
+        let mut guard = shared_txn.lock();
+        if let Some(txn) = guard.as_mut() {
+            if txn.has_staged_fresh_overflow() {
+                let mut d = crate::storage::versioned::blink::Descender::new();
+                gen.db
+                    .v
+                    .materialize_staged_fresh_overflow_for_read(&mut d, txn)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn op_open_read(
     program: &Program,
     state: &mut ProgramState,
@@ -1478,6 +1528,7 @@ pub fn op_open_read(
     // `AC-NS.2.1`).
     if *db == crate::MAIN_DB_ID {
         if let Some(switch) = program.connection.main_versioned() {
+            materialize_versioned_staged_fresh_overflow(switch)?;
             let intent = if program.is_readonly() {
                 crate::storage::versioned::switch::CursorIntent::ReadOnly
             } else {
@@ -6682,6 +6733,9 @@ pub fn op_transaction_inner(
                 let in_explicit_txn = !auto_commit;
                 if needs_stmt_journal {
                     if is_main_db {
+                        if statement_writes_db && in_explicit_txn {
+                            demote_versioned_staged_fresh(&program.connection)?;
+                        }
                         let res = state.begin_statement(
                             &program.connection,
                             &pager,
@@ -7177,6 +7231,7 @@ pub fn op_savepoint(
                         }
                         return Err(mirror_err);
                     }
+                    demote_versioned_staged_fresh(&conn)?;
                     conn.push_named_savepoint(frame);
                     conn.each_versioned(|switch| switch.push_named(name))?;
                     if starts_transaction {
@@ -20251,6 +20306,31 @@ pub fn op_bulk_insert(
     let Insn::BulkInsert { data } = insn else {
         return Err(LimboError::InternalError("expected BulkInsert instruction".into()).into());
     };
+    match &data.source {
+        crate::storage::bulk_insert::BulkBatchSource::FreshIndexDirect(spec) => {
+            let built =
+                crate::storage::bulk_insert::exec_fresh_index_direct(program, state, data, spec)?;
+            if built {
+                state.pc = spec.pc_done.as_offset_int();
+            } else {
+                state.pc = state.pc.checked_add(1).or_overflow()?;
+            }
+            return Ok(InsnFunctionStepResult::Step);
+        }
+        crate::storage::bulk_insert::BulkBatchSource::FreshIndexFromSorter(spec) => {
+            let built = crate::storage::bulk_insert::exec_fresh_index_from_sorter(
+                program, state, data, spec,
+            )?;
+            if built {
+                state.pc = spec.pc_done.as_offset_int();
+            } else {
+                state.pc = state.pc.checked_add(1).or_overflow()?;
+            }
+            return Ok(InsnFunctionStepResult::Step);
+        }
+        crate::storage::bulk_insert::BulkBatchSource::Template { .. }
+        | crate::storage::bulk_insert::BulkBatchSource::Direct(_) => {}
+    }
     let mut op_state = match state.active_op_state.bulk_insert().take() {
         Some(existing) => existing,
         None => match state.bulk_insert_scratch.take() {
