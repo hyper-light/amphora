@@ -239,13 +239,15 @@ fn estimate_multi_index_scan_cost(
     (Cost(total_cost), estimated_unique_rows)
 }
 
-/// Amphora (QT.5): the file reads of fetching `rows` rows by rowid in rowid order from a table of
-/// `table_pages` pages: the pages they fall on, as Mackert and Lohman count them
-/// (`cost::table_pages_fetched`), at most each page once as the order never comes back to one,
-/// less those the cache holds (`cost::file_reads`).
+/// Amphora (QT.5): the table fetch cost of reading `rows` rows in rowid order from a table of
+/// `table_pages` pages: Mackert-Lohman's distinct pages (`cost::table_pages_fetched`), each
+/// visited at most once in ascending order (`file_reads` for disk misses plus `cached_page_cost`
+/// for resident pages) and `rows` row visits (`cpu_cost_per_row`).
 fn rowid_ordered_fetch_reads(rows: f64, table_pages: f64, params: &CostModelParams) -> f64 {
     let fetched = table_pages_fetched(rows, table_pages, params.cache_pages).min(table_pages);
-    file_reads(fetched, table_pages, params.cache_pages, params.page_miss)
+    let disk_reads = file_reads(fetched, table_pages, params.cache_pages, params.page_miss);
+    let cached_fetches = (fetched - disk_reads).max(0.0);
+    disk_reads + cached_fetches * params.cached_page_cost + rows * params.cpu_cost_per_row
 }
 
 /// Estimate the cost of a multi-index intersection (AND-by-intersection).
@@ -1022,9 +1024,18 @@ pub fn consider_sorted_fetch(
     else {
         return Ok(None);
     };
+    // Secondary B-tree entries are tie-broken by trailing `rowid`, so constraining every indexed
+    // column by equality already delivers matching rowids in monotonic order.
+    let all_index_cols_equal = !index.columns.is_empty()
+        && (0..index.columns.len()).all(|col_pos| {
+            constraint_refs
+                .iter()
+                .any(|cref| cref.index_col_pos == col_pos && cref.eq.is_some())
+        });
     if constraint_refs.is_empty()
         || index.index_method.is_some()
         || rhs_table.index_is_covering(index)
+        || all_index_cols_equal
     {
         return Ok(None);
     }
@@ -1073,11 +1084,7 @@ pub fn consider_sorted_fetch(
         },
         union_prepost_filters: None,
     };
-    let table_pages = (*base_row_count / params.rows_per_table_page).max(1.0);
-    // By Mackert-Lohman (`table_pages_fetched(n, t, b) < t` for all `n <= t`) and the pigeonhole
-    // principle (`<= 1` expected row per table page), RowSet rowid sorting saves neither page
-    // revisits nor multi-row-per-page locality when `estimated_rows <= table_pages`.
-    if branch.estimated_rows <= table_pages {
+    if branch.estimated_rows <= 1.0 {
         return Ok(None);
     }
     evaluate_multi_index_branches(
