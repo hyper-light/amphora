@@ -913,6 +913,8 @@ fn position(rowid: i64) -> Result<usize, MorselError> {
 pub struct TableAggregate<'a> {
     pub table: &'a TableSource,
     pub shape: &'a ScanAggregate<'a>,
+    /// Optional row counter incremented once per morsel (matching `JitTableAggregate::ran`).
+    pub ran: Option<&'a std::sync::atomic::AtomicU64>,
 }
 
 impl Pipeline for TableAggregate<'_> {
@@ -940,14 +942,22 @@ impl Pipeline for TableAggregate<'_> {
         partial: &mut Self::Partial,
         budget: &MemoryBudget,
     ) -> Result<(), MorselError> {
+        let mut scanned = 0u64;
         self.table.scan(leaves, |rowid, row| {
+            scanned = scanned.saturating_add(1);
             if self.sums_a_real(row)? {
                 return Err(MorselError::Unsupported {
                     kind: "a REAL to sum under RealSums::Serial",
                 });
             }
             self.shape.fold(row, position(rowid)?, partial, budget)
-        })
+        })?;
+        if let Some(ran) = self.ran {
+            if scanned > 0 {
+                ran.fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        Ok(())
     }
 
     fn merge(
@@ -1087,6 +1097,7 @@ impl<'a> Pipeline for JitTableAggregate<'a> {
         let checker = TableAggregate {
             table: self.table,
             shape: self.shape,
+            ran: None,
         };
         let mut scanned = 0u64;
         self.table.scan(leaves, |rowid, row| {

@@ -796,10 +796,12 @@ pub(crate) struct RowsTimed {
 
 /// What the copies answer a statement the scan hook hands them.
 pub(crate) enum Handed {
-    /// The copy answered aggregates: its rows (remapped by `result_map`, sorted by `group_order`).
-    Copy(Vec<Vec<Value>>),
-    /// The copy answered direct rows (`body.rows` or `joined_rows`): ready for `MorselNext`.
-    CopyDirect(Vec<Vec<Value>>),
+    /// The copy answered aggregates: its rows (remapped by `result_map`, sorted by `group_order`)
+    /// and the number of rows scanned from the copy.
+    Copy(Vec<Vec<Value>>, u64),
+    /// The copy answered direct rows (`body.rows` or `joined_rows`): ready for `MorselNext`, with
+    /// the number of rows scanned from the copy.
+    CopyDirect(Vec<Vec<Value>>, u64),
     /// The serial loop answers; timed for the table's row path when `Some`.
     Rows(Option<RowsTimed>),
 }
@@ -2249,6 +2251,10 @@ pub(crate) fn aggregate(
     is_declared_columnar: bool,
 ) -> Result<Handed> {
     let connection = &program.connection;
+    // Internal catalog table `sqlite_schema` (root page 1) never auto-rents a columnar copy.
+    if data.root_page <= 1 {
+        return Ok(Handed::Rows(None));
+    }
     let statement_memory = pager.statement_memory_budget();
     switch.refresh_if_needed();
     let gen = switch.pinned_generation();
@@ -2359,7 +2365,7 @@ pub(crate) fn aggregate(
         (Some(shared), None) => match outcome {
             Ok((handed, refine)) => {
                 refine_sizer = refine;
-                if matches!(handed, Handed::Copy(_) | Handed::CopyDirect(_)) {
+                if matches!(handed, Handed::Copy(_, _) | Handed::CopyDirect(_, _)) {
                     let mut guard = shared.lock();
                     let txn = guard.as_mut().ok_or_else(ended)?;
                     db.v.keep_read(txn, tree, None, None)?;
@@ -2374,13 +2380,13 @@ pub(crate) fn aggregate(
         (None, Some(own)) => {
             let closed = own.close();
             match outcome {
-                Ok((Handed::Copy(copied), refine)) => {
+                Ok((Handed::Copy(copied, scanned), refine)) => {
                     refine_sizer = refine;
-                    closed.map(|()| Handed::Copy(copied))
+                    closed.map(|()| Handed::Copy(copied, scanned))
                 }
-                Ok((Handed::CopyDirect(copied), refine)) => {
+                Ok((Handed::CopyDirect(copied, scanned), refine)) => {
                     refine_sizer = refine;
-                    closed.map(|()| Handed::CopyDirect(copied))
+                    closed.map(|()| Handed::CopyDirect(copied, scanned))
                 }
                 Ok((other, _)) => Ok(other),
                 Err(err) => Err(err),
@@ -2557,7 +2563,7 @@ fn read(ctx: &ReadCtx<'_>, q: &Query) -> Result<(Handed, bool)> {
                     for row in answer {
                         out.push(row.into_iter().map(value).collect::<Result<Vec<_>>>()?);
                     }
-                    (Handed::Copy(out), refine)
+                    (Handed::Copy(out, counts.rows), refine)
                 }
                 Err(_) if scan.declined.get() => (
                     timed(Some(as_u64(view.rows.saturating_add(view.queued)))),
@@ -2695,7 +2701,7 @@ fn read_body_or_rows(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
                     c.txn_overlays = c.txn_overlays.saturating_add(1);
                 }
             }
-            return Ok((Handed::CopyDirect(Vec::new()), false));
+            return Ok((Handed::CopyDirect(Vec::new(), 0), false));
         }
         let mut out_rows: Vec<Vec<Value>> = Vec::new();
         let scan_res = scan_matching_rows(
@@ -2773,7 +2779,7 @@ fn read_body_or_rows(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
                 c.txn_overlays = c.txn_overlays.saturating_add(1);
             }
         }
-        return Ok((Handed::CopyDirect(out_rows), false));
+        return Ok((Handed::CopyDirect(out_rows, counts.rows), false));
     }
 
     let shape = ScanAggregate {
@@ -2870,7 +2876,7 @@ fn read_body_or_rows(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
             c.txn_overlays = c.txn_overlays.saturating_add(1);
         }
     }
-    Ok((Handed::Copy(out), false))
+    Ok((Handed::Copy(out, counts.rows), false))
 }
 
 fn dialect_overflow(conn: &crate::Connection) -> LimboError {
@@ -3555,12 +3561,12 @@ fn read_join(
             }
             Err(e) => return Err(morsel(e)),
         };
-        Ok((Handed::Copy(out), false))
+        Ok((Handed::Copy(out, scan_counts.rows), false))
     } else {
         if let Some(jr) = &data.joined_rows {
             sort_direct_rows(&mut direct_out, &jr.order, &data.group_order, jr.width);
         }
-        Ok((Handed::CopyDirect(direct_out), false))
+        Ok((Handed::CopyDirect(direct_out, scan_counts.rows), false))
     }
 }
 
@@ -3648,6 +3654,9 @@ impl ColumnarCursorWalk {
         bloom_filters: &crate::vdbe::id_map::IdMap<BloomFilter>,
         spec: WalkOpenSpec<'_>,
     ) -> Result<WalkOpen> {
+        if spec.root_page <= 1 {
+            return Ok(WalkOpen::Decline);
+        }
         let Ok(tree) = tree_of(spec.root_page) else {
             return Ok(WalkOpen::Decline);
         };
@@ -6632,7 +6641,9 @@ mod tests {
         items(&on, true);
         items(&off, false);
         slow_rows(&on);
-        assert_eq!(on.real_sums(), crate::RealSums::Serial);
+        assert_eq!(on.real_sums(), crate::RealSums::Exact);
+        on.set_real_sums(crate::RealSums::Serial);
+        off.set_real_sums(crate::RealSums::Serial);
         for (name, sql, params) in suite() {
             let want = bound(&off, sql, &params);
             assert!(!want.is_empty(), "{name}");
@@ -6852,6 +6863,7 @@ mod tests {
         let pg = db
             .connect(ConnectOpts::new().with_versioned_storage())
             .unwrap();
+        pg.set_parallel_mode(crate::morsel::ParallelMode::Off);
         pg.execute(
             "CREATE TABLE items (id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, \
              price DOUBLE PRECISION NOT NULL)",

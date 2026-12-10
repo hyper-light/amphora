@@ -1748,7 +1748,7 @@ fn stored(joined: &JoinedTable) -> Option<&BTreeTable> {
             .any(|builtin| ty.eq_ignore_ascii_case(builtin))
     };
     if !table.has_rowid
-        || table.root_page <= 0
+        || table.root_page <= 1
         || table.has_virtual_columns()
         || table.columns().iter().any(|c| {
             c.is_generated() || (c.default.is_some() && table.is_strict && custom(&c.ty_str))
