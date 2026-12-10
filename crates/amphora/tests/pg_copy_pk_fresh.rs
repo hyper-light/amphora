@@ -1,0 +1,872 @@
+//! Red-first behavioral, ACID, isolation, error-attribution, and work-bound tests for wiring
+//! `FreshTreeBuilder` into PostgreSQL `COPY FROM STDIN` and `ALTER TABLE ... ADD PRIMARY KEY` /
+//! `CREATE [UNIQUE] INDEX` (`PG-BIG-1-FRESH-COPY-PK`, `AC-NS.2.1`, `AC-MB.1.2`, `T-PG.11.1`).
+
+#![cfg_attr(
+    test,
+    allow(
+        unsafe_code,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::disallowed_macros
+    )
+)]
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use amphora::memory::{Budget, Reading, Readings, Use};
+use amphora::postgres::execute::{Database, Executor, SessionRole, system_clock};
+use amphora::postgres::scram::{self, ScramSecret};
+use amphora::postgres::session::{Config, Next, Role, Roles, Seed, Session};
+use amphora::postgres::wire;
+use amphora_engine::{
+    ConnectOpts, Connection, DatabaseOpts, OpenOptions, PlatformIO, PostgresDialect,
+};
+use hmac::{Hmac, Mac};
+use sha2::{Digest, Sha256};
+
+const PASSWORD: &str = "pencil";
+const SALT: [u8; 16] = *b"0123456789abcdef";
+
+fn db_slot() -> MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+struct CountingReadings {
+    limit: u64,
+    reads: Arc<AtomicU64>,
+}
+
+impl Readings for CountingReadings {
+    fn read(&self) -> Reading {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        Reading {
+            limit: Some(self.limit),
+            resident: None,
+        }
+    }
+}
+
+struct OneRole {
+    secret: ScramSecret,
+}
+
+impl Roles for OneRole {
+    fn role(&self, user: &str) -> Option<Role> {
+        (user == "ada").then(|| Role {
+            secret: self.secret.clone(),
+            superuser: true,
+        })
+    }
+}
+
+fn roles() -> &'static OneRole {
+    static ROLES: OnceLock<OneRole> = OnceLock::new();
+    ROLES.get_or_init(|| OneRole {
+        secret: ScramSecret::derive(PASSWORD.as_bytes(), &SALT, scram::DEFAULT_ITERATIONS).unwrap(),
+    })
+}
+
+fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+    mac.update(data);
+    mac.finalize().into_bytes().into()
+}
+
+fn salted_password() -> [u8; 32] {
+    let mut block = SALT.to_vec();
+    block.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac(PASSWORD.as_bytes(), &block);
+    let mut out = u;
+    for _ in 1..scram::DEFAULT_ITERATIONS {
+        u = hmac(PASSWORD.as_bytes(), &u);
+        for (o, x) in out.iter_mut().zip(u) {
+            *o ^= x;
+        }
+    }
+    out
+}
+
+fn frontend(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut message = vec![tag];
+    message.extend_from_slice(&u32::try_from(body.len() + 4).unwrap().to_be_bytes());
+    message.extend_from_slice(body);
+    message
+}
+
+fn query_msg(sql: &str) -> Vec<u8> {
+    let mut body = sql.as_bytes().to_vec();
+    body.push(0);
+    frontend(b'Q', &body)
+}
+
+fn copy_data_msg(data: &[u8]) -> Vec<u8> {
+    frontend(b'd', data)
+}
+
+fn copy_done_msg() -> Vec<u8> {
+    frontend(b'c', b"")
+}
+
+fn copy_fail_msg(reason: &str) -> Vec<u8> {
+    let mut body = reason.as_bytes().to_vec();
+    body.push(0);
+    frontend(b'f', &body)
+}
+
+fn startup_packet() -> Vec<u8> {
+    let mut body = wire::PROTOCOL_3_0.to_be_bytes().to_vec();
+    body.extend_from_slice(b"user\0ada\0database\0ada\0\0");
+    let mut packet = u32::try_from(body.len() + 4)
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    packet.extend_from_slice(&body);
+    packet
+}
+
+fn messages(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut all = Vec::new();
+    while !bytes.is_empty() {
+        let tag = bytes[0];
+        let len = usize::try_from(u32::from_be_bytes(bytes[1..5].try_into().unwrap())).unwrap();
+        all.push((tag, bytes[5..1 + len].to_vec()));
+        bytes = &bytes[1 + len..];
+    }
+    all
+}
+
+fn error_field(body: &[u8], code: u8) -> Option<String> {
+    body.split(|&b| b == 0)
+        .filter(|f| !f.is_empty())
+        .find(|f| f[0] == code)
+        .map(|f| String::from_utf8(f[1..].to_vec()).unwrap())
+}
+
+fn command_tags(msgs: &[(u8, Vec<u8>)]) -> Vec<String> {
+    msgs.iter()
+        .filter(|(t, _)| *t == b'C')
+        .map(|(_, b)| String::from_utf8(b.strip_suffix(b"\0").unwrap().to_vec()).unwrap())
+        .collect()
+}
+
+fn data_rows(msgs: &[(u8, Vec<u8>)]) -> Vec<Vec<Option<String>>> {
+    let mut out = Vec::new();
+    for (tag, body) in msgs {
+        if *tag != b'D' {
+            continue;
+        }
+        let cols = usize::try_from(i16::from_be_bytes(body[0..2].try_into().unwrap())).unwrap();
+        let mut at = 2usize;
+        let mut row = Vec::with_capacity(cols);
+        for _ in 0..cols {
+            let len = i32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+            at += 4;
+            if len == -1 {
+                row.push(None);
+            } else {
+                let n = usize::try_from(len).unwrap();
+                row.push(Some(String::from_utf8(body[at..at + n].to_vec()).unwrap()));
+                at += n;
+            }
+        }
+        out.push(row);
+    }
+    out
+}
+
+fn drive(session: &mut Session, input: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut held = Vec::new();
+    let mut fed = 0;
+    let mut out = Vec::new();
+    loop {
+        let step = session.step(&held, roles(), &mut out).unwrap();
+        held.drain(..step.consumed);
+        match step.next {
+            Next::Continue | Next::Flush => {}
+            Next::Need(total) => {
+                if fed == input.len() {
+                    return messages(&out);
+                }
+                let want = total - held.len();
+                let end = (fed + want).min(input.len());
+                held.extend_from_slice(&input[fed..end]);
+                fed = end;
+            }
+            other => panic!("unexpected Next: {other:?}"),
+        }
+    }
+}
+
+fn scram_login(session: &mut Session) {
+    let msgs = drive(session, &startup_packet());
+    assert!(msgs.iter().any(|(t, _)| *t == b'R'));
+
+    let client_nonce = "rOprNGfwEbeRWgbNEkqO";
+    let bare = format!("n=ada,r={client_nonce}");
+    let first = format!("n,,{bare}");
+    let mut body = b"SCRAM-SHA-256\0".to_vec();
+    body.extend_from_slice(&i32::try_from(first.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(first.as_bytes());
+    let msgs = drive(session, &frontend(b'p', &body));
+    let server_first = msgs
+        .iter()
+        .find(|(t, _)| *t == b'R')
+        .map(|(_, b)| String::from_utf8(b[4..].to_vec()).unwrap())
+        .unwrap();
+
+    let mut server_nonce = "";
+    for part in server_first.split(',') {
+        if let Some(r) = part.strip_prefix("r=") {
+            server_nonce = r;
+        }
+    }
+    let without_proof = format!("c=biws,r={server_nonce}");
+    let auth_msg = format!("{bare},{server_first},{without_proof}");
+    let salted = salted_password();
+    let client_key = hmac(&salted, b"Client Key");
+    let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+    let client_sig = hmac(&stored_key, auth_msg.as_bytes());
+    let mut proof = [0u8; 32];
+    for i in 0..32 {
+        proof[i] = client_key[i] ^ client_sig[i];
+    }
+    let client_final = format!("{without_proof},p={}", scram::base64_encode(&proof));
+    let msgs = drive(session, &frontend(b'p', client_final.as_bytes()));
+    assert_eq!(msgs.last().map(|(t, _)| *t), Some(b'Z'));
+}
+
+fn open_session_with_conn(
+    path: &std::path::Path,
+    budget: Option<Arc<Budget>>,
+) -> (Arc<Connection>, Session) {
+    let eng_db = amphora_engine::Database::open(
+        Arc::new(PlatformIO::new().unwrap()),
+        path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(PostgresDialect::new()))
+            .db_opts(DatabaseOpts::new().with_generated_columns(true)),
+    )
+    .unwrap();
+    let conn = eng_db
+        .connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap();
+    let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+    let mut exec = Executor::new(Arc::clone(&conn), "ada", zone, Box::new(system_clock));
+    if let Some(budget) = budget {
+        exec = exec.charged_to(budget);
+    }
+    let mut session = Session::new(
+        Config {
+            tls: None,
+            time_zone: "UTC".into(),
+            mock_nonce: [7; 32],
+        },
+        Seed {
+            process_id: 42,
+            cancel_key: [3; 32],
+            scram_nonce: [5; scram::RAW_NONCE_LEN],
+        },
+    )
+    .with_database(Box::new(move |_| Ok(Box::new(exec))));
+    scram_login(&mut session);
+    (conn, session)
+}
+
+fn reopen_session(path: &std::path::Path) -> Session {
+    let reopened = Database::open(
+        path.to_str().unwrap(),
+        amphora_engine::storage::versioned::memory::machine(),
+    )
+    .unwrap();
+    let exec = reopened
+        .session(
+            SessionRole {
+                name: "ada",
+                superuser: true,
+            },
+            "UTC",
+            99,
+        )
+        .unwrap();
+    let mut session = Session::new(
+        Config {
+            tls: None,
+            time_zone: "UTC".into(),
+            mock_nonce: [9; 32],
+        },
+        Seed {
+            process_id: 99,
+            cancel_key: [4; 32],
+            scram_nonce: [6; scram::RAW_NONCE_LEN],
+        },
+    )
+    .with_database(Box::new(move |_| Ok(Box::new(exec))));
+    scram_login(&mut session);
+    session
+}
+
+fn one_row_per_msg(sql: &str, lines: impl IntoIterator<Item = String>) -> Vec<u8> {
+    let mut wire = query_msg(sql);
+    for line in lines {
+        wire.extend(copy_data_msg(line.as_bytes()));
+    }
+    wire.extend(copy_done_msg());
+    wire
+}
+
+/// `AC-MB.1.2`, `AC-NS.2.1`, `PG-BIG-1`: 2,000 one-row `CopyData` messages into a fresh table
+/// must NOT re-read `Memory::Budget` syscalls on every row (O(log N) readings instead of O(N)),
+/// must release 100% of `Use::Sessions` budget on completion, and must persist exact rows across
+/// restart.
+#[test]
+fn copy_fresh_one_row_per_message_avoids_per_row_budget_syscalls_and_persists() {
+    let _guard = db_slot();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copy_fresh_syscalls.db");
+    let reads = Arc::new(AtomicU64::new(0));
+    let budget = Budget::new(Box::new(CountingReadings {
+        limit: 64 * 1024 * 1024,
+        reads: Arc::clone(&reads),
+    }));
+
+    const ROWS: i64 = 2_000;
+    {
+        let (conn, mut session) = open_session_with_conn(&path, Some(Arc::clone(&budget)));
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg(
+                    "CREATE TABLE pgbench_accounts (aid int NOT NULL, bid int, abalance int, filler char(84))"
+                ),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("BEGIN"))),
+            vec!["BEGIN"]
+        );
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg("TRUNCATE TABLE pgbench_accounts"),
+            )),
+            vec!["TRUNCATE TABLE"]
+        );
+
+        let reads_before = reads.load(Ordering::Relaxed);
+        let fast_before = conn.bulk_insert_fast_path_runs();
+        let fresh_before = conn.total_fresh_tree_publishes();
+        let filler = " ".repeat(84);
+        let wire = one_row_per_msg(
+            "COPY pgbench_accounts FROM STDIN WITH (FREEZE ON)",
+            (1..=ROWS).map(|aid| format!("{aid}\t{}\t0\t{filler}\n", (aid - 1) / 200 + 1)),
+        );
+        let msgs = drive(&mut session, &wire);
+        assert_eq!(command_tags(&msgs), vec![format!("COPY {ROWS}")]);
+        let reads_during = reads.load(Ordering::Relaxed) - reads_before;
+        assert!(
+            reads_during <= 64,
+            "2,000 one-row CopyData messages must make O(log N) budget readings, got {reads_during}"
+        );
+        assert!(
+            conn.bulk_insert_fast_path_runs() > fast_before,
+            "COPY FREEZE into fresh table must execute bulk fast path"
+        );
+        assert_eq!(budget.held(Use::Sessions), 0);
+
+        // Same-transaction read-your-own-writes before COMMIT must see all 2,000 rows!
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT COUNT(*), MIN(aid), MAX(aid), SUM(aid) FROM pgbench_accounts"),
+            )),
+            vec![vec![
+                Some(ROWS.to_string()),
+                Some("1".into()),
+                Some(ROWS.to_string()),
+                Some((ROWS * (ROWS + 1) / 2).to_string()),
+            ]]
+        );
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("COMMIT"))),
+            vec!["COMMIT"]
+        );
+        assert!(
+            conn.total_fresh_tree_publishes() > fresh_before,
+            "COPY FREEZE into fresh table must publish via FreshTreeBuilder"
+        );
+
+        let pk_fresh_before = conn.total_fresh_tree_publishes();
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg("ALTER TABLE pgbench_accounts ADD PRIMARY KEY (aid)"),
+            )),
+            vec!["ALTER TABLE"]
+        );
+        assert!(
+            conn.total_fresh_tree_publishes() > pk_fresh_before,
+            "ADD PRIMARY KEY on presorted table must publish via FreshTreeBuilder"
+        );
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT aid, bid, abalance FROM pgbench_accounts WHERE aid = 1337"),
+            )),
+            vec![vec![
+                Some("1337".into()),
+                Some("7".into()),
+                Some("0".into())
+            ]]
+        );
+    }
+
+    // Reopen from disk and verify full durability of both table and primary-key index.
+    let mut session = reopen_session(&path);
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT COUNT(*), MIN(aid), MAX(aid), SUM(aid) FROM pgbench_accounts"),
+        )),
+        vec![vec![
+            Some(ROWS.to_string()),
+            Some("1".into()),
+            Some(ROWS.to_string()),
+            Some((ROWS * (ROWS + 1) / 2).to_string()),
+        ]]
+    );
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT aid, bid, abalance FROM pgbench_accounts WHERE aid = 1337"),
+        )),
+        vec![vec![
+            Some("1337".into()),
+            Some("7".into()),
+            Some("0".into())
+        ]]
+    );
+}
+
+/// `AC-NS.2.1`, `PG-BIG-1`: `ADD PRIMARY KEY` and `CREATE UNIQUE INDEX` build cleanly via
+/// `FreshTreeBuilder` on both presorted and unsorted inputs, raise exact PG 19 `23505` on
+/// duplicate keys leaving the table clean & readable, preserve `NULL != NULL` in `CREATE UNIQUE
+/// INDEX`, and refuse `NULL` in `PRIMARY KEY`.
+#[test]
+fn add_primary_key_and_unique_index_semantics_duplicates_nulls_and_reopen() {
+    let _guard = db_slot();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pk_fresh_semantics.db");
+
+    {
+        let (conn, mut session) = open_session_with_conn(&path, None);
+
+        // 1. Presorted table with duplicate key -> ADD PRIMARY KEY must raise exact 23505 and
+        //    leave table intact without the broken PK.
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg("CREATE TABLE dup_presorted (id int NOT NULL, v text)"),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        let wire = one_row_per_msg(
+            "COPY dup_presorted FROM STDIN",
+            ["1\ta\n", "2\tb\n", "2\tc\n", "3\td\n"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        assert_eq!(command_tags(&drive(&mut session, &wire)), vec!["COPY 4"]);
+
+        let err_msgs = drive(
+            &mut session,
+            &query_msg("ALTER TABLE dup_presorted ADD PRIMARY KEY (id)"),
+        );
+        let err = err_msgs
+            .iter()
+            .find(|(t, _)| *t == b'E')
+            .expect("duplicate PK must error");
+        assert_eq!(error_field(&err.1, b'C').as_deref(), Some("23505"));
+        // Table remains clean and readable with all 4 rows.
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT COUNT(*) FROM dup_presorted"),
+            )),
+            vec![vec![Some("4".into())]]
+        );
+
+        // 2. Unsorted (reverse + scrambled) table with duplicate -> exact 23505 via Sorter->FreshTree.
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg("CREATE TABLE dup_unsorted (id int NOT NULL, v text)"),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        let wire = one_row_per_msg(
+            "COPY dup_unsorted FROM STDIN",
+            ["50\ta\n", "10\tb\n", "30\tc\n", "10\td\n", "20\te\n"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        assert_eq!(command_tags(&drive(&mut session, &wire)), vec!["COPY 5"]);
+        let err_msgs = drive(
+            &mut session,
+            &query_msg("ALTER TABLE dup_unsorted ADD PRIMARY KEY (id)"),
+        );
+        let err = err_msgs
+            .iter()
+            .find(|(t, _)| *t == b'E')
+            .expect("unsorted duplicate PK must error");
+        assert_eq!(error_field(&err.1, b'C').as_deref(), Some("23505"));
+
+        // 3. Unsorted unique table (500 rows scrambled) -> ADD PRIMARY KEY succeeds and point lookups match.
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg("CREATE TABLE scrambled_pk (id int NOT NULL, v text)"),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        let wire = one_row_per_msg(
+            "COPY scrambled_pk FROM STDIN",
+            (0..500i64).map(|i| {
+                let id = ((i * 73) % 500) + 1;
+                format!("{id}\trow_{id}\n")
+            }),
+        );
+        let scrambled_copy_before = conn.total_fresh_tree_publishes();
+        assert_eq!(command_tags(&drive(&mut session, &wire)), vec!["COPY 500"]);
+        assert!(
+            conn.total_fresh_tree_publishes() > scrambled_copy_before,
+            "plain COPY into fresh table must publish via FreshTreeBuilder"
+        );
+        let scrambled_pk_before = conn.total_fresh_tree_publishes();
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg("ALTER TABLE scrambled_pk ADD PRIMARY KEY (id)"),
+            )),
+            vec!["ALTER TABLE"]
+        );
+        assert!(
+            conn.total_fresh_tree_publishes() > scrambled_pk_before,
+            "ADD PRIMARY KEY on unsorted table must publish via Sorter -> FreshTreeBuilder"
+        );
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT id, v FROM scrambled_pk WHERE id = 257"),
+            )),
+            vec![vec![Some("257".into()), Some("row_257".into())]]
+        );
+
+        // 4. NULL uniqueness semantics: CREATE UNIQUE INDEX allows multiple NULLs (NULL != NULL),
+        //    while ADD PRIMARY KEY refuses NULLs with 23502.
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg("CREATE TABLE nullable_u (k int, v text)"),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        let wire = one_row_per_msg(
+            "COPY nullable_u FROM STDIN",
+            ["\\N\tn1\n", "1\ta\n", "\\N\tn2\n", "2\tb\n", "\\N\tn3\n"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        assert_eq!(command_tags(&drive(&mut session, &wire)), vec!["COPY 5"]);
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg("CREATE UNIQUE INDEX nullable_u_k_idx ON nullable_u (k)"),
+            )),
+            vec!["CREATE INDEX"]
+        );
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT COUNT(*) FROM nullable_u WHERE k IS NULL"),
+            )),
+            vec![vec![Some("3".into())]]
+        );
+        let pk_null_err = drive(
+            &mut session,
+            &query_msg("ALTER TABLE nullable_u ADD PRIMARY KEY (k)"),
+        );
+        let err = pk_null_err
+            .iter()
+            .find(|(t, _)| *t == b'E')
+            .expect("PRIMARY KEY on column with NULLs must fail");
+        assert_eq!(error_field(&err.1, b'C').as_deref(), Some("23502"));
+    }
+
+    // Reopen from disk and confirm indexes & rows survive cleanly.
+    let mut session = reopen_session(&path);
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT id, v FROM scrambled_pk WHERE id = 42"),
+        )),
+        vec![vec![Some("42".into()), Some("row_42".into())]]
+    );
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT COUNT(*) FROM nullable_u WHERE k IS NULL"),
+        )),
+        vec![vec![Some("3".into())]]
+    );
+}
+
+/// `AC-NS.2.1`, `PG-BIG-1`: `COPY` mid-stream error attribution (exact PG 19 `CONTEXT` line),
+/// `CopyFail` rollback, explicit-transaction `COPY` (including >2 KiB overflow values) +
+/// subsequent `SELECT` + `INSERT` + `COMMIT` / `ROLLBACK`, and clean fallback on live non-empty
+/// tables / tables with indexes.
+#[test]
+fn copy_fresh_errors_explicit_txn_mutations_and_fallbacks() {
+    let _guard = db_slot();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copy_fresh_edges.db");
+
+    {
+        let (conn, mut session) = open_session_with_conn(&path, None);
+
+        // 1. Mid-stream parse error at line 500 behind 499 valid rows: exact PG 19 CONTEXT line
+        //    and atomic rollback (0 rows visible).
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg("CREATE TABLE bad_mid (id int NOT NULL, v text)"),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        let wire = one_row_per_msg(
+            "COPY bad_mid FROM STDIN",
+            (1..=600).map(|i| {
+                if i == 500 {
+                    "not_an_int\toops\n".to_owned()
+                } else {
+                    format!("{i}\trow_{i}\n")
+                }
+            }),
+        );
+        let msgs = drive(&mut session, &wire);
+        let err = msgs
+            .iter()
+            .find(|(t, _)| *t == b'E')
+            .expect("bad int at line 500 must error");
+        assert_eq!(error_field(&err.1, b'C').as_deref(), Some("22P02"));
+        let ctx = error_field(&err.1, b'W').unwrap_or_default();
+        assert!(
+            ctx.contains("COPY bad_mid, line 500"),
+            "expected line 500 in CONTEXT, got: {ctx}"
+        );
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT COUNT(*) FROM bad_mid"),
+            )),
+            vec![vec![Some("0".into())]]
+        );
+
+        // 2. Explicit transaction: COPY (including >2 KiB overflow row!) -> SELECT -> INSERT ->
+        //    COMMIT preserves COPY + subsequent DML cleanly; explicit BEGIN -> COPY -> ROLLBACK
+        //    discards all rows atomically!
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg("CREATE TABLE explicit_flow (id int NOT NULL, v text)"),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("BEGIN"))),
+            vec!["BEGIN"]
+        );
+        let big_val = "x".repeat(5_000);
+        let wire = one_row_per_msg(
+            "COPY explicit_flow FROM STDIN",
+            (1..=100).map(|i| {
+                if i == 50 {
+                    format!("{i}\t{big_val}\n")
+                } else {
+                    format!("{i}\tcopied_{i}\n")
+                }
+            }),
+        );
+        assert_eq!(command_tags(&drive(&mut session, &wire)), vec!["COPY 100"]);
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT COUNT(*), MAX(v) FROM explicit_flow WHERE id = 50"),
+            )),
+            vec![vec![Some("1".into()), Some(big_val)]]
+        );
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg("INSERT INTO explicit_flow VALUES (101, 'after_copy')"),
+            )),
+            vec!["INSERT 0 1"]
+        );
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("COMMIT"))),
+            vec!["COMMIT"]
+        );
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT COUNT(*), MAX(id) FROM explicit_flow"),
+            )),
+            vec![vec![Some("101".into()), Some("101".into())]]
+        );
+
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg("CREATE TABLE rolled_back_copy (id int NOT NULL, v text)"),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("BEGIN"))),
+            vec!["BEGIN"]
+        );
+        let rb_wire = one_row_per_msg(
+            "COPY rolled_back_copy FROM STDIN",
+            (1..=50).map(|i| format!("{i}\tdiscard_{i}\n")),
+        );
+        assert_eq!(
+            command_tags(&drive(&mut session, &rb_wire)),
+            vec!["COPY 50"]
+        );
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT COUNT(*) FROM rolled_back_copy"),
+            )),
+            vec![vec![Some("50".into())]]
+        );
+        let rb_before = conn.total_fresh_tree_publishes();
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("ROLLBACK"))),
+            vec!["ROLLBACK"]
+        );
+        assert_eq!(
+            conn.total_fresh_tree_publishes(),
+            rb_before,
+            "rolled-back fresh COPY must not publish any root"
+        );
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT COUNT(*) FROM rolled_back_copy"),
+            )),
+            vec![vec![Some("0".into())]]
+        );
+
+        // 3. CopyFail mid-stream rolls back cleanly (0 rows).
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg("CREATE TABLE fail_abort (id int, v text)"),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        let mut fail_wire = query_msg("COPY fail_abort FROM STDIN");
+        fail_wire.extend(copy_data_msg(b"1\tone\n"));
+        fail_wire.extend(copy_data_msg(b"2\ttwo\n"));
+        fail_wire.extend(copy_fail_msg("client cancelled"));
+        let msgs = drive(&mut session, &fail_wire);
+        let err = msgs
+            .iter()
+            .find(|(t, _)| *t == b'E')
+            .expect("CopyFail must error");
+        assert_eq!(error_field(&err.1, b'C').as_deref(), Some("57014"));
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT COUNT(*) FROM fail_abort"),
+            )),
+            vec![vec![Some("0".into())]]
+        );
+
+        // 4. Fallback on live non-empty table & table with secondary index.
+        let append_wire = one_row_per_msg(
+            "COPY explicit_flow FROM STDIN",
+            (200..=210).map(|i| format!("{i}\tlive_{i}\n")),
+        );
+        assert_eq!(
+            command_tags(&drive(&mut session, &append_wire)),
+            vec!["COPY 11"]
+        );
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT COUNT(*) FROM explicit_flow"),
+            )),
+            vec![vec![Some("112".into())]]
+        );
+
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg("CREATE TABLE indexed_t (id int NOT NULL, v text)"),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg("CREATE INDEX indexed_t_v ON indexed_t (v)"),
+            )),
+            vec!["CREATE INDEX"]
+        );
+        let idx_wire = one_row_per_msg(
+            "COPY indexed_t FROM STDIN",
+            (1..=50).map(|i| format!("{i}\tval_{i}\n")),
+        );
+        assert_eq!(
+            command_tags(&drive(&mut session, &idx_wire)),
+            vec!["COPY 50"]
+        );
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT id FROM indexed_t WHERE v = 'val_25'"),
+            )),
+            vec![vec![Some("25".into())]]
+        );
+    }
+
+    // Reopen from disk and confirm everything persisted cleanly.
+    let mut session = reopen_session(&path);
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT COUNT(*), MAX(id) FROM explicit_flow"),
+        )),
+        vec![vec![Some("112".into()), Some("210".into())]]
+    );
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT id FROM indexed_t WHERE v = 'val_25'"),
+        )),
+        vec![vec![Some("25".into())]]
+    );
+}

@@ -63,7 +63,7 @@ use crate::database::{
 use crate::database::{VersionedPathProbe, probe_versioned_paths, resolved_path};
 use crate::descriptors::Held as HeldDescriptor;
 use crate::lifecycle::{
-    InFlightGuard, Lifecycle, Refused, ShutdownReport, graceful_shutdown, run_signal_loop,
+    InFlightToken, Lifecycle, Refused, ShutdownReport, graceful_shutdown, run_signal_loop,
     subscribe_signals,
 };
 #[cfg(feature = "cli")]
@@ -80,14 +80,15 @@ use crate::postgres::execute::Executor;
 use crate::postgres::execute::SessionRole;
 use crate::postgres::extended::{Message as ExtMessage, Paired as PgPaired};
 use crate::postgres::listener::{
-    PgExecutorContext, PgSessionPolicy, PgTls, PgTlsMaterial, StoredRoles, drive_pg_session,
-    log_ended, open_pg_executor, pg_seed, session_bytes,
+    PgExecutorContext, PgSessionPolicy, PgTls, PgTlsMaterial, PgTransport, StoredRoles,
+    drive_pg_session, log_ended, open_pg_executor, pg_seed, session_bytes,
 };
 use crate::postgres::runtime::{PgRuntime, ReplicatedPgOpen};
 use crate::postgres::session::{
     Config as PgSessionConfig, Copy as PgCopy, Flow, Session as PgSession, Statements, TxStatus,
     WaitLimits,
 };
+use crate::postgres::unix::{DEFAULT_PG_PORT, PgUnixServing, serve_pg_unix};
 use crate::postgres::wire::{self, PgError};
 use crate::replication::ReplicaHandle;
 #[cfg(feature = "cli")]
@@ -1064,18 +1065,32 @@ struct ObservedStatements {
     inner: Executor,
     lifecycle: Arc<Lifecycle>,
     metrics: Arc<DaemonMetrics>,
-    active_guard: Option<InFlightGuard>,
+    active_token: Option<InFlightToken>,
     started: Option<Instant>,
     // Dropped last so `Executor` closes its engine connection before releasing the session permit.
     _permit: SessionPermit,
 }
 
+impl Drop for ObservedStatements {
+    fn drop(&mut self) {
+        if let Some(token) = self.active_token.take() {
+            self.lifecycle.leave_in_flight_token(token);
+        }
+    }
+}
+
 impl ObservedStatements {
+    fn release_active_token(&mut self) {
+        if let Some(token) = self.active_token.take() {
+            self.lifecycle.leave_in_flight_token(token);
+        }
+    }
+
     fn begin_op(&mut self, out: &mut Vec<u8>) -> Result<bool, PgError> {
-        if self.active_guard.is_none() {
+        if self.active_token.is_none() {
             if self.inner.status() == TxStatus::Idle {
-                match self.lifecycle.enter_in_flight() {
-                    Ok(guard) => self.active_guard = Some(guard),
+                match self.lifecycle.enter_in_flight_token() {
+                    Ok(token) => self.active_token = Some(token),
                     Err(refused) => {
                         wire::error_response(out, &refused.to_pg_error())?;
                         return Ok(false);
@@ -1083,7 +1098,7 @@ impl ObservedStatements {
                 }
             } else {
                 // Allow an already-open transaction to finish draining cleanly.
-                self.active_guard = self.lifecycle.enter_in_flight().ok();
+                self.active_token = self.lifecycle.enter_in_flight_token().ok();
             }
         }
         if self.started.is_none() {
@@ -1103,7 +1118,7 @@ impl ObservedStatements {
                         .query_finished(Protocol::Pg, ok, started.elapsed());
                 }
                 if matches!(flow, Flow::Fatal) {
-                    self.active_guard = None;
+                    self.release_active_token();
                 } else {
                     self.release_if_settled();
                 }
@@ -1123,7 +1138,7 @@ impl ObservedStatements {
             && (mark.ts == 0 || mark <= self.inner.durable())
             && self.inner.fence(mark).is_none()
         {
-            self.active_guard = None;
+            self.release_active_token();
         }
     }
 }
@@ -1270,7 +1285,7 @@ impl Statements for ObservedStatements {
         let polled = self.inner.poll_durable(fence, cx);
         match &polled {
             Poll::Ready(Ok(())) => self.release_if_settled(),
-            Poll::Ready(Err(_)) if self.started.is_none() => self.active_guard = None,
+            Poll::Ready(Err(_)) if self.started.is_none() => self.release_active_token(),
             Poll::Ready(Err(_)) | Poll::Pending => {}
         }
         polled
@@ -1417,10 +1432,24 @@ fn current_core_idx() -> usize {
 }
 
 async fn handle_pg_connection(stream: TcpStream, ctx: Arc<DaemonContext>) {
+    let peer = stream.peer_addr().ok();
+    handle_pg_transport(PgTransport::Plain(stream), peer, true, ctx).await;
+}
+
+#[cfg(unix)]
+async fn handle_pg_unix_connection(stream: LocalStream, ctx: Arc<DaemonContext>) {
+    handle_pg_transport(PgTransport::Unix(stream), None, false, ctx).await;
+}
+
+async fn handle_pg_transport(
+    transport: PgTransport,
+    peer: Option<SocketAddr>,
+    allow_tls: bool,
+    ctx: Arc<DaemonContext>,
+) {
     let Some(pg_rt) = ctx.pg_runtime.as_ref() else {
         return;
     };
-    let peer = stream.peer_addr().ok();
     let seed = match pg_seed() {
         Ok(s) => s,
         Err(e) => {
@@ -1428,23 +1457,27 @@ async fn handle_pg_connection(stream: TcpStream, ctx: Arc<DaemonContext>) {
             return;
         }
     };
-    let tls_material: Option<Arc<PgTlsMaterial>> = match &ctx.pg_tls {
-        Some(pg_tls) => {
-            thread_local! {
-                static SHARD_PG_TLS: RefCell<Option<(u64, Arc<PgTlsMaterial>)>> = const { RefCell::new(None) };
-            }
-            match SHARD_PG_TLS.with(|cache| pg_tls.snapshot_cached(cache)) {
-                Ok(m) => Some(m),
-                Err(e) => {
-                    log_ended(
-                        peer,
-                        crate::postgres::listener::Ended::Tls(format!("{e:#}")),
-                    );
-                    return;
+    let tls_material: Option<Arc<PgTlsMaterial>> = if allow_tls {
+        match &ctx.pg_tls {
+            Some(pg_tls) => {
+                thread_local! {
+                    static SHARD_PG_TLS: RefCell<Option<(u64, Arc<PgTlsMaterial>)>> = const { RefCell::new(None) };
+                }
+                match SHARD_PG_TLS.with(|cache| pg_tls.snapshot_cached(cache)) {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        log_ended(
+                            peer,
+                            crate::postgres::listener::Ended::Tls(format!("{e:#}")),
+                        );
+                        return;
+                    }
                 }
             }
+            None => None,
         }
-        None => None,
+    } else {
+        None
     };
     let config = PgSessionConfig {
         tls: tls_material.as_ref().map(|m| m.binding()),
@@ -1489,7 +1522,7 @@ async fn handle_pg_connection(stream: TcpStream, ctx: Arc<DaemonContext>) {
             inner: executor,
             lifecycle,
             metrics,
-            active_guard: None,
+            active_token: None,
             started: None,
             _permit: permit,
         }))
@@ -1501,13 +1534,13 @@ async fn handle_pg_connection(stream: TcpStream, ctx: Arc<DaemonContext>) {
         session.refuse(refused.to_pg_error());
     }
     let ended = drive_pg_session(
-        stream,
+        transport,
         session,
         &*ctx.pg_roles,
         &ctx.budget,
         PgSessionPolicy {
             charge_frames: !pre_refused,
-            require_tls: pg_rt.require_tls,
+            require_tls: allow_tls && pg_rt.require_tls,
             auth_deadline: Some(ctx.deadline),
             auth_done: Some(auth_done),
         },
@@ -2575,6 +2608,7 @@ pub struct Daemon<S = Arc<Database>> {
     storage: S,
     ctx: Arc<DaemonContext>,
     pg_serving: Option<Serving>,
+    pg_unix_serving: Option<PgUnixServing>,
     native_serving: Option<Serving>,
     metrics_serving: Option<Serving>,
     local_path: Option<PathBuf>,
@@ -2753,7 +2787,16 @@ impl Daemon {
     /// Starts all enabled protocol listeners over one shared `hyper-rt` multi-shard runtime, with
     /// `state.db` on the store's [`Database`].
     pub fn start(spec: ServerSpec) -> anyhow::Result<Self> {
-        Self::launch(spec, open_records)
+        Self::launch(spec, None, open_records)
+    }
+
+    /// Starts the daemon as [`Self::start`] does, additionally binding a PostgreSQL 19 Unix domain
+    /// socket listener (`<dir>/.s.PGSQL.<port>`) when `pg_unix_dir` is `Some`.
+    pub fn start_with_pg_unix(
+        spec: ServerSpec,
+        pg_unix_dir: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
+        Self::launch(spec, pg_unix_dir, open_records)
     }
 
     #[must_use]
@@ -2767,7 +2810,17 @@ impl Daemon<Arc<SqliteVersionedDb>> {
     /// `state.db` is on the versioned engine: no store writer, reader pool or worker hop, each `Q`
     /// connection a session on the shard that accepted it.
     pub fn start_versioned(spec: ServerSpec) -> anyhow::Result<Self> {
-        Self::launch(spec, open_sqlite)
+        Self::launch(spec, None, open_sqlite)
+    }
+
+    /// Starts the versioned standalone daemon as [`Self::start_versioned`] does, additionally
+    /// binding a PostgreSQL 19 Unix domain socket listener (`<dir>/.s.PGSQL.<port>`) when
+    /// `pg_unix_dir` is `Some`.
+    pub fn start_versioned_with_pg_unix(
+        spec: ServerSpec,
+        pg_unix_dir: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
+        Self::launch(spec, pg_unix_dir, open_sqlite)
     }
 
     #[must_use]
@@ -2779,6 +2832,7 @@ impl Daemon<Arc<SqliteVersionedDb>> {
 impl<S> Daemon<S> {
     fn launch(
         spec: ServerSpec,
+        pg_unix_dir: Option<PathBuf>,
         open: impl FnOnce(&ServerSpec, Instant) -> anyhow::Result<Opened<S>>,
     ) -> anyhow::Result<Self> {
         if let Some(pg_addr) = spec.pg_listen
@@ -2876,7 +2930,7 @@ impl<S> Daemon<S> {
             .saturating_add(16)
             .min(fd_half.saturating_add(16));
 
-        let (pg_runtime, pg_db_path) = if spec.pg_listen.is_some() {
+        let (pg_runtime, pg_db_path) = if spec.pg_listen.is_some() || pg_unix_dir.is_some() {
             let path = spec.data_dir.join("postgres.db");
             let require_tls = pg_tls.is_some() && spec.pg_tls_mode == PgTlsMode::Require;
             let runtime = match &spec.cluster {
@@ -2990,6 +3044,35 @@ impl<S> Daemon<S> {
                         handle_pg_connection(stream, Arc::clone(&handler_ctx))
                     })
                     .map_err(|e| anyhow!("binding PG listener on {addr}: {e}"))?;
+                Some(serving)
+            }
+            None => None,
+        };
+
+        let pg_unix_serving = match pg_unix_dir {
+            Some(dir) => {
+                let port = pg_serving
+                    .as_ref()
+                    .map(|s| s.local_addr().port())
+                    .or_else(|| spec.pg_listen.map(|a| a.port()))
+                    .unwrap_or(DEFAULT_PG_PORT);
+                let conn_budget = ConnectionBudget::new(conn_budget_cap)
+                    .map_err(|e| anyhow!("PG Unix connection budget: {e}"))?;
+                let handler_ctx = Arc::clone(&ctx);
+                let serving =
+                    serve_pg_unix(&runtime, &dir, port, backlog, conn_budget, move |stream| {
+                        let handler_ctx = Arc::clone(&handler_ctx);
+                        async move {
+                            #[cfg(unix)]
+                            {
+                                handle_pg_unix_connection(stream, handler_ctx).await;
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                let _ = (stream, handler_ctx);
+                            }
+                        }
+                    })?;
                 Some(serving)
             }
             None => None,
@@ -3190,6 +3273,7 @@ impl<S> Daemon<S> {
             storage: handle,
             ctx,
             pg_serving,
+            pg_unix_serving,
             native_serving,
             metrics_serving,
             local_path,
@@ -3211,6 +3295,14 @@ impl<S> Daemon<S> {
     #[must_use]
     pub fn pg_addr(&self) -> Option<SocketAddr> {
         self.pg_serving.as_ref().map(Serving::local_addr)
+    }
+
+    /// Bound PostgreSQL 19 Unix domain socket path (`<dir>/.s.PGSQL.<port>`), when configured.
+    #[must_use]
+    pub fn pg_unix_path(&self) -> Option<&Path> {
+        self.pg_unix_serving
+            .as_ref()
+            .map(PgUnixServing::socket_path)
     }
 
     #[must_use]
@@ -3308,6 +3400,7 @@ impl<S> Daemon<S> {
             let _ = th.join();
         }
         self.pg_serving.take();
+        self.pg_unix_serving.take();
         self.native_serving.take();
         self.metrics_serving.take();
         if let Some(rt) = self.runtime.take() {
@@ -3720,6 +3813,10 @@ fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String
         spec.pg_listen
     };
     spec.pg_listen = parse_opt_addr(flag_value(rest, "--pg")?, default_pg)?;
+    let pg_unix_dir = match flag_value(rest, "--pg-unix-dir")? {
+        None | Some("off" | "none") => None,
+        Some(dir) => Some(PathBuf::from(dir)),
+    };
     spec.native_listen = parse_opt_addr(flag_value(rest, "--listen")?, spec.native_listen)?;
     spec.metrics_listen = parse_opt_addr(flag_value(rest, "--metrics")?, None)?;
     if let Some(local) = flag_value(rest, "--local")? {
@@ -3790,8 +3887,13 @@ fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String
         &data_dir,
         is_replicated,
     )? {
-        SqliteEngine::Store => serve_until_stopping(Daemon::start(spec)?, ready),
-        SqliteEngine::Versioned => serve_until_stopping(Daemon::start_versioned(spec)?, ready),
+        SqliteEngine::Store => {
+            serve_until_stopping(Daemon::start_with_pg_unix(spec, pg_unix_dir)?, ready)
+        }
+        SqliteEngine::Versioned => serve_until_stopping(
+            Daemon::start_versioned_with_pg_unix(spec, pg_unix_dir)?,
+            ready,
+        ),
     }
 }
 
@@ -3844,6 +3946,9 @@ fn serve_until_stopping<S>(daemon: Daemon<S>, ready: impl FnOnce(&str)) -> anyho
     let mut parts = Vec::new();
     if let Some(pg) = daemon.pg_addr() {
         parts.push(format!("pg={pg}"));
+    }
+    if let Some(pg_unix) = daemon.pg_unix_path() {
+        parts.push(format!("pg_unix={}", pg_unix.display()));
     }
     if let Some(native) = daemon.native_addr() {
         parts.push(format!("native={native}"));
@@ -6772,7 +6877,7 @@ mod control_tests {
             ),
             lifecycle: Arc::clone(&lifecycle),
             metrics,
-            active_guard: None,
+            active_token: None,
             started: None,
             _permit: permit,
         };
@@ -6798,7 +6903,7 @@ mod control_tests {
             .expect("ObservedStatements deferred write on gen-1 must fence");
         assert!(held_pg > old_pg_fence);
         assert!(
-            obs.active_guard.is_some() && lifecycle.in_flight() == 1,
+            obs.active_token.is_some() && lifecycle.in_flight() == 1,
             "ObservedStatements must retain active_guard while reply is fenced"
         );
 
@@ -6818,7 +6923,7 @@ mod control_tests {
             Poll::Ready(Ok(()))
         ));
         assert!(
-            obs.active_guard.is_none() && lifecycle.in_flight() == 0,
+            obs.active_token.is_none() && lifecycle.in_flight() == 0,
             "ObservedStatements must release active_guard after superseded fence settles"
         );
 

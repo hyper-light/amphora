@@ -26,4 +26,5 @@ pub mod runtime;
 pub mod scram;
 pub mod session;
 pub mod settings;
+pub mod unix;
 pub mod wire;

@@ -375,21 +375,51 @@ pub(super) const COMPLETE_SELECT_0: [u8; 14] = [
 pub(super) const COMPLETE_SELECT_1: [u8; 14] = [
     b'C', 0, 0, 0, 13, b'S', b'E', b'L', b'E', b'C', b'T', b' ', b'1', 0,
 ];
+/// Exact wire size of one single-column extended-protocol `SELECT` reply carrying a 64-bit
+/// decimal integer (`BindComplete` + 7-byte `DataRow` header + 4-byte column length + 20-byte
+/// `i64::MIN` decimal + `CommandComplete` `SELECT 1` + `ReadyForQuery`), used to size a fresh
+/// output buffer in one allocation rather than repeated `Vec` growths.
+pub(super) const EXTENDED_SINGLE_ROW_MIN_BYTES: usize =
+    BIND_COMPLETE.len() + 7 + 4 + 20 + COMPLETE_SELECT_1.len() + READY_FOR_QUERY_IDLE.len();
 
 /// Writes `value` in base 10 into `out` without allocating or invoking `std::fmt`.
 pub(super) fn write_i64_decimal(out: &mut Vec<u8>, value: i64) {
+    const DIGITS: &[u8; 200] = b"\
+        0001020304050607080910111213141516171819\
+        2021222324252627282930313233343536373839\
+        4041424344454647484950515253545556575859\
+        6061626364656667686970717273747576777879\
+        8081828384858687888990919293949596979899";
     let mut buf = [0u8; 20];
     let mut mag = value.unsigned_abs();
     let mut at = buf.len();
-    loop {
+    while mag >= 100 {
+        let pair = usize::try_from(mag.checked_rem(100).unwrap_or(0)).unwrap_or(0);
+        mag = mag.checked_div(100).unwrap_or(0);
+        let pair_off = pair.saturating_mul(2);
+        at = at.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            buf.get_mut(at..at.saturating_add(2)),
+            DIGITS.get(pair_off..pair_off.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+    if mag >= 10 {
+        let pair = usize::try_from(mag).unwrap_or(0);
+        let pair_off = pair.saturating_mul(2);
+        at = at.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            buf.get_mut(at..at.saturating_add(2)),
+            DIGITS.get(pair_off..pair_off.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    } else {
         at = at.saturating_sub(1);
-        let digit = u8::try_from(mag.checked_rem(10).unwrap_or(0)).unwrap_or(0);
+        let digit = u8::try_from(mag).unwrap_or(0);
         if let Some(slot) = buf.get_mut(at) {
             *slot = b'0'.saturating_add(digit);
-        }
-        mag = mag.checked_div(10).unwrap_or(0);
-        if mag == 0 {
-            break;
         }
     }
     if value < 0 {

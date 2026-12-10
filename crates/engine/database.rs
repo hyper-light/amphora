@@ -59,7 +59,10 @@ use std::any::Any;
 use std::path::Path;
 #[cfg(host_shared_wal)]
 use std::sync::OnceLock;
-use std::{fmt, ops::Deref};
+use std::{
+    fmt,
+    ops::{Deref, DerefMut},
+};
 #[cfg(feature = "fs")]
 use storage::database::DatabaseFile;
 #[cfg(host_shared_wal)]
@@ -627,7 +630,7 @@ pub struct OpenDbAsyncState {
     encryption_key: Option<EncryptionKey>,
     make_from_btree_state: schema::MakeFromBtreeState,
     /// Schema lock held during LoadingSchema phase to ensure atomicity across IO yields
-    schema_guard: Option<sync::ArcMutexGuard<Arc<Schema>>>,
+    schema_guard: Option<SharedSchemaArcGuard>,
     /// Registry key for insertion (computed once at start)
     pub(crate) registry_key: Option<DatabaseKey>,
     /// The database being built, held across the ValidatingHeader phase yields
@@ -836,6 +839,125 @@ impl Drop for WalFlushing<'_> {
     }
 }
 
+#[cfg(not(shuttle))]
+type InnerSchemaGuard<'a> = parking_lot::MutexGuard<'a, Arc<Schema>>;
+#[cfg(shuttle)]
+type InnerSchemaGuard<'a> = sync::MutexGuard<'a, Arc<Schema>>;
+
+/// Database-wide shared schema guarded by a mutex for mutations and a monotonic publish epoch for
+/// lock-free reader validation. Any mutable borrow (`DerefMut`) increments `epoch` with
+/// `Ordering::Release` before the mutex unlocks, so connections whose `adopted_epoch` matches
+/// `epoch()` (`Ordering::Acquire`) already hold the published schema without taking the lock.
+pub(crate) struct SharedSchema {
+    inner: Arc<Mutex<Arc<Schema>>>,
+    epoch: Arc<AtomicU64>,
+}
+
+impl SharedSchema {
+    pub(crate) fn new(schema: Arc<Schema>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(schema)),
+            epoch: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> SharedSchemaGuard<'_> {
+        SharedSchemaGuard {
+            guard: self.inner.lock(),
+            epoch: &self.epoch,
+            mutated: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lock_arc(&self) -> SharedSchemaArcGuard {
+        SharedSchemaArcGuard {
+            guard: self.inner.lock_arc(),
+            epoch: Arc::clone(&self.epoch),
+            mutated: false,
+        }
+    }
+}
+
+impl Deref for SharedSchema {
+    type Target = Mutex<Arc<Schema>>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+pub(crate) struct SharedSchemaGuard<'a> {
+    guard: InnerSchemaGuard<'a>,
+    epoch: &'a AtomicU64,
+    mutated: bool,
+}
+
+impl Deref for SharedSchemaGuard<'_> {
+    type Target = Arc<Schema>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for SharedSchemaGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.mutated = true;
+        &mut self.guard
+    }
+}
+
+impl Drop for SharedSchemaGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.mutated {
+            self.epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+pub(crate) struct SharedSchemaArcGuard {
+    guard: sync::ArcMutexGuard<Arc<Schema>>,
+    epoch: Arc<AtomicU64>,
+    mutated: bool,
+}
+
+impl Deref for SharedSchemaArcGuard {
+    type Target = Arc<Schema>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for SharedSchemaArcGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.mutated = true;
+        &mut self.guard
+    }
+}
+
+impl Drop for SharedSchemaArcGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.mutated {
+            self.epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
 /// The `Database` object contains per database file state that is shared
 /// between multiple connections.
 ///
@@ -849,7 +971,7 @@ pub struct Database<
     /// Amphora (G5 step 4): the skipping summaries its connections share (executor.md decision 11).
     pub(crate) skipping: crate::skipping::SkipRegistry,
     pub(crate) allocators: DatabaseAllocators<A, F>,
-    pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
+    pub(crate) schema: SharedSchema,
     /// Storage generation ID that [`Self::schema`] was last populated from (`0` before the first
     /// `install_snapshot` reload; incremented monotonically via [`Self::replace_schema_for_gen`]).
     pub(crate) schema_gen: AtomicU64,
@@ -1124,11 +1246,11 @@ impl Database {
             allocators,
             path,
             wal_path,
-            schema: Arc::new(Mutex::new(Arc::new({
+            schema: SharedSchema::new(Arc::new({
                 let mut s = Schema::with_options(enable_custom_types, dialect.as_ref())?;
                 s.generated_columns_enabled = opts.enable_generated_columns;
                 s
-            }))),
+            })),
             schema_gen: AtomicU64::new(0),
             _shared_page_cache: shared_page_cache,
             learned_costs,
@@ -3360,9 +3482,13 @@ impl Database {
         versioned_override: Option<Arc<crate::storage::versioned::switch::Switch>>,
     ) -> Result<Arc<Connection>> {
         let encryption_cipher = self.encryption_cipher_mode.get();
-        let (initial_schema, db_schema_gen) = {
+        let (initial_schema, db_schema_gen, initial_schema_epoch) = {
             let guard = self.schema.lock();
-            (guard.clone(), self.schema_gen.load(Ordering::Acquire))
+            (
+                guard.clone(),
+                self.schema_gen.load(Ordering::Acquire),
+                self.schema.epoch(),
+            )
         };
         let versioned = match versioned_override {
             Some(switch) => Some(switch),
@@ -3393,7 +3519,7 @@ impl Database {
             db: self.clone(),
             context,
             pager: ArcSwap::new(pager),
-            schema: RwLock::new(initial_schema),
+            schema: crate::connection::ConnSchema::new(initial_schema, initial_schema_epoch),
             speculative_base_schema: crate::sync::Mutex::new(None),
             database_schemas: RwLock::new(HashMap::default()),
             pinned_attached_schemas: RwLock::new(HashMap::default()),
@@ -3467,10 +3593,10 @@ impl Database {
                 crate::connection::JoinSearchBudget::Fixed,
             ),
             carried_join_orders: crate::connection::AtomicCarriedJoinOrders::new(
-                crate::connection::CarriedJoinOrders::Off,
+                crate::connection::CarriedJoinOrders::WithinMargin,
             ),
             bushy_left_join_probes: crate::connection::AtomicBushyLeftJoinProbes::new(
-                crate::connection::BushyLeftJoinProbes::Off,
+                crate::connection::BushyLeftJoinProbes::ByCost,
             ),
             background_search: crate::connection::AtomicBackgroundSearch::new(
                 crate::connection::BackgroundSearch::Off,
@@ -3485,8 +3611,8 @@ impl Database {
             star_filter_order: crate::connection::AtomicStarFilterOrder::new(
                 crate::connection::StarFilterOrder::Planned,
             ),
-            sorted_fetches: AtomicBool::new(false),
-            adaptive_joins: AtomicBool::new(false),
+            sorted_fetches: AtomicBool::new(true),
+            adaptive_joins: AtomicBool::new(true),
             adaptive_join_switches: AtomicU64::new(0),
             adaptive_replans: AtomicU64::new(0),
             adaptive_build_checks: AtomicU64::new(0),
@@ -3498,10 +3624,10 @@ impl Database {
             adaptive_handoffs: AtomicU64::new(0),
             pinned_cost_weights: crate::sync::RwLock::new(None),
             automatic_indexes: AtomicBool::new(true),
-            parallel_mode: AtomicBool::new(false),
-            parallel_limit: AtomicBool::new(false),
+            parallel_mode: AtomicBool::new(true),
+            parallel_limit: AtomicBool::new(true),
             parallel_cores: std::sync::atomic::AtomicUsize::new(0),
-            parallel_join_direct: AtomicBool::new(false),
+            parallel_join_direct: AtomicBool::new(true),
             parallel_outer_probe: crate::connection::AtomicOuterJoinProbe::new(
                 crate::connection::OuterJoinProbe::Padded,
             ),
@@ -3511,12 +3637,12 @@ impl Database {
             morsel_join_direct_rows: AtomicU64::new(0),
             morsel_outer: crate::vdbe::morsel_scan::OuterCounters::default(),
             parallel_searched_links: crate::connection::AtomicSearchedLinks::new(
-                crate::connection::SearchedLinks::Off,
+                crate::connection::SearchedLinks::Seek,
             ),
-            real_sums: crate::connection::AtomicRealSums::new(crate::connection::RealSums::Serial),
+            real_sums: crate::connection::AtomicRealSums::new(crate::connection::RealSums::Exact),
             morsel_searched_links: AtomicU64::new(0),
             morsel_seek_links: AtomicU64::new(0),
-            vectorized_scans: AtomicBool::new(false),
+            vectorized_scans: AtomicBool::new(true),
             enable_load_extension: AtomicBool::new(self.can_load_extensions()),
             fk_pragma: AtomicBool::new(false),
             recursive_triggers: AtomicBool::new(false),

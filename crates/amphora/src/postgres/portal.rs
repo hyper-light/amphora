@@ -862,7 +862,7 @@ enum CompiledKey {
 /// matching the same key at the same generation runs it rather than compiling its own; the engine
 /// recompiles a program whose connection settings changed (its `PrepareContext`).
 pub(super) struct Compiled {
-    statement: Statement,
+    statement: Box<Statement>,
     key: CompiledKey,
     generation: u64,
     held: Option<Charge>,
@@ -892,7 +892,11 @@ impl Keep {
 
     /// Gives `statement`, compiled from `source`, back to the statement it came from, in place of
     /// any program kept there; a program that can't be made ready again is let go.
-    pub(super) fn give_back(self, mut statement: Statement, source: &StmtSource) {
+    pub(super) fn give_back(self, statement: Statement, source: &StmtSource) {
+        self.give_back_boxed(Box::new(statement), source);
+    }
+
+    fn give_back_boxed(self, mut statement: Box<Statement>, source: &StmtSource) {
         if statement.reset().is_err() {
             return;
         }
@@ -909,7 +913,11 @@ impl Keep {
 
     /// Gives `statement`, compiled from the prepared statement's [`WireTemplatePlan`], back with
     /// zero `String` allocation.
-    pub(super) fn give_back_template(self, mut statement: Statement) {
+    pub(super) fn give_back_template(self, statement: Statement) {
+        self.give_back_template_boxed(Box::new(statement));
+    }
+
+    fn give_back_template_boxed(self, mut statement: Box<Statement>) {
         if statement.reset().is_err() {
             return;
         }
@@ -929,11 +937,11 @@ impl Prepared {
     /// Its kept program, taken to run, where it was compiled from `source` at `generation`. A kept
     /// program that wasn't is let go: the generation it was compiled at never comes back, and the
     /// program this run compiles takes its place.
-    fn take_compiled(
+    fn take_compiled_boxed(
         &self,
         source: &StmtSource,
         generation: u64,
-    ) -> Option<(Statement, Option<Charge>)> {
+    ) -> Option<(Box<Statement>, Option<Charge>)> {
         let kept = self.compiled.try_borrow_mut().ok()?.take()?;
         let matches = kept.generation == generation
             && match (&kept.key, source) {
@@ -950,15 +958,23 @@ impl Prepared {
         }
     }
 
-    /// Its kept template program, taken to run, where it was compiled from the statement's
-    /// [`WireTemplatePlan`] at `generation` (zero SQL string comparison).
-    fn take_template_compiled(&self, generation: u64) -> Option<(Statement, Option<Charge>)> {
+    /// Its kept template program, taken to run as an 8-byte `Box<Statement>` move (zero multi-KiB
+    /// `Statement` `memmove`), where it was compiled from [`WireTemplatePlan`] at `generation`.
+    fn take_template_compiled_boxed(
+        &self,
+        generation: u64,
+    ) -> Option<(Box<Statement>, Option<Charge>)> {
         let kept = self.compiled.try_borrow_mut().ok()?.take()?;
         if kept.generation == generation && kept.key == CompiledKey::Template {
             Some((kept.statement, kept.held))
         } else {
             None
         }
+    }
+
+    fn take_template_compiled(&self, generation: u64) -> Option<(Statement, Option<Charge>)> {
+        self.take_template_compiled_boxed(generation)
+            .map(|(stmt, held)| (*stmt, held))
     }
 
     /// Its kept program, taken out: none where it keeps none.
@@ -2919,11 +2935,17 @@ impl Executor {
             return Err(aborted());
         }
         let values_after_header = unit.values;
+        let kept = !unit.portal_ends || self.block == Block::Explicit;
         // Drop any prior unnamed portal first so its charge refunds into the session's `Lease`
         // spare before any new portal charge is taken.
-        self.portals.insert("", Portal::undefined());
+        if kept {
+            self.portals.insert("", Portal::undefined());
+        } else {
+            self.portals.remove("");
+        }
         self.take_snapshot()?;
 
+        let generation = self.schema_generation_now()?;
         let AnalyzedRef {
             query,
             meta,
@@ -2931,7 +2953,7 @@ impl Executor {
             any_point,
         } = {
             let session = self.analysis(Some(self.began));
-            self.analysis_of(prepared, id, &session)?
+            self.analysis_of_at_gen(prepared, id, &session, generation)?
         };
         self.may_run(&query)?;
         if query.locking.is_some() {
@@ -2954,7 +2976,7 @@ impl Executor {
                     describe: unit.describe,
                     portal_ends: unit.portal_ends,
                     keep_portal: true,
-                    schema_gen: None,
+                    schema_gen: Some(generation),
                 },
                 out,
             )?
@@ -2963,8 +2985,8 @@ impl Executor {
         }
 
         enum SelectProgram {
-            Template(Statement, Keep),
-            Lowered(Statement, Keep, StmtSource),
+            Template(Box<Statement>, Keep),
+            Lowered(Box<Statement>, Keep, StmtSource),
             Refused(PgError),
         }
 
@@ -2975,7 +2997,8 @@ impl Executor {
             let (result_formats, saw_null) =
                 self.decode_wire_into_scratch("", prepared, &param_formats, &mut vals)?;
             if !saw_null || tpl.null_safe {
-                let (statement, keep) = self.compiled_template_from_scratch(prepared, tpl)?;
+                let (statement, keep) =
+                    self.compiled_template_from_scratch_boxed_at_gen(prepared, tpl, generation)?;
                 fast_result = Some((SelectProgram::Template(statement, keep), result_formats));
             }
         }
@@ -2990,8 +3013,9 @@ impl Executor {
                     .as_ref()
                     .filter(|t| t.null_safe || params.iter().all(Option::is_some))
                 {
-                    let (statement, keep) =
-                        self.compiled_template_from_values(prepared, tpl, &params)?;
+                    let (statement, keep) = self.compiled_template_from_values_boxed_at_gen(
+                        prepared, tpl, &params, generation,
+                    )?;
                     SelectProgram::Template(statement, keep)
                 } else {
                     self.lowerings.set(self.lowerings.get().saturating_add(1));
@@ -3001,7 +3025,7 @@ impl Executor {
                         Err(error) if error.runs => SelectProgram::Refused(refusal(error, sql)),
                         Err(error) => return Err(refusal(error, sql)),
                         Ok(lowered) => {
-                            let (statement, keep) = self.compiled(prepared, &lowered)?;
+                            let (statement, keep) = self.compiled_boxed(prepared, &lowered)?;
                             SelectProgram::Lowered(statement, keep, lowered.source)
                         }
                     }
@@ -3014,7 +3038,6 @@ impl Executor {
         formats_fit(&formats, columns.len())?;
         let meta_bytes = meta.as_deref().map_or(0, WireResultMeta::held_bytes);
         let fmt_bytes = formats.heap_bytes();
-        let kept = !unit.portal_ends || self.block == Block::Explicit;
         let held: Vec<LeasedCharge> = if kept {
             let bytes = std::mem::size_of::<Portal>()
                 .saturating_add(meta_bytes)
@@ -3043,7 +3066,7 @@ impl Executor {
             SelectProgram::Template(mut statement, keep) => {
                 let sent = self.send_run(&mut statement, columns, &formats, unkept, out);
                 if matches!(sent, Sent::Run(Ok(()))) {
-                    keep.give_back_template(statement);
+                    keep.give_back_template_boxed(statement);
                 } else {
                     drop(statement);
                     drop(keep);
@@ -3053,7 +3076,7 @@ impl Executor {
             SelectProgram::Lowered(mut statement, keep, source) => {
                 let sent = self.send_run(&mut statement, columns, &formats, unkept, out);
                 if matches!(sent, Sent::Run(Ok(()))) {
-                    keep.give_back(statement, &source);
+                    keep.give_back_boxed(statement, &source);
                 } else {
                     drop(statement);
                     drop(source);
@@ -3612,11 +3635,13 @@ impl Executor {
                         out.truncate(start);
                         return Sent::Run(Err(error));
                     }
-                    return Sent::Run(complete(out, "SELECT 1"));
+                    out.extend_from_slice(&wire::COMPLETE_SELECT_1);
+                    return Sent::Run(Ok(()));
                 }
                 (Ok(Some(false)), None) => {
                     out.truncate(start);
-                    return Sent::Run(complete(out, "SELECT 0"));
+                    out.extend_from_slice(&wire::COMPLETE_SELECT_0);
+                    return Sent::Run(Ok(()));
                 }
                 (Ok(None), None) => out.truncate(start),
             }
@@ -4050,13 +4075,23 @@ impl Executor {
         home: &Rc<Prepared>,
         lowered: &LoweredStmt,
     ) -> Result<(Statement, Keep), PgError> {
+        let (statement, keep) = self.compiled_boxed(home, lowered)?;
+        Ok((*statement, keep))
+    }
+
+    fn compiled_boxed(
+        &self,
+        home: &Rc<Prepared>,
+        lowered: &LoweredStmt,
+    ) -> Result<(Box<Statement>, Keep), PgError> {
         let now = self.schema_generation_now()?;
-        let (mut statement, held, generation) = match home.take_compiled(&lowered.source, now) {
+        let (mut statement, held, generation) = match home.take_compiled_boxed(&lowered.source, now)
+        {
             Some((statement, held)) => (statement, held, now),
             None => {
                 self.compiles.set(self.compiles.get().saturating_add(1));
                 let conn = self.conn()?;
-                let statement = lowered.source.prepare(conn).map_err(engine)?;
+                let statement = Box::new(lowered.source.prepare(conn).map_err(engine)?);
                 let held = self.charge(compiled_bytes(&statement, lowered))?;
                 // The schema the program was compiled against: `prepare` takes up one another
                 // connection committed since `now`.
@@ -4086,6 +4121,24 @@ impl Executor {
         self.take_or_prepare_template_at_gen(home, source, now)
     }
 
+    fn take_or_prepare_template_boxed_at_gen(
+        &self,
+        home: &Rc<Prepared>,
+        source: &StmtSource,
+        now: u64,
+    ) -> Result<(Box<Statement>, Option<Charge>, u64), PgError> {
+        match home.take_template_compiled_boxed(now) {
+            Some((statement, held)) => Ok((statement, held, now)),
+            None => {
+                self.compiles.set(self.compiles.get().saturating_add(1));
+                let conn = self.conn()?;
+                let statement = Box::new(source.prepare(conn).map_err(engine)?);
+                let held = self.charge(compiled_template_bytes(&statement, source))?;
+                Ok((statement, held, conn.schema_generation()))
+            }
+        }
+    }
+
     fn take_or_prepare_template_at_gen(
         &self,
         home: &Rc<Prepared>,
@@ -4102,6 +4155,64 @@ impl Executor {
                 Ok((statement, held, conn.schema_generation()))
             }
         }
+    }
+
+    fn compiled_template_from_scratch_boxed_at_gen(
+        &self,
+        home: &Rc<Prepared>,
+        tpl: &WireTemplatePlan,
+        now: u64,
+    ) -> Result<(Box<Statement>, Keep), PgError> {
+        let (mut statement, held, generation) =
+            self.take_or_prepare_template_boxed_at_gen(home, &tpl.source, now)?;
+        let bound = {
+            let scratch = self.stored_scratch.try_borrow().map_err(|_| {
+                PgError::error(
+                    SqlState::INTERNAL_ERROR,
+                    "parameter scratch buffer already borrowed",
+                )
+            })?;
+            tpl.bind_from_stored(&mut statement, &scratch, self.began, &self.time_zone)
+        };
+        if let Err(error) = bound {
+            drop(statement);
+            drop(held);
+            return Err(error);
+        }
+        Ok((
+            statement,
+            Keep {
+                home: Rc::clone(home),
+                generation,
+                held,
+            },
+        ))
+    }
+
+    fn compiled_template_from_values_boxed_at_gen(
+        &self,
+        home: &Rc<Prepared>,
+        tpl: &WireTemplatePlan,
+        params: &[Option<Value>],
+        now: u64,
+    ) -> Result<(Box<Statement>, Keep), PgError> {
+        let (mut statement, held, generation) =
+            self.take_or_prepare_template_boxed_at_gen(home, &tpl.source, now)?;
+        if let Err(error) =
+            tpl.bind_from_values(&mut statement, params, self.began, &self.time_zone)
+        {
+            drop(statement);
+            drop(held);
+            return Err(error);
+        }
+        Ok((
+            statement,
+            Keep {
+                home: Rc::clone(home),
+                generation,
+                held,
+            },
+        ))
     }
 
     fn compiled_template_from_scratch_at_gen(
@@ -5314,7 +5425,32 @@ impl Executor {
         let Some(pipeline) = unit.pipeline.as_ref() else {
             return Ok(None);
         };
-        if pipeline.rest.is_empty() || self.block != Block::None {
+        let rest = pipeline.rest;
+        if rest.is_empty() || self.block != Block::None {
+            return Ok(None);
+        }
+        // Reject single-query `Bind + Execute + Sync` immediately before acquiring schema locks,
+        // analyzing, or charging `SelectBatchScratch`: an AMAC batch requires >= 2 consecutive
+        // `Bind` frames targeting the same prepared statement.
+        let (first_has_sync, mut cursor) = match whole(rest) {
+            Some((b'S', [], slen)) => (true, slen),
+            _ => (false, 0),
+        };
+        let Some((b'B', second_body, second_len)) = whole(rest.get(cursor..).unwrap_or_default())
+        else {
+            return Ok(None);
+        };
+        let Some(second_after_bind) = cursor.checked_add(second_len) else {
+            return Ok(None);
+        };
+        let Some(second_unit) = Paired::read(
+            second_body,
+            rest.get(second_after_bind..).unwrap_or_default(),
+            whole,
+        ) else {
+            return Ok(None);
+        };
+        if second_unit.statement != unit.statement {
             return Ok(None);
         }
         let conn = self.conn()?;
@@ -5373,11 +5509,6 @@ impl Executor {
         };
 
         let _clear_batch = ClearSelectBatchOnDrop::new(&self.select_batch_scratch);
-        let rest = pipeline.rest;
-        let (first_has_sync, mut cursor) = match whole(rest) {
-            Some((b'S', [], slen)) => (true, slen),
-            _ => (false, 0),
-        };
         let sync_per_op = first_has_sync;
         let mut last_portal_ends = unit.portal_ends;
         let mut ended_with_sync = first_has_sync;
@@ -5509,7 +5640,7 @@ impl Executor {
         };
 
         let Ok((mut statement, held, compiled_gen)) =
-            self.take_or_prepare_template_at_gen(prepared, &tpl.source, generation)
+            self.take_or_prepare_template_boxed_at_gen(prepared, &tpl.source, generation)
         else {
             return Ok(None);
         };
@@ -5519,12 +5650,12 @@ impl Executor {
             held,
         };
         if !statement.is_point_select_batch_eligible() {
-            keep.give_back_template(statement);
+            keep.give_back_template_boxed(statement);
             return Ok(None);
         }
 
         let Some(burst) = conn.begin_read_burst().map_err(engine)? else {
-            keep.give_back_template(statement);
+            keep.give_back_template_boxed(statement);
             return Ok(None);
         };
 
@@ -5681,13 +5812,13 @@ impl Executor {
             Ok(Some(_found)) => {
                 if let Err(err) = burst.finish() {
                     out.truncate(batch_start);
-                    keep.give_back_template(statement);
+                    keep.give_back_template_boxed(statement);
                     if matches!(err, LimboError::SerializationFailure) {
                         return Ok(None);
                     }
                     return self.finish_extended_unit(Err(engine(err)), out).map(Some);
                 }
-                keep.give_back_template(statement);
+                keep.give_back_template_boxed(statement);
                 pipeline.extra_consumed.set(cursor);
                 self.amac_select_batches
                     .set(self.amac_select_batches.get().saturating_add(1));
@@ -5731,7 +5862,7 @@ impl Executor {
             Ok(None) => {
                 out.truncate(batch_start);
                 let _ = burst.finish();
-                keep.give_back_template(statement);
+                keep.give_back_template_boxed(statement);
                 Ok(None)
             }
             Err((_pg_err, Some(LimboError::Interrupt))) => {

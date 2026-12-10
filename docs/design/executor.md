@@ -506,7 +506,7 @@ and 5b no faster per row than on the parent.
 
 ## 8. A scan, its aggregates and a hash join's probe run on every core, in morsels
 
-**Decision.** Behind a switch (`vdbe/morsel.rs`, `ParallelMode`, off by default), a pipeline (a
+**Decision.** Controlled by `vdbe/morsel.rs` (`ParallelMode`, on by default), a pipeline (a
 scan with its filter and its grouped or whole-table aggregates, or a hash join's probe side) runs
 morsel by morsel on several threads (QT.6, the query-time plan's step 6; G5 step 3). A dispatcher,
 one atomic counter, hands the next morsel (a contiguous run of input rows) to whichever worker
@@ -576,7 +576,7 @@ tables of many leaves, sparse and negative rowids among them, at 1 to 8 workers 
 sizes equal the VDBE's serial SQL answers (T-QT.6.7); a probe read in leaf morsels equals the
 VDBE's join in its order (T-QT.6.8); an INTEGER PRIMARY KEY reads its rowid (T-QT.6.9).
 
-**The VDBE's hook.** With `Connection::set_parallel_mode` on (off by default), a top-level SELECT
+**The VDBE's hook.** With `Connection::set_parallel_mode` on (on by default), a top-level SELECT
 whose whole work is one rowid table read whole with its filter and aggregates is emitted as
 `Insn::MorselAggregate` and a row loop over `Insn::MorselNext`, ahead of the statement's serial
 loop (`translate/parallel.rs`). Only shapes whose answers equal the serial loop's qualify: columns
@@ -687,7 +687,7 @@ claimed (`Pipeline::done`), so no morsel is claimed once that many are kept, and
 scanning once it alone holds that many. A morsel claimed always runs, and morsels are claimed in
 leaf order, so the morsels run are a prefix of the table and the first `want` rows in leaf order
 are exactly the serial loop's; the hook's row loop then counts the OFFSET and LIMIT down as it
-does for joins. This runs behind its own switch, `Connection::set_parallel_limit`, off by default:
+does for joins. This runs behind its own switch, `Connection::set_parallel_limit`, on by default:
 off is the control, and the serial loop answers. T-QT.6.16 checks random filters and result
 expressions against the serial loop at 1, 2, 3, 4 and 8 stated cores, with and without a LIMIT;
 under a LIMIT, that the row count is the serial one, that every row is in the serial result, that
@@ -754,8 +754,8 @@ written into registers and the body's code stepped, where the fold read only the
 aggregates named. A join's body with no ON or WHERE term left past the hash keys and the tables'
 own `Predicate`s, and every output a column or a rowid of the joined row, gets `MorselBody::direct`,
 each output's place in the joined row (the very register the body's copy reads); with
-`Connection::set_parallel_join_direct` on, a worker copies those values and runs no code, `no_real`
-still checked. Off by default (the body runs, as lane qs6-12 left it) until the A/B decides:
+`Connection::set_parallel_join_direct` on (on by default), a worker copies those values and runs no
+code, `no_real` still checked (`false` runs the copied body as the A/B control):
 T-QT.6.20 times simple joins on 054ace65 (the fold) and here (body, and direct) at 1 to 32 cores,
 p50, p99 and p99.9; T-QT.6.21 checks direct against the serial loop. An outer join never copies.
 
@@ -825,8 +825,8 @@ statement, so a statement's charge bounds what it held at once).
 Planned by cost, a join onto a primary key or an indexed column is an index nested loop: the
 joined table is read by a seek per row of the tables before it (`Search::RowidEq`, `Search::Seek`),
 and the hook declined it, so the commonest join of all ran on the serial loop unless the planner
-chose a hash join somewhere in it. `Connection::set_parallel_searched_links` (`SearchedLinks::Off`,
-today's, the control) lets `shape_join` and `shape_chain` take such a table past the first as a
+chose a hash join somewhere in it. `Connection::set_parallel_searched_links` (`SearchedLinks::Seek`
+by default; `Off` is the A/B control) lets `shape_join` and `shape_chain` take such a table past the first as a
 link keyed by its equalities with the tables before it, as they already take a seek in an index
 the statement builds. It is correct because the hook tests every term, consumed or not, on the
 joined row: the rows a seek skips fail the terms it was made from. Two candidates, for the
@@ -970,7 +970,7 @@ costs, is T-QT.6.26's run of record to say (qs6-14's plan, step 4: the leftover 
 
 ## 9. A table scan decodes each leaf once into column batches, behind a switch
 
-**Decision.** With `Connection::set_vectorized_scans` on (off by default; QT.7, the query-time
+**Decision.** With `Connection::set_vectorized_scans` on (on by default; QT.7, the query-time
 plan's step 7, with G5 step 2), a read-only statement's scanned table cursors, those it rewinds or
 moves to their last row and never seeks, read their columns from a batch (`vdbe/leaf_batch.rs`).
 When a Column or ColumnRange reads a row the cursor's batch doesn't hold, the cells of the leaf

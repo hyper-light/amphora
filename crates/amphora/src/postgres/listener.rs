@@ -28,6 +28,8 @@ use std::time::Duration;
 use anyhow::{Context, anyhow, ensure};
 use hyper_rt::RtError;
 use hyper_rt::futures::sleep;
+#[cfg(unix)]
+use hyper_rt::local::LocalStream;
 use hyper_rt::runtime::Runtime;
 use hyper_rt::tcp::{ConnectionBudget, Serving, TcpListener, TcpStream};
 use hyper_tls::pki_types::pem::PemObject;
@@ -39,6 +41,7 @@ use super::coalesce::{Coalescer, has_non_default_startup_gucs};
 use super::execute::{Committer, Database, Executor, SessionRole};
 use super::scram::{self, Binding, ScramSecret};
 use super::session::{Config, Next, Role, Roles, Seed, Session, direct_tls_alpn};
+use super::unix::{PgUnixServing, serve_pg_unix};
 use super::wire::{self, PgError, SqlState};
 #[cfg(feature = "cli")]
 use crate::memory::StorageMemory;
@@ -60,7 +63,7 @@ static PG_TLS_PROVIDER: LazyLock<hyper_tls::crypto::CryptoProvider> =
     LazyLock::new(hyper_tls::crypto::aws_lc_rs::default_provider);
 
 #[cfg(feature = "cli")]
-pub const USAGE: &str = "usage: amphora postgres --listen <addr> --roles <file> --database <file> [--cert <pem> --key <pem>] [--max-connections <n>]\n";
+pub const USAGE: &str = "usage: amphora postgres --listen <addr> --roles <file> --database <file> [--pg-unix-dir <dir>] [--cert <pem> --key <pem>] [--max-connections <n>]\n";
 
 /// Immutable snapshot of validated PostgreSQL server TLS credentials and its RFC 5929 §4.1
 /// `tls-server-end-point` channel-binding digest.
@@ -371,13 +374,62 @@ impl AsyncTlsStream {
     }
 }
 
-/// Active transport under one PostgreSQL wire session: plaintext TCP before upgrade or TLS after.
+/// One Apple Silicon L1/L2 cache line (two 64-byte x86/ARM lines): inline wake read buffer for
+/// parked Unix domain socket sessions so a single-query `Bind + Execute + Sync` arrives in one
+/// `read()` syscall while keeping zero idle heap allocation (`AC-MB.1.2`).
+const UNIX_WAKE_PEEK_BYTES: usize = 128;
+
+#[cfg(unix)]
+async fn try_read_unix(local: &LocalStream, dst: &mut [u8]) -> Result<Option<usize>, TlsIoError> {
+    let mut read_fut = std::pin::pin!(local.read(dst));
+    std::future::poll_fn(|cx| match read_fut.as_mut().poll(cx) {
+        Poll::Ready(Ok(n)) => Poll::Ready(Ok(Some(n))),
+        Poll::Ready(Err(err)) => Poll::Ready(Err(TlsIoError::Socket(err))),
+        Poll::Pending => Poll::Ready(Ok(None)),
+    })
+    .await
+}
+
+#[cfg(unix)]
+async fn take_unread_unix(local: &LocalStream, limit: usize) -> Result<usize, RtError> {
+    let limit = limit.min(UNREAD_TAKEN_AT_CLOSE);
+    let mut sent = [0u8; PQ_RECV_BUFFER_SIZE];
+    let mut taken = 0usize;
+    while taken < limit {
+        let room = sent
+            .get_mut(..limit.saturating_sub(taken).min(PQ_RECV_BUFFER_SIZE))
+            .unwrap_or_default();
+        match try_read_unix(local, room).await {
+            Ok(Some(read)) if read > 0 => taken = taken.saturating_add(read),
+            Ok(_) => break,
+            Err(TlsIoError::Socket(err)) => return Err(err),
+            Err(_) => break,
+        }
+    }
+    Ok(taken)
+}
+
+/// Active transport under one PostgreSQL wire session: plaintext TCP before upgrade, TLS after,
+/// or a local Unix domain socket stream.
 pub(crate) enum PgTransport {
     Plain(TcpStream),
     Tls(Box<AsyncTlsStream>),
+    #[cfg(unix)]
+    Unix(LocalStream),
 }
 
 impl PgTransport {
+    fn is_unix(&self) -> bool {
+        #[cfg(unix)]
+        {
+            matches!(self, Self::Unix(_))
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     pub(crate) async fn flush(&mut self, out: &mut Vec<u8>) -> Result<(), TlsIoError> {
         if out.is_empty() {
             return Ok(());
@@ -391,6 +443,8 @@ impl PgTransport {
         match self {
             Self::Plain(stream) => stream.write_all(bytes).await.map_err(TlsIoError::Socket),
             Self::Tls(tls) => tls.write_all(bytes).await,
+            #[cfg(unix)]
+            Self::Unix(local) => local.write_all(bytes).await.map_err(TlsIoError::Socket),
         }
     }
 
@@ -405,23 +459,44 @@ impl PgTransport {
                 Ok(())
             }
             Self::Tls(tls) => tls.shutdown(unread).await,
+            #[cfg(unix)]
+            Self::Unix(local) => {
+                take_unread_unix(local, unread)
+                    .await
+                    .map_err(TlsIoError::Socket)?;
+                let _ = local.shutdown(hyper_rt::tcp::Shutdown::Write);
+                Ok(())
+            }
         }
     }
 
     /// Reads into `dst` what the socket holds now, without waiting: `None` when it would block,
     /// `Some(0)` at the peer's end.
-    fn try_read(&mut self, dst: &mut [u8]) -> Result<Option<usize>, TlsIoError> {
+    async fn try_read(&mut self, dst: &mut [u8]) -> Result<Option<usize>, TlsIoError> {
         match self {
             Self::Plain(stream) => stream.try_read(dst).map_err(TlsIoError::Socket),
             Self::Tls(tls) => tls.try_read(dst),
+            #[cfg(unix)]
+            Self::Unix(local) => try_read_unix(local, dst).await,
         }
     }
 
-    /// Waits until the socket is readable (or a spurious wake).
-    async fn readable(&mut self) -> Result<(), TlsIoError> {
+    /// Waits until the socket is readable (or, on Unix domain sockets, reads the first wake chunk
+    /// directly into `peek` in one syscall so parked sessions hold zero heap bytes).
+    async fn wait_readable(&mut self, peek: &mut [u8]) -> Result<Option<usize>, TlsIoError> {
         match self {
-            Self::Plain(stream) => stream.readable().await.map_err(TlsIoError::Socket),
-            Self::Tls(tls) => tls.readable().await,
+            Self::Plain(stream) => {
+                let _ = peek;
+                stream.readable().await.map_err(TlsIoError::Socket)?;
+                Ok(None)
+            }
+            Self::Tls(tls) => {
+                let _ = peek;
+                tls.readable().await?;
+                Ok(None)
+            }
+            #[cfg(unix)]
+            Self::Unix(local) => local.read(peek).await.map(Some).map_err(TlsIoError::Socket),
         }
     }
 
@@ -433,20 +508,36 @@ impl PgTransport {
     }
 }
 
-/// A session's receive buffer (docs/design/daemon.md section 3): the bytes read and not yet
-/// stepped are `buf[head..tail]`. `buf` is zero-filled only when it grows, so a read never fills
-/// it; stepping a frame moves `head`, and the unread bytes move to the front only when the room
-/// past `tail` is too short for the next read. Empty, it holds no buffer at all ([`Self::release`]).
-#[derive(Default)]
+/// A session's receive buffer (docs/design/daemon.md section 3): small single-query Unix wake
+/// chunks (`< UNIX_WAKE_PEEK_BYTES`) stay in `inline` with zero heap allocation and zero budget
+/// syscalls; larger frames or bursts promote to `buf`, charged to the memory budget before growth.
+/// When `buf` is empty, unread bytes live in `inline[head..tail]`; otherwise in `buf[head..tail]`.
+/// Empty, it holds no heap buffer at all ([`Self::release`]).
 struct Inbox {
+    inline: [u8; UNIX_WAKE_PEEK_BYTES],
     buf: Vec<u8>,
     head: usize,
     tail: usize,
 }
 
+impl Default for Inbox {
+    fn default() -> Self {
+        Self {
+            inline: [0u8; UNIX_WAKE_PEEK_BYTES],
+            buf: Vec::new(),
+            head: 0,
+            tail: 0,
+        }
+    }
+}
+
 impl Inbox {
     fn unread(&self) -> &[u8] {
-        self.buf.get(self.head..self.tail).unwrap_or_default()
+        if self.buf.is_empty() {
+            self.inline.get(self.head..self.tail).unwrap_or_default()
+        } else {
+            self.buf.get(self.head..self.tail).unwrap_or_default()
+        }
     }
 
     fn len(&self) -> usize {
@@ -466,6 +557,28 @@ impl Inbox {
         }
     }
 
+    /// Inline buffer passed to [`PgTransport::wait_readable`] on Unix domain sockets.
+    fn peek_buf(&mut self) -> &mut [u8] {
+        &mut self.inline
+    }
+
+    /// Records `n` bytes read directly into [`Self::peek_buf`] while `self` holds no heap buffer
+    /// and no prior unread bytes.
+    fn filled_inline(&mut self, n: usize) {
+        self.head = 0;
+        self.tail = n.min(self.inline.len());
+    }
+
+    /// Copies `n` bytes read into [`Self::peek_buf`] onto the end of the heap buffer after
+    /// [`Self::make_room`].
+    fn append_peek(&mut self, n: usize) {
+        let end = self.tail.saturating_add(n);
+        if let (Some(dst), Some(src)) = (self.buf.get_mut(self.tail..end), self.inline.get(..n)) {
+            dst.copy_from_slice(src);
+            self.tail = end;
+        }
+    }
+
     /// The length the buffer needs for a read toward `total` unread bytes: the whole frame, and
     /// never less than one `chunk`, PostgreSQL's one read (`PQ_RECV_BUFFER_SIZE - PqRecvLength`,
     /// REL_19_0 src/backend/libpq/pqcomm.c `pq_recvbuf`). A buffer already that long keeps its
@@ -474,12 +587,29 @@ impl Inbox {
         total.max(chunk).max(self.buf.len())
     }
 
-    /// Makes the buffer `len` long ([`Self::wanted`]) with room past the unread bytes for the read
-    /// PostgreSQL makes toward `total`: the rest of the frame, or up to one `chunk` in all. The
-    /// unread bytes move to the front only when the room past them is shorter than that, and only
-    /// the bytes the buffer never held are zero-filled.
+    /// Makes the heap buffer `len` long ([`Self::wanted`]) with room past the unread bytes for the
+    /// read PostgreSQL makes toward `total`: the rest of the frame, or up to one `chunk` in all.
+    /// Any unread bytes in `inline` are copied to the front of the newly allocated heap buffer.
     fn make_room(&mut self, len: usize, total: usize, chunk: usize) {
         let unread = self.len();
+        if self.buf.is_empty() {
+            if len == 0 {
+                return;
+            }
+            self.buf.reserve_exact(len);
+            self.buf.resize(len, 0);
+            if unread > 0
+                && let (Some(dst), Some(src)) = (
+                    self.buf.get_mut(..unread),
+                    self.inline.get(self.head..self.tail),
+                )
+            {
+                dst.copy_from_slice(src);
+            }
+            self.head = 0;
+            self.tail = unread.min(self.buf.len());
+            return;
+        }
         let missing = total.max(chunk).saturating_sub(unread);
         if self.buf.len().saturating_sub(self.tail) >= missing && len <= self.buf.len() {
             return;
@@ -521,6 +651,12 @@ impl Inbox {
 
     /// Takes the unread bytes out, leaving the inbox empty and holding nothing.
     fn take(&mut self) -> Vec<u8> {
+        if self.buf.is_empty() {
+            let out = self.unread().to_vec();
+            self.head = 0;
+            self.tail = 0;
+            return out;
+        }
         let mut buf = std::mem::take(&mut self.buf);
         buf.truncate(self.tail);
         buf.drain(..self.head.min(buf.len()));
@@ -529,7 +665,7 @@ impl Inbox {
         buf
     }
 
-    /// Gives the buffer back: an idle session holds no receive room (AC-MB.1.2).
+    /// Gives the heap buffer back: an idle session holds no receive room (AC-MB.1.2).
     fn release(&mut self) {
         self.buf = Vec::new();
         self.head = 0;
@@ -774,6 +910,38 @@ impl Listener {
         )
     }
 
+    /// Serves `<dir>/.s.PGSQL.<port>` on every shard of `runtime` through the same unified
+    /// [`drive_pg_session`] path and process-wide `max_connections` limit as [`Self::serve_all`].
+    pub fn serve_unix(
+        self: Arc<Self>,
+        runtime: &Runtime,
+        dir: &Path,
+        port: u16,
+        backlog: u32,
+    ) -> anyhow::Result<PgUnixServing> {
+        let open = u64::try_from(self.max_connections.saturating_mul(2))
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let budget =
+            ConnectionBudget::new(open).map_err(|e| anyhow!("PG Unix connection budget: {e}"))?;
+        serve_pg_unix(runtime, dir, port, backlog, budget, move |stream| {
+            let listener = Arc::clone(&self);
+            async move {
+                #[cfg(unix)]
+                {
+                    log_ended(
+                        None,
+                        listener.session(PgTransport::Unix(stream), false).await,
+                    );
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (listener, stream);
+                }
+            }
+        })
+    }
+
     /// Accepts `tcp`'s connections on the caller's shard until accepting fails, each session a
     /// task of its own there.
     pub async fn serve(self: Rc<Self>, tcp: TcpListener) -> Result<(), RtError> {
@@ -790,7 +958,7 @@ impl Listener {
 
     async fn run(&self, stream: TcpStream) {
         let peer = stream.peer_addr().ok();
-        log_ended(peer, self.session(stream).await);
+        log_ended(peer, self.session(PgTransport::Plain(stream), true).await);
     }
 
     /// A place among `max_connections` and the session's own bytes, or `None` when either is out.
@@ -805,17 +973,21 @@ impl Listener {
         Some((place, charge))
     }
 
-    async fn session(&self, stream: TcpStream) -> Ended {
+    async fn session(&self, transport: PgTransport, allow_tls: bool) -> Ended {
         let seed = match pg_seed() {
             Ok(seed) => seed,
             Err(error) => return Ended::NoRandomness(error),
         };
-        let tls_material = match &self.tls {
-            Some(tls) => match tls.snapshot() {
-                Ok((_, material)) => Some(material),
-                Err(error) => return Ended::Tls(format!("{error:#}")),
-            },
-            None => None,
+        let tls_material = if allow_tls {
+            match &self.tls {
+                Some(tls) => match tls.snapshot() {
+                    Ok((_, material)) => Some(material),
+                    Err(error) => return Ended::Tls(format!("{error:#}")),
+                },
+                None => None,
+            }
+        } else {
+            None
         };
         let mut config = self.config.clone();
         config.tls = tls_material.as_ref().map(|m| m.binding());
@@ -852,7 +1024,7 @@ impl Listener {
         }
         let require_tls = tls_material.is_some();
         drive_pg_session(
-            stream,
+            transport,
             session,
             &*self.roles,
             &self.budget,
@@ -934,16 +1106,17 @@ where
 }
 
 /// Shared PostgreSQL 19 event-loop session driver supporting plaintext TCP, `SSLRequest` TLS
-/// upgrade, and direct TLS with ALPN `postgresql`.
+/// upgrade, direct TLS with ALPN `postgresql`, and local Unix domain sockets through one unified
+/// state machine.
 pub(crate) async fn drive_pg_session<R: Roles>(
-    stream: TcpStream,
+    transport_init: PgTransport,
     mut session: Session,
     roles: &R,
     budget: &Arc<Budget>,
     policy: PgSessionPolicy,
     tls_material: Option<Arc<PgTlsMaterial>>,
 ) -> Ended {
-    let mut transport = Some(PgTransport::Plain(stream));
+    let mut transport = Some(transport_init);
     let mut inbox = Inbox::default();
     let mut out = Vec::new();
     let mut fences = Fences::default();
@@ -951,7 +1124,11 @@ pub(crate) async fn drive_pg_session<R: Roles>(
     let mut held: Option<Charge> = None;
     let mut drive = Drive::Step;
     let mut auth_timer = policy.auth_deadline.map(|d| Box::pin(sleep(nanos(d))));
+    let mut last_read_short = false;
     loop {
+        if out.capacity() == 0 && !inbox.is_empty() {
+            out.reserve(wire::EXTENDED_SINGLE_ROW_MIN_BYTES);
+        }
         let (at, mark) = (out.len(), session.mark());
         let step = match drive {
             Drive::Step => session.step(inbox.unread(), roles, &mut out),
@@ -1036,6 +1213,68 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                 let Some(conn) = transport.as_mut() else {
                     return Ended::Tls("missing transport".to_owned());
                 };
+                // After a short read that already drained the socket buffer, send the completed
+                // reply immediately so the client receives it before any trailing EAGAIN probe or
+                // park; full reads keep coalescing pipelines without flushing early.
+                if inbox.is_empty() && !out.is_empty() && last_read_short {
+                    if let Err(ended) = send(conn, &mut out, &mut fences, &mut session).await {
+                        return ended;
+                    }
+                    if conn.is_unix() {
+                        park(&mut inbox, &mut held, &mut out, conn, &mut session);
+                        match race_auth_deadline(
+                            conn.wait_readable(inbox.peek_buf()),
+                            &mut auth_timer,
+                        )
+                        .await
+                        {
+                            Some(Ok(Some(0))) => return Ended::PeerClosed { partial: false },
+                            Some(Ok(Some(n))) => {
+                                if n < UNIX_WAKE_PEEK_BYTES {
+                                    inbox.filled_inline(n);
+                                    last_read_short = true;
+                                    continue;
+                                }
+                                let len = inbox.wanted(total.max(n), PQ_RECV_BUFFER_SIZE);
+                                if policy.charge_frames
+                                    && let Err((charge, refusal)) =
+                                        charge_inbox(budget, &mut held, len)
+                                {
+                                    let unread = total.saturating_sub(n);
+                                    inbox.release();
+                                    let refused = Refused {
+                                        charge,
+                                        unread,
+                                        refusal,
+                                    };
+                                    return refuse_frame(
+                                        conn,
+                                        &mut out,
+                                        &mut fences,
+                                        &mut session,
+                                        refused,
+                                    )
+                                    .await;
+                                }
+                                inbox.make_room(len, total.max(n), PQ_RECV_BUFFER_SIZE);
+                                inbox.append_peek(n);
+                                let spare_len = inbox.spare().len();
+                                match conn.try_read(inbox.spare()).await {
+                                    Ok(Some(more)) if more > 0 => {
+                                        last_read_short = more < spare_len;
+                                        inbox.filled(more);
+                                    }
+                                    Ok(_) => last_read_short = true,
+                                    Err(error) => return map_tls_err(error),
+                                }
+                                continue;
+                            }
+                            Some(Ok(None)) => continue,
+                            Some(Err(error)) => return map_tls_err(error),
+                            None => return Ended::AuthTimeout,
+                        }
+                    }
+                }
                 // Each read takes at least what PostgreSQL's one read takes
                 // (`PQ_RECV_BUFFER_SIZE`), so the frames a client sent together are stepped from
                 // one read, and bytes sent with an encryption request are read with it and refused
@@ -1055,7 +1294,8 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                     return refuse_frame(conn, &mut out, &mut fences, &mut session, refused).await;
                 }
                 inbox.make_room(len, total, PQ_RECV_BUFFER_SIZE);
-                match conn.try_read(inbox.spare()) {
+                let spare_len = inbox.spare().len();
+                match conn.try_read(inbox.spare()).await {
                     // The client closed its side: what was answered still leaves, each answer once
                     // the commit it waits on is durable, before this side closes.
                     Ok(Some(0)) => {
@@ -1068,7 +1308,10 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                         }
                         return Ended::PeerClosed { partial };
                     }
-                    Ok(Some(n)) => inbox.filled(n),
+                    Ok(Some(n)) => {
+                        last_read_short = n < spare_len;
+                        inbox.filled(n);
+                    }
                     // Nothing more has come: what was answered goes out in one write before the
                     // session waits, and a session that waits holds no buffer it is not using.
                     Ok(None) => {
@@ -1076,8 +1319,69 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                             return ended;
                         }
                         park(&mut inbox, &mut held, &mut out, conn, &mut session);
-                        match race_auth_deadline(conn.readable(), &mut auth_timer).await {
-                            Some(Ok(())) => {}
+                        match race_auth_deadline(
+                            conn.wait_readable(inbox.peek_buf()),
+                            &mut auth_timer,
+                        )
+                        .await
+                        {
+                            Some(Ok(None)) => {}
+                            Some(Ok(Some(0))) => {
+                                return Ended::PeerClosed {
+                                    partial: !inbox.is_empty(),
+                                };
+                            }
+                            Some(Ok(Some(n))) => {
+                                if inbox.is_empty() && n < UNIX_WAKE_PEEK_BYTES {
+                                    inbox.filled_inline(n);
+                                    last_read_short = true;
+                                } else {
+                                    let len = inbox.wanted(
+                                        total.max(inbox.len().saturating_add(n)),
+                                        PQ_RECV_BUFFER_SIZE,
+                                    );
+                                    if policy.charge_frames
+                                        && let Err((charge, refusal)) =
+                                            charge_inbox(budget, &mut held, len)
+                                    {
+                                        let unread =
+                                            total.saturating_sub(inbox.len().saturating_add(n));
+                                        inbox.release();
+                                        let refused = Refused {
+                                            charge,
+                                            unread,
+                                            refusal,
+                                        };
+                                        return refuse_frame(
+                                            conn,
+                                            &mut out,
+                                            &mut fences,
+                                            &mut session,
+                                            refused,
+                                        )
+                                        .await;
+                                    }
+                                    inbox.make_room(
+                                        len,
+                                        total.max(inbox.len().saturating_add(n)),
+                                        PQ_RECV_BUFFER_SIZE,
+                                    );
+                                    inbox.append_peek(n);
+                                    if n == UNIX_WAKE_PEEK_BYTES {
+                                        let spare_len = inbox.spare().len();
+                                        match conn.try_read(inbox.spare()).await {
+                                            Ok(Some(more)) if more > 0 => {
+                                                last_read_short = more < spare_len;
+                                                inbox.filled(more);
+                                            }
+                                            Ok(_) => last_read_short = true,
+                                            Err(error) => return map_tls_err(error),
+                                        }
+                                    } else {
+                                        last_read_short = true;
+                                    }
+                                }
+                            }
                             Some(Err(error)) => return map_tls_err(error),
                             None => return Ended::AuthTimeout,
                         }
@@ -1470,7 +1774,11 @@ async fn send_ready(
         conn.write(out.get(..ready).unwrap_or_default())
             .await
             .map_err(map_tls_err)?;
-        out.drain(..ready);
+        if ready == out.len() {
+            out.clear();
+        } else {
+            out.drain(..ready);
+        }
         fences.sent(ready);
     }
     Ok(())
@@ -1602,6 +1910,15 @@ fn listen(rest: &[String], ready: impl FnOnce(SocketAddr) + 'static) -> anyhow::
     let shards = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     let runtime = Runtime::start(&crate::daemon::runtime_config(shards, tasks)?)?;
     let serving = Arc::clone(&listener).serve_all(&runtime, addr, backlog)?;
+    let pg_unix = match flag("--pg-unix-dir") {
+        Some(dir) if dir != "off" && dir != "none" => Some(Arc::clone(&listener).serve_unix(
+            &runtime,
+            Path::new(dir),
+            serving.local_addr().port(),
+            backlog,
+        )?),
+        _ => None,
+    };
     // Signals are taken before the listener reports ready, so a supervisor's SIGTERM or SIGHUP
     // sent on the ready line stops or reloads it rather than killing it.
     let lifecycle = Arc::new(crate::lifecycle::Lifecycle::new());
@@ -1621,6 +1938,7 @@ fn listen(rest: &[String], ready: impl FnOnce(SocketAddr) + 'static) -> anyhow::
     })?;
     ready(serving.local_addr());
     lifecycle.wait_for_shutdown();
+    drop(pg_unix);
     drop(serving);
     runtime.shutdown()?;
     Ok(())

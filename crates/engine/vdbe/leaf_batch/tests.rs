@@ -251,6 +251,7 @@ fn ns_2_1_versioned_batched_scans_answer_as_row_at_a_time_scans() {
 fn qt7_writes_read_row_at_a_time_and_the_switch_reprepares() {
     BUDGET.with(|b| b.set(Some(1 << 20)));
     let conn = open();
+    conn.set_parallel_mode(crate::vdbe::morsel::ParallelMode::Off);
     conn.execute("CREATE TABLE t(a, b)").unwrap();
     for i in 0..500 {
         conn.execute(format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
@@ -378,6 +379,7 @@ fn qt7_fused_loop_resumes_row_at_a_time_where_the_batch_ends() {
     BUDGET.with(|b| b.set(Some(1 << 20)));
     FUSED.with(|f| f.set(0));
     let conn = open();
+    conn.set_parallel_mode(crate::vdbe::morsel::ParallelMode::Off);
     conn.execute("CREATE TABLE t(a, b)").unwrap();
     for i in 0..2_000 {
         let b = if i % 97 == 0 {
@@ -534,6 +536,7 @@ fn qt7_batch_group_by_skips_runs_of_a_group_and_ends_where_the_table_fills() {
     // Runs of seven rows a group, each key a hundred and more bytes.
     let table = |small: bool| {
         let conn = open();
+        conn.set_parallel_mode(crate::vdbe::morsel::ParallelMode::Off);
         if small {
             small_budget(&conn);
         }

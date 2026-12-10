@@ -1595,9 +1595,9 @@ after a bushy plan that differs from the nested loops'.
   order's cost over `1 + margin`. The margin is the weights' error, `exp(MOVE_Z * s) - 1`, with `s`
   the worst kind's spread between batch means in page reads (`sqrt(s_kind^2 + s_page^2)`); it is 0
   under `Blend` and before any spread is measured, so only a tie keeps the order then. A custom
-  plan (decision pl12) carries nothing. Behind `Connection::set_carried_join_orders`
-  (`CarriedJoinOrders`): `Off`, each plan made again searched afresh, is the control and the
-  default until the A/B decides; `WithinMargin` is the candidate.
+  plan (decision pl12) carries nothing. Controlled by `Connection::set_carried_join_orders`
+  (`CarriedJoinOrders`): `WithinMargin` is the default (`Off` searches every plan afresh as the
+  A/B control).
 - *LEFT JOINs after a bushy plan* (`optimizer/join.rs`, `bushy_core`, T-PL.8.2). The tail after
   the core of inner joins may hold LEFT JOINs as well as semi and anti joins: each is a loop over
   its right table for each row of the plan so far, read as the outer join it is and null-extended
@@ -1864,8 +1864,8 @@ bushy pair's probe. With the switch `BushyLeftJoinProbes::ByCost` it may be one:
   now accepts the outer hash join as a run's probe (typed refusal otherwise) and counts it for the
   tests (`LEFT_JOIN_PROBES`).
 
-The switch is off by default: today's bushy plans, with an inner probe only, are the control until
-the A/B says otherwise.
+The switch defaults to `BushyLeftJoinProbes::ByCost` (`Off` keeps inner-only probes as the A/B
+control).
 
 **Why.** A LEFT JOIN whose left side is a join of two cuts (an outer dimension and a run of a fact
 and its dimension) is the bushy shape's case where the outer join's table is the large one, and
@@ -2061,8 +2061,8 @@ Two run-time checks, each a pure core the executor drives, each with a fixed few
 - Nothing is picked: the point moves with the learned weights and the inner side's rows, the band
   with the statistics' own sample size.
 
-**The executor's shell** (`translate/main_loop/adaptive.rs`, `Connection::set_adaptive_joins`, off
-by default until AC-PL.13.1's measurement). An inner join's forward equality seek on a table's own
+**The executor's shell** (`translate/main_loop/adaptive.rs`, `Connection::set_adaptive_joins`, on
+by default). An inner join's forward equality seek on a table's own
 index, in a query, with statistics and a break-even under the learned weights, is emitted with both
 inner loops: ahead of the seek, `JoinSwitchStep` counts the outer row and falls through to the seek,
 jumps once (at the point) to the hash table's build over the inner table, keyed on the seek's
@@ -2629,7 +2629,8 @@ under load). It now samples:
 **Decision.** G6 step 3, a prototype behind its own switch (`optimizer/plan_hints.rs`). Bao's
 approach over Amphora's planner: a hint set says which operators the planner may choose (hash joins,
 nested loops, automatic indexes, sorted fetches), as on/off masks the connection's switches carry
-(`HintSet::apply`: `set_join_methods`, `set_automatic_indexes`, new here, and `set_sorted_fetches`);
+(`HintSet::apply`: `set_join_methods`, `set_automatic_indexes`, new here, and `set_sorted_fetches`,
+on by default);
 the cost model still chooses among what a mask allows. Ten masks are obeyable (a join method must be
 allowed; nested loops alone build no automatic index). For a query, each mask's plan is prepared,
 not run, and read into sixteen features from its `EXPLAIN QUERY PLAN` nodes: a count of each

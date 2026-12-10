@@ -1422,6 +1422,56 @@ fn ensure_index_method_context(
     Ok(context)
 }
 
+fn demote_versioned_staged_fresh(conn: &Connection) -> Result<()> {
+    conn.each_versioned(|switch| {
+        if switch.is_speculative()
+            || switch.is_idle_clean()
+            || switch.txn_id().is_none()
+            || !switch.wrote()
+        {
+            return Ok(());
+        }
+        let gen = switch.pinned_generation();
+        if let crate::storage::versioned::switch::Reading::Txn(shared_txn) =
+            switch.reading(false)?
+        {
+            let mut guard = shared_txn.lock();
+            if let Some(txn) = guard.as_mut() {
+                if txn.has_staged_fresh_trees() {
+                    let mut d = crate::storage::versioned::blink::Descender::new();
+                    gen.db.v.demote_staged_fresh_trees(&mut d, txn)?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn materialize_versioned_staged_fresh_overflow(
+    switch: &crate::storage::versioned::switch::Switch,
+) -> Result<()> {
+    if switch.is_speculative()
+        || switch.is_idle_clean()
+        || switch.txn_id().is_none()
+        || !switch.wrote()
+    {
+        return Ok(());
+    }
+    let gen = switch.pinned_generation();
+    if let crate::storage::versioned::switch::Reading::Txn(shared_txn) = switch.reading(false)? {
+        let mut guard = shared_txn.lock();
+        if let Some(txn) = guard.as_mut() {
+            if txn.has_staged_fresh_overflow() {
+                let mut d = crate::storage::versioned::blink::Descender::new();
+                gen.db
+                    .v
+                    .materialize_staged_fresh_overflow_for_read(&mut d, txn)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn op_open_read(
     program: &Program,
     state: &mut ProgramState,
@@ -1478,6 +1528,7 @@ pub fn op_open_read(
     // `AC-NS.2.1`).
     if *db == crate::MAIN_DB_ID {
         if let Some(switch) = program.connection.main_versioned() {
+            materialize_versioned_staged_fresh_overflow(switch)?;
             let intent = if program.is_readonly() {
                 crate::storage::versioned::switch::CursorIntent::ReadOnly
             } else {
@@ -6680,6 +6731,9 @@ pub fn op_transaction_inner(
                 let needs_stmt_journal = program.needs_stmt_subtransactions.load(Ordering::Relaxed);
                 let auto_commit = program.connection.auto_commit.load(Ordering::SeqCst);
                 let in_explicit_txn = !auto_commit;
+                if is_main_db && statement_writes_db && in_explicit_txn {
+                    demote_versioned_staged_fresh(&program.connection)?;
+                }
                 if needs_stmt_journal {
                     if is_main_db {
                         let res = state.begin_statement(
@@ -7177,6 +7231,7 @@ pub fn op_savepoint(
                         }
                         return Err(mirror_err);
                     }
+                    demote_versioned_staged_fresh(&conn)?;
                     conn.push_named_savepoint(frame);
                     conn.each_versioned(|switch| switch.push_named(name))?;
                     if starts_transaction {
@@ -20251,6 +20306,31 @@ pub fn op_bulk_insert(
     let Insn::BulkInsert { data } = insn else {
         return Err(LimboError::InternalError("expected BulkInsert instruction".into()).into());
     };
+    match &data.source {
+        crate::storage::bulk_insert::BulkBatchSource::FreshIndexDirect(spec) => {
+            let built =
+                crate::storage::bulk_insert::exec_fresh_index_direct(program, state, data, spec)?;
+            if built {
+                state.pc = spec.pc_done.as_offset_int();
+            } else {
+                state.pc = state.pc.checked_add(1).or_overflow()?;
+            }
+            return Ok(InsnFunctionStepResult::Step);
+        }
+        crate::storage::bulk_insert::BulkBatchSource::FreshIndexFromSorter(spec) => {
+            let built = crate::storage::bulk_insert::exec_fresh_index_from_sorter(
+                program, state, data, spec,
+            )?;
+            if built {
+                state.pc = spec.pc_done.as_offset_int();
+            } else {
+                state.pc = state.pc.checked_add(1).or_overflow()?;
+            }
+            return Ok(InsnFunctionStepResult::Step);
+        }
+        crate::storage::bulk_insert::BulkBatchSource::Template { .. }
+        | crate::storage::bulk_insert::BulkBatchSource::Direct(_) => {}
+    }
     let mut op_state = match state.active_op_state.bulk_insert().take() {
         Some(existing) => existing,
         None => match state.bulk_insert_scratch.take() {
@@ -25012,12 +25092,17 @@ pub fn op_morsel_aggregate(
         }
         _ => false,
     };
-    let bound;
-    let data: &crate::vdbe::insn::MorselAggregateData = if data
+    let needs_bind = data
         .filter
         .iter()
         .any(|p| matches!(p, Predicate::Parameter { .. }) || on_rowid(p))
-    {
+        || data.joins.iter().any(|join| {
+            join.filter
+                .iter()
+                .any(|p| matches!(p, Predicate::Parameter { .. }))
+        });
+    let bound;
+    let data: &crate::vdbe::insn::MorselAggregateData = if needs_bind {
         let mut filter = Vec::new();
         filter
             .try_reserve_exact(data.filter.len())
@@ -25028,6 +25113,26 @@ pub fn op_morsel_aggregate(
                     .map_err(refused)?,
             );
         }
+        let mut joins = Vec::new();
+        joins
+            .try_reserve_exact(data.joins.len())
+            .map_err(|_| Box::new(LimboError::OutOfMemory))?;
+        for join in &data.joins {
+            let mut join_filter = Vec::new();
+            join_filter
+                .try_reserve_exact(join.filter.len())
+                .map_err(|_| Box::new(LimboError::OutOfMemory))?;
+            for p in &join.filter {
+                join_filter.push(
+                    p.bind(&state.parameters, connection.fp_digits())
+                        .map_err(refused)?,
+                );
+            }
+            joins.push(crate::vdbe::insn::MorselJoinData {
+                filter: join_filter,
+                ..join.clone()
+            });
+        }
         let rowid_range = match data.rowid_alias {
             Some(alias) if data.joins.is_empty() => {
                 crate::vdbe::morsel::rowid_range(&filter, alias, data.rowid_range)
@@ -25036,6 +25141,7 @@ pub fn op_morsel_aggregate(
         };
         bound = crate::vdbe::insn::MorselAggregateData {
             filter,
+            joins,
             rowid_range,
             ..(**data).clone()
         };
@@ -25082,8 +25188,12 @@ pub fn op_morsel_aggregate(
             is_columnar,
         )?;
         match handed {
-            Handed::Copy(rows) => return morsel_rows(state, data, rows),
-            Handed::CopyDirect(rows) => {
+            Handed::Copy(rows, scanned) => {
+                state.record_rows_read(scanned);
+                return morsel_rows(state, data, rows);
+            }
+            Handed::CopyDirect(rows, scanned) => {
+                state.record_rows_read(scanned);
                 state.morsel_rows = Some(rows.into_iter());
                 state.pc = next_pc(state)?;
                 return Ok(InsnFunctionStepResult::Step);
@@ -25134,6 +25244,10 @@ pub fn op_morsel_aggregate(
         return Ok(InsnFunctionStepResult::Step);
     }
     let body_rows_before = connection.morsel_body_rows();
+    let direct_rows_before = connection
+        .morsel_join_direct_rows
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let simple_scanned = std::sync::atomic::AtomicU64::new(0);
     // The costs are taken for the run and put back after, so a statement learns from the last.
     let taken = connection.morsel_costs.lock().take();
     let mut costs = match taken {
@@ -25222,7 +25336,10 @@ pub fn op_morsel_aggregate(
                         lowered: &lowered,
                         executor: executor.as_ref(),
                         dialect: jit_dialect,
-                        ran: data.body.as_ref().map(|_| &connection.morsel_body_rows),
+                        ran: Some(match data.body.as_ref() {
+                            Some(_) => &connection.morsel_body_rows,
+                            None => &simple_scanned,
+                        }),
                     };
                     match pipeline.run_mode(connection.parallel_mode(), &mut costs, &budget) {
                         Ok((rows, _)) => return Ok((rows, false)),
@@ -25286,6 +25403,7 @@ pub fn op_morsel_aggregate(
             let pipeline = TableAggregate {
                 table: &table,
                 shape: &shape,
+                ran: Some(&simple_scanned),
             };
             return pipeline
                 .run_mode(connection.parallel_mode(), &mut costs, &budget)
@@ -25574,14 +25692,22 @@ pub fn op_morsel_aggregate(
                     )?;
                 }
             }
+            let scanned = connection
+                .morsel_body_rows()
+                .saturating_sub(body_rows_before)
+                .saturating_add(
+                    connection
+                        .morsel_join_direct_rows
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .saturating_sub(direct_rows_before),
+                )
+                .saturating_add(simple_scanned.load(std::sync::atomic::Ordering::Relaxed));
+            state.record_rows_read(scanned);
             if let (Some(switch), Some(timed), Some(started)) = (
                 connection.versioned.as_ref(),
                 versioned_timed,
                 versioned_run_start,
             ) {
-                let scanned = connection
-                    .morsel_body_rows()
-                    .saturating_sub(body_rows_before);
                 switch.pinned_generation().copies.rows_measured_elapsed(
                     timed,
                     scanned,

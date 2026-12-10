@@ -1541,7 +1541,7 @@ impl Committer {
     }
 
     /// Whether its commits are the engine's own `COMMIT` rather than a test's stand-in.
-    fn runs_engine_commit(&self) -> bool {
+    pub(super) fn runs_engine_commit(&self) -> bool {
         self.0.shared.commits == Commits::Engine
     }
 
@@ -5338,7 +5338,7 @@ impl Executor {
             .is_ok();
         let bulk = if ready {
             conn.maybe_update_schema();
-            if conn.current_schema().schema_version == batch.plan.schema_version {
+            if conn.schema_version() == batch.plan.schema_version {
                 let cols: Vec<&str> = batch.plan.columns.iter().map(String::as_str).collect();
                 Some(conn.bulk_insert_rows(
                     &batch.plan.table,
@@ -5710,7 +5710,7 @@ impl Executor {
 
     fn sync_coalesce_cache(&mut self, conn: &Arc<Connection>) -> u32 {
         conn.maybe_update_schema();
-        let schema_version = conn.current_schema().schema_version;
+        let schema_version = conn.schema_version();
         if self.coalesce_cache.schema_version != Some(schema_version) {
             self.coalesce_cache = CoalesceSessionCache {
                 schema_version: Some(schema_version),
@@ -5853,6 +5853,13 @@ impl Executor {
         {
             return Ok(None);
         }
+        let Some(batch) = self.fused.as_ref() else {
+            return Ok(None);
+        };
+        if batch.rows.len() != 1 || batch.bound.is_some() {
+            return Ok(None);
+        }
+        let plan = Rc::clone(&batch.plan);
         let Some(conn) = self.conn.as_ref().map(Arc::clone) else {
             return Ok(None);
         };
@@ -5860,19 +5867,9 @@ impl Executor {
             return Ok(None);
         }
         let cur_schema_version = self.sync_coalesce_cache(&conn);
-
-        let plan = {
-            let Some(batch) = self.fused.as_ref() else {
-                return Ok(None);
-            };
-            if batch.rows.len() != 1
-                || batch.bound.is_some()
-                || batch.plan.schema_version != cur_schema_version
-            {
-                return Ok(None);
-            }
-            Rc::clone(&batch.plan)
-        };
+        if plan.schema_version != cur_schema_version {
+            return Ok(None);
+        }
 
         let fk_enabled = conn.foreign_keys_enabled();
         let cache_hit = self.coalesce_cache.extended.as_ref().is_some_and(|cached| {
@@ -5981,8 +5978,13 @@ impl Executor {
         out: &mut Vec<u8>,
     ) -> Result<Flow, PgError> {
         match outcome {
-            CoalesceOutcome::Committed(rows) => {
+            CoalesceOutcome::Committed { rows, fence } => {
                 drop(charge);
+                // Made on the coalescer's connection: this session's answers wait for it, and its
+                // later statements read it, as they do a commit of its own.
+                if let Some(conn) = &self.conn {
+                    conn.depend_on_commit(fence).map_err(engine)?;
+                }
                 match then {
                     AfterCommit::CoalesceQuery { .. } => {
                         self.settings.commit();
@@ -6505,7 +6507,7 @@ impl Executor {
                 let plan = prepared.fused.as_ref().map(Rc::clone)?;
                 let schema_ok = self.conn_opt().is_some_and(|conn| {
                     conn.maybe_update_schema();
-                    conn.current_schema().schema_version == plan.schema_version
+                    conn.schema_version() == plan.schema_version
                 });
                 if schema_ok {
                     Some((prepared, plan))
@@ -7125,8 +7127,9 @@ impl Statements for Executor {
     }
 
     /// The engine's own record of what this connection's answers depend on: the commit it made
-    /// (`last_versioned_commit_fence`), and the commits it read or was refused by
-    /// (`last_dependency_fence`, `last_read_snapshot_fence`), as the SQLite wire fences its answers.
+    /// (`last_versioned_commit_fence`), and the commits it read, was refused by or had the coalescer
+    /// make (`last_dependency_fence`, `last_read_snapshot_fence`), as the SQLite wire fences its
+    /// answers.
     fn fence(&self, mark: DurableFence) -> Option<DurableFence> {
         if self.replica.is_some() {
             // Replicated PG commits are already Raft-quorum durable before CommandComplete/RFQ.

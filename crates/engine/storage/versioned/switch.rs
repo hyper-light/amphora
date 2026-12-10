@@ -1431,6 +1431,12 @@ impl Storage {
         self.current_gen.load().db.background_checkpoints()
     }
 
+    /// Stops and joins the background checkpointer thread so test budget checks observe steady room.
+    #[cfg(test)]
+    pub(crate) fn quiesce_background_checkpoint(&self) {
+        self.current_gen.load().db.stop_background_checkpoint();
+    }
+
     /// Current committed atomic database header metadata (`Op::Header`: `schema_cookie`,
     /// `user_version`, `application_id`, monotonic `pg_next_oid`).
     pub fn header_metadata(&self) -> HeaderMetadata {
@@ -2250,6 +2256,27 @@ impl Level {
     #[must_use]
     pub fn statement_snapshots(self) -> bool {
         matches!(self, Self::ReadUncommitted | Self::ReadCommitted)
+    }
+}
+
+impl crate::Connection {
+    /// This connection's next answers depend on `fence`, a commit another connection made for it:
+    /// its reads show the commit even before it is durable, and
+    /// [`crate::Connection::last_dependency_fence`] covers it, as for one it made itself
+    /// (T-T1.3.1).
+    pub fn depend_on_commit(&self, fence: DurableFence) -> Result<()> {
+        let Some(switch) = &self.versioned else {
+            return Ok(());
+        };
+        switch.refresh_if_needed();
+        match fence.gen_id.cmp(&switch.db_gen()) {
+            std::cmp::Ordering::Equal => switch.depend_on(fence.ts),
+            // A generation is replaced only once all it holds is durable.
+            std::cmp::Ordering::Less => {}
+            // The connection is held on an older generation, whose timestamps can't name it.
+            std::cmp::Ordering::Greater => switch.storage().wait_durable_fence(fence)?,
+        }
+        Ok(())
     }
 }
 

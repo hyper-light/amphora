@@ -2013,6 +2013,16 @@ impl ProgramBuilder {
                 Insn::SorterSort { pc_if_empty, .. } => {
                     resolve(pc_if_empty, "SorterSort")?;
                 }
+                Insn::BulkInsert { data } => match &mut data.source {
+                    crate::storage::bulk_insert::BulkBatchSource::FreshIndexDirect(spec) => {
+                        resolve(&mut spec.pc_done, "BulkInsert(FreshIndexDirect)")?;
+                    }
+                    crate::storage::bulk_insert::BulkBatchSource::FreshIndexFromSorter(spec) => {
+                        resolve(&mut spec.pc_done, "BulkInsert(FreshIndexFromSorter)")?;
+                    }
+                    crate::storage::bulk_insert::BulkBatchSource::Template { .. }
+                    | crate::storage::bulk_insert::BulkBatchSource::Direct(_) => {}
+                },
                 Insn::SorterCompare {
                     pc_when_nonequal: target_pc,
                     ..
@@ -3018,7 +3028,19 @@ fn insn_touches_cursor(insn: &Insn, target: CursorID) -> bool {
             original_cursor_id,
         } => *new_cursor_id == target || *original_cursor_id == target,
         Insn::HashBuild { data } => data.cursor_id == target,
-        Insn::BulkInsert { data } => data.table_cursor_id == target,
+        Insn::BulkInsert { data } => {
+            data.table_cursor_id == target
+                || match &data.source {
+                    crate::storage::bulk_insert::BulkBatchSource::FreshIndexDirect(spec) => {
+                        spec.index_cursor_id == target
+                    }
+                    crate::storage::bulk_insert::BulkBatchSource::FreshIndexFromSorter(spec) => {
+                        spec.index_cursor_id == target || spec.sorter_cursor_id == target
+                    }
+                    crate::storage::bulk_insert::BulkBatchSource::Template { .. }
+                    | crate::storage::bulk_insert::BulkBatchSource::Direct(_) => false,
+                }
+        }
         Insn::PgUpsertRowid { rowid_reg, .. } => *rowid_reg == target,
 
         // Bloom filter ops touch `state.bloom_filters`, never `state.cursors`.

@@ -320,6 +320,7 @@ fn t_qt_6_7_leaf_morsels_answer_as_the_serial_vdbe() {
         let pipeline = TableAggregate {
             table: &table,
             shape: &shape,
+            ran: None,
         };
         for degree in degrees(table.leaves()) {
             let budget = MemoryBudget::new(usize::MAX);
@@ -388,6 +389,7 @@ fn t_qt_6_7_workers_on_the_plain_page_path_leave_every_page_unpinned() {
     let pipeline = TableAggregate {
         table: &table,
         shape: &shape,
+        ran: None,
     };
     let degree = Degree::Parallel {
         workers: NonZeroUsize::new(8).unwrap(),
@@ -548,6 +550,7 @@ fn t_qt_6_9_rowid_alias_and_empty_table() {
     let pipeline = TableAggregate {
         table: &table,
         shape: &shape,
+        ran: None,
     };
     for degree in degrees(table.leaves()) {
         let budget = MemoryBudget::new(usize::MAX);
