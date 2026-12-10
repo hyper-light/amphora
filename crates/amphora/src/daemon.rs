@@ -6873,7 +6873,7 @@ mod control_tests {
             ),
             lifecycle: Arc::clone(&lifecycle),
             metrics,
-            active_guard: None,
+            active_token: None,
             started: None,
             _permit: permit,
         };
@@ -6899,7 +6899,7 @@ mod control_tests {
             .expect("ObservedStatements deferred write on gen-1 must fence");
         assert!(held_pg > old_pg_fence);
         assert!(
-            obs.active_guard.is_some() && lifecycle.in_flight() == 1,
+            obs.active_token.is_some() && lifecycle.in_flight() == 1,
             "ObservedStatements must retain active_guard while reply is fenced"
         );
 
@@ -6919,7 +6919,7 @@ mod control_tests {
             Poll::Ready(Ok(()))
         ));
         assert!(
-            obs.active_guard.is_none() && lifecycle.in_flight() == 0,
+            obs.active_token.is_none() && lifecycle.in_flight() == 0,
             "ObservedStatements must release active_guard after superseded fence settles"
         );
 
