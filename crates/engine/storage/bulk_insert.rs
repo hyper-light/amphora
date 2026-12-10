@@ -12168,19 +12168,20 @@ pub(crate) fn exec_fresh_index_from_sorter(
             break;
         };
         let payload = rec.get_payload();
-        if spec.unique && has_prev {
-            if records_duplicate_unique_prefix(
+        if spec.unique
+            && has_prev
+            && records_duplicate_unique_prefix(
                 &prev_buf,
                 payload,
                 spec.num_key_cols,
                 &sorter.index_key_info,
-            )? {
-                let _ = session.abort(&mut d, txn);
-                return Err(LimboError::Constraint(format!(
-                    "UNIQUE constraint failed: {}",
-                    spec.unique_err_desc
-                )));
-            }
+            )?
+        {
+            let _ = session.abort(&mut d, txn);
+            return Err(LimboError::Constraint(format!(
+                "UNIQUE constraint failed: {}",
+                spec.unique_err_desc
+            )));
         }
         if is_byte_order {
             let Some((k_int, rowid_int)) = extract_unique_int_be8_pair(payload)? else {
@@ -12422,16 +12423,19 @@ impl FreshCopySession {
                 sources.push(base_tag);
                 continue;
             }
-            let needs_affinity = match (col.affinity, raw_ref) {
-                (Affinity::Blob, _) => false,
-                (
-                    Affinity::Integer | Affinity::Numeric,
-                    ValueRef::Numeric(crate::numeric::Numeric::Integer(_)),
-                ) => false,
-                (Affinity::Real, ValueRef::Numeric(crate::numeric::Numeric::Float(_))) => false,
-                (Affinity::Text, ValueRef::Text(_)) => false,
-                _ => true,
-            };
+            let needs_affinity = !matches!(
+                (col.affinity, raw_ref),
+                (Affinity::Blob, _)
+                    | (
+                        Affinity::Integer | Affinity::Numeric,
+                        ValueRef::Numeric(crate::numeric::Numeric::Integer(_)),
+                    )
+                    | (
+                        Affinity::Real,
+                        ValueRef::Numeric(crate::numeric::Numeric::Float(_)),
+                    )
+                    | (Affinity::Text, ValueRef::Text(_))
+            );
             if needs_affinity {
                 let mut owned = raw_ref.to_owned().map_err(|_| LimboError::OutOfMemory)?;
                 apply_affinity_value(&mut owned, col.affinity, self.conn.fp_digits());

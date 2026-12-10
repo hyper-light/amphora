@@ -2490,7 +2490,7 @@ fn fresh_tree_staged_shadow_reads_demotion_and_sql_unique_index_publish() {
         .unwrap();
     conn.execute("BEGIN").unwrap();
     for i in 1..=200i64 {
-        conn.execute(&format!("INSERT INTO t_pre VALUES ({i}, 'v{i}')"))
+        conn.execute(format!("INSERT INTO t_pre VALUES ({i}, 'v{i}')"))
             .unwrap();
     }
     conn.execute("COMMIT").unwrap();
@@ -2509,7 +2509,7 @@ fn fresh_tree_staged_shadow_reads_demotion_and_sql_unique_index_publish() {
     conn.execute("BEGIN").unwrap();
     for i in 0..100i64 {
         let id = ((i * 37) % 100) + 1;
-        conn.execute(&format!("INSERT INTO t_unsorted VALUES ({id}, 'u{id}')"))
+        conn.execute(format!("INSERT INTO t_unsorted VALUES ({id}, 'u{id}')"))
             .unwrap();
     }
     conn.execute("COMMIT").unwrap();
