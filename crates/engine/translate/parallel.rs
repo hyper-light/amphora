@@ -60,6 +60,26 @@ pub(crate) fn emit_morsel_hook(
     plan: &SelectPlan,
     resolver: &Resolver,
 ) -> crate::Result<Option<MorselHook>> {
+    // Morsel execution always reads the main database's pager/versioned storage; attached and
+    // temp databases must stay on the serial VDBE cursor path (which resolves database_id).
+    if plan
+        .table_references
+        .joined_tables()
+        .iter()
+        .any(|t| t.database_id != crate::MAIN_DB_ID)
+    {
+        return Ok(None);
+    }
+    // Tables with an active PRAGMA skipping summary (zone maps / cracking / measured) rely on
+    // the serial scan cursor's skipping hook unless answered by a declared COLUMNAR copy.
+    if plan.table_references.joined_tables().iter().any(|t| {
+        matches!(
+            &t.table,
+            Table::BTree(b) if !b.columnar && resolver.table_has_skipping(b.root_page)
+        )
+    }) {
+        return Ok(None);
+    }
     let (Some(window), Some(mut group_order)) = (window(plan), group_order(plan)) else {
         return Ok(None);
     };

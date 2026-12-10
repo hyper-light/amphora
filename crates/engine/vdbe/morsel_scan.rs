@@ -496,6 +496,19 @@ impl TableSource {
         rowid_alias: Option<usize>,
         defaults: Vec<Value>,
     ) -> Result<Self, MorselError> {
+        // An uninitialized database has not yet written page 1; treat every table as empty
+        // matching `Insn::OpenRead` instead of issuing a short disk read on page 1.
+        if !pager.db_initialized() {
+            return Ok(TableSource {
+                backing: TableBacking::Pager { pager, root },
+                columns,
+                rowid_alias,
+                defaults,
+                reals: Vec::new(),
+                upper: Vec::new(),
+                floor: None,
+            });
+        }
         // The bound is the format's: no b-tree has more pages than the database may hold.
         let most_pages =
             usize::try_from(pager.get_max_page_count()).map_err(|_| MorselError::Overflow {
@@ -510,6 +523,19 @@ impl TableSource {
         loop {
             if level.iter().all(|(_, _, leaf)| *leaf) {
                 break;
+            }
+            pager.note_bulk_scan(level.len());
+            // SQLite table B-trees are strictly balanced (every leaf sits at identical depth):
+            // probing the first unconfirmed page avoids reading all N leaf pages twice when
+            // `TableSource::open` has already descended to the leaf level.
+            if let Some(&(first_number, _, false)) = level.first() {
+                let first_page = read_page(&pager, first_number)?;
+                if matches!(
+                    first_page.get_contents().page_type().map_err(storage)?,
+                    PageType::TableLeaf
+                ) {
+                    break;
+                }
             }
             let mut next: Vec<LevelPage> = Vec::new();
             for (number, upper, leaf) in level {
@@ -580,6 +606,13 @@ impl TableSource {
         defaults: Vec<Value>,
     ) -> Result<Self, MorselError> {
         let tree = tree_of(root).map_err(storage)?;
+        // Escrowed trees keep live committed shard deltas outside base B-link leaves; decline
+        // cleanly to the serial VDBE cursor which overlays per-row escrow deltas at `snap`.
+        if db.v.has_escrow() && db.v.tree_has_escrow(tree) {
+            return Err(MorselError::Unsupported {
+                kind: "a table with active transactional escrow",
+            });
+        }
         let upper = versioned_rowid_dividers(&db, &snap, tree).map_err(storage)?;
         Ok(TableSource {
             backing: TableBacking::Versioned { db, snap, tree },
@@ -707,6 +740,7 @@ impl TableSource {
         row.try_reserve_exact(self.columns)?;
         match &self.backing {
             TableBacking::Pager { pager, root } => {
+                pager.note_bulk_scan(self.upper.len());
                 let io = &pager.io;
                 let mut cursor = BTreeCursor::new_table(pager.clone(), *root, self.columns);
                 let positioned = match lower {

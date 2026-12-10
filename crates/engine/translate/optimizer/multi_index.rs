@@ -239,13 +239,19 @@ fn estimate_multi_index_scan_cost(
     (Cost(total_cost), estimated_unique_rows)
 }
 
-/// Amphora (QT.5): the file reads of fetching `rows` rows by rowid in rowid order from a table of
-/// `table_pages` pages: the pages they fall on, as Mackert and Lohman count them
-/// (`cost::table_pages_fetched`), at most each page once as the order never comes back to one,
-/// less those the cache holds (`cost::file_reads`).
+/// Amphora (QT.5): the table fetch cost of reading `rows` rows in ascending rowid order from a
+/// table of `table_pages` pages: each distinct page is visited at most once (`file_reads` plus
+/// cached page access and one B-tree seek per page), while additional rows landing on an already
+/// hot leaf page pay row work (`cpu_cost_per_row`). Including cached-page and per-page seek costs
+/// keeps 1-row and single-page lookups on direct index seeks instead of RowSet overhead.
 fn rowid_ordered_fetch_reads(rows: f64, table_pages: f64, params: &CostModelParams) -> f64 {
     let fetched = table_pages_fetched(rows, table_pages, params.cache_pages).min(table_pages);
-    file_reads(fetched, table_pages, params.cache_pages, params.page_miss)
+    let disk_reads = file_reads(fetched, table_pages, params.cache_pages, params.page_miss);
+    let cached_fetches = (fetched - disk_reads).max(0.0);
+    disk_reads
+        + cached_fetches * params.cached_page_cost
+        + fetched * params.cpu_cost_per_rowid_seek
+        + (rows - fetched).max(0.0) * params.cpu_cost_per_row
 }
 
 /// Estimate the cost of a multi-index intersection (AND-by-intersection).
@@ -1073,6 +1079,13 @@ pub fn consider_sorted_fetch(
         },
         union_prepost_filters: None,
     };
+    let table_pages = (*base_row_count / params.rows_per_table_page).max(1.0);
+    // By Mackert-Lohman (`table_pages_fetched(n, t, b) < t` for all `n <= t`) and the pigeonhole
+    // principle (`<= 1` expected row per table page), RowSet rowid sorting saves neither page
+    // revisits nor multi-row-per-page locality when `estimated_rows <= table_pages`.
+    if branch.estimated_rows <= table_pages {
+        return Ok(None);
+    }
     evaluate_multi_index_branches(
         vec![branch],
         SetOperation::Intersection {
