@@ -5681,7 +5681,7 @@ impl Connection {
         columns: Option<&[&str]>,
     ) -> Result<Option<crate::storage::versioned::version::FreshCopySession>> {
         use crate::storage::bulk_insert::{BulkEligibility, BulkRowidInput, FreshCopySession};
-        use crate::storage::versioned::{page::PAGE_SIZE, switch::Reading};
+        use crate::storage::versioned::switch::Reading;
 
         let Some(switch) = self.main_versioned() else {
             return Ok(None);
@@ -5716,10 +5716,7 @@ impl Connection {
         if self.get_auto_commit() {
             return Ok(None);
         }
-        if switch.txn_id().is_none() {
-            switch.pager_read_begins();
-        }
-        let is_empty = match switch.reading(false)? {
+        let is_empty = match switch.reading(true)? {
             Reading::Txn(shared_txn) => {
                 let guard = shared_txn.lock();
                 guard
@@ -5727,18 +5724,12 @@ impl Connection {
                     .is_some_and(|txn| db.v.is_empty_for_fresh_build(txn, tree))
             }
             Reading::Own(own) => {
+                let empty = db.v.is_empty_for_fresh_build_at(own.snap.start, tree);
                 switch.close_reading(own)?;
-                false
+                empty
             }
         };
-        if !is_empty {
-            return Ok(None);
-        }
 
-        // Derive the packed-buffer ceiling from the database buffer pool's byte capacity (no picked
-        // constant): keep at most 1/4 of pool bytes before spilling to live leaf batches.
-        let pool_bytes = db.v.pool.capacity().saturating_mul(PAGE_SIZE);
-        let max_packed_bytes = (pool_bytes / 4).max(PAGE_SIZE.saturating_mul(4));
         Ok(Some(FreshCopySession::new(
             Arc::clone(self),
             plan.table.name.clone(),
@@ -5746,7 +5737,7 @@ impl Connection {
             tree,
             plan.columns,
             plan.input_width,
-            max_packed_bytes,
+            is_empty,
         )))
     }
 

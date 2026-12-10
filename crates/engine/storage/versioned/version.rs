@@ -46,7 +46,7 @@ pub use crate::storage::bulk_insert::FreshCopySession;
 
 use super::blink::{
     Cell, Change, Descender, FreshMemoryMeter, FreshPageAllocator, FreshTreeBuilder,
-    FreshTreeBuilt, InlineStampHint, LeafBatchOutcome, Tree, TreeStructureStats,
+    FreshTreeBuilt, FreshTreeState, InlineStampHint, LeafBatchOutcome, Tree, TreeStructureStats,
 };
 use super::credit_lease::{CreditLease, HierarchicalBudget};
 use super::durable::RaftIndexHistory;
@@ -2145,6 +2145,115 @@ impl VFreshTreeSession<'_> {
 impl Drop for VFreshTreeSession<'_> {
     fn drop(&mut self) {
         self.release_on_failure();
+    }
+}
+
+/// Lifetime-free bottom-up fresh tree build session owned across wire messages (`FreshCopySession`),
+/// holding exclusive build ownership of `tree` for `txn_id`. Callers must invoke either
+/// [`Self::finish_and_stage`] or [`Self::abort`] with the owning [`Versioned`] before drop.
+pub(crate) struct OwnedFreshTreeSession {
+    tree: u64,
+    txn_id: u64,
+    state: Option<FreshTreeState>,
+    disarmed: bool,
+}
+
+impl OwnedFreshTreeSession {
+    #[inline]
+    pub(crate) fn allocated_page_count(&self) -> usize {
+        self.state
+            .as_ref()
+            .map_or(0, FreshTreeState::allocated_page_count)
+    }
+
+    pub(crate) fn push(&mut self, v: &Versioned, key: &[u8], value: &[u8]) -> Result<()> {
+        let Some(state) = self.state.as_mut() else {
+            return Err(LimboError::InvalidArgument(
+                "versioned storage: owned fresh tree build session already ended".into(),
+            ));
+        };
+        let res = state.push(
+            &v.pool,
+            Some(&*v.page_free_list),
+            Some(&v.clock.budget),
+            key,
+            value,
+        );
+        if let Err(err) = res {
+            self.abort(v);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_and_stage(
+        mut self,
+        v: &Versioned,
+        txn: &mut Txn,
+    ) -> Result<FreshTreeSummary> {
+        if txn.id != self.txn_id {
+            self.abort(v);
+            return Err(LimboError::InvalidArgument(
+                "versioned storage: owned fresh tree build staged onto a different transaction"
+                    .into(),
+            ));
+        }
+        let Some(mut state) = self.state.take() else {
+            self.abort(v);
+            return Err(LimboError::InvalidArgument(
+                "versioned storage: owned fresh tree build session already ended".into(),
+            ));
+        };
+        let built = match state.finish(&v.pool, Some(&v.clock.budget)) {
+            Ok(built) => built,
+            Err(err) => {
+                state.cleanup(Some(&*v.page_free_list), Some(&v.clock.budget));
+                self.abort(v);
+                return Err(err);
+            }
+        };
+        let page_count =
+            u64::try_from(built.allocated_pages.len()).map_err(|_| LimboError::IntegerOverflow)?;
+        let shadow_vt = match v.with_tree_for_txn(self.tree, txn.id, |old| {
+            Ok(Arc::new(old.new_from_existing(built.root_page)))
+        }) {
+            Ok(vt) => vt,
+            Err(err) => {
+                v.page_free_list().push_pages(&built.allocated_pages);
+                if built.allocated_cap_charged > 0 {
+                    v.clock
+                        .budget
+                        .credit_budget()
+                        .give(built.allocated_cap_charged);
+                }
+                self.abort(v);
+                return Err(err);
+            }
+        };
+        let summary = FreshTreeSummary {
+            tree: self.tree,
+            root_page: built.root_page,
+            height: built.height,
+            key_count: built.key_count,
+            page_count,
+        };
+        v.provisional
+            .insert_staged_fresh(self.tree, txn.id, shadow_vt);
+        v.catalog_epoch.fetch_add(1, Ordering::AcqRel);
+        txn.push_staged_fresh(self.tree, built, None, v.page_free_list(), &v.provisional);
+        self.disarmed = true;
+        Ok(summary)
+    }
+
+    pub(crate) fn abort(&mut self, v: &Versioned) {
+        if let Some(mut state) = self.state.take() {
+            state.cleanup(Some(&*v.page_free_list), Some(&v.clock.budget));
+        }
+        if !self.disarmed {
+            let _ = v
+                .with_tree_or_dropped_unpinned(self.tree, |t| t.release_fresh_builder(self.txn_id));
+            self.disarmed = true;
+        }
     }
 }
 
@@ -4509,6 +4618,11 @@ impl Txn {
     #[inline]
     pub(crate) fn has_staged_fresh_trees(&self) -> bool {
         !self.staged_fresh.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_staged_fresh_tree(&self, tree: u64) -> bool {
+        self.staged_fresh.iter().any(|s| s.tree == tree)
     }
 
     #[inline]
@@ -8870,7 +8984,7 @@ pub struct VTree {
     /// Set once (`false -> true`, Release) on the first inline-writer fresh insert into this tree
     /// (zero shared writes in steady state); gates inline read-set probes in SSI/Precision/OCC.
     has_inline_writes: CachePadded<AtomicBool>,
-    rowid_alloc: RowidAllocator,
+    rowid_alloc: Arc<RowidAllocator>,
     /// Segmented undo slab bank (initialized lazily on first non-empty undo version append).
     undo: OnceLock<UndoLaneBank>,
     /// Auxiliary tombstone graveyard (initialized lazily when `collect` moves a committed delete
@@ -8918,6 +9032,10 @@ fn row_of(cell: Option<Cell<'_>>) -> Option<Vec<u8>> {
 
 impl VTree {
     pub fn new(id: u64, tree: Tree) -> Self {
+        Self::new_with_rowid_alloc(id, tree, Arc::new(RowidAllocator::new()))
+    }
+
+    fn new_with_rowid_alloc(id: u64, tree: Tree, rowid_alloc: Arc<RowidAllocator>) -> Self {
         let shards = head_shard_count();
         let open_inline: Box<[OpenInlineShard]> = (0..contention_shard_count())
             .map(|_| OpenInlineShard::new())
@@ -8928,7 +9046,7 @@ impl VTree {
             heads: (0..shards).map(|_| HeadShard::new()).collect(),
             open_inline,
             has_inline_writes: CachePadded(AtomicBool::new(false)),
-            rowid_alloc: RowidAllocator::new(),
+            rowid_alloc,
             undo: OnceLock::new(),
             graveyard: OnceLock::new(),
             head_state: CachePadded(AtomicU64::new(0)),
@@ -8940,10 +9058,14 @@ impl VTree {
         }
     }
 
-    /// Creates a replacement [`VTree`] sharing `self`'s id, comparator, and byte-order mode,
-    /// anchored at freshly constructed `new_root`.
+    /// Creates a replacement [`VTree`] sharing `self`'s id, comparator, byte-order mode, and
+    /// canonical [`RowidAllocator`], anchored at freshly constructed `new_root`.
     pub(super) fn new_from_existing(&self, new_root: u64) -> Self {
-        Self::new(self.id, self.tree.with_new_root(new_root))
+        Self::new_with_rowid_alloc(
+            self.id,
+            self.tree.with_new_root(new_root),
+            Arc::clone(&self.rowid_alloc),
+        )
     }
 
     #[inline]
@@ -14276,6 +14398,10 @@ impl Versioned {
         tree_id: u64,
         after: Option<i64>,
     ) -> Result<RowidTryAlloc<(i64, Option<i64>)>> {
+        if txn.has_staged_fresh_tree(tree_id) {
+            let mut d = Descender::new();
+            self.demote_staged_fresh_trees(&mut d, txn)?;
+        }
         let txn_id = txn.id;
         let is_provisional = txn.provisional_made().contains(&tree_id);
         self.with_tree_for_txn(tree_id, txn_id, |vt| {
@@ -14528,6 +14654,22 @@ impl Versioned {
         .unwrap_or(false)
     }
 
+    /// Read-only eligibility check at snapshot timestamp `start` without opening a write txn.
+    #[must_use]
+    pub(crate) fn is_empty_for_fresh_build_at(&self, start: Ts, id: u64) -> bool {
+        self.with_tree(id, |t| {
+            let pub_at = t.published_at.load(Ordering::Acquire);
+            if t.fresh_builder.load(Ordering::Acquire) != 0
+                || t.replaced_at.load(Ordering::Acquire) != 0
+                || (pub_at != 0 && pub_at > start)
+            {
+                return Ok(false);
+            }
+            Ok(t.verify_empty_for_fresh_publish(&self.pool, false).is_ok())
+        })
+        .unwrap_or(false)
+    }
+
     /// Materializes staged overflow chunks of uncommitted [`StagedFreshTree`]s into their overflow
     /// tree so same-transaction reads of large (> inline) rows observe exact bytes before commit.
     pub(crate) fn materialize_staged_fresh_overflow_for_read(
@@ -14679,7 +14821,7 @@ impl Versioned {
                         if page::count(&r)? == 0 {
                             return Ok(false);
                         }
-                        page_no = page::child(&r, 0)?;
+                        page_no = page::first(&r)?;
                     }
                 }
             }
@@ -14765,6 +14907,46 @@ impl Versioned {
                 tree: id,
                 txn_id: txn.id,
                 builder: Some(builder),
+                disarmed: false,
+            }),
+            Err(err) => {
+                let _ = self.with_tree_or_dropped_unpinned(id, |t| t.release_fresh_builder(txn.id));
+                if !txn.has_uncommitted_mutations() {
+                    txn.clear_writing();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Begins a lifetime-free bottom-up fresh tree build on empty tree `id` owned exclusively by
+    /// `txn` for streaming across wire frames (`FreshCopySession`).
+    pub(crate) fn begin_owned_fresh_tree_build(
+        &self,
+        txn: &mut Txn,
+        id: u64,
+    ) -> Result<OwnedFreshTreeSession> {
+        txn.check_budget(&self.clock.budget)?;
+        let (cmp, byte_order) = self.with_tree_for_txn(id, txn.id, |t| {
+            t.claim_fresh_builder(&self.pool, txn.id, txn.start)?;
+            Ok((t.tree.shared_comparator(), t.tree.is_byte_order()))
+        })?;
+        if let Err(err) = self.clock.writes_to(txn, id) {
+            let _ = self.with_tree_or_dropped_unpinned(id, |t| t.release_fresh_builder(txn.id));
+            return Err(err);
+        }
+        self.attach_trees(txn);
+        match FreshTreeState::new(
+            &self.pool,
+            cmp,
+            byte_order,
+            Some(&*self.page_free_list),
+            Some(&self.clock.budget),
+        ) {
+            Ok(state) => Ok(OwnedFreshTreeSession {
+                tree: id,
+                txn_id: txn.id,
+                state: Some(state),
                 disarmed: false,
             }),
             Err(err) => {

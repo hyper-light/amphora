@@ -1483,7 +1483,7 @@ impl Executor {
         if !copy.rows.is_empty() || (copy.fresh_copy.is_none() && copy.wave_charged > 0) {
             self.flush_wave(copy)?;
         } else if copy.fresh_copy.is_some() {
-            self.flush_fresh_copy_live(copy)?;
+            self.flush_fresh_copy_wave(copy)?;
         }
         if let Some(charge) = self.charge(deficit)? {
             copy.input_held.push(charge);
@@ -1495,18 +1495,8 @@ impl Executor {
         Ok(())
     }
 
-    /// Compacts drained input buffers while keeping small (`<= wave_cap`) input leases warm across
-    /// one-row `CopyData` messages so `COPY` avoids per-message `Budget::room()` syscalls.
+    /// Releases input budget charges whenever the streaming reader has drained every buffered byte.
     fn release_drained_input(copy: &mut CopyIn) {
-        copy.reader.compact_if_empty();
-        if copy.reader.buffered_bytes() == 0 && copy.input_charged > copy.wave_cap {
-            copy.input_held.clear();
-            copy.input_charged = 0;
-        }
-    }
-
-    /// Releases all input budget charges whenever the streaming reader holds zero buffered bytes.
-    fn release_input_charges(copy: &mut CopyIn) {
         copy.reader.compact_if_empty();
         if copy.reader.buffered_bytes() == 0 {
             copy.input_held.clear();
@@ -1514,16 +1504,17 @@ impl Executor {
         }
     }
 
-    /// Flushes a `FreshCopySession`'s packed run to live leaf batches under memory pressure and
-    /// refunds its variable budget charges while keeping `wave_fixed_bytes` intact.
-    fn flush_fresh_copy_live(&mut self, copy: &mut CopyIn) -> Result<(), PgError> {
+    /// Streams a `FreshCopySession`'s packed wave directly into its active bottom-up fresh tree
+    /// builder (or live leaf batches on overflow/conflict) and refunds variable session budget
+    /// charges while keeping `wave_fixed_bytes` intact.
+    fn flush_fresh_copy_wave(&mut self, copy: &mut CopyIn) -> Result<(), PgError> {
         let Some(fresh) = copy.fresh_copy.as_mut() else {
             return Ok(());
         };
         if fresh.buffered_rows() == 0 {
             return Ok(());
         }
-        let _ = fresh.flush_live_wave().map_err(engine)?;
+        let _ = fresh.flush_wave().map_err(engine)?;
         let fixed = copy.wave_fixed_bytes;
         Self::release_wave_charges(copy);
         if fixed > 0
@@ -1538,86 +1529,196 @@ impl Executor {
         Ok(())
     }
 
-    /// Pushes one borrowed row into `copy.fresh_copy`, charging packed buffer capacity growth
-    /// geometrically against `Memory::Budget` and spilling to live leaf batches if tight.
+    /// Pushes one borrowed row into `copy.fresh_copy`, charging packed buffer capacity strictly
+    /// before allocation against `Memory::Budget` (capped at `copy.wave_cap` so waves stream
+    /// bottom-up into `FreshTreeBuilder` with bounded session heap and fail closed `53200` when a
+    /// single row exceeds the budget).
     fn push_fresh_row_refs(
         &mut self,
         copy: &mut CopyIn,
         number: u64,
         refs: &[EngineValueRef<'_>],
     ) -> Result<(), PgError> {
-        let (packed_cap, should_spill) = {
-            let Some(fresh) = copy.fresh_copy.as_mut() else {
+        let entry_bytes = {
+            let Some(fresh) = copy.fresh_copy.as_ref() else {
                 return Err(PgError::error(
                     SqlState::INTERNAL_ERROR,
                     "fresh COPY session missing",
                 ));
             };
-            match fresh.push_borrowed_refs(refs) {
-                Ok(cap) => (cap, fresh.should_spill()),
-                Err(error) => {
-                    copy.fresh_copy = None;
-                    return Err(copy_engine_error(&copy.spec.relname, error)
-                        .with_context(copy.spec.at_line(number)));
-                }
-            }
+            fresh.estimate_row_entry_bytes(refs).map_err(|error| {
+                copy.fresh_copy = None;
+                Self::release_wave_charges(copy);
+                copy_engine_error(&copy.spec.relname, error).with_context(copy.spec.at_line(number))
+            })?
         };
-        copy.copied = copy
-            .copied
-            .checked_add(1)
-            .ok_or_else(|| PgError::error(SqlState::INTERNAL_ERROR, "COPY row count overflow"))?;
-        let needed = copy
-            .wave_fixed_bytes
-            .checked_add(packed_cap)
-            .ok_or_else(Self::oom_overflow)?;
-        if needed > copy.wave_charged {
+
+        let needs_cap_flush = copy.fresh_copy.as_ref().is_some_and(|fresh| {
+            fresh.buffered_rows() > 0
+                && fresh
+                    .packed_len()
+                    .checked_add(entry_bytes)
+                    .is_none_or(|n| n > copy.wave_cap)
+        });
+        if needs_cap_flush {
+            self.flush_fresh_copy_wave(copy)?;
+        }
+
+        loop {
+            let (cur_len, cur_cap, buffered_rows) = {
+                let Some(fresh) = copy.fresh_copy.as_ref() else {
+                    return Err(PgError::error(
+                        SqlState::INTERNAL_ERROR,
+                        "fresh COPY session missing",
+                    ));
+                };
+                (
+                    fresh.packed_len(),
+                    fresh.packed_capacity(),
+                    fresh.buffered_rows(),
+                )
+            };
+            let next_len = cur_len
+                .checked_add(entry_bytes)
+                .ok_or_else(Self::oom_overflow)?;
+            let target_cap = if next_len <= cur_cap {
+                cur_cap
+            } else if buffered_rows == 0 {
+                next_len
+            } else {
+                cur_cap
+                    .saturating_mul(2)
+                    .max(next_len)
+                    .min(copy.wave_cap.max(next_len))
+            };
+            let needed = copy
+                .wave_fixed_bytes
+                .checked_add(target_cap)
+                .ok_or_else(Self::oom_overflow)?;
+            if needed <= copy.wave_charged {
+                if let Some(fresh) = copy.fresh_copy.as_mut() {
+                    fresh
+                        .reserve_packed_exact(target_cap)
+                        .map_err(|err| copy_engine_error(&copy.spec.relname, err))?;
+                }
+                break;
+            }
             let deficit = needed
                 .checked_sub(copy.wave_charged)
                 .ok_or_else(Self::oom_overflow)?;
-            let var_charged = copy.wave_charged.saturating_sub(copy.wave_fixed_bytes);
-            let grant = deficit.max(var_charged);
-            let charged = match self.charge(grant) {
-                Ok(c) => Ok((grant, c)),
+            let charged = match self.charge(deficit) {
+                Ok(c) => Ok(c),
                 Err(err) if err.code == SqlState::OUT_OF_MEMORY => {
-                    Self::release_input_charges(copy);
-                    if grant > deficit {
-                        self.charge(deficit).map(|c| (deficit, c))
+                    Self::release_drained_input(copy);
+                    if buffered_rows == 0 {
+                        self.charge(deficit)
                     } else {
-                        self.charge(grant).map(|c| (grant, c))
+                        Err(err)
                     }
                 }
                 Err(err) => Err(err),
             };
             match charged {
-                Ok((actual, charge)) => {
+                Ok(charge) => {
                     if let Some(charge) = charge {
                         copy.wave_held.push(charge);
                     }
                     copy.wave_charged = copy
                         .wave_charged
-                        .checked_add(actual)
+                        .checked_add(deficit)
                         .ok_or_else(Self::oom_overflow)?;
+                    if let Some(fresh) = copy.fresh_copy.as_mut() {
+                        fresh
+                            .reserve_packed_exact(target_cap)
+                            .map_err(|err| copy_engine_error(&copy.spec.relname, err))?;
+                    }
+                    break;
                 }
                 Err(err) if err.code == SqlState::OUT_OF_MEMORY => {
-                    self.flush_fresh_copy_live(copy)?;
-                    return Ok(());
+                    if buffered_rows > 0 {
+                        self.flush_fresh_copy_wave(copy)?;
+                        continue;
+                    }
+                    copy.fresh_copy = None;
+                    Self::release_wave_charges(copy);
+                    return Err(err);
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    copy.fresh_copy = None;
+                    Self::release_wave_charges(copy);
+                    return Err(err);
+                }
             }
         }
-        if should_spill {
-            self.flush_fresh_copy_live(copy)?;
+
+        let Some(fresh) = copy.fresh_copy.as_mut() else {
+            return Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                "fresh COPY session missing",
+            ));
+        };
+        if let Err(error) = fresh.push_borrowed_refs(refs) {
+            copy.fresh_copy = None;
+            Self::release_wave_charges(copy);
+            return Err(copy_engine_error(&copy.spec.relname, error)
+                .with_context(copy.spec.at_line(number)));
         }
+        copy.copied = copy
+            .copied
+            .checked_add(1)
+            .ok_or_else(|| PgError::error(SqlState::INTERNAL_ERROR, "COPY row count overflow"))?;
         Ok(())
     }
 
-    /// Pushes one owned row into `copy.fresh_copy` (CSV, BINARY, or escaped/split TEXT rows).
+    /// Pushes one owned row into `copy.fresh_copy` (CSV, BINARY, or escaped/split TEXT rows),
+    /// transiently charging the live owned `values` footprint alongside `fresh.packed` so peak
+    /// live memory stays strictly within `Memory::Budget`.
     fn push_fresh_row_owned(
         &mut self,
         copy: &mut CopyIn,
         number: u64,
         values: &[EngineValue],
     ) -> Result<(), PgError> {
+        let mut owned_bytes = values
+            .len()
+            .checked_mul(std::mem::size_of::<EngineValue>())
+            .ok_or_else(Self::oom_overflow)?;
+        for v in values {
+            let extra = match v {
+                EngineValue::Text(t) => t.as_str().len(),
+                EngineValue::Blob(b) => b.len(),
+                EngineValue::Null | EngineValue::Numeric(_) => 0,
+            };
+            owned_bytes = owned_bytes
+                .checked_add(extra)
+                .ok_or_else(Self::oom_overflow)?;
+        }
+        let _owned_charge = match self.charge(owned_bytes) {
+            Ok(c) => c,
+            Err(err) if err.code == SqlState::OUT_OF_MEMORY => {
+                Self::release_drained_input(copy);
+                if copy
+                    .fresh_copy
+                    .as_ref()
+                    .is_some_and(|f| f.buffered_rows() > 0)
+                {
+                    self.flush_fresh_copy_wave(copy)?;
+                }
+                match self.charge(owned_bytes) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        copy.fresh_copy = None;
+                        Self::release_wave_charges(copy);
+                        return Err(e);
+                    }
+                }
+            }
+            Err(err) => {
+                copy.fresh_copy = None;
+                Self::release_wave_charges(copy);
+                return Err(err);
+            }
+        };
         let mut refs: Vec<EngineValueRef<'_>> = Vec::with_capacity(values.len());
         for v in values {
             refs.push(v.as_value_ref());
@@ -1773,7 +1874,7 @@ impl Executor {
             Err(err) if err.code == SqlState::OUT_OF_MEMORY => {
                 // Retry once after releasing any warm drained input lease before falling back.
                 if copy.reader.buffered_bytes() == 0 && copy.input_charged > 0 {
-                    Self::release_input_charges(copy);
+                    Self::release_drained_input(copy);
                     if let Ok(charge) = self.charge(fresh_total) {
                         Self::reserve_rows_slots(&mut copy.rows, 1)?;
                         if let Some(charge) = charge {
@@ -1831,7 +1932,7 @@ impl Executor {
                         .ok_or_else(Self::oom_overflow)?;
                 }
                 Err(err) if err.code == SqlState::OUT_OF_MEMORY => {
-                    Self::release_input_charges(copy);
+                    Self::release_drained_input(copy);
                     if let Some(charge) = self.charge(deficit)? {
                         copy.wave_held.push(charge);
                     }
@@ -2043,7 +2144,7 @@ impl Executor {
     /// exact PG 19 `CONTEXT: COPY <table>, line <N>` attribution) and releases `Memory::Budget`
     /// charges strictly after dropping the row buffers (`free-before-refund`).
     fn flush_wave(&mut self, copy: &mut CopyIn) -> Result<(), PgError> {
-        Self::release_input_charges(copy);
+        Self::release_drained_input(copy);
         if copy.rows.is_empty() {
             copy.insert.clear_bindings();
             Self::release_wave_charges(copy);
@@ -2205,7 +2306,7 @@ impl Executor {
         if !copy.fast_text_eof {
             self.copy_drain(copy, true)?;
         }
-        Self::release_input_charges(copy);
+        Self::release_drained_input(copy);
         if let Some(fresh) = copy.fresh_copy.take() {
             let res = fresh
                 .finish()

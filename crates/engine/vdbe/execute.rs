@@ -6731,11 +6731,11 @@ pub fn op_transaction_inner(
                 let needs_stmt_journal = program.needs_stmt_subtransactions.load(Ordering::Relaxed);
                 let auto_commit = program.connection.auto_commit.load(Ordering::SeqCst);
                 let in_explicit_txn = !auto_commit;
+                if is_main_db && statement_writes_db && in_explicit_txn {
+                    demote_versioned_staged_fresh(&program.connection)?;
+                }
                 if needs_stmt_journal {
                     if is_main_db {
-                        if statement_writes_db && in_explicit_txn {
-                            demote_versioned_staged_fresh(&program.connection)?;
-                        }
                         let res = state.begin_statement(
                             &program.connection,
                             &pager,

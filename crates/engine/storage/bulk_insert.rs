@@ -12213,9 +12213,10 @@ pub(crate) fn exec_fresh_index_from_sorter(
 }
 
 /// Streaming fresh-table `COPY` session packing validated SQLite 3 records into a budget-bounded
-/// contiguous byte buffer and publishing them bottom-up via `Database::build_fresh_tree` at
-/// `CopyDone` (spilling cleanly to leaf-batched `put_sorted_fresh_rowid_batch` if a giant stream
-/// exceeds pool/session memory bounds) (`L4`/`PG-BIG-1`).
+/// contiguous wave buffer (`<= wave_cap`) and streaming each wave bottom-up directly into an owned
+/// [`FreshTreeState`] (or single-shot `Database::build_fresh_tree` for small streams, including
+/// overflow payloads), falling back cleanly to leaf-batched `insert_sorted_fresh_rowid_batch` if a
+/// concurrent writer conflicts or a multi-wave stream encounters an overflow row (`L4`/`PG-BIG-1`).
 pub struct FreshCopySession {
     conn: Arc<Connection>,
     table_name: String,
@@ -12226,9 +12227,21 @@ pub struct FreshCopySession {
     packed: Vec<u8>,
     row_count: u64,
     total_rows: u64,
+    next_rowid: i64,
     spilled_to_live: bool,
-    max_packed_bytes: usize,
+    owned_fresh: Option<(
+        Arc<crate::storage::versioned::switch::Generation>,
+        crate::storage::versioned::version::OwnedFreshTreeSession,
+    )>,
     scratch_owned: Vec<Value>,
+}
+
+impl Drop for FreshCopySession {
+    fn drop(&mut self) {
+        if let Some((gen, mut session)) = self.owned_fresh.take() {
+            session.abort(&gen.db.v);
+        }
+    }
 }
 
 impl FreshCopySession {
@@ -12239,7 +12252,7 @@ impl FreshCopySession {
         tree: u64,
         columns: Vec<BulkColumnSpec>,
         input_width: usize,
-        max_packed_bytes: usize,
+        initially_empty: bool,
     ) -> Self {
         Self {
             conn,
@@ -12251,10 +12264,17 @@ impl FreshCopySession {
             packed: Vec::new(),
             row_count: 0,
             total_rows: 0,
-            spilled_to_live: false,
-            max_packed_bytes,
+            next_rowid: 1,
+            spilled_to_live: !initially_empty,
+            owned_fresh: None,
             scratch_owned: Vec::new(),
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn packed_len(&self) -> usize {
+        self.packed.len()
     }
 
     #[inline]
@@ -12265,14 +12285,96 @@ impl FreshCopySession {
 
     #[inline]
     #[must_use]
-    pub fn should_spill(&self) -> bool {
-        self.packed.len() >= self.max_packed_bytes && self.row_count > 0
+    pub fn buffered_rows(&self) -> u64 {
+        self.row_count
+    }
+
+    /// Reserves exact capacity `target_cap` on the wave staging buffer (called strictly after
+    /// `Memory::Budget` has granted `target_cap`).
+    pub fn reserve_packed_exact(&mut self, target_cap: usize) -> Result<usize> {
+        if target_cap > self.packed.capacity() {
+            let additional = target_cap.saturating_sub(self.packed.len());
+            self.packed
+                .try_reserve_exact(additional)
+                .map_err(|_| LimboError::OutOfMemory)?;
+        }
+        Ok(self.packed.capacity())
+    }
+
+    /// Zero-allocation exact/upper-bound encoded byte length (`4 + record_len`) for `fields` so
+    /// callers can charge `Memory::Budget` strictly before growing `self.packed`.
+    pub fn estimate_row_entry_bytes(&self, fields: &[ValueRef<'_>]) -> Result<usize> {
+        use crate::storage::sqlite3_ondisk::varint_len;
+        use crate::types::{Record, SerialType};
+
+        if fields.len() != self.input_width {
+            return Err(LimboError::InvalidArgument(format!(
+                "COPY column count mismatch: expected {}, got {}",
+                self.input_width,
+                fields.len()
+            )));
+        }
+        let mut size_header = 0usize;
+        let mut size_values = 0usize;
+        for col in &self.columns {
+            if col.is_rowid_alias {
+                let st = SerialType::null();
+                size_header = size_header
+                    .checked_add(varint_len(st.into()))
+                    .ok_or(LimboError::TooBig)?;
+                continue;
+            }
+            let raw_ref = match col.input_idx {
+                Some(idx) => *fields.get(idx).ok_or_else(|| {
+                    LimboError::InternalError("fresh copy input field out of range".into())
+                })?,
+                None => col.default_value.as_value_ref(),
+            };
+            let (st_varint, val_bytes) = match (col.affinity, raw_ref) {
+                (_, ValueRef::Null) => (varint_len(SerialType::null().into()), 0usize),
+                (Affinity::Blob, v)
+                | (
+                    Affinity::Integer | Affinity::Numeric,
+                    v @ ValueRef::Numeric(crate::numeric::Numeric::Integer(_)),
+                )
+                | (Affinity::Real, v @ ValueRef::Numeric(crate::numeric::Numeric::Float(_)))
+                | (Affinity::Text, v @ ValueRef::Text(_)) => {
+                    let st = SerialType::from(v);
+                    (varint_len(st.into()), st.size())
+                }
+                (Affinity::Text, ValueRef::Numeric(_)) => {
+                    // Formatted int/float text serial type fits in <= 2 B varint and <= 32 B body.
+                    (2usize, 32usize)
+                }
+                (_, v) => {
+                    let st = SerialType::from(v);
+                    (varint_len(st.into()).max(2), st.size().max(8))
+                }
+            };
+            size_header = size_header
+                .checked_add(st_varint)
+                .ok_or(LimboError::TooBig)?;
+            size_values = size_values
+                .checked_add(val_bytes)
+                .ok_or(LimboError::TooBig)?;
+        }
+        let header_size = Record::calc_header_size(size_header);
+        4usize
+            .checked_add(header_size)
+            .and_then(|n| n.checked_add(size_values))
+            .ok_or(LimboError::TooBig)
     }
 
     #[inline]
-    #[must_use]
-    pub fn buffered_rows(&self) -> u64 {
-        self.row_count
+    fn mark_conn_write_tx(&self) {
+        if matches!(
+            self.conn.get_tx_state(),
+            crate::TransactionState::None | crate::TransactionState::Read
+        ) {
+            self.conn.set_tx_state(crate::TransactionState::Write {
+                schema_did_change: false,
+            });
+        }
     }
 
     /// Validates `NOT NULL`, applies column affinities, and appends one SQLite 3 record directly
@@ -12373,7 +12475,7 @@ impl FreshCopySession {
         let record_len_u32 = u32::try_from(record_len).map_err(|_| LimboError::TooBig)?;
         let entry_bytes = 4usize.checked_add(record_len).ok_or(LimboError::TooBig)?;
         self.packed
-            .try_reserve(entry_bytes)
+            .try_reserve_exact(entry_bytes)
             .map_err(|_| LimboError::OutOfMemory)?;
         let start = self.packed.len();
         self.packed.extend_from_slice(&record_len_u32.to_le_bytes());
@@ -12486,8 +12588,150 @@ impl FreshCopySession {
         }
     }
 
-    /// Spills currently buffered records directly into live leaf-batched storage when the session
-    /// reaches its memory cap mid-stream or when a concurrent writer mutated the target tree.
+    /// Checks whether any buffered record in `self.packed` exceeds inline B-link capacity and
+    /// therefore requires overflow chunk storage.
+    fn packed_has_overflow(&self) -> Result<bool> {
+        let mut pos = 0usize;
+        let sample_key = [0u8; 8];
+        while pos < self.packed.len() {
+            let len_end = pos.checked_add(4).ok_or(LimboError::IntegerOverflow)?;
+            let len_bytes: [u8; 4] = self
+                .packed
+                .get(pos..len_end)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| LimboError::Corrupt("fresh copy packed entry truncated".into()))?;
+            let rec_len = usize::try_from(u32::from_le_bytes(len_bytes))
+                .map_err(|_| LimboError::IntegerOverflow)?;
+            let rec_end = len_end
+                .checked_add(rec_len)
+                .ok_or(LimboError::IntegerOverflow)?;
+            let rec = self.packed.get(len_end..rec_end).ok_or_else(|| {
+                LimboError::Corrupt("fresh copy packed record out of bounds".into())
+            })?;
+            if crate::storage::versioned::overflow::continues(&sample_key, rec) {
+                return Ok(true);
+            }
+            pos = rec_end;
+        }
+        Ok(false)
+    }
+
+    /// Streams the currently buffered wave (`<= wave_cap`) directly into an active bottom-up
+    /// `OwnedFreshTreeSession` so multi-wave streams (e.g. 1M-row `pgbench_accounts`) stay bounded
+    /// to `<= wave_cap` transient session heap while still publishing one atomic fresh tree.
+    /// Falls back cleanly to live leaf-batched writes if a wave contains overflow rows or a
+    /// concurrent writer conflicts.
+    pub fn flush_wave(&mut self) -> Result<u64> {
+        use crate::storage::versioned::{blink::Descender, cursor::rowid_key, switch::Reading};
+
+        if self.row_count == 0 {
+            return Ok(0);
+        }
+        if !self.spilled_to_live && !self.packed_has_overflow()? {
+            if let Some(switch) = self.conn.main_versioned() {
+                if !switch.is_speculative() {
+                    if self.owned_fresh.is_none() {
+                        if switch.txn_id().is_none() {
+                            switch.pager_read_begins();
+                        }
+                        let pager = self.conn.get_pager();
+                        let _write_guard = switch.cursor(self.root_page, None, pager)?;
+                        self.mark_conn_write_tx();
+                        let gen = switch.pinned_generation();
+                        if let Reading::Txn(shared_txn) = switch.reading(false)? {
+                            let mut guard = shared_txn.lock();
+                            if let Some(txn) = guard.as_mut() {
+                                if let Ok(session) =
+                                    gen.db.v.begin_owned_fresh_tree_build(txn, self.tree)
+                                {
+                                    self.owned_fresh = Some((Arc::clone(&gen), session));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((gen, session)) = self.owned_fresh.as_mut() {
+                        let mut pos = 0usize;
+                        let mut last_pages = session.allocated_page_count();
+                        while pos < self.packed.len() {
+                            let cur_pages = session.allocated_page_count();
+                            if cur_pages != last_pages {
+                                last_pages = cur_pages;
+                                if self.conn.is_interrupted() {
+                                    session.abort(&gen.db.v);
+                                    self.owned_fresh = None;
+                                    self.packed = Vec::new();
+                                    self.row_count = 0;
+                                    return Err(LimboError::Interrupt);
+                                }
+                            }
+                            let len_end = pos.checked_add(4).ok_or(LimboError::IntegerOverflow)?;
+                            let len_bytes: [u8; 4] = self
+                                .packed
+                                .get(pos..len_end)
+                                .and_then(|s| s.try_into().ok())
+                                .ok_or_else(|| {
+                                    LimboError::Corrupt("fresh copy packed header truncated".into())
+                                })?;
+                            let rec_len = usize::try_from(u32::from_le_bytes(len_bytes))
+                                .map_err(|_| LimboError::IntegerOverflow)?;
+                            let rec_end = len_end
+                                .checked_add(rec_len)
+                                .ok_or(LimboError::IntegerOverflow)?;
+                            let rec = self.packed.get(len_end..rec_end).ok_or_else(|| {
+                                LimboError::Corrupt("fresh copy packed record truncated".into())
+                            })?;
+                            let key = rowid_key(self.next_rowid);
+                            if let Err(err) = session.push(&gen.db.v, &key, rec) {
+                                self.owned_fresh = None;
+                                self.packed = Vec::new();
+                                self.row_count = 0;
+                                return Err(err);
+                            }
+                            self.next_rowid = self
+                                .next_rowid
+                                .checked_add(1)
+                                .ok_or(LimboError::IntegerOverflow)?;
+                            pos = rec_end;
+                        }
+                        let flushed = self.row_count;
+                        self.packed = Vec::new();
+                        self.row_count = 0;
+                        self.conn.record_bulk_insert_fast_path_run();
+                        return Ok(flushed);
+                    }
+                }
+            }
+        }
+
+        // Overflow row mid-stream after an earlier fresh wave: demote the already-built fresh
+        // pages into live MVCC writes on the same transaction before spilling this wave live.
+        if let Some((gen, session)) = self.owned_fresh.take() {
+            if let Some(switch) = self.conn.main_versioned() {
+                if let Reading::Txn(shared_txn) = switch.reading(false)? {
+                    let mut guard = shared_txn.lock();
+                    let Some(txn) = guard.as_mut() else {
+                        let mut session = session;
+                        session.abort(&gen.db.v);
+                        return Err(LimboError::TxError(
+                            "versioned storage: no transaction for fresh copy demotion".into(),
+                        ));
+                    };
+                    let prior_max = self.next_rowid.saturating_sub(1);
+                    if prior_max > 0 {
+                        gen.db.v.observe_rowid_for_txn(txn, self.tree, prior_max)?;
+                    }
+                    let _ = session.finish_and_stage(&gen.db.v, txn)?;
+                    let mut d = Descender::new();
+                    gen.db.v.demote_staged_fresh_trees(&mut d, txn)?;
+                }
+            }
+        }
+
+        self.flush_live_wave()
+    }
+
+    /// Spills currently buffered records directly into live leaf-batched storage when a concurrent
+    /// writer mutated the target tree or a multi-wave stream encountered an overflow row.
     pub fn flush_live_wave(&mut self) -> Result<u64> {
         use crate::storage::versioned::cursor::rowid_key;
 
@@ -12499,8 +12743,12 @@ impl FreshCopySession {
                 "fresh copy missing versioned switch".into(),
             ));
         };
+        if switch.txn_id().is_none() {
+            switch.pager_read_begins();
+        }
         let pager = self.conn.get_pager();
         let mut cursor = switch.cursor(self.root_page, None, pager)?;
+        self.mark_conn_write_tx();
         let count_usize =
             usize::try_from(self.row_count).map_err(|_| LimboError::IntegerOverflow)?;
         let Some(base_rowid) = cursor.next_rowid_block(count_usize)? else {
@@ -12582,18 +12830,63 @@ impl FreshCopySession {
         }
 
         let flushed = self.row_count;
-        self.packed.clear();
-        self.packed.shrink_to_fit();
+        self.packed = Vec::new();
         self.row_count = 0;
         self.spilled_to_live = true;
         self.conn.record_bulk_insert_fast_path_run();
         Ok(flushed)
     }
 
-    /// Finalizes the COPY stream: builds the entire table bottom-up via `Database::build_fresh_tree`
-    /// when unspilled and empty, or flushes the final live wave otherwise.
+    /// Finalizes the COPY stream: finishes the streaming `OwnedFreshTreeSession` if multi-wave,
+    /// builds the table in one shot via `Database::begin_fresh_tree_build` (supporting overflow)
+    /// when single-wave and empty, or flushes the final live wave otherwise.
     pub fn finish(mut self) -> Result<u64> {
         use crate::storage::versioned::{blink::Descender, cursor::rowid_key, switch::Reading};
+
+        if self.total_rows == 0 {
+            self.conn.set_changes(0);
+            return Ok(0);
+        }
+
+        if self.owned_fresh.is_some() {
+            if self.row_count > 0 {
+                let _ = self.flush_wave()?;
+            }
+            if let Some((gen, session)) = self.owned_fresh.take() {
+                let Some(switch) = self.conn.main_versioned() else {
+                    let mut session = session;
+                    session.abort(&gen.db.v);
+                    return Err(LimboError::InternalError(
+                        "fresh copy missing versioned switch".into(),
+                    ));
+                };
+                if let Reading::Txn(shared_txn) = switch.reading(false)? {
+                    let mut guard = shared_txn.lock();
+                    let Some(txn) = guard.as_mut() else {
+                        let mut session = session;
+                        session.abort(&gen.db.v);
+                        return Err(LimboError::TxError(
+                            "versioned storage: no transaction for fresh copy".into(),
+                        ));
+                    };
+                    let max_rowid =
+                        i64::try_from(self.total_rows).map_err(|_| LimboError::IntegerOverflow)?;
+                    gen.db.v.observe_rowid_for_txn(txn, self.tree, max_rowid)?;
+                    let _summary = session.finish_and_stage(&gen.db.v, txn)?;
+                    self.mark_conn_write_tx();
+                    self.conn.set_changes(max_rowid);
+                    return Ok(self.total_rows);
+                }
+                let mut session = session;
+                session.abort(&gen.db.v);
+                return Err(LimboError::TxError(
+                    "versioned storage: missing transaction for fresh copy finish".into(),
+                ));
+            }
+            let total = i64::try_from(self.total_rows).map_err(|_| LimboError::IntegerOverflow)?;
+            self.conn.set_changes(total);
+            return Ok(self.total_rows);
+        }
 
         if self.row_count == 0 {
             let total = i64::try_from(self.total_rows).map_err(|_| LimboError::IntegerOverflow)?;
@@ -12604,7 +12897,6 @@ impl FreshCopySession {
         if !self.spilled_to_live {
             if let Some(switch) = self.conn.main_versioned() {
                 if !switch.is_speculative() {
-                    // Open a write cursor once to quiesce escrow and ensure a write `Txn` is open.
                     if switch.txn_id().is_none() {
                         switch.pager_read_begins();
                     }
@@ -12612,7 +12904,7 @@ impl FreshCopySession {
                     let _write_guard = switch.cursor(self.root_page, None, pager)?;
                     let gen = switch.pinned_generation();
                     let db = &gen.db;
-                    if let Reading::Txn(shared_txn) = switch.reading(true)? {
+                    if let Reading::Txn(shared_txn) = switch.reading(false)? {
                         let built = {
                             let mut guard = shared_txn.lock();
                             let Some(txn) = guard.as_mut() else {
@@ -12677,6 +12969,7 @@ impl FreshCopySession {
                         };
                         if built {
                             self.packed = Vec::new();
+                            self.mark_conn_write_tx();
                             self.conn.record_bulk_insert_fast_path_run();
                             let total = i64::try_from(self.total_rows)
                                 .map_err(|_| LimboError::IntegerOverflow)?;

@@ -712,9 +712,9 @@ fn copy_fresh_errors_explicit_txn_mutations_and_fallbacks() {
         assert_eq!(
             data_rows(&drive(
                 &mut session,
-                &query_msg("SELECT COUNT(*), LENGTH(MAX(v)) FROM explicit_flow WHERE id = 50"),
+                &query_msg("SELECT COUNT(*), MAX(v) FROM explicit_flow WHERE id = 50"),
             )),
-            vec![vec![Some("1".into()), Some("5000".into())]]
+            vec![vec![Some("1".into()), Some(big_val)]]
         );
         assert_eq!(
             command_tags(&drive(

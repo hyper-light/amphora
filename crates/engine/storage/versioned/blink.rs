@@ -5574,6 +5574,22 @@ const FRESH_LEVEL_WHAT: &str = "fresh tree builder level page";
 const FRESH_KEY_WHAT: &str = "fresh tree builder previous key";
 const FRESH_PAGES_WHAT: &str = "fresh tree builder page list";
 
+/// Lifetime-free owned state for bottom-up B-link tree construction, shared by borrowed
+/// [`FreshTreeBuilder`] and streaming cross-message sessions (`FreshCopySession`).
+pub(super) struct FreshTreeState {
+    cmp: SharedComparator,
+    byte_order: bool,
+    levels: smallvec::SmallVec<[OpenLevel; MAX_LEVELS]>,
+    allocated_pages: Vec<u64>,
+    allocated_cap_charged: u64,
+    level_bufs_charged: u64,
+    prev_key: Vec<u8>,
+    prev_key_cap_charged: u64,
+    has_prev_key: bool,
+    key_count: u64,
+    finished: bool,
+}
+
 /// Unified bottom-up B-link tree builder accepting strictly ascending `(key, value)` pairs for
 /// both lexicographical byte-order trees and custom-comparator index trees (`L4`).
 ///
@@ -5584,19 +5600,9 @@ const FRESH_PAGES_WHAT: &str = "fresh tree builder page list";
 /// or drop before [`FreshTreeBuilder::finish`].
 pub struct FreshTreeBuilder<'a> {
     pool: &'a Pool,
-    cmp: SharedComparator,
-    byte_order: bool,
     allocator: Option<&'a dyn FreshPageAllocator>,
     meter: Option<&'a dyn FreshMemoryMeter>,
-    levels: smallvec::SmallVec<[OpenLevel; MAX_LEVELS]>,
-    allocated_pages: Vec<u64>,
-    allocated_cap_charged: u64,
-    level_bufs_charged: u64,
-    prev_key: Vec<u8>,
-    prev_key_cap_charged: u64,
-    has_prev_key: bool,
-    key_count: u64,
-    finished: bool,
+    state: FreshTreeState,
 }
 
 #[inline]
@@ -5650,27 +5656,17 @@ fn alloc_boxed_page() -> Result<Box<[u8; page::PAGE_SIZE]>> {
         .map_err(|_| LimboError::InternalError("fresh tree builder page allocation size".into()))
 }
 
-impl<'a> FreshTreeBuilder<'a> {
-    /// Starts a standalone bottom-up build allocating directly from `pool`.
-    pub fn new(pool: &'a Pool, cmp: Comparator, byte_order: bool) -> Result<Self> {
-        Self::with_hooks(pool, std::sync::Arc::from(cmp), byte_order, None, None)
-    }
-
-    /// Starts a bottom-up build using `pool`, shared comparator, optional page recycler, and
-    /// optional memory meter.
-    pub(super) fn with_hooks(
-        pool: &'a Pool,
+impl FreshTreeState {
+    pub(super) fn new(
+        pool: &Pool,
         cmp: SharedComparator,
         byte_order: bool,
-        allocator: Option<&'a dyn FreshPageAllocator>,
-        meter: Option<&'a dyn FreshMemoryMeter>,
+        allocator: Option<&dyn FreshPageAllocator>,
+        meter: Option<&dyn FreshMemoryMeter>,
     ) -> Result<Self> {
-        let mut builder = Self {
-            pool,
+        let mut state = Self {
             cmp,
             byte_order,
-            allocator,
-            meter,
             levels: smallvec::SmallVec::new(),
             allocated_pages: Vec::new(),
             allocated_cap_charged: 0,
@@ -5681,24 +5677,31 @@ impl<'a> FreshTreeBuilder<'a> {
             key_count: 0,
             finished: false,
         };
-        let leaf_no = builder.alloc_page()?;
-        let mut buf = builder.alloc_level_buf()?;
-        page::init(&mut *buf, Kind::Leaf, 0)?;
-        builder.levels.push(OpenLevel {
-            page_no: leaf_no,
-            buf,
-            count: 0,
-        });
-        Ok(builder)
+        let init_res: Result<()> = (|| {
+            let leaf_no = state.alloc_page(pool, allocator, meter)?;
+            let mut buf = state.alloc_level_buf(meter)?;
+            page::init(&mut *buf, Kind::Leaf, 0)?;
+            state.levels.push(OpenLevel {
+                page_no: leaf_no,
+                buf,
+                count: 0,
+            });
+            Ok(())
+        })();
+        if let Err(err) = init_res {
+            state.cleanup(allocator, meter);
+            return Err(err);
+        }
+        Ok(state)
     }
 
     #[inline]
-    pub fn key_count(&self) -> u64 {
+    pub(super) fn key_count(&self) -> u64 {
         self.key_count
     }
 
     #[inline]
-    pub fn allocated_page_count(&self) -> usize {
+    pub(super) fn allocated_page_count(&self) -> usize {
         self.allocated_pages.len()
     }
 
@@ -5711,27 +5714,34 @@ impl<'a> FreshTreeBuilder<'a> {
         }
     }
 
-    fn take_budget(&self, what: &'static str, bytes: u64) -> Result<()> {
+    fn take_budget(
+        meter: Option<&dyn FreshMemoryMeter>,
+        what: &'static str,
+        bytes: u64,
+    ) -> Result<()> {
         if bytes == 0 {
             return Ok(());
         }
-        if let Some(meter) = self.meter {
+        if let Some(meter) = meter {
             meter.take(what, bytes)?;
         }
         Ok(())
     }
 
-    fn give_budget(&self, bytes: u64) {
+    fn give_budget(meter: Option<&dyn FreshMemoryMeter>, bytes: u64) {
         if bytes > 0 {
-            if let Some(meter) = self.meter {
+            if let Some(meter) = meter {
                 meter.give(bytes);
             }
         }
     }
 
-    fn alloc_level_buf(&mut self) -> Result<Box<[u8; page::PAGE_SIZE]>> {
+    fn alloc_level_buf(
+        &mut self,
+        meter: Option<&dyn FreshMemoryMeter>,
+    ) -> Result<Box<[u8; page::PAGE_SIZE]>> {
         let bytes = u64::try_from(page::PAGE_SIZE).map_err(|_| LimboError::IntegerOverflow)?;
-        self.take_budget(FRESH_LEVEL_WHAT, bytes)?;
+        Self::take_budget(meter, FRESH_LEVEL_WHAT, bytes)?;
         match alloc_boxed_page() {
             Ok(buf) => {
                 self.level_bufs_charged = self
@@ -5741,13 +5751,13 @@ impl<'a> FreshTreeBuilder<'a> {
                 Ok(buf)
             }
             Err(err) => {
-                self.give_budget(bytes);
+                Self::give_budget(meter, bytes);
                 Err(err)
             }
         }
     }
 
-    fn ensure_alloc_pages_cap(&mut self) -> Result<()> {
+    fn ensure_alloc_pages_cap(&mut self, meter: Option<&dyn FreshMemoryMeter>) -> Result<()> {
         if self.allocated_pages.len() < self.allocated_pages.capacity() {
             return Ok(());
         }
@@ -5766,10 +5776,10 @@ impl<'a> FreshTreeBuilder<'a> {
         )
         .map_err(|_| LimboError::IntegerOverflow)?;
         let delta = want_bytes.saturating_sub(self.allocated_cap_charged);
-        self.take_budget(FRESH_PAGES_WHAT, delta)?;
+        Self::take_budget(meter, FRESH_PAGES_WHAT, delta)?;
         let extra = next_cap.saturating_sub(self.allocated_pages.len());
         if self.allocated_pages.try_reserve(extra).is_err() {
-            self.give_budget(delta);
+            Self::give_budget(meter, delta);
             return Err(LimboError::OutOfMemory);
         }
         let actual_bytes = u64::try_from(
@@ -5782,29 +5792,33 @@ impl<'a> FreshTreeBuilder<'a> {
         let new_charged = self.allocated_cap_charged.saturating_add(delta);
         if actual_bytes > new_charged {
             let extra_bytes = actual_bytes.saturating_sub(new_charged);
-            if let Err(err) = self.take_budget(FRESH_PAGES_WHAT, extra_bytes) {
+            if let Err(err) = Self::take_budget(meter, FRESH_PAGES_WHAT, extra_bytes) {
                 self.allocated_cap_charged = new_charged;
                 return Err(err);
             }
             self.allocated_cap_charged = actual_bytes;
         } else {
             let surplus = new_charged.saturating_sub(actual_bytes);
-            self.give_budget(surplus);
+            Self::give_budget(meter, surplus);
             self.allocated_cap_charged = actual_bytes;
         }
         Ok(())
     }
 
-    fn ensure_prev_key_cap(&mut self, needed: usize) -> Result<()> {
+    fn ensure_prev_key_cap(
+        &mut self,
+        meter: Option<&dyn FreshMemoryMeter>,
+        needed: usize,
+    ) -> Result<()> {
         if needed <= self.prev_key.capacity() {
             return Ok(());
         }
         let want_bytes = u64::try_from(needed).map_err(|_| LimboError::IntegerOverflow)?;
         let delta = want_bytes.saturating_sub(self.prev_key_cap_charged);
-        self.take_budget(FRESH_KEY_WHAT, delta)?;
+        Self::take_budget(meter, FRESH_KEY_WHAT, delta)?;
         let extra = needed.saturating_sub(self.prev_key.len());
         if self.prev_key.try_reserve(extra).is_err() {
-            self.give_budget(delta);
+            Self::give_budget(meter, delta);
             return Err(LimboError::OutOfMemory);
         }
         let actual_bytes =
@@ -5812,14 +5826,14 @@ impl<'a> FreshTreeBuilder<'a> {
         let new_charged = self.prev_key_cap_charged.saturating_add(delta);
         if actual_bytes > new_charged {
             let extra_bytes = actual_bytes.saturating_sub(new_charged);
-            if let Err(err) = self.take_budget(FRESH_KEY_WHAT, extra_bytes) {
+            if let Err(err) = Self::take_budget(meter, FRESH_KEY_WHAT, extra_bytes) {
                 self.prev_key_cap_charged = new_charged;
                 return Err(err);
             }
             self.prev_key_cap_charged = actual_bytes;
         } else {
             let surplus = new_charged.saturating_sub(actual_bytes);
-            self.give_budget(surplus);
+            Self::give_budget(meter, surplus);
             self.prev_key_cap_charged = actual_bytes;
         }
         Ok(())
@@ -5831,32 +5845,35 @@ impl<'a> FreshTreeBuilder<'a> {
         self.has_prev_key = true;
     }
 
-    fn alloc_page(&mut self) -> Result<u64> {
-        self.ensure_alloc_pages_cap()?;
-        let page_no = match self.allocator {
-            Some(alloc) => alloc.alloc_page(self.pool)?,
-            None => self.pool.allocate()?,
+    fn alloc_page(
+        &mut self,
+        pool: &Pool,
+        allocator: Option<&dyn FreshPageAllocator>,
+        meter: Option<&dyn FreshMemoryMeter>,
+    ) -> Result<u64> {
+        self.ensure_alloc_pages_cap(meter)?;
+        let page_no = match allocator {
+            Some(alloc) => alloc.alloc_page(pool)?,
+            None => pool.allocate()?,
         };
         self.allocated_pages.push(page_no);
         Ok(page_no)
     }
 
-    fn flush_page(&self, page_no: u64, buf: &[u8; page::PAGE_SIZE]) -> Result<()> {
-        let mut w = self.pool.write(page_no)?;
+    fn flush_page(pool: &Pool, page_no: u64, buf: &[u8; page::PAGE_SIZE]) -> Result<()> {
+        let mut w = pool.write(page_no)?;
         w.copy_from_slice(buf);
         Ok(())
     }
 
-    /// Appends one `(key, value)` pair to the tree in strictly ascending order.
-    ///
-    /// Returns:
-    /// - `Err(LimboError::Constraint(_))` if `key` equals the previous key (duplicate).
-    /// - `Err(LimboError::InvalidArgument(_))` if `key` orders below the previous key.
-    /// - `Err(LimboError::TooBig)` if `(key, value)` exceeds [`page::MAX_CELL`] or tree height
-    ///   exceeds [`MAX_LEVELS`].
-    /// - `Err(LimboError::MemoryBudget(_))` / `Err(LimboError::DatabaseFull)` on budget or pool
-    ///   exhaustion.
-    pub fn push(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+    pub(super) fn push(
+        &mut self,
+        pool: &Pool,
+        allocator: Option<&dyn FreshPageAllocator>,
+        meter: Option<&dyn FreshMemoryMeter>,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<()> {
         if self.finished {
             return Err(LimboError::InvalidArgument(
                 "fresh tree builder already finished".into(),
@@ -5880,7 +5897,7 @@ impl<'a> FreshTreeBuilder<'a> {
         }
         // Reserve `prev_key` growth before mutating leaf state so a budget refusal leaves all
         // builder state untouched; copy `key` into `prev_key` only after insertion succeeds.
-        self.ensure_prev_key_cap(key.len())?;
+        self.ensure_prev_key_cap(meter, key.len())?;
 
         let inserted = {
             let leaf = self.levels.first_mut().ok_or_else(|| {
@@ -5907,7 +5924,7 @@ impl<'a> FreshTreeBuilder<'a> {
 
         // Current leaf is full: allocate its right sibling, close it with exact Lehman–Yao
         // `high_key` and `right` link, flush to `pool`, and propagate the separator upward.
-        let next_leaf_no = self.alloc_page()?;
+        let next_leaf_no = self.alloc_page(pool, allocator, meter)?;
         let bound_need = key
             .len()
             .checked_add(2)
@@ -5921,7 +5938,7 @@ impl<'a> FreshTreeBuilder<'a> {
             if free >= bound_need {
                 page::set_high(&mut *leaf.buf, Some(key))?;
                 page::set_right(&mut *leaf.buf, Some(next_leaf_no))?;
-                let mut w = self.pool.write(old_no)?;
+                let mut w = pool.write(old_no)?;
                 w.copy_from_slice(&*leaf.buf);
                 drop(w);
                 page::init(&mut *leaf.buf, Kind::Leaf, 0)?;
@@ -5947,7 +5964,7 @@ impl<'a> FreshTreeBuilder<'a> {
                 page::remove(&mut *leaf.buf, last_idx)?;
                 page::set_high(&mut *leaf.buf, Some(&last_key))?;
                 page::set_right(&mut *leaf.buf, Some(next_leaf_no))?;
-                let mut w = self.pool.write(old_no)?;
+                let mut w = pool.write(old_no)?;
                 w.copy_from_slice(&*leaf.buf);
                 drop(w);
                 page::init(&mut *leaf.buf, Kind::Leaf, 0)?;
@@ -5963,7 +5980,7 @@ impl<'a> FreshTreeBuilder<'a> {
             }
         };
 
-        self.push_inner_iterative(1, old_leaf_no, &sep, next_leaf_no)?;
+        self.push_inner_iterative(pool, allocator, meter, old_leaf_no, &sep, next_leaf_no)?;
         self.record_prev_key(key);
         self.key_count = self
             .key_count
@@ -5976,7 +5993,9 @@ impl<'a> FreshTreeBuilder<'a> {
     /// (`CLAUDE.md §11`: flat loop bounded by [`MAX_LEVELS`], zero runtime recursion).
     fn push_inner_iterative(
         &mut self,
-        start_level: usize,
+        pool: &Pool,
+        allocator: Option<&dyn FreshPageAllocator>,
+        meter: Option<&dyn FreshMemoryMeter>,
         left_child: u64,
         sep: &[u8],
         right_child: u64,
@@ -5986,11 +6005,11 @@ impl<'a> FreshTreeBuilder<'a> {
         let mut cur_sep: smallvec::SmallVec<[u8; page::MAX_CELL]> =
             smallvec::SmallVec::from_slice(sep);
 
-        for lvl in start_level..MAX_LEVELS {
+        for lvl in 1..MAX_LEVELS {
             let lvl_u8 = u8::try_from(lvl).map_err(|_| too_tall())?;
             if lvl == self.levels.len() {
-                let inner_no = self.alloc_page()?;
-                let mut buf = self.alloc_level_buf()?;
+                let inner_no = self.alloc_page(pool, allocator, meter)?;
+                let mut buf = self.alloc_level_buf(meter)?;
                 page::init(&mut *buf, Kind::Inner, cur_left)?;
                 page::set_level(&mut *buf, lvl_u8)?;
                 if !page::insert(&mut *buf, 0, &cur_sep, Tail::Child(cur_right))? {
@@ -6032,7 +6051,7 @@ impl<'a> FreshTreeBuilder<'a> {
             // `last_key` becomes both `I.high_key` (guaranteed `>= 10` bytes spare) and the
             // separator propagated to `lvl + 1`, while `I_next` starts with `first = last_child`
             // and cell `0 = (cur_sep, cur_right)` (`count == 1`, zero empty inner pages).
-            let next_inner_no = self.alloc_page()?;
+            let next_inner_no = self.alloc_page(pool, allocator, meter)?;
             let (old_inner_no, promoted_sep) = {
                 let inner = self
                     .levels
@@ -6050,7 +6069,7 @@ impl<'a> FreshTreeBuilder<'a> {
                 page::remove(&mut *inner.buf, last_idx)?;
                 page::set_high(&mut *inner.buf, Some(&last_key))?;
                 page::set_right(&mut *inner.buf, Some(next_inner_no))?;
-                let mut w = self.pool.write(old_no)?;
+                let mut w = pool.write(old_no)?;
                 w.copy_from_slice(&*inner.buf);
                 drop(w);
                 page::init(&mut *inner.buf, Kind::Inner, last_child)?;
@@ -6071,16 +6090,18 @@ impl<'a> FreshTreeBuilder<'a> {
         Err(too_tall())
     }
 
-    /// Flushes all open rightmost level pages (`0..height`) to the buffer pool and returns the
-    /// finalized tree root, height, key count, and allocated page list.
-    pub fn finish(mut self) -> Result<FreshTreeBuilt> {
+    pub(super) fn finish(
+        &mut self,
+        pool: &Pool,
+        meter: Option<&dyn FreshMemoryMeter>,
+    ) -> Result<FreshTreeBuilt> {
         if self.finished {
             return Err(LimboError::InvalidArgument(
                 "fresh tree builder already finished".into(),
             ));
         }
         for lvl in &self.levels {
-            self.flush_page(lvl.page_no, &lvl.buf)?;
+            Self::flush_page(pool, lvl.page_no, &lvl.buf)?;
         }
         let root_page = self
             .levels
@@ -6095,14 +6116,12 @@ impl<'a> FreshTreeBuilder<'a> {
             .ok_or_else(|| {
                 LimboError::InternalError("fresh tree root missing from allocated pages".into())
             })?;
-        // Free staging level buffers and `prev_key` before refunding their charges; transfer
-        // `allocated_pages` and its exact budget charge to the caller.
         self.levels.clear();
         let level_bytes = std::mem::take(&mut self.level_bufs_charged);
-        self.give_budget(level_bytes);
+        Self::give_budget(meter, level_bytes);
         self.prev_key = Vec::new();
         let key_bytes = std::mem::take(&mut self.prev_key_cap_charged);
-        self.give_budget(key_bytes);
+        Self::give_budget(meter, key_bytes);
 
         self.finished = true;
         let allocated_pages = std::mem::take(&mut self.allocated_pages);
@@ -6116,26 +6135,82 @@ impl<'a> FreshTreeBuilder<'a> {
             allocated_cap_charged,
         })
     }
-}
 
-impl Drop for FreshTreeBuilder<'_> {
-    fn drop(&mut self) {
+    pub(super) fn cleanup(
+        &mut self,
+        allocator: Option<&dyn FreshPageAllocator>,
+        meter: Option<&dyn FreshMemoryMeter>,
+    ) {
         self.levels.clear();
         let level_bytes = std::mem::take(&mut self.level_bufs_charged);
-        self.give_budget(level_bytes);
+        Self::give_budget(meter, level_bytes);
 
         self.prev_key = Vec::new();
         let key_bytes = std::mem::take(&mut self.prev_key_cap_charged);
-        self.give_budget(key_bytes);
+        Self::give_budget(meter, key_bytes);
 
         if !self.finished && !self.allocated_pages.is_empty() {
-            if let Some(allocator) = self.allocator {
+            if let Some(allocator) = allocator {
                 allocator.reclaim_pages(&self.allocated_pages);
             }
         }
         self.allocated_pages = Vec::new();
         let alloc_bytes = std::mem::take(&mut self.allocated_cap_charged);
-        self.give_budget(alloc_bytes);
+        Self::give_budget(meter, alloc_bytes);
+        self.finished = true;
+    }
+}
+
+impl<'a> FreshTreeBuilder<'a> {
+    /// Starts a standalone bottom-up build allocating directly from `pool`.
+    pub fn new(pool: &'a Pool, cmp: Comparator, byte_order: bool) -> Result<Self> {
+        Self::with_hooks(pool, std::sync::Arc::from(cmp), byte_order, None, None)
+    }
+
+    /// Starts a bottom-up build using `pool`, shared comparator, optional page recycler, and
+    /// optional memory meter.
+    pub(super) fn with_hooks(
+        pool: &'a Pool,
+        cmp: SharedComparator,
+        byte_order: bool,
+        allocator: Option<&'a dyn FreshPageAllocator>,
+        meter: Option<&'a dyn FreshMemoryMeter>,
+    ) -> Result<Self> {
+        let state = FreshTreeState::new(pool, cmp, byte_order, allocator, meter)?;
+        Ok(Self {
+            pool,
+            allocator,
+            meter,
+            state,
+        })
+    }
+
+    #[inline]
+    pub fn key_count(&self) -> u64 {
+        self.state.key_count()
+    }
+
+    #[inline]
+    pub fn allocated_page_count(&self) -> usize {
+        self.state.allocated_page_count()
+    }
+
+    /// Appends one `(key, value)` pair to the tree in strictly ascending order.
+    pub fn push(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.state
+            .push(self.pool, self.allocator, self.meter, key, value)
+    }
+
+    /// Flushes all open rightmost level pages (`0..height`) to the buffer pool and returns the
+    /// finalized tree root, height, key count, and allocated page list.
+    pub fn finish(mut self) -> Result<FreshTreeBuilt> {
+        self.state.finish(self.pool, self.meter)
+    }
+}
+
+impl Drop for FreshTreeBuilder<'_> {
+    fn drop(&mut self) {
+        self.state.cleanup(self.allocator, self.meter);
     }
 }
 
