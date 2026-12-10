@@ -1826,7 +1826,7 @@ fn replicated_pg_snapshot_install_refreshes_schema_and_prunes_rowids() {
     // Stop f2, drop temp_drop, create post_snap + insert more rows, compact leader log to 0.
     cluster.kill_node(f2);
     c_leader
-        .simple("DROP TABLE temp_drop")
+        .simple("DROP TABLE IF EXISTS temp_drop")
         .assert_ok("drop temp_drop");
     c_leader
         .simple("CREATE TABLE snap_live (id integer NOT NULL, msg text); ALTER TABLE snap_live ADD PRIMARY KEY (id)")
