@@ -55,16 +55,6 @@ impl Drop for ParkGuard<'_> {
     }
 }
 
-/// Rings the peer if it announced a sleep on the cursor this side just moved, claiming the announcement: a
-/// peer that is awake, or that another ring already wakes, costs a fence and a load.
-#[inline]
-fn ring_if_parked(flag: Option<&AtomicU32>, wake: &WakeChannel, bell: &mut ParkCost) {
-    fence(Ordering::SeqCst);
-    if flag.is_some_and(|f| f.load(Ordering::Relaxed) != 0 && f.swap(0, Ordering::AcqRel) != 0) {
-        charged(bell, || wake.wake());
-    }
-}
-
 fn init_shm_header(mapping: &Mapping, ring_bytes: usize) {
     let cap = u32::try_from(ring_bytes).unwrap_or(0);
     if let Some(a) = mapping.atomic_u32(OFF_VERSION) {
@@ -80,6 +70,15 @@ fn init_shm_header(mapping: &Mapping, ring_bytes: usize) {
         a.store(0, Ordering::Relaxed);
     }
     for side in [RingSide::Creator, RingSide::Peer] {
+        let says = side.own_says();
+        for offset in [says.rang_ns, says.awake_ns] {
+            if let Some(a) = mapping.atomic_u64(offset) {
+                a.store(0, Ordering::Relaxed);
+            }
+        }
+        if let Some(a) = mapping.atomic_u32(says.sleeps) {
+            a.store(0, Ordering::Relaxed);
+        }
         let tx = side.tx_offsets(ring_bytes);
         if let Some(a) = mapping.atomic_u64(tx.tail) {
             a.store(0, Ordering::Relaxed);
@@ -342,16 +341,34 @@ impl ShmListener {
     }
 }
 
-/// How long a side looks at a ring before it sleeps: for what a sleep costs in CPU, its own (the call that
-/// sleeps and the switches out and back) and the doorbell that ends it, which the peer pays and this side
-/// prices by its own. Both are measured where they happen. Looking for what blocking costs spends at most
-/// twice the CPU of the better of the two, whenever the peer answers (Karlin, Li, Manasse, Owicki, SOSP 1991;
-/// [`crate::park_cost`], the rule of the shard's own idle spin). Nothing before the first sleep, nor where the
-/// OS keeps no fine per-thread clock (Windows).
+/// What a side's waits for its peer cost it, in CPU, and so whether it looks at the ring before it sleeps.
+///
+/// A sleep costs its own (the call that sleeps and the switches out and back) and the doorbell that ends it,
+/// which the peer pays and this side prices by its own; both are measured where they happen. A look lasts as
+/// long at most, so a look and then a sleep spend at most twice the CPU of the better of the two, whenever the
+/// peer answers, and a side that goes by its last waits does better (Karlin, Li, Manasse, Owicki, "Empirical
+/// studies of competitive spinning for a shared-memory multiprocessor", SOSP 1991; [`crate::park_cost`], the
+/// rule of the shard's own idle spin). So a wait a look would have answered earns what it saves of a sleep, one
+/// it would not have costs the sleep's worth spent looking, and a side looks while it has a sleep's worth to
+/// spend. It keeps two at most, so one wait unlike the others never changes its mind and two in a row do, as a
+/// two-bit branch predictor's counter does (Smith, "A study of branch prediction strategies", ISCA 1981).
+///
+/// What a look finds depends on the peer being awake, and a peer asleep answers later by its own wake. Judged
+/// by that, two sides once asleep would each find the other too slow to look for, for good. So a wait slept
+/// through is judged by how long the peer, awake, had what it answered ([`Costs::woke`]), and a side whose peer
+/// says it sleeps at once does the same.
 #[derive(Debug)]
 struct Costs {
     sleep: ParkCost,
     bell: ParkCost,
+    /// What looking first has earned: up to two sleeps' worth, which a side starts with.
+    earned_ns: u64,
+    /// When this side's last sleep ended, by the host's clock ([`shard_clock_ns`]).
+    awake_ns: u64,
+    /// Whether this side sleeps at once, having less than a sleep's worth.
+    sleeps: bool,
+    /// What it last told its peer of that.
+    told: bool,
 }
 
 impl Default for Costs {
@@ -359,6 +376,10 @@ impl Default for Costs {
         Self {
             sleep: ParkCost::new(),
             bell: ParkCost::new(),
+            earned_ns: u64::MAX,
+            awake_ns: 0,
+            sleeps: false,
+            told: false,
         }
     }
 }
@@ -373,54 +394,53 @@ fn charged<T>(cost: &mut ParkCost, call: impl FnOnce() -> T) -> T {
     done
 }
 
-impl Costs {
-    /// Looks until `moved` or the window's end: whether it moved.
-    fn spin_until(&self, moved: impl Fn() -> bool) -> bool {
-        let Some(sleep) = self.sleep.mean_ns() else {
-            return false;
-        };
-        let window = sleep.saturating_add(self.bell.mean_ns().unwrap_or(0));
-        let began = shard_clock_ns();
-        loop {
-            if moved() {
-                return true;
-            }
-            if shard_clock_ns().saturating_sub(began) >= window {
-                return false;
-            }
-            std::hint::spin_loop();
-        }
-    }
+/// A wait for the peer's next move that a look did not answer, to be slept through.
+#[derive(Clone, Copy, Debug)]
+struct Wait {
+    /// When it began, by the host's clock.
+    began_ns: u64,
+    /// What sleeping through it costs, the doorbell included; `None` before the first sleep, and where the OS
+    /// keeps no fine per-thread clock (Windows): such a wait is slept through at once.
+    sleep_ns: Option<u64>,
 }
 
-/// The same look from a task, for what a park costs its shard, which the shard measures, and the doorbell
-/// that ends it. Whatever else wants the shard goes first, each turn and before a look that finds something
-/// too, so a ring that is never empty for long holds the shard no longer than any task that yields where it
-/// is asked to. Whether the ring moved; at once no, off a shard or before its first park.
-async fn look_on_shard(bell: &ParkCost, moved: impl Fn() -> bool) -> bool {
-    let bell = bell.mean_ns().unwrap_or(0);
-    let mut until = None;
-    loop {
-        let turn = crate::registry::with_current(|ctx| {
-            let window = match ctx.live.park_cost_ns.get() {
-                0 => 0,
-                park => park.saturating_add(bell),
-            };
-            (ctx.wanted(), ctx.now_ns(), window)
-        });
-        let Some((wanted, now, window)) = turn else {
-            return false;
+/// What a side says of the last time it rang its peer ([`super::layout::SaidOffsets`]).
+#[derive(Clone, Copy, Debug)]
+struct Rang {
+    at_ns: u64,
+    awake_ns: u64,
+}
+
+impl Costs {
+    /// What a sleep costs, the doorbell that ends it included, where its own share is `own_ns`.
+    fn with_bell(&self, own_ns: u64) -> u64 {
+        own_ns.saturating_add(self.bell.mean_ns().unwrap_or(0))
+    }
+
+    /// Adds what a look does for a wait answered `after_ns` from its start, where a sleep costs `sleep_ns`, and
+    /// settles whether to look from here on: at the price the wait was judged by, which each sleep moves.
+    fn answered(&mut self, sleep_ns: u64, after_ns: u64) {
+        let most = sleep_ns.saturating_mul(2);
+        let held = self.earned_ns.min(most);
+        self.earned_ns = if after_ns < sleep_ns {
+            held.saturating_add(sleep_ns.saturating_sub(after_ns))
+                .min(most)
+        } else {
+            held.saturating_sub(sleep_ns)
         };
-        if wanted {
-            crate::futures::yield_now().await;
+        self.sleeps = self.earned_ns < sleep_ns;
+    }
+
+    /// A sleep through `wait` ended. A peer that `rang` since it began had this side's last move in hand from
+    /// when it was awake: an answer it took that long over, awake, is what a look would have waited for.
+    fn woke(&mut self, wait: Wait, rang: Rang) {
+        self.awake_ns = shard_clock_ns();
+        if let Some(sleep) = wait.sleep_ns
+            && rang.at_ns >= wait.began_ns
+        {
+            let in_hand = wait.began_ns.max(rang.awake_ns);
+            self.answered(sleep, rang.at_ns.saturating_sub(in_hand));
         }
-        if moved() {
-            return true;
-        }
-        if now >= *until.get_or_insert(now.saturating_add(window)) {
-            return false;
-        }
-        std::hint::spin_loop();
     }
 }
 
@@ -497,6 +517,132 @@ impl RingState {
             .atomic_u64(self.tx.head)
             .is_some_and(|head| head.load(Ordering::Relaxed) != self.tx_peer_head)
             || self.peer_closed(mapping)
+    }
+
+    /// Rings the peer if it announced a sleep at `parked`, on the cursor this side just moved, claiming the
+    /// announcement: a peer that is awake, or that another ring already wakes, costs a fence and a load.
+    #[inline]
+    fn ring_if_parked(
+        &self,
+        mapping: &Mapping,
+        wake: &WakeChannel,
+        costs: &mut Costs,
+        parked: usize,
+    ) {
+        fence(Ordering::SeqCst);
+        if mapping
+            .atomic_u32(parked)
+            .is_some_and(|f| f.load(Ordering::Relaxed) != 0 && f.swap(0, Ordering::AcqRel) != 0)
+        {
+            let says = self.side.own_says();
+            for (offset, ns) in [
+                (says.awake_ns, costs.awake_ns),
+                (says.rang_ns, shard_clock_ns()),
+            ] {
+                if let Some(word) = mapping.atomic_u64(offset) {
+                    word.store(ns, Ordering::Release);
+                }
+            }
+            charged(&mut costs.bell, || wake.wake());
+        }
+    }
+
+    /// What the peer says of its last ring of this side.
+    fn rang(&self, mapping: &Mapping) -> Rang {
+        let says = self.side.peer_says();
+        let said = |offset| {
+            mapping
+                .atomic_u64(offset)
+                .map_or(0, |word| word.load(Ordering::Acquire))
+        };
+        Rang {
+            at_ns: said(says.rang_ns),
+            awake_ns: said(says.awake_ns),
+        }
+    }
+
+    /// Whether to look at the ring before a sleep: while looking has earned one ([`Costs`]), of which the peer
+    /// is told when it changes, and not for a peer that says it sleeps at once.
+    fn looks(&self, mapping: &Mapping, costs: &mut Costs) -> bool {
+        if costs.told != costs.sleeps {
+            costs.told = costs.sleeps;
+            if let Some(own) = mapping.atomic_u32(self.side.own_says().sleeps) {
+                own.store(u32::from(costs.sleeps), Ordering::Relaxed);
+            }
+        }
+        !costs.sleeps
+            && mapping
+                .atomic_u32(self.side.peer_says().sleeps)
+                .is_none_or(|peer| peer.load(Ordering::Relaxed) == 0)
+    }
+
+    /// Looks for `moved` before this thread sleeps: the wait to sleep through, or `None` where it found it.
+    fn look_blocking(
+        &self,
+        mapping: &Mapping,
+        costs: &mut Costs,
+        moved: impl Fn() -> bool,
+    ) -> Option<Wait> {
+        let began_ns = shard_clock_ns();
+        let sleep_ns = costs.sleep.mean_ns().map(|own| costs.with_bell(own));
+        if let Some(window) = sleep_ns
+            && self.looks(mapping, costs)
+        {
+            let mut looked = 0;
+            while looked < window {
+                if moved() {
+                    costs.answered(window, looked);
+                    return None;
+                }
+                std::hint::spin_loop();
+                looked = shard_clock_ns().saturating_sub(began_ns);
+            }
+        }
+        Some(Wait { began_ns, sleep_ns })
+    }
+
+    /// The same look from a task, its sleep the shard's park, whose cost the shard measures. Whatever else
+    /// wants the shard goes first, each turn and before a look that finds something too, so a ring that is
+    /// never empty for long holds the shard no longer than any task that yields where it is asked to. No look
+    /// off a shard.
+    async fn look_on_shard(
+        &self,
+        mapping: &Mapping,
+        costs: &mut Costs,
+        moved: impl Fn() -> bool,
+    ) -> Option<Wait> {
+        let turn = || {
+            crate::registry::with_current(|ctx| {
+                let park = Some(ctx.live.park_cost_ns.get()).filter(|cost| *cost > 0);
+                (ctx.wanted(), ctx.now_ns(), park)
+            })
+        };
+        let mut looked = 0;
+        let mut sleep_ns = None;
+        if let Some((mut wanted, began, Some(own))) = turn() {
+            let window = costs.with_bell(own);
+            sleep_ns = Some(window);
+            if self.looks(mapping, costs) {
+                while looked < window {
+                    if wanted {
+                        crate::futures::yield_now().await;
+                    }
+                    if moved() {
+                        costs.answered(window, looked);
+                        return None;
+                    }
+                    std::hint::spin_loop();
+                    let Some((again, now, _)) = turn() else {
+                        break;
+                    };
+                    (wanted, looked) = (again, now.saturating_sub(began));
+                }
+            }
+        }
+        Some(Wait {
+            began_ns: shard_clock_ns().saturating_sub(looked),
+            sleep_ns,
+        })
     }
 
     fn peer_closed(&self, mapping: &Mapping) -> bool {
@@ -591,7 +737,7 @@ impl RingState {
         &mut self,
         mapping: &Mapping,
         wake: &WakeChannel,
-        bell: &mut ParkCost,
+        costs: &mut Costs,
         payload: &[u8],
     ) -> Result<(), ShmError> {
         if self.closed || self.peer_closed(mapping) {
@@ -640,7 +786,7 @@ impl RingState {
             .atomic_u64(self.tx.tail)
             .ok_or(ShmError::InvalidHeader)?
             .store(new_tail, Ordering::Release);
-        ring_if_parked(mapping.atomic_u32(self.tx.cons_parked), wake, bell);
+        self.ring_if_parked(mapping, wake, costs, self.tx.cons_parked);
         Ok(())
     }
 
@@ -682,7 +828,7 @@ impl RingState {
         &mut self,
         mapping: &Mapping,
         wake: &WakeChannel,
-        bell: &mut ParkCost,
+        costs: &mut Costs,
         dst: &mut [u8],
     ) -> Result<Option<usize>, ShmError> {
         let Some((payload_len, wire_bytes)) = self.peek_next_frame(mapping)? else {
@@ -712,7 +858,7 @@ impl RingState {
             .atomic_u64(self.rx.head)
             .ok_or(ShmError::InvalidHeader)?
             .store(new_head, Ordering::Release);
-        ring_if_parked(mapping.atomic_u32(self.rx.prod_parked), wake, bell);
+        self.ring_if_parked(mapping, wake, costs, self.rx.prod_parked);
         Ok(Some(payload_len))
     }
 }
@@ -794,7 +940,7 @@ impl ShmChannel {
     /// the peer corrupted its shared head cursor.
     pub fn try_send(&mut self, payload: &[u8]) -> Result<(), ShmError> {
         self.state
-            .try_send(&self.mapping, &self.wake, &mut self.costs.bell, payload)
+            .try_send(&self.mapping, &self.wake, &mut self.costs, payload)
     }
 
     /// Sends one framed message, parking in the OS kernel (`0%` idle CPU) when the ring is full.
@@ -810,16 +956,20 @@ impl ShmChannel {
                 Err(ShmError::WouldBlock) => {}
                 Err(e) => return Err(e),
             }
-            if self.costs.spin_until(|| self.state.drained(&self.mapping)) {
+            let drained = || self.state.drained(&self.mapping);
+            let Some(wait) = self
+                .state
+                .look_blocking(&self.mapping, &mut self.costs, drained)
+            else {
                 continue;
-            }
+            };
             let _guard = ParkGuard::arm(
                 self.mapping.atomic_u32(self.state.tx.prod_parked),
                 &self.wake,
             );
-            let retry =
-                self.state
-                    .try_send(&self.mapping, &self.wake, &mut self.costs.bell, payload);
+            let retry = self
+                .state
+                .try_send(&self.mapping, &self.wake, &mut self.costs, payload);
             if !matches!(retry, Err(ShmError::WouldBlock)) {
                 return retry;
             }
@@ -833,7 +983,9 @@ impl ShmChannel {
                     Some(end.saturating_duration_since(now))
                 }
             };
-            if !charged(&mut self.costs.sleep, || self.wake.wait_blocking(rem))? {
+            let rung = charged(&mut self.costs.sleep, || self.wake.wait_blocking(rem))?;
+            self.costs.woke(wait, self.state.rang(&self.mapping));
+            if !rung {
                 return Err(ShmError::WouldBlock);
             }
         }
@@ -848,21 +1000,27 @@ impl ShmChannel {
                 Err(ShmError::WouldBlock) => {}
                 Err(e) => return Err(e),
             }
-            if look_on_shard(&self.costs.bell, || self.state.drained(&self.mapping)).await {
+            let drained = || self.state.drained(&self.mapping);
+            let Some(wait) = self
+                .state
+                .look_on_shard(&self.mapping, &mut self.costs, drained)
+                .await
+            else {
                 continue;
-            }
+            };
             self.wake.settle()?;
             let _guard = ParkGuard::arm(
                 self.mapping.atomic_u32(self.state.tx.prod_parked),
                 &self.wake,
             );
-            let retry =
-                self.state
-                    .try_send(&self.mapping, &self.wake, &mut self.costs.bell, payload);
+            let retry = self
+                .state
+                .try_send(&self.mapping, &self.wake, &mut self.costs, payload);
             if !matches!(retry, Err(ShmError::WouldBlock)) {
                 return retry;
             }
             self.wake.wait_async().await?;
+            self.costs.woke(wait, self.state.rang(&self.mapping));
         }
     }
 
@@ -873,7 +1031,7 @@ impl ShmChannel {
     /// frame if `dst` is too short, or a typed corruption/disconnect error.
     pub fn try_recv_into(&mut self, dst: &mut [u8]) -> Result<Option<usize>, ShmError> {
         self.state
-            .try_recv_into(&self.mapping, &self.wake, &mut self.costs.bell, dst)
+            .try_recv_into(&self.mapping, &self.wake, &mut self.costs, dst)
     }
 
     /// Attempts to receive one framed message into a newly allocated owned `Vec<u8>`.
@@ -912,20 +1070,22 @@ impl ShmChannel {
             if let Some(n) = self.try_recv_into(dst)? {
                 return Ok(n);
             }
-            if self.costs.spin_until(|| self.state.arrived(&self.mapping)) {
+            let arrived = || self.state.arrived(&self.mapping);
+            let Some(wait) = self
+                .state
+                .look_blocking(&self.mapping, &mut self.costs, arrived)
+            else {
                 continue;
-            }
+            };
             let waited = {
                 let _guard = ParkGuard::arm(
                     self.mapping.atomic_u32(self.state.rx.cons_parked),
                     &self.wake,
                 );
-                if let Some(n) = self.state.try_recv_into(
-                    &self.mapping,
-                    &self.wake,
-                    &mut self.costs.bell,
-                    dst,
-                )? {
+                if let Some(n) =
+                    self.state
+                        .try_recv_into(&self.mapping, &self.wake, &mut self.costs, dst)?
+                {
                     return Ok(n);
                 }
                 let rem = match deadline {
@@ -940,6 +1100,7 @@ impl ShmChannel {
                 };
                 charged(&mut self.costs.sleep, || self.wake.wait_blocking(rem))
             };
+            self.costs.woke(wait, self.state.rang(&self.mapping));
             match waited {
                 Ok(true) => {}
                 Ok(false) => return Err(ShmError::WouldBlock),
@@ -960,27 +1121,31 @@ impl ShmChannel {
             if let Some(n) = self.try_recv_into(dst)? {
                 return Ok(n);
             }
-            if look_on_shard(&self.costs.bell, || self.state.arrived(&self.mapping)).await {
+            let arrived = || self.state.arrived(&self.mapping);
+            let Some(wait) = self
+                .state
+                .look_on_shard(&self.mapping, &mut self.costs, arrived)
+                .await
+            else {
                 continue;
-            }
+            };
             let waited = match self.wake.settle() {
                 Ok(()) => {
                     let _guard = ParkGuard::arm(
                         self.mapping.atomic_u32(self.state.rx.cons_parked),
                         &self.wake,
                     );
-                    if let Some(n) = self.state.try_recv_into(
-                        &self.mapping,
-                        &self.wake,
-                        &mut self.costs.bell,
-                        dst,
-                    )? {
+                    if let Some(n) =
+                        self.state
+                            .try_recv_into(&self.mapping, &self.wake, &mut self.costs, dst)?
+                    {
                         return Ok(n);
                     }
                     self.wake.wait_async().await
                 }
                 ended => ended,
             };
+            self.costs.woke(wait, self.state.rang(&self.mapping));
             match waited {
                 Ok(()) => {}
                 Err(ShmError::PeerDisconnected) => {
@@ -1091,6 +1256,88 @@ mod tests {
             assert_eq!(flag.load(Ordering::Acquire), 1);
         }
         assert_eq!(flag.load(Ordering::Acquire), 0);
+    }
+
+    /// Do: answer a side's waits at once and then one late, twice, the sleep through the first late one having
+    /// raised what a sleep costs; then two late running, then two at once; and have its peer find two late of its
+    /// own. Expect: neither late answer alone changes anything, the two stop the side looking, the two quick ones
+    /// start it again, and a peer that sleeps at once is not looked for.
+    #[test]
+    fn a_side_looks_until_two_answers_running_come_late_or_its_peer_sleeps_at_once() {
+        const SLEEP: u64 = 5_000;
+        const DEARER: u64 = SLEEP + 1;
+        const LATE: u64 = u64::MAX;
+        fn looks_after(side: &mut ShmChannel, waits: &[(u64, u64)]) -> bool {
+            for (sleep, after) in waits {
+                side.costs.answered(*sleep, *after);
+            }
+            side.state.looks(&side.mapping, &mut side.costs)
+        }
+        let (mut a, mut b) = ShmChannel::pair(4096).unwrap();
+        assert!(looks_after(&mut a, &[]), "nothing seen yet");
+        assert!(looks_after(&mut a, &[(SLEEP, 9), (SLEEP, LATE)]));
+        assert!(looks_after(&mut a, &[(DEARER, 9), (DEARER, 9)]));
+        assert!(looks_after(&mut a, &[(DEARER, LATE)]), "one late again");
+        assert!(!looks_after(&mut a, &[(SLEEP, SLEEP)]), "two running");
+        assert!(!looks_after(&mut a, &[(SLEEP, LATE); 9]), "and after");
+        assert!(!looks_after(&mut a, &[(SLEEP, SLEEP / 2)]), "one quick");
+        assert!(looks_after(&mut a, &[(SLEEP, SLEEP / 2)]), "two quick");
+
+        assert!(!looks_after(&mut b, &[(SLEEP, LATE); 2]));
+        let asleep = looks_after(&mut a, &[(SLEEP, 9)]);
+        assert!(!asleep, "its peer sleeps at once");
+        assert!(looks_after(&mut b, &[(SLEEP, 9); 2]));
+        assert!(looks_after(&mut a, &[]), "and no longer does");
+    }
+
+    /// Do: ring a side awake again and again as a peer that says it was awake for a second before each answer,
+    /// then as one that answered the moment it was awake. Expect: the side comes to say that it sleeps at once,
+    /// then takes it back, though the peer it waits for slept before every answer.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg_attr(miri, ignore)]
+    fn a_side_sleeps_at_once_only_while_its_peer_takes_longer_than_a_sleep_costs() {
+        /// Shape: rings within which a side learns either, far past the two a change of mind takes.
+        const RINGS: usize = 1_000;
+        /// Shape: how long a wait for the side goes on before it is a lost wake.
+        const HANG: Duration = Duration::from_secs(10);
+        let (mut side, mut peer) = ShmChannel::pair(4096).unwrap();
+        let waiting = std::thread::spawn(move || {
+            let mut frame = [0u8; 64];
+            // A frame of no bytes ends it.
+            while side.recv_blocking(&mut frame, None).unwrap() > 0 {}
+        });
+        // Ends the side's next sleep with `frame`, and says the peer had been awake for `held_ns` as it rang:
+        // past the start of any wait here, so each ring is the sleep's that it ends.
+        let mut ring = |frame: &[u8], held_ns: u64| {
+            let (state, map) = (&peer.state, &peer.mapping);
+            let word = |offset| map.atomic_u64(offset).unwrap();
+            let asleep = map.atomic_u32(state.tx.cons_parked).unwrap();
+            let began = Instant::now();
+            while asleep.swap(0, Ordering::SeqCst) == 0 {
+                assert!(began.elapsed() < HANG, "the side never slept");
+                std::thread::yield_now();
+            }
+            let sleeps = map.atomic_u32(state.side.peer_says().sleeps).unwrap();
+            let sleeps = sleeps.load(Ordering::SeqCst) == 1;
+            let (says, awake_ns) = (state.side.own_says(), u64::MAX / 2);
+            word(says.awake_ns).store(awake_ns, Ordering::SeqCst);
+            word(says.rang_ns).store(awake_ns + held_ns, Ordering::SeqCst);
+            // The announcement is withdrawn, so the send leaves what was said as it is and rings no one.
+            peer.try_send(frame).unwrap();
+            peer.wake.wake();
+            sleeps
+        };
+        assert!(!ring(b"frame", 0), "a side that has seen no answer looks");
+        for (held_ns, sleeps) in [(1_000_000_000, true), (0, false)] {
+            let learned = (0..RINGS).any(|_| ring(b"frame", held_ns) == sleeps);
+            assert!(
+                learned,
+                "answers held {held_ns} ns: sleeps at once {sleeps}"
+            );
+        }
+        ring(b"", 0);
+        waiting.join().unwrap();
     }
 
     #[test]

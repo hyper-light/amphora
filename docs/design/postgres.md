@@ -127,17 +127,25 @@ with the same SCRAM, `max_connections` and memory budget:
   in CPU it measured on itself (the rule the shards' idle spin follows), then sleeps in the kernel at no CPU.
   It says in shared memory that it sleeps, and only then does the other side ring it, once a sleep, with a
   byte on the local socket they share; that socket also ends when a side is killed, which ends the other's
-  sleep. So while both keep up, an exchange makes no system call. On Windows, which keeps no fine per-thread
-  CPU clock, a side sleeps at once and each exchange rings twice (`vendor/hyper-raft`, patch `0025`).
+  sleep. So while both keep up, an exchange makes no system call.
+- **When a ring does not look.** Looking pays only where the answer comes sooner than a sleep costs. A client
+  that pipelines waits for a whole batch, so after two answers running that came later a side sleeps at once,
+  and says so in shared memory, where its peer does the same; two that come sooner start both looking again.
+  A side that rings says when it did and since when it had been awake, so a wait slept through is judged by
+  the time the answer took and not by the peer's own wake. On Windows, which keeps no fine per-thread CPU
+  clock, a side always sleeps at once and each exchange rings twice (`vendor/hyper-raft`, patches `0025` and
+  `0027`).
 - **Which shard serves a ring.** Each shard accepts, and a new client goes to the accepting shard with the
   fewest rings open, as a socket's does.
-- **Use the rings for speed, except in long pipelines.** One client program, over each in turn against one
-  server, made 649k point SELECTs a second over the rings to the Unix socket's 66k at one client, and 3.03M
-  to 357k at 32: 9.9 and 8.5 times it, more in each of 5 rounds. In pipelines of 64 at 32 clients the socket
-  is still ahead, 11.9M to 11.1M (0.93 of it, and more in 1 round of 5), most likely because a batch takes
-  longer than a side looks before it sleeps, so both sides pay for the look and then for the sleep; that is
-  inferred, not profiled. All of it is a smoke run on an M5 Max that other work kept at load 116 to 143
-  (2026-12-10), not a recorded benchmark, and neither Linux nor Windows is measured. What would show it wrong is the same run on a quiet host.
+- **Use the rings for speed.** One client program, over each in turn against one server, made 1.05M point
+  SELECTs a second over the rings to the Unix socket's 126k at one client (8.4 times it), and 5.15M to 418k
+  at 32 (12.3 times). In pipelines of 64 at 32 clients the rings made 17.4M to the socket's 16.5M, 1.05 times
+  it and more in each of 3 rounds; a second run of shorter rounds gave 1.02, behind in one of its 4. They were
+  level or behind (0.98 to 1.00 in four runs) while both sides looked for answers that came after they slept.
+  A pipeline gains least because its 64 queries cost far more than the two messages that carry them. These
+  are medians of alternating rounds on an M5 Max otherwise idle (2026-12-10), a smoke run and not a recorded
+  benchmark, and neither Linux nor Windows is measured. What would show it wrong is a recorded run where the
+  socket is level.
 - **The path.** Each local listener removes a socket no one listens on before it binds (macOS and Linux;
   Windows refuses any file there), refuses a path that holds anything else, and unlinks its own when it
   stops.
