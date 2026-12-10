@@ -1869,10 +1869,19 @@ impl Statement {
             conn.start_root_statement()?;
             self.counted_as_active_root = true;
         }
+        #[cold]
+        #[inline(never)]
+        fn begin_direct_write_pager_read_cold(
+            switch: &crate::storage::versioned::switch::Switch,
+            pager: &crate::storage::pager::Pager,
+        ) -> Result<()> {
+            switch.pager_read_begins();
+            pager.begin_read_tx()
+        }
+
         let mut began_pager_read = false;
         if needs_begin_read && !self.pager.holds_read_lock() {
-            switch.pager_read_begins();
-            if let Err(err) = self.pager.begin_read_tx() {
+            if let Err(err) = begin_direct_write_pager_read_cold(switch, &self.pager) {
                 self.fast_rowid_state = FastRowidState::Inactive;
                 self.state.execution_state = ProgramExecutionState::Failed;
                 self.busy = false;
@@ -1903,10 +1912,17 @@ impl Statement {
                     key,
                     |idx| state_ref.get_parameter_ref(idx),
                     opts,
+                    self.fast_rowid_cache
+                        .get_or_insert_with(FastRowidCache::new_boxed),
                 ),
-            (DirectPlan::PointDelete(del_plan), PreparedDirectOp::Delete { key }) => {
-                switch.execute_direct_point_delete(del_plan, key, opts)
-            }
+            (DirectPlan::PointDelete(del_plan), PreparedDirectOp::Delete { key }) => switch
+                .execute_direct_point_delete(
+                    del_plan,
+                    key,
+                    opts,
+                    self.fast_rowid_cache
+                        .get_or_insert_with(FastRowidCache::new_boxed),
+                ),
             (DirectPlan::PointInsert(ins_plan), PreparedDirectOp::Insert) => switch
                 .execute_direct_point_insert(
                     ins_plan,
@@ -1942,16 +1958,7 @@ impl Statement {
                 }
                 self.query_timeout_override = None;
                 if let Some(commit_fence) = pending_durable_fence {
-                    if let Some(switch_arc) = conn.versioned.as_ref().cloned() {
-                        self.state.execution_state = ProgramExecutionState::Done;
-                        self.durable_wait = DurableWaitState::Pending {
-                            switch: switch_arc,
-                            commit_fence,
-                            registered: None,
-                        };
-                        return self.poll_durable_wait(waker).map(Some);
-                    }
-                    switch.settle_durable_fence(commit_fence)?;
+                    return self.finish_direct_write_durable_wait_cold(commit_fence, waker);
                 }
                 if let Some(target) = self.program.write_target.as_ref() {
                     target.fold(changes);
@@ -1964,48 +1971,97 @@ impl Statement {
                 Ok(Some(StepResult::Done))
             }
             Ok(DirectWriteOutcome::Fallback) => {
-                if began_pager_read {
-                    self.pager.end_read_tx();
-                }
-                if conn.is_interrupted() {
-                    return Ok(Some(self.interrupt_fast_rowid_run()));
-                }
-                Ok(None)
+                self.finish_direct_write_fallback_cold(began_pager_read)
             }
             Err(err) => {
                 skip_guard.mark_stale_if_installed();
-                match err {
-                    LimboError::WriteWriteConflict
-                    | LimboError::SchemaConflict
-                    | LimboError::SerializationFailure => {
-                        conn.rollback_current_txn_state(&self.pager, true);
-                        conn.set_changes(0);
-                    }
-                    LimboError::RowTaken(_) => {
-                        if !in_txn {
-                            conn.rollback_current_txn_state(&self.pager, true);
-                        } else if began_pager_read {
-                            conn.set_tx_state(TransactionState::Read);
-                        }
-                        conn.set_changes(0);
-                    }
-                    _ => {
-                        if !in_txn {
-                            if began_pager_read {
-                                self.pager.end_read_tx();
-                            }
-                        } else if began_pager_read {
-                            conn.set_tx_state(TransactionState::Read);
-                        }
-                    }
-                }
-                self.fast_rowid_state = FastRowidState::Inactive;
-                self.state.execution_state = ProgramExecutionState::Failed;
-                self.busy = false;
-                self.release_active_root_if_counted();
-                Err(err)
+                self.finish_direct_write_error_cold(err, in_txn, began_pager_read)
             }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_direct_write_durable_wait_cold(
+        &mut self,
+        commit_fence: crate::storage::versioned::switch::DurableFence,
+        waker: Option<&Waker>,
+    ) -> Result<Option<StepResult>> {
+        // The fence came from the connection's main versioned switch, which a running statement
+        // keeps attached; its absence is refused rather than acknowledging an undurable commit.
+        let Some(switch) = self.program.connection.versioned.as_ref().cloned() else {
+            self.fast_rowid_state = FastRowidState::Inactive;
+            self.state.execution_state = ProgramExecutionState::Failed;
+            self.busy = false;
+            self.release_active_root_if_counted();
+            return Err(LimboError::InternalError(
+                "versioned storage: a direct write's durable fence outlived its connection's switch"
+                    .into(),
+            ));
+        };
+        self.state.execution_state = ProgramExecutionState::Done;
+        self.durable_wait = DurableWaitState::Pending {
+            switch,
+            commit_fence,
+            registered: None,
+        };
+        self.poll_durable_wait(waker).map(Some)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_direct_write_fallback_cold(
+        &mut self,
+        began_pager_read: bool,
+    ) -> Result<Option<StepResult>> {
+        if began_pager_read {
+            self.pager.end_read_tx();
+        }
+        if self.program.connection.is_interrupted() {
+            return Ok(Some(self.interrupt_fast_rowid_run()));
+        }
+        Ok(None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_direct_write_error_cold(
+        &mut self,
+        err: LimboError,
+        in_txn: bool,
+        began_pager_read: bool,
+    ) -> Result<Option<StepResult>> {
+        let conn = &self.program.connection;
+        match err {
+            LimboError::WriteWriteConflict
+            | LimboError::SchemaConflict
+            | LimboError::SerializationFailure => {
+                conn.rollback_current_txn_state(&self.pager, true);
+                conn.set_changes(0);
+            }
+            LimboError::RowTaken(_) => {
+                if !in_txn {
+                    conn.rollback_current_txn_state(&self.pager, true);
+                } else if began_pager_read {
+                    conn.set_tx_state(TransactionState::Read);
+                }
+                conn.set_changes(0);
+            }
+            _ => {
+                if !in_txn {
+                    if began_pager_read {
+                        self.pager.end_read_tx();
+                    }
+                } else if began_pager_read {
+                    conn.set_tx_state(TransactionState::Read);
+                }
+            }
+        }
+        self.fast_rowid_state = FastRowidState::Inactive;
+        self.state.execution_state = ProgramExecutionState::Failed;
+        self.busy = false;
+        self.release_active_root_if_counted();
+        Err(err)
     }
 
     /// Ends a fast point lookup's run on an interrupt as the VDBE ends its run on one: no row
@@ -2057,29 +2113,42 @@ impl Statement {
             return self.drive_analyze_refresh(waker);
         }
         if matches!(self.state.execution_state, ProgramExecutionState::Init) {
-            if let Some(res) = self.try_step_rowid_point_fast()? {
-                return Ok(res);
-            }
-            if matches!(
-                self.program.direct_plan(),
-                Some(crate::translate::direct::DirectPlan::CommutativeDeltaUpdate(_))
-            ) && self.origin == StatementOrigin::Root
-                && matches!(self.query_mode, QueryMode::Normal)
-                && !self.program.connection.is_closed()
-                && !self
-                    .program
-                    .prepare_context
-                    .matches_connection(&self.program.connection)
-                && self
-                    .program
-                    .connection
-                    .main_versioned()
-                    .is_some_and(|s| s.has_active_escrow())
-            {
-                self.reprepare()?;
-            }
-            if let Some(res) = self.try_step_direct_write_fast(waker)? {
-                return Ok(res);
+            match self.program.direct_plan() {
+                Some(crate::translate::direct::DirectPlan::PointSelect(_)) => {
+                    if let Some(res) = self.try_step_rowid_point_fast()? {
+                        return Ok(res);
+                    }
+                }
+                Some(crate::translate::direct::DirectPlan::CommutativeDeltaUpdate(_)) => {
+                    if self.origin == StatementOrigin::Root
+                        && matches!(self.query_mode, QueryMode::Normal)
+                        && !self.program.connection.is_closed()
+                        && !self
+                            .program
+                            .prepare_context
+                            .matches_connection(&self.program.connection)
+                        && self
+                            .program
+                            .connection
+                            .main_versioned()
+                            .is_some_and(|s| s.has_active_escrow())
+                    {
+                        self.reprepare()?;
+                    }
+                    if let Some(res) = self.try_step_direct_write_fast(waker)? {
+                        return Ok(res);
+                    }
+                }
+                Some(
+                    crate::translate::direct::DirectPlan::PointUpdate(_)
+                    | crate::translate::direct::DirectPlan::PointDelete(_)
+                    | crate::translate::direct::DirectPlan::PointInsert(_),
+                ) => {
+                    if let Some(res) = self.try_step_direct_write_fast(waker)? {
+                        return Ok(res);
+                    }
+                }
+                None => {}
             }
             if self.fast_rowid_registers_dirty {
                 self.clear_fast_rowid_registers();
@@ -2778,6 +2847,7 @@ impl Statement {
 
     /// Amphora (PL.9, decision (lane pl9)): a table the plan counted has gained or lost more rows than
     /// its statistics' own error since, so a plan made now could differ. Atomic loads only.
+    #[inline(always)]
     fn statistics_moved(&self) -> bool {
         self.program
             .planned_tables
