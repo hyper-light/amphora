@@ -2794,6 +2794,11 @@ impl ProgramBuilder {
         } else {
             None
         };
+        let columnar_walk_plans = if self.flags.readonly() && !self.flags.is_subprogram() {
+            build_columnar_walk_plans(&self.insns, &self.cursor_ref)
+        } else {
+            Vec::new()
+        };
         let prepared = PreparedProgram {
             row_count_sites,
             max_registers: self.next_free_register,
@@ -2832,6 +2837,7 @@ impl ProgramBuilder {
             writes_pager_header,
             reads_pager_directly,
             uses_blob_io,
+            columnar_walk_plans,
         };
         Ok(prepared)
     }
@@ -2920,6 +2926,608 @@ pub(crate) fn folded_default(default_expr: &ast::Expr, affinity: Affinity) -> Op
         };
     }
     Some(value)
+}
+
+/// Exhaustively reports whether `insn` accesses or mutates `state.cursors[target]`.
+/// No wildcard arm is permitted so any newly added `Insn` variant touching a cursor must be
+/// classified at compile time (`W4-B6a` V2 #1).
+fn insn_touches_cursor(insn: &Insn, target: CursorID) -> bool {
+    match insn {
+        Insn::Next { cursor_id, .. }
+        | Insn::Column { cursor_id, .. }
+        | Insn::ColumnRange { cursor_id, .. }
+        | Insn::RowId { cursor_id, .. }
+        | Insn::Prev { cursor_id, .. }
+        | Insn::NullRow { cursor_id }
+        | Insn::IfNullRow { cursor_id, .. }
+        | Insn::OpenRead { cursor_id, .. }
+        | Insn::VOpen { cursor_id }
+        | Insn::VFilter { cursor_id, .. }
+        | Insn::VColumn { cursor_id, .. }
+        | Insn::VUpdate { cursor_id, .. }
+        | Insn::VNext { cursor_id, .. }
+        | Insn::VBegin { cursor_id }
+        | Insn::VRename { cursor_id, .. }
+        | Insn::OpenPseudo { cursor_id, .. }
+        | Insn::Rewind { cursor_id, .. }
+        | Insn::Last { cursor_id, .. }
+        | Insn::ColumnHasField { cursor_id, .. }
+        | Insn::ColumnLike { cursor_id, .. }
+        | Insn::RowData { cursor_id, .. }
+        | Insn::IdxRowId { cursor_id, .. }
+        | Insn::SeekRowid { cursor_id, .. }
+        | Insn::SeekEnd { cursor_id }
+        | Insn::FinishSeek { cursor_id }
+        | Insn::SeekGE { cursor_id, .. }
+        | Insn::SeekGT { cursor_id, .. }
+        | Insn::IdxInsert { cursor_id, .. }
+        | Insn::SeekLE { cursor_id, .. }
+        | Insn::SeekLT { cursor_id, .. }
+        | Insn::IdxGE { cursor_id, .. }
+        | Insn::IdxGT { cursor_id, .. }
+        | Insn::IdxLE { cursor_id, .. }
+        | Insn::IdxLT { cursor_id, .. }
+        | Insn::SorterInsert { cursor_id, .. }
+        | Insn::SorterRejects { cursor_id, .. }
+        | Insn::SorterCompare { cursor_id, .. }
+        | Insn::SorterSort { cursor_id, .. }
+        | Insn::SorterNext { cursor_id, .. }
+        | Insn::Delete { cursor_id, .. }
+        | Insn::IdxDelete { cursor_id, .. }
+        | Insn::NoConflict { cursor_id, .. }
+        | Insn::OpenWrite { cursor_id, .. }
+        | Insn::IndexMethodCreate { cursor_id, .. }
+        | Insn::IndexMethodDestroy { cursor_id, .. }
+        | Insn::IndexMethodOptimize { cursor_id, .. }
+        | Insn::IndexMethodQuery { cursor_id, .. }
+        | Insn::ResetSorter { cursor_id }
+        | Insn::Close { cursor_id }
+        | Insn::OpenEphemeral { cursor_id, .. }
+        | Insn::OpenAutoindex { cursor_id }
+        | Insn::Found { cursor_id, .. }
+        | Insn::NotFound { cursor_id, .. }
+        | Insn::Count { cursor_id, .. }
+        | Insn::Sequence { cursor_id, .. }
+        | Insn::SequenceTest { cursor_id, .. }
+        | Insn::TreePages { cursor_id, .. } => *cursor_id == target,
+
+        Insn::BlobRead { cursor, .. }
+        | Insn::BlobWrite { cursor, .. }
+        | Insn::BlobLen { cursor, .. }
+        | Insn::Insert { cursor, .. }
+        | Insn::NewRowid { cursor, .. }
+        | Insn::NotExists { cursor, .. } => *cursor == target,
+
+        Insn::DeferredSeek {
+            index_cursor_id,
+            table_cursor_id,
+        } => *index_cursor_id == target || *table_cursor_id == target,
+        Insn::LockRow {
+            cursor_id, indexes, ..
+        } => *cursor_id == target || indexes.contains(&target),
+        Insn::SorterOpen { data } => data.cursor_id == target,
+        Insn::SorterData {
+            cursor_id,
+            pseudo_cursor,
+            ..
+        } => *cursor_id == target || *pseudo_cursor == target,
+        Insn::SorterCounted { data } => data.cursor_id == target,
+        Insn::PopulateMaterializedViews { cursors } => cursors.iter().any(|(_, c)| *c == target),
+        Insn::OpenDup {
+            new_cursor_id,
+            original_cursor_id,
+        } => *new_cursor_id == target || *original_cursor_id == target,
+        Insn::HashBuild { data } => data.cursor_id == target,
+        Insn::BulkInsert { data } => data.table_cursor_id == target,
+        Insn::PgUpsertRowid { rowid_reg, .. } => *rowid_reg == target,
+
+        // Bloom filter ops touch `state.bloom_filters`, never `state.cursors`.
+        Insn::Filter { .. }
+        | Insn::FilterAdd { .. }
+        | Insn::FilterInit { .. }
+        | Insn::FilterSeal { .. }
+        | Insn::StarProbes { .. }
+        | Insn::ResultRow { .. }
+        | Insn::Eq { .. }
+        | Insn::Ne { .. }
+        | Insn::Lt { .. }
+        | Insn::Le { .. }
+        | Insn::Gt { .. }
+        | Insn::Ge { .. }
+        | Insn::If { .. }
+        | Insn::IfNot { .. }
+        | Insn::Goto { .. }
+        | Insn::Gosub { .. }
+        | Insn::Return { .. }
+        | Insn::Integer { .. }
+        | Insn::Init { .. }
+        | Insn::Null { .. }
+        | Insn::BeginSubrtn { .. }
+        | Insn::Add { .. }
+        | Insn::Subtract { .. }
+        | Insn::Multiply { .. }
+        | Insn::MemMax { .. }
+        | Insn::Divide { .. }
+        | Insn::Compare { .. }
+        | Insn::BitAnd { .. }
+        | Insn::BitOr { .. }
+        | Insn::BitNot { .. }
+        | Insn::Checkpoint { .. }
+        | Insn::Remainder { .. }
+        | Insn::Jump { .. }
+        | Insn::Move { .. }
+        | Insn::IfPos { .. }
+        | Insn::NotNull { .. }
+        | Insn::VCreate { .. }
+        | Insn::VDestroy { .. }
+        | Insn::IsType { .. }
+        | Insn::TypeCheck { .. }
+        | Insn::ArrayEncode { .. }
+        | Insn::ArrayDecode { .. }
+        | Insn::ArrayElement { .. }
+        | Insn::ArrayLength { .. }
+        | Insn::MakeArray { .. }
+        | Insn::MakeArrayDynamic { .. }
+        | Insn::StructField { .. }
+        | Insn::UnionPack { .. }
+        | Insn::UnionTag { .. }
+        | Insn::UnionExtract { .. }
+        | Insn::RegCopyOffset { .. }
+        | Insn::ArrayConcat { .. }
+        | Insn::ArraySetElement { .. }
+        | Insn::ArraySlice { .. }
+        | Insn::MakeRecord { .. }
+        | Insn::Halt { .. }
+        | Insn::HaltIfNull { .. }
+        | Insn::Transaction { .. }
+        | Insn::AutoCommit { .. }
+        | Insn::Savepoint { .. }
+        | Insn::Program { .. }
+        | Insn::ResetCount
+        | Insn::ChangeCount { .. }
+        | Insn::Real { .. }
+        | Insn::RealAffinity { .. }
+        | Insn::String8 { .. }
+        | Insn::Blob { .. }
+        | Insn::DecrJumpZero { .. }
+        | Insn::AggStep { .. }
+        | Insn::AggInverse { .. }
+        | Insn::AggFinal { .. }
+        | Insn::AggValue { .. }
+        | Insn::RowSetAdd { .. }
+        | Insn::RowSetRead { .. }
+        | Insn::RowSetTest { .. }
+        | Insn::Function { .. }
+        | Insn::Cast { .. }
+        | Insn::InitCoroutine { .. }
+        | Insn::EndCoroutine { .. }
+        | Insn::Yield { .. }
+        | Insn::Int64 { .. }
+        | Insn::MustBeInt { .. }
+        | Insn::SoftNull { .. }
+        | Insn::OffsetLimit { .. }
+        | Insn::Copy { .. }
+        | Insn::CreateBtree { .. }
+        | Insn::ClearBtree { .. }
+        | Insn::Destroy { .. }
+        | Insn::DropTable { .. }
+        | Insn::DropView { .. }
+        | Insn::DropIndex { .. }
+        | Insn::DropTrigger { .. }
+        | Insn::DropType { .. }
+        | Insn::AddSequence { .. }
+        | Insn::DropSequence { .. }
+        | Insn::SequenceBeginInnerTx { .. }
+        | Insn::SequenceCommitInnerTx { .. }
+        | Insn::SequenceComputeNext { .. }
+        | Insn::SetSequenceCurrval { .. }
+        | Insn::SequenceTrackAllocation { .. }
+        | Insn::SequenceRegisterAllocation { .. }
+        | Insn::AddType { .. }
+        | Insn::IsNull { .. }
+        | Insn::ParseSchema { .. }
+        | Insn::ShiftRight { .. }
+        | Insn::ShiftLeft { .. }
+        | Insn::AddImm { .. }
+        | Insn::Variable { .. }
+        | Insn::ZeroOrNull { .. }
+        | Insn::Not { .. }
+        | Insn::IsTrue { .. }
+        | Insn::Concat { .. }
+        | Insn::And { .. }
+        | Insn::Or { .. }
+        | Insn::Noop
+        | Insn::PageCount { .. }
+        | Insn::ReadCookie { .. }
+        | Insn::SetCookie { .. }
+        | Insn::Once { .. }
+        | Insn::CountRows { .. }
+        | Insn::ResetOnce { .. }
+        | Insn::Affinity { .. }
+        | Insn::IntegrityCk { .. }
+        | Insn::RenameTable { .. }
+        | Insn::DropColumn { .. }
+        | Insn::AddColumn { .. }
+        | Insn::AlterColumn { .. }
+        | Insn::SetTableForeignKeys { .. }
+        | Insn::MaxPgcnt { .. }
+        | Insn::JournalMode { .. }
+        | Insn::IfNeg { .. }
+        | Insn::Explain { .. }
+        | Insn::FkCounter { .. }
+        | Insn::FkIfZero { .. }
+        | Insn::FkCheck { .. }
+        | Insn::HashDistinct { .. }
+        | Insn::GroupFind { .. }
+        | Insn::GroupClear { .. }
+        | Insn::GroupSave { .. }
+        | Insn::GroupSort { .. }
+        | Insn::GroupDrain { .. }
+        | Insn::HashBuildFinalize { .. }
+        | Insn::HashProbe { .. }
+        | Insn::HashNext { .. }
+        | Insn::HashLookup { .. }
+        | Insn::HashExpand { .. }
+        | Insn::HashColtIntersect { .. }
+        | Insn::HashColtNext { .. }
+        | Insn::HashClose { .. }
+        | Insn::HashClear { .. }
+        | Insn::HashMarkMatched { .. }
+        | Insn::HashMarkFirstMatch { .. }
+        | Insn::HashResetMatched { .. }
+        | Insn::HashScanUnmatched { .. }
+        | Insn::HashNextUnmatched { .. }
+        | Insn::HashGraceInit { .. }
+        | Insn::HashGraceLoadPartition { .. }
+        | Insn::HashGraceNextProbe { .. }
+        | Insn::HashGraceAdvancePartition { .. }
+        | Insn::VacuumInto { .. }
+        | Insn::Vacuum { .. }
+        | Insn::InitCdcVersion { .. }
+        | Insn::MorselAggregate { .. }
+        | Insn::MorselNext { .. }
+        | Insn::JoinSwitchStep { .. }
+        | Insn::JoinSwitchHash { .. }
+        | Insn::JoinSwitchBuilt { .. }
+        | Insn::BuildCounted { .. }
+        | Insn::SubqueryCounted { .. }
+        | Insn::SetSkipping { .. } => false,
+    }
+}
+
+/// Precomputes eligible read-only full-table `Rewind` loops once at prepare time using a strict
+/// exhaustive opcode allowlist (`W4-B6a` V2 #1, #3, Sug #3).
+fn build_columnar_walk_plans(
+    insns: &[(Insn, usize)],
+    cursor_ref: &[(Option<CursorKey>, CursorType)],
+) -> Vec<super::ColumnarWalkPlan> {
+    let mut morsel_roots: Vec<i64> = Vec::new();
+    let mut enclosing_loops: Vec<(usize, usize)> = Vec::new();
+    for (pc_idx, (insn, _)) in insns.iter().enumerate() {
+        match insn {
+            Insn::MorselAggregate { data } => {
+                morsel_roots.push(data.root_page);
+                for j in &data.joins {
+                    morsel_roots.push(j.root_page);
+                }
+            }
+            Insn::Next { pc_if_next, .. }
+            | Insn::Prev {
+                pc_if_prev: pc_if_next,
+                ..
+            }
+            | Insn::VNext { pc_if_next, .. }
+            | Insn::SorterNext { pc_if_next, .. }
+            | Insn::HashNext {
+                target_pc: pc_if_next,
+                ..
+            } if pc_if_next.is_offset() => {
+                if let Ok(start_idx) = usize::try_from(pc_if_next.as_offset_int()) {
+                    if start_idx < pc_idx {
+                        enclosing_loops.push((start_idx, pc_idx));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut plans = Vec::new();
+    for (rewind_idx, (insn, _)) in insns.iter().enumerate() {
+        let Insn::Rewind {
+            cursor_id,
+            pc_if_empty,
+        } = insn
+        else {
+            continue;
+        };
+        if !pc_if_empty.is_offset() {
+            continue;
+        }
+        // Skip inner nested-loop Rewinds that re-execute once per outer row.
+        if enclosing_loops
+            .iter()
+            .any(|&(lo, hi)| lo <= rewind_idx && rewind_idx < hi)
+        {
+            continue;
+        }
+        let Some((_, CursorType::BTreeTable(btree))) = cursor_ref.get(*cursor_id) else {
+            continue;
+        };
+        if !btree.has_rowid || btree.root_page <= 1 || morsel_roots.contains(&btree.root_page) {
+            continue;
+        }
+        // Decline defaults and generated (virtual/stored) columns so stored record indices match
+        // schema column indices identically (`translate/parallel.rs:1732-1734`, V2 #3).
+        if btree.has_virtual_columns()
+            || btree
+                .columns()
+                .iter()
+                .any(|c| c.default.is_some() || c.is_generated())
+        {
+            continue;
+        }
+        let Ok(rewind_pc) = u32::try_from(rewind_idx) else {
+            continue;
+        };
+        let Some(loop_start) = rewind_pc.checked_add(1) else {
+            continue;
+        };
+        let Ok(loop_start_idx) = usize::try_from(loop_start) else {
+            continue;
+        };
+        let Ok(end_idx) = usize::try_from(pc_if_empty.as_offset_int()) else {
+            continue;
+        };
+        if loop_start_idx >= end_idx || end_idx > insns.len() {
+            continue;
+        }
+
+        let rowid_alias = btree.get_rowid_alias_column().map(|(at, _)| at);
+        let mut next_pc: Option<u32> = None;
+        let mut wanted_cols: Vec<usize> = Vec::new();
+        let mut eligible = true;
+
+        for (pc_idx, (cand, _)) in insns.iter().enumerate() {
+            let in_loop = pc_idx >= loop_start_idx && pc_idx < end_idx;
+            if !insn_touches_cursor(cand, *cursor_id) {
+                continue;
+            }
+            match cand {
+                Insn::OpenRead { .. } | Insn::Close { .. } => {}
+                Insn::Rewind { .. } if pc_idx == rewind_idx => {}
+                Insn::Next {
+                    pc_if_next,
+                    fullscan: true,
+                    is_index: false,
+                    ..
+                } if in_loop
+                    && pc_if_next.is_offset()
+                    && pc_if_next.as_offset_int() == loop_start
+                    && next_pc.is_none() =>
+                {
+                    next_pc = u32::try_from(pc_idx).ok();
+                }
+                Insn::Column {
+                    column,
+                    default: None,
+                    ..
+                } if in_loop => {
+                    if !wanted_cols.contains(column) {
+                        wanted_cols.push(*column);
+                    }
+                }
+                Insn::ColumnRange {
+                    start_column,
+                    defaults,
+                    ..
+                } if in_loop && defaults.iter().all(Option::is_none) => {
+                    for offset in 0..defaults.len() {
+                        let col = start_column.saturating_add(offset);
+                        if !wanted_cols.contains(&col) {
+                            wanted_cols.push(col);
+                        }
+                    }
+                }
+                Insn::RowId { .. } if in_loop => {
+                    if let Some(alias) = rowid_alias {
+                        if !wanted_cols.contains(&alias) {
+                            wanted_cols.push(alias);
+                        }
+                    }
+                }
+                _ => {
+                    eligible = false;
+                    break;
+                }
+            }
+        }
+        if !eligible {
+            continue;
+        }
+        let Some(next_pc) = next_pc else {
+            continue;
+        };
+        let Ok(next_idx) = usize::try_from(next_pc) else {
+            continue;
+        };
+        let Some(body) = insns.get(loop_start_idx..next_idx) else {
+            continue;
+        };
+        // Decline if loop body can call out to a subroutine or yield a coroutine while the walk
+        // is active (`RIGHT JOIN` unmatched-rows `Gosub body_label`, V2 #1).
+        if body
+            .iter()
+            .any(|(i, _)| matches!(i, Insn::Gosub { .. } | Insn::Yield { .. }))
+        {
+            continue;
+        }
+
+        // Precompute leading RPT+ StarProbes / Filter Bloom templates whose key registers come
+        // directly from this cursor's columns.
+        let mut reg_col: Vec<(usize, usize)> = Vec::new();
+        let mut reg_aff: Vec<(usize, Affinity)> = Vec::new();
+        let mut star_seal_groups: Vec<Vec<CursorID>> = Vec::new();
+        let mut filter_seal_cursors: Vec<CursorID> = Vec::new();
+        let mut bloom_probes: Vec<super::ColumnarBloomProbe> = Vec::new();
+
+        for (body_insn, _) in body {
+            match body_insn {
+                Insn::Column {
+                    cursor_id: c,
+                    column,
+                    dest,
+                    default: None,
+                } if *c == *cursor_id => {
+                    if let Some(entry) = reg_col.iter_mut().find(|(r, _)| *r == *dest) {
+                        entry.1 = *column;
+                    } else {
+                        reg_col.push((*dest, *column));
+                    }
+                    reg_aff.retain(|(r, _)| *r != *dest);
+                }
+                Insn::ColumnRange {
+                    cursor_id: c,
+                    start_column,
+                    dest,
+                    defaults,
+                } if *c == *cursor_id && defaults.iter().all(Option::is_none) => {
+                    for offset in 0..defaults.len() {
+                        let r = dest.saturating_add(offset);
+                        let col = start_column.saturating_add(offset);
+                        if let Some(entry) = reg_col.iter_mut().find(|(reg, _)| *reg == r) {
+                            entry.1 = col;
+                        } else {
+                            reg_col.push((r, col));
+                        }
+                        reg_aff.retain(|(reg, _)| *reg != r);
+                    }
+                }
+                Insn::RowId { cursor_id: c, dest } if *c == *cursor_id => {
+                    if let Some(alias) = rowid_alias {
+                        if let Some(entry) = reg_col.iter_mut().find(|(r, _)| *r == *dest) {
+                            entry.1 = alias;
+                        } else {
+                            reg_col.push((*dest, alias));
+                        }
+                        reg_aff.retain(|(r, _)| *r != *dest);
+                    } else {
+                        reg_col.retain(|(r, _)| *r != *dest);
+                    }
+                }
+                Insn::Affinity {
+                    start_reg,
+                    count,
+                    affinities,
+                } if affinities.len() == count.get() => {
+                    for (offset, &code) in affinities.as_bytes().iter().enumerate() {
+                        let r = start_reg.saturating_add(offset);
+                        let aff = Affinity::from_char_code(code);
+                        if let Some(entry) = reg_aff.iter_mut().find(|(reg, _)| *reg == r) {
+                            entry.1 = aff;
+                        } else {
+                            reg_aff.push((r, aff));
+                        }
+                    }
+                }
+                Insn::IsNull { target_pc, .. }
+                    if target_pc.is_offset() && target_pc.as_offset_int() == next_pc => {}
+                Insn::StarProbes { data }
+                    if data.target_pc.is_offset() && data.target_pc.as_offset_int() == next_pc =>
+                {
+                    let seal_group: Vec<CursorID> =
+                        data.probes.iter().map(|p| p.cursor_id).collect();
+                    if !seal_group.is_empty() {
+                        star_seal_groups.push(seal_group);
+                    }
+                    for probe in data.probes.iter() {
+                        let mut cols = Vec::with_capacity(probe.num_keys);
+                        let mut affs = Vec::with_capacity(probe.num_keys);
+                        let mut ok = probe.num_keys > 0;
+                        for offset in 0..probe.num_keys {
+                            let r = probe.key_reg.saturating_add(offset);
+                            if let Some(&(_, col)) = reg_col.iter().find(|(reg, _)| *reg == r) {
+                                cols.push(col);
+                                let aff = reg_aff
+                                    .iter()
+                                    .find(|(reg, _)| *reg == r)
+                                    .map_or(Affinity::Blob, |&(_, a)| a);
+                                affs.push(aff);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            bloom_probes.push(super::ColumnarBloomProbe {
+                                cols,
+                                affinities: affs,
+                                bloom_cursor_id: probe.cursor_id,
+                                from_star_probes: true,
+                            });
+                        }
+                    }
+                }
+                Insn::Filter {
+                    cursor_id: bf_cid,
+                    target_pc,
+                    key_reg,
+                    num_keys,
+                } if target_pc.is_offset() && target_pc.as_offset_int() == next_pc => {
+                    if !filter_seal_cursors.contains(bf_cid) {
+                        filter_seal_cursors.push(*bf_cid);
+                    }
+                    let mut cols = Vec::with_capacity(*num_keys);
+                    let mut affs = Vec::with_capacity(*num_keys);
+                    let mut ok = *num_keys > 0;
+                    for offset in 0..*num_keys {
+                        let r = key_reg.saturating_add(offset);
+                        if let Some(&(_, col)) = reg_col.iter().find(|(reg, _)| *reg == r) {
+                            cols.push(col);
+                            let aff = reg_aff
+                                .iter()
+                                .find(|(reg, _)| *reg == r)
+                                .map_or(Affinity::Blob, |&(_, a)| a);
+                            affs.push(aff);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        bloom_probes.push(super::ColumnarBloomProbe {
+                            cols,
+                            affinities: affs,
+                            bloom_cursor_id: *bf_cid,
+                            from_star_probes: false,
+                        });
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        let reals: Vec<usize> = btree
+            .columns()
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.affinity() == Affinity::Real)
+            .map(|(at, _)| at)
+            .collect();
+        plans.push(super::ColumnarWalkPlan {
+            rewind_pc,
+            cursor_id: *cursor_id,
+            root_page: btree.root_page,
+            is_declared_columnar: btree.columnar,
+            rowid_alias,
+            reals,
+            wanted_cols,
+            star_seal_groups,
+            filter_seal_cursors,
+            bloom_probes,
+        });
+    }
+    plans
 }
 
 #[cfg(test)]

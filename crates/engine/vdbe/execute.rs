@@ -2059,6 +2059,34 @@ pub fn op_rewind(
     if let Some(filter) = state.get_bloom_filter_mut(*cursor_id) {
         filter.clear();
     }
+    if !state.columnar_walks.is_empty() {
+        state.columnar_walks.remove(cursor_id);
+    }
+    if !program.prepared.columnar_walk_plans.is_empty() && program.connection.versioned.is_some() {
+        use crate::storage::versioned::columns_sql::WalkOpen;
+        match try_open_columnar_walk(program, state, *cursor_id, pager)? {
+            WalkOpen::Row(walk) => {
+                state.columnar_walks.insert(*cursor_id, walk);
+                state.record_rows_read(1);
+                state.pc = state.pc.checked_add(1).or_overflow()?;
+                return Ok(InsnFunctionStepResult::Step);
+            }
+            WalkOpen::Empty { star_rejects } => {
+                if star_rejects > 0 {
+                    state.metrics.star_filter_probes =
+                        state.metrics.star_filter_probes.wrapping_add(star_rejects);
+                    state.metrics.star_filter_rejects =
+                        state.metrics.star_filter_rejects.wrapping_add(star_rejects);
+                }
+                state.pc = pc_if_empty.as_offset_int();
+                return Ok(InsnFunctionStepResult::Step);
+            }
+            WalkOpen::Rent(walk) => {
+                state.columnar_walks.insert(*cursor_id, walk);
+            }
+            WalkOpen::Decline => {}
+        }
+    }
     let is_empty = {
         let cursor = state.get_cursor(*cursor_id);
         match cursor {
@@ -2075,10 +2103,16 @@ pub fn op_rewind(
         }
     };
     if is_empty {
+        if !state.columnar_walks.is_empty() {
+            state.columnar_walks.remove(cursor_id);
+        }
         state.pc = pc_if_empty.as_offset_int();
     } else {
         if !program.skip_hints.is_empty() {
             if let Some(walk) = skip_walk_for(program, state, *cursor_id) {
+                if !state.columnar_walks.is_empty() {
+                    state.columnar_walks.remove(cursor_id);
+                }
                 let on_row = state.pc.checked_add(1).or_overflow()?;
                 return skip_walk_step(program, state, walk, pc_if_empty.as_offset_int(), on_row);
             }
@@ -2086,6 +2120,11 @@ pub fn op_rewind(
         if let Some(step) =
             super::copy_patch::vdbe_loop::try_enter_rewind_jit(program, state, *cursor_id, pager)?
         {
+            if !state.columnar_walks.is_empty() && state.pc == pc_if_empty.as_offset_int() {
+                if let Some(mut walk) = state.columnar_walks.remove(cursor_id) {
+                    walk.finish(true, state.metrics.rows_read)?;
+                }
+            }
             return Ok(step);
         }
         // Rewind positions to the first row, which is effectively a read
@@ -2093,6 +2132,118 @@ pub fn op_rewind(
         state.pc += 1;
     }
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// Amphora (W4-B6a): opens a prevalidated streaming [`ColumnarCursorWalk`] (or rent-observer) for
+/// a read-only full-table `Rewind` loop on versioned storage using the `ColumnarWalkPlan`
+/// precomputed at program build time (`vdbe/builder.rs`), with zero per-`Rewind` bytecode scanning
+/// or `HashMap` allocations.
+fn try_open_columnar_walk(
+    program: &Program,
+    state: &mut ProgramState,
+    cursor_id: usize,
+    pager: &Arc<Pager>,
+) -> Result<crate::storage::versioned::columns_sql::WalkOpen> {
+    use crate::storage::versioned::columns_sql::{ColumnarCursorWalk, WalkOpen, WalkOpenSpec};
+    let conn = &program.connection;
+    let Some(switch) = conn.versioned.as_ref() else {
+        return Ok(WalkOpen::Decline);
+    };
+    if switch.is_speculative() || conn.mvcc_enabled() || state.rows_timed.is_some() {
+        return Ok(WalkOpen::Decline);
+    }
+    let Some(plan) = program
+        .prepared
+        .columnar_walk_plans
+        .iter()
+        .find(|p| p.rewind_pc == state.pc && p.cursor_id == cursor_id)
+    else {
+        return Ok(WalkOpen::Decline);
+    };
+    {
+        let Some(Some(Cursor::Dyn(btree_cursor, _))) = state.cursors.get(cursor_id) else {
+            return Ok(WalkOpen::Decline);
+        };
+        if !btree_cursor.has_rowid()
+            || btree_cursor.root_page() != plan.root_page
+            || !Arc::ptr_eq(&btree_cursor.get_pager(), &conn.get_pager())
+        {
+            return Ok(WalkOpen::Decline);
+        }
+    }
+
+    // Seal any prevalidated leading RPT+ StarProbes / Filter Bloom filters before granule scan.
+    for group in &plan.star_seal_groups {
+        let building = group.iter().any(|cid| {
+            state
+                .bloom_filters
+                .get(cid)
+                .is_some_and(crate::vdbe::bloom_filter::BloomFilter::building)
+        });
+        if building {
+            let mut held = group
+                .iter()
+                .filter_map(|cid| state.bloom_filters.get(cid))
+                .fold(0usize, |acc, f| acc.saturating_add(f.bytes()));
+            let lists = held;
+            let mut most = held;
+            for cid in group {
+                if let Some(filter) = state.bloom_filters.get_mut(cid) {
+                    let growing = lists
+                        .saturating_sub(filter.bytes())
+                        .saturating_add(filter.peak());
+                    most = most.max(growing);
+                    let others = held.saturating_sub(filter.bytes());
+                    let sealing = filter.seal();
+                    most = most.max(others.saturating_add(sealing));
+                    held = others.saturating_add(filter.bytes());
+                }
+            }
+            let most = u64::try_from(most).unwrap_or(u64::MAX);
+            state.metrics.star_filter_bytes = state.metrics.star_filter_bytes.max(most);
+        }
+    }
+    for bf_cid in &plan.filter_seal_cursors {
+        if let Some(filter) = state.bloom_filters.get_mut(bf_cid) {
+            filter.seal();
+        }
+    }
+
+    let mut bloom_specs: Vec<(Vec<usize>, Vec<Affinity>, usize)> = Vec::new();
+    let mut from_star_probes = false;
+    for probe in &plan.bloom_probes {
+        if state
+            .bloom_filters
+            .get(&probe.bloom_cursor_id)
+            .is_some_and(crate::vdbe::bloom_filter::BloomFilter::filters)
+        {
+            bloom_specs.push((
+                probe.cols.clone(),
+                probe.affinities.clone(),
+                probe.bloom_cursor_id,
+            ));
+            if probe.from_star_probes {
+                from_star_probes = true;
+            }
+        }
+    }
+
+    ColumnarCursorWalk::try_open(
+        switch,
+        conn,
+        &state.bloom_filters,
+        WalkOpenSpec {
+            root_page: plan.root_page,
+            is_declared_columnar: plan.is_declared_columnar,
+            rowid_alias: plan.rowid_alias,
+            reals: &plan.reals,
+            wanted_cols: &plan.wanted_cols,
+            bloom_specs,
+            from_star_probes,
+            rows_read_before: state.metrics.rows_read,
+            statement_memory: pager.statement_memory_budget(),
+        },
+    )
 }
 
 /// Amphora (G5 step 4, T-G5.4.3): the walk cursor `cursor_id`'s scan takes when its program hints
@@ -2354,6 +2505,21 @@ pub fn op_column(
         },
         insn
     );
+    if !state.columnar_walks.is_empty() {
+        if let Some(walk) = state.columnar_walks.get(cursor_id) {
+            if walk.is_scanning() {
+                let val = walk.read_value(*column)?;
+                let reg = state.registers.get_mut(*dest).ok_or_else(|| {
+                    LimboError::InternalError(
+                        "columnar walk: destination register out of bounds".into(),
+                    )
+                })?;
+                *reg = Register::Value(val);
+                state.pc = state.pc.checked_add(1).or_overflow()?;
+                return Ok(InsnFunctionStepResult::Step);
+            }
+        }
+    }
     if state.active_op_state.is_idle() && state.deferred_seeks[*cursor_id].is_none() {
         let result = op_column_fetch(program, state, *cursor_id, *column, *dest, default)?;
         if matches!(result, InsnFunctionStepResult::Step) {
@@ -2392,6 +2558,26 @@ pub fn op_column_range(
         },
         insn
     );
+    if !state.columnar_walks.is_empty() {
+        if let Some(walk) = state.columnar_walks.get(cursor_id) {
+            if walk.is_scanning() {
+                for offset in 0..defaults.len() {
+                    let val = walk.read_value(start_column.saturating_add(offset))?;
+                    let reg = state
+                        .registers
+                        .get_mut(dest.saturating_add(offset))
+                        .ok_or_else(|| {
+                            LimboError::InternalError(
+                                "columnar walk: column range register out of bounds".into(),
+                            )
+                        })?;
+                    *reg = Register::Value(val);
+                }
+                state.pc = state.pc.checked_add(1).or_overflow()?;
+                return Ok(InsnFunctionStepResult::Step);
+            }
+        }
+    }
     if state.active_op_state.is_idle() && state.deferred_seeks[*cursor_id].is_none() {
         let result =
             op_column_range_fetch(program, state, *cursor_id, *start_column, *dest, defaults)?;
@@ -4790,6 +4976,39 @@ pub fn op_next(
             return Ok(stepped);
         }
     }
+    if !state.columnar_walks.is_empty()
+        && state
+            .columnar_walks
+            .get(cursor_id)
+            .is_some_and(crate::storage::versioned::columns_sql::ColumnarCursorWalk::is_scanning)
+    {
+        let advanced = state
+            .columnar_walks
+            .get_mut(cursor_id)
+            .is_some_and(|w| w.step_next(&state.bloom_filters));
+        if advanced {
+            state.record_rows_read(1);
+            state.metrics.btree_next = state.metrics.btree_next.wrapping_add(1);
+            state.metrics.search_count = state.metrics.search_count.wrapping_add(1);
+            state.metrics.fullscan_steps =
+                state.metrics.fullscan_steps.wrapping_add(*fullscan as u64);
+            state.metrics.index_steps = state.metrics.index_steps.wrapping_add(*is_index as u64);
+            state.pc = pc_if_next.as_offset_int();
+            return Ok(InsnFunctionStepResult::Step);
+        }
+        if let Some(mut walk) = state.columnar_walks.remove(cursor_id) {
+            let star_rejects = walk.star_bloom_rejects();
+            if star_rejects > 0 {
+                state.metrics.star_filter_probes =
+                    state.metrics.star_filter_probes.wrapping_add(star_rejects);
+                state.metrics.star_filter_rejects =
+                    state.metrics.star_filter_rejects.wrapping_add(star_rejects);
+            }
+            walk.finish(true, state.metrics.rows_read)?;
+        }
+        state.pc = state.pc.checked_add(1).or_overflow()?;
+        return Ok(InsnFunctionStepResult::Step);
+    }
     let is_empty = {
         let cursor = state.get_cursor(*cursor_id);
         match cursor {
@@ -4830,6 +5049,11 @@ pub fn op_next(
             }
         }
     } else {
+        if !state.columnar_walks.is_empty() {
+            if let Some(mut walk) = state.columnar_walks.remove(cursor_id) {
+                walk.finish(true, state.metrics.rows_read)?;
+            }
+        }
         state.pc += 1;
     }
     return Ok(InsnFunctionStepResult::Step);
@@ -7651,6 +7875,19 @@ pub fn op_row_id(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(RowId { cursor_id, dest }, insn);
+    if !state.columnar_walks.is_empty() {
+        if let Some(walk) = state.columnar_walks.get(cursor_id) {
+            if walk.is_scanning() {
+                let rowid = walk.read_rowid()?;
+                let reg = state.registers.get_mut(*dest).ok_or_else(|| {
+                    LimboError::InternalError("columnar walk: rowid register out of bounds".into())
+                })?;
+                reg.set_int(rowid);
+                state.pc = state.pc.checked_add(1).or_overflow()?;
+                return Ok(InsnFunctionStepResult::Step);
+            }
+        }
+    }
     if let Some(deferred) = &state.deferred_seeks[*cursor_id] {
         let rowid = deferred.rowid;
         // SQLite gives a null row priority over a pending deferred seek.
@@ -18317,6 +18554,18 @@ pub fn op_close(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Close { cursor_id }, insn);
+    if !state.columnar_walks.is_empty() {
+        if let Some(mut walk) = state.columnar_walks.remove(cursor_id) {
+            let star_rejects = walk.star_bloom_rejects();
+            if star_rejects > 0 {
+                state.metrics.star_filter_probes =
+                    state.metrics.star_filter_probes.wrapping_add(star_rejects);
+                state.metrics.star_filter_rejects =
+                    state.metrics.star_filter_rejects.wrapping_add(star_rejects);
+            }
+            walk.finish(false, state.metrics.rows_read)?;
+        }
+    }
     if let Some(Cursor::IndexMethod(cursor)) = state.cursors[*cursor_id].as_mut() {
         let context = state.index_method_contexts[*cursor_id]
             .as_ref()
@@ -24824,17 +25073,22 @@ pub fn op_morsel_aggregate(
                 crate::schema::Table::BTree(b) if b.root_page == data.root_page && b.columnar
             )
         });
-        if is_columnar {
-            let handed = crate::storage::versioned::columns_sql::aggregate(
-                switch,
-                data,
-                connection,
-                pager.statement_memory_budget(),
-            )?;
-            match handed {
-                Handed::Copy(rows) => return morsel_rows(state, data, rows),
-                Handed::Rows(timed) => versioned_timed = timed,
+        let handed = crate::storage::versioned::columns_sql::aggregate(
+            switch,
+            data,
+            program,
+            state,
+            pager,
+            is_columnar,
+        )?;
+        match handed {
+            Handed::Copy(rows) => return morsel_rows(state, data, rows),
+            Handed::CopyDirect(rows) => {
+                state.morsel_rows = Some(rows.into_iter());
+                state.pc = next_pc(state)?;
+                return Ok(InsnFunctionStepResult::Step);
             }
+            Handed::Rows(timed) => versioned_timed = timed,
         }
         // Whole-table SimpleAggregate::Count (body is None) keeps fast key-only Insn::Count
         // when the copy declines; serial mode and disabled parallel LIMIT always fall back to the

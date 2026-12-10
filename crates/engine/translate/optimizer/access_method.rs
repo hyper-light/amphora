@@ -1021,7 +1021,7 @@ fn consider_columnar_scan(inputs: ColumnarScanInputs<'_>) -> Result<Option<Acces
     let Some(btree) = rhs_table.btree() else {
         return Ok(None);
     };
-    if !btree.columnar || !btree.has_rowid || btree.root_page <= 0 {
+    if !btree.has_rowid || btree.root_page <= 0 {
         return Ok(None);
     }
 
