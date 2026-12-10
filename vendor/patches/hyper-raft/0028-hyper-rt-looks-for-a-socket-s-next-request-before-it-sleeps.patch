@@ -1,0 +1,1527 @@
+Subject: hyper-rt looks for a socket's next request before it sleeps
+Why: Nothing marked a socket's reads as a client's activity, so a shard that served sockets slept before every request, two of its five system calls a query timed that sleep, and on Windows, where the thread's CPU was not read, neither a shard nor a ring ever looked. A look as long as one sleep costs misses a client that slept too, and a look beside other shards slows their calls on macOS's descriptor-table lock, so a look lasts at most twice a sleep's cost, only while its finds save more than they spend, and on macOS only while no other shard is awake
+
+diff --git a/crates/hyper-rt/src/attribution.rs b/crates/hyper-rt/src/attribution.rs
+index 0acb28a8fd7c61527a34b6f19023cee259b04c11..dfafb5690a9c8df67fad8c7050fa9ad194629a31 100644
+--- a/crates/hyper-rt/src/attribution.rs
++++ b/crates/hyper-rt/src/attribution.rs
+@@ -128,18 +128,31 @@ pub(crate) fn thread_account() -> Option<ThreadAccount> {
+     None
+ }
+ 
+-/// The calling thread's CPU time now, nanoseconds, where the OS keeps a fine per-thread clock (Linux and
+-/// macOS): what a park and a kick are charged in (the shard's online cost of blocking, `crate::park_cost`).
+-/// One read is a system call or a Mach trap, 107 ns on Apple silicon under load (`clockcost`,
++/// What the calling thread has spent of the CPU, where the OS keeps it finely: what a park, a kick and a look
++/// are charged in (`crate::park_cost`), compared with one another and never with the clock. Nanoseconds on
++/// Linux and macOS. One read is a system call or a Mach trap, 107 ns on Apple silicon under load (`clockcost`,
+ /// `benchmark-results/hyper-rt-vs-tokio-20261010/os-parkcost`).
+ #[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
+ pub(crate) fn thread_cpu_now() -> Option<u64> {
+     thread_cpu_ns()
+ }
+ 
+-/// No fine per-thread clock here: Windows charges thread times a scheduler tick (about 15.6 ms) at a time,
+-/// and its cycle count is documented as not convertible to time (Microsoft Learn, "QueryThreadCycleTime").
+-#[cfg(any(miri, not(any(target_os = "linux", target_os = "macos"))))]
++/// Windows: the thread's cycles, which it counts exactly where it charges thread times a scheduler tick (about
++/// 15.6 ms) at a time, and which are documented as not convertible to time (Microsoft Learn,
++/// "QueryThreadCycleTime").
++#[cfg(all(windows, not(miri)))]
++pub(crate) fn thread_cpu_now() -> Option<u64> {
++    use windows_sys::Win32::System::Threading::GetCurrentThread;
++    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
++    let mut cycles = 0u64;
++    // SAFETY: the pseudo handle names the calling thread with every right and is never closed; `cycles` is this
++    // frame's own value, written by the call, and the status is checked before it is read.
++    let read = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
++    (read != 0).then_some(cycles)
++}
++
++/// No fine per-thread clock here.
++#[cfg(any(miri, not(any(target_os = "linux", target_os = "macos", windows))))]
+ pub(crate) fn thread_cpu_now() -> Option<u64> {
+     None
+ }
+diff --git a/crates/hyper-rt/src/park_cost.rs b/crates/hyper-rt/src/park_cost.rs
+index 67a7509c5fe080e588212cefa008b35d965a3f3c..b46a008abf482726c5372a94fa1f7e83dd7fcec8 100644
+--- a/crates/hyper-rt/src/park_cost.rs
++++ b/crates/hyper-rt/src/park_cost.rs
+@@ -1,11 +1,12 @@
+ //! What blocking costs a shard in CPU, learned from the parks it pays (docs/runtime.md §3.4, §3.5;
+ //! docs/research `42-event-loop-under-load.md` in mantle): one park/wake cycle's CPU on the shard's own
+ //! thread (its re-check, the driver's wait call, the switch out and back in) and on the sender's (the kick's
+-//! system call), each read on that thread's CPU clock ([`crate::attribution::thread_cpu_now`]). A shard's
+-//! idle spin lasts as long as blocking costs: spin-then-block is then 2-competitive in the CPU the wait
+-//! spends against an adversary who knows when the next message comes [A: Karlin, Li, Manasse, Owicki,
+-//! "Empirical studies of competitive spinning for a shared-memory multiprocessor", SOSP 1991, where the
+-//! threshold is the cost of a context switch].
++//! system call), each read on that thread's CPU clock ([`crate::attribution::thread_cpu_now`]). From it comes
++//! how long a side looks for work before it sleeps, and from what its waits turned out to be whether it looks
++//! at all ([`Looking`]). Spin-then-block is 2-competitive in the CPU a wait spends, against an adversary who
++//! knows when the next message comes [A: Karlin, Li, Manasse, Owicki, "Empirical studies of competitive
++//! spinning for a shared-memory multiprocessor", SOSP 1991, where the threshold is the cost of a context
++//! switch].
+ //!
+ //! **Why CPU and not the wake's latency.** The spin used to last the measured wake (kick to running), and a
+ //! wake's latency is mostly the scheduler's queue, which a busy host stretches: on this machine at load 60–85
+@@ -21,15 +22,28 @@
+ //! exponentially weighted mean that follows by the probes' own stopping rule
+ //! ([`crate::machine::wake::sample_window`]): per-cycle CPU measured with a coefficient of variation of
+ //! 0.34–0.38 here (`parkcv`) asks for about 222 samples, a window of 256.
++//!
++//! **Measured now and then.** Each measurement is two system calls beside the one it measures, so once the
++//! warm-up has sized the window one cost a window is measured ([`ParkCost::due`]).
++
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ 
++#[cfg(windows)]
++use crate::attribution::thread_cpu_now;
++use crate::cells::Padded;
+ use crate::machine::bench::MIN_SAMPLES;
+ use crate::machine::wake::{WakeEstimate, sample_window, window_shift};
+ 
+-/// An online mean of one cost, nanoseconds: exact over the first [`MIN_SAMPLES`] samples, then exponentially
+-/// weighted over the window their spread asks for.
++/// An online mean of one cost, in what [`crate::attribution::thread_cpu_now`] counts (nanoseconds; cycles on
++/// Windows): exact over the first [`MIN_SAMPLES`] samples, then exponentially weighted over the window their
++/// spread asks for.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) struct ParkCost {
+     samples: u64,
++    /// One cost in this many is measured: every one until the warm-up has sized the window, then one a window.
++    every: u64,
++    /// Costs gone unmeasured since the last that was.
++    unmeasured: u64,
+     /// The warm-up's sum and sum of squares, from which its mean and spread are read.
+     sum: u128,
+     squares: u128,
+@@ -42,12 +56,24 @@ impl ParkCost {
+     pub(crate) const fn new() -> ParkCost {
+         ParkCost {
+             samples: 0,
++            every: 1,
++            unmeasured: 0,
+             sum: 0,
+             squares: 0,
+             tracked: None,
+         }
+     }
+ 
++    /// Whether the cost about to be paid is to be measured.
++    pub(crate) fn due(&mut self) -> bool {
++        self.unmeasured = self.unmeasured.saturating_add(1);
++        let due = self.unmeasured >= self.every;
++        if due {
++            self.unmeasured = 0;
++        }
++        due
++    }
++
+     /// Folds one measured cost in.
+     pub(crate) fn record(&mut self, cost_ns: u64) {
+         self.samples = self.samples.saturating_add(1);
+@@ -62,10 +88,9 @@ impl ParkCost {
+         if self.samples >= warm
+             && let Some((mean, sd)) = self.warm_mean_and_spread()
+         {
+-            self.tracked = Some(WakeEstimate::new(
+-                mean,
+-                window_shift(sample_window(mean, sd)),
+-            ));
++            let window = sample_window(mean, sd);
++            self.tracked = Some(WakeEstimate::new(mean, window_shift(window)));
++            self.every = window;
+         }
+     }
+ 
+@@ -100,6 +125,170 @@ impl ParkCost {
+     }
+ }
+ 
++/// Format: a sleep's worth, the one of [`Looking`]'s fixed point.
++const SLEEP: u64 = 1 << 16;
++/// The most looking may earn, two sleeps' worth: one wait unlike the others never changes a side's mind and
++/// two in a row do, as a two-bit branch predictor's counter does (Smith, "A study of branch prediction
++/// strategies", ISCA 1981).
++const MOST: u64 = SLEEP * 2;
++
++/// Whether a side that has to wait looks for what it waits for before it sleeps: while looking pays.
++///
++/// A wait a look answers earns what the look saved less what it spent, which late in a look is a loss; one it
++/// would not have answered costs a sleep's worth; and a side looks while it has a sleep's worth to spend. A wait
++/// slept through is judged as the look it might have been, so a side that stopped starts again once its waits
++/// are short.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct Looking {
++    /// What looking has earned, in sleeps ([`SLEEP`]): a share of the price each wait was judged by, so a price
++    /// that moves changes nothing already earned.
++    earned: u64,
++    /// How long by the clock the last look that ran out lasted.
++    ran_out_ns: Option<u64>,
++}
++
++impl Looking {
++    /// Nothing seen yet: a side looks.
++    pub(crate) const fn new() -> Looking {
++        Looking {
++            earned: MOST,
++            ran_out_ns: None,
++        }
++    }
++
++    /// Whether to look before the next sleep.
++    pub(crate) fn pays(&self) -> bool {
++        self.earned >= SLEEP
++    }
++
++    /// A wait whose answer came `after` its start, where a look that finds it saves a `sleep` and lasts `most`:
++    /// all in one unit.
++    pub(crate) fn answered(&mut self, sleep: u64, most: u64, after: u64) {
++        let share = |part: u64| {
++            part.saturating_mul(SLEEP)
++                .checked_div(sleep)
++                .unwrap_or(SLEEP)
++        };
++        self.earned = if after >= most {
++            self.earned.saturating_sub(SLEEP)
++        } else if let Some(saved) = sleep.checked_sub(after) {
++            self.earned.saturating_add(share(saved)).min(MOST)
++        } else {
++            self.earned
++                .saturating_sub(share(after.saturating_sub(sleep)))
++        };
++    }
++
++    /// A look ran out, `lasted_ns` by the clock from its start.
++    pub(crate) fn ran_out(&mut self, lasted_ns: u64) {
++        self.ran_out_ns = Some(lasted_ns);
++    }
++
++    /// How long by the clock a look that may spend `spend` lasts, which waits are judged by. It is the spend
++    /// itself where that is time. Where it is cycles (Windows), which do not convert to time, it is how long the
++    /// last look that spent it all took; `None` before one has.
++    pub(crate) fn lasts_ns(&self, spend: u64) -> Option<u64> {
++        if cfg!(windows) {
++            self.ran_out_ns
++        } else {
++            Some(spend)
++        }
++    }
++}
++
++/// What a look has spent of this thread's CPU, in what a sleep's cost is measured in, so that the two compare
++/// as they are.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct Spending {
++    from: u64,
++}
++
++/// A thread that looks runs on, so what it spends is the time that passes, which costs no system call to read.
++#[cfg(not(windows))]
++impl Spending {
++    /// From `from_ns` on, by the clock that [`Spending::by`] is given.
++    pub(crate) fn since(from_ns: u64) -> Option<Spending> {
++        Some(Spending { from: from_ns })
++    }
++
++    /// What has been spent by `now_ns`.
++    pub(crate) fn by(self, now_ns: u64) -> u64 {
++        now_ns.saturating_sub(self.from)
++    }
++}
++
++/// The thread's cycles, as a sleep's cost is: "Do not attempt to convert the CPU clock cycles returned by
++/// QueryThreadCycleTime to elapsed time" (Microsoft Learn, "QueryThreadCycleTime").
++#[cfg(windows)]
++impl Spending {
++    /// From this call on.
++    pub(crate) fn since(_from_ns: u64) -> Option<Spending> {
++        thread_cpu_now().map(|from| Spending { from })
++    }
++
++    /// What has been spent by this call; everything, where the thread's cycles can no longer be read.
++    pub(crate) fn by(self, _now_ns: u64) -> u64 {
++        thread_cpu_now().map_or(u64::MAX, |now| now.saturating_sub(self.from))
++    }
++}
++
++/// How many shards have a seat in [`Awake`]: every shard on macOS, and none elsewhere.
++///
++/// A look asks the driver over and over, and on macOS every call that names a descriptor takes the process's
++/// descriptor-table lock, twice (XNU `kern_descrip.c`, `fp_lookup` and `fp_drop`). So a shard that looks while
++/// others serve slows every read and write of theirs, which its own waits never show it: with one shard at a
++/// time looking, 32 clients' point SELECTs ran at 0.92 of the rate they had with none, and with every shard
++/// looking at 0.80 (four client threads, M5 Max, 2026-12-10). Linux finds a descriptor without a lock
++/// (`fs/file.c`, RCU) and Windows asks a port by its handle.
++const SEATS: usize = if cfg!(target_os = "macos") {
++    crate::registry::MAX_SHARDS
++} else {
++    0
++};
++
++/// Which shards of the process are awake, so that one looks for work only while it is the only one
++/// ([`Awake::alone`]): then at most one looks at a time, for a shard that looks is awake. Each shard writes its
++/// own flag, alone on its line, as it goes to sleep and as it wakes; nothing is locked, claimed or counted.
++pub(crate) struct Awake {
++    /// One past the highest seat taken yet.
++    taken: AtomicUsize,
++    seats: [Padded<AtomicBool>; SEATS],
++}
++
++/// The process's, as its descriptor table is the process's.
++pub(crate) static AWAKE: Awake = Awake::new();
++
++impl Awake {
++    const fn new() -> Awake {
++        Awake {
++            taken: AtomicUsize::new(0),
++            seats: [const { Padded(AtomicBool::new(false)) }; SEATS],
++        }
++    }
++
++    /// `shard` is awake, or asleep from here on.
++    pub(crate) fn set(&self, shard: u16, awake: bool) {
++        let seat = usize::from(shard);
++        let Some(flag) = self.seats.get(seat) else {
++            return;
++        };
++        flag.0.store(awake, Ordering::Release);
++        if self.taken.load(Ordering::Relaxed) <= seat {
++            self.taken
++                .fetch_max(seat.saturating_add(1), Ordering::AcqRel);
++        }
++    }
++
++    /// Whether every shard but `shard` sleeps. A shard that wakes as this answers is seen by the next ask.
++    pub(crate) fn alone(&self, shard: u16) -> bool {
++        self.seats
++            .iter()
++            .take(self.taken.load(Ordering::Acquire))
++            .enumerate()
++            .all(|(seat, flag)| seat == usize::from(shard) || !flag.0.load(Ordering::Acquire))
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -166,4 +355,78 @@ mod tests {
+         // sd/mean = 0.5 asks for (1.96 · 0.5 / 0.05)² ≈ 385 samples, a window of 512.
+         assert!(crossed > 300, "crossed after {crossed} samples");
+     }
++
++    /// Do: pay costs, each measured where one is due, through the warm-up and twenty windows past it. Expect:
++    /// every one of the warm-up's measured, then one in each window, and the mean the cost paid throughout.
++    #[test]
++    fn past_the_warm_up_one_cost_a_window_is_measured() {
++        let mut cost = ParkCost::new();
++        let pay = |cost: &mut ParkCost, times: u64| {
++            (0..times)
++                .filter(|_| {
++                    let due = cost.due();
++                    if due {
++                        cost.record(4_000);
++                    }
++                    due
++                })
++                .count()
++        };
++        assert_eq!(pay(&mut cost, warm()), usize::try_from(warm()).unwrap());
++        // No spread asks for the stopping rule's floor of samples, as many as the warm-up.
++        assert_eq!(pay(&mut cost, 20 * warm()), 20);
++        assert_eq!(cost.mean_ns(), Some(4_000));
++    }
++
++    /// Do: answer waits at once, then late, then at once again, where a look lasts as long as a sleep costs.
++    /// Expect: a side looks to begin with, through one late answer and not through two running, however many more
++    /// come late, and again after two quick ones; and what it earned is not lost to a price that moved between.
++    #[test]
++    fn looking_stops_at_two_late_answers_running_and_starts_again_at_two_quick_ones() {
++        let mut looking = Looking::new();
++        let mut answered = |sleep: u64, after: u64| {
++            looking.answered(sleep, sleep, after);
++            looking.pays()
++        };
++        assert!(answered(5_000, u64::MAX), "one late");
++        assert!(answered(5_000, 9) && answered(5_000, 9));
++        assert!(answered(9_000, 9_000), "one late, at a dearer sleep");
++        assert!(!answered(5_000, 5_000), "two running");
++        assert!((0..100).all(|_| !answered(5_000, u64::MAX)), "and after");
++        assert!(!answered(5_000, 2_500), "one quick");
++        assert!(answered(5_000, 2_500), "two quick");
++        assert!(!answered(0, 0), "a free sleep is nothing to save");
++    }
++
++    /// Do: look for twice as long as finding the answer saves, and find it again and again a quarter past what it
++    /// saves; then at a quarter before. Expect: looking stops, each find having cost a quarter more than it saved
++    /// (two sleeps' worth, less a quarter four times, is one, and the fifth leaves less), and starts again, each
++    /// having saved a quarter more than it cost.
++    #[test]
++    fn looking_stops_where_its_finds_cost_more_than_they_save() {
++        let mut looking = Looking::new();
++        let finds = |looking: &mut Looking, after: u64, pays: bool| {
++            (1..=100).find(|_| {
++                looking.answered(4_000, 8_000, after);
++                looking.pays() == pays
++            })
++        };
++        assert_eq!(finds(&mut looking, 5_000, false), Some(5));
++        assert_eq!(finds(&mut looking, 3_000, true), Some(1));
++    }
++
++    /// Do: wake one shard, then a second, then put the second to sleep. Expect: on macOS the first alone, neither
++    /// while both are awake, and the first again; elsewhere each always alone, for no lock is shared there.
++    #[test]
++    fn on_macos_a_shard_is_alone_only_while_every_other_sleeps() {
++        let shared = cfg!(target_os = "macos");
++        let awake = Box::new(Awake::new());
++        awake.set(3, true);
++        assert!(awake.alone(3));
++        awake.set(17, true);
++        assert_eq!([awake.alone(3), awake.alone(17)], [!shared; 2]);
++        awake.set(17, false);
++        assert!(awake.alone(3));
++        assert_eq!(awake.alone(17), !shared, "the first is awake still");
++    }
+ }
+diff --git a/crates/hyper-rt/src/shard.rs b/crates/hyper-rt/src/shard.rs
+index 787037041ded961aaf7fa5c6acdf0bab40577588..4956cef4171889aaf8ea7bab8b2eb1669e740988 100644
+--- a/crates/hyper-rt/src/shard.rs
++++ b/crates/hyper-rt/src/shard.rs
+@@ -472,8 +472,12 @@ pub struct ShardContext {
+     /// What a task slot's desk side starts from: the registry slot's next generation at the build.
+     generation_base: u32,
+     // What admission, the root, the clock's overrun, spawns and the simulation touch.
+-    /// When the server last served a client's work here, opening the idle window (`note_activity`).
++    /// When the server last served a client's work here (`note_activity`), until the shard has waited since,
++    /// where it looks before it sleeps while looking pays; a configured spin is counted from it.
+     pub(crate) activity_ns: Cell<Option<u64>>,
++    /// What a sleep costs the shard, its sender's kick included, in what its thread's CPU is counted in
++    /// (`crate::park_cost`), published by the loop; 0 before it has measured one.
++    pub(crate) blocking_cost: Cell<u64>,
+     /// The measured scheduler overrun, published by the loop.
+     pub(crate) scheduler_overrun_ns: Cell<u64>,
+     /// The timer wheel's tick: a deadline is kept on the tick after it.
+@@ -561,6 +565,7 @@ impl ShardContext {
+             accepting: Cell::new(true),
+             now_ns: Cell::new(0),
+             activity_ns: Cell::new(None),
++            blocking_cost: Cell::new(0),
+             activity_noted: Cell::new(false),
+             quantum_ns: Cell::new(1),
+             due_ns: Cell::new(u64::MAX),
+@@ -733,10 +738,11 @@ impl ShardContext {
+         self.is_sim
+     }
+ 
+-    /// Notes that a client's request was just served here (slates §4.7): the shard spins out the idle window
+-    /// before it parks, so the client's next request within it costs no kernel wake. Every path that hands a
+-    /// request to a task marks it (docs/runtime.md §3.4). Marked during a poll, the window opens where that
+-    /// poll ends; marked between polls, it opens at the time the loop last published.
++    /// Notes that a client's request was just served here (slates §4.7): the shard looks for more before it
++    /// parks, so the client's next request within the look costs no kernel wake. Every path that hands a
++    /// request to a task marks it (docs/runtime.md §3.4), a stream's read that took bytes among them
++    /// ([`crate::tcp::TcpStream::read`]). Marked during a poll, the look is counted from where that poll ends;
++    /// marked between polls, from the time the loop last published.
+     pub fn note_activity(&self) {
+         self.activity_ns.set(Some(self.now_ns.get()));
+         self.activity_noted.set(true);
+diff --git a/crates/hyper-rt/src/shard_loop.rs b/crates/hyper-rt/src/shard_loop.rs
+index 565a921e8b1305cc01d99c1eea8f0fef44695d40..3e2ced2c3229ca5a875f882f7babc21743dbb0f0 100644
+--- a/crates/hyper-rt/src/shard_loop.rs
++++ b/crates/hyper-rt/src/shard_loop.rs
+@@ -6,8 +6,8 @@
+ //! themselves behind all of it; poll ready tasks, at most a batch of them, applying what each poll asked of
+ //! the desk before the next, and reading those inputs again once the polls have run the latency budget
+ //! since they were last read and listed tasks of their own, or when only tasks that woke themselves
+-//! remain; then, if nothing is ready, spin out the idle
+-//! window that client activity opened, and park in the driver until a kick, a completion or the next
++//! remain; then, if nothing is ready, look for more where a client was just served and looking pays
++//! ([`crate::park_cost`]), and park in the driver until a kick, a completion or the next
+ //! deadline. Cancellation guarantees a terminal completion: the future is dropped at the next
+ //! poll boundary, the task's children are cancelled and joined, and whoever joins it sees `Cancelled`.
+ //! The watchdog counts polls that exceed the step quantum (the expected wake) and attributes each to its
+@@ -27,7 +27,7 @@ use crate::error::RtError;
+ use crate::interests::{self, Interests};
+ use crate::machine::wake::WakeTrack;
+ use crate::mem::Encoded;
+-use crate::park_cost::ParkCost;
++use crate::park_cost::{AWAKE, Looking, ParkCost, Spending};
+ use crate::parking::{Parked, Woken};
+ use crate::registry::{self, Entry};
+ use crate::runtime::RuntimeConfig;
+@@ -116,8 +116,8 @@ counters! {
+     /// The online wake estimate, nanoseconds.
+     wake_cost_ns,
+     /// The online cost of blocking: the CPU one park/wake cycle costs, the shard's park and its sender's
+-    /// kick, nanoseconds (`park_cost`); a tracking shard's idle spin lasts this long. 0 before the first
+-    /// measured park, and where the OS keeps no fine per-thread clock.
++    /// kick, nanoseconds (`park_cost`); a tracking shard looks before it sleeps for at most twice this. 0 before
++    /// the first measured park, and on Windows, where it is learned in cycles.
+     park_cost_ns,
+     /// Parks whose CPU was measured into [`Counters::park_cost_ns`].
+     park_samples,
+@@ -152,7 +152,7 @@ counters! {
+     /// while poll attribution is armed, and at a poll past the step quantum.
+     thread_accounts,
+     /// Reads of the thread's CPU clock to learn what a park costs, each a system call: two for each park
+-    /// the shard waits in while it learns ([`Counters::park_samples`]), and none otherwise.
++    /// measured ([`Counters::park_samples`]), one a sample window past the warm-up, and none otherwise.
+     park_cost_reads,
+     /// Driver completions delivered.
+     completions,
+@@ -287,10 +287,12 @@ struct Core {
+     // Last: what a park, a wake's estimate and the configuration's other fields hold.
+     /// The online wake estimate (§4.1, §4.3), when the configuration carries a measured prior.
+     wake: Option<WakeTrack>,
+-    /// The CPU a park costs this shard's thread, and a kick its senders' (`crate::park_cost`): a tracking
+-    /// shard's idle spin. Learned only while the wake is tracked on a real clock.
++    /// The CPU a park costs this shard's thread, and a kick its senders' (`crate::park_cost`): what a tracking
++    /// shard may spend looking before it sleeps. Learned only while the wake is tracked on a real clock.
+     park_cost: ParkCost,
+     kick_cost: ParkCost,
++    /// Whether looking before a sleep has paid, on a tracking shard.
++    looking: Looking,
+     /// The parking word's kick sums last folded into `kick_cost`.
+     kicks_seen: (u64, u64),
+     idle_ratio: u64,
+@@ -302,6 +304,17 @@ struct Core {
+     completions: Vec<Completion>,
+ }
+ 
++/// How a spin before a park ended.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Spun {
++    /// Work arrived.
++    Found,
++    /// A timer fell due.
++    Due,
++    /// Its time ran out.
++    Out,
++}
++
+ /// A long poll left for the step's end: how far it ran past the quantum by the wall clock.
+ #[derive(Clone, Copy, Debug)]
+ struct Deferred {
+@@ -380,6 +393,7 @@ impl Drop for Shard {
+             }
+         }
+         drop(entered);
++        AWAKE.set(self.desk.id, false);
+         registry::note_arena_generation(self.desk.id, self.desk.generation_high.get());
+         registry::note_exited(self.desk.id);
+     }
+@@ -441,6 +455,7 @@ impl Shard {
+             }),
+             park_cost: ParkCost::new(),
+             kick_cost: ParkCost::new(),
++            looking: Looking::new(),
+             kicks_seen: (0, 0),
+             idle_ratio: config
+                 .wake_tracking
+@@ -569,23 +584,21 @@ impl Shard {
+             .map_or(quantum, |objective| objective.min(quantum).max(1))
+     }
+ 
+-    /// The idle spin window now: while the shard tracks its costs, what blocking costs it times the idle
+-    /// ratio (none before its first measured park: until then it parks at once); else the configured spin.
+-    /// Spin-then-block is 2-competitive in CPU when the spin lasts as long as blocking costs [A: Karlin, Li,
+-    /// Manasse, Owicki, SOSP'91]; sizing it by the wake's latency instead made it as long as the host's
+-    /// scheduler queue (`crate::park_cost`).
+-    fn spin_window_ns(&self) -> u64 {
+-        if self.core.wake.is_none() {
+-            return self.core.fixed_spin_ns;
+-        }
+-        self.blocking_cost_ns()
+-            .unwrap_or(0)
+-            .saturating_mul(self.core.idle_ratio)
++    /// The most a tracking shard spends looking before it sleeps: twice what blocking costs it, times the idle
++    /// ratio; `None` before its first measured park. Twice is the bound spin-then-block holds a wait's CPU to
++    /// [A: Karlin, Li, Manasse, Owicki, SOSP'91]: so a look that finds its answer keeps to it and saves the
++    /// request the shard's wake, and [`Looking`] stops the looks that do not. A client that answers takes longer
++    /// than the shard's own sleep costs, having slept itself: over a Unix socket 6.3 µs at the median, where
++    /// blocking cost the shard 4.4 µs (pgbench, M5 Max, 2026-12-10). Sized by the wake's latency instead, a look
++    /// was as long as the host's scheduler queue (`crate::park_cost`).
++    fn look_window(&self) -> Option<u64> {
++        let twice = self.blocking_cost()?.saturating_mul(2);
++        Some(twice.saturating_mul(self.core.idle_ratio))
+     }
+ 
+     /// What one park/wake cycle costs in CPU, the shard's park and its sender's kick, once a park has been
+     /// measured.
+-    fn blocking_cost_ns(&self) -> Option<u64> {
++    fn blocking_cost(&self) -> Option<u64> {
+         let park = self.core.park_cost.mean_ns()?;
+         Some(park.saturating_add(self.core.kick_cost.mean_ns().unwrap_or(0)))
+     }
+@@ -891,9 +904,9 @@ impl Shard {
+ 
+     // ------------------------------------------------------------------ the loop
+ 
+-    /// Runs the loop on the calling thread until shutdown completes. When idle within the window a client's
+-    /// last activity opened, the shard spins out the window checking its inboxes and driver before it parks;
+-    /// outside every window it parks at once.
++    /// Runs the loop on the calling thread until shutdown completes. Once idle after serving a client the shard
++    /// looks at its inboxes and its driver for a while before it parks ([`Shard::spin_after_activity`]);
++    /// otherwise it parks at once.
+     pub fn run(&mut self) {
+         self.core.parks_when_idle = true;
+         loop {
+@@ -1117,8 +1130,11 @@ impl Shard {
+         harvested || self.core.driver_lost
+     }
+ 
+-    /// Spins out the rest of the idle window the last client activity opened; true when something arrived or
+-    /// a timer fell due during the spin.
++    /// Looks for work before the shard parks, where a client's activity went before; true when some arrived or a
++    /// timer fell due. A shard with a configured spin looks until it ends, counted from the activity. A tracking
++    /// shard looks once an activity, while looking pays ([`Looking`]), for what it may spend
++    /// ([`Shard::look_window`]) and, where its asks would slow the others' calls, only while it is the one awake
++    /// ([`AWAKE`]): one that parks for company's sake is judged as any that slept.
+     fn spin_after_activity(&mut self, deadline_ns: Option<u64>) -> bool {
+         if self.core.driver_lost {
+             return false;
+@@ -1126,31 +1142,112 @@ impl Shard {
+         let Some(activity) = self.desk.activity_ns.get() else {
+             return false;
+         };
+-        let window_end = activity.saturating_add(self.spin_window_ns());
+-        if self.carried_now_ns() >= window_end {
++        if self.core.wake.is_none() {
++            let end = activity.saturating_add(self.core.fixed_spin_ns);
++            return self.carried_now_ns() < end
++                && self.spin(deadline_ns, |now| now >= end) != Spun::Out;
++        }
++        let Some(window) = self.look_window().filter(|_| self.core.looking.pays()) else {
++            return false;
++        };
++        let asks = !self.core.waiting.is_empty();
++        let id = self.desk.id;
++        let in_company = || asks && !AWAKE.alone(id);
++        if in_company() {
+             return false;
+         }
++        let Some(spending) = Spending::since(activity) else {
++            return false;
++        };
++        let spun = self.spin(deadline_ns, |now| {
++            spending.by(now) >= window || in_company()
++        });
++        let now = self.carried_now_ns();
++        let after_ns = now.saturating_sub(activity);
++        match spun {
++            Spun::Found => self.judge_wait(after_ns, true),
++            Spun::Due => {}
++            Spun::Out if spending.by(now) < window => return false,
++            Spun::Out => {
++                self.core.looking.ran_out(after_ns);
++                self.judge_wait(u64::MAX, false);
++            }
++        }
++        self.desk.activity_ns.set(None);
++        spun != Spun::Out
++    }
++
++    /// Judges a tracking shard's wait, whose work came `after_ns` from the activity before it, by what a look
++    /// does for it: `found` by one, or as the look it might have been. One that finds the work saves the sleep,
++    /// half of the most it may spend ([`Shard::look_window`]), and the wake the request would have waited for,
++    /// priced at no more than the sleep: a busy host stretches a wake past anything a look could save.
++    fn judge_wait(&mut self, after_ns: u64, found: bool) {
++        let lasts = self
++            .look_window()
++            .and_then(|window| self.core.looking.lasts_ns(window));
++        let Some(most) = lasts else {
++            return;
++        };
++        let sleep = most >> 1;
++        let saves = sleep.saturating_add(self.quantum_ns().min(sleep));
++        // Found by a look's last ask, the work may have come just past the most it had to spend.
++        let after_ns = if found {
++            after_ns.min(most.saturating_sub(1))
++        } else {
++            after_ns
++        };
++        self.core.looking.answered(saves, most, after_ns);
++    }
++
++    /// Judges a wait a tracking shard slept through after a client's activity, over at `now_ns`: its work came
++    /// the shard's own wake before that, a wake priced as [`Shard::judge_wait`] prices it.
++    fn judge_slept(&mut self, now_ns: u64) {
++        if self.core.wake.is_none() {
++            return;
++        }
++        let Some(activity) = self.desk.activity_ns.take() else {
++            return;
++        };
++        let lasts = self
++            .look_window()
++            .and_then(|window| self.core.looking.lasts_ns(window));
++        let wake = self.quantum_ns().min(lasts.unwrap_or(0) >> 1);
++        self.judge_wait(now_ns.saturating_sub(activity).saturating_sub(wake), false);
++    }
++
++    /// Looks until work arrives, `deadline_ns` falls due or the time is `over`. Each turn asks the inboxes and
++    /// the pollers, which cost no system call. The driver (a socket's readiness is work as much as a wake) is
++    /// asked at the start and then, by a tracking shard, as long after each ask as it took, so asking is at most
++    /// half of what a look does and its answer comes within two asks; by a shard with a configured quantum, once
++    /// a quantum. The preceding step's retrieval and the spin share their quantum, so idle entry does not ask
++    /// twice.
++    fn spin(&mut self, deadline_ns: Option<u64>, over: impl Fn(u64) -> bool) -> Spun {
+         self.core.attribution.wait_began();
+         if let Some(entry) = self.desk.entry {
+             entry.pulse.record_spinning(true);
+         }
+-        let found = self.spin_for_work(window_end, deadline_ns);
++        let spun = self.spin_for_work(deadline_ns, over);
+         if let Some(entry) = self.desk.entry {
+             entry.pulse.record_spinning(false);
+         }
+-        if found {
++        let ended = match spun {
++            Spun::Found => &self.desk.live.spin_hits,
++            Spun::Due => &self.desk.live.spin_deadlines,
++            Spun::Out => &self.desk.live.spin_misses,
++        };
++        count(ended, 1);
++        if spun == Spun::Due {
++            self.core.waited_for_ns = deadline_ns;
++        }
++        if spun != Spun::Out {
+             // harvest_io already recorded any retrieval; an inbox hit is not one.
+             self.wait_ended(false);
+         }
+-        found
++        spun
+     }
+ 
+-    /// The spin: true when work arrived or `deadline_ns` fell due before `spin_end`. Each turn asks the
+-    /// inboxes and the pollers, which cost no system call; the driver (a socket's readiness is work as much
+-    /// as a wake) is asked at the spin's start and then once a quantum, the calibrated wake's cost, so a
+-    /// readiness waits no longer than a wake would have while the spin makes no system call a turn. The
+-    /// preceding step's retrieval and the spin share their quantum, so idle entry does not ask twice.
+-    fn spin_for_work(&mut self, spin_end: u64, deadline_ns: Option<u64>) -> bool {
++    /// [`Shard::spin`]'s turns.
++    fn spin_for_work(&mut self, deadline_ns: Option<u64>, over: impl Fn(u64) -> bool) -> Spun {
+         // The idle step left the driver to what follows: the spin asks it at its start.
+         let mut next_harvest_ns = if self.core.harvest_owed {
+             0
+@@ -1162,35 +1259,29 @@ impl Shard {
+         // it finds a little early costs a step, which reads the clock afresh.
+         let carried = self.desk.carried.get();
+         loop {
+-            let now = self.carried_from(carried);
++            let mut now = self.carried_from(carried);
+             let harvest_due = now >= next_harvest_ns;
+             if self.has_inbound()
+                 || self.core.driver.has_pending()
+                 || self.wake_ready_pollers()
+                 || (harvest_due && self.harvest_io(now))
+             {
+-                count(&self.desk.live.spin_hits, 1);
+-                return true;
++                return Spun::Found;
+             }
+             // Re-read only after the driver was asked (a system call); otherwise this turn's reading stands.
+-            let now = if harvest_due {
+-                self.carried_from(carried)
+-            } else {
+-                now
+-            };
+-            if let Some(deadline) = deadline_ns
+-                && now >= deadline
+-            {
+-                count(&self.desk.live.spin_deadlines, 1);
+-                self.core.waited_for_ns = Some(deadline);
+-                return true;
++            if harvest_due {
++                let asked = std::mem::replace(&mut now, self.carried_from(carried));
++                let apart = match self.core.wake {
++                    Some(_) => now.saturating_sub(asked),
++                    None => self.quantum_ns(),
++                };
++                next_harvest_ns = now.saturating_add(apart);
+             }
+-            if now >= spin_end {
+-                count(&self.desk.live.spin_misses, 1);
+-                return false;
++            if deadline_ns.is_some_and(|deadline| now >= deadline) {
++                return Spun::Due;
+             }
+-            if harvest_due {
+-                next_harvest_ns = now.saturating_add(self.quantum_ns());
++            if over(now) {
++                return Spun::Out;
+             }
+             std::hint::spin_loop();
+         }
+@@ -1419,7 +1510,10 @@ impl Shard {
+             Some(entry) => self.park_announced(entry, deadline_ns),
+             None => (true, self.wait_in_driver(deadline_ns)),
+         };
+-        self.wait_ended(retrieved);
++        let now = self.wait_ended(retrieved);
++        if retrieved {
++            self.judge_slept(now);
++        }
+         if lost {
+             self.fail_all();
+             self.finish_hard_cancelled();
+@@ -1433,10 +1527,10 @@ impl Shard {
+         let learns = self.core.real_time && self.core.wake.is_some();
+         let mut switches_before_wait = None;
+         let mut lost = false;
+-        // The CPU clock is read (a system call) only by a learning shard, only around a wait it makes, and
+-        // the second time only after a first. A tuple of the two readings read it after every park, learning
+-        // or not: that doubled the cost of the loop item the runtime calibrates its poll batch by, which
+-        // halved every shard's batch (`benchmark-results/rtloop-async-fill-bisect-20261010`).
++        // The CPU clock is read (a system call) only by a learning shard, only around a wait it makes and
++        // measures, and the second time only after a first. A tuple of the two readings read it after every
++        // park, learning or not: that doubled the cost of the loop item the runtime calibrates its poll batch
++        // by, which halved every shard's batch (`benchmark-results/rtloop-async-fill-bisect-20261010`).
+         let mut cpu_before = None;
+         let pending = self.has_inbound();
+         let parked = entry.parking.park_unless_pending(
+@@ -1444,10 +1538,14 @@ impl Shard {
+             || {
+                 if learns {
+                     switches_before_wait = attribution::voluntary_switches_now();
+-                    cpu_before = attribution::thread_cpu_now();
+-                    count(&self.desk.live.park_cost_reads, 1);
++                    if self.core.park_cost.due() {
++                        cpu_before = attribution::thread_cpu_now();
++                        count(&self.desk.live.park_cost_reads, 1);
++                    }
+                 }
++                AWAKE.set(self.desk.id, false);
+                 lost = self.wait_in_driver(deadline_ns);
++                AWAKE.set(self.desk.id, true);
+             },
+         );
+         let Parked::Waited(woken) = parked else {
+@@ -1556,8 +1654,8 @@ impl Shard {
+ 
+     /// Folds one waited park's CPU on this thread into the cost of blocking, and the kicks its senders
+     /// measured since the last fold.
+-    fn note_park_cost(&mut self, entry: &Entry, park_cpu_ns: u64) {
+-        self.core.park_cost.record(park_cpu_ns);
++    fn note_park_cost(&mut self, entry: &Entry, park_cpu: u64) {
++        self.core.park_cost.record(park_cpu);
+         let (sum, kicks) = entry.parking.kick_cpu();
+         let (seen_sum, seen_kicks) = self.core.kicks_seen;
+         if let Some(cost) = kicks
+@@ -1568,11 +1666,12 @@ impl Shard {
+             self.core.kick_cost.record(cost);
+             self.core.kicks_seen = (sum, kicks);
+         }
+-        // What blocking costs, as the counters report it, moves only here.
+-        self.desk
+-            .live
+-            .park_cost_ns
+-            .set(self.blocking_cost_ns().unwrap_or(0));
++        // What blocking costs, as the shard's rings and the counters read it, moves only here.
++        let cost = self.blocking_cost().unwrap_or(0);
++        self.desk.blocking_cost.set(cost);
++        if !cfg!(windows) {
++            self.desk.live.park_cost_ns.set(cost);
++        }
+         self.desk
+             .live
+             .park_samples
+@@ -1592,9 +1691,9 @@ impl Shard {
+         }
+     }
+ 
+-    /// A wait ended: while a long poll has gone unattributed, a window opens now. Only an actual
+-    /// driver wait renews the retrieval age; a skipped park or inbox-only spin cannot postpone I/O.
+-    fn wait_ended(&mut self, retrieved: bool) {
++    /// A wait ended, at the time returned: while a long poll has gone unattributed, a window opens now. Only an
++    /// actual driver wait renews the retrieval age; a skipped park or inbox-only spin cannot postpone I/O.
++    fn wait_ended(&mut self, retrieved: bool) -> u64 {
+         let now = self.now_ns();
+         if retrieved {
+             self.core.last_driver_ns = now;
+@@ -1605,6 +1704,7 @@ impl Shard {
+             count(&self.desk.live.thread_accounts, 1);
+             self.core.attribution.wait_ended(|| read);
+         }
++        now
+     }
+ 
+     /// Attributes a poll's hold, from `poll_started_ns` (its start or its last go-on, docs/runtime.md §3.11)
+@@ -2368,3 +2468,208 @@ fn unlink_child(tasks: &mut crate::cells::Slab<TaskSlot>, parent: u32, child: u3
+         nx.prev_sibling = prev;
+     }
+ }
++
++#[cfg(test)]
++#[cfg_attr(
++    test,
++    allow(
++        clippy::unwrap_used,
++        clippy::expect_used,
++        clippy::panic,
++        clippy::arithmetic_side_effects,
++        clippy::disallowed_macros,
++        clippy::disallowed_methods
++    )
++)]
++mod tests {
++    use std::collections::VecDeque;
++    use std::sync::{Arc, Mutex};
++
++    use super::*;
++    use crate::interests::Readiness;
++    use crate::runtime::WakeTracking;
++
++    /// Shape: the handle the client's requests come on; the scripted driver opens nothing.
++    const HANDLE: i32 = 7;
++    /// Shape: how late a late client is, past what any look may spend: a park's CPU is microseconds.
++    const AGE_NS: u64 = 1_000_000_000_000;
++
++    /// When a client the shard just served sends its next request, by the script's clock.
++    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++    enum Client {
++        AtOnce,
++        Late,
++    }
++
++    /// What the shard did of its driver.
++    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++    enum Did {
++        /// Asked it without waiting, and found the next request there.
++        Found,
++        /// Asked it without waiting, in vain.
++        Asked,
++        /// Waited in it until the next request came.
++        Slept,
++    }
++
++    #[derive(Debug, Default)]
++    struct Script {
++        clients: VecDeque<Client>,
++        now_ns: u64,
++        armed: Option<u64>,
++        did: Vec<Did>,
++    }
++
++    /// A driver whose clock and readiness are the script's, lost once the script is over.
++    struct Scripted(Arc<Mutex<Script>>);
++
++    impl Driver for Scripted {
++        fn kind(&self) -> DriverKind {
++            DriverKind::Iocp
++        }
++        fn kick_handle(&self) -> Kick {
++            Kick::None
++        }
++        fn now_ns(&self) -> u64 {
++            self.0.lock().unwrap().now_ns
++        }
++        fn wait(
++            &mut self,
++            timeout_ns: Option<u64>,
++            out: &mut Vec<Completion>,
++        ) -> Result<(), RtError> {
++            let mut script = self.0.lock().unwrap();
++            let Some(tag) = script.armed else {
++                return Ok(());
++            };
++            let asks = timeout_ns == Some(0);
++            match script.clients.front() {
++                None => return Err(RtError::DriverLost),
++                Some(Client::AtOnce) => {}
++                Some(Client::Late) => {
++                    script.now_ns += AGE_NS;
++                    if asks {
++                        script.did.push(Did::Asked);
++                        return Ok(());
++                    }
++                }
++            }
++            if !asks {
++                // A sleep has a cost to learn, whatever the host's clock counts it in.
++                let spent = || attribution::thread_cpu_now().unwrap();
++                let from = spent();
++                while spent() - from < 1_000 {}
++            }
++            script.did.push(if asks { Did::Found } else { Did::Slept });
++            script.clients.pop_front();
++            script.armed = None;
++            out.push(Completion {
++                user_data: tag,
++                result: Readiness::READ.bits(),
++            });
++            Ok(())
++        }
++        fn submit_nop(&mut self, _user_data: u64) -> Result<(), RtError> {
++            Ok(())
++        }
++        fn arm(&mut self, _raw: i32, _want: Readiness, tag: u64) -> Result<(), RtError> {
++            self.0.lock().unwrap().armed = Some(tag);
++            Ok(())
++        }
++        fn has_pending(&self) -> bool {
++            false
++        }
++    }
++
++    /// What a tracking shard does of its driver serving `clients` one request after another.
++    fn serves(clients: &[Client]) -> (Vec<Did>, Counters) {
++        let config = RuntimeConfig {
++            shards: 1,
++            tasks_per_shard: 16,
++            timers_per_shard: 16,
++            interests_per_shard: 16,
++            ring_entries: 16,
++            step_budget_ns: 1_000,
++            timer_tick_ns: 100_000,
++            batch: 16,
++            pin: false,
++            cores: Vec::new(),
++            page_bytes: 4096,
++            spin_ns: 0,
++            wake_tracking: Some(WakeTracking {
++                prior_ns: 1_000,
++                shift: 4,
++                idle_ratio: 1,
++            }),
++            latency_objective_ns: None,
++        };
++        let script = Arc::new(Mutex::new(Script {
++            clients: clients.iter().copied().collect(),
++            ..Script::default()
++        }));
++        let driver = Scripted(script.clone());
++        let seed = ShardSeed::register(
++            &config,
++            Box::new(move |_kick| Ok(Box::new(driver) as Box<dyn Driver>)),
++            registry::RegisterKick::Kick(Kick::None),
++        )
++        .unwrap();
++        let holder = seed.holder;
++        let mut shard = Shard::build(seed).unwrap();
++        shard
++            .spawn_local(crate::shard::boxed(async {
++                while crate::readiness::readable(HANDLE).await.is_ok() {
++                    registry::with_current(ShardContext::note_activity);
++                }
++            }))
++            .unwrap();
++        shard.run();
++        let counters = shard.counters();
++        drop(shard);
++        registry::unregister(holder);
++        let did = std::mem::take(&mut script.lock().unwrap().did);
++        (did, counters)
++    }
++
++    /// Do: in a process of its own, where no other shard is awake, serve a client that answers at once four
++    /// times, then comes late four times, then answers at once again. Expect: the shard sleeps through the first
++    /// wait, whose cost it has yet to learn, and finds the next three by asking; it looks in vain before the
++    /// first two late requests and sleeps at once through the others; and having slept through one quick answer it
++    /// looks again.
++    #[test]
++    #[cfg_attr(miri, ignore)] // no thread CPU clock under Miri, so nothing to learn a sleep's cost from
++    fn a_shard_looks_before_it_sleeps_while_its_clients_answer_soon() {
++        /// Format: the variable that tells the child it is the run alone.
++        const ALONE: &str = "HYPER_RT_LOOK_ALONE";
++        if std::env::var_os(ALONE).is_none() {
++            let name =
++                "shard_loop::tests::a_shard_looks_before_it_sleeps_while_its_clients_answer_soon";
++            let run = std::process::Command::new(std::env::current_exe().unwrap())
++                .args(["--exact", name, "--test-threads=1", "--nocapture"])
++                .env(ALONE, "1")
++                .output()
++                .unwrap();
++            let told = String::from_utf8_lossy(&run.stdout);
++            assert!(
++                run.status.success() && told.contains("1 passed"),
++                "{told}{}",
++                String::from_utf8_lossy(&run.stderr)
++            );
++            return;
++        }
++        let soon = [Client::AtOnce; 4];
++        let (did, counters) = serves(&[&soon[..], &[Client::Late; 4], &soon[..2]].concat());
++        assert_eq!(
++            did,
++            [
++                [Did::Slept, Did::Found, Did::Found, Did::Found],
++                [Did::Asked, Did::Slept, Did::Asked, Did::Slept],
++                [Did::Slept, Did::Slept, Did::Slept, Did::Found],
++            ]
++            .concat(),
++            "{counters:?}"
++        );
++        // The four found, and the last look, which the end of the script ends.
++        assert_eq!((counters.spin_hits, counters.spin_misses), (5, 2));
++    }
++}
+diff --git a/crates/hyper-rt/src/shm/ring.rs b/crates/hyper-rt/src/shm/ring.rs
+index 754443408304bb4629e5d0a521b7aa851c1c3bb3..4403c13283916082d73b9d6f799c38bd12e7c843 100644
+--- a/crates/hyper-rt/src/shm/ring.rs
++++ b/crates/hyper-rt/src/shm/ring.rs
+@@ -21,7 +21,7 @@ use super::os::{
+ use crate::attribution::thread_cpu_now;
+ use crate::local::PeerIdentity;
+ use crate::machine::clock::shard_clock_ns;
+-use crate::park_cost::ParkCost;
++use crate::park_cost::{Looking, ParkCost, Spending};
+ use crate::sync::cell::{CellRef, claim};
+ 
+ /// A side's announcement that it is about to sleep on one ring's cursor, withdrawn when dropped, however
+@@ -347,11 +347,8 @@ impl ShmListener {
+ /// which the peer pays and this side prices by its own; both are measured where they happen. A look lasts as
+ /// long at most, so a look and then a sleep spend at most twice the CPU of the better of the two, whenever the
+ /// peer answers, and a side that goes by its last waits does better (Karlin, Li, Manasse, Owicki, "Empirical
+-/// studies of competitive spinning for a shared-memory multiprocessor", SOSP 1991; [`crate::park_cost`], the
+-/// rule of the shard's own idle spin). So a wait a look would have answered earns what it saves of a sleep, one
+-/// it would not have costs the sleep's worth spent looking, and a side looks while it has a sleep's worth to
+-/// spend. It keeps two at most, so one wait unlike the others never changes its mind and two in a row do, as a
+-/// two-bit branch predictor's counter does (Smith, "A study of branch prediction strategies", ISCA 1981).
++/// studies of competitive spinning for a shared-memory multiprocessor", SOSP 1991): it looks while looking pays
++/// ([`Looking`], the rule of a shard's own looks too).
+ ///
+ /// What a look finds depends on the peer being awake, and a peer asleep answers later by its own wake. Judged
+ /// by that, two sides once asleep would each find the other too slow to look for, for good. So a wait slept
+@@ -361,13 +358,11 @@ impl ShmListener {
+ struct Costs {
+     sleep: ParkCost,
+     bell: ParkCost,
+-    /// What looking first has earned: up to two sleeps' worth, which a side starts with.
+-    earned_ns: u64,
++    /// Whether looking first has paid.
++    looking: Looking,
+     /// When this side's last sleep ended, by the host's clock ([`shard_clock_ns`]).
+     awake_ns: u64,
+-    /// Whether this side sleeps at once, having less than a sleep's worth.
+-    sleeps: bool,
+-    /// What it last told its peer of that.
++    /// Whether it last told its peer that it sleeps at once.
+     told: bool,
+ }
+ 
+@@ -376,16 +371,18 @@ impl Default for Costs {
+         Self {
+             sleep: ParkCost::new(),
+             bell: ParkCost::new(),
+-            earned_ns: u64::MAX,
++            looking: Looking::new(),
+             awake_ns: 0,
+-            sleeps: false,
+             told: false,
+         }
+     }
+ }
+ 
+-/// Runs `call` and adds the CPU it cost this thread to `cost`.
++/// Runs `call` and, where one is due, adds the CPU it cost this thread to `cost`.
+ fn charged<T>(cost: &mut ParkCost, call: impl FnOnce() -> T) -> T {
++    if !cost.due() {
++        return call();
++    }
+     let before = thread_cpu_now();
+     let done = call();
+     if let (Some(before), Some(after)) = (before, thread_cpu_now()) {
+@@ -399,9 +396,9 @@ fn charged<T>(cost: &mut ParkCost, call: impl FnOnce() -> T) -> T {
+ struct Wait {
+     /// When it began, by the host's clock.
+     began_ns: u64,
+-    /// What sleeping through it costs, the doorbell included; `None` before the first sleep, and where the OS
+-    /// keeps no fine per-thread clock (Windows): such a wait is slept through at once.
+-    sleep_ns: Option<u64>,
++    /// What sleeping through it costs, the doorbell included; `None` before the first sleep, such a wait being
++    /// slept through at once.
++    sleep: Option<u64>,
+ }
+ 
+ /// What a side says of the last time it rang its peer ([`super::layout::SaidOffsets`]).
+@@ -412,34 +409,25 @@ struct Rang {
+ }
+ 
+ impl Costs {
+-    /// What a sleep costs, the doorbell that ends it included, where its own share is `own_ns`.
+-    fn with_bell(&self, own_ns: u64) -> u64 {
+-        own_ns.saturating_add(self.bell.mean_ns().unwrap_or(0))
+-    }
+-
+-    /// Adds what a look does for a wait answered `after_ns` from its start, where a sleep costs `sleep_ns`, and
+-    /// settles whether to look from here on: at the price the wait was judged by, which each sleep moves.
+-    fn answered(&mut self, sleep_ns: u64, after_ns: u64) {
+-        let most = sleep_ns.saturating_mul(2);
+-        let held = self.earned_ns.min(most);
+-        self.earned_ns = if after_ns < sleep_ns {
+-            held.saturating_add(sleep_ns.saturating_sub(after_ns))
+-                .min(most)
+-        } else {
+-            held.saturating_sub(sleep_ns)
+-        };
+-        self.sleeps = self.earned_ns < sleep_ns;
++    /// What a sleep costs, the doorbell that ends it included, where its own share is `own`.
++    fn with_bell(&self, own: u64) -> u64 {
++        own.saturating_add(self.bell.mean_ns().unwrap_or(0))
++    }
++
++    /// A wait answered `after` its start, where a look saves a sleep and lasts as long as one costs.
++    fn answered(&mut self, sleep: u64, after: u64) {
++        self.looking.answered(sleep, sleep, after);
+     }
+ 
+     /// A sleep through `wait` ended. A peer that `rang` since it began had this side's last move in hand from
+     /// when it was awake: an answer it took that long over, awake, is what a look would have waited for.
+     fn woke(&mut self, wait: Wait, rang: Rang) {
+         self.awake_ns = shard_clock_ns();
+-        if let Some(sleep) = wait.sleep_ns
++        if let Some(lasts) = wait.sleep.and_then(|sleep| self.looking.lasts_ns(sleep))
+             && rang.at_ns >= wait.began_ns
+         {
+             let in_hand = wait.began_ns.max(rang.awake_ns);
+-            self.answered(sleep, rang.at_ns.saturating_sub(in_hand));
++            self.answered(lasts, rang.at_ns.saturating_sub(in_hand));
+         }
+     }
+ }
+@@ -564,13 +552,14 @@ impl RingState {
+     /// Whether to look at the ring before a sleep: while looking has earned one ([`Costs`]), of which the peer
+     /// is told when it changes, and not for a peer that says it sleeps at once.
+     fn looks(&self, mapping: &Mapping, costs: &mut Costs) -> bool {
+-        if costs.told != costs.sleeps {
+-            costs.told = costs.sleeps;
++        let sleeps = !costs.looking.pays();
++        if costs.told != sleeps {
++            costs.told = sleeps;
+             if let Some(own) = mapping.atomic_u32(self.side.own_says().sleeps) {
+-                own.store(u32::from(costs.sleeps), Ordering::Relaxed);
++                own.store(u32::from(sleeps), Ordering::Relaxed);
+             }
+         }
+-        !costs.sleeps
++        !sleeps
+             && mapping
+                 .atomic_u32(self.side.peer_says().sleeps)
+                 .is_none_or(|peer| peer.load(Ordering::Relaxed) == 0)
+@@ -584,21 +573,24 @@ impl RingState {
+         moved: impl Fn() -> bool,
+     ) -> Option<Wait> {
+         let began_ns = shard_clock_ns();
+-        let sleep_ns = costs.sleep.mean_ns().map(|own| costs.with_bell(own));
+-        if let Some(window) = sleep_ns
++        let sleep = costs.sleep.mean_ns().map(|own| costs.with_bell(own));
++        if let Some(window) = sleep
+             && self.looks(mapping, costs)
++            && let Some(spending) = Spending::since(began_ns)
+         {
+-            let mut looked = 0;
++            let (mut now, mut looked) = (began_ns, 0);
+             while looked < window {
+                 if moved() {
+                     costs.answered(window, looked);
+                     return None;
+                 }
+                 std::hint::spin_loop();
+-                looked = shard_clock_ns().saturating_sub(began_ns);
++                now = shard_clock_ns();
++                looked = spending.by(now);
+             }
++            costs.looking.ran_out(now.saturating_sub(began_ns));
+         }
+-        Some(Wait { began_ns, sleep_ns })
++        Some(Wait { began_ns, sleep })
+     }
+ 
+     /// The same look from a task, its sleep the shard's park, whose cost the shard measures. Whatever else
+@@ -613,16 +605,19 @@ impl RingState {
+     ) -> Option<Wait> {
+         let turn = || {
+             crate::registry::with_current(|ctx| {
+-                let park = Some(ctx.live.park_cost_ns.get()).filter(|cost| *cost > 0);
++                let park = Some(ctx.blocking_cost.get()).filter(|cost| *cost > 0);
+                 (ctx.wanted(), ctx.now_ns(), park)
+             })
+         };
+-        let mut looked = 0;
+-        let mut sleep_ns = None;
++        let mut lasted_ns = 0;
++        let mut sleep = None;
+         if let Some((mut wanted, began, Some(own))) = turn() {
+             let window = costs.with_bell(own);
+-            sleep_ns = Some(window);
+-            if self.looks(mapping, costs) {
++            sleep = Some(window);
++            if self.looks(mapping, costs)
++                && let Some(spending) = Spending::since(began)
++            {
++                let mut looked = 0;
+                 while looked < window {
+                     if wanted {
+                         crate::futures::yield_now().await;
+@@ -635,13 +630,16 @@ impl RingState {
+                     let Some((again, now, _)) = turn() else {
+                         break;
+                     };
+-                    (wanted, looked) = (again, now.saturating_sub(began));
++                    wanted = again;
++                    looked = spending.by(now);
++                    lasted_ns = now.saturating_sub(began);
+                 }
++                costs.looking.ran_out(lasted_ns);
+             }
+         }
+         Some(Wait {
+-            began_ns: shard_clock_ns().saturating_sub(looked),
+-            sleep_ns,
++            began_ns: shard_clock_ns().saturating_sub(lasted_ns),
++            sleep,
+         })
+     }
+ 
+diff --git a/crates/hyper-rt/src/tcp/mod.rs b/crates/hyper-rt/src/tcp/mod.rs
+index cadb10e09a6e83adbf1c0f6b6110d3ba29b0caf6..c63b452ba6d3dd0cd2460949e657d2442fde6d65 100644
+--- a/crates/hyper-rt/src/tcp/mod.rs
++++ b/crates/hyper-rt/src/tcp/mod.rs
+@@ -503,13 +503,17 @@ impl TcpStream {
+         }
+     }
+ 
+-    /// Notes what a read that took `n` of the `room` bytes offered left behind. One that came back short
++    /// Notes a read that took `n` of the `room` bytes offered: a client's activity
++    /// ([`crate::shard::ShardContext::note_activity`]) where it took any, and what it left behind. One that came back short
+     /// emptied the stream (epoll(7), Q9: "if you call read(2) by asking to read a certain amount of data and
+     /// read(2) returns a lower number of bytes, you can be sure of having exhausted the read I/O space"), so
+     /// what comes next, the end included, is an edge, as after `EAGAIN`. A peer that marks its stream, with
+     /// TCP urgent data or descriptors passed on a local socket, ends a read at the mark: these reads carry
+     /// neither, and what follows the mark in the same edge is told with the next.
+     fn note_read(&self, n: usize, room: usize) {
++        if n > 0 {
++            let _ = crate::registry::with_current(crate::shard::ShardContext::note_activity);
++        }
+         if n > 0 && n < room {
+             self.stream.note_eagain(Readiness::READ);
+         } else {
+diff --git a/crates/hyper-rt/tests/look_before_sleep.rs b/crates/hyper-rt/tests/look_before_sleep.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..da2da599d80b0e19978f456386d8676292c8d064
+--- /dev/null
++++ b/crates/hyper-rt/tests/look_before_sleep.rs
+@@ -0,0 +1,114 @@
++//! A stream's read marks a client's activity (`ShardContext::note_activity`), so a tracking shard that served one
++//! looks for its next request before it sleeps, and a shard whose clients have gone quiet sleeps and stays asleep
++//! (docs/runtime.md §3.4). Until 2026-12-10 nothing marked a socket's reads, so a shard that served sockets slept
++//! before every request.
++
++// Test harness code: a panic here is a failed test (CLAUDE.md §1).
++#![allow(
++    clippy::unwrap_used,
++    clippy::expect_used,
++    clippy::panic,
++    clippy::indexing_slicing,
++    clippy::arithmetic_side_effects,
++    clippy::disallowed_macros,
++    clippy::disallowed_methods,
++    clippy::missing_panics_doc
++)]
++
++use std::io::{Read as _, Write as _};
++use std::sync::mpsc::channel;
++use std::time::Duration;
++
++use hyper_rt::registry;
++use hyper_rt::runtime::{Runtime, RuntimeConfig, WakeTracking};
++use hyper_rt::shard_loop::Counters;
++use hyper_rt::tcp::{Ipv4Addr, SocketAddr, TcpListener};
++
++/// Shape: requests served one at a time.
++const ROUNDS: u8 = 64;
++/// Shape: a stretch in which the client sends nothing: thousands of looks' worth, so one that did not end, or
++/// began again by itself, shows in it.
++const QUIET: Duration = Duration::from_millis(200);
++/// Shape: how long the shard gets to answer a question about its counters.
++const ANSWER: Duration = Duration::from_secs(30);
++
++fn config() -> RuntimeConfig {
++    RuntimeConfig {
++        shards: 1,
++        tasks_per_shard: 16,
++        timers_per_shard: 16,
++        interests_per_shard: 16,
++        ring_entries: 16,
++        step_budget_ns: 1_000_000,
++        timer_tick_ns: 100_000,
++        batch: 16,
++        pin: false,
++        cores: Vec::new(),
++        page_bytes: 4096,
++        spin_ns: 0,
++        wake_tracking: Some(WakeTracking {
++            prior_ns: 10_000,
++            shift: 4,
++            idle_ratio: 1,
++        }),
++        latency_objective_ns: None,
++    }
++}
++
++/// The shard's counters, asked of it by a task, which is no client's activity.
++fn counters_of(rt: &Runtime) -> Counters {
++    let (tx, rx) = channel();
++    rt.spawn_on(rt.shard_ids()[0], async move {
++        tx.send(registry::with_current(|ctx| ctx.counters()).unwrap())
++            .unwrap();
++    })
++    .unwrap();
++    rx.recv_timeout(ANSWER).unwrap()
++}
++
++/// The looks a shard has ended: each in a find, a timer's deadline or its time running out.
++fn looks(counters: &Counters) -> u64 {
++    counters.spin_hits + counters.spin_misses + counters.spin_deadlines
++}
++
++/// Do: serve a client one request at a time over a stream, then leave it connected and quiet. Expect: the shard
++/// looked before it slept, having read; and through the quiet stretch it neither looked nor asked its driver
++/// anything, waiting in it no more often than the test's own two questions woke it.
++#[test]
++fn a_shard_looks_after_a_streams_read_and_sleeps_through_the_quiet_that_follows() {
++    let rt = Runtime::start(&config()).unwrap();
++    let (told, address) = channel();
++    rt.spawn_on(rt.shard_ids()[0], async move {
++        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 1).unwrap();
++        told.send(listener.local_addr().unwrap()).unwrap();
++        let stream = listener.accept().await.unwrap();
++        let mut byte = [0u8; 1];
++        while stream.read(&mut byte).await.unwrap() == 1 {
++            stream.write_all(&byte).await.unwrap();
++        }
++    })
++    .unwrap();
++    let mut client = std::net::TcpStream::connect(address.recv().unwrap()).unwrap();
++    client.set_nodelay(true).unwrap();
++    for round in 0..ROUNDS {
++        client.write_all(&[round]).unwrap();
++        let mut back = [0u8; 1];
++        client.read_exact(&mut back).unwrap();
++        assert_eq!(back, [round]);
++    }
++    let served = counters_of(&rt);
++    assert!(looks(&served) > 0, "it slept before every one: {served:?}");
++    // Its last look is over by the time it slept once more, which the second question finds.
++    let quiet = counters_of(&rt);
++    let (_hold, silence) = channel::<()>();
++    let _ = silence.recv_timeout(QUIET);
++    let later = counters_of(&rt);
++    assert_eq!(
++        (looks(&later), later.harvests),
++        (looks(&quiet), quiet.harvests),
++        "a quiet client was looked for: {later:?}"
++    );
++    assert!(later.waits <= quiet.waits + 2, "{quiet:?} then {later:?}");
++    drop(client);
++    rt.shutdown().unwrap();
++}
+diff --git a/crates/hyper-rt/tests/park_cost_reads.rs b/crates/hyper-rt/tests/park_cost_reads.rs
+index bb1c9d34588269ca666143e08b5c54cd9eeef7f2..27fbc83325fff112ca64d042d29787f9fcc182dc 100644
+--- a/crates/hyper-rt/tests/park_cost_reads.rs
++++ b/crates/hyper-rt/tests/park_cost_reads.rs
+@@ -1,6 +1,6 @@
+ //! The thread's CPU clock (a system call) is read to learn what a park costs only by a shard that learns it,
+-//! and only around a wait the shard makes: two readings a measured park, none for a shard that does not
+-//! learn (`Counters::park_cost_reads`; mantle `docs/design/event-loop.md` D2). A reading after every park,
++//! and only around a wait the shard makes: two readings a measured park, every one measured until the cost's
++//! spread is known and one in each sample window after, none for a shard that does not learn (`Counters::park_cost_reads`; mantle `docs/design/event-loop.md` D2). A reading after every park,
+ //! learning or not, doubled the cost of the loop item the runtime calibrates its poll batch by, and halved
+ //! every shard's batch (`benchmark-results/rtloop-async-fill-bisect-20261010`).
+ 
+@@ -37,11 +37,11 @@ fn config(learns: bool) -> RuntimeConfig {
+     }
+ }
+ 
+-/// Runs the sleeps on a shard configured by `learns` and hands back its counters.
+-fn parks(learns: bool) -> hyper_rt::shard_loop::Counters {
++/// Runs `sleeps` sleeps on a shard configured by `learns` and hands back its counters.
++fn parks(learns: bool, sleeps: u64) -> hyper_rt::shard_loop::Counters {
+     let mut rt = LocalRuntime::new(&config(learns)).unwrap();
+-    rt.block_on(async {
+-        for _ in 0..SLEEPS {
++    rt.block_on(async move {
++        for _ in 0..sleeps {
+             sleep(SLEEP_NS).await.unwrap();
+         }
+     })
+@@ -51,24 +51,38 @@ fn parks(learns: bool) -> hyper_rt::shard_loop::Counters {
+ 
+ #[test]
+ fn a_shard_that_does_not_learn_reads_no_cpu_clock_when_it_parks() {
+-    let counters = parks(false);
++    let counters = parks(false, SLEEPS);
+     assert!(counters.waits >= SLEEPS, "{counters:?}");
+     assert_eq!(counters.park_cost_reads, 0, "{counters:?}");
+ }
+ 
+ #[test]
+ fn a_learning_shard_reads_its_cpu_clock_twice_a_measured_park() {
+-    let counters = parks(true);
++    let counters = parks(true, SLEEPS);
+     assert!(counters.waits >= SLEEPS, "{counters:?}");
+-    if cfg!(any(target_os = "linux", target_os = "macos")) {
+-        assert!(counters.park_samples > 0, "{counters:?}");
+-        assert_eq!(
+-            counters.park_cost_reads,
+-            2 * counters.park_samples,
+-            "{counters:?}"
+-        );
+-    } else {
+-        // No fine per-thread clock (Windows): one reading a wait, which answers nothing, and no sample.
+-        assert_eq!(counters.park_samples, 0, "{counters:?}");
+-    }
++    assert!(counters.park_samples > 0, "{counters:?}");
++    assert_eq!(
++        counters.park_cost_reads,
++        2 * counters.park_samples,
++        "{counters:?}"
++    );
++}
++
++/// Do: park a learning shard ten times as often as its warm-up measures. Expect: the warm-up's parks measured,
++/// then at most one in as many more: a window is never shorter than the warm-up.
++#[test]
++fn a_shard_that_has_learned_measures_one_park_a_window() {
++    let warm = u64::try_from(hyper_rt::machine::bench::MIN_SAMPLES).unwrap();
++    let counters = parks(true, 10 * warm);
++    assert!(counters.waits >= 10 * warm, "{counters:?}");
++    let past = (counters.waits - warm).div_ceil(warm);
++    assert!(
++        (warm..=warm + past).contains(&counters.park_samples),
++        "{counters:?}"
++    );
++    assert_eq!(
++        counters.park_cost_reads,
++        2 * counters.park_samples,
++        "{counters:?}"
++    );
+ }
+diff --git a/crates/hyper-rt/tests/spin_by_park_cost.rs b/crates/hyper-rt/tests/spin_by_park_cost.rs
+index 25348c68dfd56ea913dac2e40d6ad62a5fdb3dcd..e222154b6e3eae57779661be3337095b37c7de44 100644
+--- a/crates/hyper-rt/tests/spin_by_park_cost.rs
++++ b/crates/hyper-rt/tests/spin_by_park_cost.rs
+@@ -88,14 +88,10 @@ fn a_tracking_shard_parks_for_a_timer_its_wake_estimate_would_have_spun_to() {
+         counters.waits >= ROUNDS,
+         "the shard parked for fewer than its {ROUNDS} timers: {counters:?}"
+     );
+-    // Where the OS keeps a fine per-thread CPU clock, every park was charged to what blocking costs; where it
+-    // keeps none (Windows) nothing is learned and the shard parks at once.
+-    if cfg!(any(target_os = "linux", target_os = "macos")) {
+-        assert!(
+-            counters.park_samples >= ROUNDS && counters.park_cost_ns > 0,
+-            "the parks were not measured: {counters:?}"
+-        );
+-    } else {
+-        assert_eq!(counters.park_samples, 0, "{counters:?}");
+-    }
++    // Every park was charged to what blocking costs, which the counter tells where it is time (on Windows it is
++    // learned in cycles).
++    assert!(
++        counters.park_samples >= ROUNDS && (counters.park_cost_ns > 0) != cfg!(windows),
++        "the parks were not measured: {counters:?}"
++    );
+ }

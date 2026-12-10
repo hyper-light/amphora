@@ -88,14 +88,10 @@ fn a_tracking_shard_parks_for_a_timer_its_wake_estimate_would_have_spun_to() {
         counters.waits >= ROUNDS,
         "the shard parked for fewer than its {ROUNDS} timers: {counters:?}"
     );
-    // Where the OS keeps a fine per-thread CPU clock, every park was charged to what blocking costs; where it
-    // keeps none (Windows) nothing is learned and the shard parks at once.
-    if cfg!(any(target_os = "linux", target_os = "macos")) {
-        assert!(
-            counters.park_samples >= ROUNDS && counters.park_cost_ns > 0,
-            "the parks were not measured: {counters:?}"
-        );
-    } else {
-        assert_eq!(counters.park_samples, 0, "{counters:?}");
-    }
+    // Every park was charged to what blocking costs, which the counter tells where it is time (on Windows it is
+    // learned in cycles).
+    assert!(
+        counters.park_samples >= ROUNDS && (counters.park_cost_ns > 0) != cfg!(windows),
+        "the parks were not measured: {counters:?}"
+    );
 }

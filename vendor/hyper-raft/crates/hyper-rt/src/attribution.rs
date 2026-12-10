@@ -128,18 +128,31 @@ pub(crate) fn thread_account() -> Option<ThreadAccount> {
     None
 }
 
-/// The calling thread's CPU time now, nanoseconds, where the OS keeps a fine per-thread clock (Linux and
-/// macOS): what a park and a kick are charged in (the shard's online cost of blocking, `crate::park_cost`).
-/// One read is a system call or a Mach trap, 107 ns on Apple silicon under load (`clockcost`,
+/// What the calling thread has spent of the CPU, where the OS keeps it finely: what a park, a kick and a look
+/// are charged in (`crate::park_cost`), compared with one another and never with the clock. Nanoseconds on
+/// Linux and macOS. One read is a system call or a Mach trap, 107 ns on Apple silicon under load (`clockcost`,
 /// `benchmark-results/hyper-rt-vs-tokio-20261010/os-parkcost`).
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 pub(crate) fn thread_cpu_now() -> Option<u64> {
     thread_cpu_ns()
 }
 
-/// No fine per-thread clock here: Windows charges thread times a scheduler tick (about 15.6 ms) at a time,
-/// and its cycle count is documented as not convertible to time (Microsoft Learn, "QueryThreadCycleTime").
-#[cfg(any(miri, not(any(target_os = "linux", target_os = "macos"))))]
+/// Windows: the thread's cycles, which it counts exactly where it charges thread times a scheduler tick (about
+/// 15.6 ms) at a time, and which are documented as not convertible to time (Microsoft Learn,
+/// "QueryThreadCycleTime").
+#[cfg(all(windows, not(miri)))]
+pub(crate) fn thread_cpu_now() -> Option<u64> {
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+    let mut cycles = 0u64;
+    // SAFETY: the pseudo handle names the calling thread with every right and is never closed; `cycles` is this
+    // frame's own value, written by the call, and the status is checked before it is read.
+    let read = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+    (read != 0).then_some(cycles)
+}
+
+/// No fine per-thread clock here.
+#[cfg(any(miri, not(any(target_os = "linux", target_os = "macos", windows))))]
 pub(crate) fn thread_cpu_now() -> Option<u64> {
     None
 }

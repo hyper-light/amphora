@@ -503,13 +503,17 @@ impl TcpStream {
         }
     }
 
-    /// Notes what a read that took `n` of the `room` bytes offered left behind. One that came back short
+    /// Notes a read that took `n` of the `room` bytes offered: a client's activity
+    /// ([`crate::shard::ShardContext::note_activity`]) where it took any, and what it left behind. One that came back short
     /// emptied the stream (epoll(7), Q9: "if you call read(2) by asking to read a certain amount of data and
     /// read(2) returns a lower number of bytes, you can be sure of having exhausted the read I/O space"), so
     /// what comes next, the end included, is an edge, as after `EAGAIN`. A peer that marks its stream, with
     /// TCP urgent data or descriptors passed on a local socket, ends a read at the mark: these reads carry
     /// neither, and what follows the mark in the same edge is told with the next.
     fn note_read(&self, n: usize, room: usize) {
+        if n > 0 {
+            let _ = crate::registry::with_current(crate::shard::ShardContext::note_activity);
+        }
         if n > 0 && n < room {
             self.stream.note_eagain(Readiness::READ);
         } else {
