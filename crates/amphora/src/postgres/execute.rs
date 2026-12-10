@@ -96,6 +96,512 @@ enum OwnedExtendedMessage {
     Close(OwnedObject),
 }
 
+impl OwnedExtendedMessage {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Parse {
+                statement,
+                sql,
+                types,
+            } => statement
+                .len()
+                .saturating_add(sql.len())
+                .saturating_add(std::mem::size_of_val(types.as_slice())),
+            Self::Bind {
+                portal,
+                statement,
+                raw_values,
+            } => portal
+                .len()
+                .saturating_add(statement.len())
+                .saturating_add(raw_values.len()),
+            Self::Describe(OwnedObject::Statement(name) | OwnedObject::Portal(name))
+            | Self::Close(OwnedObject::Statement(name) | OwnedObject::Portal(name)) => name.len(),
+            Self::Execute { portal, .. } => portal.len(),
+        }
+    }
+}
+
+fn is_reserved_amphora_name(name: &str) -> bool {
+    const RESERVED: &str = "__amphora_";
+    name.get(..RESERVED.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(RESERVED))
+}
+
+fn reserved_name_error(name: &str) -> PgError {
+    PgError::error(
+        SqlState::new("42939"),
+        format!(
+            "unacceptable relation name \"{name}\": \"__amphora_*\" names are reserved for product metadata"
+        ),
+    )
+}
+
+/// Rejects any user PostgreSQL DDL/DML/COPY statement referencing reserved `__amphora_*` object
+/// names at the PG boundary with SQLSTATE `42939` (`reserved_name`, matching `crates/amphora/src/sql.rs`
+/// and PostgreSQL 19 `vendor/postgres/src/backend/utils/errcodes.txt:350`). Iterative traversal
+/// (`CLAUDE.md §11`).
+pub(super) fn refuse_reserved_amphora_names(tree: &Tree, root: NodeId) -> Result<(), PgError> {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let Ok(node) = tree.get(id) else {
+            continue;
+        };
+        match node {
+            Node::RangeVar { relname, alias, .. } => {
+                if is_reserved_amphora_name(relname) {
+                    return Err(reserved_name_error(relname));
+                }
+                if let Some(a) = alias {
+                    stack.push(*a);
+                }
+            }
+            Node::IndexStmt(n) => {
+                if let Some(idx) = &n.idxname
+                    && is_reserved_amphora_name(idx)
+                {
+                    return Err(reserved_name_error(idx));
+                }
+                if let Some(rel) = n.relation {
+                    stack.push(rel);
+                }
+                stack.extend(&n.index_params);
+                stack.extend(&n.index_including_params);
+                stack.extend(&n.options);
+                if let Some(w) = n.where_clause {
+                    stack.push(w);
+                }
+            }
+            Node::DropStmt { objects, .. } => {
+                let mut drop_stack: Vec<NodeId> = objects.clone();
+                while let Some(obj_id) = drop_stack.pop() {
+                    let Ok(obj) = tree.get(obj_id) else {
+                        continue;
+                    };
+                    match obj {
+                        Node::String(s) => {
+                            if is_reserved_amphora_name(s) {
+                                return Err(reserved_name_error(s));
+                            }
+                        }
+                        Node::List(items) => {
+                            for item in items.iter().flatten() {
+                                drop_stack.push(*item);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Node::RawStmt { stmt, .. } => {
+                if let Some(s) = stmt {
+                    stack.push(*s);
+                }
+            }
+            Node::CreateStmt(n) => {
+                if let Some(rel) = n.relation {
+                    stack.push(rel);
+                }
+                stack.extend(&n.table_elts);
+                stack.extend(&n.inh_relations);
+                if let Some(b) = n.partbound {
+                    stack.push(b);
+                }
+                if let Some(s) = n.partspec {
+                    stack.push(s);
+                }
+                if let Some(t) = n.of_typename {
+                    stack.push(t);
+                }
+                stack.extend(&n.constraints);
+                stack.extend(&n.nnconstraints);
+                stack.extend(&n.options);
+            }
+            Node::ColumnDef(n) => {
+                if let Some(t) = n.type_name {
+                    stack.push(t);
+                }
+                if let Some(d) = n.raw_default {
+                    stack.push(d);
+                }
+                if let Some(d) = n.cooked_default {
+                    stack.push(d);
+                }
+                if let Some(s) = n.identity_sequence {
+                    stack.push(s);
+                }
+                if let Some(c) = n.coll_clause {
+                    stack.push(c);
+                }
+                stack.extend(&n.constraints);
+                stack.extend(&n.fdwoptions);
+            }
+            Node::Constraint(n) => {
+                if let Some(idx) = &n.indexname
+                    && is_reserved_amphora_name(idx)
+                {
+                    return Err(reserved_name_error(idx));
+                }
+                if let Some(pk) = n.pktable {
+                    stack.push(pk);
+                }
+                if let Some(e) = n.raw_expr {
+                    stack.push(e);
+                }
+                if let Some(w) = n.where_clause {
+                    stack.push(w);
+                }
+                stack.extend(&n.keys);
+                stack.extend(&n.including);
+                stack.extend(&n.exclusions);
+                stack.extend(&n.options);
+                stack.extend(&n.fk_attrs);
+                stack.extend(&n.pk_attrs);
+                stack.extend(&n.fk_del_set_cols);
+                stack.extend(&n.old_conpfeqop);
+            }
+            Node::AlterTableStmt { relation, cmds, .. } => {
+                if let Some(rel) = relation {
+                    stack.push(*rel);
+                }
+                stack.extend(cmds);
+            }
+            Node::AlterTableCmd {
+                name,
+                newowner,
+                def,
+                ..
+            } => {
+                if let Some(n) = name
+                    && is_reserved_amphora_name(n)
+                {
+                    return Err(reserved_name_error(n));
+                }
+                if let Some(o) = newowner {
+                    stack.push(*o);
+                }
+                if let Some(d) = def {
+                    stack.push(*d);
+                }
+            }
+            Node::TruncateStmt { relations, .. } => stack.extend(relations),
+            Node::VacuumStmt { options, rels, .. } => {
+                stack.extend(options);
+                stack.extend(rels);
+            }
+            Node::VacuumRelation {
+                relation, va_cols, ..
+            } => {
+                if let Some(rel) = relation {
+                    stack.push(*rel);
+                }
+                stack.extend(va_cols);
+            }
+            Node::CopyStmt {
+                relation,
+                query,
+                attlist,
+                options,
+                where_clause,
+                ..
+            } => {
+                if let Some(rel) = relation {
+                    stack.push(*rel);
+                }
+                if let Some(q) = query {
+                    stack.push(*q);
+                }
+                stack.extend(attlist);
+                stack.extend(options);
+                if let Some(w) = where_clause {
+                    stack.push(*w);
+                }
+            }
+            Node::InsertStmt {
+                relation,
+                cols,
+                select_stmt,
+                on_conflict_clause,
+                returning_clause,
+                with_clause,
+                ..
+            } => {
+                if let Some(rel) = relation {
+                    stack.push(*rel);
+                }
+                stack.extend(cols);
+                if let Some(s) = select_stmt {
+                    stack.push(*s);
+                }
+                if let Some(c) = on_conflict_clause {
+                    stack.push(*c);
+                }
+                if let Some(r) = returning_clause {
+                    stack.push(*r);
+                }
+                if let Some(w) = with_clause {
+                    stack.push(*w);
+                }
+            }
+            Node::UpdateStmt {
+                relation,
+                target_list,
+                where_clause,
+                from_clause,
+                returning_clause,
+                with_clause,
+            } => {
+                if let Some(rel) = relation {
+                    stack.push(*rel);
+                }
+                stack.extend(target_list);
+                if let Some(w) = where_clause {
+                    stack.push(*w);
+                }
+                stack.extend(from_clause);
+                if let Some(r) = returning_clause {
+                    stack.push(*r);
+                }
+                if let Some(w) = with_clause {
+                    stack.push(*w);
+                }
+            }
+            Node::DeleteStmt {
+                relation,
+                using_clause,
+                where_clause,
+                returning_clause,
+                with_clause,
+            } => {
+                if let Some(rel) = relation {
+                    stack.push(*rel);
+                }
+                stack.extend(using_clause);
+                if let Some(w) = where_clause {
+                    stack.push(*w);
+                }
+                if let Some(r) = returning_clause {
+                    stack.push(*r);
+                }
+                if let Some(w) = with_clause {
+                    stack.push(*w);
+                }
+            }
+            Node::SelectStmt(s) => {
+                stack.extend(&s.distinct_clause);
+                if let Some(i) = s.into_clause {
+                    stack.push(i);
+                }
+                stack.extend(&s.target_list);
+                stack.extend(&s.from_clause);
+                if let Some(w) = s.where_clause {
+                    stack.push(w);
+                }
+                stack.extend(&s.group_clause);
+                if let Some(h) = s.having_clause {
+                    stack.push(h);
+                }
+                stack.extend(&s.window_clause);
+                stack.extend(&s.values_lists);
+                stack.extend(&s.sort_clause);
+                if let Some(o) = s.limit_offset {
+                    stack.push(o);
+                }
+                if let Some(c) = s.limit_count {
+                    stack.push(c);
+                }
+                stack.extend(&s.locking_clause);
+                if let Some(w) = s.with_clause {
+                    stack.push(w);
+                }
+                if let Some(l) = s.larg {
+                    stack.push(l);
+                }
+                if let Some(r) = s.rarg {
+                    stack.push(r);
+                }
+            }
+            Node::WithClause { ctes, .. } => stack.extend(ctes),
+            Node::CommonTableExpr { ctequery, .. } => {
+                if let Some(q) = ctequery {
+                    stack.push(*q);
+                }
+            }
+            Node::JoinExpr {
+                larg, rarg, quals, ..
+            } => {
+                if let Some(l) = larg {
+                    stack.push(*l);
+                }
+                if let Some(r) = rarg {
+                    stack.push(*r);
+                }
+                if let Some(q) = quals {
+                    stack.push(*q);
+                }
+            }
+            Node::RangeSubselect { subquery, .. } => {
+                if let Some(q) = subquery {
+                    stack.push(*q);
+                }
+            }
+            Node::RangeFunction { functions, .. } => stack.extend(functions),
+            Node::SubLink {
+                testexpr,
+                subselect,
+                ..
+            } => {
+                if let Some(t) = testexpr {
+                    stack.push(*t);
+                }
+                if let Some(s) = subselect {
+                    stack.push(*s);
+                }
+            }
+            Node::ResTarget {
+                indirection, val, ..
+            } => {
+                stack.extend(indirection);
+                if let Some(v) = val {
+                    stack.push(*v);
+                }
+            }
+            Node::AExprOp { lexpr, rexpr, .. } | Node::AExpr { lexpr, rexpr, .. } => {
+                if let Some(l) = lexpr {
+                    stack.push(*l);
+                }
+                if let Some(r) = rexpr {
+                    stack.push(*r);
+                }
+            }
+            Node::BoolExpr { args, .. }
+            | Node::CoalesceExpr { args, .. }
+            | Node::MinMaxExpr { args, .. }
+            | Node::RowExpr { args, .. } => stack.extend(args),
+            Node::AArrayExpr { elements, .. } => stack.extend(elements),
+            Node::CaseExpr {
+                arg,
+                args,
+                defresult,
+                ..
+            } => {
+                if let Some(a) = arg {
+                    stack.push(*a);
+                }
+                stack.extend(args);
+                if let Some(d) = defresult {
+                    stack.push(*d);
+                }
+            }
+            Node::CaseWhen { expr, result, .. } => {
+                if let Some(e) = expr {
+                    stack.push(*e);
+                }
+                if let Some(r) = result {
+                    stack.push(*r);
+                }
+            }
+            Node::BooleanTest { arg, .. }
+            | Node::NullTest { arg, .. }
+            | Node::TypeCast { arg, .. } => {
+                if let Some(a) = arg {
+                    stack.push(*a);
+                }
+            }
+            Node::FuncCall(f) => {
+                stack.extend(&f.args);
+                stack.extend(&f.agg_order);
+                if let Some(fl) = f.agg_filter {
+                    stack.push(fl);
+                }
+                if let Some(o) = f.over {
+                    stack.push(o);
+                }
+            }
+            Node::WindowDef {
+                partition_clause,
+                order_clause,
+                start_offset,
+                end_offset,
+                ..
+            } => {
+                stack.extend(partition_clause);
+                stack.extend(order_clause);
+                if let Some(s) = start_offset {
+                    stack.push(*s);
+                }
+                if let Some(e) = end_offset {
+                    stack.push(*e);
+                }
+            }
+            Node::SortBy { node, .. } => {
+                if let Some(n) = node {
+                    stack.push(*n);
+                }
+            }
+            Node::ReturningClause { exprs, .. } => stack.extend(exprs),
+            Node::OnConflictClause {
+                infer,
+                target_list,
+                where_clause,
+                ..
+            } => {
+                if let Some(i) = infer {
+                    stack.push(*i);
+                }
+                stack.extend(target_list);
+                if let Some(w) = where_clause {
+                    stack.push(*w);
+                }
+            }
+            Node::InferClause {
+                index_elems,
+                where_clause,
+                ..
+            } => {
+                stack.extend(index_elems);
+                if let Some(w) = where_clause {
+                    stack.push(*w);
+                }
+            }
+            Node::IndexElem { expr, .. } | Node::PartitionElem { expr, .. } => {
+                if let Some(e) = expr {
+                    stack.push(*e);
+                }
+            }
+            Node::PartitionSpec { part_params, .. } => stack.extend(part_params),
+            Node::List(items) => {
+                for item in items.iter().flatten() {
+                    stack.push(*item);
+                }
+            }
+            Node::DefElem { arg, .. } => {
+                if let Some(a) = arg {
+                    stack.push(*a);
+                }
+            }
+            Node::LockingClause { locked_rels, .. } => stack.extend(locked_rels),
+            Node::String(_)
+            | Node::TransactionStmt { .. }
+            | Node::ReturningOption { .. }
+            | Node::CurrentOfExpr { .. }
+            | Node::AStar
+            | Node::ColumnRef { .. }
+            | Node::AConst { .. }
+            | Node::NullConst { .. }
+            | Node::ParamRef { .. }
+            | Node::SqlValueFunction { .. }
+            | Node::Alias { .. }
+            | Node::Integer(_)
+            | Node::Float(_)
+            | Node::TypeName { .. }
+            | Node::VariableSetStmt { .. }
+            | Node::VariableShowStmt { .. } => {}
+        }
+    }
+    Ok(())
+}
+
 fn refusal_to_pg_error(refusal: amphora_api::Refusal) -> PgError {
     use amphora_api::Refusal;
     match refusal {
@@ -120,8 +626,11 @@ fn refusal_to_pg_error(refusal: amphora_api::Refusal) -> PgError {
         }
         Refusal::Unavailable(why) => PgError::error(SqlState::new("57P03"), why),
         Refusal::Fenced(why) => PgError::error(SqlState::new("57P01"), why),
+        // PostgreSQL 19 `ERRCODE_TRANSACTION_RESOLUTION_UNKNOWN` (`errcodes.txt:110`): never
+        // report `40000` (`transaction_rollback`) when a Raft commit's quorum outcome is unknown,
+        // because class-40 retry logic would double-apply a committed transaction.
         Refusal::UnknownOutcome => PgError::error(
-            SqlState::new("40000"),
+            SqlState::new("08007"),
             "replicated transaction outcome unknown across leadership change",
         ),
         Refusal::Compacted { .. } | Refusal::Ahead { .. } => {
@@ -1402,7 +1911,10 @@ enum AfterCommit {
     },
     /// Implicit block commit at the end of a Simple Query, carrying any deferred `CommandComplete`
     /// frame (such as final-command `COPY N`) emitted only on commit success.
-    QueryEnd { deferred: Vec<u8> },
+    QueryEnd {
+        deferred: Vec<u8>,
+        _held: Option<LeasedCharge>,
+    },
     /// Explicit `COMMIT` (or utility) inside an Extended Query `Execute`.
     Execute {
         tag: String,
@@ -1418,9 +1930,15 @@ enum AfterCommit {
         row_portal: Option<(String, Option<LeasedCharge>)>,
     },
     /// Simple Query waiting for Raft `ReadIndex` before execution.
-    ReplicatedSimpleQuery { sql: String },
+    ReplicatedSimpleQuery {
+        sql: String,
+        _held: Option<LeasedCharge>,
+    },
     /// Extended Query message waiting for Raft `ReadIndex` before execution.
-    ReplicatedExtended(Box<OwnedExtendedMessage>),
+    ReplicatedExtended {
+        msg: Box<OwnedExtendedMessage>,
+        _held: Option<LeasedCharge>,
+    },
     /// Explicit `ROLLBACK` waiting for aborted-DDL `spent_pg_next_oid` Raft quorum durability.
     ReplicatedRollback {
         query: Option<Query>,
@@ -1570,6 +2088,48 @@ struct CoalesceSessionCache {
     extended: Option<CachedExtendedCoalesce>,
 }
 
+/// Outcome of finishing a replicated PG speculative capture prior to Raft proposal.
+enum SpeculativeFinish {
+    ReadOnly,
+    Prepared {
+        prepared: ReplicatedPrepared,
+        spent_oid: u32,
+    },
+    Failed {
+        error: PgError,
+        spent_oid: Option<u32>,
+    },
+}
+
+/// Budget-charged deferred wire buffer held until Raft quorum commits in implicit replicated
+/// cycles. `held` is declared LAST so bytes free before refunding `Memory::Budget` on drop.
+#[derive(Default)]
+struct ReplicatedDeferredOut {
+    bytes: Vec<u8>,
+    charged: usize,
+    held: Vec<LeasedCharge>,
+}
+
+impl ReplicatedDeferredOut {
+    fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.bytes.shrink_to_fit();
+        self.held.clear();
+        self.charged = 0;
+    }
+
+    fn take(&mut self) -> Vec<u8> {
+        let taken = std::mem::take(&mut self.bytes);
+        self.held.clear();
+        self.charged = 0;
+        taken
+    }
+}
+
 /// A session's statements run on `conn`, in the search path of `role`, under `time_zone`. `clock` gives
 /// the statement's start, in microseconds from 2000-01-01 UTC.
 pub struct Executor {
@@ -1677,8 +2237,8 @@ pub struct Executor {
     /// Last observed `Storage::storage_gen()` for snapshot-install invalidation.
     replicated_storage_gen: u64,
     /// Deferred wire output (`CommandComplete` / `RETURNING` rows / `COPY N`) held until Raft
-    /// quorum commit settles in implicit single-query / extended cycles.
-    replicated_deferred_out: Vec<u8>,
+    /// quorum commit settles in implicit single-query / extended cycles, charged to `MemoryBudget`.
+    replicated_deferred_out: ReplicatedDeferredOut,
 }
 
 /// A Query's statements, the next one to run at `at`.
@@ -1861,7 +2421,7 @@ impl Executor {
             replicated_rp: None,
             replicated_catalog_epoch: 0,
             replicated_storage_gen: 0,
-            replicated_deferred_out: Vec::new(),
+            replicated_deferred_out: ReplicatedDeferredOut::default(),
         }
         .at_level(Level::ReadCommitted)
     }
@@ -2195,6 +2755,23 @@ impl Executor {
             .unwrap_or_else(Instant::now)
     }
 
+    /// Appends `data` to `replicated_deferred_out`, charging its bytes to `Use::Sessions` and
+    /// refusing with `53200 out of memory` if the budget cannot hold it (`CLAUDE.md §2`).
+    fn append_replicated_deferred(&mut self, data: &[u8]) -> Result<(), PgError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let mut len = self.replicated_deferred_out.bytes.len();
+        let mut charged = self.replicated_deferred_out.charged;
+        let mut held = std::mem::take(&mut self.replicated_deferred_out.held);
+        let res = self.reserve_session_bytes(&mut held, &mut len, &mut charged, data.len());
+        self.replicated_deferred_out.held = held;
+        self.replicated_deferred_out.charged = charged;
+        res?;
+        self.replicated_deferred_out.bytes.extend_from_slice(data);
+        Ok(())
+    }
+
     /// Synchronizes connection schema, `PgCatalog` answers, prepared `WireTemplate`/`BridgedAst`
     /// caches, and idle portals whenever replicated DDL, snapshot `install()`, or leader failover
     /// advances `catalog_epoch` or `storage_gen`. No-op in standalone mode.
@@ -2210,15 +2787,23 @@ impl Executor {
         if epoch == self.replicated_catalog_epoch && gen_id == self.replicated_storage_gen {
             return;
         }
-        self.replicated_catalog_epoch = epoch;
-        self.replicated_storage_gen = gen_id;
         if let Some(conn) = &self.conn {
             // `maybe_reparse_schema` runs `Switch::refresh_if_needed()`, adopts or reparses any
             // new snapshot generation cleanly, and synchronizes `schema_gen_stale` without
-            // tripping `CheckSchemaCookie -> SchemaUpdated`.
-            let _ = conn.maybe_reparse_schema();
+            // tripping `CheckSchemaCookie -> SchemaUpdated`. Only advance the observed epoch/gen
+            // AFTER reparsing succeeds so a transient error retries on the next call.
+            if let Err(error) = conn.maybe_reparse_schema() {
+                tracing::warn!(
+                    target: "amphora.postgres.execute",
+                    event = "replicated_catalog_reparse_failed",
+                    %error
+                );
+                return;
+            }
             conn.maybe_update_schema();
         }
+        self.replicated_catalog_epoch = epoch;
+        self.replicated_storage_gen = gen_id;
         self.catalog.invalidate();
         if let Some(unnamed) = &self.unnamed {
             unnamed.invalidate_cached();
@@ -2314,47 +2899,80 @@ impl Executor {
     }
 
     /// Validates commit verdict and extracts a proposable [`ReplicatedPrepared`] `.v2` delta plus
-    /// any spent `pg_next_oid` from the active speculative capture. Returns `Ok(None)` if the
-    /// transaction performed zero mutations (pure read-only or 0-op write).
-    fn finish_replicated_speculative(
-        &mut self,
-    ) -> Result<Option<(ReplicatedPrepared, u32)>, PgError> {
+    /// any spent `pg_next_oid` from the active speculative capture. Returns
+    /// [`SpeculativeFinish::ReadOnly`] if the transaction performed zero mutations (pure read-only
+    /// or 0-op write). On failure, aborts the speculative capture and returns
+    /// [`SpeculativeFinish::Failed`] with any spent `pg_next_oid` so aborted DDL OIDs are always
+    /// replicated to Raft quorum before replying.
+    fn finish_replicated_speculative(&mut self) -> SpeculativeFinish {
         let Some(spec) = self.replicated_spec.take() else {
-            return Ok(None);
+            return SpeculativeFinish::ReadOnly;
         };
-        let conn = Arc::clone(self.conn()?);
+        let conn = match self.conn() {
+            Ok(conn) => Arc::clone(conn),
+            Err(error) => {
+                return SpeculativeFinish::Failed {
+                    error,
+                    spent_oid: None,
+                };
+            }
+        };
+        let committed_oid = self
+            .storage
+            .as_ref()
+            .map_or(0, |s| s.header_metadata().pg_next_oid);
+        let compute_spent = |spent: u32| -> Option<u32> {
+            if spent > spec.initial_pg_next_oid && spent > committed_oid {
+                Some(spent)
+            } else {
+                None
+            }
+        };
         // Capture speculative schema BEFORE `finish_speculative()` restores `speculative_base_schema`
         // so any newly created index / WITHOUT ROWID tree receives its `Op::Ordered`.
         let speculative_schema = conn.current_schema();
         let mut resolved = match conn.finish_speculative() {
             Ok(resolved) => resolved,
             Err(err) => {
-                let _ = conn.abort_speculative();
-                return Err(engine(err));
+                let spent = match conn.abort_speculative() {
+                    Ok(spent) => spent,
+                    Err(abort_err) => {
+                        tracing::warn!(
+                            target: "amphora.postgres.execute",
+                            event = "abort_speculative_failed",
+                            error = %abort_err
+                        );
+                        conn.dialect().current_next_oid()
+                    }
+                };
+                return SpeculativeFinish::Failed {
+                    error: engine(err),
+                    spent_oid: compute_spent(spent),
+                };
             }
         };
-        crate::db::Db::append_missing_made_tree_orders(&speculative_schema, &mut resolved.ops)
-            .map_err(|e| {
-                internal(&format!(
+        if let Err(e) =
+            crate::db::Db::append_missing_made_tree_orders(&speculative_schema, &mut resolved.ops)
+        {
+            let dialect_oid = conn.dialect().current_next_oid();
+            return SpeculativeFinish::Failed {
+                error: internal(&format!(
                     "failed encoding tree order for replicated PG DDL: {e}"
-                ))
-            })?;
-        let committed_oid = self
-            .storage
-            .as_ref()
-            .map_or(0, |s| s.header_metadata().pg_next_oid);
+                )),
+                spent_oid: compute_spent(dialect_oid),
+            };
+        }
         let dialect_oid = conn.dialect().current_next_oid();
-        let spent_oid = if dialect_oid > spec.initial_pg_next_oid && dialect_oid > committed_oid {
-            dialect_oid
-        } else {
-            0
-        };
+        let spent_oid = compute_spent(dialect_oid).unwrap_or(0);
         if resolved.ops.is_empty() && spent_oid == 0 {
-            return Ok(None);
+            return SpeculativeFinish::ReadOnly;
         }
         let prepared =
             ReplicatedPrepared::from_resolved_pg(spec.base, spec.orig_schema_cookie, resolved);
-        Ok(Some((prepared, spent_oid)))
+        SpeculativeFinish::Prepared {
+            prepared,
+            spent_oid,
+        }
     }
 
     /// Aborts any active speculative capture and returns `Some(spent_pg_next_oid)` iff this
@@ -2450,9 +3068,18 @@ impl Executor {
     }
 
     /// `GetTransactionSnapshot` (src/backend/utils/time/snapmgr.c): the statement's, under READ COMMITTED.
+    /// In replicated mode under `REPEATABLE READ` / `SERIALIZABLE`, pins `ActiveTx::Speculative`
+    /// on the transaction's first statement so every subsequent read/write shares one exact snapshot
+    /// and populates `SpeculativeReadSet` for Raft OCC / SSI validation.
     pub(super) fn take_snapshot(&mut self) -> Result<(), PgError> {
         self.queried = true;
         if self.replica.is_some() {
+            if self.block != Block::None
+                && matches!(self.level, Level::RepeatableRead | Level::Serializable)
+                && self.replicated_spec.is_none()
+            {
+                self.ensure_replicated_speculative()?;
+            }
             return Ok(());
         }
         self.conn()?.renew_snapshot().map_err(engine)
@@ -2506,6 +3133,7 @@ impl Executor {
         if self.block == Block::Failed {
             return Err(aborted().into());
         }
+        refuse_reserved_amphora_names(tree, id)?;
         let top = tree
             .get(*stmt)
             .map_err(|_| internal("a parse tree node is missing"))?;
@@ -3864,7 +4492,7 @@ impl Executor {
         let defer_implicit =
             self.replica.is_some() && !matches!(self.block, Block::Explicit | Block::Failed);
         let mut staged = if defer_implicit {
-            std::mem::take(&mut self.replicated_deferred_out)
+            self.replicated_deferred_out.take()
         } else {
             Vec::new()
         };
@@ -3874,9 +4502,9 @@ impl Executor {
             Ok(()) => {
                 if defer_implicit {
                     out.extend_from_slice(&staged);
-                    if self.block == Block::None {
-                        self.replicated_rp = None;
-                    }
+                }
+                if self.replicated_spec.is_none() {
+                    self.replicated_rp = None;
                 }
                 self.release_idle_lease();
                 Ok(Flow::Done)
@@ -3903,8 +4531,9 @@ impl Executor {
                 Ok(Flow::CopyIn)
             }
             Err(Stop::Commit { tag, keyed_index }) => {
-                if defer_implicit {
-                    self.replicated_deferred_out = staged;
+                if defer_implicit && let Err(error) = self.append_replicated_deferred(&staged) {
+                    drop(staged);
+                    return self.refuse_or_replicate_oid(&error, Flow::Done, out);
                 }
                 self.committing = Some(Box::new(Committing {
                     state: CommitState::Queued,
@@ -3917,9 +4546,19 @@ impl Executor {
                 Ok(Flow::Committing)
             }
             Err(Stop::CommitEnd) => {
+                let held = match self.lease_charge(staged.len()) {
+                    Ok(held) => held,
+                    Err(error) => {
+                        drop(staged);
+                        return self.refuse_or_replicate_oid(&error, Flow::Done, out);
+                    }
+                };
                 self.committing = Some(Box::new(Committing {
                     state: CommitState::Queued,
-                    then: AfterCommit::QueryEnd { deferred: staged },
+                    then: AfterCommit::QueryEnd {
+                        deferred: staged,
+                        _held: held,
+                    },
                 }));
                 Ok(Flow::Committing)
             }
@@ -4059,7 +4698,10 @@ impl Executor {
         }
         if let Some(rep) = self.replica.clone() {
             match self.finish_replicated_speculative() {
-                Ok(Some((prepared, spent_oid))) => {
+                SpeculativeFinish::Prepared {
+                    prepared,
+                    spent_oid,
+                } => {
                     match rep.handle.propose_pg_prepared_async(
                         prepared,
                         spent_oid,
@@ -4074,19 +4716,21 @@ impl Executor {
                             return Ok(Flow::Committing);
                         }
                         Err(refusal) => {
-                            return self.fail_commit(
+                            let oid = if spent_oid > 0 { Some(spent_oid) } else { None };
+                            return self.fail_commit_with_oid(
                                 committing.then,
                                 refusal_to_pg_error(refusal),
+                                oid,
                                 out,
                             );
                         }
                     }
                 }
-                Ok(None) => {
+                SpeculativeFinish::ReadOnly => {
                     return self.succeed_commit(committing.then, out);
                 }
-                Err(error) => {
-                    return self.fail_commit(committing.then, error, out);
+                SpeculativeFinish::Failed { error, spent_oid } => {
+                    return self.fail_commit_with_oid(committing.then, error, spent_oid, out);
                 }
             }
         }
@@ -4119,34 +4763,23 @@ impl Executor {
         error: PgError,
         out: &mut Vec<u8>,
     ) -> Result<Flow, PgError> {
+        self.fail_commit_with_oid(then, error, None, out)
+    }
+
+    fn fail_commit_with_oid(
+        &mut self,
+        then: AfterCommit,
+        error: PgError,
+        extra_spent_oid: Option<u32>,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
         self.replicated_deferred_out.clear();
         match then {
-            AfterCommit::QueryStatement { keyed_index, .. } => {
-                self.end();
-                let error = map_utility_error(error, keyed_index.as_deref());
-                self.refused(&error, out)?;
-                Ok(Flow::Done)
+            AfterCommit::ReplicatedSimpleQuery { .. } => {
+                return self.refuse_or_replicate_oid(&error, Flow::Done, out);
             }
-            AfterCommit::QueryEnd { .. } => {
-                self.end();
-                self.refused(&error, out)?;
-                Ok(Flow::Done)
-            }
-            AfterCommit::Execute { keyed_index, .. } => {
-                self.end();
-                let error = map_utility_error(error, keyed_index.as_deref());
-                self.refused(&error, out)?;
-                Ok(Flow::Refused)
-            }
-            AfterCommit::Sync => {
-                self.end();
-                wire::error_response(out, &error)?;
-                Ok(Flow::Done)
-            }
-            AfterCommit::CoalesceQuery { .. } => {
-                self.end();
-                self.refused(&error, out)?;
-                Ok(Flow::Done)
+            AfterCommit::ReplicatedExtended { .. } => {
+                return self.refuse_or_replicate_oid(&error, Flow::Refused, out);
             }
             AfterCommit::CoalesceSync { batch, row_portal } => {
                 drop(row_portal);
@@ -4154,32 +4787,72 @@ impl Executor {
                 self.end();
                 wire::message(out, b'2', |_| {})?;
                 wire::error_response(out, &error)?;
-                Ok(Flow::Done)
-            }
-            AfterCommit::ReplicatedSimpleQuery { .. } => {
-                self.end();
-                wire::error_response(out, &error)?;
-                Ok(Flow::Done)
-            }
-            AfterCommit::ReplicatedExtended(_) => {
-                self.end();
-                wire::error_response(out, &error)?;
-                Ok(Flow::Refused)
+                return Ok(Flow::Done);
             }
             AfterCommit::ReplicatedRollback { from_execute, .. } => {
                 self.end();
                 wire::error_response(out, &error)?;
-                Ok(if from_execute {
+                return Ok(if from_execute {
                     Flow::Refused
                 } else {
                     Flow::Done
-                })
+                });
             }
             AfterCommit::ReplicatedRefused { flow_on_done, .. } => {
                 wire::error_response(out, &error)?;
-                Ok(flow_on_done)
+                return Ok(flow_on_done);
+            }
+            _ => {}
+        }
+        let (mapped_error, flow_on_done) = match then {
+            AfterCommit::QueryStatement { keyed_index, .. } => {
+                (map_utility_error(error, keyed_index.as_deref()), Flow::Done)
+            }
+            AfterCommit::QueryEnd { .. }
+            | AfterCommit::Sync
+            | AfterCommit::CoalesceQuery { .. } => (error, Flow::Done),
+            AfterCommit::Execute { keyed_index, .. } => (
+                map_utility_error(error, keyed_index.as_deref()),
+                Flow::Refused,
+            ),
+            AfterCommit::CoalesceSync { .. }
+            | AfterCommit::ReplicatedSimpleQuery { .. }
+            | AfterCommit::ReplicatedExtended { .. }
+            | AfterCommit::ReplicatedRollback { .. }
+            | AfterCommit::ReplicatedRefused { .. } => (error, Flow::Done),
+        };
+        let end_oid = self.end_returning_oid();
+        let spent_oid = match (extra_spent_oid, end_oid) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        if let (Some(spent), Some(rep)) = (spent_oid, self.replica.clone()) {
+            match rep
+                .handle
+                .advance_pg_next_oid_async(spent, self.replicated_deadline())
+            {
+                Ok(waiter) => {
+                    self.committing = Some(Box::new(Committing {
+                        state: CommitState::RaftOidFloor {
+                            waiter,
+                            settled: None,
+                        },
+                        then: AfterCommit::ReplicatedRefused {
+                            error: mapped_error,
+                            flow_on_done,
+                        },
+                    }));
+                    return Ok(Flow::Committing);
+                }
+                Err(refusal) => {
+                    let mapped = refusal_to_pg_error(refusal);
+                    wire::error_response(out, &mapped)?;
+                    return Ok(flow_on_done);
+                }
             }
         }
+        wire::error_response(out, &mapped_error)?;
+        Ok(flow_on_done)
     }
 
     /// Fallback completion used only if a commit was queued without a `Committer`.
@@ -4198,7 +4871,7 @@ impl Executor {
     /// Applies the successful commit's state transitions and resumes any trailing Query statements.
     fn succeed_commit(&mut self, then: AfterCommit, out: &mut Vec<u8>) -> Result<Flow, PgError> {
         self.sync_replicated_catalog();
-        let staged = std::mem::take(&mut self.replicated_deferred_out);
+        let staged = self.replicated_deferred_out.take();
         match then {
             AfterCommit::QueryStatement { mut query, tag, .. } => {
                 self.settings.commit();
@@ -4208,11 +4881,13 @@ impl Executor {
                 query.at = query.at.saturating_add(1);
                 self.run_query(query, None, out)
             }
-            AfterCommit::QueryEnd { deferred } => {
+            AfterCommit::QueryEnd { deferred, _held } => {
                 self.settings.commit();
                 self.end();
                 out.extend_from_slice(&staged);
                 out.extend_from_slice(&deferred);
+                drop(deferred);
+                drop(_held);
                 Ok(Flow::Done)
             }
             AfterCommit::Sync => {
@@ -4244,12 +4919,15 @@ impl Executor {
                 complete(out, "INSERT 0 1")?;
                 Ok(Flow::Done)
             }
-            AfterCommit::ReplicatedSimpleQuery { sql } => {
+            AfterCommit::ReplicatedSimpleQuery { sql, _held } => {
                 let flow = self.run_simple_query_body(&sql, out)?;
+                drop(sql);
+                drop(_held);
                 self.launch_commit(flow, out)
             }
-            AfterCommit::ReplicatedExtended(msg) => {
+            AfterCommit::ReplicatedExtended { msg, _held } => {
                 let flow = self.dispatch_owned_extended(*msg, out)?;
+                drop(_held);
                 self.launch_commit(flow, out)
             }
             AfterCommit::ReplicatedRollback {
@@ -4792,10 +5470,7 @@ impl Executor {
                     Err(query) => self.run_query(query, None, out)?,
                 }
             }
-            Err(refused) => {
-                self.refused(&unparsed(refused), out)?;
-                Flow::Done
-            }
+            Err(refused) => self.refuse_or_replicate_oid(&unparsed(refused), Flow::Done, out)?,
         };
         Ok(flow)
     }
@@ -5199,7 +5874,8 @@ impl Executor {
                 return self.launch_commit(Flow::Committing, out);
             }
             if !self.replicated_deferred_out.is_empty() {
-                out.extend_from_slice(&std::mem::take(&mut self.replicated_deferred_out));
+                let deferred = self.replicated_deferred_out.take();
+                out.extend_from_slice(&deferred);
             }
             if let Err(error) = self.commit_block() {
                 wire::error_response(out, &error)?;
@@ -5207,10 +5883,15 @@ impl Executor {
         } else if self.block != Block::Explicit {
             self.replicated_rp = None;
             self.release_idle_lease();
-        } else if self.shrink_empty_scratch()
-            && let Some(lease) = &self.lease
-        {
-            lease.release();
+        } else {
+            if self.replicated_spec.is_none() {
+                self.replicated_rp = None;
+            }
+            if self.shrink_empty_scratch()
+                && let Some(lease) = &self.lease
+            {
+                lease.release();
+            }
         }
         Ok(Flow::Done)
     }
@@ -5220,7 +5901,7 @@ impl Executor {
         msg: OwnedExtendedMessage,
         out: &mut Vec<u8>,
     ) -> Result<Flow, PgError> {
-        match msg {
+        let res = match msg {
             OwnedExtendedMessage::Parse {
                 statement,
                 sql,
@@ -5258,7 +5939,13 @@ impl Executor {
             OwnedExtendedMessage::Close(object) => {
                 self.extended_immediate(Message::Close(object.as_ref()), out)
             }
+        };
+        // Never leak a statement's ReadIndex point across subsequent extended messages
+        // (e.g. `Parse+Flush` -> `Bind+Execute` or consecutive `READ COMMITTED` statements).
+        if self.replicated_spec.is_none() {
+            self.replicated_rp = None;
         }
+        res
     }
 
     fn extended_immediate(
@@ -5648,18 +6335,29 @@ impl Executor {
                     out.extend_from_slice(&staged);
                     self.executed(portal, ran, out)?
                 }
-                // `BEGIN`/`COMMIT`/`ROLLBACK` or read-only `SELECT` without active speculative
-                // writes: emit immediately; implicit DML/DDL stays deferred until `Sync` commits.
-                Ok(()) if self.replicated_spec.is_none() => {
+                // `BEGIN` (which transitioned `self.block` to `Block::Explicit`), `COMMIT`/`ROLLBACK`,
+                // or read-only `SELECT` without active speculative writes: flush any previously
+                // buffered implicit output plus `staged` immediately.
+                Ok(()) if self.replicated_spec.is_none() || self.block == Block::Explicit => {
+                    if !self.replicated_deferred_out.is_empty() {
+                        let deferred = self.replicated_deferred_out.take();
+                        out.extend_from_slice(&deferred);
+                    }
                     out.extend_from_slice(&staged);
                     self.executed(portal, ran, out)?
                 }
                 Ok(()) => {
-                    self.replicated_deferred_out.extend_from_slice(&staged);
+                    if let Err(error) = self.append_replicated_deferred(&staged) {
+                        drop(staged);
+                        return self.refuse_or_replicate_oid(&error, Flow::Refused, out);
+                    }
                     self.executed(portal, ran, out)?
                 }
                 Err(Stop::Commit { .. }) => {
-                    self.replicated_deferred_out.extend_from_slice(&staged);
+                    if let Err(error) = self.append_replicated_deferred(&staged) {
+                        drop(staged);
+                        return self.refuse_or_replicate_oid(&error, Flow::Refused, out);
+                    }
                     self.executed(portal, ran, out)?
                 }
                 Err(_) => {
@@ -5833,7 +6531,11 @@ impl Statements for Executor {
         }
         if let Some(rep) = self.replica.clone() {
             self.sync_replicated_catalog();
-            if self.block == Block::None {
+            if self.block != Block::Failed && self.replicated_spec.is_none() {
+                let held = match self.lease_charge(sql.len()) {
+                    Ok(held) => held,
+                    Err(error) => return self.refuse_or_replicate_oid(&error, Flow::Done, out),
+                };
                 match rep.handle.read_index_async(self.replicated_deadline()) {
                     Ok(waiter) => {
                         self.committing = Some(Box::new(Committing {
@@ -5843,13 +6545,15 @@ impl Statements for Executor {
                             },
                             then: AfterCommit::ReplicatedSimpleQuery {
                                 sql: sql.to_owned(),
+                                _held: held,
                             },
                         }));
                         return Ok(Flow::Committing);
                     }
                     Err(refusal) => {
-                        wire::error_response(out, &refusal_to_pg_error(refusal))?;
-                        return Ok(Flow::Done);
+                        drop(held);
+                        let mapped = refusal_to_pg_error(refusal);
+                        return self.refuse_or_replicate_oid(&mapped, Flow::Done, out);
                     }
                 }
             }
@@ -5883,7 +6587,11 @@ impl Statements for Executor {
         }
         if let Some(rep) = self.replica.clone() {
             self.sync_replicated_catalog();
-            if self.block == Block::None && self.replicated_rp.is_none() {
+            if self.block != Block::Failed
+                && self.replicated_spec.is_none()
+                && !matches!(message, Message::Close(_))
+                && self.replicated_rp.is_none()
+            {
                 let owned = match message {
                     Message::Parse {
                         statement,
@@ -5920,6 +6628,13 @@ impl Statements for Executor {
                         OwnedExtendedMessage::Close(OwnedObject::Portal(name.to_owned()))
                     }
                 };
+                let held = match self.lease_charge(owned.heap_bytes()) {
+                    Ok(held) => held,
+                    Err(error) => {
+                        drop(owned);
+                        return self.refuse_or_replicate_oid(&error, Flow::Refused, out);
+                    }
+                };
                 match rep.handle.read_index_async(self.replicated_deadline()) {
                     Ok(waiter) => {
                         self.committing = Some(Box::new(Committing {
@@ -5927,13 +6642,18 @@ impl Statements for Executor {
                                 waiter,
                                 settled: None,
                             },
-                            then: AfterCommit::ReplicatedExtended(Box::new(owned)),
+                            then: AfterCommit::ReplicatedExtended {
+                                msg: Box::new(owned),
+                                _held: held,
+                            },
                         }));
                         return Ok(Flow::Committing);
                     }
                     Err(refusal) => {
-                        wire::error_response(out, &refusal_to_pg_error(refusal))?;
-                        return Ok(Flow::Refused);
+                        drop(owned);
+                        drop(held);
+                        let mapped = refusal_to_pg_error(refusal);
+                        return self.refuse_or_replicate_oid(&mapped, Flow::Refused, out);
                     }
                 }
             }
@@ -6004,8 +6724,16 @@ impl Statements for Executor {
             wire::error_response(out, &retired_connection_error())?;
             return Ok(Flow::Fatal);
         }
-        if !self.replicated_deferred_out.is_empty() {
-            out.extend_from_slice(&std::mem::take(&mut self.replicated_deferred_out));
+        // Never emit deferred `CommandComplete` / write replies for an uncommitted implicit
+        // replicated cycle before `Sync` commits to Raft quorum (`docs/design/postgres.md`).
+        let hold_uncommitted_implicit = self.replicated_spec.is_some()
+            && matches!(self.block, Block::Started | Block::Implicit);
+        if !hold_uncommitted_implicit && !self.replicated_deferred_out.is_empty() {
+            let deferred = self.replicated_deferred_out.take();
+            out.extend_from_slice(&deferred);
+        }
+        if self.replicated_spec.is_none() {
+            self.replicated_rp = None;
         }
         match self.flush_fused(out)? {
             FlushOutcome::Done => {
@@ -6046,6 +6774,15 @@ impl Statements for Executor {
         self.refused(error, out)
     }
 
+    fn refuse_flow(
+        &mut self,
+        error: &PgError,
+        flow_on_done: Flow,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        self.refuse_or_replicate_oid(error, flow_on_done, out)
+    }
+
     fn copy(&mut self, message: Copy<'_>, out: &mut Vec<u8>) -> Result<Flow, PgError> {
         if self.conn.is_none() {
             wire::error_response(out, &retired_connection_error())?;
@@ -6066,10 +6803,26 @@ impl Statements for Executor {
             let mut staged = Vec::new();
             let flow = self.copy_message(message, &mut staged)?;
             if flow == Flow::Committing {
-                if let Some(committing) = self.committing.as_deref_mut()
-                    && let AfterCommit::QueryEnd { deferred } = &mut committing.then
-                {
-                    *deferred = staged;
+                let staged_len = staged.len();
+                let is_query_end = self
+                    .committing
+                    .as_deref()
+                    .is_some_and(|c| matches!(c.then, AfterCommit::QueryEnd { .. }));
+                if is_query_end {
+                    let held = match self.lease_charge(staged_len) {
+                        Ok(held) => held,
+                        Err(error) => {
+                            self.committing = None;
+                            drop(staged);
+                            return self.refuse_or_replicate_oid(&error, Flow::Done, out);
+                        }
+                    };
+                    if let Some(committing) = self.committing.as_deref_mut()
+                        && let AfterCommit::QueryEnd { deferred, _held } = &mut committing.then
+                    {
+                        *deferred = staged;
+                        *_held = held;
+                    }
                 } else {
                     out.extend_from_slice(&staged);
                 }
@@ -6078,7 +6831,10 @@ impl Statements for Executor {
                 && self.replicated_spec.is_some()
                 && flow == Flow::Done
             {
-                self.replicated_deferred_out.extend_from_slice(&staged);
+                if let Err(error) = self.append_replicated_deferred(&staged) {
+                    drop(staged);
+                    return self.refuse_or_replicate_oid(&error, Flow::Refused, out);
+                }
             } else {
                 out.extend_from_slice(&staged);
             }
@@ -6179,8 +6935,7 @@ impl Statements for Executor {
                 Work::Execute(_) | Work::FusedReplay(_) => Flow::Refused,
             };
             drop(work);
-            self.refused(&error, out)?;
-            return Ok(flow);
+            return self.refuse_or_replicate_oid(&error, flow, out);
         }
         let flow = match work {
             Work::Query(query) => self.run_query(query, running, out)?,

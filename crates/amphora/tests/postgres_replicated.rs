@@ -1352,3 +1352,526 @@ fn replicated_pg_leader_crash_failover_zero_loss_zero_duplicates() {
 
     cluster.shutdown_all();
 }
+
+// =============================================================================
+// 7. V1+V2 Regression Coverage: 16 Concurrent Follower Writers, Isolation
+//    (RR / SERIALIZABLE / RC in-block & Parse+Flush), Extended Flush/Pipeline,
+//    Aborted DDL Parse-Error OID, UnknownOutcome `08007`, Reserved `__amphora_*`
+//    `42939`, & Deterministic Snapshot-Install `refresh_schema_from_versioned`
+// =============================================================================
+
+fn pg_msg_parse(name: &str, sql: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(name.as_bytes());
+    body.push(0);
+    body.extend_from_slice(sql.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&0i16.to_be_bytes());
+    pg_frontend(b'P', &body)
+}
+
+fn pg_msg_bind(portal: &str, stmt: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(portal.as_bytes());
+    body.push(0);
+    body.extend_from_slice(stmt.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&0i16.to_be_bytes());
+    body.extend_from_slice(&0i16.to_be_bytes());
+    body.extend_from_slice(&0i16.to_be_bytes());
+    pg_frontend(b'B', &body)
+}
+
+fn pg_msg_execute(portal: &str, max_rows: i32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(portal.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&max_rows.to_be_bytes());
+    pg_frontend(b'E', &body)
+}
+
+struct TcpRelay {
+    port: u16,
+    gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl TcpRelay {
+    fn set_held(&self, held: bool) {
+        let mut guard = self.gate.0.lock().unwrap();
+        *guard = held;
+        if !held {
+            self.gate.1.notify_all();
+        }
+    }
+}
+
+fn wait_unheld(gate: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
+    let mut guard = gate.0.lock().unwrap();
+    while *guard {
+        guard = gate.1.wait(guard).unwrap();
+    }
+}
+
+fn spawn_tcp_relay(to: u16) -> TcpRelay {
+    let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let gate_accept = std::sync::Arc::clone(&gate);
+    std::thread::spawn(move || {
+        for inbound in listener.incoming() {
+            let Ok(inbound) = inbound else { break };
+            let gate = std::sync::Arc::clone(&gate_accept);
+            std::thread::spawn(move || {
+                wait_unheld(&gate);
+                let Ok(outbound) = TcpStream::connect((Ipv4Addr::LOCALHOST, to)) else {
+                    return;
+                };
+                let _ = inbound.set_nodelay(true);
+                let _ = outbound.set_nodelay(true);
+                let pump = |mut from: TcpStream,
+                            mut to: TcpStream,
+                            gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>| {
+                    std::thread::spawn(move || {
+                        let mut buf = vec![0u8; 64 * 1024];
+                        while let Ok(n) = from.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            wait_unheld(&gate);
+                            if to.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = to.shutdown(std::net::Shutdown::Both);
+                        let _ = from.shutdown(std::net::Shutdown::Both);
+                    })
+                };
+                pump(
+                    inbound.try_clone().unwrap(),
+                    outbound.try_clone().unwrap(),
+                    std::sync::Arc::clone(&gate),
+                );
+                pump(outbound, inbound, gate);
+            });
+        }
+    });
+    TcpRelay { port, gate }
+}
+
+fn start_relayed_cluster() -> (PgCluster, Vec<TcpRelay>) {
+    let dir = tempfile::tempdir().unwrap();
+    let native_ports = [free_port(), free_port(), free_port()];
+    let relays: Vec<TcpRelay> = native_ports.iter().map(|p| spawn_tcp_relay(*p)).collect();
+    let members: Vec<serve::Member> = (0..3)
+        .map(|i| serve::Member {
+            node: (i as u64) + 1,
+            addr: format!("127.0.0.1:{}", relays[i].port),
+        })
+        .collect();
+    let node_dirs = [
+        dir.path().join("node1"),
+        dir.path().join("node2"),
+        dir.path().join("node3"),
+    ];
+    let mut cluster = PgCluster {
+        _dir: dir,
+        node_dirs,
+        native_ports,
+        members,
+        secret: vec![0xA5u8; 32],
+        daemons: [None, None, None],
+    };
+    for i in 0..3 {
+        cluster.start_node(i);
+    }
+    cluster.wait_pg_leader(Duration::from_secs(30));
+    (cluster, relays)
+}
+
+#[test]
+fn replicated_pg_16_concurrent_follower_writers_and_graceful_shutdown() {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    let mut cluster = PgCluster::start();
+    let (leader, _) = cluster.wait_pg_leader(Duration::from_secs(15));
+    let follower = cluster.followers_of(leader)[0];
+
+    let mut setup = PgClient::log_in_alice(cluster.pg_addr(leader));
+    setup
+        .simple("CREATE TABLE cw (k integer NOT NULL, v integer NOT NULL); ALTER TABLE cw ADD PRIMARY KEY (k)")
+        .assert_ok("CREATE TABLE cw");
+    let follower_addr = cluster.pg_addr(follower);
+    PgClient::log_in_alice(follower_addr)
+        .simple("SELECT v FROM cw")
+        .assert_ok("warm follower");
+
+    let next = std::sync::Arc::new(AtomicI32::new(1));
+    let start = std::sync::Arc::new(std::sync::Barrier::new(16));
+    let writers: Vec<_> = (0..16)
+        .map(|_| {
+            let next = std::sync::Arc::clone(&next);
+            let start = std::sync::Arc::clone(&start);
+            std::thread::spawn(move || {
+                let mut c = PgClient::log_in_alice(follower_addr);
+                let mut acked = 0usize;
+                let mut refused = Vec::new();
+                let mut slowest = Duration::ZERO;
+                start.wait();
+                for _ in 0..8 {
+                    let k = next.fetch_add(1, Ordering::AcqRel);
+                    let at = Instant::now();
+                    let Some(res) = c.try_simple(&format!("INSERT INTO cw VALUES ({k}, {k})"))
+                    else {
+                        break;
+                    };
+                    slowest = slowest.max(at.elapsed());
+                    match res.first_sqlstate() {
+                        None => acked += 1,
+                        Some(code) => refused.push(code.to_owned()),
+                    }
+                }
+                (acked, refused, slowest)
+            })
+        })
+        .collect();
+
+    let mut total_acked = 0usize;
+    let mut total_refused = Vec::new();
+    let mut slowest = Duration::ZERO;
+    for w in writers {
+        let (a, r, s) = w.join().unwrap();
+        total_acked += a;
+        total_refused.extend(r);
+        slowest = slowest.max(s);
+    }
+    assert!(
+        total_acked == 128 && total_refused.is_empty() && slowest < Duration::from_secs(5),
+        "16 concurrent follower writers must settle with 0 refusals and <5s tail: acked={total_acked} refused={total_refused:?} slowest={slowest:?}"
+    );
+
+    // Verify graceful shutdown refuses & drains BEFORE transferring leadership.
+    let report = cluster.daemons[leader].take().unwrap().shutdown().unwrap();
+    assert!(
+        report.drained && report.remaining_in_flight == 0,
+        "graceful shutdown must drain cleanly: {report:?}"
+    );
+    cluster.shutdown_all();
+}
+
+#[test]
+fn replicated_pg_isolation_rr_serializable_rc_in_block_and_parse_flush() {
+    let (cluster, relays) = start_relayed_cluster();
+    let (leader, _) = cluster.wait_pg_leader(Duration::from_secs(15));
+    let follower = cluster.followers_of(leader)[0];
+
+    let mut s1 = PgClient::log_in_alice(cluster.pg_addr(leader));
+    let mut s2 = PgClient::log_in_alice(cluster.pg_addr(leader));
+    s1.simple("CREATE TABLE iso (id integer NOT NULL, val integer NOT NULL); ALTER TABLE iso ADD PRIMARY KEY (id)")
+        .assert_ok("create iso");
+    s1.simple("CREATE TABLE audit (id integer NOT NULL, observed integer NOT NULL); ALTER TABLE audit ADD PRIMARY KEY (id)")
+        .assert_ok("create audit");
+    s1.simple("INSERT INTO iso VALUES (1, 10); INSERT INTO iso VALUES (2, 10)")
+        .assert_ok("seed iso");
+
+    // 1. Pure read-only REPEATABLE READ pins its snapshot across concurrent updates.
+    s1.simple("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .assert_ok("BEGIN RR");
+    let r1 = s1.simple("SELECT val FROM iso WHERE id = 1");
+    r1.assert_ok("RR select 1");
+    s2.simple("UPDATE iso SET val = 20 WHERE id = 1")
+        .assert_ok("concurrent update");
+    let r2 = s1.simple("SELECT val FROM iso WHERE id = 1");
+    r2.assert_ok("RR select 2");
+    s1.simple("COMMIT").assert_ok("RR commit");
+    assert_eq!(r1.rows, vec![vec![Some("10".into())]]);
+    assert_eq!(r2.rows, r1.rows, "pure read-only REPEATABLE READ drifted");
+
+    // 2. REPEATABLE READ read -> write -> re-read keeps pinned snapshot (no jump on first write).
+    s1.simple("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .assert_ok("BEGIN RR 2");
+    let rr1 = s1.simple("SELECT val FROM iso WHERE id = 1");
+    rr1.assert_ok("RR2 select 1");
+    s2.simple("UPDATE iso SET val = 30 WHERE id = 1")
+        .assert_ok("concurrent update 2");
+    s1.simple("INSERT INTO audit VALUES (1, 20)")
+        .assert_ok("RR2 insert audit");
+    let rr2 = s1.simple("SELECT val FROM iso WHERE id = 1");
+    rr2.assert_ok("RR2 select 2");
+    let _ = s1.simple("COMMIT");
+    assert_eq!(
+        rr2.rows, rr1.rows,
+        "REPEATABLE READ jumped snapshot on write"
+    );
+
+    // 3. SERIALIZABLE write-skew must abort one transaction with 40001.
+    s1.simple("UPDATE iso SET val = 10 WHERE id IN (1, 2)")
+        .assert_ok("reset iso");
+    s1.simple("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        .assert_ok("T1 BEGIN");
+    s2.simple("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        .assert_ok("T2 BEGIN");
+    s1.simple("SELECT val FROM iso WHERE id = 1")
+        .assert_ok("T1 read");
+    s2.simple("SELECT val FROM iso WHERE id = 2")
+        .assert_ok("T2 read");
+    s1.simple("UPDATE iso SET val = 0 WHERE id = 2")
+        .assert_ok("T1 write");
+    s2.simple("UPDATE iso SET val = 0 WHERE id = 1")
+        .assert_ok("T2 write");
+    let c1 = s1.simple("COMMIT");
+    let c2 = s2.simple("COMMIT");
+    c1.assert_ok("T1 commit");
+    assert_eq!(
+        c2.first_sqlstate(),
+        Some("40001"),
+        "SERIALIZABLE write-skew must fail with 40001, got {:?}",
+        c2.errors
+    );
+
+    // 4. Healthy follower READ COMMITTED block sees every acknowledged write (0/20 stale).
+    let mut f_block = PgClient::log_in_alice(cluster.pg_addr(follower));
+    let mut f_ext = PgClient::log_in_alice(cluster.pg_addr(follower));
+    f_block.simple("BEGIN").assert_ok("follower BEGIN");
+    for k in 100..120i32 {
+        s1.simple(&format!("INSERT INTO iso VALUES ({k}, {k})"))
+            .assert_ok("leader insert");
+        let got = f_block.simple(&format!("SELECT val FROM iso WHERE id = {k}"));
+        got.assert_ok("follower in-block RC read");
+        assert_eq!(
+            got.rows,
+            vec![vec![Some(k.to_string())]],
+            "stale READ COMMITTED in-block read on healthy follower at k={k}"
+        );
+    }
+
+    // 5. Cut-off follower refuses both in-block RC SELECT and Execute after Parse+Flush (`57014`).
+    let mut parse_flush = pg_msg_parse("s_cut", "SELECT val FROM iso WHERE id = 999");
+    parse_flush.extend_from_slice(&pg_frontend(b'H', &[]));
+    f_ext.send(&parse_flush);
+    let (tag, _) = f_ext.recv().expect("ParseComplete after Flush");
+    assert_eq!(tag, b'1');
+
+    relays[follower].set_held(true);
+    s1.simple("INSERT INTO iso VALUES (999, 999)")
+        .assert_ok("quorum write while follower cut off");
+    let cut_block = f_block.simple("SELECT val FROM iso WHERE id = 999");
+    let cut_ext = f_ext.bind_describe_execute_sync("", "s_cut", &[]);
+    relays[follower].set_held(false);
+    assert!(
+        !cut_block.errors.is_empty(),
+        "cut-off follower must refuse in-block RC SELECT instead of returning stale rows"
+    );
+    assert!(
+        !cut_ext.errors.is_empty(),
+        "cut-off follower must refuse Execute after Parse+Flush instead of returning stale rows"
+    );
+
+    cluster.shutdown_all();
+}
+
+#[test]
+fn replicated_pg_extended_flush_pipeline_begin_and_reserved_amphora_names() {
+    let cluster = PgCluster::start();
+    let (leader, _) = cluster.wait_pg_leader(Duration::from_secs(15));
+    let follower = cluster.followers_of(leader)[0];
+
+    let mut c0 = PgClient::log_in_alice(cluster.pg_addr(leader));
+    let mut c1 = PgClient::log_in_alice(cluster.pg_addr(follower));
+    c0.simple(
+        "CREATE TABLE t_ext (id integer NOT NULL, v text); ALTER TABLE t_ext ADD PRIMARY KEY (id)",
+    )
+    .assert_ok("setup t_ext");
+
+    // 1. Extended Flush must NOT emit CommandComplete for uncommitted implicit replicated write.
+    let mut pre_wire = pg_msg_parse("", "INSERT INTO t_ext VALUES (1, 'uncommitted')");
+    pre_wire.extend_from_slice(&pg_msg_bind("", ""));
+    pre_wire.extend_from_slice(&pg_msg_execute("", 0));
+    pre_wire.extend_from_slice(&pg_frontend(b'H', &[]));
+    c0.send(&pre_wire);
+    let (t1, _) = c0.recv().expect("ParseComplete");
+    let (t2, _) = c0.recv().expect("BindComplete");
+    assert_eq!((t1, t2), (b'1', b'2'));
+    c0.stream
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    assert!(
+        c0.recv().is_none(),
+        "Flush must not emit CommandComplete before Sync commits to Raft quorum"
+    );
+    c0.stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+
+    // Abort implicit cycle before Sync; verify 0 rows persisted.
+    let mut abort_wire = pg_msg_parse("", "SELECT 1 / 0");
+    abort_wire.extend_from_slice(&pg_msg_bind("", ""));
+    abort_wire.extend_from_slice(&pg_msg_execute("", 0));
+    abort_wire.extend_from_slice(&pg_frontend(b'S', &[]));
+    c0.send(&abort_wire);
+    let aborted = c0.read_until_rfq();
+    assert_eq!(aborted.first_sqlstate(), Some("22012"));
+    assert!(aborted.tags.is_empty());
+    let rows = c1.simple("SELECT id FROM t_ext");
+    rows.assert_ok("verify empty");
+    assert!(rows.rows.is_empty(), "aborted implicit write leaked rows");
+
+    // 2. Extended pipeline Execute(INSERT) + Execute(BEGIN) + Sync must preserve both CommandComplete tags.
+    let mut pipe = pg_msg_parse("p1", "INSERT INTO t_ext VALUES (2, 'pipe')");
+    pipe.extend_from_slice(&pg_msg_bind("", "p1"));
+    pipe.extend_from_slice(&pg_msg_execute("", 0));
+    pipe.extend_from_slice(&pg_msg_parse("p2", "BEGIN"));
+    pipe.extend_from_slice(&pg_msg_bind("", "p2"));
+    pipe.extend_from_slice(&pg_msg_execute("", 0));
+    pipe.extend_from_slice(&pg_frontend(b'S', &[]));
+    c0.send(&pipe);
+    let piped = c0.read_until_rfq();
+    piped.assert_ok("extended INSERT + BEGIN + Sync");
+    assert_eq!(piped.tags, vec!["INSERT 0 1", "BEGIN"]);
+    assert_eq!(piped.tx_status, b'T');
+    c0.simple("ROLLBACK").assert_ok("rollback piped tx");
+
+    // 3. User PG DDL/DML naming `__amphora_*` must be rejected with 42939 (`reserved_name`).
+    for sql in [
+        "CREATE TABLE __amphora_ghost (id integer)",
+        "CREATE TABLE \"__AMPHORA_GHOST2\" (id integer)",
+        "SELECT * FROM __amphora_replica",
+    ] {
+        let res = c0.simple(sql);
+        assert_eq!(
+            res.first_sqlstate(),
+            Some("42939"),
+            "simple `{sql}` must fail with 42939, got {:?}",
+            res.errors
+        );
+        let ext = c0.parse_sync("bad_res", sql);
+        assert_eq!(
+            ext.first_sqlstate(),
+            Some("42939"),
+            "extended Parse `{sql}` must fail with 42939, got {:?}",
+            ext.errors
+        );
+    }
+
+    cluster.shutdown_all();
+}
+
+#[test]
+fn replicated_pg_parse_error_oid_durability_and_unknown_outcome_08007() {
+    let (mut cluster, relays) = start_relayed_cluster();
+    let (leader1, term1) = cluster.wait_pg_leader(Duration::from_secs(15));
+    let follower = cluster.followers_of(leader1)[0];
+
+    // 1. UnknownOutcome on cut-off follower COMMIT reports `08007` (NEVER `40000`).
+    let mut l = PgClient::log_in_alice(cluster.pg_addr(leader1));
+    l.simple("CREATE TABLE acct (k integer NOT NULL, v integer NOT NULL); ALTER TABLE acct ADD PRIMARY KEY (k)")
+        .assert_ok("ddl");
+    l.simple("INSERT INTO acct VALUES (1, 100)")
+        .assert_ok("seed");
+    let mut fc = PgClient::log_in_alice(cluster.pg_addr(follower));
+    fc.simple("BEGIN").assert_ok("begin");
+    fc.simple("UPDATE acct SET v = v + 10 WHERE k = 1")
+        .assert_ok("update");
+    relays[follower].set_held(true);
+    let commit_res = fc.simple("COMMIT");
+    relays[follower].set_held(false);
+    assert_eq!(
+        commit_res.first_sqlstate(),
+        Some("08007"),
+        "UnknownOutcome must report 08007 (transaction_resolution_unknown), got {:?}",
+        commit_res.errors
+    );
+    drop(fc);
+
+    // 2. Aborted DDL on SQL parse error (`42601`) replicates `spent_pg_next_oid` BEFORE replying.
+    l.simple("CREATE TABLE anchor_parse (id integer NOT NULL)")
+        .assert_ok("anchor");
+    let anchor_oid = query_pg_class_oid(&mut l, "anchor_parse");
+    l.simple("BEGIN").assert_ok("begin parse");
+    l.simple("CREATE TABLE doomed_parse (id integer NOT NULL)")
+        .assert_ok("doomed parse");
+    let doomed_oid = query_pg_class_oid(&mut l, "doomed_parse");
+    assert!(doomed_oid > anchor_oid);
+    let parse_err = l.simple("SELECT * FROM (");
+    assert_eq!(parse_err.first_sqlstate(), Some("42601"));
+    assert_eq!(parse_err.tx_status, b'E');
+
+    drop(l);
+    cluster.kill_node(leader1);
+    let (leader2, _) = cluster.wait_new_pg_leader(leader1, term1, Duration::from_secs(20));
+    let mut l2 = PgClient::log_in_alice(cluster.pg_addr(leader2));
+    l2.simple("CREATE TABLE survivor_parse (id integer NOT NULL)")
+        .assert_ok("survivor parse");
+    let survivor_oid = query_pg_class_oid(&mut l2, "survivor_parse");
+    assert!(
+        survivor_oid > doomed_oid,
+        "aborted parse-error DDL OID {doomed_oid} was reused by {survivor_oid}"
+    );
+
+    cluster.shutdown_all();
+}
+
+#[test]
+fn replicated_pg_snapshot_install_refreshes_schema_and_prunes_rowids() {
+    let mut cluster = PgCluster::start();
+    let (leader, _) = cluster.wait_pg_leader(Duration::from_secs(15));
+    let f2 = cluster.followers_of(leader)[1];
+
+    let mut c_leader = PgClient::log_in_alice(cluster.pg_addr(leader));
+    c_leader
+        .simple("CREATE TABLE temp_drop (val text); INSERT INTO temp_drop VALUES ('before-drop')")
+        .assert_ok("create + insert temp_drop");
+    c_leader
+        .simple("CREATE TABLE nopk (val text); INSERT INTO nopk VALUES ('row1')")
+        .assert_ok("create + insert nopk");
+
+    // Stop f2, drop temp_drop, create post_snap + insert more rows, compact leader log to 0.
+    cluster.kill_node(f2);
+    c_leader
+        .simple("DROP TABLE temp_drop")
+        .assert_ok("drop temp_drop");
+    c_leader
+        .simple("CREATE TABLE snap_live (id integer NOT NULL, msg text); ALTER TABLE snap_live ADD PRIMARY KEY (id)")
+        .assert_ok("create snap_live");
+    for i in 1..=20i32 {
+        c_leader
+            .simple(&format!("INSERT INTO snap_live VALUES ({i}, 's-{i}')"))
+            .assert_ok("insert snap_live");
+    }
+    c_leader
+        .simple("INSERT INTO nopk VALUES ('row2')")
+        .assert_ok("insert nopk row2");
+    assert!(
+        cluster
+            .pg_replica(leader)
+            .compact_log(0, Instant::now() + Duration::from_secs(10))
+            .expect("compact leader"),
+        "leader log must compact before f2 restarts"
+    );
+
+    // Restart f2: must install streaming snapshot, call refresh_schema_from_versioned without
+    // fencing, reflect dropped/created tables, and allocate non-colliding rowids on nopk!
+    cluster.start_node(f2);
+    let mut c_f2 = PgClient::log_in_alice(cluster.pg_addr(f2));
+    let cnt = c_f2.simple("SELECT count(*) FROM snap_live");
+    cnt.assert_ok("f2 post-snapshot snap_live count");
+    assert_eq!(cnt.rows, vec![vec![Some("20".into())]]);
+    let gone = c_f2.simple("SELECT * FROM temp_drop");
+    assert_eq!(
+        gone.first_sqlstate(),
+        Some("42P01"),
+        "dropped table must be absent after snapshot install"
+    );
+    c_f2.simple("INSERT INTO nopk VALUES ('row3-from-f2')")
+        .assert_ok("f2 insert into PK-less table after snapshot install");
+    let all_nopk = c_leader.simple("SELECT val FROM nopk ORDER BY val");
+    all_nopk.assert_ok("leader reads nopk");
+    assert_eq!(
+        all_nopk.rows,
+        vec![
+            vec![Some("row1".into())],
+            vec![Some("row2".into())],
+            vec![Some("row3-from-f2".into())],
+        ]
+    );
+
+    cluster.shutdown_all();
+}

@@ -172,10 +172,9 @@ impl<T> AsyncReply<T> {
 
     fn complete(&self, res: Result<T, Refusal>) {
         let waker = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
             if state.result.is_some() {
                 return;
             }
@@ -184,6 +183,39 @@ impl<T> AsyncReply<T> {
         };
         if let Some(waker) = waker {
             waker.wake();
+        }
+    }
+}
+
+/// Producer half of [`AsyncReply`] that completes with a fenced refusal if dropped unanswered
+/// (e.g. when the owner shuts down and drops its channel receiver), so a waiting PG session can
+/// never hang.
+struct AsyncSender<T> {
+    reply: Option<Arc<AsyncReply<T>>>,
+}
+
+impl<T> AsyncSender<T> {
+    fn pair() -> (Self, ReplicaWaiter<T>) {
+        let reply = AsyncReply::new();
+        (
+            Self {
+                reply: Some(Arc::clone(&reply)),
+            },
+            ReplicaWaiter { reply },
+        )
+    }
+
+    fn complete(mut self, res: Result<T, Refusal>) {
+        if let Some(reply) = self.reply.take() {
+            reply.complete(res);
+        }
+    }
+}
+
+impl<T> Drop for AsyncSender<T> {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            reply.complete(Err(fenced("replica owner ended")));
         }
     }
 }
@@ -199,11 +231,11 @@ impl<T> ReplicaWaiter<T> {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<T, Refusal>> {
-        let mut state = self
-            .reply
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(mut state) = self.reply.state.lock() else {
+            return std::task::Poll::Ready(Err(unavailable(
+                "replica async reply lock was poisoned",
+            )));
+        };
         if let Some(res) = state.result.take() {
             return std::task::Poll::Ready(res);
         }
@@ -220,7 +252,7 @@ impl<T> ReplicaWaiter<T> {
 
 enum ReadReply {
     Sync(Response<crate::replication::AppliedReadPoint>),
-    Async(Arc<AsyncReply<crate::replication::AppliedReadPoint>>),
+    Async(AsyncSender<crate::replication::AppliedReadPoint>),
 }
 
 impl ReadReply {
@@ -234,14 +266,14 @@ impl ReadReply {
 
 enum PgReply {
     Commit {
-        reply: Arc<AsyncReply<crate::replication::AppliedReadPoint>>,
+        reply: AsyncSender<crate::replication::AppliedReadPoint>,
     },
     CommitThenErr {
         err: Refusal,
-        reply: Arc<AsyncReply<crate::replication::AppliedReadPoint>>,
+        reply: AsyncSender<crate::replication::AppliedReadPoint>,
     },
     OidFloor {
-        reply: Arc<AsyncReply<()>>,
+        reply: AsyncSender<()>,
     },
 }
 
@@ -264,6 +296,12 @@ struct PgWaiter {
     until: Instant,
     kind: PgReply,
     _reservation: Reservation,
+}
+
+/// Outbound Raft wire record paired with whether the Raft core resends it if dropped on egress.
+pub(crate) struct ClassifiedOutbound {
+    pub(crate) outbound: Outbound,
+    pub(crate) sheddable: bool,
 }
 
 /// Learned outgoing queue bounds (`Outgoing::bound`, QB.1): bytes and messages drained within an
@@ -1256,14 +1294,14 @@ enum Input {
         prepared: crate::replication::Prepared,
         spent_pg_next_oid: u32,
         until: Instant,
-        response: Arc<AsyncReply<crate::replication::AppliedReadPoint>>,
+        response: AsyncSender<crate::replication::AppliedReadPoint>,
     },
     /// Replicates an aborted PostgreSQL DDL's monotonic `spent_pg_next_oid` floor to Raft quorum
     /// before the client receives the error / `ROLLBACK` acknowledgement.
     AdvancePgNextOid {
         spent_pg_next_oid: u32,
         until: Instant,
-        response: Arc<AsyncReply<()>>,
+        response: AsyncSender<()>,
     },
     /// Quorum-committed PITR second close (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7` §1.5): proposes
     /// `PitrClose { up_to_index: commit_index, closed_sec, unknown_from }` on the leader and
@@ -2874,9 +2912,18 @@ impl ReplicaHandle {
         self.drain(usize::MAX)
     }
 
-    /// Takes up to `limit` records currently queued, counting their bytes and destinations
-    /// toward the host's measured drain (QB.1).
-    pub fn drain(&self, limit: usize) -> Result<Vec<Outbound>, Refusal> {
+    /// The memory budget's room for this replica's queues (`Outgoing::room`, MB.1).
+    pub(crate) fn outgoing_room(&self) -> Result<u64, Refusal> {
+        Ok(locked(&self.shared.outgoing)?.room.max(1))
+    }
+
+    /// Takes up to `limit` records currently queued, preserving whether each record is sheddable
+    /// (`resent(kind)` or bulk snapshot chunk) so peer relays never silently drop sent-once RPCs
+    /// (`MsgReadIndex`, `MsgPropose`, votes, or hand-offs).
+    pub(crate) fn drain_classified(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ClassifiedOutbound>, Refusal> {
         let mut outgoing = locked(&self.shared.outgoing)?;
         if outgoing.messages.is_empty()
             && let Err(error) = &*locked(&self.shared.status)?
@@ -2890,12 +2937,11 @@ impl ReplicaHandle {
         };
         let mut messages = Vec::with_capacity(limit.min(outgoing.messages.len()));
         for _ in 0..limit {
-            let Some(Queued {
-                outbound: message, ..
-            }) = outgoing.messages.pop_front()
-            else {
+            let Some(queued) = outgoing.messages.pop_front() else {
                 break;
             };
+            let sheddable = is_sheddable(&queued);
+            let message = queued.outbound;
             outgoing.bytes = outgoing
                 .bytes
                 .checked_sub(message.bytes.len())
@@ -2908,17 +2954,28 @@ impl ReplicaHandle {
             if let Some(now) = path_now {
                 outgoing.popped(message.to, len, now);
             }
-            messages.push(message);
+            messages.push(ClassifiedOutbound {
+                outbound: message,
+                sheddable,
+            });
         }
         if outgoing.messages.is_empty() {
             outgoing.over = None;
         }
-        // A paused owner, and a leader owing the members it shed for a beat, wait for the host's
-        // drain (QB.2).
         if (outgoing.paused || outgoing.owed) && !messages.is_empty() {
             self.shared.bell.ring();
         }
         Ok(messages)
+    }
+
+    /// Takes up to `limit` records currently queued, counting their bytes and destinations
+    /// toward the host's measured drain (QB.1).
+    pub fn drain(&self, limit: usize) -> Result<Vec<Outbound>, Refusal> {
+        Ok(self
+            .drain_classified(limit)?
+            .into_iter()
+            .map(|item| item.outbound)
+            .collect())
     }
 
     /// The command queue's bound in bytes in force (QB.1).
@@ -2964,7 +3021,12 @@ impl ReplicaHandle {
     /// Fenced at once while the replica is fenced, and with the owner's reason once it ended: the
     /// owner rings `sent` when it publishes either (`Control::fenced_to_senders`), so a fenced
     /// member's sender hears it then, not at `until`.
-    pub fn drain_wait(&self, limit: usize, until: Instant) -> Result<Vec<Outbound>, Refusal> {
+    /// Like [`Self::drain_wait`], preserving each record's sheddability classification.
+    pub(crate) fn drain_wait_classified(
+        &self,
+        limit: usize,
+        until: Instant,
+    ) -> Result<Vec<ClassifiedOutbound>, Refusal> {
         {
             let mut outgoing = locked(&self.shared.outgoing)?;
             while outgoing.messages.is_empty() {
@@ -2988,7 +3050,16 @@ impl ReplicaHandle {
                     .0;
             }
         }
-        self.drain(limit)
+        self.drain_classified(limit)
+    }
+
+    /// Waits for records if none are queued (up to `until`), then drains up to `limit` records.
+    pub fn drain_wait(&self, limit: usize, until: Instant) -> Result<Vec<Outbound>, Refusal> {
+        Ok(self
+            .drain_wait_classified(limit, until)?
+            .into_iter()
+            .map(|item| item.outbound)
+            .collect())
     }
 
     /// Sets the one listener this member wakes each time records join its outgoing queue, as
@@ -3310,15 +3381,15 @@ impl ReplicaHandle {
         if Instant::now() >= until {
             return Err(Refusal::Timeout);
         }
-        let reply = AsyncReply::new();
+        let (sender, waiter) = AsyncSender::pair();
         self.enqueue_nonblocking(
             Input::ReadIndex {
                 until,
-                response: ReadReply::Async(Arc::clone(&reply)),
+                response: ReadReply::Async(sender),
             },
             0,
         )?;
-        Ok(ReplicaWaiter { reply })
+        Ok(waiter)
     }
 
     /// Non-blocking async Raft commit for a resolved PostgreSQL 19 `.v2` delta from leader OR
@@ -3332,7 +3403,7 @@ impl ReplicaHandle {
         if Instant::now() >= until {
             return Err(Refusal::Timeout);
         }
-        let approx_bytes = prepared.ops.iter().fold(0usize, |acc, op| {
+        let ops_bytes = prepared.ops.iter().fold(0usize, |acc, op| {
             let add = match op {
                 amphora_engine::storage::versioned::redo::Op::Put { key, value, .. } => {
                     key.len().saturating_add(value.len())
@@ -3344,17 +3415,38 @@ impl ReplicaHandle {
             };
             acc.saturating_add(add)
         });
-        let reply = AsyncReply::new();
+        let read_set_bytes = prepared.read_set.as_ref().map_or(0usize, |rs| {
+            let keys = rs.read_keys.iter().fold(0usize, |acc, (_, key)| {
+                acc.saturating_add(std::mem::size_of::<(u64, Vec<u8>)>())
+                    .saturating_add(key.len())
+            });
+            let ranges = rs.read_ranges.iter().fold(0usize, |acc, range| {
+                acc.saturating_add(std::mem::size_of::<
+                    crate::replication::readsets::WireReadRange,
+                >())
+                .saturating_add(range.start.as_ref().map_or(0, Vec::len))
+                .saturating_add(range.end.as_ref().map_or(0, Vec::len))
+            });
+            keys.saturating_add(ranges)
+        });
+        let escrow_bytes = prepared.escrow_specs.iter().fold(0usize, |acc, spec| {
+            acc.saturating_add(std::mem::size_of_val(spec))
+                .saturating_add(spec.key.len())
+        });
+        let approx_bytes = ops_bytes
+            .saturating_add(read_set_bytes)
+            .saturating_add(escrow_bytes);
+        let (sender, waiter) = AsyncSender::pair();
         self.enqueue_nonblocking(
             Input::ProposePgPrepared {
                 prepared,
                 spent_pg_next_oid,
                 until,
-                response: Arc::clone(&reply),
+                response: sender,
             },
             approx_bytes,
         )?;
-        Ok(ReplicaWaiter { reply })
+        Ok(waiter)
     }
 
     /// Non-blocking async Raft commit replicating an aborted PG DDL's monotonic
@@ -3367,16 +3459,16 @@ impl ReplicaHandle {
         if Instant::now() >= until {
             return Err(Refusal::Timeout);
         }
-        let reply = AsyncReply::new();
+        let (sender, waiter) = AsyncSender::pair();
         self.enqueue_nonblocking(
             Input::AdvancePgNextOid {
                 spent_pg_next_oid,
                 until,
-                response: Arc::clone(&reply),
+                response: sender,
             },
             std::mem::size_of::<u32>(),
         )?;
-        Ok(ReplicaWaiter { reply })
+        Ok(waiter)
     }
 
     /// Quorum-commits a strictly-monotonic [`crate::replication::closed::PitrClose`] for

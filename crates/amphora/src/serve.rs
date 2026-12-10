@@ -69,7 +69,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use amphora_api::replication::{
@@ -544,11 +544,31 @@ struct Shared {
     links: Mutex<BTreeMap<(u64, u8), (u64, TcpStream)>>,
 }
 
+struct QueuedPeerRecord {
+    bytes: Vec<u8>,
+    sheddable: bool,
+}
+
+/// Result of pushing one outbound Raft record into a [`PeerQueue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerPushOutcome {
+    /// Enqueued; `evicted` counts older sheddable records displaced to make room for a non-sheddable
+    /// record (`MsgReadIndex`, `MsgPropose`, votes, hand-offs).
+    Queued { evicted: u64 },
+    /// Sheddable record (`MsgAppend`, heartbeats, bulk snapshot chunks) dropped because the route
+    /// queue reached its learned drain bound; Raft resends it.
+    Shed,
+    /// Non-sheddable record refused because even the hard `MemoryBudget` queue room was full.
+    Full,
+    /// Queue was closed or its lock was poisoned.
+    Closed,
+}
+
 /// Event-driven outbound peer queue dynamically bounded by the replica's learned drain limits
-/// ([`OutgoingBound`]), replacing any fixed message constant.
+/// ([`OutgoingBound`]) and process queue memory room, replacing any fixed message constant.
 #[derive(Default)]
 struct PeerQueueState {
-    messages: VecDeque<Vec<u8>>,
+    messages: VecDeque<QueuedPeerRecord>,
     bytes: u64,
     closed: bool,
 }
@@ -564,50 +584,94 @@ impl PeerQueue {
         Arc::new(Self::default())
     }
 
-    /// Enqueues `bytes` if within `bound` (always admitting the first record into an empty queue
-    /// so a large snapshot or first message never stalls). Excess records are shed as a congested
-    /// link drops packets and Raft resends what it needs.
-    pub(crate) fn try_push(&self, bytes: Vec<u8>, bound: OutgoingBound) -> bool {
+    /// Enqueues `bytes` using Raft's `sheddable` classification:
+    /// - `sheddable == true` (appends, heartbeats, bulk snapshot chunks): held to `bound`, shed on
+    ///   congestion because Raft resends them.
+    /// - `sheddable == false` (`MsgReadIndex`, `MsgPropose`, `MsgReadIndexResp`, votes, hand-offs):
+    ///   never shed below `hard_bytes`; evicts older sheddable records first and admits up to the
+    ///   replica's `MemoryBudget`-derived `hard_bytes` share so sent-once RPCs are not lost under
+    ///   concurrent follower load.
+    pub(crate) fn try_push_classified(
+        &self,
+        bytes: Vec<u8>,
+        sheddable: bool,
+        bound: OutgoingBound,
+        hard_bytes: u64,
+    ) -> PeerPushOutcome {
         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(mut guard) = self.state.lock() else {
+            return PeerPushOutcome::Closed;
+        };
         if guard.closed {
-            return false;
+            return PeerPushOutcome::Closed;
         }
-        let within_messages = guard.messages.len() < bound.messages.max(1);
-        let within_bytes =
-            guard.messages.is_empty() || guard.bytes.saturating_add(len) <= bound.bytes.max(1);
-        if !within_messages || !within_bytes {
-            return false;
+        let msg_limit = bound.messages.max(1);
+        let byte_limit = bound.bytes.max(1);
+        if sheddable {
+            let within_messages = guard.messages.len() < msg_limit;
+            let within_bytes =
+                guard.messages.is_empty() || guard.bytes.saturating_add(len) <= byte_limit;
+            if !within_messages || !within_bytes {
+                return PeerPushOutcome::Shed;
+            }
+            guard.bytes = guard.bytes.saturating_add(len);
+            guard.messages.push_back(QueuedPeerRecord {
+                bytes,
+                sheddable: true,
+            });
+            self.ready.notify_one();
+            return PeerPushOutcome::Queued { evicted: 0 };
+        }
+        let mut evicted = 0u64;
+        while guard.messages.len() >= msg_limit || guard.bytes.saturating_add(len) > byte_limit {
+            let Some(pos) = guard.messages.iter().position(|rec| rec.sheddable) else {
+                break;
+            };
+            if let Some(removed) = guard.messages.remove(pos) {
+                let removed_len = u64::try_from(removed.bytes.len()).unwrap_or(u64::MAX);
+                guard.bytes = guard.bytes.saturating_sub(removed_len);
+                evicted = evicted.saturating_add(1);
+            }
+        }
+        let hard_limit = hard_bytes.max(byte_limit);
+        if !guard.messages.is_empty() && guard.bytes.saturating_add(len) > hard_limit {
+            return PeerPushOutcome::Full;
         }
         guard.bytes = guard.bytes.saturating_add(len);
-        guard.messages.push_back(bytes);
+        guard.messages.push_back(QueuedPeerRecord {
+            bytes,
+            sheddable: false,
+        });
         self.ready.notify_one();
-        true
+        PeerPushOutcome::Queued { evicted }
     }
 
-    /// Waits event-driven for the next record, or `None` once closed and drained.
+    /// Waits event-driven for the next record, or `None` once closed and drained (or poisoned).
     pub(crate) fn pop(&self) -> Option<Vec<u8>> {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(mut guard) = self.state.lock() else {
+            return None;
+        };
         loop {
-            if let Some(bytes) = guard.messages.pop_front() {
-                let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            if let Some(rec) = guard.messages.pop_front() {
+                let len = u64::try_from(rec.bytes.len()).unwrap_or(u64::MAX);
                 guard.bytes = guard.bytes.saturating_sub(len);
-                return Some(bytes);
+                return Some(rec.bytes);
             }
             if guard.closed {
                 return None;
             }
-            guard = self
-                .ready
-                .wait(guard)
-                .unwrap_or_else(PoisonError::into_inner);
+            let Ok(next) = self.ready.wait(guard) else {
+                return None;
+            };
+            guard = next;
         }
     }
 
     pub(crate) fn close(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.closed = true;
-        self.ready.notify_all();
+        if let Ok(mut guard) = self.state.lock() {
+            guard.closed = true;
+            self.ready.notify_all();
+        }
     }
 }
 
@@ -719,17 +783,39 @@ pub fn serve(config: &Config, ready: impl FnOnce(&str)) -> anyhow::Result<()> {
             Ok(bounds) => bounds,
             Err(e) => break Err(anyhow!("member {}'s replica stopped: {e:?}", config.node)),
         };
-        let out = match handle.drain_wait(learned.messages, after(config.deadline)?) {
+        let room = match handle.outgoing_room() {
+            Ok(room) => room,
+            Err(e) => break Err(anyhow!("member {}'s replica stopped: {e:?}", config.node)),
+        };
+        let out = match handle.drain_wait_classified(learned.messages, after(config.deadline)?) {
             Ok(records) => records,
             Err(e) => break Err(anyhow!("member {}'s replica stopped: {e:?}", config.node)),
         };
         let peer_limit = per_peer_bound(learned, route_count);
+        let hard_bytes = room
+            .checked_div(u64::try_from(route_count).unwrap_or(1).max(1))
+            .unwrap_or(room)
+            .max(1);
         for record in out {
             if shared.cut.load(Ordering::Relaxed) {
                 continue;
             }
-            if let Some(queue) = peers.get(&(record.to, record.route)) {
-                let _ = queue.try_push(record.bytes, peer_limit);
+            if let Some(queue) = peers.get(&(record.outbound.to, record.outbound.route)) {
+                let outcome = queue.try_push_classified(
+                    record.outbound.bytes,
+                    record.sheddable,
+                    peer_limit,
+                    hard_bytes,
+                );
+                if outcome == PeerPushOutcome::Full {
+                    tracing::warn!(
+                        target: "amphora.serve",
+                        event = "peer_non_sheddable_queue_full",
+                        to = record.outbound.to,
+                        route = ?record.outbound.route,
+                        "non-sheddable Raft record refused at hard queue memory room"
+                    );
+                }
             }
         }
     };

@@ -330,10 +330,14 @@ pub(crate) enum MachineDialect {
 }
 
 impl MachineDialect {
-    pub(crate) fn to_engine_dialect(self) -> Arc<dyn Dialect> {
+    fn build_engine_dialect(self) -> (Arc<dyn Dialect>, Option<Arc<ReplicatedPostgresDialect>>) {
         match self {
-            Self::Sqlite => Arc::new(SqliteDialect),
-            Self::Postgres => Arc::new(ReplicatedPostgresDialect::new()),
+            Self::Sqlite => (Arc::new(SqliteDialect), None),
+            Self::Postgres => {
+                let pg = Arc::new(ReplicatedPostgresDialect::new());
+                let dyn_dialect: Arc<dyn Dialect> = pg.clone();
+                (dyn_dialect, Some(pg))
+            }
         }
     }
 }
@@ -378,11 +382,15 @@ fn widen_internal_table_body(
 /// PostgreSQL 19 [`Dialect`] adapter for a Raft-replicated `Versioned` `Machine`:
 /// - keeps Amphora's internal `__amphora_*` Raft metadata tables out of `pg_class` / `pg_attribute`
 ///   with zero `pg_next_oid` consumption (`SqliteDialect` storage SQL);
-/// - guards [`Dialect::next_rowid`] against both cached rowids and live B-tree max rowids so a
-///   promoted follower never collides with rows applied from a prior leader via `apply_resolved`.
+/// - guards [`Dialect::next_rowid`] with per-table atomic counters (no global lock across B-tree
+///   seeks, pruned on DDL/snapshot install) so a promoted follower never collides with rows applied
+///   from a prior leader via `apply_resolved`;
+/// - serializes `pg_next_oid` raises against `CREATE TABLE` OID allocation so concurrent DDL can
+///   never have its allocated OID overwritten by a stale `sync_pg_dialect(false)`.
 struct ReplicatedPostgresDialect {
     inner: PostgresDialect,
-    rowids: std::sync::Mutex<std::collections::HashMap<i64, i64>>,
+    rowids: std::sync::Mutex<std::collections::HashMap<i64, Arc<std::sync::atomic::AtomicI64>>>,
+    oid_mu: std::sync::Mutex<()>,
 }
 
 impl ReplicatedPostgresDialect {
@@ -390,6 +398,39 @@ impl ReplicatedPostgresDialect {
         Self {
             inner: PostgresDialect::new(),
             rowids: std::sync::Mutex::new(std::collections::HashMap::new()),
+            oid_mu: std::sync::Mutex::new(()),
+        }
+    }
+
+    /// Raises `pg_next_oid` monotonically to at least `stored` without overwriting a concurrent
+    /// `allocate_oid` call.
+    fn raise_next_oid(&self, stored: u32) {
+        if stored == 0 {
+            return;
+        }
+        let Ok(_guard) = self.oid_mu.lock() else {
+            return;
+        };
+        let current = self.inner.current_next_oid();
+        if stored > current {
+            self.inner.load_next_oid(stored);
+        }
+    }
+
+    /// Sets `pg_next_oid` to `stored` atomically against concurrent DDL (used after snapshot
+    /// `install()`).
+    fn set_exact_next_oid(&self, stored: u32) {
+        let Ok(_guard) = self.oid_mu.lock() else {
+            return;
+        };
+        self.inner.load_next_oid(stored);
+    }
+
+    /// Evicts cached per-table rowid counters for dropped/replaced tables so `rowids` stays bounded
+    /// by the live schema (`CLAUDE.md §2`).
+    fn prune_rowids(&self, live_roots: &std::collections::HashSet<i64>) {
+        if let Ok(mut rowids) = self.rowids.lock() {
+            rowids.retain(|root, _| live_roots.contains(root));
         }
     }
 }
@@ -449,6 +490,9 @@ impl Dialect for ReplicatedPostgresDialect {
             let widened = widen_internal_table_body(body);
             return SqliteDialect.format_created_table_sql(conn, input, tbl_name, &widened);
         }
+        let _guard = self.oid_mu.lock().map_err(|_| {
+            LimboError::InternalError("replicated postgres OID lock was poisoned".to_owned())
+        })?;
         self.inner
             .format_created_table_sql(conn, input, tbl_name, body)
     }
@@ -458,18 +502,30 @@ impl Dialect for ReplicatedPostgresDialect {
         root_page: i64,
         largest: &mut dyn FnMut() -> amphora_engine::Result<Option<i64>>,
     ) -> amphora_engine::Result<Option<i64>> {
-        let mut rowids = self
-            .rowids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cached = rowids.get(&root_page).copied().unwrap_or(0);
+        let counter = {
+            let mut rowids = self.rowids.lock().map_err(|_| {
+                LimboError::InternalError(
+                    "replicated postgres rowid table lock was poisoned".to_owned(),
+                )
+            })?;
+            Arc::clone(
+                rowids
+                    .entry(root_page)
+                    .or_insert_with(|| Arc::new(std::sync::atomic::AtomicI64::new(0))),
+            )
+        };
         let on_disk = largest()?.unwrap_or(0);
-        let next = cached
-            .max(on_disk)
-            .checked_add(1)
-            .ok_or(LimboError::DatabaseFull)?;
-        rowids.insert(root_page, next);
-        Ok(Some(next))
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            let next = cur
+                .max(on_disk)
+                .checked_add(1)
+                .ok_or(LimboError::DatabaseFull)?;
+            match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(Some(next)),
+                Err(observed) => cur = observed,
+            }
+        }
     }
 
     fn allocates_own_rowids(&self) -> bool {
@@ -497,7 +553,7 @@ impl Dialect for ReplicatedPostgresDialect {
     }
 
     fn load_next_oid(&self, stored: u32) {
-        self.inner.load_next_oid(stored);
+        self.set_exact_next_oid(stored);
     }
 
     fn current_next_oid(&self) -> u32 {
@@ -563,6 +619,8 @@ pub struct Db {
     lock: Option<crate::xgroup::TxnId>,
     /// True while this connection is inside a wait-free MVCC `ReadOnlySnap` closure.
     in_read_only_snap: bool,
+    /// Shared replicated PostgreSQL dialect handle when opened with [`MachineDialect::Postgres`].
+    pg_dialect: Option<Arc<ReplicatedPostgresDialect>>,
 }
 
 /// What a reader's opener and the flusher keep of their database: the engine's handles, then the
@@ -1226,6 +1284,7 @@ impl Db {
             backup: None,
             lock: None,
             in_read_only_snap: false,
+            pg_dialect: None,
         })
     }
 
@@ -1260,7 +1319,8 @@ impl Db {
             inner: MemoryIO::new(),
             storage,
         });
-        let opts = OpenOptions::new(dialect.to_engine_dialect())
+        let (engine_dialect, pg_dialect) = dialect.build_engine_dialect();
+        let opts = OpenOptions::new(engine_dialect)
             .db_opts(
                 DatabaseOpts::new()
                     .with_without_rowid(true)
@@ -1286,6 +1346,7 @@ impl Db {
             backup: None,
             lock: None,
             in_read_only_snap: false,
+            pg_dialect,
         };
         d.exec("PRAGMA foreign_keys = ON")?;
         Ok(d)
@@ -1324,7 +1385,8 @@ impl Db {
         let name = path
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("the path isn't UTF-8: {}", path.display()))?;
-        let mut opts = OpenOptions::new(dialect.to_engine_dialect())
+        let (engine_dialect, pg_dialect) = dialect.build_engine_dialect();
+        let mut opts = OpenOptions::new(engine_dialect)
             .db_opts(
                 DatabaseOpts::new()
                     .with_without_rowid(true)
@@ -1368,6 +1430,7 @@ impl Db {
             backup: None,
             lock: None,
             in_read_only_snap: false,
+            pg_dialect,
         };
         d.exec("PRAGMA foreign_keys = ON")?;
         Ok(d)
@@ -1386,7 +1449,13 @@ impl Db {
             return;
         };
         let stored = storage.header_metadata().pg_next_oid;
-        if exact_oid {
+        if let Some(pg) = &self.pg_dialect {
+            if exact_oid {
+                pg.set_exact_next_oid(stored);
+            } else {
+                pg.raise_next_oid(stored);
+            }
+        } else if exact_oid {
             self.db.dialect().load_next_oid(stored);
         } else if stored > 0 {
             let current = self.db.dialect().current_next_oid();
@@ -1396,7 +1465,8 @@ impl Db {
 
     /// Reparses `sqlite_schema` from live `Versioned` storage into the shared engine `Database`
     /// schema after `apply_resolved` DDL or snapshot `install()` so sibling connections immediately
-    /// observe the new schema version, table definitions, and `pg_class` OIDs.
+    /// observe the new schema version, table definitions, and `pg_class` OIDs, and prunes
+    /// [`ReplicatedPostgresDialect`]'s cached per-table rowid counters against live table roots.
     pub(crate) fn refresh_schema_from_versioned(&self, force: bool) -> anyhow::Result<()> {
         // Run `maybe_reparse_schema` first so `Switch::refresh_if_needed()` synchronizes any
         // `install_snapshot` generation advance (`schema_gen_stale` + `replace_schema_for_gen`)
@@ -1406,6 +1476,15 @@ impl Db {
             self.conn.force_reparse_schema().map_err(fail)?;
         }
         self.conn.maybe_update_schema();
+        if let Some(pg) = &self.pg_dialect {
+            let schema = self.conn.current_schema();
+            let live_roots: std::collections::HashSet<i64> = schema
+                .tables
+                .values()
+                .filter_map(|table| table.btree().map(|btree| btree.root_page))
+                .collect();
+            pg.prune_rowids(&live_roots);
+        }
         Ok(())
     }
 
@@ -1552,6 +1631,7 @@ impl Db {
             backup: None,
             lock: None,
             in_read_only_snap: false,
+            pg_dialect: None,
         };
         d.db.keep_wal_writes(
             d.kept_log_bytes(),
@@ -1620,6 +1700,7 @@ impl Db {
             backup: None,
             lock: None,
             in_read_only_snap: false,
+            pg_dialect: self.pg_dialect.clone(),
         };
         if !is_versioned {
             let keep = pages.unwrap_or_else(|| reader_cache_pages(&peer.conn));
@@ -1760,6 +1841,7 @@ impl Db {
                 backup: None,
                 lock: None,
                 in_read_only_snap: false,
+                pg_dialect: None,
             };
             if !is_versioned {
                 let keep = fixed_pages.unwrap_or_else(|| reader_cache_pages(&r.conn));
@@ -4984,6 +5066,7 @@ mod tests {
                 backup: None,
                 lock: None,
                 in_read_only_snap: false,
+                pg_dialect: None,
             };
             d.db.keep_wal_writes(
                 d.kept_log_bytes(),

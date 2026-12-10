@@ -49,9 +49,7 @@ use hyper_rt::local::LocalStream;
 use hyper_rt::machine::calibration::{Calibration, Policy};
 use hyper_rt::runtime::{LocalRuntime, Runtime, RuntimeConfig};
 use hyper_rt::sync::{OneshotReceiver, OneshotSender, oneshot};
-#[cfg(windows)]
-use hyper_rt::tcp::Serving;
-use hyper_rt::tcp::{ConnectionBudget, TcpStream};
+use hyper_rt::tcp::{ConnectionBudget, Serving, TcpStream};
 use hyper_tls::pki_types::pem::PemObject;
 use hyper_tls::pki_types::{CertificateDer, PrivateKeyDer};
 use hyper_tls::server::WebPkiClientVerifier;
@@ -96,9 +94,9 @@ use crate::replication::ReplicaHandle;
 use crate::serve;
 use crate::serve::{
     ALPN as SERVE_ALPN, CLIENT, CONTROL, Keys, LINE_MAX, Member, NONCE, PG_CONTROL, PG_RECORDS,
-    PeerQueue, PreparedSql, RECORDS, SECRET_MIN, SQL, SQL_VERSION, SQL_VERSION_MIN,
-    SQL_VERSION_SERIALIZATION, SqlAnswer, SqlPipe, SqlRequest, TAG, Table, TlsFiles,
-    per_peer_bound, to_peer,
+    PeerPushOutcome, PeerQueue, PreparedSql, RECORDS, SECRET_MIN, SQL, SQL_VERSION,
+    SQL_VERSION_MIN, SQL_VERSION_SERIALIZATION, SqlAnswer, SqlPipe, SqlRequest, TAG, Table,
+    TlsFiles, per_peer_bound, to_peer,
 };
 use crate::sqlite_wire::server::{run_native_q_loop, spawn_local_listener};
 use crate::sqlite_wire::{FrameWriter, Op, ROWS_MAX, Session, SqliteVersionedDb};
@@ -1211,6 +1209,25 @@ impl Statements for ObservedStatements {
         }
         self.release_if_settled();
         Ok(())
+    }
+
+    fn refuse_flow(
+        &mut self,
+        error: &PgError,
+        flow_on_done: Flow,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        let before = out.len();
+        let flow = self.inner.refuse_flow(error, flow_on_done, out)?;
+        if flow == Flow::Committing {
+            return Ok(self.observe_flow(flow, out.get(before..).unwrap_or_default()));
+        }
+        if let Some(started) = self.started.take() {
+            self.metrics
+                .query_finished(Protocol::Pg, false, started.elapsed());
+        }
+        self.release_if_settled();
+        Ok(flow)
     }
 
     fn bind_execute(
@@ -2523,13 +2540,13 @@ struct ReplicaDrainReady<'a> {
 }
 
 impl Future for ReplicaDrainReady<'_> {
-    type Output = Option<Result<Vec<amphora_api::replication::Outbound>, Refusal>>;
+    type Output = Option<Result<Vec<crate::database::replicated::ClassifiedOutbound>, Refusal>>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if Pin::new(&mut *self.stop).poll(cx).is_ready() {
             return Poll::Ready(None);
         }
-        match self.replica.drain(self.limit) {
+        match self.replica.drain_classified(self.limit) {
             Ok(records) if !records.is_empty() => return Poll::Ready(Some(Ok(records))),
             Err(err) => return Poll::Ready(Some(Err(err))),
             Ok(_) => {}
@@ -2537,192 +2554,12 @@ impl Future for ReplicaDrainReady<'_> {
         if let Err(err) = self.replica.listen(cx.waker().clone()) {
             return Poll::Ready(Some(Err(err)));
         }
-        match self.replica.drain(self.limit) {
+        match self.replica.drain_classified(self.limit) {
             Ok(records) if !records.is_empty() => Poll::Ready(Some(Ok(records))),
             Err(err) => Poll::Ready(Some(Err(err))),
             Ok(_) => Poll::Pending,
         }
     }
-}
-
-enum ServedTcp {
-    #[cfg(windows)]
-    Runtime(Serving),
-    #[cfg(unix)]
-    Addr(SocketAddr),
-}
-
-impl ServedTcp {
-    fn local_addr(&self) -> SocketAddr {
-        match self {
-            #[cfg(windows)]
-            Self::Runtime(serving) => serving.local_addr(),
-            #[cfg(unix)]
-            Self::Addr(addr) => *addr,
-        }
-    }
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-struct ShardConnGuard(Arc<std::sync::atomic::AtomicUsize>);
-
-#[cfg(all(unix, not(target_os = "linux")))]
-impl Drop for ShardConnGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-#[cfg(unix)]
-fn bind_reusable_tcp(
-    addr: SocketAddr,
-    backlog: u32,
-    reuse_port: bool,
-) -> anyhow::Result<hyper_rt::tcp::TcpListener> {
-    let socket = socket2::Socket::new(
-        socket2::Domain::for_address(addr),
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )
-    .map_err(|e| anyhow!("creating TCP socket for {addr}: {e}"))?;
-    if addr.is_ipv6() {
-        socket
-            .set_only_v6(true)
-            .map_err(|e| anyhow!("setting IPV6_V6ONLY on {addr}: {e}"))?;
-    }
-    // POSIX SO_REUSEADDR allows an immediate daemon restart to rebind over kernel TIME_WAIT
-    // sockets while still refusing duplicate active LISTEN binds.
-    socket
-        .set_reuse_address(true)
-        .map_err(|e| anyhow!("setting SO_REUSEADDR on {addr}: {e}"))?;
-    #[cfg(target_os = "linux")]
-    if reuse_port {
-        socket
-            .set_reuse_port(true)
-            .map_err(|e| anyhow!("setting SO_REUSEPORT on {addr}: {e}"))?;
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = reuse_port;
-    socket
-        .bind(&addr.into())
-        .map_err(|e| anyhow!("the OS refused bind on {addr}: {e}"))?;
-    let listen_backlog = i32::try_from(backlog).unwrap_or(i32::MAX).max(1);
-    socket
-        .listen(listen_backlog)
-        .map_err(|e| anyhow!("listening on {addr}: {e}"))?;
-    let owned: hyper_rt::tcp::OwnedStream = std::os::fd::OwnedFd::from(socket);
-    hyper_rt::tcp::TcpListener::from_owned(owned, backlog)
-        .map_err(|e| anyhow!("adopting TCP listener on {addr}: {e}"))
-}
-
-#[cfg(windows)]
-fn serve_tcp_reusable<H, F>(
-    runtime: &Runtime,
-    addr: SocketAddr,
-    backlog: u32,
-    budget: ConnectionBudget,
-    handler: H,
-) -> anyhow::Result<ServedTcp>
-where
-    H: Fn(TcpStream) -> F + Clone + Send + 'static,
-    F: std::future::Future<Output = ()> + 'static,
-{
-    let serving = hyper_rt::tcp::serve(runtime, addr, backlog, budget, handler)
-        .map_err(|e| anyhow!("{e}"))?;
-    Ok(ServedTcp::Runtime(serving))
-}
-
-#[cfg(target_os = "linux")]
-fn serve_tcp_reusable<H, F>(
-    runtime: &Runtime,
-    addr: SocketAddr,
-    backlog: u32,
-    budget: ConnectionBudget,
-    handler: H,
-) -> anyhow::Result<ServedTcp>
-where
-    H: Fn(TcpStream) -> F + Clone + Send + 'static,
-    F: std::future::Future<Output = ()> + 'static,
-{
-    let shards = runtime.shard_ids();
-    if shards.is_empty() {
-        bail!("cannot serve {addr} on runtime with zero shards");
-    }
-    let mut bound = addr;
-    let mut listeners = Vec::with_capacity(shards.len());
-    for _ in shards {
-        let listener = bind_reusable_tcp(bound, backlog, true)?.with_budget(budget.clone());
-        bound = listener
-            .local_addr()
-            .map_err(|e| anyhow!("reading local address for {bound}: {e}"))?;
-        listeners.push(listener);
-    }
-    for (shard, listener) in shards.iter().copied().zip(listeners) {
-        let handler = handler.clone();
-        runtime
-            .spawn_on(shard, async move {
-                while let Ok(stream) = listener.accept().await {
-                    let _ = hyper_rt::futures::spawn_detached(handler(stream));
-                }
-            })
-            .map_err(|e| anyhow!("spawning accept loop on shard {}: {e}", shard.0))?;
-    }
-    Ok(ServedTcp::Addr(bound))
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn serve_tcp_reusable<H, F>(
-    runtime: &Runtime,
-    addr: SocketAddr,
-    backlog: u32,
-    budget: ConnectionBudget,
-    handler: H,
-) -> anyhow::Result<ServedTcp>
-where
-    H: Fn(TcpStream) -> F + Clone + Send + 'static,
-    F: std::future::Future<Output = ()> + 'static,
-{
-    let shards = runtime.shard_ids();
-    let Some(&first_shard) = shards.first() else {
-        bail!("cannot serve {addr} on runtime with zero shards");
-    };
-    let mut targets = Vec::with_capacity(shards.len());
-    for &shard in shards {
-        let holder = runtime
-            .holder_of(shard)
-            .ok_or_else(|| anyhow!("missing slot holder for shard {}", shard.0))?;
-        targets.push((holder, Arc::new(std::sync::atomic::AtomicUsize::new(0))));
-    }
-    let listener = bind_reusable_tcp(addr, backlog, false)?.with_budget(budget);
-    let bound = listener
-        .local_addr()
-        .map_err(|e| anyhow!("reading local address for {addr}: {e}"))?;
-    runtime
-        .spawn_on(first_shard, async move {
-            while let Ok(stream) = listener.accept().await {
-                let Some((holder, count)) = targets
-                    .iter()
-                    .min_by_key(|(_, c)| c.load(Ordering::Acquire))
-                else {
-                    continue;
-                };
-                count.fetch_add(1, Ordering::AcqRel);
-                let guard = ShardConnGuard(Arc::clone(count));
-                let (owned, slot) = stream.into_parts();
-                let handler = handler.clone();
-                let launch = async move {
-                    if let Ok(stream) = TcpStream::from_parts(owned, slot) {
-                        let _ = hyper_rt::futures::spawn_detached(async move {
-                            let _guard = guard;
-                            handler(stream).await;
-                        });
-                    }
-                };
-                let _ = hyper_rt::runtime::submit_to_holder(*holder, launch);
-            }
-        })
-        .map_err(|e| anyhow!("spawning accept loop on shard {}: {e}", first_shard.0))?;
-    Ok(ServedTcp::Addr(bound))
 }
 
 /// Running unified thread-per-core Amphora daemon hosting PG wire (over `<data_dir>/postgres.db`
@@ -2734,9 +2571,9 @@ where
 pub struct Daemon<S = Arc<Database>> {
     storage: S,
     ctx: Arc<DaemonContext>,
-    pg_serving: Option<ServedTcp>,
-    native_serving: Option<ServedTcp>,
-    metrics_serving: Option<ServedTcp>,
+    pg_serving: Option<Serving>,
+    native_serving: Option<Serving>,
+    metrics_serving: Option<Serving>,
     local_path: Option<PathBuf>,
     pg_db_path: Option<PathBuf>,
     runtime: Option<Runtime>,
@@ -3145,7 +2982,7 @@ impl<S> Daemon<S> {
                     .map_err(|e| anyhow!("PG connection budget: {e}"))?;
                 let handler_ctx = Arc::clone(&ctx);
                 let serving =
-                    serve_tcp_reusable(&runtime, addr, backlog, conn_budget, move |stream| {
+                    hyper_rt::tcp::serve(&runtime, addr, backlog, conn_budget, move |stream| {
                         handle_pg_connection(stream, Arc::clone(&handler_ctx))
                     })
                     .map_err(|e| anyhow!("binding PG listener on {addr}: {e}"))?;
@@ -3160,7 +2997,7 @@ impl<S> Daemon<S> {
                     .map_err(|e| anyhow!("native connection budget: {e}"))?;
                 let handler_ctx = Arc::clone(&ctx);
                 let serving =
-                    serve_tcp_reusable(&runtime, addr, backlog, conn_budget, move |stream| {
+                    hyper_rt::tcp::serve(&runtime, addr, backlog, conn_budget, move |stream| {
                         handle_native_connection(stream, Arc::clone(&handler_ctx))
                     })
                     .map_err(|e| anyhow!("binding native listener on {addr}: {e}"))?;
@@ -3180,7 +3017,7 @@ impl<S> Daemon<S> {
                     replica: ctx.storage.replica(),
                 });
                 let metrics_deadline = ctx.deadline;
-                let serving = serve_tcp_reusable(
+                let serving = hyper_rt::tcp::serve(
                     &runtime,
                     addr,
                     metrics_backlog,
@@ -3224,10 +3061,8 @@ impl<S> Daemon<S> {
             ));
         }
         let remote_peer_count = peer_members.iter().filter(|m| m.node != node_id).count();
-        let total_route_count = remote_peer_count
-            .saturating_mul(2)
-            .saturating_mul(relay_groups.len())
-            .max(1);
+        let group_route_count = remote_peer_count.saturating_mul(2).max(1);
+        let total_route_count = group_route_count.saturating_mul(relay_groups.len()).max(1);
         if remote_peer_count > 0 && !relay_groups.is_empty() {
             let shard0 = *runtime
                 .shard_ids()
@@ -3262,6 +3097,10 @@ impl<S> Daemon<S> {
                                 relay_ctx.lifecycle.mark_fenced();
                                 break;
                             };
+                            let Ok(room) = replica.outgoing_room() else {
+                                relay_ctx.lifecycle.mark_fenced();
+                                break;
+                            };
                             let Some(drained) = ReplicaDrainReady {
                                 replica: &replica,
                                 limit: learned.messages,
@@ -3278,12 +3117,41 @@ impl<S> Daemon<S> {
                                     break;
                                 }
                             };
-                            let peer_limit = per_peer_bound(learned, total_route_count);
+                            let peer_limit = per_peer_bound(learned, group_route_count);
+                            let hard_bytes = room
+                                .checked_div(u64::try_from(total_route_count).unwrap_or(1).max(1))
+                                .unwrap_or(room)
+                                .max(1);
                             for record in out {
-                                if let Some(q) = routes.get(&(record.to, record.route))
-                                    && !q.try_push(record.bytes, peer_limit)
+                                if let Some(q) =
+                                    routes.get(&(record.outbound.to, record.outbound.route))
                                 {
-                                    relay_ctx.metrics.peer_record_shed();
+                                    match q.try_push_classified(
+                                        record.outbound.bytes,
+                                        record.sheddable,
+                                        peer_limit,
+                                        hard_bytes,
+                                    ) {
+                                        PeerPushOutcome::Queued { evicted } => {
+                                            for _ in 0..evicted {
+                                                relay_ctx.metrics.peer_record_shed();
+                                            }
+                                        }
+                                        PeerPushOutcome::Shed => {
+                                            relay_ctx.metrics.peer_record_shed();
+                                        }
+                                        PeerPushOutcome::Full => {
+                                            relay_ctx.metrics.peer_record_shed();
+                                            tracing::warn!(
+                                                target: TARGET,
+                                                event = "peer_non_sheddable_queue_full",
+                                                to = record.outbound.to,
+                                                route = ?record.outbound.route,
+                                                "non-sheddable Raft record refused at hard queue memory room"
+                                            );
+                                        }
+                                        PeerPushOutcome::Closed => {}
+                                    }
                                 }
                             }
                         }
@@ -3338,17 +3206,17 @@ impl<S> Daemon<S> {
 
     #[must_use]
     pub fn pg_addr(&self) -> Option<SocketAddr> {
-        self.pg_serving.as_ref().map(ServedTcp::local_addr)
+        self.pg_serving.as_ref().map(Serving::local_addr)
     }
 
     #[must_use]
     pub fn native_addr(&self) -> Option<SocketAddr> {
-        self.native_serving.as_ref().map(ServedTcp::local_addr)
+        self.native_serving.as_ref().map(Serving::local_addr)
     }
 
     #[must_use]
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
-        self.metrics_serving.as_ref().map(ServedTcp::local_addr)
+        self.metrics_serving.as_ref().map(Serving::local_addr)
     }
 
     #[must_use]
@@ -3410,10 +3278,16 @@ impl<S> Daemon<S> {
             .checked_add(self.ctx.deadline)
             .unwrap_or_else(Instant::now);
         let replica = self.ctx.storage.replica();
-        if let Some(pg_replica) = self.ctx.pg_replica() {
-            let _ = pg_replica.transfer_any(drain_until);
-        }
+        // Refuse new admissions and drain all in-flight native & PG sessions BEFORE transferring
+        // leadership of either Raft group, matching `lifecycle::graceful_shutdown`.
         let report = graceful_shutdown(&self.ctx.lifecycle, replica.as_ref(), drain_until);
+        if let Some(pg_replica) = self.ctx.pg_replica() {
+            let transfer_until = Instant::now()
+                .checked_add(self.ctx.deadline)
+                .unwrap_or_else(Instant::now)
+                .max(drain_until);
+            let _ = pg_replica.transfer_any(transfer_until);
+        }
         self.teardown();
         Ok(report)
     }

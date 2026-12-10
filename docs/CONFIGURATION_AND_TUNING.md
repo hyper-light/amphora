@@ -105,12 +105,13 @@ Every flag in [`crates/amphora/src/daemon.rs`](../crates/amphora/src/daemon.rs):
 ```text
 ./amphora-data/
 ├── state.db          # SqliteDialect + Records + native Q/C + Raft replicated state
-├── postgres.db       # PostgresDialect + versioned MVCC storage (single-node PG 19 wire)
-├── raft-log/         # hyper-log durable Raft WAL (barrier-ordered frames, W3D-3b)
+├── postgres.db       # PostgresDialect + versioned MVCC storage (standalone or Raft-replicated PG 19 wire)
+├── raft.log          # hyper-log durable Raft WAL for state.db (barrier-ordered frames, W3D-3b)
+├── postgres-raft.log # hyper-log durable Raft WAL for postgres.db (present when --peers + --pg are enabled)
 └── amphora.sock      # Authenticated AF_UNIX local owner handoff socket
 ```
 
-> **Fail-Closed Safety Note:** Opening two conflicting SQL dialects on the same underlying database file is strictly refused (`s0_3_2_a_second_dialect_on_an_open_database_is_refused`). Likewise, because `postgres.db` is currently node-local, `amphora start --peers ...` defaults `--pg` to `off` and fails closed (`DaemonStartError::ReplicatedPostgresUnsupported`) if you explicitly combine `--peers` with `--pg` until Raft-replicated PostgreSQL storage is enabled for your release.
+> **Fail-Closed Safety Note:** Opening two conflicting SQL dialects on the same underlying database file is strictly refused (`s0_3_2_a_second_dialect_on_an_open_database_is_refused`). In replicated cluster mode (`amphora start --peers ...`), `--pg` defaults to `off` so existing SQLite/Records clusters stay unchanged; pass `--pg <addr>` explicitly to enable Raft-replicated PostgreSQL 19 over `<data>/postgres.db` + `<data>/postgres-raft.log`.
 
 ### Ready-to-Run Deployment Examples
 

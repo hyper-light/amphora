@@ -134,6 +134,13 @@ mod imp {
         stream.fd
     }
 
+    /// Lets a restarting listener rebind immediately over kernel `TIME_WAIT` sockets (`SO_REUSEADDR`)
+    /// without permitting duplicate active listening sockets on Unix (socket(7)).
+    pub(crate) fn set_reuseaddr(stream: &Stream) -> Result<(), RtError> {
+        rustix::net::sockopt::set_socket_reuseaddr(&stream.fd, true)
+            .map_err(|e| refused("setsockopt(SO_REUSEADDR)", e))
+    }
+
     /// Lets every shard bind its own listener to one address, the kernel spreading connections among them
     /// (`SO_REUSEPORT`; on Linux by a hash of the connection's addresses, socket(7)).
     pub(crate) fn set_reuseport(stream: &Stream) -> Result<(), RtError> {
@@ -895,7 +902,7 @@ mod imp {
 }
 
 #[cfg(unix)]
-pub(crate) use imp::set_reuseport;
+pub(crate) use imp::{set_reuseaddr, set_reuseport};
 pub(crate) use imp::{
     OwnedStream, Stream, accept, adopt, bind, connect, into_owned, listen, local_addr, nodelay,
     notsent_lowat, peer_addr, read, read_vectored, set_no_sigpipe, set_notsent_lowat, set_options,
@@ -905,6 +912,8 @@ pub(crate) use imp::{
 /// A stream socket of `addr`'s family, bound to it.
 pub(crate) fn bound(addr: SocketAddr, reuseport: bool) -> Result<Stream, RtError> {
     let stream = stream_socket(Family::of(addr))?;
+    #[cfg(unix)]
+    set_reuseaddr(&stream)?;
     #[cfg(unix)]
     if reuseport {
         set_reuseport(&stream)?;

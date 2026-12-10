@@ -2510,22 +2510,89 @@ fn replicated_mode_supports_pg_listener_and_cli_peers_defaults_pg_off() {
             "replicated PG node {idx} must persist postgres.db-versioned and postgres-raft.log"
         );
     }
-    let mut pg1 = PgClient::connect_plain(nodes[0].pg_addr().unwrap());
-    pg1.log_in();
-    let _ = pg1.query_rows("CREATE TABLE repl_smoke (id integer NOT NULL, val text); ALTER TABLE repl_smoke ADD PRIMARY KEY (id)");
-    let _ = pg1.query_rows("INSERT INTO repl_smoke VALUES (1, 'quorum-ok')");
+    let mut leader_idx = 0usize;
+    let mut leader_term = 0u64;
+    for (idx, node) in nodes.iter().enumerate() {
+        let status = node
+            .pg_replica()
+            .expect("replicated PG daemon must expose pg_replica()")
+            .status()
+            .expect("pg_replica status");
+        if status.leader == (idx as u64) + 1 {
+            leader_idx = idx;
+            leader_term = status.term;
+        }
+    }
+    let follower_idx = (leader_idx + 1) % nodes.len();
+
+    let mut pg_leader = PgClient::connect_plain(nodes[leader_idx].pg_addr().unwrap());
+    pg_leader.log_in();
+    let _ = pg_leader.query_rows("CREATE TABLE repl_smoke (id integer NOT NULL, val text); ALTER TABLE repl_smoke ADD PRIMARY KEY (id)");
+    let _ = pg_leader.query_rows("INSERT INTO repl_smoke VALUES (1, 'leader-quorum-ok')");
+
+    let mut pg_follower = PgClient::connect_plain(nodes[follower_idx].pg_addr().unwrap());
+    pg_follower.log_in();
+    let _ = pg_follower.query_rows("INSERT INTO repl_smoke VALUES (2, 'follower-quorum-ok')");
+
     for (idx, node) in nodes.iter().enumerate() {
         let mut client = PgClient::connect_plain(node.pg_addr().unwrap());
         client.log_in();
-        let (_, rows) = client.query_rows("SELECT id, val FROM repl_smoke WHERE id = 1");
+        let (_, rows) = client.query_rows("SELECT id, val FROM repl_smoke ORDER BY id");
         assert_eq!(
             rows,
-            vec![vec![Some("1".to_owned()), Some("quorum-ok".to_owned())]],
-            "node {} must see replicated PG row via ReadIndex",
+            vec![
+                vec![Some("1".to_owned()), Some("leader-quorum-ok".to_owned())],
+                vec![Some("2".to_owned()), Some("follower-quorum-ok".to_owned())],
+            ],
+            "node {} must see both leader and follower replicated PG rows via ReadIndex",
             idx + 1
         );
     }
-    for node in nodes {
+
+    // Fail over the PG leader via graceful shutdown and verify surviving quorum elects a new
+    // leader and commits a new row cleanly (`D0 S2b`).
+    drop(pg_leader);
+    drop(pg_follower);
+    let mut remaining: Vec<Option<Daemon>> = nodes.into_iter().map(Some).collect();
+    let shutdown_report = remaining[leader_idx].take().unwrap().shutdown().unwrap();
+    assert!(
+        shutdown_report.drained,
+        "replicated PG leader shutdown must drain cleanly: {shutdown_report:?}"
+    );
+    let failover_deadline = Instant::now() + Duration::from_secs(20);
+    let mut new_leader_idx = None;
+    while Instant::now() < failover_deadline && new_leader_idx.is_none() {
+        for (idx, slot) in remaining.iter().enumerate() {
+            if let Some(node) = slot
+                && let Ok(status) = node.pg_replica().unwrap().status()
+                && status.leader != 0
+                && status.leader != (leader_idx as u64) + 1
+                && status.term >= leader_term
+            {
+                new_leader_idx = Some(idx);
+                break;
+            }
+        }
+        if new_leader_idx.is_none() {
+            std::thread::park_timeout(Duration::from_millis(50));
+        }
+    }
+    let survivor_idx = new_leader_idx.expect("surviving PG Raft nodes must elect a new leader");
+    let mut pg_survivor =
+        PgClient::connect_plain(remaining[survivor_idx].as_ref().unwrap().pg_addr().unwrap());
+    pg_survivor.log_in();
+    let _ = pg_survivor.query_rows("INSERT INTO repl_smoke VALUES (3, 'post-failover-ok')");
+    let (_, rows) = pg_survivor.query_rows("SELECT id, val FROM repl_smoke ORDER BY id");
+    assert_eq!(
+        rows,
+        vec![
+            vec![Some("1".to_owned()), Some("leader-quorum-ok".to_owned())],
+            vec![Some("2".to_owned()), Some("follower-quorum-ok".to_owned())],
+            vec![Some("3".to_owned()), Some("post-failover-ok".to_owned())],
+        ],
+        "surviving cluster must preserve prior rows and commit post-failover writes"
+    );
+    for node in remaining.into_iter().flatten() {
         node.shutdown().unwrap();
     }
 

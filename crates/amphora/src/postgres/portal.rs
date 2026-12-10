@@ -38,7 +38,7 @@ use amphora_pg_parser::tree::{LockWait, Node, NodeId, TransactionStmtKind, Tree}
 
 use super::execute::{
     Block, ChangeSource, Executor, LeasedCharge, Ran, ScratchCharge, Stop, Undone, aborted,
-    complete, engine, refusal, unparsed,
+    complete, engine, refusal, refuse_reserved_amphora_names, unparsed,
 };
 use super::extended::{FormatSpec, Object, Paired, Values, text};
 use super::session::{Flow, whole};
@@ -2479,6 +2479,7 @@ impl Executor {
             if self.block == Block::Failed && !what.is_exit() {
                 return Err(aborted());
             }
+            refuse_reserved_amphora_names(&tree, id)?;
             match (what, node) {
                 (What::Optimizable(_), _) => {
                     self.take_snapshot()?;
