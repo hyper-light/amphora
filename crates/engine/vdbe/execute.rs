@@ -25012,12 +25012,17 @@ pub fn op_morsel_aggregate(
         }
         _ => false,
     };
-    let bound;
-    let data: &crate::vdbe::insn::MorselAggregateData = if data
+    let needs_bind = data
         .filter
         .iter()
         .any(|p| matches!(p, Predicate::Parameter { .. }) || on_rowid(p))
-    {
+        || data.joins.iter().any(|join| {
+            join.filter
+                .iter()
+                .any(|p| matches!(p, Predicate::Parameter { .. }))
+        });
+    let bound;
+    let data: &crate::vdbe::insn::MorselAggregateData = if needs_bind {
         let mut filter = Vec::new();
         filter
             .try_reserve_exact(data.filter.len())
@@ -25028,6 +25033,26 @@ pub fn op_morsel_aggregate(
                     .map_err(refused)?,
             );
         }
+        let mut joins = Vec::new();
+        joins
+            .try_reserve_exact(data.joins.len())
+            .map_err(|_| Box::new(LimboError::OutOfMemory))?;
+        for join in &data.joins {
+            let mut join_filter = Vec::new();
+            join_filter
+                .try_reserve_exact(join.filter.len())
+                .map_err(|_| Box::new(LimboError::OutOfMemory))?;
+            for p in &join.filter {
+                join_filter.push(
+                    p.bind(&state.parameters, connection.fp_digits())
+                        .map_err(refused)?,
+                );
+            }
+            joins.push(crate::vdbe::insn::MorselJoinData {
+                filter: join_filter,
+                ..join.clone()
+            });
+        }
         let rowid_range = match data.rowid_alias {
             Some(alias) if data.joins.is_empty() => {
                 crate::vdbe::morsel::rowid_range(&filter, alias, data.rowid_range)
@@ -25036,6 +25061,7 @@ pub fn op_morsel_aggregate(
         };
         bound = crate::vdbe::insn::MorselAggregateData {
             filter,
+            joins,
             rowid_range,
             ..(**data).clone()
         };

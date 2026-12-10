@@ -1104,8 +1104,10 @@ pub(crate) fn column_copy_eligible(plan: &SelectPlan) -> bool {
             _ => return None,
         };
         let col = columns.get(col_idx)?;
-        if matches!(col.affinity(), Affinity::Integer | Affinity::Real)
-            && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset)
+        if matches!(
+            col.affinity(),
+            Affinity::Integer | Affinity::Real | Affinity::Text
+        ) && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset)
         {
             Some(col_idx)
         } else {
@@ -1331,8 +1333,9 @@ fn shape(plan: &SelectPlan, count: bool) -> Option<MorselAggregateData> {
             None
         }
     };
-    // A column a bound parameter is compared with: INTEGER or REAL (lane R10), which the copy and
-    // the morsels read as the serial loop does (`MorselAggregateData::reals`), compared bytewise.
+    // A column a bound parameter is compared with: INTEGER, REAL, or TEXT (lane R10), which the
+    // copy and the morsels read as the serial loop does (`MorselAggregateData::reals`), compared
+    // bytewise under BINARY collation.
     let compared = |expr: &Expr| -> Option<usize> {
         let Expr::Column {
             table: t, column, ..
@@ -1342,7 +1345,10 @@ fn shape(plan: &SelectPlan, count: bool) -> Option<MorselAggregateData> {
         };
         let col = columns.get(*column)?;
         if *t == id
-            && matches!(col.affinity(), Affinity::Integer | Affinity::Real)
+            && matches!(
+                col.affinity(),
+                Affinity::Integer | Affinity::Real | Affinity::Text
+            )
             && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset)
         {
             Some(*column)
@@ -1590,11 +1596,11 @@ fn push_where_predicates(
     false
 }
 
-/// `column op ?` (lane R9), or `? op column`, against an INTEGER or REAL column (lane R10): the
-/// parameter's value is read when the statement runs and converted as the serial loop's comparison
-/// converts it, by the comparison's affinity (SQLite's datatype3 section 4.2: NUMERIC applied to
-/// the parameter, which has no affinity), so a row passes exactly where the serial loop's term
-/// holds.
+/// `column op ?` (lane R9), or `? op column`, against an INTEGER, REAL, or TEXT column (lane R10):
+/// the parameter's value is read when the statement runs and converted as the serial loop's
+/// comparison converts it, by the comparison's affinity (SQLite's datatype3 section 4.2: NUMERIC
+/// or TEXT applied to the parameter, which has no affinity), so a row passes exactly where the
+/// serial loop's term holds.
 fn parameter(
     expr: &Expr,
     column: &impl Fn(&Expr) -> Option<usize>,
@@ -1623,7 +1629,7 @@ fn parameter(
         Some(refs),
         None,
     );
-    if affinity != Affinity::Numeric {
+    if !matches!(affinity, Affinity::Numeric | Affinity::Text) {
         return None;
     }
     let index = std::num::NonZeroUsize::new(usize::try_from(variable.index.get()).ok()?)?;
@@ -2040,27 +2046,36 @@ fn shape_join(
                 }
             }
         }
-        let found = (0..tables.len()).find_map(|at| {
-            let on = |expr: &Expr| side(expr).filter(|&(t, _)| t == at).map(|(_, c)| c);
-            let table: &BTreeTable = tables.get(at)?;
-            predicate(&term.expr, &on, table).map(|p| (at, p))
-        });
         // A table's own term is tested on its rows when that drops no row the join keeps: in a
         // LEFT join, an ON term on the probe (a probe row failing it matches nothing, and the
         // probe's unmatched rows don't appear) and a WHERE term on the build (a build row failing
         // it fails it padded too); in a FULL join, none.
-        let pushed = match (outer, found) {
-            (_, None) => None,
-            (None, found) => found,
-            (Some(MorselOuter::Left | MorselOuter::LeftLink), Some((at, p)))
-                if padded_at.is_some_and(|padded| on_term == (at == padded)) =>
-            {
-                Some((at, p))
+        let can_push = |at: usize| match outer {
+            None => true,
+            Some(MorselOuter::Left | MorselOuter::LeftLink) => {
+                padded_at.is_some_and(|padded| on_term == (at == padded))
             }
-            (Some(_), Some(_)) => None,
+            Some(_) => false,
         };
+        let pushed = (0..tables.len()).find_map(|at| {
+            if !can_push(at) {
+                return None;
+            }
+            let on = |expr: &Expr| side(expr).filter(|&(t, _)| t == at).map(|(_, c)| c);
+            let table: &BTreeTable = tables.get(at)?;
+            let mut preds = Vec::new();
+            push_where_predicates(
+                &term.expr,
+                &on,
+                &on,
+                table,
+                &plan.table_references,
+                &mut preds,
+            )
+            .then_some((at, preds))
+        });
         match pushed {
-            Some((at, found)) => filters.get_mut(at)?.push(found),
+            Some((at, found)) => filters.get_mut(at)?.extend(found),
             None if on_term => on_terms.push(&term.expr),
             None => residual.push(&term.expr),
         }
@@ -2471,17 +2486,29 @@ fn shape_chain(
                 }
             }
         }
-        let found = (0..tables.len()).find_map(|at| {
+        let can_push = |at: usize| match link {
+            Some(link) => link == at && !keeps.get(at).is_some_and(|k| k.right),
+            None => where_at(at),
+        };
+        let pushed = (0..tables.len()).find_map(|at| {
+            if !can_push(at) {
+                return None;
+            }
             let on = |expr: &Expr| side(expr).filter(|&(t, _)| t == at).map(|(_, c)| c);
             let table: &BTreeTable = tables.get(at)?;
-            predicate(&term.expr, &on, table).map(|p| (at, p))
-        });
-        let pushed = found.filter(|(at, _)| match link {
-            Some(link) => link == *at && !keeps.get(*at).is_some_and(|k| k.right),
-            None => where_at(*at),
+            let mut preds = Vec::new();
+            push_where_predicates(
+                &term.expr,
+                &on,
+                &on,
+                table,
+                &plan.table_references,
+                &mut preds,
+            )
+            .then_some((at, preds))
         });
         match (pushed, link) {
-            (Some((at, found)), _) => filters.get_mut(at)?.push(found),
+            (Some((at, found)), _) => filters.get_mut(at)?.extend(found),
             (None, Some(link)) => links_on.get_mut(link)?.push(&term.expr),
             (None, None) => residual.push(&term.expr),
         }

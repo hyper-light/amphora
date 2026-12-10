@@ -7749,6 +7749,9 @@ mod tests {
                  FROM generate_series(1, 2000)",
             )
             .unwrap();
+            conn.versioned_storage()
+                .unwrap()
+                .quiesce_background_checkpoint();
             (db, conn, room)
         };
         let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
@@ -7872,6 +7875,9 @@ mod tests {
                     "INSERT INTO t SELECT value, {vals} FROM generate_series(1, {n})"
                 ))
                 .unwrap();
+                conn.versioned_storage()
+                    .unwrap()
+                    .quiesce_background_checkpoint();
                 // First query pays rent.
                 assert_eq!(rows(&conn, query), want);
                 (db, conn, room)

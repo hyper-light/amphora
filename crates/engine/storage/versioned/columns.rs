@@ -11187,6 +11187,9 @@ mod tests {
                  END FROM generate_series(1, 2000)",
             )
             .unwrap();
+            c.versioned_storage()
+                .unwrap()
+                .quiesce_background_checkpoint();
             (db, c, budget)
         };
         let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
@@ -11480,6 +11483,9 @@ mod tests {
                 insert.run_with_row_callback(|_| Ok(())).unwrap();
             }
             c.execute("COMMIT").unwrap();
+            c.versioned_storage()
+                .unwrap()
+                .quiesce_background_checkpoint();
             (db, c, budget)
         };
         let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
@@ -11595,6 +11601,9 @@ mod tests {
                 "INSERT INTO t SELECT value, printf('Shipping service %04d: dispatched from the regional warehouse with parcel tracking included and delivery confirmation sent by email.', value % 48) FROM generate_series(1, 2000)",
             )
             .unwrap();
+            c.versioned_storage()
+                .unwrap()
+                .quiesce_background_checkpoint();
             (db, c, budget)
         };
         let (_cdb, control, cb) = setup_shipping_services();
@@ -11719,6 +11728,9 @@ mod tests {
                 insert.run_with_row_callback(|_| Ok(())).unwrap();
             }
             c.execute("COMMIT").unwrap();
+            c.versioned_storage()
+                .unwrap()
+                .quiesce_background_checkpoint();
             (db, c, budget)
         };
         let (_scdb, scontrol, _scb) = setup_sensor_metadata();
@@ -11984,6 +11996,9 @@ mod tests {
                 "INSERT INTO t SELECT value, {payloads} FROM generate_series(1, 24)"
             ))
             .unwrap();
+            c.versioned_storage()
+                .unwrap()
+                .quiesce_background_checkpoint();
             (db, c, budget)
         };
         let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
@@ -12214,6 +12229,9 @@ mod tests {
                 c.execute(format!("INSERT INTO t VALUES ({id},{})", fields.join(",")))
                     .unwrap();
             }
+            c.versioned_storage()
+                .unwrap()
+                .quiesce_background_checkpoint();
             (db, c, budget)
         };
         let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
@@ -12496,6 +12514,9 @@ mod tests {
                 "INSERT INTO t SELECT value, {payloads} FROM generate_series(1, 64)"
             ))
             .unwrap();
+            c.versioned_storage()
+                .unwrap()
+                .quiesce_background_checkpoint();
             (db, c, budget)
         };
         let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
@@ -13043,6 +13064,9 @@ mod tests {
                     "INSERT INTO t SELECT value, {payloads} FROM generate_series(1, 4160)"
                 ))
                 .unwrap();
+                c.versioned_storage()
+                    .unwrap()
+                    .quiesce_background_checkpoint();
                 (db, c, budget)
             };
 

@@ -596,6 +596,155 @@ fn defaults_on_star_join_pushes_bloom_filters_into_columnar_copy() {
 }
 
 #[test]
+fn defaults_on_pg_unique_index_pk_star_join_pushes_bloom_filters() {
+    for dialect in BOTH_DIALECTS {
+        let (_db, conn) = open_default_versioned(dialect);
+        let (_db_o, oracle) = open_default_versioned(dialect);
+        oracle.set_parallel_mode(ParallelMode::Off);
+        oracle.set_parallel_join_direct(false);
+        oracle.set_parallel_searched_links(SearchedLinks::Off);
+        oracle.set_vectorized_scans(false);
+        oracle.set_adaptive_joins(false);
+        oracle.set_sorted_fetches(false);
+        let it = match dialect {
+            EngineDialect::Sqlite => "INTEGER",
+            EngineDialect::Postgres => "INT",
+        };
+        for c in [&conn, &oracle] {
+            c.execute(format!(
+                "CREATE TABLE dim_r (id {it} NOT NULL, reg {it}, tg TEXT)"
+            ))
+            .unwrap();
+            c.execute("CREATE UNIQUE INDEX dim_r_pkey ON dim_r (id)")
+                .unwrap();
+            c.execute(format!(
+                "CREATE TABLE dim_c (id {it} NOT NULL, act {it}, wt {it})"
+            ))
+            .unwrap();
+            c.execute("CREATE UNIQUE INDEX dim_c_pkey ON dim_c (id)")
+                .unwrap();
+            c.execute(format!(
+                "CREATE TABLE fact_s (id {it} NOT NULL, rid {it}, cid {it}, grp {it}, amt {it}, qty {it})"
+            ))
+            .unwrap();
+            c.execute("CREATE UNIQUE INDEX fact_s_pkey ON fact_s (id)")
+                .unwrap();
+            c.execute(
+                "INSERT INTO dim_r SELECT value, value % 20, CASE WHEN value % 20 = 3 THEN 'target' ELSE 'other' END FROM generate_series(1, 1000)",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO dim_c SELECT value, CASE WHEN value <= 25 THEN 1 ELSE 0 END, value % 7 FROM generate_series(1, 500)",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO fact_s SELECT value, ((value * 37) % 1000) + 1, ((value * 53) % 500) + 1, value % 256, (value * 17) % 1000, (value % 5) + 1 FROM generate_series(1, 20000)",
+            )
+            .unwrap();
+            c.execute("CREATE INDEX idx_fact_grp ON fact_s (grp)")
+                .unwrap();
+            c.execute("ANALYZE").unwrap();
+        }
+        // Matches PostgreSQL 19 `pg-analysis` lowering: secondary UNIQUE INDEX PKs plus bound
+        // parameters (`$1`/`$2` on PG, `?1`/`?2` on SQLite) for every filter literal.
+        let (sql_int_params, sql_text_param) = match dialect {
+            EngineDialect::Sqlite => (
+                "SELECT COUNT(*), SUM(f.amt) FROM fact_s AS f \
+                 JOIN dim_c AS c ON f.cid = c.id \
+                 JOIN dim_r AS r ON f.rid = r.id \
+                 WHERE c.act = ?1 AND r.reg = ?2",
+                "SELECT COUNT(*), SUM(f.amt) FROM fact_s AS f \
+                 JOIN dim_c AS c ON f.cid = c.id \
+                 JOIN dim_r AS r ON f.rid = r.id \
+                 WHERE c.act = ?1 AND r.tg = ?2",
+            ),
+            EngineDialect::Postgres => (
+                "SELECT COUNT(*), SUM(f.amt) FROM fact_s AS f \
+                 JOIN dim_c AS c ON f.cid = c.id \
+                 JOIN dim_r AS r ON f.rid = r.id \
+                 WHERE c.act = $1 AND r.reg = $2",
+                "SELECT COUNT(*), SUM(f.amt) FROM fact_s AS f \
+                 JOIN dim_c AS c ON f.cid = c.id \
+                 JOIN dim_r AS r ON f.rid = r.id \
+                 WHERE c.act = $1 AND r.tg = $2",
+            ),
+        };
+        let run_bound =
+            |c: &Arc<Connection>, sql: &str, p1: Value, p2: Value| -> Vec<Vec<ExactCell>> {
+                let mut stmt = c.prepare(sql).unwrap();
+                stmt.bind_at(NonZeroUsize::new(1).unwrap(), p1).unwrap();
+                stmt.bind_at(NonZeroUsize::new(2).unwrap(), p2).unwrap();
+                let mut out = Vec::new();
+                stmt.run_with_row_callback(|row| {
+                    out.push(row.get_values().map(ExactCell::from).collect());
+                    Ok(())
+                })
+                .unwrap();
+                out
+            };
+        let eqp = eqp_lines(&conn, sql_int_params);
+        let want = run_bound(
+            &oracle,
+            sql_int_params,
+            Value::from_i64(1),
+            Value::from_i64(3),
+        );
+        for _ in 0..8 {
+            assert_eq!(
+                run_bound(
+                    &conn,
+                    sql_int_params,
+                    Value::from_i64(1),
+                    Value::from_i64(3)
+                ),
+                want,
+                "{dialect:?}: parameterized unique-index PK star join mismatch"
+            );
+        }
+        let k = conn.versioned_storage().unwrap().copy_counts();
+        assert!(
+            k.auto_rented >= 1 && k.joins_served >= 2,
+            "{dialect:?}: defaults-on parameterized star join must serve joins from columnar copy: eqp={eqp:?} {k:?}"
+        );
+        assert!(
+            k.bloom_probes > 0 && k.bloom_rejects >= 15_000,
+            "{dialect:?}: parameterized dimension filters must push into build sides and prune probe rows via columnar Bloom filters (not evaluate unfiltered in residual body): eqp={eqp:?} {k:?}"
+        );
+        // Bound NULL parameter must match serial oracle (`count=0, sum=NULL`), and TEXT parameter
+        // must also match serial oracle and push down cleanly.
+        assert_eq!(
+            run_bound(&conn, sql_int_params, Value::Null, Value::from_i64(3)),
+            run_bound(&oracle, sql_int_params, Value::Null, Value::from_i64(3)),
+            "{dialect:?}: NULL bound parameter parity"
+        );
+        let before_text = conn.versioned_storage().unwrap().copy_counts();
+        let want_text = run_bound(
+            &oracle,
+            sql_text_param,
+            Value::from_i64(1),
+            Value::build_text("target"),
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                run_bound(
+                    &conn,
+                    sql_text_param,
+                    Value::from_i64(1),
+                    Value::build_text("target"),
+                ),
+                want_text,
+                "{dialect:?}: TEXT parameterized star join mismatch"
+            );
+        }
+        let after_text = conn.versioned_storage().unwrap().copy_counts();
+        assert!(
+            after_text.bloom_rejects.saturating_sub(before_text.bloom_rejects) >= 15_000,
+            "{dialect:?}: TEXT parameterized dimension filter must push into build side and prune probe rows: before={before_text:?} after={after_text:?}"
+        );
+    }
+}
+
+#[test]
 fn ungrouped_aggregates_auto_rent_and_avoid_repeated_sizer_rebuilds() {
     for dialect in BOTH_DIALECTS {
         for mode in [ParallelMode::Off, ParallelMode::On] {
