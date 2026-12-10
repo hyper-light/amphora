@@ -44,7 +44,7 @@ use smallvec::SmallVec;
 use std::any::Any;
 use std::cmp::Ordering as CmpOrdering;
 use std::fmt::Display;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 #[cfg(feature = "simulator")]
 use std::path::Path;
 #[cfg(not(target_family = "wasm"))]
@@ -1164,6 +1164,86 @@ impl AtomicConnectionMetrics {
 /// If you add a setting that affects SQL compilation or execution, call
 /// `bump_prepare_context_generation()` in its setter so cached prepared
 /// statements know they need to be reprepared.
+/// Connection-local schema snapshot paired with the `Database::schema` publish epoch it was last
+/// reconciled against (`0` whenever local mutations invalidate it) and an atomic copy of its
+/// `schema_version` for lock-free version checks (`no-shared-writes`).
+pub(crate) struct ConnSchema {
+    inner: RwLock<Arc<Schema>>,
+    adopted_epoch: AtomicU64,
+    schema_version: AtomicU32,
+}
+
+impl ConnSchema {
+    #[inline]
+    pub(crate) fn new(schema: Arc<Schema>, adopted_epoch: u64) -> Self {
+        let version = schema.schema_version;
+        Self {
+            inner: RwLock::new(schema),
+            adopted_epoch: AtomicU64::new(adopted_epoch),
+            schema_version: AtomicU32::new(version),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read(&self) -> crate::sync::RwLockReadGuard<'_, Arc<Schema>> {
+        self.inner.read()
+    }
+
+    #[inline]
+    pub(crate) fn write(&self) -> ConnSchemaWriteGuard<'_> {
+        let guard = self.inner.write();
+        self.adopted_epoch.store(0, Ordering::Release);
+        ConnSchemaWriteGuard {
+            guard,
+            schema_version: &self.schema_version,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn adopted_epoch(&self) -> u64 {
+        self.adopted_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn set_adopted_epoch(&self, epoch: u64) {
+        self.adopted_epoch.store(epoch, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn version(&self) -> u32 {
+        self.schema_version.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) struct ConnSchemaWriteGuard<'a> {
+    guard: crate::sync::RwLockWriteGuard<'a, Arc<Schema>>,
+    schema_version: &'a AtomicU32,
+}
+
+impl Deref for ConnSchemaWriteGuard<'_> {
+    type Target = Arc<Schema>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for ConnSchemaWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for ConnSchemaWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.schema_version
+            .store(self.guard.schema_version, Ordering::Release);
+    }
+}
+
 pub struct Connection {
     /// Amphora (AUDIT 3.3): this connection's own count of its sampled seeks, hash builds and
     /// hash probes (`LearnedCosts::sampled`), so no shared counter is written on every run.
@@ -1182,7 +1262,7 @@ pub struct Connection {
     pub(crate) db: Arc<Database>,
     pub(super) context: Option<Arc<dyn Any + Send + Sync>>,
     pub(crate) pager: ArcSwap<Pager>,
-    pub(crate) schema: RwLock<Arc<Schema>>,
+    pub(crate) schema: ConnSchema,
     /// Per-database schema cache (database_index -> schema)
     /// Loaded lazily to avoid copying all schemas on connection open
     pub(super) database_schemas: RwLock<HashMap<usize, Arc<Schema>>>,
@@ -2776,6 +2856,16 @@ impl Connection {
         let mut schema_ref = self.schema.write();
         let _mutation_guard = self.begin_schema_mutation();
         *schema_ref = schema;
+    }
+
+    #[inline]
+    fn replace_main_schema_with_epoch(&self, schema: Arc<Schema>, adopted_epoch: u64) {
+        let mut schema_ref = self.schema.write();
+        let _mutation_guard = self.begin_schema_mutation();
+        let version = schema.schema_version;
+        *schema_ref = schema;
+        self.schema.schema_version.store(version, Ordering::Release);
+        self.schema.set_adopted_epoch(adopted_epoch);
     }
 
     #[cfg(test)]
@@ -6608,10 +6698,23 @@ impl Connection {
     }
 
     /// Takes the database's schema as the connection's when it has changed since the connection's
-    /// was taken.
+    /// was taken. Fast-paths lock-free when this connection's adopted epoch matches the database's
+    /// atomic publish epoch (`no-shared-writes`).
+    #[inline]
     fn adopt_database_schema(&self) {
-        let current_schema = self.schema.read().clone();
+        let db_epoch = self.db.schema.epoch();
+        if self.schema.adopted_epoch() == db_epoch {
+            return;
+        }
+        self.adopt_database_schema_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn adopt_database_schema_slow(&self) {
         let schema = self.db.schema.lock();
+        let observed_epoch = self.db.schema.epoch();
+        let current_schema = self.schema.read().clone();
         // MVCC checkpoint can publish physical btree roots into the shared
         // schema without changing SQLite's schema cookie. If this connection
         // still has the older schema snapshot, prepared statements must be
@@ -6620,6 +6723,7 @@ impl Connection {
             || self.has_mvcc_schema_snapshot_changed_with_same_version(&current_schema, &schema)
         {
             let mut adopted = schema.clone();
+            let mut diverged = false;
             // Resolve placeholder (negative) roots to the real pages a checkpoint has
             // materialized, so consumers that skip negative roots (integrity_check) see them.
             // Only a schema with such a root is copied: a copy is not the database's schema, so
@@ -6628,13 +6732,23 @@ impl Connection {
             let mv_store_guard = self.db.get_mv_store();
             if let Some(mv_store) = mv_store_guard.as_ref() {
                 if has_resolvable_negative_root(&adopted, mv_store) {
-                    if let Ok(schema) = Schema::try_make_mut(&mut adopted) {
-                        mv_store.resolve_schema_negative_roots(schema);
+                    if let Ok(resolved) = Schema::try_make_mut(&mut adopted) {
+                        mv_store.resolve_schema_negative_roots(resolved);
+                        diverged = true;
                     }
                 }
             }
-            self.replace_main_schema(adopted);
+            self.replace_main_schema_with_epoch(adopted, if diverged { 0 } else { observed_epoch });
             self.bump_prepare_context_generation();
+        } else {
+            // Hold the connection's schema read lock while recording `observed_epoch` so any
+            // concurrent `self.schema.write()` either completes before this check (causing
+            // `Arc::ptr_eq` to fail because `current_schema` keeps strong_count >= 2) or waits
+            // until after this store and clears `adopted_epoch` back to `0`.
+            let guard = self.schema.read();
+            if Arc::ptr_eq(&current_schema, &guard) {
+                self.schema.set_adopted_epoch(observed_epoch);
+            }
         }
     }
 
@@ -7805,6 +7919,11 @@ impl Connection {
 
     pub fn current_schema(&self) -> Arc<Schema> {
         self.schema.read().clone()
+    }
+
+    #[inline]
+    pub fn schema_version(&self) -> u32 {
+        self.schema.version()
     }
 
     pub fn attached_database_names(&self) -> Vec<String> {
