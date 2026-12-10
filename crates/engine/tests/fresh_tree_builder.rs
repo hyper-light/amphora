@@ -2132,8 +2132,8 @@ fn fresh_tree_column_feed_ops_charged_to_memory_budget() {
         "column feed extraction must be charged to MemoryBudget: peak_no_feed={peak_no_feed}, peak_with_feed={peak_with_feed}, expected_row_bytes={expected_bytes}"
     );
 
-    // Also verify tight `MemoryBudget` refusal when headroom allows redo encoding but cannot fit
-    // the budgeted column-feed ops buffer -> typed `MemoryBudget` and exact budget return to 0.
+    // Under tight headroom that fits redo encoding but not column-feed extraction, the primary
+    // row-store commit still succeeds, marks the column feed lost, and returns its budget to 0.
     {
         let disk = Arc::new(Simulated::new(982, 1).unwrap());
         let source = Arc::new(PeakSource::new(64 * 1024 * 1024));
@@ -2162,14 +2162,19 @@ fn fresh_tree_column_feed_ops_charged_to_memory_budget() {
         let headroom = peak_no_feed.saturating_add(4 * 1024);
         let squeeze = source.room().unwrap().saturating_sub(headroom);
         source.take("test squeeze column ops", squeeze).unwrap();
-        let err = db.commit(txn, &mut d, db.lane(), true);
+        let res = db.commit(txn, &mut d, db.lane(), true);
         source.give(squeeze);
-        assert!(
-            matches!(err, Err(LimboError::MemoryBudget(_))),
-            "expected MemoryBudget under tight headroom for column ops, got {err:?}"
+        assert_eq!(
+            res.expect(
+                "row-store commit must succeed even when column-feed staging hits MemoryBudget"
+            ),
+            1
         );
-        assert!(scan_all(&db, 0).is_empty());
+        let expected_rows: Vec<(Vec<u8>, Vec<u8>)> =
+            rows.iter().map(|(k, v)| (k.to_vec(), v.clone())).collect();
+        assert_eq!(scan_all(&db, 0), expected_rows);
         assert_eq!(feed.counts().offered, 0);
+        assert_eq!(feed.counts().lost, 1);
         assert_eq!(db.v.clock.budget().held(), 0);
     }
 }
