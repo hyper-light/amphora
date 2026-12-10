@@ -12751,20 +12751,19 @@ impl FreshCopySession {
         self.mark_conn_write_tx();
         let count_usize =
             usize::try_from(self.row_count).map_err(|_| LimboError::IntegerOverflow)?;
-        let Some(base_rowid) = cursor.next_rowid_block(count_usize)? else {
+        let count_i64 = i64::try_from(self.row_count).map_err(|_| LimboError::IntegerOverflow)?;
+        let Some(base_max) = cursor.next_rowid_block(count_usize)? else {
             return Err(LimboError::InternalError(
                 "fresh copy rowid allocation exhausted".into(),
             ));
         };
-        let max_rowid = base_rowid
-            .checked_add(
-                i64::try_from(self.row_count.saturating_sub(1))
-                    .map_err(|_| LimboError::IntegerOverflow)?,
-            )
+        let first_rowid = base_max.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        let max_rowid = base_max
+            .checked_add(count_i64)
             .ok_or(LimboError::IntegerOverflow)?;
 
         let mut pos = 0usize;
-        let mut next_rowid = base_rowid;
+        let mut next_rowid = first_rowid;
         let mut keys: Vec<[u8; 8]> = Vec::new();
         let mut spans: Vec<(usize, usize)> = Vec::new();
         let chunk_cap = LEAF_BATCH_ROWS;

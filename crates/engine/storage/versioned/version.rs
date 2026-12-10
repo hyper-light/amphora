@@ -14440,6 +14440,10 @@ impl Versioned {
         seed: Option<i64>,
         after: Option<i64>,
     ) -> Result<Option<(i64, Option<i64>)>> {
+        if txn.has_staged_fresh_tree(tree_id) {
+            let mut d = Descender::new();
+            self.demote_staged_fresh_trees(&mut d, txn)?;
+        }
         let txn_id = txn.id;
         self.with_tree_for_txn(tree_id, txn_id, |vt| {
             let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt)?;
@@ -14465,6 +14469,10 @@ impl Versioned {
         tree_id: u64,
         count: i64,
     ) -> Result<RowidTryAlloc<i64>> {
+        if txn.has_staged_fresh_tree(tree_id) {
+            let mut d = Descender::new();
+            self.demote_staged_fresh_trees(&mut d, txn)?;
+        }
         let txn_id = txn.id;
         let is_provisional = txn.provisional_made().contains(&tree_id);
         self.with_tree_for_txn(tree_id, txn_id, |vt| {
@@ -14497,6 +14505,10 @@ impl Versioned {
         seed: Option<i64>,
         count: i64,
     ) -> Result<Option<i64>> {
+        if txn.has_staged_fresh_tree(tree_id) {
+            let mut d = Descender::new();
+            self.demote_staged_fresh_trees(&mut d, txn)?;
+        }
         let txn_id = txn.id;
         self.with_tree_for_txn(tree_id, txn_id, |vt| {
             let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt)?;
