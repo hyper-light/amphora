@@ -2294,7 +2294,7 @@ pub struct Executor {
     replica: Option<PgReplica>,
     /// Active speculative Raft write capture (`Some` while writing inside Raft mode).
     replicated_spec: Option<ReplicatedSpec>,
-    /// Latest linearizable `ReadIndex` point acquired for the current replicated query/transaction.
+    /// Linearizable `ReadIndex` point for the replicated step currently executing; cleared when it finishes.
     replicated_rp: Option<AppliedReadPoint>,
     /// Last observed `catalog_epoch` for lock-free catalog/prepared/portal invalidation.
     replicated_catalog_epoch: u64,
@@ -4604,6 +4604,7 @@ impl Executor {
             Block::None | Block::Started | Block::Implicit => self.end_returning_oid(),
             Block::Explicit | Block::Failed => {
                 self.block = Block::Failed;
+                self.replicated_rp = None;
                 for portal in self.portals.values_mut() {
                     portal.fail();
                 }
@@ -4714,9 +4715,7 @@ impl Executor {
                 if defer_implicit {
                     out.extend_from_slice(&staged);
                 }
-                if self.replicated_spec.is_none() {
-                    self.replicated_rp = None;
-                }
+                self.replicated_rp = None;
                 self.release_idle_lease();
                 Ok(Flow::Done)
             }
@@ -6123,9 +6122,7 @@ impl Executor {
             self.replicated_rp = None;
             self.release_idle_lease();
         } else {
-            if self.replicated_spec.is_none() {
-                self.replicated_rp = None;
-            }
+            self.replicated_rp = None;
             if self.shrink_empty_scratch()
                 && let Some(lease) = &self.lease
             {
@@ -6179,11 +6176,7 @@ impl Executor {
                 self.extended_immediate(Message::Close(object.as_ref()), out)
             }
         };
-        // Never leak a statement's ReadIndex point across subsequent extended messages
-        // (e.g. `Parse+Flush` -> `Bind+Execute` or consecutive `READ COMMITTED` statements).
-        if self.replicated_spec.is_none() || self.renews_in_block() {
-            self.replicated_rp = None;
-        }
+        self.replicated_rp = None;
         res
     }
 
@@ -7271,7 +7264,6 @@ impl Statements for Executor {
             if self.block != Block::Failed
                 && (self.replicated_spec.is_none() || renews)
                 && !matches!(message, Message::Close(_))
-                && self.replicated_rp.is_none()
             {
                 let owned = match message {
                     Message::Parse {
@@ -7413,9 +7405,7 @@ impl Statements for Executor {
             let deferred = self.replicated_deferred_out.take();
             out.extend_from_slice(&deferred);
         }
-        if self.replicated_spec.is_none() {
-            self.replicated_rp = None;
-        }
+        self.replicated_rp = None;
         match self.flush_fused(out)? {
             FlushOutcome::Done => {
                 self.release_idle_lease();
@@ -9357,6 +9347,284 @@ mod tests {
                 .0,
                 vec!["42P07".to_owned()]
             );
+        }
+    }
+
+    /// T-PG.10.1 / AC-T1.1.1: a READ COMMITTED explicit transaction on a replica that has already
+    /// written must never leak `replicated_rp` across `SimpleQuery`, `Sync`, `Flush`, or errors;
+    /// every subsequent renewing `Bind` (`SELECT`) or `Execute` (DML) must acquire a fresh Raft
+    /// `ReadIndex` barrier (`Flow::Committing`) and observe concurrent commits, while
+    /// `REPEATABLE READ` and `SERIALIZABLE` keep their first snapshot pinned throughout.
+    #[test]
+    fn replicated_read_committed_never_leaks_read_point_across_simple_sync_flush_or_repeated_bind()
+    {
+        use super::super::runtime::{PgRuntime, ReplicatedPgOpen};
+        use super::super::session::Statements;
+        use amphora_api::replication::{Durability, QuorumPolicy, ReplicaConfig};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct ThreadWaker(std::thread::Thread);
+        impl Wake for ThreadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        fn settle(exec: &mut Executor, mut flow: Flow, out: &mut Vec<u8>) -> Flow {
+            let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while flow == Flow::Committing {
+                let mut cx = Context::from_waker(&waker);
+                while exec.poll_commit(&mut cx) == Poll::Pending {
+                    assert!(
+                        Instant::now() < deadline,
+                        "replicated PG operation timed out waiting on Raft"
+                    );
+                    std::thread::park_timeout(Duration::from_millis(50));
+                }
+                flow = exec.finish_commit(out).unwrap();
+            }
+            flow
+        }
+
+        fn parse_body(name: &str, sql: &str) -> Vec<u8> {
+            [name.as_bytes(), b"\0", sql.as_bytes(), b"\0\0\0"].concat()
+        }
+
+        fn bind_body(portal: &str, statement: &str) -> Vec<u8> {
+            [
+                portal.as_bytes(),
+                b"\0",
+                statement.as_bytes(),
+                b"\0\0\0\0\0\0\0",
+            ]
+            .concat()
+        }
+
+        fn exec_body(portal: &str) -> Vec<u8> {
+            [portal.as_bytes(), b"\0\0\0\0\0"].concat()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("postgres.db");
+        let log_path = dir.path().join("postgres-raft.log");
+        let budget = crate::memory::process();
+        let until = Instant::now() + Duration::from_secs(15);
+        let runtime = PgRuntime::open_replicated(ReplicatedPgOpen {
+            path: &db_path,
+            log_path: &log_path,
+            config: ReplicaConfig {
+                node_id: 1,
+                voters: vec![1],
+                learners: Vec::new(),
+                bootstrap: None,
+            },
+            durability: Durability::Persisted,
+            policy: QuorumPolicy::default(),
+            budget: &budget,
+            require_tls: false,
+            deadline: Duration::from_secs(10),
+            until,
+        })
+        .unwrap();
+        runtime
+            .replica
+            .as_ref()
+            .unwrap()
+            .wait_leader(0, until)
+            .unwrap();
+
+        let role = SessionRole {
+            name: "alice",
+            superuser: true,
+        };
+        let mut block = runtime.db.session(role, "UTC", 1).unwrap();
+        let mut other = runtime.db.session(role, "UTC", 2).unwrap();
+
+        let run_simple = |exec: &mut Executor, sql: &str| -> (Flow, Vec<u8>) {
+            let mut out = Vec::new();
+            let first = exec.simple_query(sql, &mut out).unwrap();
+            let final_flow = settle(exec, first, &mut out);
+            assert_eq!(final_flow, Flow::Done, "{sql}");
+            assert_eq!(sqlstates(&out), Vec::<String>::new(), "{sql}");
+            (first, out)
+        };
+        let run_extended = |exec: &mut Executor, tag: u8, body: &[u8]| -> (Flow, Vec<u8>) {
+            let mut out = Vec::new();
+            let first = exec
+                .extended(Message::read(tag, body).unwrap(), &mut out)
+                .unwrap();
+            let final_flow = settle(exec, first, &mut out);
+            assert_eq!(final_flow, Flow::Done);
+            assert_eq!(sqlstates(&out), Vec::<String>::new());
+            (first, out)
+        };
+        let run_sync = |exec: &mut Executor| {
+            let mut out = Vec::new();
+            let flow = exec.sync(&mut out).unwrap();
+            assert_eq!(settle(exec, flow, &mut out), Flow::Done);
+            assert_eq!(sqlstates(&out), Vec::<String>::new());
+        };
+        let run_flush = |exec: &mut Executor| {
+            let mut out = Vec::new();
+            let flow = exec.flush(&mut out).unwrap();
+            assert_eq!(settle(exec, flow, &mut out), Flow::Done);
+            assert_eq!(sqlstates(&out), Vec::<String>::new());
+        };
+
+        run_simple(
+            &mut block,
+            "CREATE TABLE seen (id bigint NOT NULL, v bigint); ALTER TABLE seen ADD PRIMARY KEY (id)",
+        );
+        run_simple(
+            &mut block,
+            "INSERT INTO seen VALUES (1, 10), (2, 20), (3, 30)",
+        );
+
+        // 1. Exact Landing #91 P1 sequence: SimpleQuery BEGIN -> UPDATE -> SELECT -> Parse+Sync -> Bind.
+        run_simple(&mut block, "BEGIN");
+        run_simple(&mut block, "UPDATE seen SET v = 11 WHERE id = 1");
+        let (_, simple_out) = run_simple(&mut block, "SELECT v FROM seen WHERE id = 1");
+        assert_eq!(first_columns(&simple_out), vec![Some("11".to_owned())]);
+        run_simple(&mut other, "UPDATE seen SET v = 21 WHERE id = 2");
+
+        run_extended(
+            &mut block,
+            b'P',
+            &parse_body("by_id", "SELECT v FROM seen WHERE id = 2"),
+        );
+        run_sync(&mut block);
+
+        let (bind_flow, _) = run_extended(&mut block, b'B', &bind_body("", "by_id"));
+        assert_eq!(
+            bind_flow,
+            Flow::Committing,
+            "Bind after SimpleQuery + Parse + Sync in READ COMMITTED block must acquire ReadIndex"
+        );
+        let (_, exec_out) = run_extended(&mut block, b'E', &exec_body(""));
+        assert_eq!(first_columns(&exec_out), vec![Some("21".to_owned())]);
+        run_sync(&mut block);
+
+        // 2. SimpleQuery -> Flush -> repeated Bind on the same prepared SELECT.
+        run_simple(&mut other, "UPDATE seen SET v = 22 WHERE id = 2");
+        run_simple(&mut block, "SELECT v FROM seen WHERE id = 1");
+        run_flush(&mut block);
+        let (bind_after_flush, _) = run_extended(&mut block, b'B', &bind_body("", "by_id"));
+        assert_eq!(
+            bind_after_flush,
+            Flow::Committing,
+            "Bind after SimpleQuery + Flush in READ COMMITTED block must acquire ReadIndex"
+        );
+        let (_, exec_out) = run_extended(&mut block, b'E', &exec_body(""));
+        assert_eq!(first_columns(&exec_out), vec![Some("22".to_owned())]);
+        run_sync(&mut block);
+
+        // 3. Repeated Bind+Execute+Sync on the same prepared SELECT across another remote commit.
+        run_simple(&mut other, "UPDATE seen SET v = 23 WHERE id = 2");
+        let (bind_again, _) = run_extended(&mut block, b'B', &bind_body("", "by_id"));
+        assert_eq!(
+            bind_again,
+            Flow::Committing,
+            "repeated Bind on prepared SELECT in READ COMMITTED block must acquire ReadIndex"
+        );
+        let (_, exec_out) = run_extended(&mut block, b'E', &exec_body(""));
+        assert_eq!(first_columns(&exec_out), vec![Some("23".to_owned())]);
+        run_sync(&mut block);
+
+        // 4. Prepared DML Execute after SimpleQuery must also acquire ReadIndex.
+        run_extended(
+            &mut block,
+            b'P',
+            &parse_body("bump", "UPDATE seen SET v = v + 1 WHERE id = 2"),
+        );
+        run_sync(&mut block);
+        run_simple(&mut block, "SELECT v FROM seen WHERE id = 2");
+        run_extended(&mut block, b'B', &bind_body("", "bump"));
+        let (dml_flow, _) = run_extended(&mut block, b'E', &exec_body(""));
+        assert_eq!(
+            dml_flow,
+            Flow::Committing,
+            "Execute of prepared DML after SimpleQuery in READ COMMITTED block must acquire ReadIndex"
+        );
+        run_sync(&mut block);
+
+        // 5. Multi-statement SimpleQuery inside READ COMMITTED block sees remote commit and clears rp.
+        run_simple(&mut other, "UPDATE seen SET v = 31 WHERE id = 3");
+        let (multi_flow, multi_out) = run_simple(
+            &mut block,
+            "SELECT v FROM seen WHERE id = 3; UPDATE seen SET v = v + 1 WHERE id = 1",
+        );
+        assert_eq!(multi_flow, Flow::Committing);
+        assert_eq!(first_columns(&multi_out), vec![Some("31".to_owned())]);
+        let (bind_after_multi, _) = run_extended(&mut block, b'B', &bind_body("", "by_id"));
+        assert_eq!(
+            bind_after_multi,
+            Flow::Committing,
+            "Bind after multi-statement SimpleQuery in READ COMMITTED block must acquire ReadIndex"
+        );
+        let (_, exec_out) = run_extended(&mut block, b'E', &exec_body(""));
+        assert_eq!(first_columns(&exec_out), vec![Some("24".to_owned())]);
+        run_sync(&mut block);
+        run_simple(&mut block, "COMMIT");
+
+        let (_, committed) = run_simple(&mut other, "SELECT v FROM seen ORDER BY id");
+        assert_eq!(
+            first_columns(&committed),
+            vec![
+                Some("12".to_owned()),
+                Some("24".to_owned()),
+                Some("31".to_owned()),
+            ]
+        );
+
+        // 6. Refusal inside a READ COMMITTED explicit block clears replicated_rp.
+        run_simple(&mut block, "BEGIN");
+        run_simple(&mut block, "UPDATE seen SET v = 99 WHERE id = 1");
+        let mut err_out = Vec::new();
+        let err_flow = block
+            .simple_query("INSERT INTO seen VALUES (1, 100)", &mut err_out)
+            .unwrap();
+        assert_eq!(settle(&mut block, err_flow, &mut err_out), Flow::Done);
+        assert_eq!(sqlstates(&err_out), vec!["23505".to_owned()]);
+        assert!(block.replicated_rp.is_none());
+        run_simple(&mut block, "ROLLBACK");
+
+        // 7. REPEATABLE READ and SERIALIZABLE keep their first snapshot pinned without extra ReadIndex.
+        run_extended(
+            &mut block,
+            b'P',
+            &parse_body("cnt", "SELECT count(*) FROM seen"),
+        );
+        run_sync(&mut block);
+        for (iso, new_id) in [("REPEATABLE READ", 4), ("SERIALIZABLE", 5)] {
+            run_simple(&mut block, &format!("BEGIN ISOLATION LEVEL {iso}"));
+            run_simple(&mut block, "UPDATE seen SET v = 0 WHERE id = 1");
+            run_simple(
+                &mut other,
+                &format!("INSERT INTO seen VALUES ({new_id}, 99)"),
+            );
+            let expected = (new_id - 1).to_string();
+            let (sq_flow, sq_out) = run_simple(&mut block, "SELECT count(*) FROM seen");
+            assert_eq!(
+                sq_flow,
+                Flow::Done,
+                "{iso} SimpleQuery after own write must keep pinned snapshot without ReadIndex"
+            );
+            assert_eq!(first_columns(&sq_out), vec![Some(expected.clone())]);
+
+            let (ext_flow, _) = run_extended(&mut block, b'B', &bind_body("", "cnt"));
+            assert_eq!(
+                ext_flow,
+                Flow::Done,
+                "{iso} extended Bind after own write must keep pinned snapshot without ReadIndex"
+            );
+            let (_, ext_out) = run_extended(&mut block, b'E', &exec_body(""));
+            assert_eq!(first_columns(&ext_out), vec![Some(expected)]);
+            run_sync(&mut block);
+            run_simple(&mut block, "ROLLBACK");
         }
     }
 }

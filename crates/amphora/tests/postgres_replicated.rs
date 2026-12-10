@@ -2328,3 +2328,112 @@ fn replicated_pg_pipelined_replies_keep_the_order_of_their_requests() {
     }
     cluster.shutdown_all();
 }
+
+/// Do: in a READ COMMITTED block on node 0 after its own write, prepare one `SELECT` once and
+/// re-bind it repeatedly across commits made on nodes 1 and 2, interleaving `SimpleQuery`,
+/// `Parse+Sync`, `Parse+Flush`, and a two-statement `SimpleQuery`; then run the same prepared
+/// `SELECT` inside `REPEATABLE READ` and `SERIALIZABLE` blocks. Expect: under READ COMMITTED every
+/// `Bind` acquires a fresh `ReadIndex` barrier and sees the latest cross-node commit plus the
+/// block's own writes; under REPEATABLE READ and SERIALIZABLE the first snapshot stays pinned.
+#[test]
+fn replicated_pg_read_committed_prepared_select_renews_across_remote_commits_and_flush() {
+    let cluster = PgCluster::start();
+    let mut block = PgClient::log_in_alice(cluster.pg_addr(0));
+    let mut peer_a = PgClient::log_in_alice(cluster.pg_addr(1));
+    let mut peer_b = PgClient::log_in_alice(cluster.pg_addr(2));
+    block
+        .simple(
+            "CREATE TABLE fresh (id bigint NOT NULL, v bigint); ALTER TABLE fresh ADD PRIMARY KEY (id)",
+        )
+        .assert_ok("create fresh");
+    block
+        .simple("INSERT INTO fresh VALUES (1, 10), (2, 20), (3, 30)")
+        .assert_ok("seed fresh");
+    let row = |id: &str, v: &str| vec![Some(id.to_owned()), Some(v.to_owned())];
+
+    block.simple("BEGIN").assert_ok("begin rc");
+    block
+        .simple("UPDATE fresh SET v = 11 WHERE id = 1")
+        .assert_ok("own write");
+    let first = block.simple("SELECT id, v FROM fresh ORDER BY id");
+    first.assert_ok("simple after own write");
+    assert_eq!(first.rows, [row("1", "11"), row("2", "20"), row("3", "30")]);
+
+    // Prepare once, then re-bind repeatedly across commits from both peers.
+    block
+        .parse_sync("get_row", "SELECT id, v FROM fresh WHERE id = $1")
+        .assert_ok("parse get_row");
+
+    for (round, expected) in [(1usize, "21"), (2, "22"), (3, "23"), (4, "24")] {
+        let writer = if round % 2 == 1 {
+            &mut peer_a
+        } else {
+            &mut peer_b
+        };
+        writer
+            .simple(&format!("UPDATE fresh SET v = {expected} WHERE id = 2"))
+            .assert_ok("peer update");
+        if round == 2 {
+            // Exercise SimpleQuery -> Parse+Flush -> Bind+Execute+Sync.
+            block
+                .simple("SELECT id, v FROM fresh WHERE id = 1")
+                .assert_ok("interleaved simple");
+            let mut parse_flush = pg_msg_parse("noop", "SELECT 1");
+            parse_flush.extend(pg_frontend(b'H', &[]));
+            block.send(&parse_flush);
+            let (tag, _) = block.recv().expect("ParseComplete after Flush");
+            assert_eq!(tag, b'1');
+        } else if round == 3 {
+            // Exercise a two-statement SimpleQuery inside the READ COMMITTED block.
+            let two = block.simple(
+                "SELECT id, v FROM fresh WHERE id = 2; UPDATE fresh SET v = v + 1 WHERE id = 1",
+            );
+            two.assert_ok("two-statement simple");
+            assert_eq!(two.rows, [row("2", expected)]);
+        }
+        let seen = block.bind_describe_execute_sync("", "get_row", &[Some("2")]);
+        seen.assert_ok("re-bound prepared select");
+        assert_eq!(seen.rows, [row("2", expected)], "round {round}");
+    }
+
+    // Own uncommitted writes (10 -> 11 -> 12) remain visible alongside peer commits.
+    let own = block.bind_describe_execute_sync("", "get_row", &[Some("1")]);
+    own.assert_ok("own row via prepared select");
+    assert_eq!(own.rows, [row("1", "12")]);
+    block.simple("COMMIT").assert_ok("commit rc");
+
+    let final_rows = peer_b.simple("SELECT id, v FROM fresh ORDER BY id");
+    final_rows.assert_ok("verify committed state");
+    assert_eq!(
+        final_rows.rows,
+        [row("1", "12"), row("2", "24"), row("3", "30")]
+    );
+
+    // REPEATABLE READ and SERIALIZABLE must still keep their pinned snapshot across Simple and Bind.
+    for (iso, next_v) in [("REPEATABLE READ", "25"), ("SERIALIZABLE", "26")] {
+        let before = one_value(&mut peer_a, "SELECT v FROM fresh WHERE id = 2");
+        block
+            .simple(&format!("BEGIN ISOLATION LEVEL {iso}"))
+            .assert_ok("begin strict");
+        block
+            .simple("UPDATE fresh SET v = 0 WHERE id = 1")
+            .assert_ok("strict write");
+        peer_a
+            .simple(&format!("UPDATE fresh SET v = {next_v} WHERE id = 2"))
+            .assert_ok("peer update during strict block");
+        assert_eq!(
+            one_value(&mut block, "SELECT v FROM fresh WHERE id = 2"),
+            before,
+            "{iso} SimpleQuery must hold snapshot"
+        );
+        let pinned = block.bind_describe_execute_sync("", "get_row", &[Some("2")]);
+        pinned.assert_ok("strict prepared select");
+        assert_eq!(
+            pinned.rows,
+            [row("2", &before)],
+            "{iso} prepared Bind must hold snapshot"
+        );
+        block.simple("ROLLBACK").assert_ok("rollback strict");
+    }
+    cluster.shutdown_all();
+}
