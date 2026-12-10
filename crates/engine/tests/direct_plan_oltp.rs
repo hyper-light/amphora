@@ -3544,3 +3544,607 @@ fn w4_b1b_r3_direct_point_update_delete_insert_pin_before_escrow_check_and_never
         .unwrap();
     assert_eq!(bal1, 100 + net_bal1.load(Ordering::SeqCst));
 }
+
+/// Regression (`AC-NS.2.1`): concurrent `SkipRegistry` probe/install + warm single-lock autocommit
+/// `PointUpdate` on a shared `Arc<Connection>` must never ABBA-deadlock (`Switch::state` <->
+/// `SkipRegistry::entries`), and concurrent `set_skipping` on the written table must preserve
+/// Dekker visibility across distinct connections.
+#[test]
+fn warm_autocommit_direct_write_and_skipping_concurrent_no_deadlock_and_dekker_visibility() {
+    use amphora_engine::skipping::{set_skipping, skipping_candidates, SkipKind};
+    use amphora_engine::MemoryIO;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    // Part 1: Shared `Arc<Connection>` ABBA deadlock stress.
+    {
+        let db = Database::open(
+            Arc::new(MemoryIO::new()),
+            ":memory:",
+            OpenOptions::new(Arc::new(SqliteDialect)),
+        )
+        .unwrap();
+        let setup = connect(&db);
+        setup
+            .execute("CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+            .unwrap();
+        setup
+            .execute("CREATE TABLE t2 (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, pad TEXT)")
+            .unwrap();
+        setup.execute("INSERT INTO t1 VALUES (1, 0)").unwrap();
+        setup.execute("BEGIN").unwrap();
+        for i in 1..=256i64 {
+            setup
+                .execute(format!("INSERT INTO t2 VALUES ({i}, {i}, 'pad_{i}')"))
+                .unwrap();
+        }
+        setup.execute("COMMIT").unwrap();
+        set_skipping(&setup, "t2", "a", Some(SkipKind::ZoneMaps)).unwrap();
+
+        let shared_conn = connect(&db);
+        let builder_conn = connect(&db);
+
+        // Warm up `shared_conn`'s `spare_txn` so subsequent updates hit the single-lock path.
+        {
+            let mut warm = shared_conn
+                .prepare("UPDATE t1 SET v = ?1 WHERE id = ?2")
+                .unwrap();
+            warm.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(1))
+                .unwrap();
+            warm.bind_at(NonZeroUsize::new(2).unwrap(), Value::from_i64(1))
+                .unwrap();
+            let (insns, res) = run_dml(&mut warm);
+            res.unwrap();
+            assert_eq!(insns, 0);
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_iters = Arc::new(AtomicU64::new(0));
+        let prober_iters = Arc::new(AtomicU64::new(0));
+        let zero_vdbe_hits = Arc::new(AtomicU64::new(0));
+        let bar = Arc::new(Barrier::new(3));
+
+        let h_writer = {
+            let conn = Arc::clone(&shared_conn);
+            let stop = Arc::clone(&stop);
+            let iters = Arc::clone(&writer_iters);
+            let zhits = Arc::clone(&zero_vdbe_hits);
+            let bar = Arc::clone(&bar);
+            std::thread::spawn(move || {
+                let mut stmt = conn.prepare("UPDATE t1 SET v = ?1 WHERE id = ?2").unwrap();
+                let p1 = NonZeroUsize::new(1).unwrap();
+                let p2 = NonZeroUsize::new(2).unwrap();
+                bar.wait();
+                for v in 2..8_000i64 {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    stmt.reset().unwrap();
+                    stmt.bind_at(p1, Value::from_i64(v)).unwrap();
+                    stmt.bind_at(p2, Value::from_i64(1)).unwrap();
+                    let (insns, res) = run_dml(&mut stmt);
+                    if res.is_ok() && insns == 0 {
+                        zhits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    iters.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+
+        let h_prober = {
+            let conn = Arc::clone(&shared_conn);
+            let stop = Arc::clone(&stop);
+            let iters = Arc::clone(&prober_iters);
+            let bar = Arc::clone(&bar);
+            std::thread::spawn(move || {
+                bar.wait();
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = skipping_candidates(&conn, "t2", 10, 50);
+                    iters.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+
+        let h_installer = {
+            let conn = Arc::clone(&builder_conn);
+            let stop = Arc::clone(&stop);
+            let bar = Arc::clone(&bar);
+            std::thread::spawn(move || {
+                bar.wait();
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = set_skipping(&conn, "t2", "a", Some(SkipKind::ZoneMaps));
+                }
+            })
+        };
+
+        let started = Instant::now();
+        let mut last_w = 0u64;
+        let mut last_p = 0u64;
+        let mut last_progress = Instant::now();
+        while started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(25));
+            let cur_w = writer_iters.load(Ordering::Relaxed);
+            let cur_p = prober_iters.load(Ordering::Relaxed);
+            if cur_w >= 7_998 {
+                break;
+            }
+            if cur_w != last_w || cur_p != last_p {
+                last_w = cur_w;
+                last_p = cur_p;
+                last_progress = Instant::now();
+            } else if last_progress.elapsed() >= Duration::from_secs(3) {
+                stop.store(true, Ordering::SeqCst);
+                panic!(
+                    "ABBA deadlock detected between Switch::state and SkipRegistry::entries: \
+                     writer_iters={cur_w} prober_iters={cur_p}"
+                );
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        h_writer.join().unwrap();
+        h_prober.join().unwrap();
+        h_installer.join().unwrap();
+        assert!(zero_vdbe_hits.load(Ordering::Relaxed) > 0);
+    }
+
+    // Part 2: DirectSkipGuard Dekker ordering across distinct connections.
+    for trial in 0..8usize {
+        let db = Database::open(
+            Arc::new(MemoryIO::new()),
+            ":memory:",
+            OpenOptions::new(Arc::new(SqliteDialect)),
+        )
+        .unwrap();
+        let builder = connect(&db);
+        let writer = connect(&db);
+        let reader = connect(&db);
+        builder
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER NOT NULL)")
+            .unwrap();
+        builder.execute("BEGIN").unwrap();
+        for i in 1..=200i64 {
+            builder
+                .execute(format!("INSERT INTO t VALUES ({i}, {i})"))
+                .unwrap();
+        }
+        builder.execute("COMMIT").unwrap();
+
+        let p1 = NonZeroUsize::new(1).unwrap();
+        let p2 = NonZeroUsize::new(2).unwrap();
+        let mut upd = writer.prepare("UPDATE t SET a = ?1 WHERE id = ?2").unwrap();
+        upd.bind_at(p1, Value::from_i64(500)).unwrap();
+        upd.bind_at(p2, Value::from_i64(200)).unwrap();
+        let (warm_insns, warm_res) = run_dml(&mut upd);
+        warm_res.unwrap();
+        assert_eq!(warm_insns, 0);
+
+        let bar = Arc::new(Barrier::new(2));
+        let b2 = Arc::clone(&bar);
+        let builder2 = Arc::clone(&builder);
+        let h_build = std::thread::spawn(move || {
+            b2.wait();
+            set_skipping(&builder2, "t", "a", Some(SkipKind::ZoneMaps)).unwrap();
+        });
+
+        bar.wait();
+        upd.reset().unwrap();
+        upd.bind_at(p1, Value::from_i64(15)).unwrap();
+        upd.bind_at(p2, Value::from_i64(199)).unwrap();
+        let (_, res) = run_dml(&mut upd);
+        res.unwrap();
+        h_build.join().unwrap();
+
+        let rows = reader
+            .prepare("SELECT id FROM t WHERE a BETWEEN 10 AND 20 ORDER BY id")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        let ids: Vec<i64> = rows.iter().map(|r| r[0].as_int().unwrap()).collect();
+        assert!(
+            ids.contains(&199),
+            "trial {trial}: skipping summary dropped committed warm PointUpdate (ids={ids:?})"
+        );
+    }
+}
+
+/// Regression (`AC-NS.2.1`): under `Level::Serializable`, warm autocommit missing-row `PointUpdate`
+/// and `PointDelete` must commit SSI read validation in place with 0 VDBE instructions, report
+/// `changes() == 0` / `n_change() == 0` / `total_changes()` delta == 0 across all sync modes and
+/// both dialects, and lose 0 rows in the update-then-insert upsert pattern.
+#[test]
+fn warm_autocommit_serializable_missing_row_noop_reports_zero_changes_and_zero_insns() {
+    use amphora_engine::SyncMode;
+
+    let p1 = NonZeroUsize::new(1).unwrap();
+    let p2 = NonZeroUsize::new(2).unwrap();
+
+    for dialect in DIALECTS {
+        for mode in [SyncMode::Full, SyncMode::Off] {
+            for deferred in [false, true] {
+                if mode == SyncMode::Off && deferred {
+                    continue;
+                }
+                let dir = tempfile::tempdir().unwrap();
+                let (_db, conn) = dialect.open(&dir);
+                if deferred {
+                    conn.set_versioned_deferred_sync(true);
+                } else {
+                    conn.set_sync_mode(mode);
+                }
+                let pk = match dialect {
+                    Dialect::Sqlite => "INTEGER PRIMARY KEY",
+                    Dialect::Postgres => "BIGINT PRIMARY KEY",
+                };
+                conn.execute(format!("CREATE TABLE kv (id {pk}, v INT NOT NULL)"))
+                    .unwrap();
+                conn.execute("INSERT INTO kv VALUES (1, 10), (2, 20)")
+                    .unwrap();
+                conn.set_isolation(Level::Serializable);
+
+                let upd_sql = format!(
+                    "UPDATE kv SET v = {} WHERE id = {}",
+                    dialect.param(1),
+                    dialect.param(2)
+                );
+                let del_sql = format!("DELETE FROM kv WHERE id = {}", dialect.param(1));
+                let ins_sql = format!(
+                    "INSERT INTO kv VALUES ({}, {})",
+                    dialect.param(1),
+                    dialect.param(2)
+                );
+                let mut upd = conn.prepare(&upd_sql).unwrap();
+                let mut del = conn.prepare(&del_sql).unwrap();
+                let mut ins = conn.prepare(&ins_sql).unwrap();
+
+                // Warm up spare_txn with existing-row UPDATE.
+                upd.bind_at(p1, Value::from_i64(11)).unwrap();
+                upd.bind_at(p2, Value::from_i64(1)).unwrap();
+                let (insns, res) = run_dml(&mut upd);
+                res.unwrap();
+                assert_eq!(insns, 0);
+                assert_eq!(upd.n_change(), 1);
+                assert_eq!(conn.changes(), 1);
+
+                // Warm missing-row UPDATE must stay 0-VDBE and report 0 changes.
+                let tot_before = conn.total_changes();
+                upd.reset().unwrap();
+                upd.bind_at(p1, Value::from_i64(99)).unwrap();
+                upd.bind_at(p2, Value::from_i64(999)).unwrap();
+                let (insns, res) = run_dml(&mut upd);
+                res.unwrap();
+                assert_eq!(
+                    insns, 0,
+                    "{dialect:?} {mode:?} deferred={deferred} upd miss"
+                );
+                assert_eq!(upd.n_change(), 0);
+                assert_eq!(conn.changes(), 0);
+                assert_eq!(conn.total_changes() - tot_before, 0);
+
+                // Re-warm with existing-row DELETE.
+                del.bind_at(p1, Value::from_i64(2)).unwrap();
+                let (insns, res) = run_dml(&mut del);
+                res.unwrap();
+                assert_eq!(insns, 0);
+                assert_eq!(del.n_change(), 1);
+                assert_eq!(conn.changes(), 1);
+
+                // Warm missing-row DELETE must stay 0-VDBE and report 0 changes.
+                let tot_before = conn.total_changes();
+                del.reset().unwrap();
+                del.bind_at(p1, Value::from_i64(999)).unwrap();
+                let (insns, res) = run_dml(&mut del);
+                res.unwrap();
+                assert_eq!(
+                    insns, 0,
+                    "{dialect:?} {mode:?} deferred={deferred} del miss"
+                );
+                assert_eq!(del.n_change(), 0);
+                assert_eq!(conn.changes(), 0);
+                assert_eq!(conn.total_changes() - tot_before, 0);
+
+                // Upsert pattern (`UPDATE`, then `INSERT` if `changes() == 0`) must lose 0 rows.
+                conn.execute("DELETE FROM kv").unwrap();
+                conn.execute("INSERT INTO kv VALUES (1, 0), (2, 0)")
+                    .unwrap();
+                for id in [1i64, 10, 2, 20] {
+                    upd.reset().unwrap();
+                    upd.bind_at(p1, Value::from_i64(id * 100)).unwrap();
+                    upd.bind_at(p2, Value::from_i64(id)).unwrap();
+                    run_dml(&mut upd).1.unwrap();
+                    if conn.changes() == 0 {
+                        ins.reset().unwrap();
+                        ins.bind_at(p1, Value::from_i64(id)).unwrap();
+                        ins.bind_at(p2, Value::from_i64(id * 100)).unwrap();
+                        run_dml(&mut ins).1.unwrap();
+                    }
+                }
+                let count = conn
+                    .prepare("SELECT COUNT(*) FROM kv")
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap()[0][0]
+                    .as_int()
+                    .unwrap();
+                assert_eq!(
+                    count, 4,
+                    "{dialect:?} {mode:?} deferred={deferred} upsert lost rows"
+                );
+            }
+        }
+    }
+}
+
+/// Regression: (1) direct `PointUpdate` hitting a small row then falling back to VDBE on a
+/// spilled overflow row must report `changes() == 1` (never stale `2`); (2) refused direct writes
+/// (`UNIQUE`, `NOT NULL`) must reset `changes()` and `n_change()` to `0`, matching VDBE/SQLite.
+#[test]
+fn direct_write_spill_fallback_and_refusal_clear_stale_change_counts() {
+    use amphora_engine::SyncMode;
+
+    let p1 = NonZeroUsize::new(1).unwrap();
+    let p2 = NonZeroUsize::new(2).unwrap();
+
+    // Part 1: Spill-to-overflow fallback after direct hit.
+    for (mode, deferred) in [
+        (SyncMode::Full, false),
+        (SyncMode::Full, true),
+        (SyncMode::Off, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, conn) = Dialect::Sqlite.open(&dir);
+        if deferred {
+            conn.set_versioned_deferred_sync(true);
+        } else {
+            conn.set_sync_mode(mode);
+        }
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, big TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'small')").unwrap();
+        conn.execute(format!("INSERT INTO t VALUES (2, '{}')", "s".repeat(9000)))
+            .unwrap();
+        let mut upd = conn.prepare("UPDATE t SET big = ?1 WHERE id = ?2").unwrap();
+
+        upd.bind_at(p1, Value::from_text("x")).unwrap();
+        upd.bind_at(p2, Value::from_i64(1)).unwrap();
+        let (insns1, res1) = run_dml(&mut upd);
+        res1.unwrap();
+        assert_eq!(insns1, 0);
+        assert_eq!((upd.n_change(), conn.changes()), (1, 1));
+
+        let tot_before = conn.total_changes();
+        upd.reset().unwrap();
+        upd.bind_at(p1, Value::from_text("y")).unwrap();
+        upd.bind_at(p2, Value::from_i64(2)).unwrap();
+        let (_, res2) = run_dml(&mut upd);
+        res2.unwrap();
+        assert_eq!(
+            (
+                upd.n_change(),
+                conn.changes(),
+                conn.total_changes() - tot_before
+            ),
+            (1, 1, 1),
+            "mode={mode:?} deferred={deferred} spill fallback leaked stale change count"
+        );
+    }
+
+    // Part 2: Refused direct writes (UNIQUE + NOT NULL) clear `changes()` to 0.
+    for dialect in DIALECTS {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, conn) = dialect.open(&dir);
+        let pk = match dialect {
+            Dialect::Sqlite => "INTEGER PRIMARY KEY",
+            Dialect::Postgres => "BIGINT PRIMARY KEY",
+        };
+        conn.execute(format!("CREATE TABLE u (id {pk}, name TEXT NOT NULL)"))
+            .unwrap();
+        let ins_sql = format!(
+            "INSERT INTO u VALUES ({}, {})",
+            dialect.param(1),
+            dialect.param(2)
+        );
+        let mut ins = conn.prepare(&ins_sql).unwrap();
+
+        // Successful direct insert sets changes() == 1.
+        ins.bind_at(p1, Value::from_i64(1)).unwrap();
+        ins.bind_at(p2, Value::from_text("ok")).unwrap();
+        let (insns, res) = run_dml(&mut ins);
+        res.unwrap();
+        assert_eq!(insns, 0);
+        assert_eq!(conn.changes(), 1);
+
+        // Duplicate PK refusal must reset changes() == 0.
+        ins.reset().unwrap();
+        ins.bind_at(p1, Value::from_i64(1)).unwrap();
+        ins.bind_at(p2, Value::from_text("dup")).unwrap();
+        let (_, dup_res) = run_dml(&mut ins);
+        assert!(dup_res.is_err(), "{dialect:?}: duplicate PK must fail");
+        assert_eq!(
+            conn.changes(),
+            0,
+            "{dialect:?}: duplicate PK must clear changes()"
+        );
+        assert_eq!(
+            ins.n_change(),
+            0,
+            "{dialect:?}: duplicate PK must clear n_change()"
+        );
+
+        // Re-set changes() == 1 with another valid insert.
+        ins.reset().unwrap();
+        ins.bind_at(p1, Value::from_i64(2)).unwrap();
+        ins.bind_at(p2, Value::from_text("ok2")).unwrap();
+        run_dml(&mut ins).1.unwrap();
+        assert_eq!(conn.changes(), 1);
+
+        // NOT NULL refusal must reset changes() == 0.
+        ins.reset().unwrap();
+        ins.bind_at(p1, Value::from_i64(3)).unwrap();
+        ins.bind_at(p2, Value::Null).unwrap();
+        let (_, nn_res) = run_dml(&mut ins);
+        assert!(nn_res.is_err(), "{dialect:?}: NOT NULL violation must fail");
+        assert_eq!(
+            conn.changes(),
+            0,
+            "{dialect:?}: NOT NULL must clear changes()"
+        );
+        assert_eq!(
+            ins.n_change(),
+            0,
+            "{dialect:?}: NOT NULL must clear n_change()"
+        );
+    }
+}
+
+/// Regression (`AC-NS.2.1`): an equal-cookie `Storage::install_snapshot` while a connection holds
+/// a `ReadBurstGuard` must never let a warm direct write commit into the retired generation and
+/// silently drop an acknowledged write.
+#[test]
+fn warm_direct_write_across_equal_cookie_install_snapshot_never_silently_loses_write() {
+    use amphora_engine::MemoryIO;
+
+    let db = Database::open(
+        Arc::new(MemoryIO::new()),
+        ":memory:",
+        OpenOptions::new(Arc::new(SqliteDialect)),
+    )
+    .unwrap();
+    let conn = connect(&db);
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 100)").unwrap();
+
+    let storage = conn.versioned_storage().unwrap();
+    let mut snap_bytes = Vec::new();
+    storage.write_snapshot(&mut snap_bytes).unwrap();
+
+    let p1 = NonZeroUsize::new(1).unwrap();
+    let p2 = NonZeroUsize::new(2).unwrap();
+    let mut upd = conn.prepare("UPDATE t SET v = ?1 WHERE id = ?2").unwrap();
+    upd.bind_at(p1, Value::from_i64(200)).unwrap();
+    upd.bind_at(p2, Value::from_i64(1)).unwrap();
+    let (warm_insns, warm_res) = run_dml(&mut upd);
+    warm_res.unwrap();
+    assert_eq!(warm_insns, 0);
+
+    // Pin gen-0 with a ReadBurstGuard while swapping storage_gen 0 -> 1 with identical cookie.
+    let burst = conn.begin_read_burst().unwrap().expect("read burst");
+    let (new_gen, _) = storage
+        .install_snapshot(&snap_bytes[..], None, None)
+        .unwrap();
+    assert_eq!(new_gen, 1);
+
+    upd.reset().unwrap();
+    upd.bind_at(p1, Value::from_i64(999)).unwrap();
+    upd.bind_at(p2, Value::from_i64(1)).unwrap();
+    let (_, upd_res) = run_dml(&mut upd);
+    assert!(
+        matches!(upd_res, Err(LimboError::SchemaConflict)),
+        "write on retired generation must be refused with SchemaConflict, got {upd_res:?}"
+    );
+    assert_eq!(conn.changes(), 0);
+    drop(burst);
+
+    // Active gen-1 still holds snapshot value 100, and subsequent writes after burst release land on gen-1.
+    let reader = connect(&db);
+    let v_before = reader
+        .prepare("SELECT v FROM t WHERE id = 1")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()[0][0]
+        .as_int()
+        .unwrap();
+    assert_eq!(v_before, 100);
+
+    upd.reset().unwrap();
+    upd.bind_at(p1, Value::from_i64(999)).unwrap();
+    upd.bind_at(p2, Value::from_i64(1)).unwrap();
+    run_dml(&mut upd).1.unwrap();
+    assert_eq!(conn.changes(), 1);
+    let v_after = reader
+        .prepare("SELECT v FROM t WHERE id = 1")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()[0][0]
+        .as_int()
+        .unwrap();
+    assert_eq!(v_after, 999);
+}
+
+/// Regression (`AC-NS.2.1`): concurrent `DROP TABLE` during warm direct `PointUpdate`,
+/// `PointDelete`, and `PointInsert` must surface `SchemaConflict` / clean schema errors, never
+/// `InternalError("versioned storage: no tree ...")`.
+#[test]
+fn concurrent_drop_table_during_warm_direct_writes_never_surfaces_no_tree_internal_error() {
+    use amphora_engine::MemoryIO;
+
+    let p1 = NonZeroUsize::new(1).unwrap();
+    let p2 = NonZeroUsize::new(2).unwrap();
+    let mut bad_errors = Vec::new();
+
+    for trial in 0..8usize {
+        let db = Database::open(
+            Arc::new(MemoryIO::new()),
+            ":memory:",
+            OpenOptions::new(Arc::new(SqliteDialect)),
+        )
+        .unwrap();
+        let setup = connect(&db);
+        setup
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+            .unwrap();
+        setup.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+
+        let bar = Arc::new(Barrier::new(2));
+        let b2 = Arc::clone(&bar);
+        let db2 = Arc::clone(&db);
+        let h_drop = std::thread::spawn(move || {
+            let c = connect(&db2);
+            b2.wait();
+            loop {
+                match c.execute("DROP TABLE t") {
+                    Ok(()) => break,
+                    Err(
+                        LimboError::Busy
+                        | LimboError::WriteWriteConflict
+                        | LimboError::SerializationFailure
+                        | LimboError::SchemaConflict,
+                    ) => continue,
+                    Err(e) => panic!("unexpected DROP TABLE error: {e:?}"),
+                }
+            }
+        });
+
+        let writer = connect(&db);
+        let mut upd = writer.prepare("UPDATE t SET v = ?1 WHERE id = ?2").unwrap();
+        upd.bind_at(p1, Value::from_i64(11)).unwrap();
+        upd.bind_at(p2, Value::from_i64(1)).unwrap();
+        run_dml(&mut upd).1.unwrap();
+
+        bar.wait();
+        for k in 12..400i64 {
+            upd.reset().unwrap();
+            upd.bind_at(p1, Value::from_i64(k)).unwrap();
+            upd.bind_at(p2, Value::from_i64(1)).unwrap();
+            match run_dml(&mut upd).1 {
+                Ok(()) => {}
+                Err(
+                    LimboError::SchemaConflict
+                    | LimboError::WriteWriteConflict
+                    | LimboError::SerializationFailure
+                    | LimboError::ParseError(_)
+                    | LimboError::SqlError(_),
+                ) => break,
+                Err(e) => {
+                    bad_errors.push(format!("trial {trial} k={k}: {e:?}"));
+                    break;
+                }
+            }
+        }
+        h_drop.join().unwrap();
+    }
+    assert!(
+        bad_errors.is_empty(),
+        "concurrent DROP TABLE during warm direct PointUpdate surfaced non-schema error: {bad_errors:?}"
+    );
+}
