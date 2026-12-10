@@ -276,8 +276,10 @@ pub(super) struct CopyIn {
     fresh_text_fast: bool,
     /// Lines consumed directly by the fast text path outside `reader`.
     fast_text_lines: u64,
-    /// True once a `\.` end-of-data line was consumed by the fast text path.
+    /// True once a `\.` end-of-data line was consumed: the rest of the stream is ignored.
     fast_text_eof: bool,
+    /// How the stream's first line ends, which every later one must too.
+    first_end: FirstEnd,
     /// Schema-derived transient staging layout for `Connection::bulk_insert_rows`, or `None` when
     /// this COPY streams row-by-row through `copy.insert`.
     bulk_layout: Option<BulkStagingLayout>,
@@ -293,6 +295,44 @@ pub(super) struct CopyIn {
     copied: u64,
     /// Whether its transaction began with it: it ends with it.
     own: bool,
+}
+
+/// How the first line of a text-format stream ends, as [`Reader`] read it: PostgreSQL takes it for every
+/// line after it (`eol_type`, REL_19_0 src/backend/commands/copyfromparse.c, `CopyReadLineText`), so lines
+/// are parsed past the reader only once it knows they end in a line feed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstEnd {
+    /// Not read yet; whether the last byte given to the reader escapes the next.
+    Unread {
+        escaped: bool,
+    },
+    LineFeed,
+    /// A carriage return, alone or before a line feed.
+    CarriageReturn,
+}
+
+impl FirstEnd {
+    /// The end after `bytes`, the next the reader was given.
+    fn after(self, bytes: &[u8]) -> Self {
+        let Self::Unread { mut escaped } = self else {
+            return self;
+        };
+        for byte in bytes {
+            match byte {
+                b'\n' if !escaped => return Self::LineFeed,
+                b'\r' if !escaped => return Self::CarriageReturn,
+                _ => escaped = *byte == b'\\' && !escaped,
+            }
+        }
+        Self::Unread { escaped }
+    }
+}
+
+/// Whether the line feed after `line` is data: a backslash before it, itself not escaped (PostgreSQL 19,
+/// COPY, "Text Format").
+fn escapes_its_end(line: &[u8]) -> bool {
+    let backslashes = line.iter().rev().take_while(|&&b| b == b'\\').count();
+    backslashes & 1 == 1
 }
 
 /// What goes on once a COPY has ended.
@@ -1358,6 +1398,7 @@ impl Executor {
             fresh_text_fast,
             fast_text_lines: 0,
             fast_text_eof: false,
+            first_end: FirstEnd::Unread { escaped: false },
             bulk_layout,
             wave_cap: wave_cap(),
             wave_fixed_bytes,
@@ -1964,86 +2005,25 @@ impl Executor {
         if copy.fast_text_eof {
             return Ok(());
         }
-        let mut remaining = data;
-        if copy.fresh_copy.is_some()
-            && copy.fresh_text_fast
-            && copy.reader.buffered_bytes() == 0
-            && let CopyFormat::Text {
-                delimiter,
-                ref null,
-                header: HeaderMode::None,
-            } = copy.spec.format
-        {
-            let null_bytes = null.as_bytes().to_vec();
-            let mut field_refs: Vec<EngineValueRef<'_>> =
-                Vec::with_capacity(copy.spec.fields.len());
-            while let Some(nl_pos) = remaining.iter().position(|&b| b == b'\n') {
-                let Some(line) = remaining.get(..nl_pos) else {
-                    break;
-                };
-                if line.contains(&b'\r') {
-                    break;
-                }
-                let next_start = match nl_pos.checked_add(1) {
-                    Some(n) => n,
-                    None => break,
-                };
-                let rest = match remaining.get(next_start..) {
-                    Some(r) => r,
-                    None => break,
-                };
-                if line == b"\\." {
-                    copy.fast_text_eof = true;
-                    return Ok(());
-                }
-                let line_number = copy
-                    .fast_text_lines
-                    .saturating_add(copy.reader.number())
-                    .saturating_add(1);
-                if try_parse_fast_text_line(
-                    &copy.spec,
-                    line,
-                    delimiter,
-                    &null_bytes,
-                    &mut field_refs,
-                ) {
-                    copy.fast_text_lines = copy.fast_text_lines.saturating_add(1);
-                    self.push_fresh_row_refs(copy, line_number, &field_refs)?;
-                    remaining = rest;
-                } else {
-                    let parsed = {
-                        let session = self.analysis(Some(self.began));
-                        copy.spec.row(line_number, line, &session)
-                    };
-                    match parsed {
-                        Ok(values) => {
-                            copy.fast_text_lines = copy.fast_text_lines.saturating_add(1);
-                            let converted = convert_row(&copy.spec, values).map_err(|error| {
-                                copy.fresh_copy = None;
-                                error.with_context(copy.spec.at_line(line_number))
-                            })?;
-                            self.push_fresh_row_owned(copy, line_number, &converted)?;
-                            remaining = rest;
-                        }
-                        Err(Refused { error, context }) => {
-                            copy.fresh_copy = None;
-                            return Err(refusal(error, "").with_context(context));
-                        }
-                    }
-                }
-            }
-            if remaining.is_empty() {
-                return Ok(());
-            }
-        }
         let line_oriented = matches!(
             copy.spec.format,
             CopyFormat::Text { .. } | CopyFormat::Csv { .. }
         );
+        let mut remaining = data;
         while !remaining.is_empty() {
-            // When a row already spans an earlier CopyData frame, close it at the first EOL so
-            // `copy.reader` compacts its buffer and refunds `input_held` before row execution.
-            let mut split_at = if line_oriented && copy.reader.buffered_bytes() > 0 {
+            let fast = copy.fresh_copy.is_some() && copy.fresh_text_fast;
+            if fast && copy.first_end == FirstEnd::LineFeed && copy.reader.buffered_bytes() == 0 {
+                remaining = self.copy_fast_lines(copy, remaining)?;
+                if copy.fast_text_eof || remaining.is_empty() {
+                    break;
+                }
+            }
+            // A row that spans CopyData frames is closed at its first line end, so `copy.reader` compacts its
+            // buffer and refunds `input_held` before the row runs; so is a line the fast path left to the
+            // reader, which takes no more than that line.
+            let by_line = copy.reader.buffered_bytes() > 0
+                || (fast && copy.first_end != FirstEnd::CarriageReturn);
+            let mut split_at = if line_oriented && by_line {
                 first_eol_end(remaining).unwrap_or(remaining.len())
             } else {
                 remaining.len()
@@ -2063,9 +2043,13 @@ impl Executor {
             let (piece, rest) = remaining.split_at_checked(split_at).ok_or_else(|| {
                 PgError::error(SqlState::INTERNAL_ERROR, "COPY chunk split out of bounds")
             })?;
+            copy.first_end = copy.first_end.after(piece);
             copy.reader.push(piece);
             self.copy_drain(copy, false)?;
             Self::release_drained_input(copy);
+            if copy.fast_text_eof {
+                break;
+            }
             remaining = rest;
         }
         // Only a wave of buffered rows or an active fresh-tree session outlives its message: a row
@@ -2074,6 +2058,71 @@ impl Executor {
             Self::release_wave_charges(copy);
         }
         Ok(())
+    }
+
+    /// Decodes the plain lines at the front of `data` straight into the fresh tree, past the reader, which
+    /// holds nothing and knows that lines end in a line feed. What is left begins with a line for the reader:
+    /// one whose line feed is data, one with a carriage return, or the start of one not whole yet.
+    fn copy_fast_lines<'a>(
+        &mut self,
+        copy: &mut CopyIn,
+        data: &'a [u8],
+    ) -> Result<&'a [u8], PgError> {
+        let CopyFormat::Text {
+            delimiter,
+            ref null,
+            header: HeaderMode::None,
+        } = copy.spec.format
+        else {
+            return Ok(data);
+        };
+        let null_bytes = null.as_bytes().to_vec();
+        let mut remaining = data;
+        let mut field_refs: Vec<EngineValueRef<'_>> = Vec::with_capacity(copy.spec.fields.len());
+        while let Some(nl_pos) = remaining.iter().position(|&b| b == b'\n') {
+            let (Some(line), Some(rest)) = (
+                remaining.get(..nl_pos),
+                nl_pos.checked_add(1).and_then(|next| remaining.get(next..)),
+            ) else {
+                break;
+            };
+            if escapes_its_end(line) || line.contains(&b'\r') {
+                break;
+            }
+            if line == b"\\." {
+                copy.fast_text_eof = true;
+                return Ok(rest);
+            }
+            let line_number = copy
+                .fast_text_lines
+                .saturating_add(copy.reader.number())
+                .saturating_add(1);
+            if try_parse_fast_text_line(&copy.spec, line, delimiter, &null_bytes, &mut field_refs) {
+                copy.fast_text_lines = copy.fast_text_lines.saturating_add(1);
+                self.push_fresh_row_refs(copy, line_number, &field_refs)?;
+            } else {
+                let parsed = {
+                    let session = self.analysis(Some(self.began));
+                    copy.spec.row(line_number, line, &session)
+                };
+                match parsed {
+                    Ok(values) => {
+                        copy.fast_text_lines = copy.fast_text_lines.saturating_add(1);
+                        let converted = convert_row(&copy.spec, values).map_err(|error| {
+                            copy.fresh_copy = None;
+                            error.with_context(copy.spec.at_line(line_number))
+                        })?;
+                        self.push_fresh_row_owned(copy, line_number, &converted)?;
+                    }
+                    Err(Refused { error, context }) => {
+                        copy.fresh_copy = None;
+                        return Err(refusal(error, "").with_context(context));
+                    }
+                }
+            }
+            remaining = rest;
+        }
+        Ok(remaining)
     }
 
     /// Drains all complete rows currently buffered in `copy.reader`, through EOF when `eof`.
@@ -2086,6 +2135,8 @@ impl Executor {
             match next {
                 Ok(Event::More) => return Ok(()),
                 Ok(Event::End) => {
+                    // Bytes after a text stream's end are ignored; a binary one's reader refuses them.
+                    copy.fast_text_eof |= matches!(copy.spec.format, CopyFormat::Text { .. });
                     Self::release_drained_input(copy);
                     if copy.fresh_copy.is_some() {
                         return Ok(());
