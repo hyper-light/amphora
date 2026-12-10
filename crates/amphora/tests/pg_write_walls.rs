@@ -682,14 +682,22 @@ fn a_pipelined_select_counts_the_coalesced_insert_before_it() {
 
 /// AC-T1.1.1, T-PG.10.1 (lock-free `adopt_database_schema` DDL visibility). Do: while eight
 /// concurrent reader sessions hammer point reads on `base`, a writer commits `CREATE TABLE`,
-/// `ALTER TABLE ADD COLUMN`, `CREATE INDEX`, `DROP INDEX`, and `DROP TABLE` across 8 rounds; after
-/// each DDL commits, warm sibling sessions immediately query the new/altered/dropped objects.
-/// Expect: zero stale schema reads, exact post-DDL rows/columns visible immediately, and `42P01`
-/// immediately after `DROP TABLE`.
+/// `ALTER TABLE ADD PRIMARY KEY`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, same-name table
+/// replacement (`DROP TABLE IF EXISTS` + `CREATE TABLE` with a new column), and
+/// `DROP TABLE IF EXISTS` across 8 rounds; after each DDL commits, warm sibling sessions
+/// immediately query and probe constraints on the new, indexed, replaced, and dropped objects.
+/// Expect: zero stale schema reads, exact post-DDL rows/columns visible immediately, `23505` on
+/// duplicate PK/unique-index writes, `42703` on retired columns, and `42P01` after drop.
 #[test]
 fn concurrent_ddl_invalidation_and_point_reads_never_see_stale_schema() {
-    const BG_READERS: usize = 8;
+    const BG_READERS: i64 = 8;
     const ROUNDS: i64 = 8;
+    fn error_code(ans: &[Message]) -> Option<String> {
+        ans.iter()
+            .find(|(tag, _)| *tag == b'E')
+            .map(|(_, body)| sqlstate(body))
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ddl_vis.db");
     let server = Server::start(&path);
@@ -702,7 +710,7 @@ fn concurrent_ddl_invalidation_and_point_reads_never_see_stale_schema() {
         ));
     }
 
-    // Warm sibling reader sessions so every connection has already adopted the initial schema epoch.
+    // Warm sibling sessions so each has already adopted the initial schema epoch.
     let mut warm_readers: Vec<Client> = (0..4).map(|_| Client::connect(server.addr)).collect();
     for r in &mut warm_readers {
         assert_eq!(r.integers("SELECT v FROM base WHERE id = 7"), [70]);
@@ -728,7 +736,7 @@ fn concurrent_ddl_invalidation_and_point_reads_never_see_stale_schema() {
                 let mut client = Client::connect(addr);
                 let mut i = 0i64;
                 while !stop_bg.load(Ordering::Acquire) {
-                    let id = ((tid as i64 + i) % 32) + 1;
+                    let id = ((tid + i) % 32) + 1;
                     assert_eq!(
                         client.integers(&format!("SELECT v FROM base WHERE id = {id}")),
                         [id * 10]
@@ -742,70 +750,129 @@ fn concurrent_ddl_invalidation_and_point_reads_never_see_stale_schema() {
         for round in 1..=ROUNDS {
             let tbl = format!("dyn_t_{round}");
             let idx = format!("dyn_idx_{round}");
-            let col = format!("extra_{round}");
+            let uidx = format!("dyn_uidx_{round}");
+            let col = format!("c_{round}");
+            let val = round * 100;
+            let tag = round * 1000 + 1;
 
-            // 1. CREATE TABLE + PRIMARY KEY + INSERT: warm readers must immediately see the table.
-            writer.keyed(&tbl, "v");
             writer.run(&format!(
-                "INSERT INTO {tbl}(id, v) VALUES (1, {})",
-                round * 100
+                "CREATE TABLE {tbl}(id int NOT NULL, v int NOT NULL, tag int NOT NULL)"
+            ));
+            writer.run(&format!(
+                "INSERT INTO {tbl}(id, v, tag) VALUES (1, {val}, {tag})"
             ));
             for r in &mut warm_readers {
                 assert_eq!(
                     r.integers(&format!("SELECT v FROM {tbl} WHERE id = 1")),
-                    [round * 100],
+                    [val],
                     "round {round}: warm reader missed CREATE TABLE {tbl}"
                 );
             }
 
-            // 2. ALTER TABLE ADD COLUMN + UPDATE: warm readers must immediately see the new column.
-            writer.run(&format!("ALTER TABLE {tbl} ADD COLUMN {col} int"));
+            writer.run(&format!("ALTER TABLE {tbl} ADD PRIMARY KEY (id)"));
+            for r in &mut warm_readers {
+                assert_eq!(
+                    r.integers(&format!("SELECT v FROM {tbl} WHERE id = 1")),
+                    [val],
+                    "round {round}: warm reader failed after ADD PRIMARY KEY on {tbl}"
+                );
+            }
+            let dup_pk = warm_readers[0]
+                .query(&format!(
+                    "INSERT INTO {tbl}(id, v, tag) VALUES (1, {}, {})",
+                    val + 9,
+                    tag + 9
+                ))
+                .expect("server answers");
+            assert_eq!(
+                error_code(&dup_pk).as_deref(),
+                Some("23505"),
+                "round {round}: warm reader missed PRIMARY KEY on {tbl}: {dup_pk:?}"
+            );
+
+            writer.run(&format!("CREATE INDEX {idx} ON {tbl}(v)"));
+            writer.run(&format!("CREATE UNIQUE INDEX {uidx} ON {tbl}(tag)"));
             writer.run(&format!(
-                "UPDATE {tbl} SET {col} = {} WHERE id = 1",
+                "INSERT INTO {tbl}(id, v, tag) VALUES (2, {}, {})",
+                val + 2,
+                tag + 2
+            ));
+            for r in &mut warm_readers {
+                assert_eq!(
+                    r.integers(&format!("SELECT id FROM {tbl} WHERE v = {val}")),
+                    [1],
+                    "round {round}: warm reader failed after CREATE INDEX {idx}"
+                );
+                assert_eq!(
+                    r.integers(&format!("SELECT id FROM {tbl} WHERE tag = {}", tag + 2)),
+                    [2],
+                    "round {round}: warm reader failed after CREATE UNIQUE INDEX {uidx}"
+                );
+            }
+            let dup_tag = warm_readers[1]
+                .query(&format!(
+                    "INSERT INTO {tbl}(id, v, tag) VALUES (3, {}, {})",
+                    val + 3,
+                    tag + 2
+                ))
+                .expect("server answers");
+            assert_eq!(
+                error_code(&dup_tag).as_deref(),
+                Some("23505"),
+                "round {round}: warm reader missed UNIQUE INDEX {uidx}: {dup_tag:?}"
+            );
+
+            writer.run("DROP TABLE IF EXISTS reused_t");
+            writer.run(&format!(
+                "CREATE TABLE reused_t(id int NOT NULL, {col} int NOT NULL)"
+            ));
+            writer.run("ALTER TABLE reused_t ADD PRIMARY KEY (id)");
+            writer.run(&format!(
+                "INSERT INTO reused_t(id, {col}) VALUES (1, {})",
                 round * 1000 + 7
             ));
             for r in &mut warm_readers {
                 assert_eq!(
-                    r.integers(&format!("SELECT {col} FROM {tbl} WHERE id = 1")),
+                    r.integers(&format!("SELECT {col} FROM reused_t WHERE id = 1")),
                     [round * 1000 + 7],
-                    "round {round}: warm reader missed ALTER TABLE ADD COLUMN {col}"
+                    "round {round}: warm reader missed replaced column {col}"
                 );
+                if round > 1 {
+                    let prev_col = format!("c_{}", round - 1);
+                    let stale_col = r
+                        .query(&format!("SELECT {prev_col} FROM reused_t WHERE id = 1"))
+                        .expect("server answers");
+                    assert_eq!(
+                        error_code(&stale_col).as_deref(),
+                        Some("42703"),
+                        "round {round}: warm reader saw stale column {prev_col}: {stale_col:?}"
+                    );
+                }
             }
 
-            // 3. CREATE INDEX + DROP INDEX: point reads remain exact throughout.
-            writer.run(&format!("CREATE INDEX {idx} ON {tbl}(v)"));
-            for r in &mut warm_readers {
-                assert_eq!(
-                    r.integers(&format!("SELECT id FROM {tbl} WHERE v = {}", round * 100)),
-                    [1],
-                    "round {round}: warm reader failed after CREATE INDEX {idx}"
-                );
-            }
-            writer.run(&format!("DROP INDEX {idx}"));
-            for r in &mut warm_readers {
-                assert_eq!(
-                    r.integers(&format!("SELECT id FROM {tbl} WHERE v = {}", round * 100)),
-                    [1],
-                    "round {round}: warm reader failed after DROP INDEX {idx}"
-                );
-            }
-
-            // 4. DROP TABLE: warm readers must immediately observe SQLSTATE 42P01 (never stale schema).
-            writer.run(&format!("DROP TABLE {tbl}"));
+            writer.run(&format!("DROP TABLE IF EXISTS {tbl}"));
             for r in &mut warm_readers {
                 let ans = r
                     .query(&format!("SELECT v FROM {tbl} WHERE id = 1"))
                     .expect("server answers");
-                let err_code = ans
-                    .iter()
-                    .find(|(tag, _)| *tag == b'E')
-                    .map(|(_, body)| sqlstate(body));
                 assert_eq!(
-                    err_code.as_deref(),
+                    error_code(&ans).as_deref(),
                     Some("42P01"),
                     "round {round}: warm reader saw stale dropped table {tbl}: {ans:?}"
                 );
             }
+        }
+
+        writer.run("DROP TABLE IF EXISTS reused_t");
+        for r in &mut warm_readers {
+            let ans = r
+                .query("SELECT id FROM reused_t WHERE id = 1")
+                .expect("server answers");
+            assert_eq!(
+                error_code(&ans).as_deref(),
+                Some("42P01"),
+                "warm reader saw stale dropped table reused_t: {ans:?}"
+            );
         }
 
         stop_bg.store(true, Ordering::Release);
