@@ -8,6 +8,9 @@
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
+use super::layout::ShmError;
+use crate::interests::Readiness;
+
 /// One endpoint's shared mapping paired with its OS wake/liveness channel.
 pub(crate) type EndpointParts = (Mapping, WakeChannel);
 
@@ -94,74 +97,113 @@ impl Mapping {
         Some(unsafe { &*self.ptr.as_ptr().add(offset).cast::<AtomicU32>() })
     }
 
-    /// Atomically copies `dst.len()` bytes out of shared memory starting at `offset` into caller-owned `dst`.
-    /// Uses 64-bit relaxed atomic loads for 8-byte-aligned interior chunks and `AtomicU8` for edges.
+    /// The bytes from `offset` to the next word boundary of the mapping, at most `len`.
+    fn unaligned_head(offset: usize, len: usize) -> usize {
+        (offset.wrapping_neg() & 7).min(len)
+    }
+
+    /// Whether `[offset..offset + len)` lies inside the mapping.
+    fn holds(&self, offset: usize, len: usize) -> bool {
+        offset.checked_add(len).is_some_and(|end| end <= self.len)
+    }
+
+    /// Atomically copies `dst.len()` bytes out of shared memory starting at `offset` into caller-owned
+    /// `dst`: 64-bit relaxed loads of the words in between, `AtomicU8` at the edges.
     pub(crate) fn copy_from_shm(&self, offset: usize, dst: &mut [u8]) -> bool {
-        let Some(end) = offset.checked_add(dst.len()) else {
-            return false;
-        };
-        if end > self.len {
+        if !self.holds(offset, dst.len()) {
             return false;
         }
-        let mut pos = 0usize;
-        while pos < dst.len() {
-            let shm_off = offset.saturating_add(pos);
-            let remaining = dst.len().saturating_sub(pos);
-            if shm_off & 7 == 0
-                && remaining >= 8
-                && let Some(dst_chunk) = dst.get_mut(pos..pos.saturating_add(8))
-            {
-                // SAFETY: `shm_off` is 8-byte aligned and `shm_off + 8 <= end <= self.len`.
-                let word = unsafe { &*self.ptr.as_ptr().add(shm_off).cast::<AtomicU64>() }
-                    .load(Ordering::Relaxed);
-                dst_chunk.copy_from_slice(&word.to_ne_bytes());
-                pos = pos.saturating_add(8);
-            } else if let Some(slot) = dst.get_mut(pos) {
-                // SAFETY: `shm_off < end <= self.len` and `AtomicU8` has size 1, alignment 1.
-                *slot = unsafe { &*self.ptr.as_ptr().add(shm_off).cast::<AtomicU8>() }
-                    .load(Ordering::Relaxed);
-                pos = pos.saturating_add(1);
-            } else {
-                return false;
-            }
+        let (head, rest) = dst.split_at_mut(Self::unaligned_head(offset, dst.len()));
+        let mut at = offset;
+        for byte in head {
+            *byte = self.load_byte(at);
+            at = at.wrapping_add(1);
+        }
+        let (words, tail) = rest.as_chunks_mut::<8>();
+        for chunk in words {
+            // SAFETY: `at` is 8-byte aligned (the head ended on a word boundary, and the mapping's base is
+            // page-aligned) and `at + 8 <= offset + dst.len() <= self.len` (checked above).
+            let word =
+                unsafe { &*self.ptr.as_ptr().add(at).cast::<AtomicU64>() }.load(Ordering::Relaxed);
+            *chunk = word.to_ne_bytes();
+            at = at.wrapping_add(8);
+        }
+        for byte in tail {
+            *byte = self.load_byte(at);
+            at = at.wrapping_add(1);
         }
         true
     }
 
-    /// Atomically copies `src` into shared memory starting at `offset`.
-    /// Uses 64-bit relaxed atomic stores for 8-byte-aligned interior chunks and `AtomicU8` for edges.
+    /// Atomically copies `src` into shared memory starting at `offset`: 64-bit relaxed stores of the words
+    /// in between, `AtomicU8` at the edges.
     pub(crate) fn copy_to_shm(&self, offset: usize, src: &[u8]) -> bool {
-        let Some(end) = offset.checked_add(src.len()) else {
-            return false;
-        };
-        if end > self.len {
+        if !self.holds(offset, src.len()) {
             return false;
         }
-        let mut pos = 0usize;
-        while pos < src.len() {
-            let shm_off = offset.saturating_add(pos);
-            let remaining = src.len().saturating_sub(pos);
-            if shm_off & 7 == 0
-                && remaining >= 8
-                && let Some(src_chunk) = src
-                    .get(pos..pos.saturating_add(8))
-                    .and_then(|s| <[u8; 8]>::try_from(s).ok())
-            {
-                let word = u64::from_ne_bytes(src_chunk);
-                // SAFETY: `shm_off` is 8-byte aligned and `shm_off + 8 <= end <= self.len`.
-                unsafe { &*self.ptr.as_ptr().add(shm_off).cast::<AtomicU64>() }
-                    .store(word, Ordering::Relaxed);
-                pos = pos.saturating_add(8);
-            } else if let Some(&byte) = src.get(pos) {
-                // SAFETY: `shm_off < end <= self.len` and `AtomicU8` has size 1, alignment 1.
-                unsafe { &*self.ptr.as_ptr().add(shm_off).cast::<AtomicU8>() }
-                    .store(byte, Ordering::Relaxed);
-                pos = pos.saturating_add(1);
-            } else {
-                return false;
-            }
+        let (head, rest) = src.split_at(Self::unaligned_head(offset, src.len()));
+        let mut at = offset;
+        for byte in head {
+            self.store_byte(at, *byte);
+            at = at.wrapping_add(1);
+        }
+        let (words, tail) = rest.as_chunks::<8>();
+        for chunk in words {
+            // SAFETY: `at` is 8-byte aligned (the head ended on a word boundary, and the mapping's base is
+            // page-aligned) and `at + 8 <= offset + src.len() <= self.len` (checked above).
+            unsafe { &*self.ptr.as_ptr().add(at).cast::<AtomicU64>() }
+                .store(u64::from_ne_bytes(*chunk), Ordering::Relaxed);
+            at = at.wrapping_add(8);
+        }
+        for byte in tail {
+            self.store_byte(at, *byte);
+            at = at.wrapping_add(1);
         }
         true
+    }
+
+    /// The byte at `at`, or zero past the mapping.
+    fn load_byte(&self, at: usize) -> u8 {
+        if at >= self.len {
+            return 0;
+        }
+        // SAFETY: `at < self.len` and `AtomicU8` has size 1, alignment 1.
+        unsafe { &*self.ptr.as_ptr().add(at).cast::<AtomicU8>() }.load(Ordering::Relaxed)
+    }
+
+    /// Stores `byte` at `at`, nowhere past the mapping.
+    fn store_byte(&self, at: usize, byte: u8) {
+        if at < self.len {
+            // SAFETY: `at < self.len` and `AtomicU8` has size 1, alignment 1.
+            unsafe { &*self.ptr.as_ptr().add(at).cast::<AtomicU8>() }
+                .store(byte, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Shape: the doorbells one call takes, a cache line of them. A side that left as many unread empties its
+/// socket before it waits again ([`WakeChannel::settle`]), so a peer's ring never finds it full.
+const BELLS: usize = 64;
+
+impl WakeChannel {
+    /// A doorbell this side's announcement asked for was claimed: its byte is in the socket, or will be.
+    pub(crate) fn rang(&self) {
+        self.rung.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Before this side announces that it will wait on the driver: leaves no news in an edge the driver told
+    /// already, which an edge-triggered one tells once. A doorbell says only to look at the ring, which the
+    /// announcement is followed by, so its byte may stay unread; the peer's end may have come in the same edge,
+    /// and is asked for unless a ring of the peer's found it open since. A level-triggered driver (AFD)
+    /// tells an unread byte again at once, so there the socket is always emptied.
+    pub(crate) fn settle(&self) -> Result<(), ShmError> {
+        let unread = usize::try_from(self.rung.load(Ordering::Relaxed)).unwrap_or(usize::MAX);
+        if unread < BELLS && self.registration.drained(Readiness::READ) {
+            return Ok(());
+        }
+        self.drain_wakes()?;
+        self.registration.note_eagain(Readiness::READ);
+        Ok(())
     }
 }
 
@@ -182,6 +224,7 @@ mod unix_imp {
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
     use std::path::Path;
     use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
     use rustix::io::Errno;
@@ -191,9 +234,11 @@ mod unix_imp {
         sendmsg, socketpair,
     };
 
-    use super::{Mapping, PairParts};
+    use super::{BELLS, Mapping, PairParts};
+    use crate::interests::{Readiness, SocketRegistration};
     use crate::local::PeerIdentity;
     use crate::localsys;
+    use crate::readiness::Target;
     use crate::shm::layout::{
         HANDSHAKE_BYTES, ShmError, decode_handshake, encode_handshake, validate_capacity,
     };
@@ -376,19 +421,18 @@ mod unix_imp {
         }
     }
 
-    /// Event-driven cross-process wake and liveness channel.
-    ///
-    /// - **Linux:** dedicated `eventfd`s (`tx_efd`, `rx_efd`) for wakes plus paired `AF_UNIX` `ctrl`
-    ///   for instant `SIGKILL`/close EOF detection.
-    /// - **macOS:** paired non-blocking `AF_UNIX` `ctrl` socket carrying single-byte wake doorbells
-    ///   and instant `SIGKILL`/close EOF detection.
+    /// The paired `AF_UNIX` control socket of one side: its doorbell, a byte a ring, and the end its peer's
+    /// close or death puts on it.
     #[derive(Debug)]
     pub(crate) struct WakeChannel {
+        /// Queues the driver's deregistration when the channel drops, before `ctrl` closes.
+        pub(super) registration: SocketRegistration,
         ctrl: OwnedFd,
-        #[cfg(target_os = "linux")]
-        tx_efd: OwnedFd,
-        #[cfg(target_os = "linux")]
-        rx_efd: OwnedFd,
+        /// Doorbells claimed since the socket was last emptied: at most these many bytes wait in it.
+        pub(super) rung: AtomicU32,
+        /// Whether `ctrl` blocks, which the first untimed [`WakeChannel::wait_blocking`] makes it; every other
+        /// call on it asks not to wait itself (`MSG_DONTWAIT`).
+        blocks: AtomicBool,
     }
 
     fn set_nonblock_cloexec(fd: &OwnedFd) -> Result<(), ShmError> {
@@ -494,155 +538,96 @@ mod unix_imp {
     }
 
     impl WakeChannel {
-        /// Sends a non-blocking cross-process wake signal (0% idle spin on receiver).
-        pub(crate) fn wake(&self) {
-            #[cfg(target_os = "linux")]
-            {
-                let one = 1u64.to_ne_bytes();
-                let _ = rustix::io::write(&self.tx_efd, &one);
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let byte = [1u8; 1];
-                // SAFETY: `self.ctrl` is an open non-blocking socket; `byte` is 1 readable byte.
-                let _ = unsafe {
-                    libc::send(
-                        self.ctrl.as_raw_fd(),
-                        byte.as_ptr().cast::<libc::c_void>(),
-                        1,
-                        libc::MSG_DONTWAIT,
-                    )
-                };
+        fn new(ctrl: OwnedFd) -> Self {
+            Self {
+                registration: SocketRegistration::new(ctrl.as_raw_fd()),
+                ctrl,
+                rung: AtomicU32::new(0),
+                blocks: AtomicBool::new(false),
             }
         }
 
-        /// Returns `true` if the paired `AF_UNIX` liveness socket shows peer EOF or error.
-        #[cfg(target_os = "linux")]
-        pub(crate) fn check_disconnected(&self) -> bool {
-            let mut peek = [0u8; 1];
-            // SAFETY: non-blocking `MSG_PEEK` probe on our open control socket.
+        /// Rings the peer's doorbell. One that was taken shows the peer's end open now, after every edge this
+        /// shard's driver told so far, so none of those hid its close ([`WakeChannel::settle`]).
+        pub(crate) fn wake(&self) {
+            let byte = [1u8; 1];
+            #[cfg(target_os = "linux")]
+            let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+            #[cfg(not(target_os = "linux"))]
+            let flags = libc::MSG_DONTWAIT;
+            // SAFETY: `self.ctrl` is an open socket; `byte` is 1 readable byte.
+            let sent = unsafe {
+                libc::send(
+                    self.ctrl.as_raw_fd(),
+                    byte.as_ptr().cast::<libc::c_void>(),
+                    1,
+                    flags,
+                )
+            };
+            if sent == 1 {
+                self.registration.note_eagain(Readiness::READ);
+            }
+        }
+
+        /// Takes the doorbells waiting, up to a buffer of them; waits for the first when `flags` lets it.
+        /// How many, zero when there were none, or `PeerDisconnected` at the peer's end.
+        fn take_bells(&self, flags: libc::c_int) -> Result<usize, ShmError> {
+            let mut bells = [0u8; BELLS];
+            // SAFETY: `bells` is a live buffer of `bells.len()` writable bytes; `self.ctrl` is open.
             let n = unsafe {
                 libc::recv(
                     self.ctrl.as_raw_fd(),
-                    peek.as_mut_ptr().cast::<libc::c_void>(),
-                    1,
-                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                    bells.as_mut_ptr().cast::<libc::c_void>(),
+                    bells.len(),
+                    flags,
                 )
             };
-            if n == 0 {
-                return true;
+            match usize::try_from(n) {
+                Ok(0) => Err(ShmError::PeerDisconnected),
+                Ok(n) => Ok(n),
+                Err(_) => match std::io::Error::last_os_error().raw_os_error() {
+                    Some(libc::EAGAIN | libc::EINTR) => Ok(0),
+                    _ => Err(ShmError::PeerDisconnected),
+                },
             }
-            if n < 0 {
-                let code = std::io::Error::last_os_error().raw_os_error();
-                return !matches!(code, Some(libc::EAGAIN | libc::EINTR));
-            }
-            false
         }
 
-        /// Drains pending wake tokens; returns `Err(PeerDisconnected)` if the peer closed/died.
+        /// Empties the socket: `PeerDisconnected` once the peer closed or died.
         pub(crate) fn drain_wakes(&self) -> Result<(), ShmError> {
-            #[cfg(target_os = "linux")]
-            {
-                let mut word = [0u8; 8];
-                let _ = rustix::io::read(&self.rx_efd, &mut word);
-                if self.check_disconnected() {
-                    return Err(ShmError::PeerDisconnected);
-                }
-                Ok(())
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let mut buf = [0u8; 64];
-                loop {
-                    // SAFETY: non-blocking drain of doorbell wake bytes from our open control socket.
-                    let n = unsafe {
-                        libc::recv(
-                            self.ctrl.as_raw_fd(),
-                            buf.as_mut_ptr().cast::<libc::c_void>(),
-                            buf.len(),
-                            libc::MSG_DONTWAIT,
-                        )
-                    };
-                    if n == 0 {
-                        return Err(ShmError::PeerDisconnected);
-                    }
-                    if n < 0 {
-                        let code = std::io::Error::last_os_error().raw_os_error();
-                        if matches!(code, Some(libc::EAGAIN | libc::EINTR)) {
-                            return Ok(());
-                        }
-                        return Err(ShmError::PeerDisconnected);
-                    }
-                }
-            }
+            while self.take_bells(libc::MSG_DONTWAIT)? > 0 {}
+            self.rung.store(0, Ordering::Relaxed);
+            Ok(())
         }
 
-        /// Parks the calling thread in the kernel (`0%` idle CPU) until woken, peer dies, or timeout.
-        /// Returns `Ok(true)` if woken, `Ok(false)` on timeout, or `Err(PeerDisconnected)` on EOF/SIGKILL.
+        /// Parks the calling thread in the kernel (`0%` idle CPU) until rung, the peer dies, or `timeout`:
+        /// `Ok(false)` at the timeout, `Err(PeerDisconnected)` at the peer's end. Untimed, the wait and the
+        /// taking of its doorbell are one call.
         pub(crate) fn wait_blocking(&self, timeout: Option<Duration>) -> Result<bool, ShmError> {
-            #[cfg(target_os = "linux")]
-            {
-                let mut pfds = [
-                    libc::pollfd {
-                        fd: self.rx_efd.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: self.ctrl.as_raw_fd(),
-                        events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
-                        revents: 0,
-                    },
-                ];
-                let rc = poll_fds(&mut pfds, timeout)?;
-                if rc == 0 {
+            if timeout.is_some() {
+                let events = libc::POLLIN | libc::POLLHUP | libc::POLLERR;
+                if poll_one_fd(self.ctrl.as_raw_fd(), events, timeout)? == 0 {
                     return Ok(false);
                 }
-                self.drain_wakes()?;
-                if pfds.get(1).is_some_and(|p| {
-                    p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
-                }) {
-                    return Err(ShmError::PeerDisconnected);
-                }
-                Ok(true)
+                return self.drain_wakes().map(|()| true);
             }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let revents = poll_one_fd(
-                    self.ctrl.as_raw_fd(),
-                    libc::POLLIN | libc::POLLHUP | libc::POLLERR,
-                    timeout,
-                )?;
-                if revents == 0 {
-                    return Ok(false);
-                }
-                self.drain_wakes()?;
-                if revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-                    return Err(ShmError::PeerDisconnected);
-                }
-                Ok(true)
+            if !self.blocks.load(Ordering::Relaxed) {
+                rustix::io::ioctl_fionbio(&self.ctrl, false)
+                    .map_err(|e| errno_err("ioctl(FIONBIO)", e))?;
+                self.blocks.store(true, Ordering::Relaxed);
             }
+            self.take_bells(0)?;
+            self.rung.store(0, Ordering::Relaxed);
+            Ok(true)
         }
 
-        /// Async park on the current `hyper-rt` shard (`0%` idle CPU) until woken or peer dies.
+        /// Awaits the peer's next ring or its end on the current shard (`0%` idle CPU).
         pub(crate) async fn wait_async(&self) -> Result<(), ShmError> {
-            #[cfg(target_os = "linux")]
-            {
-                match crate::combine::race2(
-                    crate::readiness::readable(self.rx_efd.as_raw_fd()),
-                    crate::readiness::readable(self.ctrl.as_raw_fd()),
-                )
-                .await
-                {
-                    crate::combine::Either::First(r) | crate::combine::Either::Second(r) => r?,
-                }
-                self.drain_wakes()
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                crate::readiness::readable(self.ctrl.as_raw_fd()).await?;
-                self.drain_wakes()
-            }
+            let target = Target::Socket {
+                raw: self.ctrl.as_raw_fd(),
+                generation: self.registration.generation(),
+                clear_epoch: self.registration.prepare_target(Readiness::READ),
+            };
+            Ok(crate::readiness::ready(target, false).await?)
         }
 
         /// Queries kernel-verified peer credentials (`SO_PEERCRED` / `getpeereid`+`LOCAL_PEERPID`).
@@ -689,8 +674,8 @@ mod unix_imp {
         };
         let flags = ctrl_send_flags();
         let outcome = if sent == 0 {
-            let mut space =
-                [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(3))];
+            let mut space = [std::mem::MaybeUninit::<u8>::uninit();
+                rustix::cmsg_space!(ScmRights(HANDSHAKE_FDS))];
             let mut control = SendAncillaryBuffer::new(&mut space);
             if !control.push(SendAncillaryMessage::ScmRights(fds)) {
                 return Err(os_err("sendmsg(cmsg)", None));
@@ -750,7 +735,8 @@ mod unix_imp {
         fds: &mut Vec<OwnedFd>,
         expected_fds: usize,
     ) -> Result<Option<usize>, ShmError> {
-        let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(3))];
+        let mut space =
+            [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(HANDSHAKE_FDS))];
         let mut control = RecvAncillaryBuffer::new(&mut space);
         let mut iov = [IoSliceMut::new(rem)];
         match recvmsg(ctrl, &mut iov, &mut control, ctrl_recv_flags()) {
@@ -843,15 +829,6 @@ mod unix_imp {
         Ok(fds)
     }
 
-    #[cfg(target_os = "linux")]
-    fn make_eventfd() -> Result<OwnedFd, ShmError> {
-        rustix::event::eventfd(
-            0,
-            rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
-        )
-        .map_err(|e| errno_err("eventfd", e))
-    }
-
     /// Creates both ends of an in-process/forkable pair over `socketpair(AF_UNIX)`.
     pub(crate) fn create_pair(
         ring_bytes: usize,
@@ -873,31 +850,10 @@ mod unix_imp {
         prepare_ctrl_socket(&ctrl_a)?;
         prepare_ctrl_socket(&ctrl_b)?;
 
-        #[cfg(target_os = "linux")]
-        let (wake_a, wake_b) = {
-            let efd_ab = make_eventfd()?;
-            let efd_ba = make_eventfd()?;
-            let efd_ab_b = rustix::io::fcntl_dupfd_cloexec(&efd_ab, 0)
-                .map_err(|e| errno_err("fcntl(DUPFD_CLOEXEC)", e))?;
-            let efd_ba_b = rustix::io::fcntl_dupfd_cloexec(&efd_ba, 0)
-                .map_err(|e| errno_err("fcntl(DUPFD_CLOEXEC)", e))?;
-            (
-                WakeChannel {
-                    ctrl: ctrl_a,
-                    tx_efd: efd_ab,
-                    rx_efd: efd_ba,
-                },
-                WakeChannel {
-                    ctrl: ctrl_b,
-                    tx_efd: efd_ba_b,
-                    rx_efd: efd_ab_b,
-                },
-            )
-        };
-        #[cfg(not(target_os = "linux"))]
-        let (wake_a, wake_b) = (WakeChannel { ctrl: ctrl_a }, WakeChannel { ctrl: ctrl_b });
-
-        Ok(((map_a, wake_a), (map_b, wake_b)))
+        Ok((
+            (map_a, WakeChannel::new(ctrl_a)),
+            (map_b, WakeChannel::new(ctrl_b)),
+        ))
     }
 
     /// Server-side `AF_UNIX` listener for accepting cross-process [`crate::shm::ShmChannel`] peers.
@@ -948,27 +904,8 @@ mod unix_imp {
         init_header(&mapping);
         let payload = encode_handshake(ring_bytes)?;
 
-        #[cfg(target_os = "linux")]
-        {
-            let efd_ab = make_eventfd()?;
-            let efd_ba = make_eventfd()?;
-            let fds = [shm_fd.as_fd(), efd_ab.as_fd(), efd_ba.as_fd()];
-            send_with_fds(&ctrl, &payload, &fds)?;
-            Ok((
-                mapping,
-                WakeChannel {
-                    ctrl,
-                    tx_efd: efd_ab,
-                    rx_efd: efd_ba,
-                },
-            ))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let fds = [shm_fd.as_fd()];
-            send_with_fds(&ctrl, &payload, &fds)?;
-            Ok((mapping, WakeChannel { ctrl }))
-        }
+        send_with_fds(&ctrl, &payload, &[shm_fd.as_fd()])?;
+        Ok((mapping, WakeChannel::new(ctrl)))
     }
 
     /// Server-side handshake (async): allocates sealed SHM and sends fds via shard readiness without blocking.
@@ -982,27 +919,8 @@ mod unix_imp {
         init_header(&mapping);
         let payload = encode_handshake(ring_bytes)?;
 
-        #[cfg(target_os = "linux")]
-        {
-            let efd_ab = make_eventfd()?;
-            let efd_ba = make_eventfd()?;
-            let fds = [shm_fd.as_fd(), efd_ab.as_fd(), efd_ba.as_fd()];
-            send_with_fds_async(&ctrl, &payload, &fds).await?;
-            Ok((
-                mapping,
-                WakeChannel {
-                    ctrl,
-                    tx_efd: efd_ab,
-                    rx_efd: efd_ba,
-                },
-            ))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let fds = [shm_fd.as_fd()];
-            send_with_fds_async(&ctrl, &payload, &fds).await?;
-            Ok((mapping, WakeChannel { ctrl }))
-        }
+        send_with_fds_async(&ctrl, &payload, &[shm_fd.as_fd()]).await?;
+        Ok((mapping, WakeChannel::new(ctrl)))
     }
 
     /// Connects a non-blocking `AF_UNIX` control socket to `path`.
@@ -1027,51 +945,23 @@ mod unix_imp {
         Ok(fd)
     }
 
-    fn expected_handshake_fds() -> usize {
-        #[cfg(target_os = "linux")]
-        {
-            3
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            1
-        }
-    }
+    /// Format: the descriptors a handshake carries: the mapping's.
+    const HANDSHAKE_FDS: usize = 1;
 
     fn finish_client_handshake(
         ctrl: OwnedFd,
         payload: &[u8; HANDSHAKE_BYTES],
-        mut fds: Vec<OwnedFd>,
+        fds: Vec<OwnedFd>,
     ) -> Result<(Mapping, WakeChannel, usize), ShmError> {
         let (ring_bytes, total_bytes) = decode_handshake(payload)?;
-        let mut iter = fds.drain(..);
-        let Some(shm_fd) = iter.next() else {
+        let Some(shm_fd) = fds.into_iter().next() else {
             return Err(ShmError::InvalidHeader);
         };
         // CRITICAL: validate kernel seal & size BEFORE calling mmap.
         validate_sealed_fd(shm_fd.as_fd(), total_bytes)?;
         let mapping = mmap_shared(shm_fd.as_fd(), total_bytes)?;
 
-        #[cfg(target_os = "linux")]
-        let wake = {
-            let Some(rx_efd) = iter.next() else {
-                return Err(ShmError::InvalidHeader);
-            };
-            let Some(tx_efd) = iter.next() else {
-                return Err(ShmError::InvalidHeader);
-            };
-            set_nonblock_cloexec(&rx_efd)?;
-            set_nonblock_cloexec(&tx_efd)?;
-            WakeChannel {
-                ctrl,
-                tx_efd,
-                rx_efd,
-            }
-        };
-        #[cfg(not(target_os = "linux"))]
-        let wake = WakeChannel { ctrl };
-
-        Ok((mapping, wake, ring_bytes))
+        Ok((mapping, WakeChannel::new(ctrl), ring_bytes))
     }
 
     /// Client-side handshake (blocking): receives handshake + fds, validates seal/size BEFORE `mmap`.
@@ -1079,7 +969,7 @@ mod unix_imp {
         ctrl: OwnedFd,
     ) -> Result<(Mapping, WakeChannel, usize), ShmError> {
         let mut payload = [0u8; HANDSHAKE_BYTES];
-        let fds = recv_with_fds(&ctrl, &mut payload, expected_handshake_fds())?;
+        let fds = recv_with_fds(&ctrl, &mut payload, HANDSHAKE_FDS)?;
         finish_client_handshake(ctrl, &payload, fds)
     }
 
@@ -1088,7 +978,7 @@ mod unix_imp {
         ctrl: OwnedFd,
     ) -> Result<(Mapping, WakeChannel, usize), ShmError> {
         let mut payload = [0u8; HANDSHAKE_BYTES];
-        let fds = recv_with_fds_async(&ctrl, &mut payload, expected_handshake_fds()).await?;
+        let fds = recv_with_fds_async(&ctrl, &mut payload, HANDSHAKE_FDS).await?;
         finish_client_handshake(ctrl, &payload, fds)
     }
 }
@@ -1101,6 +991,7 @@ mod windows_imp {
     use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
     use std::path::Path;
     use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{
@@ -1116,9 +1007,11 @@ mod windows_imp {
         MapViewOfFile, OpenFileMappingW, PAGE_READWRITE, VirtualQuery,
     };
 
-    use super::{Mapping, PairParts};
+    use super::{BELLS, Mapping, PairParts};
+    use crate::interests::{Readiness, SocketRegistration};
     use crate::local::PeerIdentity;
     use crate::localsys;
+    use crate::readiness::Target;
     use crate::shm::layout::{
         HANDSHAKE_BYTES, ShmError, decode_handshake, encode_handshake, validate_capacity,
     };
@@ -1422,19 +1315,34 @@ mod windows_imp {
     /// Paired `AF_UNIX` cross-process wake + liveness channel on Windows (NEVER `WaitOnAddress`).
     #[derive(Debug)]
     pub(crate) struct WakeChannel {
+        /// Queues the driver's deregistration when the channel drops, before `ctrl` closes.
+        pub(super) registration: SocketRegistration,
         ctrl: OwnedSocket,
+        /// Doorbells claimed since the socket was last emptied: at most these many bytes wait in it.
+        pub(super) rung: AtomicU32,
     }
 
     impl WakeChannel {
+        fn new(ctrl: OwnedSocket) -> Self {
+            Self {
+                registration: SocketRegistration::new(raw_id(&ctrl)),
+                ctrl,
+                rung: AtomicU32::new(0),
+            }
+        }
+
         pub(crate) fn wake(&self) {
             let byte = [1u8; 1];
             // SAFETY: non-blocking 1-byte doorbell write on our open AF_UNIX socket.
-            let _ = unsafe { ws_send(raw_socket(&self.ctrl), byte.as_ptr(), 1, 0) };
+            let sent = unsafe { ws_send(raw_socket(&self.ctrl), byte.as_ptr(), 1, 0) };
+            if sent == 1 {
+                self.registration.note_eagain(Readiness::READ);
+            }
         }
 
         pub(crate) fn drain_wakes(&self) -> Result<(), ShmError> {
-            let mut buf = [0u8; 64];
-            let len = i32::try_from(buf.len()).unwrap_or(64);
+            let mut buf = [0u8; BELLS];
+            let len = i32::try_from(buf.len()).unwrap_or(0);
             loop {
                 // SAFETY: non-blocking doorbell drain on our open AF_UNIX socket.
                 let n = unsafe { ws_recv(raw_socket(&self.ctrl), buf.as_mut_ptr(), len, 0) };
@@ -1445,6 +1353,7 @@ mod windows_imp {
                     // SAFETY: pure thread-local error read.
                     let code = unsafe { WSAGetLastError() };
                     if code == WSAEWOULDBLOCK {
+                        self.rung.store(0, Ordering::Relaxed);
                         return Ok(());
                     }
                     return Err(ShmError::PeerDisconnected);
@@ -1469,8 +1378,12 @@ mod windows_imp {
         }
 
         pub(crate) async fn wait_async(&self) -> Result<(), ShmError> {
-            crate::readiness::readable(raw_id(&self.ctrl)).await?;
-            self.drain_wakes()
+            let target = Target::Socket {
+                raw: raw_id(&self.ctrl),
+                generation: self.registration.generation(),
+                clear_epoch: self.registration.prepare_target(Readiness::READ),
+            };
+            Ok(crate::readiness::ready(target, false).await?)
         }
 
         pub(crate) fn peer_identity(&self) -> Result<PeerIdentity, ShmError> {
@@ -1509,8 +1422,8 @@ mod windows_imp {
         let ctrl_b = connect_ctrl_blocking(&sock_path)?;
         let ctrl_a = listener.accept_blocking()?;
         Ok((
-            (map_a, WakeChannel { ctrl: ctrl_a }),
-            (map_b, WakeChannel { ctrl: ctrl_b }),
+            (map_a, WakeChannel::new(ctrl_a)),
+            (map_b, WakeChannel::new(ctrl_b)),
         ))
     }
 
@@ -1580,7 +1493,7 @@ mod windows_imp {
         write_all_ctrl(sock, name_bytes)?;
         let mut ack = [0u8; 1];
         read_exact_ctrl(sock, &mut ack)?;
-        Ok((mapping, WakeChannel { ctrl }))
+        Ok((mapping, WakeChannel::new(ctrl)))
     }
 
     pub(crate) async fn server_handshake_async(
@@ -1599,7 +1512,7 @@ mod windows_imp {
         write_all_ctrl_async(&ctrl, name_bytes).await?;
         let mut ack = [0u8; 1];
         read_exact_ctrl_async(&ctrl, &mut ack).await?;
-        Ok((mapping, WakeChannel { ctrl }))
+        Ok((mapping, WakeChannel::new(ctrl)))
     }
 
     pub(crate) fn connect_ctrl_blocking(path: &Path) -> Result<OwnedSocket, ShmError> {
@@ -1638,7 +1551,7 @@ mod windows_imp {
         let name = std::str::from_utf8(&name_bytes).map_err(|_| ShmError::InvalidHeader)?;
         let mapping = open_and_verify_mapping(name, total_bytes)?;
         write_all_ctrl(sock, &[0xACu8])?;
-        Ok((mapping, WakeChannel { ctrl }, ring_bytes))
+        Ok((mapping, WakeChannel::new(ctrl), ring_bytes))
     }
 
     pub(crate) async fn client_handshake_async(
@@ -1658,7 +1571,7 @@ mod windows_imp {
         let name = std::str::from_utf8(&name_bytes).map_err(|_| ShmError::InvalidHeader)?;
         let mapping = open_and_verify_mapping(name, total_bytes)?;
         write_all_ctrl_async(&ctrl, &[0xACu8]).await?;
-        Ok((mapping, WakeChannel { ctrl }, ring_bytes))
+        Ok((mapping, WakeChannel::new(ctrl), ring_bytes))
     }
 
     #[cfg(test)]

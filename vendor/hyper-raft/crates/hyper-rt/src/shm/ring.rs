@@ -5,6 +5,8 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use super::layout::{
@@ -16,33 +18,50 @@ use super::os::{
     Mapping, OsListener, WakeChannel, client_handshake, client_handshake_async, connect_ctrl_async,
     connect_ctrl_blocking, create_pair, server_handshake, server_handshake_async,
 };
+use crate::attribution::thread_cpu_now;
 use crate::local::PeerIdentity;
+use crate::machine::clock::shard_clock_ns;
+use crate::park_cost::ParkCost;
+use crate::sync::cell::{CellRef, claim};
 
-/// Stack RAII guard for Dekker park/wake publication: announces parked (`1` with Release +
-/// `SeqCst` fence so the following ring cursor `Acquire` load cannot reorder before it) and
-/// unconditionally clears the flag back to `0` (`Release`) on every exit path, including async
-/// future cancellation.
+/// A side's announcement that it is about to sleep on one ring's cursor, withdrawn when dropped, however
+/// the wait ends (a cancelled future included). The store and the `SeqCst` fence come before the side looks
+/// at the cursor again, and the peer's fence between its cursor's store and its look at the flag
+/// ([`ring_if_parked`]): one of the two sees the other's (C++20 `[atomics.order]`, the fence-fence case, as in
+/// [`crate::parking`]). The peer claims the announcement before it rings, so a sleep is rung once at most;
+/// an announcement found claimed leaves a doorbell for `wake` to count.
 struct ParkGuard<'a> {
     flag: Option<&'a AtomicU32>,
+    wake: &'a WakeChannel,
 }
 
 impl<'a> ParkGuard<'a> {
     #[inline]
-    fn arm(flag: Option<&'a AtomicU32>) -> Self {
+    fn arm(flag: Option<&'a AtomicU32>, wake: &'a WakeChannel) -> Self {
         if let Some(f) = flag {
             f.store(1, Ordering::Release);
             fence(Ordering::SeqCst);
         }
-        Self { flag }
+        Self { flag, wake }
     }
 }
 
 impl Drop for ParkGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        if let Some(f) = self.flag {
-            f.store(0, Ordering::Release);
+        if self.flag.is_some_and(|f| f.swap(0, Ordering::AcqRel) == 0) {
+            self.wake.rang();
         }
+    }
+}
+
+/// Rings the peer if it announced a sleep on the cursor this side just moved, claiming the announcement: a
+/// peer that is awake, or that another ring already wakes, costs a fence and a load.
+#[inline]
+fn ring_if_parked(flag: Option<&AtomicU32>, wake: &WakeChannel, bell: &mut ParkCost) {
+    fence(Ordering::SeqCst);
+    if flag.is_some_and(|f| f.load(Ordering::Relaxed) != 0 && f.swap(0, Ordering::AcqRel) != 0) {
+        charged(bell, || wake.wake());
     }
 }
 
@@ -105,6 +124,168 @@ fn verify_shm_header(mapping: &Mapping, expected_ring_bytes: usize) -> Result<()
 pub struct ShmListener {
     inner: OsListener,
     ring_bytes: usize,
+    turns: Mutex<Turns>,
+}
+
+/// Whose turn it is to accept. The shards that share a listener take its connections one at a time, each
+/// going to the shard with the fewest of its channels open, as [`crate::tcp::serve`]'s acceptor deals a
+/// socket's. With every shard waiting on the one socket the kernel woke them all and the same few won: 11
+/// of 18 shards held 32 channels, and the other seven slept (M5 Max, 2026-12-10).
+#[derive(Debug, Default)]
+struct Turns {
+    seats: Vec<Seat>,
+    waiting: Vec<Waiting>,
+    /// Whether an accept holds the turn, and watches the socket.
+    held: bool,
+    tickets: u64,
+}
+
+/// A shard's channels open of one listener.
+#[derive(Debug)]
+struct Seat {
+    shard: u16,
+    open: CellRef,
+}
+
+/// An accept waiting for the turn.
+#[derive(Debug)]
+struct Waiting {
+    shard: u16,
+    ticket: u64,
+    waker: Waker,
+}
+
+impl Turns {
+    fn open(&self, shard: u16) -> u64 {
+        self.seats
+            .iter()
+            .find(|seat| seat.shard == shard)
+            .and_then(|seat| seat.open.cell())
+            .map_or(0, |cell| cell.state.load(Ordering::Acquire))
+    }
+
+    /// The accept whose turn is next: its shard holds the fewest channels, and it waited longest of those.
+    fn next(&self) -> Option<&Waiting> {
+        self.waiting
+            .iter()
+            .min_by_key(|waiting| (self.open(waiting.shard), waiting.ticket))
+    }
+
+    /// Whether an accept waits on a shard with fewer channels open than `shard`.
+    fn another_holds_fewer(&self, shard: u16) -> bool {
+        self.next()
+            .is_some_and(|next| self.open(next.shard) < self.open(shard))
+    }
+
+    /// Takes a place among `shard`'s open channels.
+    fn take_place(&mut self, shard: u16) -> Result<Place, ShmError> {
+        let open = match self.seats.iter().find(|seat| seat.shard == shard) {
+            Some(seat) => seat.open,
+            None => {
+                let open = claim(1)?;
+                self.seats.push(Seat { shard, open });
+                open
+            }
+        };
+        open.retain();
+        if let Some(cell) = open.cell() {
+            cell.state.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(Place(open))
+    }
+}
+
+impl Drop for Turns {
+    fn drop(&mut self) {
+        for seat in &self.seats {
+            seat.open.release();
+        }
+    }
+}
+
+/// A channel's place among its shard's open ones, given back when it drops.
+#[derive(Debug)]
+struct Place(CellRef);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if let Some(cell) = self.0.cell() {
+            cell.state.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.0.release();
+    }
+}
+
+/// An accept's turn: waited for, then held until it drops, which hands it on.
+struct Turn<'a> {
+    turns: &'a Mutex<Turns>,
+    ticket: Option<u64>,
+    held: bool,
+}
+
+impl<'a> Turn<'a> {
+    async fn taken(turns: &'a Mutex<Turns>, shard: u16) -> Self {
+        let mut turn = Self {
+            turns,
+            ticket: None,
+            held: false,
+        };
+        std::future::poll_fn(|cx| turn.poll(shard, cx)).await;
+        turn
+    }
+
+    fn poll(&mut self, shard: u16, cx: &Context<'_>) -> Poll<()> {
+        let mut turns = locked(self.turns);
+        let ticket = *self.ticket.get_or_insert_with(|| {
+            turns.tickets = turns.tickets.wrapping_add(1);
+            turns.tickets
+        });
+        match turns.waiting.iter_mut().find(|own| own.ticket == ticket) {
+            Some(own) => own.waker.clone_from(cx.waker()),
+            None => turns.waiting.push(Waiting {
+                shard,
+                ticket,
+                waker: cx.waker().clone(),
+            }),
+        }
+        if turns.held {
+            return Poll::Pending;
+        }
+        // A channel that closed since this accept was woken may have made it another's turn.
+        if let Some(next) = turns.next().filter(|next| next.ticket != ticket) {
+            let waker = next.waker.clone();
+            drop(turns);
+            waker.wake();
+            return Poll::Pending;
+        }
+        turns.waiting.retain(|own| own.ticket != ticket);
+        turns.held = true;
+        self.held = true;
+        Poll::Ready(())
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut turns = locked(self.turns);
+        turns.waiting.retain(|own| Some(own.ticket) != self.ticket);
+        if self.held {
+            turns.held = false;
+        }
+        let next = turns
+            .next()
+            .filter(|_| !turns.held)
+            .map(|next| next.waker.clone());
+        drop(turns);
+        if let Some(waker) = next {
+            waker.wake();
+        }
+    }
+}
+
+/// The turns, whatever a thread that panicked holding them left: every change to them is whole.
+fn locked(turns: &Mutex<Turns>) -> MutexGuard<'_, Turns> {
+    turns.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl ShmListener {
@@ -113,7 +294,11 @@ impl ShmListener {
     pub fn bind(path: &Path, ring_bytes: usize) -> Result<Self, ShmError> {
         let _ = validate_capacity(ring_bytes)?;
         let inner = OsListener::bind(path)?;
-        Ok(Self { inner, ring_bytes })
+        Ok(Self {
+            inner,
+            ring_bytes,
+            turns: Mutex::default(),
+        })
     }
 
     /// Blocks the calling thread until a peer connects and completes the sealed-SHM handshake.
@@ -130,23 +315,129 @@ impl ShmListener {
         ))
     }
 
-    /// Awaits a peer connection on the current `hyper-rt` shard and completes the sealed-SHM handshake.
+    /// Awaits a peer connection on the current `hyper-rt` shard and completes the sealed-SHM handshake. Of the
+    /// shards accepting at once, the one with the fewest channels of this listener open takes the next.
     pub async fn accept(&self) -> Result<ShmChannel, ShmError> {
-        loop {
-            if let Some(ctrl) = self.inner.accept_nonblock()? {
-                let ring_bytes = self.ring_bytes;
-                let (mapping, wake) =
-                    server_handshake_async(ctrl, ring_bytes, |m| init_shm_header(m, ring_bytes))
-                        .await?;
-                return Ok(ShmChannel::from_parts(
-                    mapping,
-                    wake,
-                    RingSide::Creator,
-                    ring_bytes,
-                ));
+        let shard = crate::registry::with_current(|ctx| ctx.id).unwrap_or(u16::MAX);
+        let (ctrl, place) = 'turns: loop {
+            let _turn = Turn::taken(&self.turns, shard).await;
+            loop {
+                if let Some(ctrl) = self.inner.accept_nonblock()? {
+                    break 'turns (ctrl, locked(&self.turns).take_place(shard)?);
+                }
+                crate::readiness::readable(self.inner.raw_fd()).await?;
+                // A channel that closed during the wait leaves another shard with fewer: the connection
+                // stays pending for it.
+                if locked(&self.turns).another_holds_fewer(shard) {
+                    break;
+                }
             }
-            crate::readiness::readable(self.inner.raw_fd()).await?;
+        };
+        let ring_bytes = self.ring_bytes;
+        let (mapping, wake) =
+            server_handshake_async(ctrl, ring_bytes, |m| init_shm_header(m, ring_bytes)).await?;
+        let mut channel = ShmChannel::from_parts(mapping, wake, RingSide::Creator, ring_bytes);
+        channel.place = Some(place);
+        Ok(channel)
+    }
+}
+
+/// How long a side looks at a ring before it sleeps: for what a sleep costs in CPU, its own (the call that
+/// sleeps and the switches out and back) and the doorbell that ends it, which the peer pays and this side
+/// prices by its own. Both are measured where they happen. Looking for what blocking costs spends at most
+/// twice the CPU of the better of the two, whenever the peer answers (Karlin, Li, Manasse, Owicki, SOSP 1991;
+/// [`crate::park_cost`], the rule of the shard's own idle spin). Nothing before the first sleep, nor where the
+/// OS keeps no fine per-thread clock (Windows).
+#[derive(Debug)]
+struct Costs {
+    sleep: ParkCost,
+    bell: ParkCost,
+}
+
+impl Default for Costs {
+    fn default() -> Self {
+        Self {
+            sleep: ParkCost::new(),
+            bell: ParkCost::new(),
         }
+    }
+}
+
+/// Runs `call` and adds the CPU it cost this thread to `cost`.
+fn charged<T>(cost: &mut ParkCost, call: impl FnOnce() -> T) -> T {
+    let before = thread_cpu_now();
+    let done = call();
+    if let (Some(before), Some(after)) = (before, thread_cpu_now()) {
+        cost.record(after.saturating_sub(before));
+    }
+    done
+}
+
+impl Costs {
+    /// Looks until `moved` or the window's end: whether it moved.
+    fn spin_until(&self, moved: impl Fn() -> bool) -> bool {
+        let Some(sleep) = self.sleep.mean_ns() else {
+            return false;
+        };
+        let window = sleep.saturating_add(self.bell.mean_ns().unwrap_or(0));
+        let began = shard_clock_ns();
+        loop {
+            if moved() {
+                return true;
+            }
+            if shard_clock_ns().saturating_sub(began) >= window {
+                return false;
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// The same look from a task, for what a park costs its shard, which the shard measures, and the doorbell
+/// that ends it. Whatever else wants the shard goes first, each turn and before a look that finds something
+/// too, so a ring that is never empty for long holds the shard no longer than any task that yields where it
+/// is asked to. Whether the ring moved; at once no, off a shard or before its first park.
+async fn look_on_shard(bell: &ParkCost, moved: impl Fn() -> bool) -> bool {
+    let bell = bell.mean_ns().unwrap_or(0);
+    let mut until = None;
+    loop {
+        let turn = crate::registry::with_current(|ctx| {
+            let wanted = ctx.wanted();
+            let now = ctx.now_ns();
+            if wanted && now >= ctx.due_ns.get() {
+                answer_the_next_harvest(ctx);
+            }
+            let window = match ctx.live.park_cost_ns.get() {
+                0 => 0,
+                park => park.saturating_add(bell),
+            };
+            (wanted, now, window)
+        });
+        let Some((wanted, now, window)) = turn else {
+            return false;
+        };
+        if wanted {
+            crate::futures::yield_now().await;
+        }
+        if moved() {
+            return true;
+        }
+        if now >= *until.get_or_insert(now.saturating_add(window)) {
+            return false;
+        }
+        std::hint::spin_loop();
+    }
+}
+
+/// Gives the harvest the shard is about to make something to find. A `kevent` with a zero timeout that finds
+/// nothing sleeps until a deadline already past, 13 to 19 µs on an M5 Max (macOS 26.4) where one exchange
+/// over a ring takes 3; one that finds the shard's own kick returns with it and whatever else is ready, 0.4 µs
+/// for the two calls. The other drivers' zero-timeout waits do not sleep.
+fn answer_the_next_harvest(ctx: &crate::shard::ShardContext) {
+    if cfg!(target_os = "macos")
+        && let Some(entry) = ctx.entry
+    {
+        entry.kick.kick();
     }
 }
 
@@ -179,6 +470,9 @@ pub struct ShmChannel {
     mapping: Mapping,
     wake: WakeChannel,
     state: RingState,
+    costs: Costs,
+    /// Its place among the open channels of the shard that accepted it.
+    place: Option<Place>,
 }
 
 impl Drop for ShmChannel {
@@ -204,6 +498,22 @@ impl RingState {
 
     const fn max_message_bytes(&self) -> usize {
         max_payload_bytes(self.ring_bytes)
+    }
+
+    /// Whether the peer wrote since this side last looked, or closed.
+    fn arrived(&self, mapping: &Mapping) -> bool {
+        mapping
+            .atomic_u64(self.rx.tail)
+            .is_some_and(|tail| tail.load(Ordering::Relaxed) != self.rx_head)
+            || self.peer_closed(mapping)
+    }
+
+    /// Whether the peer read since this side last looked, or closed.
+    fn drained(&self, mapping: &Mapping) -> bool {
+        mapping
+            .atomic_u64(self.tx.head)
+            .is_some_and(|head| head.load(Ordering::Relaxed) != self.tx_peer_head)
+            || self.peer_closed(mapping)
     }
 
     fn peer_closed(&self, mapping: &Mapping) -> bool {
@@ -298,6 +608,7 @@ impl RingState {
         &mut self,
         mapping: &Mapping,
         wake: &WakeChannel,
+        bell: &mut ParkCost,
         payload: &[u8],
     ) -> Result<(), ShmError> {
         if self.closed || self.peer_closed(mapping) {
@@ -346,13 +657,7 @@ impl RingState {
             .atomic_u64(self.tx.tail)
             .ok_or(ShmError::InvalidHeader)?
             .store(new_tail, Ordering::Release);
-        fence(Ordering::SeqCst);
-        if mapping
-            .atomic_u32(self.tx.cons_parked)
-            .is_some_and(|p| p.load(Ordering::Acquire) != 0)
-        {
-            wake.wake();
-        }
+        ring_if_parked(mapping.atomic_u32(self.tx.cons_parked), wake, bell);
         Ok(())
     }
 
@@ -394,6 +699,7 @@ impl RingState {
         &mut self,
         mapping: &Mapping,
         wake: &WakeChannel,
+        bell: &mut ParkCost,
         dst: &mut [u8],
     ) -> Result<Option<usize>, ShmError> {
         let Some((payload_len, wire_bytes)) = self.peek_next_frame(mapping)? else {
@@ -423,13 +729,7 @@ impl RingState {
             .atomic_u64(self.rx.head)
             .ok_or(ShmError::InvalidHeader)?
             .store(new_head, Ordering::Release);
-        fence(Ordering::SeqCst);
-        if mapping
-            .atomic_u32(self.rx.prod_parked)
-            .is_some_and(|p| p.load(Ordering::Acquire) != 0)
-        {
-            wake.wake();
-        }
+        ring_if_parked(mapping.atomic_u32(self.rx.prod_parked), wake, bell);
         Ok(Some(payload_len))
     }
 }
@@ -440,6 +740,8 @@ impl ShmChannel {
             mapping,
             wake,
             state: RingState::new(side, ring_bytes),
+            costs: Costs::default(),
+            place: None,
         }
     }
 
@@ -508,7 +810,8 @@ impl ShmChannel {
     /// `Err(ShmError::PeerDisconnected)` if the peer closed, or `Err(ShmError::CorruptIndex)` if
     /// the peer corrupted its shared head cursor.
     pub fn try_send(&mut self, payload: &[u8]) -> Result<(), ShmError> {
-        self.state.try_send(&self.mapping, &self.wake, payload)
+        self.state
+            .try_send(&self.mapping, &self.wake, &mut self.costs.bell, payload)
     }
 
     /// Sends one framed message, parking in the OS kernel (`0%` idle CPU) when the ring is full.
@@ -524,8 +827,16 @@ impl ShmChannel {
                 Err(ShmError::WouldBlock) => {}
                 Err(e) => return Err(e),
             }
-            let _guard = ParkGuard::arm(self.mapping.atomic_u32(self.state.tx.prod_parked));
-            let retry = self.state.try_send(&self.mapping, &self.wake, payload);
+            if self.costs.spin_until(|| self.state.drained(&self.mapping)) {
+                continue;
+            }
+            let _guard = ParkGuard::arm(
+                self.mapping.atomic_u32(self.state.tx.prod_parked),
+                &self.wake,
+            );
+            let retry =
+                self.state
+                    .try_send(&self.mapping, &self.wake, &mut self.costs.bell, payload);
             if !matches!(retry, Err(ShmError::WouldBlock)) {
                 return retry;
             }
@@ -539,7 +850,7 @@ impl ShmChannel {
                     Some(end.saturating_duration_since(now))
                 }
             };
-            if !self.wake.wait_blocking(rem)? {
+            if !charged(&mut self.costs.sleep, || self.wake.wait_blocking(rem))? {
                 return Err(ShmError::WouldBlock);
             }
         }
@@ -554,8 +865,17 @@ impl ShmChannel {
                 Err(ShmError::WouldBlock) => {}
                 Err(e) => return Err(e),
             }
-            let _guard = ParkGuard::arm(self.mapping.atomic_u32(self.state.tx.prod_parked));
-            let retry = self.state.try_send(&self.mapping, &self.wake, payload);
+            if look_on_shard(&self.costs.bell, || self.state.drained(&self.mapping)).await {
+                continue;
+            }
+            self.wake.settle()?;
+            let _guard = ParkGuard::arm(
+                self.mapping.atomic_u32(self.state.tx.prod_parked),
+                &self.wake,
+            );
+            let retry =
+                self.state
+                    .try_send(&self.mapping, &self.wake, &mut self.costs.bell, payload);
             if !matches!(retry, Err(ShmError::WouldBlock)) {
                 return retry;
             }
@@ -569,7 +889,8 @@ impl ShmChannel {
     /// is queued yet, `Err(ShmError::BufferTooSmall { needed, available })` without consuming the
     /// frame if `dst` is too short, or a typed corruption/disconnect error.
     pub fn try_recv_into(&mut self, dst: &mut [u8]) -> Result<Option<usize>, ShmError> {
-        self.state.try_recv_into(&self.mapping, &self.wake, dst)
+        self.state
+            .try_recv_into(&self.mapping, &self.wake, &mut self.costs.bell, dst)
     }
 
     /// Attempts to receive one framed message into a newly allocated owned `Vec<u8>`.
@@ -608,9 +929,20 @@ impl ShmChannel {
             if let Some(n) = self.try_recv_into(dst)? {
                 return Ok(n);
             }
+            if self.costs.spin_until(|| self.state.arrived(&self.mapping)) {
+                continue;
+            }
             let waited = {
-                let _guard = ParkGuard::arm(self.mapping.atomic_u32(self.state.rx.cons_parked));
-                if let Some(n) = self.state.try_recv_into(&self.mapping, &self.wake, dst)? {
+                let _guard = ParkGuard::arm(
+                    self.mapping.atomic_u32(self.state.rx.cons_parked),
+                    &self.wake,
+                );
+                if let Some(n) = self.state.try_recv_into(
+                    &self.mapping,
+                    &self.wake,
+                    &mut self.costs.bell,
+                    dst,
+                )? {
                     return Ok(n);
                 }
                 let rem = match deadline {
@@ -623,7 +955,7 @@ impl ShmChannel {
                         Some(end.saturating_duration_since(now))
                     }
                 };
-                self.wake.wait_blocking(rem)
+                charged(&mut self.costs.sleep, || self.wake.wait_blocking(rem))
             };
             match waited {
                 Ok(true) => {}
@@ -645,12 +977,26 @@ impl ShmChannel {
             if let Some(n) = self.try_recv_into(dst)? {
                 return Ok(n);
             }
-            let waited = {
-                let _guard = ParkGuard::arm(self.mapping.atomic_u32(self.state.rx.cons_parked));
-                if let Some(n) = self.state.try_recv_into(&self.mapping, &self.wake, dst)? {
-                    return Ok(n);
+            if look_on_shard(&self.costs.bell, || self.state.arrived(&self.mapping)).await {
+                continue;
+            }
+            let waited = match self.wake.settle() {
+                Ok(()) => {
+                    let _guard = ParkGuard::arm(
+                        self.mapping.atomic_u32(self.state.rx.cons_parked),
+                        &self.wake,
+                    );
+                    if let Some(n) = self.state.try_recv_into(
+                        &self.mapping,
+                        &self.wake,
+                        &mut self.costs.bell,
+                        dst,
+                    )? {
+                        return Ok(n);
+                    }
+                    self.wake.wait_async().await
                 }
-                self.wake.wait_async().await
+                ended => ended,
             };
             match waited {
                 Ok(()) => {}
@@ -755,9 +1101,10 @@ mod tests {
 
     #[test]
     fn park_guard_sets_and_clears_flag_on_drop() {
+        let (a, _b) = ShmChannel::pair(4096).unwrap();
         let flag = AtomicU32::new(0);
         {
-            let _guard = ParkGuard::arm(Some(&flag));
+            let _guard = ParkGuard::arm(Some(&flag), &a.wake);
             assert_eq!(flag.load(Ordering::Acquire), 1);
         }
         assert_eq!(flag.load(Ordering::Acquire), 0);
