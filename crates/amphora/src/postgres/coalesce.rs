@@ -8,7 +8,9 @@
 //!
 //! When the worker takes its fair FIFO turn from [`super::execute::Committer`], it drains all
 //! queued entries for the front wave key into one `Connection::bulk_insert_rows` call and one
-//! durable commit. If a batch hits a row/constraint error, an iterative (non-recursive)
+//! commit. On versioned storage that commit is made at deferred sync and the worker goes on to the
+//! next wave; each client's answer waits for the flush in its session, as any commit's does
+//! (docs/design/postgres.md, section 12). If a batch hits a row/constraint error, an iterative (non-recursive)
 //! arrival-order savepoint binary split isolates offending clients with their exact PostgreSQL 19
 //! SQLSTATEs while committing every valid client in strict arrival order.
 
@@ -18,6 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 use amphora_engine::schema::{IndexState, Schema};
+use amphora_engine::storage::versioned::switch::DurableFence;
 use amphora_engine::{BulkInsertOpts, Connection, FkCheckMode, LimboError, MAIN_DB_ID, Value};
 use amphora_engine_parser::ast::{
     self as engine_ast, Expr as EngineExpr, Literal as EngineLiteral, ResolveType, UnaryOperator,
@@ -147,8 +150,8 @@ pub(super) struct CoalesceTicket {
 
 /// Terminal outcome of one coalesced autocommit `INSERT`.
 pub(super) enum CoalesceOutcome {
-    /// Durably committed (`F_FULLFSYNC` finished) with exact rows affected.
-    Committed(u64),
+    /// Committed with exact rows affected; its answer leaves once `fence` is durable.
+    Committed { rows: u64, fence: DurableFence },
     /// Deterministic row/constraint error isolated to this client by binary split.
     RowError(PgError),
     /// Wave rows executed cleanly, then durable `COMMIT` failed; nothing in the wave committed.
@@ -266,6 +269,9 @@ impl WaveScratch {
 
 pub(super) struct CoalescerInner {
     opener: DbOpener,
+    /// Whether waves commit at deferred sync, their answers waiting on the flush: the engine's own
+    /// `COMMIT` does, a test's stand-in commits as it likes.
+    deferred: bool,
     pool: Arc<PoolShared>,
     budget: Arc<Budget>,
     max_slots: usize,
@@ -296,6 +302,7 @@ impl Coalescer {
         let pool = committer.pool_shared();
         let inner = Arc::new(CoalescerInner {
             opener: database.clone_opener(),
+            deferred: committer.runs_engine_commit(),
             pool,
             budget,
             max_slots: max_connections.max(1),
@@ -672,8 +679,7 @@ impl CoalescerInner {
             return;
         };
 
-        let commit_error =
-            execute_wave_on_scratch(&self.opener, runner, key_ref, scratch_ref, &self.stats);
+        let committed = execute_wave_on_scratch(self, runner, key_ref, scratch_ref);
 
         // Disarm the unwind guard before publishing clean outcomes.
         let key_owned = active.key.take();
@@ -688,7 +694,7 @@ impl CoalescerInner {
             return;
         };
 
-        let reschedule = self.publish_wave_outcomes(scratch_ref, commit_error);
+        let reschedule = self.publish_wave_outcomes(scratch_ref, &committed);
         drop(key_owned);
         drop(key_charge_owned);
 
@@ -755,7 +761,7 @@ impl CoalescerInner {
     fn publish_wave_outcomes(
         &self,
         scratch: &mut WaveScratch,
-        commit_error: Option<PgError>,
+        committed: &Result<DurableFence, PgError>,
     ) -> bool {
         let mut to_drop: Vec<(Vec<Value>, Option<Charge>)> = Vec::new();
         let reschedule = {
@@ -768,16 +774,16 @@ impl CoalescerInner {
                     _charge,
                 } = entry;
                 let (outcome, keep_charge) = match result {
-                    EntryResult::Inserted(rows) => match &commit_error {
-                        None => {
-                            to_drop.push((values, _charge));
-                            (CoalesceOutcome::Committed(rows), None)
+                    EntryResult::Inserted(rows) => {
+                        to_drop.push((values, _charge));
+                        match committed {
+                            Ok(fence) => {
+                                let fence = *fence;
+                                (CoalesceOutcome::Committed { rows, fence }, None)
+                            }
+                            Err(err) => (CoalesceOutcome::CommitError(err.clone()), None),
                         }
-                        Some(err) => {
-                            to_drop.push((values, _charge));
-                            (CoalesceOutcome::CommitError(err.clone()), None)
-                        }
-                    },
+                    }
                     EntryResult::RowError(err) => {
                         to_drop.push((values, _charge));
                         (CoalesceOutcome::RowError(err), None)
@@ -993,15 +999,16 @@ fn drop_slot_phase_free_first(phase: SlotPhase) {
     }
 }
 
-/// Runs one coalesced wave on the reusable worker connection, returning `Some(commit_err)` if the
-/// final durable `COMMIT` failed after rows had executed cleanly.
+/// Runs one coalesced wave on the reusable worker connection: the commit its inserted rows' answers
+/// wait on (none where no row was inserted), or the refusal of the final `COMMIT` after rows had
+/// executed cleanly.
 fn execute_wave_on_scratch(
-    opener: &DbOpener,
+    inner: &CoalescerInner,
     runner: &CommitRunner,
     key: &WaveKey,
     scratch: &mut WaveScratch,
-    stats: &AtomicStats,
-) -> Option<PgError> {
+) -> Result<DurableFence, PgError> {
+    let stats = &inner.stats;
     let n = scratch.entries.len();
     scratch.outcomes.clear();
     scratch.outcomes.reserve(n);
@@ -1010,8 +1017,9 @@ fn execute_wave_on_scratch(
     }
 
     if scratch.conn.is_none() {
-        match opener.connect() {
+        match inner.opener.connect() {
             Ok(conn) => {
+                conn.set_versioned_deferred_sync(inner.deferred);
                 conn.set_isolation(
                     amphora_engine::storage::versioned::switch::Level::ReadCommitted,
                 );
@@ -1020,7 +1028,7 @@ fn execute_wave_on_scratch(
             }
             Err(err) => {
                 mark_all_row_error(&mut scratch.outcomes, &engine(err));
-                return None;
+                return Ok(DurableFence::ZERO);
             }
         }
     }
@@ -1030,7 +1038,7 @@ fn execute_wave_on_scratch(
             &mut scratch.outcomes,
             &internal_error("coalescer worker connection missing"),
         );
-        return None;
+        return Ok(DurableFence::ZERO);
     };
 
     // Refresh schema & pager header_at only when schema_version changed since the previous wave.
@@ -1045,31 +1053,31 @@ fn execute_wave_on_scratch(
     }
     if conn.current_schema().schema_version != key.schema_version {
         mark_all_fallback(&mut scratch.outcomes);
-        return None;
+        return Ok(DurableFence::ZERO);
     }
 
     conn.set_foreign_keys_enabled(key.foreign_keys_enabled);
 
     if let Err(err) = conn.begin_deferred_txn() {
         mark_all_row_error(&mut scratch.outcomes, &engine(err));
-        return None;
+        return Ok(DurableFence::ZERO);
     }
 
     if let Err(err) = conn.renew_snapshot() {
         rollback_quietly(&conn);
         if is_fallback_error(&err) {
             mark_all_fallback(&mut scratch.outcomes);
-            return None;
+            return Ok(DurableFence::ZERO);
         }
         mark_all_row_error(&mut scratch.outcomes, &engine(err));
-        return None;
+        return Ok(DurableFence::ZERO);
     }
 
     conn.maybe_update_schema();
     if conn.current_schema().schema_version != key.schema_version {
         rollback_quietly(&conn);
         mark_all_fallback(&mut scratch.outcomes);
-        return None;
+        return Ok(DurableFence::ZERO);
     }
 
     let col_refs: Vec<&str> = key.columns.iter().map(String::as_str).collect();
@@ -1104,7 +1112,7 @@ fn execute_wave_on_scratch(
 
     if inserted_count == 0 {
         rollback_quietly(&conn);
-        return None;
+        return Ok(DurableFence::ZERO);
     }
 
     match runner(&conn) {
@@ -1113,11 +1121,11 @@ fn execute_wave_on_scratch(
             stats
                 .rows_committed
                 .fetch_add(inserted_count, Ordering::Release);
-            None
+            Ok(conn.last_versioned_commit_fence())
         }
         Err(err) => {
             rollback_quietly(&conn);
-            Some(engine(err))
+            Err(engine(err))
         }
     }
 }
@@ -1715,7 +1723,7 @@ mod tests {
             wake_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         }
         match coalescer.try_take(t3) {
-            Poll::Ready(Ok((CoalesceOutcome::Committed(1), charge))) => drop(charge),
+            Poll::Ready(Ok((CoalesceOutcome::Committed { rows: 1, .. }, charge))) => drop(charge),
             other => panic!(
                 "expected Committed(1), got {}",
                 matches!(other, Poll::Pending)

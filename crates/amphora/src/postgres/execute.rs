@@ -1481,7 +1481,7 @@ impl Committer {
     }
 
     /// Whether its commits are the engine's own `COMMIT` rather than a test's stand-in.
-    fn runs_engine_commit(&self) -> bool {
+    pub(super) fn runs_engine_commit(&self) -> bool {
         self.0.shared.commits == Commits::Engine
     }
 
@@ -5748,8 +5748,13 @@ impl Executor {
         out: &mut Vec<u8>,
     ) -> Result<Flow, PgError> {
         match outcome {
-            CoalesceOutcome::Committed(rows) => {
+            CoalesceOutcome::Committed { rows, fence } => {
                 drop(charge);
+                // Made on the coalescer's connection: this session's answers wait for it, and its
+                // later statements read it, as they do a commit of its own.
+                if let Some(conn) = &self.conn {
+                    conn.depend_on_commit(fence).map_err(engine)?;
+                }
                 match then {
                     AfterCommit::CoalesceQuery { .. } => {
                         self.settings.commit();
@@ -6461,8 +6466,9 @@ impl Statements for Executor {
     }
 
     /// The engine's own record of what this connection's answers depend on: the commit it made
-    /// (`last_versioned_commit_fence`), and the commits it read or was refused by
-    /// (`last_dependency_fence`, `last_read_snapshot_fence`), as the SQLite wire fences its answers.
+    /// (`last_versioned_commit_fence`), and the commits it read, was refused by or had the coalescer
+    /// make (`last_dependency_fence`, `last_read_snapshot_fence`), as the SQLite wire fences its
+    /// answers.
     fn fence(&self, mark: DurableFence) -> Option<DurableFence> {
         if self.replica.is_some() {
             // Replicated PG commits are already Raft-quorum durable before CommandComplete/RFQ.

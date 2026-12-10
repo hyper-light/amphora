@@ -485,7 +485,16 @@ pub struct Budget {
     queue_hooks: Mutex<QueueHooks>,
     /// The spare bytes of each [`Lease`] open on this budget, with its use: a holder short of
     /// room takes them back ([`Budget::reclaim`]). One entry per live lease, removed as it drops.
-    leases: Mutex<Vec<(Use, Arc<AtomicU64>)>>,
+    leases: Mutex<Vec<(Use, Arc<Spare>)>>,
+}
+
+/// The bytes a [`Lease`] holds past its live charges.
+#[derive(Default)]
+struct Spare {
+    bytes: AtomicU64,
+    /// Held while bytes leave the lease and its use's count together ([`Budget::take_back`]). A
+    /// lock of the lease's own: its owner meets only a reclaim here, never another lease.
+    leaving: Mutex<()>,
 }
 
 impl std::fmt::Debug for Budget {
@@ -604,8 +613,8 @@ pub struct Lease {
     used: Use,
     /// The bytes of the lease's live charges ([`Lease::hold`], [`Lease::take`]).
     out: Cell<u64>,
-    /// The bytes held for the lease past its live charges; shared with its budget's registry.
-    spare: Arc<AtomicU64>,
+    /// Shared with its budget's registry.
+    spare: Arc<Spare>,
 }
 
 impl Lease {
@@ -615,6 +624,7 @@ impl Lease {
         let out = self.out.get();
         let from_spare = self
             .spare
+            .bytes
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |spare| {
                 spare.checked_sub(bytes).filter(|_| spare > 0 || out > 0)
             });
@@ -654,22 +664,10 @@ impl Lease {
         self.give_spare();
     }
 
-    /// [`Lease::release`], answering the bytes given back. They leave the lease and its use's count
-    /// together under the budget's leases' lock ([`Budget::reclaim`]); the waiters are woken past
-    /// it. The spare is read only under that lock, even where it looks empty: a reclaim empties it
-    /// before it takes its bytes from the use's count, so a spare read empty past the lock may
-    /// still be counted, and a release or a charge that went on would see room it hasn't got.
+    /// [`Lease::release`], answering the bytes given back ([`Budget::take_back`]), the waiters
+    /// woken past the spare's lock.
     fn give_spare(&self) -> u64 {
-        let leases = self
-            .budget
-            .leases
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let spare = self.spare.swap(0, Ordering::SeqCst);
-        if spare > 0 {
-            self.budget.sub_held(self.used, spare);
-        }
-        drop(leases);
+        let spare = self.budget.take_back(self.used, &self.spare);
         if spare > 0 {
             self.budget.waiters.given();
         }
@@ -681,7 +679,7 @@ impl Lease {
     pub fn held(&self) -> u64 {
         self.out
             .get()
-            .saturating_add(self.spare.load(Ordering::SeqCst))
+            .saturating_add(self.spare.bytes.load(Ordering::SeqCst))
     }
 
     /// The bytes of the lease's live charges.
@@ -700,6 +698,7 @@ impl Lease {
         }
         let _ = self
             .spare
+            .bytes
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |spare| {
                 Some(spare.saturating_add(bytes))
             });
@@ -727,7 +726,7 @@ impl Drop for Lease {
         let held = self
             .out
             .replace(0)
-            .saturating_add(self.spare.swap(0, Ordering::SeqCst));
+            .saturating_add(self.spare.bytes.swap(0, Ordering::SeqCst));
         if held > 0 {
             self.budget.sub_held(self.used, held);
         }
@@ -823,33 +822,32 @@ impl Budget {
     }
 
     /// The idle credit of every holder given back: the engine's version budgets'
-    /// (`reclaim_idle_credits`) and the spare bytes of this budget's leases ([`Lease`]). A lease's
-    /// spare leaves it and its use's count together under the leases' lock, here as in
-    /// [`Lease::release`] and its drop, so a reclaim that finds a spare gone finds its bytes gone
-    /// from what the use holds too, and its next look sees their room.
+    /// (`reclaim_idle_credits`) and the spare bytes of this budget's leases ([`Lease`]).
     fn reclaim(&self) {
         amphora_engine::storage::versioned::memory::reclaim_idle_credits();
-        let mut spares = [0u64; Use::ALL.len()];
+        let mut gave = false;
         let leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
         for (used, spare) in leases.iter() {
-            let bytes = spare.swap(0, Ordering::SeqCst);
-            if bytes == 0 {
-                continue;
-            }
-            let total = Self::total_of(&mut spares, *used);
-            *total = total.saturating_add(bytes);
-        }
-        let mut gave = false;
-        for (used, bytes) in Use::ALL.into_iter().zip(spares) {
-            if bytes > 0 {
-                self.sub_held(used, bytes);
-                gave = true;
-            }
+            gave |= self.take_back(*used, spare) > 0;
         }
         drop(leases);
         if gave {
             self.waiters.given();
         }
+    }
+
+    /// The bytes of a lease's `spare` taken back, answered, the waiters not woken. They leave the
+    /// lease and `used`'s count together under the spare's lock, which is taken even where the
+    /// spare looks empty: one that another is taking back is empty before its bytes have left the
+    /// count, and a release, a charge or a reclaim that went on would see room it hasn't got, or
+    /// miss room it has.
+    fn take_back(&self, used: Use, spare: &Spare) -> u64 {
+        let _leaving = spare.leaving.lock().unwrap_or_else(PoisonError::into_inner);
+        let bytes = spare.bytes.swap(0, Ordering::SeqCst);
+        if bytes > 0 {
+            self.sub_held(used, bytes);
+        }
+        bytes
     }
 
     /// Whether a holder waits for room now: counted past tight room in [`Budget::take_until`]
@@ -945,18 +943,6 @@ impl Budget {
 
     fn of(counters: &[AtomicU64; 5], used: Use) -> &AtomicU64 {
         let [queues, images, caches, chunks, sessions] = counters;
-        match used {
-            Use::Queues => queues,
-            Use::Images => images,
-            Use::Caches => caches,
-            Use::Chunks => chunks,
-            Use::Sessions => sessions,
-        }
-    }
-
-    /// `used`'s entry of `totals`, kept in the order of [`Use::ALL`].
-    fn total_of(totals: &mut [u64; 5], used: Use) -> &mut u64 {
-        let [queues, images, caches, chunks, sessions] = totals;
         match used {
             Use::Queues => queues,
             Use::Images => images,
@@ -1085,7 +1071,7 @@ impl Budget {
     /// and its spare bytes are open to this budget's reclaim until it drops.
     #[must_use]
     pub fn lease(self: &Arc<Self>, used: Use) -> Lease {
-        let spare = Arc::new(AtomicU64::new(0));
+        let spare = Arc::new(Spare::default());
         self.leases
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1205,9 +1191,8 @@ impl Budget {
         self.waiters.given();
     }
 
-    /// `bytes` held by `used` given back, the waiters not woken: for a giver under the leases'
-    /// lock, who wakes them once past it, so a reclaim that takes the lock next finds the bytes
-    /// gone from what `used` holds ([`Budget::reclaim`]).
+    /// `bytes` held by `used` given back, the waiters not woken: for a giver under a lock of the
+    /// leases', who wakes them once past it ([`Budget::take_back`], [`Lease`]'s drop).
     fn sub_held(&self, used: Use, bytes: u64) {
         let _ = self
             .slot(used)

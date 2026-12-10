@@ -2253,6 +2253,27 @@ impl Level {
     }
 }
 
+impl crate::Connection {
+    /// This connection's next answers depend on `fence`, a commit another connection made for it:
+    /// its reads show the commit even before it is durable, and
+    /// [`crate::Connection::last_dependency_fence`] covers it, as for one it made itself
+    /// (T-T1.3.1).
+    pub fn depend_on_commit(&self, fence: DurableFence) -> Result<()> {
+        let Some(switch) = &self.versioned else {
+            return Ok(());
+        };
+        switch.refresh_if_needed();
+        match fence.gen_id.cmp(&switch.db_gen()) {
+            std::cmp::Ordering::Equal => switch.depend_on(fence.ts),
+            // A generation is replaced only once all it holds is durable.
+            std::cmp::Ordering::Less => {}
+            // The connection is held on an older generation, whose timestamps can't name it.
+            std::cmp::Ordering::Greater => switch.storage().wait_durable_fence(fence)?,
+        }
+        Ok(())
+    }
+}
+
 /// What a READ COMMITTED statement took again before its snapshot ([`Switch::renew`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Renewal {
