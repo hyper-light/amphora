@@ -45,8 +45,8 @@
 use super::blink::Descender;
 use super::columns::scan::{
     cell_to_value, order, scan_matching_rows, select_granule_rows, Agg, BloomPushdown, Cache, Cell,
-    Counts, Data, Decode, Filter, Granule, KeyRange, Op, Placed, Plan, Query, RecordTransform,
-    Records, Sources, Summary, Wanted,
+    Counts, Data, Decode, Filter, Granule, KeyRange, Op, OverlayScope, Placed, Plan, Query,
+    RecordTransform, Records, Sources, Summary, Wanted,
 };
 use super::columns::{
     as_u64, sized_for_retry, Block, Columns, Feed, Packed, RowSink, Rows, Rowset,
@@ -731,6 +731,9 @@ pub(crate) struct Copies {
     /// The clock the copies' freshness lags and scans are timed by.
     base: Instant,
     tables: Mutex<HashMap<u64, Arc<TableCopy>>>,
+    /// Lock-free count of resident copies in `tables` so OLTP `plan_hint` / `has` checks avoid
+    /// locking `tables` when no columnar copies exist.
+    resident_tables: std::sync::atomic::AtomicUsize,
     /// Trees an analytic statement has read by the rows, no copy kept yet: the rent paid.
     rented: Mutex<HashSet<u64>>,
     counts: Mutex<CopyCounts>,
@@ -852,6 +855,7 @@ impl Copies {
             meter,
             base: Instant::now(),
             tables: Mutex::new(HashMap::new()),
+            resident_tables: std::sync::atomic::AtomicUsize::new(0),
             rented: Mutex::new(HashSet::new()),
             counts: Mutex::new(CopyCounts::default()),
             dropped: Mutex::new(None),
@@ -907,6 +911,13 @@ impl Copies {
         reals: &[usize],
         filters: &[Filter],
     ) -> Option<ColumnarPlanHint> {
+        if self
+            .resident_tables
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            return None;
+        }
         let tree = tree_of(root_page).ok()?;
         let copy = self.tables.lock().get(&tree).cloned()?;
         let snap = db.snapshot().ok()?;
@@ -1074,6 +1085,13 @@ impl Copies {
     }
 
     fn has(&self, tree: u64) -> bool {
+        if self
+            .resident_tables
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            return false;
+        }
         self.tables.lock().contains_key(&tree)
     }
 
@@ -1107,7 +1125,12 @@ impl Copies {
         } = *full;
         let now = tick(self.base);
         let rebuy = self.rebuy();
-        self.tables.lock().remove(&tree);
+        {
+            let mut tables = self.tables.lock();
+            tables.remove(&tree);
+            self.resident_tables
+                .store(tables.len(), std::sync::atomic::Ordering::Release);
+        }
         db.drop_columns(tree);
         self.absent.lock().entry(tree).or_insert(now);
         match rebuy {
@@ -1161,6 +1184,12 @@ impl Copies {
         if let Some(copy) = tables.get(&tree) {
             return Ok(Some(copy.clone()));
         }
+        // Plain non-COLUMNAR tables with active or quiesced escrow traffic never auto-rent:
+        // a pure read-only SELECT must never acquire stop-the-world `gate.write()` or quiesce
+        // an active escrow tree (`W4-B6a` V1 #1 / `direct_plan_oltp`).
+        if auto_rent && db.v.tree_has_escrow(tree) {
+            return Ok(None);
+        }
         let waited = self.waiting.lock().get(&tree).map(Waiting::bytes);
         match waited {
             // B: bought again only once the source reports room for it, its own signal asked at
@@ -1188,7 +1217,16 @@ impl Copies {
             self.room.clone(),
             Box::new(move || tick(base)),
         ));
-        db.keep_columns(feed.clone())?;
+        match db.keep_columns(feed.clone()) {
+            Ok(()) => {}
+            Err(LimboError::WriteWriteConflict) if auto_rent => {
+                // Concurrent escrow promotion raced with auto-rent: decline cleanly without
+                // wedging `tree` in `self.rented`.
+                self.rented.lock().remove(&tree);
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        }
         let copy = Arc::new(TableCopy {
             columns: Columns::new(feed, self.room.clone()),
             cache: Cache::new(self.room.clone()),
@@ -1197,6 +1235,8 @@ impl Copies {
             zone_maps: ZoneMapCache::new(self.room.clone()),
         });
         tables.insert(tree, copy.clone());
+        self.resident_tables
+            .store(tables.len(), std::sync::atomic::Ordering::Release);
         self.rented.lock().remove(&tree);
         let rebuy = self.absent.lock().contains_key(&tree);
         {
@@ -1243,7 +1283,12 @@ impl Copies {
 
     /// Forgets `tree`'s copy, its rent and its wait: its table was dropped.
     pub(crate) fn forget(&self, db: &VDatabase, tree: u64) {
-        self.tables.lock().remove(&tree);
+        {
+            let mut tables = self.tables.lock();
+            tables.remove(&tree);
+            self.resident_tables
+                .store(tables.len(), std::sync::atomic::Ordering::Release);
+        }
         self.rented.lock().remove(&tree);
         self.waiting.lock().remove(&tree);
         self.absent.lock().remove(&tree);
@@ -1448,13 +1493,25 @@ impl<B: Block> CopyScan<B> for OnCores<'_> {
         dec: &dyn Decode,
         q: &Query,
     ) -> Result<Scanned> {
-        let (granules, sources) = copy.granules_with_overlay(
+        let (granules, sources) = match copy.granules_with_overlay(
             s,
             rows,
             dec,
             self.cache,
-            (&q.keys, &q.columns(), self.overlay_keys),
-        )?;
+            OverlayScope {
+                keys: &q.keys,
+                wanted: &q.columns(),
+                overlay_keys: self.overlay_keys,
+                budget: Some(self.budget),
+            },
+        ) {
+            Ok(res) => res,
+            Err(err @ LimboError::MemoryBudget(_)) if !self.overlay_keys.is_empty() => {
+                self.declined.set(true);
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         let full_keys = matches!(
             (&q.keys.lo, &q.keys.hi),
             (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
@@ -1667,13 +1724,15 @@ fn query(data: &MorselAggregateData, budget: usize) -> Result<Query> {
     })
 }
 
-/// Extracts uncommitted transaction keys for `tree` from `txn.redo_bytes()`.
-/// Returns `Some(keys)` when the active transaction's writes can be overlaid cleanly at
-/// `txn.snapshot()` (empty when `txn` did not touch `tree`), or `None` when buffered arena,
-/// escrow, or pending DDL mutations require falling back to the row store.
-fn extract_txn_overlay(txn: &Txn, tree: u64) -> Option<Vec<Vec<u8>>> {
+/// Extracts uncommitted transaction keys for `tree` from `txn.redo_bytes()`, charging key storage
+/// to `budget`. Returns `Some(keys)` when the active transaction's writes can be overlaid cleanly
+/// at `txn.snapshot()` (empty when `txn` did not touch `tree`), or `None` when buffered arena,
+/// staged fresh trees, escrow, pending DDL, structural ops, or memory pressure require falling
+/// back to the row store.
+fn extract_txn_overlay(txn: &Txn, tree: u64, budget: &MemoryBudget) -> Option<Vec<Vec<u8>>> {
     if !txn.wrote_tree(tree)
         && !txn.holds_escrow()
+        && !txn.has_staged_fresh_trees()
         && txn.pending_ddl().is_empty()
         && txn.provisional_made().is_empty()
         && txn.provisional_reordered().is_empty()
@@ -1682,25 +1741,64 @@ fn extract_txn_overlay(txn: &Txn, tree: u64) -> Option<Vec<Vec<u8>>> {
     }
     if txn.buffered_write_count() > 0
         || txn.holds_escrow()
+        || txn.has_staged_fresh_trees()
         || !txn.pending_ddl().is_empty()
         || !txn.provisional_made().is_empty()
         || !txn.provisional_reordered().is_empty()
     {
         return None;
     }
-    let mut keys = BTreeSet::new();
+    let mut keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut charged = 0usize;
     for item in OpIter::new(txn.redo_bytes()) {
         let Ok(op) = item else {
+            budget.release(charged);
             return None;
         };
         match op {
             OpRef::Put { tree: t, key, .. } | OpRef::Remove { tree: t, key } if t == tree => {
-                keys.insert(key.to_vec());
+                if !keys.contains(key) {
+                    let key_bytes = std::mem::size_of::<Vec<u8>>().saturating_add(key.len());
+                    if budget.charge(key_bytes).is_err() {
+                        budget.release(charged);
+                        return None;
+                    }
+                    let mut owned = Vec::new();
+                    if owned.try_reserve_exact(key.len()).is_err() {
+                        budget.release(charged.saturating_add(key_bytes));
+                        return None;
+                    }
+                    owned.extend_from_slice(key);
+                    charged = charged.saturating_add(key_bytes);
+                    keys.insert(owned);
+                }
             }
-            _ => {}
+            OpRef::Dropped { tree: t }
+            | OpRef::Made { tree: t }
+            | OpRef::Ordered { tree: t, .. }
+            | OpRef::EscrowAdd { tree: t, .. }
+                if t == tree =>
+            {
+                budget.release(charged);
+                return None;
+            }
+            OpRef::Put { .. }
+            | OpRef::Remove { .. }
+            | OpRef::Dropped { .. }
+            | OpRef::Made { .. }
+            | OpRef::Ordered { .. }
+            | OpRef::EscrowAdd { .. }
+            | OpRef::Header(_)
+            | OpRef::EpochSeal { .. } => {}
         }
     }
-    Some(keys.into_iter().collect())
+    let mut out = Vec::new();
+    if out.try_reserve_exact(keys.len()).is_err() {
+        budget.release(charged);
+        return None;
+    }
+    out.extend(keys);
+    Some(out)
 }
 
 fn predicates_to_filters(preds: &[Predicate]) -> Result<Vec<Filter>> {
@@ -2003,11 +2101,70 @@ fn extract_granule_row(
     Ok(())
 }
 
+/// Derives the schema's `REAL`-affinity column indices for `root_page` so every caller populating
+/// a table's shared granule [`Cache`] applies the exact same [`SqlRows`] decoder.
+fn schema_reals_for_root(program: &crate::vdbe::Program, root_page: i64) -> Vec<usize> {
+    program
+        .prepared
+        .table_references
+        .joined_tables()
+        .iter()
+        .find_map(|t| match &t.table {
+            crate::schema::Table::BTree(b) if b.root_page == root_page => Some(
+                b.columns()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.affinity() == crate::vdbe::affinity::Affinity::Real)
+                    .map(|(at, _)| at)
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Ensures a non-borrowed [`super::switch::OwnSnapshot`] is always closed via
+/// [`Switch::close_reading`] on every early `?` return or drop, preventing MVCC snapshot-slot
+/// leaks (`CLAUDE.md §2`).
+struct OwnSnapGuard<'a> {
+    switch: &'a Switch,
+    own: Option<super::switch::OwnSnapshot>,
+}
+
+impl<'a> OwnSnapGuard<'a> {
+    fn new(switch: &'a Switch, own: super::switch::OwnSnapshot) -> Self {
+        Self {
+            switch,
+            own: Some(own),
+        }
+    }
+
+    fn take(&mut self) -> Option<super::switch::OwnSnapshot> {
+        self.own.take()
+    }
+
+    fn close(mut self) -> Result<()> {
+        if let Some(own) = self.own.take() {
+            self.switch.close_reading(own)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OwnSnapGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(own) = self.own.take() {
+            let _ = self.switch.close_reading(own);
+        }
+    }
+}
+
 fn decode_row_values(
     key: &[u8],
     payload: &[u8],
     columns: usize,
     rowid_alias: Option<usize>,
+    reals: &[usize],
     out: &mut Vec<Value>,
 ) -> Result<()> {
     out.clear();
@@ -2018,7 +2175,13 @@ fn decode_row_values(
         }
         out.push(match v {
             crate::types::ValueRef::Null => Value::Null,
-            crate::types::ValueRef::Numeric(Numeric::Integer(i)) => Value::from_i64(i),
+            crate::types::ValueRef::Numeric(Numeric::Integer(i)) => {
+                if reals.contains(&c) {
+                    Value::from_f64(i as f64)
+                } else {
+                    Value::from_i64(i)
+                }
+            }
             crate::types::ValueRef::Numeric(Numeric::Float(f)) => Value::from_f64(f64::from(f)),
             crate::types::ValueRef::Text(t) => Value::build_text(t.as_str().to_owned()),
             crate::types::ValueRef::Blob(b) => Value::from_blob(b.to_vec()),
@@ -2040,25 +2203,21 @@ fn derive_bloom_sizing(
     build_rows: usize,
     probe_rows_est: usize,
     budget_share: usize,
-) -> FilterSizing {
+) -> Option<FilterSizing> {
+    if budget_share == 0 {
+        return None;
+    }
     let params = CostModelParams::new()
         .with_learned(connection.db.learned_costs.weights_at(Some(0.0)))
         .with_statement_memory(budget_share);
     let b = (build_rows.max(1)) as f64;
-    let p = (probe_rows_est.max(build_rows).max(1)) as f64;
+    let p = (probe_rows_est.max(1)) as f64;
     let matched = p.min(b);
-    let fp_per_key = bloom_filter_rate_per_key(b, p, matched, &params).unwrap_or_else(|| {
-        // Broder & Mitzenmacher (2004) §2.1: when probe work exceeds build keys, target a
-        // per-key rate scaled inversely by `build_rows` bounded strictly by `budget_share`.
-        let ln2_sq = std::f64::consts::LN_2 * std::f64::consts::LN_2;
-        let bits = budget_share.saturating_mul(8) as f64;
-        let floor_rate = (-(bits / b) * ln2_sq).exp();
-        (floor_rate / b).clamp(f64::MIN_POSITIVE, 0.5 / b)
-    });
-    FilterSizing {
+    let fp_per_key = bloom_filter_rate_per_key(b, p, matched, &params)?;
+    Some(FilterSizing {
         fp_per_key,
         max_bytes: budget_share,
-    }
+    })
 }
 
 /// Context for answering a [`MorselAggregateData`] statement from a columnar copy.
@@ -2117,20 +2276,21 @@ pub(crate) fn aggregate(
         .map(|j| tree_of(j.root_page))
         .collect::<Result<Vec<_>>>()?;
 
+    let overlay_budget = MemoryBudget::new(statement_memory);
     let reading = switch.reading_on(&gen, connection.get_auto_commit())?;
     let (snap, probe_overlay, join_overlays, shared_txn, own_snap) = match reading {
         Reading::Txn(shared) => {
             let guard = shared.lock();
             let txn = guard.as_ref().ok_or_else(ended)?;
             let snap = txn.snapshot();
-            let Some(probe_ov) = extract_txn_overlay(txn, tree) else {
+            let Some(probe_ov) = extract_txn_overlay(txn, tree, &overlay_budget) else {
                 drop(guard);
                 copies.handed(Some(Skip::Transaction));
                 return Ok(Handed::Rows(None));
             };
             let mut j_ovs = Vec::with_capacity(join_trees.len());
             for &jt in &join_trees {
-                let Some(ov) = extract_txn_overlay(txn, jt) else {
+                let Some(ov) = extract_txn_overlay(txn, jt, &overlay_budget) else {
                     drop(guard);
                     copies.handed(Some(Skip::Transaction));
                     return Ok(Handed::Rows(None));
@@ -2143,7 +2303,13 @@ pub(crate) fn aggregate(
         Reading::Own(own) => {
             let snap = own.snap;
             let j_ovs = join_trees.iter().map(|&jt| (jt, Vec::new())).collect();
-            (snap, Vec::new(), j_ovs, None, Some(own))
+            (
+                snap,
+                Vec::new(),
+                j_ovs,
+                None,
+                Some(OwnSnapGuard::new(switch, own)),
+            )
         }
     };
 
@@ -2151,9 +2317,7 @@ pub(crate) fn aggregate(
     let kind = rows_kind(data);
     let auto_rent = !is_declared_columnar;
     let Some(copy) = copies.for_statement(db, tree, auto_rent)? else {
-        if let Some(own) = own_snap {
-            let _ = switch.close_reading(own);
-        }
+        drop(own_snap);
         copies.by_rows(tree, true);
         return Ok(Handed::Rows(Some(RowsTimed {
             tree,
@@ -2172,7 +2336,7 @@ pub(crate) fn aggregate(
         program,
         caller_state,
         pager,
-        statement_memory,
+        statement_memory: statement_memory.saturating_sub(overlay_budget.used()),
         overlay_keys: &probe_overlay,
         join_overlays: &join_overlays,
     };
@@ -2180,13 +2344,14 @@ pub(crate) fn aggregate(
     let is_simple_single = data.joins.is_empty()
         && (data.body.is_none() || data.body.as_deref().is_some_and(|b| b.simple && !b.rows));
 
+    let mut build_upkeeps: Vec<(u64, Arc<TableCopy>)> = Vec::new();
     let outcome = if is_simple_single {
-        let q = query(data, statement_memory)?;
+        let q = query(data, ctx.statement_memory)?;
         read(&ctx, &q)
     } else if data.joins.is_empty() {
         read_body_or_rows(&ctx)
     } else {
-        read_join(&ctx)
+        read_join(&ctx, &mut build_upkeeps)
     };
 
     let mut refine_sizer = false;
@@ -2207,7 +2372,7 @@ pub(crate) fn aggregate(
             Err(err) => Err(err),
         },
         (None, Some(own)) => {
-            let closed = switch.close_reading(own);
+            let closed = own.close();
             match outcome {
                 Ok((Handed::Copy(copied), refine)) => {
                     refine_sizer = refine;
@@ -2224,8 +2389,15 @@ pub(crate) fn aggregate(
         _ => outcome.map(|(h, _)| h),
     };
 
-    if answered.is_ok() && copies.keeps(tree, &copy) {
-        upkeep(copies, db, &copy, tree, refine_sizer)?;
+    if answered.is_ok() {
+        if copies.keeps(tree, &copy) {
+            upkeep(copies, db, &copy, tree, refine_sizer)?;
+        }
+        for (build_tree, build_copy) in build_upkeeps {
+            if copies.keeps(build_tree, &build_copy) {
+                upkeep(copies, db, &build_copy, build_tree, false)?;
+            }
+        }
     }
     if matches!(answered, Ok(Handed::Rows(_))) {
         copies.by_rows(tree, !copies.has(tree));
@@ -2352,6 +2524,11 @@ fn read(ctx: &ReadCtx<'_>, q: &Query) -> Result<(Handed, bool)> {
                     row_reads,
                 }) => {
                     count_copy(copies, &counts, &sources);
+                    if connection.parallel_mode() == ParallelMode::On && data.body.is_some() {
+                        connection
+                            .morsel_body_rows
+                            .fetch_add(counts.rows, std::sync::atomic::Ordering::Relaxed);
+                    }
                     if !ctx.overlay_keys.is_empty() {
                         let mut c = copies.counts.lock();
                         c.txn_overlays = c.txn_overlays.saturating_add(1);
@@ -2459,19 +2636,39 @@ fn read_body_or_rows(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
     let filters = predicates_to_filters(&data.filter)?;
     let wanted = Wanted::of(0..data.columns);
     let rows_src = At { db, snap, tree };
+    let schema_reals = schema_reals_for_root(ctx.program, data.root_page);
+    let reals_slice = if schema_reals.is_empty() {
+        data.reals.as_slice()
+    } else {
+        schema_reals.as_slice()
+    };
     let dec = SqlRows {
         rowid_alias: data.rowid_alias,
-        reals: &data.reals,
+        reals: reals_slice,
     };
+    let budget = MemoryBudget::new(ctx.statement_memory);
     let start = nanos(copies.base);
-    let (granules, sources) = copy.columns.granules_with_overlay(
+    let (granules, sources) = match copy.columns.granules_with_overlay(
         snap.start,
         &rows_src,
         &dec,
         &copy.cache,
-        (&key_range, &wanted, ctx.overlay_keys),
-    )?;
-    let budget = MemoryBudget::new(ctx.statement_memory);
+        OverlayScope {
+            keys: &key_range,
+            wanted: &wanted,
+            overlay_keys: ctx.overlay_keys,
+            budget: Some(&budget),
+        },
+    ) {
+        Ok(res) => res,
+        Err(LimboError::MemoryBudget(_)) if !ctx.overlay_keys.is_empty() => {
+            return Ok((
+                timed(Some(as_u64(view.rows.saturating_add(view.queued)))),
+                false,
+            ));
+        }
+        Err(err) => return Err(err),
+    };
     let mut eval = match BodyEval::new(body, ctx.program, ctx.caller_state, ctx.pager, false) {
         Ok(e) => e,
         Err(MorselError::Unsupported { .. } | MorselError::MemoryBudget { .. }) => {
@@ -2489,6 +2686,17 @@ fn read_body_or_rows(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
 
     if body.rows {
         let want = body.want.map(|w| usize::try_from(w).unwrap_or(usize::MAX));
+        if want == Some(0) {
+            count_copy(copies, &counts, &sources);
+            {
+                let mut c = copies.counts.lock();
+                c.rows_served = c.rows_served.saturating_add(1);
+                if !ctx.overlay_keys.is_empty() {
+                    c.txn_overlays = c.txn_overlays.saturating_add(1);
+                }
+            }
+            return Ok((Handed::CopyDirect(Vec::new()), false));
+        }
         let mut out_rows: Vec<Vec<Value>> = Vec::new();
         let scan_res = scan_matching_rows(
             &granules,
@@ -2497,6 +2705,9 @@ fn read_body_or_rows(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
             &[],
             &mut counts,
             |g, row_idx| {
+                if want.is_some_and(|w| out_rows.len() >= w) {
+                    return Ok(false);
+                }
                 let rowid = g.rowid_at(row_idx)?;
                 extract_granule_row(g, row_idx, data.columns, &mut row_buf)?;
                 match eval.eval_row(rowid, &row_buf) {
@@ -2549,6 +2760,12 @@ fn read_body_or_rows(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
             );
         }
         count_copy(copies, &counts, &sources);
+        if ctx.program.connection.parallel_mode() == ParallelMode::On {
+            ctx.program
+                .connection
+                .morsel_body_rows
+                .fetch_add(counts.rows, std::sync::atomic::Ordering::Relaxed);
+        }
         {
             let mut c = copies.counts.lock();
             c.rows_served = c.rows_served.saturating_add(1);
@@ -2640,6 +2857,12 @@ fn read_body_or_rows(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
         );
     }
     count_copy(copies, &counts, &sources);
+    if ctx.program.connection.parallel_mode() == ParallelMode::On {
+        ctx.program
+            .connection
+            .morsel_body_rows
+            .fetch_add(counts.rows, std::sync::atomic::Ordering::Relaxed);
+    }
     {
         let mut c = copies.counts.lock();
         c.body_served = c.body_served.saturating_add(1);
@@ -2661,27 +2884,46 @@ fn dialect_overflow(conn: &crate::Connection) -> LimboError {
     }
 }
 
+/// Per-link inputs for [`load_join_build_rows`].
+struct JoinBuildInput<'a> {
+    join: &'a MorselJoinData,
+    build_tree: u64,
+    build_overlay: &'a [Vec<u8>],
+    cascade_blooms: &'a [BloomPushdown<'a>],
+}
+
 /// Scans one inner-join build table (from its columnar copy when resident & exact, otherwise from
 /// versioned B-link storage at `snap`), applying `join.rowid_range`, `join.filter`, and optional
 /// downstream cascade `blooms`.
 fn load_join_build_rows(
     ctx: &ReadCtx<'_>,
-    join: &MorselJoinData,
-    build_tree: u64,
-    build_overlay: &[Vec<u8>],
-    cascade_blooms: &[BloomPushdown<'_>],
+    input: &JoinBuildInput<'_>,
     budget: &MemoryBudget,
     counts: &mut Counts,
+    build_upkeeps: &mut Vec<(u64, Arc<TableCopy>)>,
 ) -> Result<Option<Vec<Vec<Value>>>> {
+    let JoinBuildInput {
+        join,
+        build_tree,
+        build_overlay,
+        cascade_blooms,
+    } = *input;
     let key_range = rowid_key_range(join.rowid_range);
     let filters = predicates_to_filters(&join.filter)?;
+    let build_reals = schema_reals_for_root(ctx.program, join.root_page);
     let mut rows_out: Vec<Vec<Value>> = Vec::new();
     let mut row_buf = Vec::new();
     let mut budget_exceeded = false;
 
     // Auto-rent / reuse the build table's columnar copy when available and exact.
     if let Some(build_copy) = ctx.copies.for_statement(ctx.db, build_tree, true)? {
-        if build_copy.columns.catch_up(tick(ctx.copies.base)).is_ok() {
+        if let Err(refused) = build_copy.columns.catch_up(tick(ctx.copies.base)) {
+            let expected = as_u64(build_copy.columns.granted()).saturating_add(asked(&refused));
+            ctx.copies.let_go(ctx.db, build_tree, refused, expected)?;
+        } else {
+            if !build_upkeeps.iter().any(|(t, _)| *t == build_tree) {
+                build_upkeeps.push((build_tree, Arc::clone(&build_copy)));
+            }
             let bview = build_copy.columns.plan_view(ctx.snap.start);
             if bview.exact {
                 let wanted = Wanted::of(0..join.columns);
@@ -2692,15 +2934,26 @@ fn load_join_build_rows(
                 };
                 let dec = SqlRows {
                     rowid_alias: join.rowid_alias,
-                    reals: &[],
+                    reals: &build_reals,
                 };
-                let (granules, _src) = build_copy.columns.granules_with_overlay(
+                let (granules, _src) = match build_copy.columns.granules_with_overlay(
                     ctx.snap.start,
                     &at,
                     &dec,
                     &build_copy.cache,
-                    (&key_range, &wanted, build_overlay),
-                )?;
+                    OverlayScope {
+                        keys: &key_range,
+                        wanted: &wanted,
+                        overlay_keys: build_overlay,
+                        budget: Some(budget),
+                    },
+                ) {
+                    Ok(res) => res,
+                    Err(LimboError::MemoryBudget(_)) if !build_overlay.is_empty() => {
+                        return Ok(None);
+                    }
+                    Err(err) => return Err(err),
+                };
                 scan_matching_rows(
                     &granules,
                     &key_range,
@@ -2750,7 +3003,14 @@ fn load_join_build_rows(
             if !in_range {
                 continue;
             }
-            decode_row_values(&k, &payload, join.columns, join.rowid_alias, &mut row_buf)?;
+            decode_row_values(
+                &k,
+                &payload,
+                join.columns,
+                join.rowid_alias,
+                &build_reals,
+                &mut row_buf,
+            )?;
             let mut keep = true;
             for pred in &join.filter {
                 match pred.holds(&row_buf) {
@@ -2806,7 +3066,10 @@ fn load_join_build_rows(
 /// eligible probe-side Bloom filters directly into `scan_matching_rows` so non-matching granules
 /// and rows are rejected BEFORE materialization, and evaluates the join chain + `MorselBody`
 /// iteratively (zero recursion).
-fn read_join(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
+fn read_join(
+    ctx: &ReadCtx<'_>,
+    build_upkeeps: &mut Vec<(u64, Arc<TableCopy>)>,
+) -> Result<(Handed, bool)> {
     let copies = ctx.copies;
     let db = ctx.db;
     let copy = ctx.copy;
@@ -2838,11 +3101,6 @@ fn read_join(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
     }
 
     let budget = MemoryBudget::new(ctx.statement_memory);
-    let n_joins = data.joins.len().max(1);
-    let bloom_share = ctx
-        .statement_memory
-        .checked_div(n_joins.saturating_mul(4))
-        .unwrap_or(ctx.statement_memory);
     let start = nanos(copies.base);
 
     // Precompute each link's column offset inside the joined row: probe cols are `0..data.columns`,
@@ -2853,6 +3111,7 @@ fn read_join(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
         link_offsets.push(cur_off);
         cur_off = cur_off.saturating_add(join.columns);
     }
+    let total_joined_cols = cur_off;
 
     // Build links in reverse order so downstream chain links can push RPT+ cascade Bloom filters
     // directly into upstream build scans before their hash tables are populated.
@@ -2912,15 +3171,14 @@ fn read_join(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
             }
         }
 
-        let Some(rows) = load_join_build_rows(
-            ctx,
+        let input = JoinBuildInput {
             join,
-            *build_tree,
+            build_tree: *build_tree,
             build_overlay,
-            &cascade_pushdowns,
-            &budget,
-            &mut scan_counts,
-        )?
+            cascade_blooms: &cascade_pushdowns,
+        };
+        let Some(rows) =
+            load_join_build_rows(ctx, &input, &budget, &mut scan_counts, build_upkeeps)?
         else {
             return Ok((
                 timed(Some(as_u64(view.rows.saturating_add(view.queued)))),
@@ -2928,16 +3186,27 @@ fn read_join(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
             ));
         };
 
-        // Build sized RPT+ cascade Bloom filter from the surviving build rows' join key(s).
-        let sizing = derive_bloom_sizing(
+        // Derive this link's Bloom memory share cleanly from remaining statement memory divided
+        // equally across remaining join links (zero picked constants). `None` means no Bloom
+        // filter is pushed down (all probe rows pass); `BloomFilter::empty_sized` is reserved
+        // strictly for genuinely empty build sides (`Store::NoKeys`).
+        let remaining_links = idx.saturating_add(1);
+        let bloom_share = budget
+            .limit()
+            .saturating_sub(budget.used())
+            .checked_div(remaining_links)
+            .unwrap_or(0);
+        let bloom: Option<BloomFilter> = if rows.is_empty() {
+            Some(BloomFilter::empty_sized(FilterSizing {
+                fp_per_key: 1.0,
+                max_bytes: 0,
+            }))
+        } else if let Some(sizing) = derive_bloom_sizing(
             &ctx.program.connection,
             rows.len(),
             view.rows.saturating_add(view.queued),
             bloom_share,
-        );
-        let mut bloom = if rows.is_empty() {
-            BloomFilter::empty_sized(sizing)
-        } else {
+        ) {
             let mut bf = BloomFilter::sized(sizing);
             if let [single_col] = join.build_key.as_slice() {
                 for r in &rows {
@@ -2965,21 +3234,23 @@ fn read_join(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
                 }
             }
             bf.seal();
-            bf
+            let bloom_bytes = bf.bytes();
+            if budget.charge(bloom_bytes).is_ok() {
+                Some(bf)
+            } else {
+                None
+            }
+        } else {
+            None
         };
-        let bloom_bytes = bloom.bytes();
-        if budget.charge(bloom_bytes).is_err() {
-            bloom = BloomFilter::sized(FilterSizing {
-                fp_per_key: 1.0,
-                max_bytes: 0,
-            });
-            bloom.seal();
-        }
-        if !join.probe_key.is_empty() && join.probe_key.iter().all(|&c| c < data.columns) {
+        if bloom.is_some()
+            && !join.probe_key.is_empty()
+            && join.probe_key.iter().all(|&c| c < data.columns)
+        {
             probe_bloom_specs.push((join.probe_key.clone(), idx));
         }
         if let Some(slot) = link_blooms.get_mut(idx) {
-            *slot = Some(bloom);
+            *slot = bloom;
         }
         if let Some(slot) = build_rows_per_link.get_mut(idx) {
             *slot = rows;
@@ -3021,17 +3292,37 @@ fn read_join(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
     let probe_filters = predicates_to_filters(&data.filter)?;
     let probe_wanted = Wanted::of(0..data.columns);
     let probe_at = At { db, snap, tree };
+    let probe_schema_reals = schema_reals_for_root(ctx.program, data.root_page);
+    let probe_reals = if probe_schema_reals.is_empty() {
+        data.reals.as_slice()
+    } else {
+        probe_schema_reals.as_slice()
+    };
     let probe_dec = SqlRows {
         rowid_alias: data.rowid_alias,
-        reals: &data.reals,
+        reals: probe_reals,
     };
-    let (granules, sources) = copy.columns.granules_with_overlay(
+    let (granules, sources) = match copy.columns.granules_with_overlay(
         snap.start,
         &probe_at,
         &probe_dec,
         &copy.cache,
-        (&key_range, &probe_wanted, ctx.overlay_keys),
-    )?;
+        OverlayScope {
+            keys: &key_range,
+            wanted: &probe_wanted,
+            overlay_keys: ctx.overlay_keys,
+            budget: Some(&budget),
+        },
+    ) {
+        Ok(res) => res,
+        Err(LimboError::MemoryBudget(_)) if !ctx.overlay_keys.is_empty() => {
+            return Ok((
+                timed(Some(as_u64(view.rows.saturating_add(view.queued)))),
+                false,
+            ));
+        }
+        Err(err) => return Err(err),
+    };
 
     let use_direct = ctx.program.connection.parallel_join_direct() && data.outer.is_none();
     let mut eval = match BodyEval::new(body, ctx.program, ctx.caller_state, ctx.pager, use_direct) {
@@ -3061,10 +3352,31 @@ fn read_join(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
     let mut direct_out: Vec<Vec<Value>> = Vec::new();
     let mut pos = 0usize;
     let mut probe_row = Vec::new();
-    let mut batch: Vec<Vec<Value>> = Vec::new();
-    let mut next_batch: Vec<Vec<Value>> = Vec::new();
+    let joined_buf_bytes = std::mem::size_of::<Value>().saturating_mul(total_joined_cols);
+    let stack_bytes = std::mem::size_of::<(&[usize], usize)>().saturating_mul(probes.len());
+    if budget
+        .charge(joined_buf_bytes.saturating_add(stack_bytes))
+        .is_err()
+    {
+        if let Some(part) = partial {
+            part.refund(&budget);
+        }
+        return Ok((
+            timed(Some(as_u64(view.rows.saturating_add(view.queued)))),
+            false,
+        ));
+    }
+    let mut joined: Vec<Value> = Vec::new();
+    joined
+        .try_reserve_exact(total_joined_cols)
+        .map_err(|_| LimboError::OutOfMemory)?;
+    let mut stack: Vec<(&[usize], usize)> = Vec::new();
+    stack
+        .try_reserve_exact(probes.len())
+        .map_err(|_| LimboError::OutOfMemory)?;
     let mut declined = false;
     let mut overflow_err = false;
+    let probe_rows_before = scan_counts.rows;
 
     scan_matching_rows(
         &granules,
@@ -3075,41 +3387,76 @@ fn read_join(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
         |g, row_idx| {
             let rowid = g.rowid_at(row_idx)?;
             extract_granule_row(g, row_idx, data.columns, &mut probe_row)?;
-            batch.clear();
-            batch.push(probe_row.clone());
-
-            // Iterative join-chain expansion (zero recursion, CLAUDE.md §11).
-            for (stage_idx, hp) in probes.iter().enumerate() {
-                next_batch.clear();
-                let Some(b_rows) = build_rows_per_link.get(stage_idx) else {
-                    break;
+            let Some(first_probe) = probes.first() else {
+                return Ok(true);
+            };
+            joined.clear();
+            joined.extend_from_slice(&probe_row);
+            let first_matches = match first_probe.matches(&joined) {
+                Ok(m) => m,
+                Err(_) => {
+                    declined = true;
+                    return Ok(false);
+                }
+            };
+            if first_matches.is_empty() {
+                return Ok(true);
+            }
+            // Explicit iterative depth-first cursor stack (`O(joins.len())` space, zero
+            // intermediate row-batch materialization, zero recursion — `CLAUDE.md §2, §11`).
+            // Invariant: when `stack.len() == k` (top is `stage = k - 1`),
+            // `joined.len() == link_offsets[stage]` holding probe + stages `0..stage`.
+            stack.clear();
+            stack.push((first_matches, 0));
+            while let Some(&(matched, next_pos)) = stack.last() {
+                let stage = stack.len().saturating_sub(1);
+                let Some(&stage_offset) = link_offsets.get(stage) else {
+                    declined = true;
+                    return Ok(false);
                 };
-                for joined in &batch {
-                    let matched = match hp.matches(joined) {
+                if next_pos >= matched.len() {
+                    stack.pop();
+                    if let Some(parent_stage) = stack.len().checked_sub(1) {
+                        if let Some(&parent_offset) = link_offsets.get(parent_stage) {
+                            joined.truncate(parent_offset);
+                        }
+                    }
+                    continue;
+                }
+                if let Some(top) = stack.last_mut() {
+                    top.1 = next_pos.saturating_add(1);
+                }
+                let Some(&b_idx) = matched.get(next_pos) else {
+                    continue;
+                };
+                let Some(b_row) = build_rows_per_link
+                    .get(stage)
+                    .and_then(|rows| rows.get(b_idx))
+                else {
+                    continue;
+                };
+                joined.extend_from_slice(b_row);
+                let next_stage = stage.saturating_add(1);
+                if next_stage < probes.len() {
+                    let Some(next_probe) = probes.get(next_stage) else {
+                        joined.truncate(stage_offset);
+                        continue;
+                    };
+                    let next_matches = match next_probe.matches(&joined) {
                         Ok(m) => m,
                         Err(_) => {
                             declined = true;
                             return Ok(false);
                         }
                     };
-                    for &b_idx in matched {
-                        if let Some(b_row) = b_rows.get(b_idx) {
-                            let mut combined =
-                                Vec::with_capacity(joined.len().saturating_add(b_row.len()));
-                            combined.extend_from_slice(joined);
-                            combined.extend_from_slice(b_row);
-                            next_batch.push(combined);
-                        }
+                    if next_matches.is_empty() {
+                        joined.truncate(stage_offset);
+                    } else {
+                        stack.push((next_matches, 0));
                     }
+                    continue;
                 }
-                std::mem::swap(&mut batch, &mut next_batch);
-                if batch.is_empty() {
-                    break;
-                }
-            }
-
-            for joined in &batch {
-                match eval.eval_row(rowid, joined) {
+                match eval.eval_row(rowid, &joined) {
                     Ok(true) => {
                         if let Some(part) = partial.as_mut() {
                             match shape.fold_filtered(&eval.out, pos, part, &budget) {
@@ -3150,6 +3497,7 @@ fn read_join(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
                     }
                     Err(e) => return Err(morsel(e)),
                 }
+                joined.truncate(stage_offset);
             }
             Ok(true)
         },
@@ -3178,6 +3526,13 @@ fn read_join(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
         );
     }
     count_copy(copies, &scan_counts, &sources);
+    if ctx.program.connection.parallel_mode() == ParallelMode::On {
+        let probe_rows = scan_counts.rows.saturating_sub(probe_rows_before);
+        ctx.program
+            .connection
+            .morsel_body_rows
+            .fetch_add(probe_rows, std::sync::atomic::Ordering::Relaxed);
+    }
     {
         let mut c = copies.counts.lock();
         c.joins_served = c.joins_served.saturating_add(1);
@@ -3236,7 +3591,6 @@ pub(crate) struct ScanningWalk {
     view_rows: usize,
     view_queued: usize,
     own_snap: Option<super::switch::OwnSnapshot>,
-    shared_txn: Option<super::cursor::SharedTxn>,
     finished: bool,
 }
 
@@ -3283,6 +3637,7 @@ pub(crate) struct WalkOpenSpec<'a> {
     pub bloom_specs: Vec<(Vec<usize>, Vec<crate::vdbe::affinity::Affinity>, usize)>,
     pub from_star_probes: bool,
     pub rows_read_before: u64,
+    pub statement_memory: usize,
 }
 
 impl ColumnarCursorWalk {
@@ -3302,8 +3657,25 @@ impl ColumnarCursorWalk {
         let db = &gen.db;
         let auto_rent = !spec.is_declared_columnar;
 
-        // If no copy is currently resident, record rent when this full-table scan finishes.
+        // If no copy is currently resident, record rent when this full-table scan finishes —
+        // unless this is a plain table with active/quiesced escrow or the active transaction holds
+        // an escrow reservation (never quiesce escrow from a read-only SELECT).
         if !copies.has(tree) {
+            if auto_rent && db.v.tree_has_escrow(tree) {
+                return Ok(WalkOpen::Decline);
+            }
+            if !connection.get_auto_commit() {
+                match switch.reading_on(&gen, false)? {
+                    Reading::Txn(shared) => {
+                        if shared.lock().as_ref().is_some_and(Txn::holds_escrow) {
+                            return Ok(WalkOpen::Decline);
+                        }
+                    }
+                    Reading::Own(own) => {
+                        let _ = switch.close_reading(own);
+                    }
+                }
+            }
             return Ok(WalkOpen::Rent(ColumnarCursorWalk::Renting {
                 gen,
                 tree,
@@ -3321,31 +3693,34 @@ impl ColumnarCursorWalk {
             return Ok(WalkOpen::Decline);
         }
 
+        let overlay_budget = MemoryBudget::new(spec.statement_memory);
         let reading = switch.reading_on(&gen, connection.get_auto_commit())?;
-        let (snap, overlay_keys, shared_txn, own_snap) = match reading {
+        let (snap, overlay_keys, mut own_snap) = match reading {
             Reading::Txn(shared) => {
-                let guard = shared.lock();
-                let txn = guard.as_ref().ok_or_else(ended)?;
+                let mut guard = shared.lock();
+                let txn = guard.as_mut().ok_or_else(ended)?;
                 let snap = txn.snapshot();
-                let Some(ov) = extract_txn_overlay(txn, tree) else {
+                let Some(ov) = extract_txn_overlay(txn, tree, &overlay_budget) else {
                     drop(guard);
                     copies.handed(Some(Skip::Transaction));
                     return Ok(WalkOpen::Decline);
                 };
+                // Record the SSI read span eagerly while holding the `Txn` lock (matching
+                // `VersionedCursor::rewind`), before any row can be observed, so early statement
+                // drop, `Statement::reset()`, or mid-scan errors can never drop SSI read tracking.
+                db.v.keep_read(txn, tree, None, None)?;
                 drop(guard);
-                (snap, ov, Some(shared), None)
+                (snap, ov, None)
             }
             Reading::Own(own) => {
                 let snap = own.snap;
-                (snap, Vec::new(), None, Some(own))
+                (snap, Vec::new(), Some(OwnSnapGuard::new(switch, own)))
             }
         };
 
         let view = copy.columns.plan_view(snap.start);
         if !view.exact {
-            if let Some(own) = own_snap {
-                let _ = switch.close_reading(own);
-            }
+            drop(own_snap);
             let mut c = copies.counts.lock();
             c.unserved = c.unserved.saturating_add(1);
             return Ok(WalkOpen::Decline);
@@ -3371,15 +3746,20 @@ impl ColumnarCursorWalk {
             &at,
             &dec,
             &copy.cache,
-            (&KeyRange::default(), &wanted, &overlay_keys),
+            OverlayScope {
+                keys: &KeyRange::default(),
+                wanted: &wanted,
+                overlay_keys: &overlay_keys,
+                budget: Some(&overlay_budget),
+            },
         ) {
             Ok(res) => res,
-            Err(err) => {
-                if let Some(own) = own_snap {
-                    let _ = switch.close_reading(own);
-                }
-                return Err(err);
+            Err(LimboError::MemoryBudget(_)) if !overlay_keys.is_empty() => {
+                drop(own_snap);
+                copies.handed(Some(Skip::Transaction));
+                return Ok(WalkOpen::Decline);
             }
+            Err(err) => return Err(err),
         };
 
         let is_join_bloom = !spec.bloom_specs.is_empty();
@@ -3402,8 +3782,7 @@ impl ColumnarCursorWalk {
             started,
             view_rows: view.rows,
             view_queued: view.queued,
-            own_snap,
-            shared_txn,
+            own_snap: own_snap.as_mut().and_then(OwnSnapGuard::take),
             finished: false,
         }));
 
@@ -3549,12 +3928,6 @@ impl ColumnarCursorWalk {
                     return Ok(());
                 }
                 scan.finished = true;
-                if let Some(shared) = scan.shared_txn.take() {
-                    let mut guard = shared.lock();
-                    if let Some(txn) = guard.as_mut() {
-                        scan.gen.db.v.keep_read(txn, scan.tree, None, None)?;
-                    }
-                }
                 if let Some(own) = scan.own_snap.take() {
                     scan.switch.close_reading(own)?;
                 }
@@ -6357,7 +6730,7 @@ mod tests {
     #[test]
     fn c3_statements_no_copy_can_answer_read_the_rows_with_sqlites_answers() {
         let (_a, on) = connect();
-        let (_b, off) = connect();
+        let (_b, off) = connect_in(refusing(BLOCKS));
         items(&on, true);
         items(&off, false);
         slow_rows(&on);
@@ -6413,6 +6786,10 @@ mod tests {
         assert_eq!(bits(&got_qty), bits(&bound(&off, qty_groups, &range)));
         let got = bound(&on, groups, &range);
         let after = copies(&on).counts();
+        assert_eq!(
+            after.copy, after_qty.copy,
+            "text-in-REAL groups must not answer from copy: {after:?}"
+        );
         assert_eq!(
             after.skipped_transaction, before.skipped_transaction,
             "text-in-REAL declines via sums_text, not Skip::Transaction: {after:?}"

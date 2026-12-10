@@ -2758,6 +2758,57 @@ impl ExplainState {
     }
 }
 
+/// Precomputed leading Bloom probe specification attached to a [`ColumnarWalkPlan`].
+#[derive(Debug, Clone)]
+pub(crate) struct ColumnarBloomProbe {
+    pub cols: Vec<usize>,
+    pub affinities: Vec<affinity::Affinity>,
+    pub bloom_cursor_id: CursorID,
+    pub from_star_probes: bool,
+}
+
+/// Precomputed metadata for a read-only full-table `Rewind` loop eligible for
+/// [`crate::storage::versioned::columns_sql::ColumnarCursorWalk`], validated once at program build
+/// time against an exhaustive opcode allowlist.
+#[derive(Debug, Clone)]
+pub(crate) struct ColumnarWalkPlan {
+    pub rewind_pc: u32,
+    pub cursor_id: CursorID,
+    pub root_page: i64,
+    pub is_declared_columnar: bool,
+    pub rowid_alias: Option<usize>,
+    pub reals: Vec<usize>,
+    pub wanted_cols: Vec<usize>,
+    /// Groups of `StarProbes` bloom cursor IDs to seal together on loop entry.
+    pub star_seal_groups: Vec<Vec<CursorID>>,
+    /// Standalone `Filter` bloom cursor IDs to seal on loop entry.
+    pub filter_seal_cursors: Vec<CursorID>,
+    pub bloom_probes: Vec<ColumnarBloomProbe>,
+}
+
+impl ColumnarWalkPlan {
+    fn heap_bytes(&self) -> usize {
+        let probes = self.bloom_probes.iter().fold(0usize, |acc, p| {
+            acc.saturating_add(array_bytes::<usize>(p.cols.capacity()))
+                .saturating_add(array_bytes::<affinity::Affinity>(p.affinities.capacity()))
+        });
+        let seals = self.star_seal_groups.iter().fold(0usize, |acc, g| {
+            acc.saturating_add(array_bytes::<CursorID>(g.capacity()))
+        });
+        [
+            array_bytes::<usize>(self.reals.capacity()),
+            array_bytes::<usize>(self.wanted_cols.capacity()),
+            array_bytes::<Vec<CursorID>>(self.star_seal_groups.capacity()),
+            seals,
+            array_bytes::<CursorID>(self.filter_seal_cursors.capacity()),
+            array_bytes::<ColumnarBloomProbe>(self.bloom_probes.capacity()),
+            probes,
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PreparedProgram {
     pub max_registers: usize,
@@ -2845,6 +2896,9 @@ pub struct PreparedProgram {
     /// requiring a tracked versioned transaction (`ActiveTx::Txn`) so `VersionedCursor::blob_row`
     /// observes when another statement ends the handle's transaction.
     pub uses_blob_io: bool,
+    /// Precomputed eligible read-only full-table `Rewind` loops for streaming columnar cursor
+    /// walks (`W4-B6a`), avoiding per-`Rewind` bytecode scans and `HashMap` allocations.
+    pub(crate) columnar_walk_plans: Vec<ColumnarWalkPlan>,
 }
 
 /// Whether `insns` write the pager's database header (`PreparedProgram::writes_pager_header`).
@@ -3235,6 +3289,10 @@ impl PreparedProgram {
             ),
             array_bytes::<row_counts::RowCountSite>(self.row_count_sites.capacity()),
             array_bytes::<crate::skipping::SkipHint>(self.skip_hints.capacity()),
+            array_bytes::<ColumnarWalkPlan>(self.columnar_walk_plans.capacity()),
+            self.columnar_walk_plans
+                .iter()
+                .fold(0usize, |acc, p| acc.saturating_add(p.heap_bytes())),
             self.sql.capacity(),
             self.bridged_ast.as_ref().map_or(0, |bridged| {
                 size_of::<crate::translate::pg_bridge::BridgedAst>()

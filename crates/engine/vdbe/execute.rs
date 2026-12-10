@@ -2062,9 +2062,9 @@ pub fn op_rewind(
     if !state.columnar_walks.is_empty() {
         state.columnar_walks.remove(cursor_id);
     }
-    if program.prepared.readonly && program.connection.versioned.is_some() {
+    if !program.prepared.columnar_walk_plans.is_empty() && program.connection.versioned.is_some() {
         use crate::storage::versioned::columns_sql::WalkOpen;
-        match try_open_columnar_walk(program, state, *cursor_id, pc_if_empty.as_offset_int())? {
+        match try_open_columnar_walk(program, state, *cursor_id, pager)? {
             WalkOpen::Row(walk) => {
                 state.columnar_walks.insert(*cursor_id, walk);
                 state.record_rows_read(1);
@@ -2134,356 +2134,114 @@ pub fn op_rewind(
     Ok(InsnFunctionStepResult::Step)
 }
 
-/// Amphora (W4-B6a): inspects a read-only full-table `Rewind` loop on versioned storage to
-/// open a streaming [`ColumnarCursorWalk`] (pushing any leading RPT+ `StarProbes` / `Filter`
-/// Bloom filters directly into `columns/scan.rs` BEFORE row materialization) or a rent-observer
-/// that auto-rents plain non-`COLUMNAR` tables via 2-competitive rent-or-buy.
+/// Amphora (W4-B6a): opens a prevalidated streaming [`ColumnarCursorWalk`] (or rent-observer) for
+/// a read-only full-table `Rewind` loop on versioned storage using the `ColumnarWalkPlan`
+/// precomputed at program build time (`vdbe/builder.rs`), with zero per-`Rewind` bytecode scanning
+/// or `HashMap` allocations.
 fn try_open_columnar_walk(
     program: &Program,
     state: &mut ProgramState,
     cursor_id: usize,
-    pc_if_empty: u32,
+    pager: &Arc<Pager>,
 ) -> Result<crate::storage::versioned::columns_sql::WalkOpen> {
     use crate::storage::versioned::columns_sql::{ColumnarCursorWalk, WalkOpen, WalkOpenSpec};
     let conn = &program.connection;
     let Some(switch) = conn.versioned.as_ref() else {
         return Ok(WalkOpen::Decline);
     };
-    if switch.is_speculative() || conn.mvcc_enabled() {
+    if switch.is_speculative() || conn.mvcc_enabled() || state.rows_timed.is_some() {
         return Ok(WalkOpen::Decline);
     }
-    let root_page = {
-        let Some(Some(Cursor::Dyn(btree_cursor, _))) = state.cursors.get(cursor_id) else {
-            return Ok(WalkOpen::Decline);
-        };
-        if !btree_cursor.has_rowid() || !Arc::ptr_eq(&btree_cursor.get_pager(), &conn.get_pager()) {
-            return Ok(WalkOpen::Decline);
-        }
-        btree_cursor.root_page()
-    };
-    if root_page <= 1 {
-        return Ok(WalkOpen::Decline);
-    }
-    let Some(btree) = program
+    let Some(plan) = program
         .prepared
-        .table_references
-        .joined_tables()
+        .columnar_walk_plans
         .iter()
-        .find_map(|t| match &t.table {
-            crate::schema::Table::BTree(b) if b.root_page == root_page && b.has_rowid => Some(b),
-            _ => None,
-        })
+        .find(|p| p.rewind_pc == state.pc && p.cursor_id == cursor_id)
     else {
         return Ok(WalkOpen::Decline);
     };
-    if btree.columns().iter().any(|c| c.default.is_some()) {
-        return Ok(WalkOpen::Decline);
-    }
-    let Some(loop_start) = state.pc.checked_add(1) else {
-        return Ok(WalkOpen::Decline);
-    };
-    let insns = &program.prepared.insns;
-    let Ok(loop_start_idx) = usize::try_from(loop_start) else {
-        return Ok(WalkOpen::Decline);
-    };
-    let Ok(end_idx) = usize::try_from(pc_if_empty) else {
-        return Ok(WalkOpen::Decline);
-    };
-    if loop_start_idx >= end_idx || end_idx > insns.len() {
-        return Ok(WalkOpen::Decline);
-    }
-    // Never intercept the serial fallback loop of a statement whose Insn::MorselAggregate
-    // already routed this table through columns_sql::aggregate (otherwise declined statements
-    // would double-rent or bypass their intentional row-store fallback).
-    if state.rows_timed.is_some()
-        || insns.iter().any(
-            |(i, _)| matches!(i, Insn::MorselAggregate { data } if data.root_page == root_page),
-        )
     {
-        return Ok(WalkOpen::Decline);
-    }
-
-    let rowid_alias = btree.get_rowid_alias_column().map(|(at, _)| at);
-    let mut next_pc: Option<u32> = None;
-    let mut wanted_cols: Vec<usize> = Vec::new();
-    let rewind_pc = usize::try_from(state.pc).unwrap_or(usize::MAX);
-
-    for (pc_idx, (insn, _)) in insns.iter().enumerate() {
-        let in_loop = pc_idx >= loop_start_idx && pc_idx < end_idx;
-        match insn {
-            Insn::OpenRead { cursor_id: c, .. } if *c == cursor_id => {}
-            Insn::Close { cursor_id: c } if *c == cursor_id => {}
-            Insn::Rewind { cursor_id: c, .. } if *c == cursor_id => {
-                if pc_idx != rewind_pc {
-                    return Ok(WalkOpen::Decline);
-                }
-            }
-            Insn::Next {
-                cursor_id: c,
-                pc_if_next,
-                fullscan,
-                is_index,
-            } if *c == cursor_id => {
-                if !in_loop
-                    || !*fullscan
-                    || *is_index
-                    || pc_if_next.as_offset_int() != loop_start
-                    || next_pc.is_some()
-                {
-                    return Ok(WalkOpen::Decline);
-                }
-                next_pc = u32::try_from(pc_idx).ok();
-            }
-            Insn::Column {
-                cursor_id: c,
-                column,
-                default,
-                ..
-            } if *c == cursor_id => {
-                if in_loop {
-                    if default.is_some() {
-                        return Ok(WalkOpen::Decline);
-                    }
-                    wanted_cols.push(*column);
-                }
-            }
-            Insn::ColumnRange {
-                cursor_id: c,
-                start_column,
-                defaults,
-                ..
-            } if *c == cursor_id => {
-                if in_loop {
-                    if defaults.iter().any(Option::is_some) {
-                        return Ok(WalkOpen::Decline);
-                    }
-                    for offset in 0..defaults.len() {
-                        wanted_cols.push(start_column.saturating_add(offset));
-                    }
-                }
-            }
-            Insn::RowId { cursor_id: c, .. } if *c == cursor_id => {
-                if in_loop {
-                    if let Some(alias) = rowid_alias {
-                        wanted_cols.push(alias);
-                    }
-                }
-            }
-            Insn::SeekRowid { cursor_id: c, .. } if *c == cursor_id => {
-                if in_loop {
-                    return Ok(WalkOpen::Decline);
-                }
-            }
-            Insn::NullRow { cursor_id: c }
-            | Insn::Last { cursor_id: c, .. }
-            | Insn::Prev { cursor_id: c, .. }
-            | Insn::SeekGE { cursor_id: c, .. }
-            | Insn::SeekGT { cursor_id: c, .. }
-            | Insn::SeekLE { cursor_id: c, .. }
-            | Insn::SeekLT { cursor_id: c, .. }
-            | Insn::SeekEnd { cursor_id: c }
-            | Insn::Found { cursor_id: c, .. }
-            | Insn::NotFound { cursor_id: c, .. }
-            | Insn::NotExists { cursor: c, .. }
-            | Insn::NoConflict { cursor_id: c, .. }
-            | Insn::DeferredSeek {
-                table_cursor_id: c, ..
-            }
-            | Insn::ColumnLike { cursor_id: c, .. }
-            | Insn::ColumnHasField { cursor_id: c, .. }
-            | Insn::RowData { cursor_id: c, .. }
-            | Insn::Count { cursor_id: c, .. }
-            | Insn::Insert { cursor: c, .. }
-            | Insn::Delete { cursor_id: c, .. }
-            | Insn::OpenWrite { cursor_id: c, .. }
-            | Insn::OpenDup {
-                original_cursor_id: c,
-                ..
-            }
-            | Insn::OpenDup {
-                new_cursor_id: c, ..
-            }
-            | Insn::NewRowid { cursor: c, .. }
-            | Insn::Sequence { cursor_id: c, .. }
-                if *c == cursor_id =>
-            {
-                return Ok(WalkOpen::Decline);
-            }
-            _ => {}
+        let Some(Some(Cursor::Dyn(btree_cursor, _))) = state.cursors.get(cursor_id) else {
+            return Ok(WalkOpen::Decline);
+        };
+        if !btree_cursor.has_rowid()
+            || btree_cursor.root_page() != plan.root_page
+            || !Arc::ptr_eq(&btree_cursor.get_pager(), &conn.get_pager())
+        {
+            return Ok(WalkOpen::Decline);
         }
     }
-    let Some(next_pc) = next_pc else {
-        return Ok(WalkOpen::Decline);
-    };
-    let Ok(next_idx) = usize::try_from(next_pc) else {
-        return Ok(WalkOpen::Decline);
-    };
 
-    // Extract leading RPT+ StarProbes / Filter Bloom filters whose key registers come directly
-    // from this cursor's columns so columns/scan.rs rejects rows before materialization.
-    let mut reg_col: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-    let mut reg_aff: std::collections::HashMap<usize, Affinity> = std::collections::HashMap::new();
+    // Seal any prevalidated leading RPT+ StarProbes / Filter Bloom filters before granule scan.
+    for group in &plan.star_seal_groups {
+        let building = group.iter().any(|cid| {
+            state
+                .bloom_filters
+                .get(cid)
+                .is_some_and(crate::vdbe::bloom_filter::BloomFilter::building)
+        });
+        if building {
+            let mut held = group
+                .iter()
+                .filter_map(|cid| state.bloom_filters.get(cid))
+                .fold(0usize, |acc, f| acc.saturating_add(f.bytes()));
+            let lists = held;
+            let mut most = held;
+            for cid in group {
+                if let Some(filter) = state.bloom_filters.get_mut(cid) {
+                    let growing = lists
+                        .saturating_sub(filter.bytes())
+                        .saturating_add(filter.peak());
+                    most = most.max(growing);
+                    let others = held.saturating_sub(filter.bytes());
+                    let sealing = filter.seal();
+                    most = most.max(others.saturating_add(sealing));
+                    held = others.saturating_add(filter.bytes());
+                }
+            }
+            let most = u64::try_from(most).unwrap_or(u64::MAX);
+            state.metrics.star_filter_bytes = state.metrics.star_filter_bytes.max(most);
+        }
+    }
+    for bf_cid in &plan.filter_seal_cursors {
+        if let Some(filter) = state.bloom_filters.get_mut(bf_cid) {
+            filter.seal();
+        }
+    }
+
     let mut bloom_specs: Vec<(Vec<usize>, Vec<Affinity>, usize)> = Vec::new();
     let mut from_star_probes = false;
-    if let Some(body) = insns.get(loop_start_idx..next_idx) {
-        for (insn, _) in body {
-            match insn {
-                Insn::Column {
-                    cursor_id: c,
-                    column,
-                    dest,
-                    default: None,
-                } if *c == cursor_id => {
-                    reg_col.insert(*dest, *column);
-                    reg_aff.remove(dest);
-                }
-                Insn::ColumnRange {
-                    cursor_id: c,
-                    start_column,
-                    dest,
-                    defaults,
-                } if *c == cursor_id && defaults.iter().all(Option::is_none) => {
-                    for offset in 0..defaults.len() {
-                        let r = dest.saturating_add(offset);
-                        reg_col.insert(r, start_column.saturating_add(offset));
-                        reg_aff.remove(&r);
-                    }
-                }
-                Insn::RowId { cursor_id: c, dest } if *c == cursor_id => {
-                    if let Some(alias) = rowid_alias {
-                        reg_col.insert(*dest, alias);
-                        reg_aff.remove(dest);
-                    } else {
-                        reg_col.remove(dest);
-                    }
-                }
-                Insn::Affinity {
-                    start_reg,
-                    count,
-                    affinities,
-                } if affinities.len() == count.get() => {
-                    for (offset, &code) in affinities.as_bytes().iter().enumerate() {
-                        reg_aff.insert(
-                            start_reg.saturating_add(offset),
-                            Affinity::from_char_code(code),
-                        );
-                    }
-                }
-                Insn::IsNull { target_pc, .. } if target_pc.as_offset_int() == next_pc => {}
-                Insn::StarProbes { data } if data.target_pc.as_offset_int() == next_pc => {
-                    let building = data.probes.iter().any(|probe| {
-                        state
-                            .bloom_filters
-                            .get(&probe.cursor_id)
-                            .is_some_and(crate::vdbe::bloom_filter::BloomFilter::building)
-                    });
-                    if building {
-                        let mut held = data
-                            .probes
-                            .iter()
-                            .filter_map(|probe| state.bloom_filters.get(&probe.cursor_id))
-                            .fold(0usize, |held, f| held.saturating_add(f.bytes()));
-                        let lists = held;
-                        let mut most = held;
-                        for probe in data.probes.iter() {
-                            if let Some(filter) = state.bloom_filters.get_mut(&probe.cursor_id) {
-                                let growing = lists
-                                    .saturating_sub(filter.bytes())
-                                    .saturating_add(filter.peak());
-                                most = most.max(growing);
-                                let others = held.saturating_sub(filter.bytes());
-                                let sealing = filter.seal();
-                                most = most.max(others.saturating_add(sealing));
-                                held = others.saturating_add(filter.bytes());
-                            }
-                        }
-                        let most = u64::try_from(most).unwrap_or(u64::MAX);
-                        state.metrics.star_filter_bytes = state.metrics.star_filter_bytes.max(most);
-                    }
-                    for probe in data.probes.iter() {
-                        if !state
-                            .bloom_filters
-                            .get(&probe.cursor_id)
-                            .is_some_and(crate::vdbe::bloom_filter::BloomFilter::filters)
-                        {
-                            continue;
-                        }
-                        let mut cols = Vec::with_capacity(probe.num_keys);
-                        let mut affs = Vec::with_capacity(probe.num_keys);
-                        let mut ok = probe.num_keys > 0;
-                        for offset in 0..probe.num_keys {
-                            let r = probe.key_reg.saturating_add(offset);
-                            if let Some(&col) = reg_col.get(&r) {
-                                cols.push(col);
-                                affs.push(reg_aff.get(&r).copied().unwrap_or(Affinity::Blob));
-                            } else {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if ok {
-                            bloom_specs.push((cols, affs, probe.cursor_id));
-                            from_star_probes = true;
-                        }
-                    }
-                }
-                Insn::Filter {
-                    cursor_id: bf_cid,
-                    target_pc,
-                    key_reg,
-                    num_keys,
-                } if target_pc.as_offset_int() == next_pc => {
-                    if let Some(filter) = state.bloom_filters.get_mut(bf_cid) {
-                        filter.seal();
-                    }
-                    if state
-                        .bloom_filters
-                        .get(bf_cid)
-                        .is_some_and(crate::vdbe::bloom_filter::BloomFilter::filters)
-                    {
-                        let mut cols = Vec::with_capacity(*num_keys);
-                        let mut affs = Vec::with_capacity(*num_keys);
-                        let mut ok = *num_keys > 0;
-                        for offset in 0..*num_keys {
-                            let r = key_reg.saturating_add(offset);
-                            if let Some(&col) = reg_col.get(&r) {
-                                cols.push(col);
-                                affs.push(reg_aff.get(&r).copied().unwrap_or(Affinity::Blob));
-                            } else {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if ok {
-                            bloom_specs.push((cols, affs, *bf_cid));
-                        }
-                    }
-                }
-                _ => break,
+    for probe in &plan.bloom_probes {
+        if state
+            .bloom_filters
+            .get(&probe.bloom_cursor_id)
+            .is_some_and(crate::vdbe::bloom_filter::BloomFilter::filters)
+        {
+            bloom_specs.push((
+                probe.cols.clone(),
+                probe.affinities.clone(),
+                probe.bloom_cursor_id,
+            ));
+            if probe.from_star_probes {
+                from_star_probes = true;
             }
         }
     }
 
-    let reals: Vec<usize> = btree
-        .columns()
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.affinity() == Affinity::Real)
-        .map(|(at, _)| at)
-        .collect();
     ColumnarCursorWalk::try_open(
         switch,
         conn,
         &state.bloom_filters,
         WalkOpenSpec {
-            root_page,
-            is_declared_columnar: btree.columnar,
-            rowid_alias,
-            reals: &reals,
-            wanted_cols: &wanted_cols,
+            root_page: plan.root_page,
+            is_declared_columnar: plan.is_declared_columnar,
+            rowid_alias: plan.rowid_alias,
+            reals: &plan.reals,
+            wanted_cols: &plan.wanted_cols,
             bloom_specs,
             from_star_probes,
             rows_read_before: state.metrics.rows_read,
+            statement_memory: pager.statement_memory_budget(),
         },
     )
 }

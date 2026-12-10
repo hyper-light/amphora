@@ -1886,7 +1886,7 @@ impl BloomPushdown<'_> {
         }
         if let ([col], Some((b_min, b_max))) = (self.cols, self.filter.integer_range()) {
             let aff = bloom_aff(self.affinities, 0);
-            if aff_keeps_real(aff) {
+            if aff_keeps_int(aff) {
                 if let Some(Summary {
                     min: Some(min_cell @ (Cell::Int(_) | Cell::Real(_))),
                     max: Some(max_cell @ (Cell::Int(_) | Cell::Real(_))),
@@ -7744,6 +7744,87 @@ pub struct Cache {
 /// What a copy's decoded blocks take their bytes from its memory source as.
 pub const CACHE: &str = "a column copy's decoded blocks";
 
+/// What a copy's scan-local transaction overlay takes from the memory source while building
+/// overlaid granules.
+pub const OVERLAY: &str = "a column copy's transaction overlay";
+
+/// Scope and optional statement memory budget for [`Columns::granules_with_overlay`].
+pub struct OverlayScope<'a> {
+    pub keys: &'a KeyRange,
+    pub wanted: &'a Wanted,
+    pub overlay_keys: &'a [Vec<u8>],
+    pub budget: Option<&'a MemoryBudget>,
+}
+
+/// Charges scan-local transaction-overlay bytes to both the database memory [`Source`] (released on
+/// drop when the call returns) and the statement [`MemoryBudget`] (released automatically if the
+/// overlay build aborts with an error).
+struct OverlayCharge<'a> {
+    room: &'a Arc<dyn Source>,
+    budget: Option<&'a MemoryBudget>,
+    room_held: u64,
+    budget_held: usize,
+    keep_budget_on_drop: bool,
+}
+
+impl<'a> OverlayCharge<'a> {
+    fn new(room: &'a Arc<dyn Source>, budget: Option<&'a MemoryBudget>) -> Self {
+        Self {
+            room,
+            budget,
+            room_held: 0,
+            budget_held: 0,
+            keep_budget_on_drop: false,
+        }
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let bytes_u64 = as_u64(bytes);
+        if let Some(budget) = self.budget {
+            budget.charge(bytes).map_err(|_| {
+                LimboError::MemoryBudget(Box::new(crate::BudgetFull {
+                    what: OVERLAY,
+                    asked: bytes_u64,
+                    held: as_u64(budget.used()),
+                    limit: as_u64(budget.limit()),
+                }))
+            })?;
+            self.budget_held = self.budget_held.saturating_add(bytes);
+        }
+        if let Err(err) = self.room.take(OVERLAY, bytes_u64) {
+            if let Some(budget) = self.budget {
+                budget.release(bytes);
+                self.budget_held = self.budget_held.saturating_sub(bytes);
+            }
+            return Err(err);
+        }
+        self.room_held = self.room_held.saturating_add(bytes_u64);
+        Ok(())
+    }
+
+    fn commit_budget(&mut self) {
+        self.keep_budget_on_drop = true;
+    }
+}
+
+impl Drop for OverlayCharge<'_> {
+    fn drop(&mut self) {
+        if self.room_held > 0 {
+            self.room.give(self.room_held);
+            self.room_held = 0;
+        }
+        if !self.keep_budget_on_drop && self.budget_held > 0 {
+            if let Some(budget) = self.budget {
+                budget.release(self.budget_held);
+            }
+            self.budget_held = 0;
+        }
+    }
+}
+
 impl Cache {
     pub fn new(room: Arc<dyn Source>) -> Self {
         Cache {
@@ -7900,21 +7981,40 @@ impl<B: Block> Columns<B> {
         keys: &KeyRange,
         wanted: &Wanted,
     ) -> Result<(Vec<Placed>, Sources)> {
-        self.granules_with_overlay(s, rows, dec, cache, (keys, wanted, &[]))
+        self.granules_with_overlay(
+            s,
+            rows,
+            dec,
+            cache,
+            OverlayScope {
+                keys,
+                wanted,
+                overlay_keys: &[],
+                budget: None,
+            },
+        )
     }
 
     /// Like [`Self::granules`], additionally overlaying uncommitted transaction keys `overlay_keys`
     /// (read from `rows` at the transaction's own snapshot without mutating the shared generation
-    /// or polluting `cache`).
+    /// or polluting `cache`). Overlay key, payload, and uncached granule bytes are charged to
+    /// `self.room` and `scope.budget`.
     pub fn granules_with_overlay(
         &self,
         s: Ts,
         rows: &dyn Rows,
         dec: &dyn Decode,
         cache: &Cache,
-        scope: (&KeyRange, &Wanted, &[Vec<u8>]),
+        scope: OverlayScope<'_>,
     ) -> Result<(Vec<Placed>, Sources)> {
-        let (keys, wanted, overlay_keys) = scope;
+        let OverlayScope {
+            keys,
+            wanted,
+            overlay_keys,
+            budget,
+        } = scope;
+        let has_overlay = !overlay_keys.is_empty();
+        let mut charge = OverlayCharge::new(&self.room, budget);
         let st = self.state.read();
         let mut src = Sources::default();
         let mut out = Vec::new();
@@ -7934,7 +8034,10 @@ impl<B: Block> Columns<B> {
             return Ok((out, src));
         };
         for key in overlay_keys {
-            skip.insert(key.clone());
+            if !skip.contains(key) {
+                charge.charge(std::mem::size_of::<Vec<u8>>().saturating_add(key.len()))?;
+                skip.insert(key.clone());
+            }
         }
         if g.blocks.is_empty() {
             if !skip.is_empty() {
@@ -7944,24 +8047,38 @@ impl<B: Block> Columns<B> {
                         continue;
                     }
                     if let Some(v) = rows.get(key)? {
+                        if has_overlay {
+                            let row_bytes = std::mem::size_of::<(Vec<u8>, Vec<u8>)>()
+                                .saturating_add(key.len())
+                                .saturating_add(v.len());
+                            charge.charge(row_bytes)?;
+                        }
                         fresh.push((key.clone(), v));
                     }
                 }
                 if !fresh.is_empty() {
                     src.changed = src.changed.saturating_add(1);
+                    let granule = Arc::new(Granule::build(&fresh, dec, wanted)?);
+                    if has_overlay {
+                        charge.charge(granule.resident())?;
+                    }
                     out.push(Placed {
                         at: 0,
                         block: None,
-                        granule: Arc::new(Granule::build(&fresh, dec, wanted)?),
+                        granule,
                     });
                 }
             }
+            charge.commit_budget();
             return Ok((out, src));
         }
         // The queue's and transaction overlay's keys, by the block each is filed under.
         let mut queued: BTreeMap<usize, BTreeSet<Vec<u8>>> = BTreeMap::new();
         for key in &skip {
             let (j, _) = g.locate(key)?;
+            if has_overlay {
+                charge.charge(std::mem::size_of::<Vec<u8>>().saturating_add(key.len()))?;
+            }
             queued.entry(j).or_default().insert(key.clone());
         }
         let live = live(&st);
@@ -7985,6 +8102,7 @@ impl<B: Block> Columns<B> {
                 src.skipped = src
                     .skipped
                     .saturating_add(u64::try_from(g.blocks.len()).unwrap_or(u64::MAX));
+                charge.commit_budget();
                 return Ok((out, src));
             }
             let skipped = b_lo.saturating_add(g.blocks.len().saturating_sub(b_hi));
@@ -8035,12 +8153,18 @@ impl<B: Block> Columns<B> {
                 }
             } else {
                 src.changed = src.changed.saturating_add(1);
-                match (block, tx) {
+                let made = match (block, tx) {
                     (Some(b), Some(_)) if b.column_width().is_some() => {
                         let mut fresh = BTreeMap::new();
                         if let Some(keys) = held {
                             for key in keys {
                                 if let Some(v) = rows.get(key)? {
+                                    if has_overlay {
+                                        let row_bytes = std::mem::size_of::<(Vec<u8>, Vec<u8>)>()
+                                            .saturating_add(key.len())
+                                            .saturating_add(v.len());
+                                        charge.charge(row_bytes)?;
+                                    }
                                     fresh.insert(key.clone(), v);
                                 }
                             }
@@ -8056,6 +8180,12 @@ impl<B: Block> Columns<B> {
                             let mut fresh = Vec::new();
                             for key in keys {
                                 if let Some(v) = rows.get(key)? {
+                                    if has_overlay {
+                                        let row_bytes = std::mem::size_of::<(Vec<u8>, Vec<u8>)>()
+                                            .saturating_add(key.len())
+                                            .saturating_add(v.len());
+                                        charge.charge(row_bytes)?;
+                                    }
                                     fresh.push((key.clone(), v));
                                 }
                             }
@@ -8064,7 +8194,11 @@ impl<B: Block> Columns<B> {
                         }
                         Arc::new(Granule::build(&block_rows, dec, wanted)?)
                     }
+                };
+                if has_overlay {
+                    charge.charge(made.resident())?;
                 }
+                made
             };
             let rows = granule.rows;
             if rows > 0 {
@@ -8076,6 +8210,7 @@ impl<B: Block> Columns<B> {
             }
             at = at.saturating_add(rows);
         }
+        charge.commit_budget();
         Ok((out, src))
     }
 

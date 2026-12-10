@@ -1271,7 +1271,9 @@ fn find_select_plan_form(
     .flatten();
     let allow_columnar_scan = resolver.versioned_storage().is_some()
         && (crate::translate::parallel::column_copy_eligible(plan)
-            || !plan.table_references.joined_tables().is_empty());
+            || ((!plan.aggregates.is_empty() || plan.group_by.is_some())
+                && !plan.table_references.joined_tables().is_empty())
+            || plan.table_references.joined_tables().len() > 1);
     let table_plan = find_table_access_plan(
         schema,
         resolver,

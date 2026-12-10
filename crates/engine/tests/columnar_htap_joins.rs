@@ -23,12 +23,14 @@
 use amphora_engine::morsel::ParallelMode;
 use amphora_engine::storage::versioned::columns::BLOCKS;
 use amphora_engine::storage::versioned::memory::{Capped, Source};
+use amphora_engine::storage::versioned::switch::Level;
 use amphora_engine::{
-    BudgetFull, ConnectOpts, Connection, Database, Dialect, LimboError, MemoryIO, Numeric,
-    PostgresDialect, SqliteDialect, StarFilters, Value, IO,
+    BudgetFull, ConnectOpts, Connection, Database, DatabaseOpts, Dialect, LimboError, MemoryIO,
+    Numeric, OpenFlags, PostgresDialect, SqliteDialect, StarFilters, StepResult, Value, IO,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::num::NonZero;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EngineDialect {
@@ -758,5 +760,497 @@ fn lifted_skip_transaction_overlay_savepoints_and_mvcc_isolation() {
             "{dialect:?}: active-txn reads must be answered by columnar copy: {after:?}"
         );
         assert_oracle_never_copied(&oracle, "txn_overlay");
+    }
+}
+
+struct SwitchableColSource {
+    inner: Capped,
+    fail_col: AtomicBool,
+    col_refusals: AtomicU64,
+}
+
+impl SwitchableColSource {
+    fn new(limit: u64) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Capped::new(limit),
+            fail_col: AtomicBool::new(false),
+            col_refusals: AtomicU64::new(0),
+        })
+    }
+}
+
+impl Source for SwitchableColSource {
+    fn take(&self, what: &'static str, bytes: u64) -> amphora_engine::Result<()> {
+        if self.fail_col.load(Ordering::SeqCst) && (what == BLOCKS || what == "column copy queue") {
+            self.col_refusals.fetch_add(1, Ordering::SeqCst);
+            return Err(LimboError::MemoryBudget(Box::new(BudgetFull {
+                what,
+                asked: bytes,
+                held: 0,
+                limit: 0,
+            })));
+        }
+        self.inner.take(what, bytes)
+    }
+
+    fn give(&self, bytes: u64) {
+        self.inner.give(bytes);
+    }
+
+    fn room(&self) -> amphora_engine::Result<u64> {
+        if self.fail_col.load(Ordering::SeqCst) {
+            return Ok(0);
+        }
+        self.inner.room()
+    }
+}
+
+fn param_placeholder(dialect: EngineDialect, idx: usize) -> String {
+    match dialect {
+        EngineDialect::Sqlite => format!("?{idx}"),
+        EngineDialect::Postgres => format!("${idx}"),
+    }
+}
+
+fn promote_account_escrow(db: &Arc<Database>, dialect: EngineDialect, row_id: i64) {
+    let sql = format!(
+        "UPDATE accounts SET bal = bal + {} WHERE id = {}",
+        param_placeholder(dialect, 1),
+        param_placeholder(dialect, 2)
+    );
+    let barrier = Arc::new(Barrier::new(2));
+    let (db1, db2) = (Arc::clone(db), Arc::clone(db));
+    let (b1, b2) = (Arc::clone(&barrier), Arc::clone(&barrier));
+    let (sql1, sql2) = (sql.clone(), sql.clone());
+    let t1 = std::thread::spawn(move || {
+        let c = db1
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let _ = query_rows(&c, "SELECT bal FROM accounts WHERE id = 1");
+        c.execute("BEGIN").unwrap();
+        let mut s = c.prepare(&sql1).unwrap();
+        s.bind_at(NonZero::new(1).unwrap(), Value::from_i64(10))
+            .unwrap();
+        s.bind_at(NonZero::new(2).unwrap(), Value::from_i64(row_id))
+            .unwrap();
+        s.run_with_row_callback(|_| Ok(())).unwrap();
+        b1.wait();
+        b1.wait();
+        c.execute("COMMIT").unwrap();
+    });
+    let t2 = std::thread::spawn(move || {
+        let c = db2
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let _ = query_rows(&c, "SELECT bal FROM accounts WHERE id = 1");
+        b2.wait();
+        let mut s = c.prepare(&sql2).unwrap();
+        s.bind_at(NonZero::new(1).unwrap(), Value::from_i64(1))
+            .unwrap();
+        s.bind_at(NonZero::new(2).unwrap(), Value::from_i64(row_id))
+            .unwrap();
+        assert!(s.run_with_row_callback(|_| Ok(())).is_err());
+        b2.wait();
+    });
+    t1.join().unwrap();
+    t2.join().unwrap();
+    let v = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let _ = query_rows(&v, "SELECT bal FROM accounts WHERE id = 1");
+    let before = v.versioned_storage().unwrap().escrow_direct_hits();
+    let mut s = v.prepare(&sql).unwrap();
+    s.bind_at(NonZero::new(1).unwrap(), Value::from_i64(5))
+        .unwrap();
+    s.bind_at(NonZero::new(2).unwrap(), Value::from_i64(row_id))
+        .unwrap();
+    s.run_with_row_callback(|_| Ok(())).unwrap();
+    assert!(v.versioned_storage().unwrap().escrow_direct_hits() > before);
+}
+
+/// Regression test for V1 #1 + `direct_plan_oltp`: pure read-only `SELECT`s and an escrow-holding
+/// writer's own `SELECT`s on a plain table with active escrow never fail with `WriteWriteConflict`
+/// and never quiesce the active escrow tree.
+#[test]
+fn w4_b6a_fix_escrow_auto_rent_never_conflicts_or_quiesces() {
+    for dialect in [EngineDialect::Sqlite, EngineDialect::Postgres] {
+        for mode in [ParallelMode::Off, ParallelMode::On] {
+            let (db, setup) = open_db(dialect, None);
+            let int_ty = dialect.int_ty();
+            setup
+                .execute(format!(
+                    "CREATE TABLE accounts (id {int_ty} PRIMARY KEY, bal {int_ty})"
+                ))
+                .unwrap();
+            setup
+                .execute("INSERT INTO accounts SELECT value, 1000 FROM generate_series(1, 200)")
+                .unwrap();
+            promote_account_escrow(&db, dialect, 1);
+
+            let writer = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let reader = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            reader.set_parallel_mode(mode);
+
+            let _ = query_rows(&writer, "SELECT bal FROM accounts WHERE id = 1");
+            writer.execute("BEGIN").unwrap();
+            let upd = format!(
+                "UPDATE accounts SET bal = bal + {} WHERE id = {}",
+                param_placeholder(dialect, 1),
+                param_placeholder(dialect, 2)
+            );
+            let mut s = writer.prepare(&upd).unwrap();
+            s.bind_at(NonZero::new(1).unwrap(), Value::from_i64(7))
+                .unwrap();
+            s.bind_at(NonZero::new(2).unwrap(), Value::from_i64(1))
+                .unwrap();
+            s.run_with_row_callback(|_| Ok(())).unwrap();
+
+            for _ in 0..3 {
+                let got = query_rows(&reader, "SELECT COUNT(*), SUM(bal) FROM accounts");
+                assert_eq!(got[0][0], ExactCell::Int(200));
+            }
+            if mode == ParallelMode::Off {
+                for _ in 0..3 {
+                    let got = query_rows(&writer, "SELECT id, bal FROM accounts");
+                    assert_eq!(got.len(), 200);
+                }
+            }
+            writer.execute("ROLLBACK").unwrap();
+
+            // Active escrow remained intact and unquiesced.
+            let hits_before = reader.versioned_storage().unwrap().escrow_direct_hits();
+            let mut s2 = reader.prepare(&upd).unwrap();
+            s2.bind_at(NonZero::new(1).unwrap(), Value::from_i64(2))
+                .unwrap();
+            s2.bind_at(NonZero::new(2).unwrap(), Value::from_i64(1))
+                .unwrap();
+            s2.run_with_row_callback(|_| Ok(())).unwrap();
+            assert_eq!(
+                reader.versioned_storage().unwrap().escrow_direct_hits(),
+                hits_before + 1,
+                "{dialect:?} {mode:?}: read-only SELECT must never quiesce escrow"
+            );
+        }
+    }
+}
+
+/// Regression test for unanimous V1 #2 + V2 #2: `ColumnarCursorWalk::Scanning` records its SSI
+/// read span eagerly in `try_open` so early `Statement` drop and `Statement::reset()` both reject
+/// `SERIALIZABLE` write skew identically to the row-store oracle.
+#[test]
+fn w4_b6a_fix_columnar_walk_early_drop_and_reset_preserve_ssi() {
+    for dialect in [EngineDialect::Sqlite, EngineDialect::Postgres] {
+        let int_ty = dialect.int_ty();
+        for use_reset in [false, true] {
+            let run = |refuse_blocks: bool| -> (bool, u64) {
+                let src = refuse_blocks.then(|| RefusesBlocks::new() as Arc<dyn Source>);
+                let (db, setup) = open_db(dialect, src.clone());
+                setup.set_parallel_mode(ParallelMode::Off);
+                setup
+                    .execute(format!(
+                        "CREATE TABLE doctors (id {int_ty} PRIMARY KEY, on_call {int_ty})"
+                    ))
+                    .unwrap();
+                setup
+                    .execute("INSERT INTO doctors VALUES (1, 1), (2, 1), (3, 0)")
+                    .unwrap();
+                for _ in 0..4 {
+                    let _ = query_rows(&setup, "SELECT id, on_call FROM doctors");
+                }
+                let copy_count = setup.versioned_storage().unwrap().copy_counts().copy;
+
+                let make_conn = || {
+                    let mut opts = ConnectOpts::new().with_versioned_storage();
+                    if let Some(s) = &src {
+                        opts = opts.with_memory(Arc::clone(s));
+                    }
+                    let c = db.connect(opts).unwrap();
+                    c.set_isolation(Level::Serializable);
+                    c.set_parallel_mode(ParallelMode::Off);
+                    c
+                };
+                let t1 = make_conn();
+                let t2 = make_conn();
+                t1.execute("BEGIN").unwrap();
+                t2.execute("BEGIN").unwrap();
+
+                for t in [&t1, &t2] {
+                    let mut stmt = t
+                        .prepare("SELECT id, on_call FROM doctors WHERE on_call = 1")
+                        .unwrap();
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Row));
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Row));
+                    if use_reset {
+                        stmt.reset().unwrap();
+                    }
+                }
+                t1.execute("UPDATE doctors SET on_call = 0 WHERE id = 1")
+                    .unwrap();
+                let c1 = t1.execute("COMMIT");
+                t2.execute("UPDATE doctors SET on_call = 0 WHERE id = 2")
+                    .unwrap();
+                let c2 = t2.execute("COMMIT");
+                (c1.is_ok() && c2.is_ok(), copy_count)
+            };
+            let (oracle_both_ok, oracle_copy) = run(true);
+            let (htap_both_ok, htap_copy) = run(false);
+            assert_eq!(oracle_copy, 0);
+            assert!(htap_copy > 0);
+            assert!(
+                !oracle_both_ok,
+                "{dialect:?} reset={use_reset}: oracle must reject write skew"
+            );
+            assert!(
+                !htap_both_ok,
+                "{dialect:?} reset={use_reset}: ColumnarCursorWalk must reject write skew"
+            );
+        }
+    }
+}
+
+/// Regression test for V2 #1 (`RIGHT JOIN` unmatched rows via `Gosub`) and V2 #3 (`VIRTUAL`
+/// generated column preceding `INTEGER PRIMARY KEY` and `REAL` columns).
+#[test]
+fn w4_b6a_fix_right_join_gosub_and_virtual_generated_column_parity() {
+    // 1. 3-table RIGHT JOIN unmatched rows (Gosub body_label outside loop): non-PK cols intact.
+    for dialect in [EngineDialect::Sqlite, EngineDialect::Postgres] {
+        let int_ty = dialect.int_ty();
+        for mode in [ParallelMode::Off, ParallelMode::On] {
+            let (_db_h, htap, _db_o, oracle) = open_pair(dialect);
+            htap.set_parallel_mode(mode);
+            oracle.set_parallel_mode(ParallelMode::Off);
+            for c in [&htap, &oracle] {
+                c.execute(format!("CREATE TABLE c (id {int_ty} PRIMARY KEY, cv TEXT)"))
+                    .unwrap();
+                c.execute(format!(
+                    "CREATE TABLE a (id {int_ty} PRIMARY KEY, k {int_ty}, av TEXT)"
+                ))
+                .unwrap();
+                c.execute(format!(
+                    "CREATE TABLE b (id {int_ty} PRIMARY KEY, bv TEXT, bw {int_ty})"
+                ))
+                .unwrap();
+                c.execute("INSERT INTO c VALUES (1, 'c1'), (2, 'c2')")
+                    .unwrap();
+                c.execute("INSERT INTO a VALUES (1, 10, 'a1'), (2, 20, 'a2')")
+                    .unwrap();
+                c.execute(
+                    "INSERT INTO b SELECT value, 'b_' || value, value * 100 FROM generate_series(1, 500)",
+                )
+                .unwrap();
+                c.execute("ANALYZE").unwrap();
+            }
+            for tbl in ["c", "a", "b"] {
+                let q = format!("SELECT id FROM {tbl}");
+                for _ in 0..4 {
+                    let _ = query_rows(&htap, &q);
+                    let _ = query_rows(&oracle, &q);
+                }
+            }
+            for q in [
+                "SELECT c.id, a.id, b.id, b.bv, b.bw FROM c JOIN a ON c.id = a.id RIGHT JOIN b ON a.k = b.id ORDER BY b.id LIMIT 15",
+                "SELECT DISTINCT c.id, a.id, b.id, b.bv, b.bw FROM c JOIN a ON c.id = a.id RIGHT JOIN b ON a.k = b.id ORDER BY b.id LIMIT 15",
+            ] {
+                assert_eq!(
+                    query_rows(&htap, q),
+                    query_rows(&oracle, q),
+                    "{dialect:?} {mode:?}: RIGHT JOIN mismatch: {q}"
+                );
+            }
+            assert_oracle_never_copied(&oracle, "right_join_gosub");
+        }
+    }
+
+    // 2. VIRTUAL generated column preceding INTEGER PRIMARY KEY and REAL column.
+    let open_gen = |refuse_blocks: bool| -> (Arc<Database>, Arc<Connection>) {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file_with_flags(
+            io,
+            ":memory:",
+            OpenFlags::default(),
+            DatabaseOpts::new().with_generated_columns(true),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let mut opts = ConnectOpts::new().with_versioned_storage();
+        if refuse_blocks {
+            opts = opts.with_memory(RefusesBlocks::new());
+        }
+        let c = db.connect(opts).unwrap();
+        c.set_parallel_mode(ParallelMode::Off);
+        (db, c)
+    };
+    let (_db1, htap) = open_gen(false);
+    let (_db2, oracle) = open_gen(true);
+    for c in [&htap, &oracle] {
+        c.execute(
+            "CREATE TABLE g (a INTEGER, v INTEGER GENERATED ALWAYS AS (a * 2) VIRTUAL, id INTEGER PRIMARY KEY, r REAL, s TEXT)",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO g (a, id, r, s) SELECT value, value + 1000, value * 1.5, 'txt_' || value FROM generate_series(1, 200)",
+        )
+        .unwrap();
+    }
+    for _ in 0..4 {
+        let _ = query_rows(&htap, "SELECT a, id, r, s FROM g");
+        let _ = query_rows(&oracle, "SELECT a, id, r, s FROM g");
+    }
+    let q = "SELECT a, v, id, r, s FROM g ORDER BY id LIMIT 5";
+    assert_eq!(query_rows(&htap, q), query_rows(&oracle, q));
+    assert_oracle_never_copied(&oracle, "virtual_generated");
+}
+
+/// Regression test for V1 #3 (`load_join_build_rows` upkeeps newly bought build copies and evicts
+/// via `copies.let_go` on `catch_up()` `MemoryBudget` refusal) and V1 #4 + V2 #4 (`read_join`
+/// iterative `O(depth)` cursor stack + tight-budget decline + `LIMIT 0`).
+#[test]
+fn w4_b6a_fix_join_build_eviction_upkeep_and_iterative_stack_budget() {
+    // 1. Join-only build table runs upkeep so bought copy builds its generation.
+    {
+        let (_db_h, htap, _db_o, oracle) = open_pair(EngineDialect::Sqlite);
+        htap.set_parallel_mode(ParallelMode::On);
+        oracle.set_parallel_mode(ParallelMode::Off);
+        for c in [&htap, &oracle] {
+            c.execute("CREATE TABLE dim_build (id INTEGER PRIMARY KEY, k INTEGER, w INTEGER)")
+                .unwrap();
+            c.execute("CREATE TABLE fact (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)")
+                .unwrap();
+            c.execute(
+                "INSERT INTO dim_build SELECT value, value, value * 2 FROM generate_series(1, 50)",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO fact SELECT value, (value % 50) + 1, value FROM generate_series(1, 500)",
+            )
+            .unwrap();
+        }
+        for _ in 0..4 {
+            let _ = query_rows(&htap, "SELECT SUM(w) FROM dim_build");
+        }
+        let before = htap.versioned_storage().unwrap().copy_counts();
+        let q = "SELECT COUNT(*), SUM(fact.v + dim_build.w) FROM dim_build JOIN fact ON dim_build.k = fact.k";
+        let want = query_rows(&oracle, q);
+        for _ in 0..5 {
+            assert_eq!(query_rows(&htap, q), want);
+        }
+        let after = htap.versioned_storage().unwrap().copy_counts();
+        assert!(
+            after.kept == before.kept || after.build_rows > before.build_rows,
+            "newly bought join build copy must run upkeep: before={before:?} after={after:?}"
+        );
+    }
+
+    // 2. Build-side `catch_up()` MemoryBudget refusal evicts cleanly via `copies.let_go`.
+    {
+        let src = SwitchableColSource::new(64 * 1024 * 1024);
+        let (_db, htap) = open_db(EngineDialect::Sqlite, Some(src.clone()));
+        let (_db_o, oracle) = open_db(EngineDialect::Sqlite, Some(RefusesBlocks::new()));
+        htap.set_parallel_mode(ParallelMode::On);
+        oracle.set_parallel_mode(ParallelMode::Off);
+        for c in [&htap, &oracle] {
+            c.execute("CREATE TABLE dim_build (id INTEGER PRIMARY KEY, k INTEGER, w INTEGER)")
+                .unwrap();
+            c.execute("CREATE TABLE fact (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)")
+                .unwrap();
+            c.execute(
+                "INSERT INTO dim_build SELECT value, value, value * 2 FROM generate_series(1, 50)",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO fact SELECT value, (value % 50) + 1, value FROM generate_series(1, 500)",
+            )
+            .unwrap();
+        }
+        for _ in 0..4 {
+            let _ = query_rows(&htap, "SELECT SUM(v) FROM fact");
+            let _ = query_rows(&htap, "SELECT SUM(w) FROM dim_build");
+        }
+        for c in [&htap, &oracle] {
+            c.execute("UPDATE fact SET v = v + 1 WHERE id <= 25")
+                .unwrap();
+        }
+        src.fail_col.store(true, Ordering::SeqCst);
+        let before = htap.versioned_storage().unwrap().copy_counts();
+        let q = "SELECT COUNT(*), SUM(fact.v + dim_build.w) FROM dim_build JOIN fact ON dim_build.k = fact.k";
+        assert_eq!(query_rows(&htap, q), query_rows(&oracle, q));
+        let after = htap.versioned_storage().unwrap().copy_counts();
+        assert!(
+            src.col_refusals.load(Ordering::SeqCst) > 0 && after.dropped > before.dropped,
+            "build-side catch_up() refusal must call copies.let_go: before={before:?} after={after:?}"
+        );
+    }
+
+    // 3. Multi-way many-to-many join uses O(depth) iterative cursor stack (no 60 MiB batch
+    //    blow-up under 1 MiB budget) and cleanly declines when build tables exceed tight budget.
+    {
+        let (_db_h, htap, _db_o, oracle) = open_pair(EngineDialect::Sqlite);
+        htap.set_parallel_mode(ParallelMode::On);
+        oracle.set_parallel_mode(ParallelMode::Off);
+        let pad = "x".repeat(512);
+        for c in [&htap, &oracle] {
+            c.execute("CREATE TABLE f (id INTEGER PRIMARY KEY, k INTEGER, pad TEXT)")
+                .unwrap();
+            c.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER, pad TEXT)")
+                .unwrap();
+            c.execute("CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, pad TEXT)")
+                .unwrap();
+            c.execute(format!("INSERT INTO f VALUES (1, 1, '{pad}')"))
+                .unwrap();
+            c.execute(format!(
+                "INSERT INTO a SELECT value, 1, '{pad}' FROM generate_series(1, 200)"
+            ))
+            .unwrap();
+            c.execute(format!(
+                "INSERT INTO b SELECT value, 1, '{pad}' FROM generate_series(1, 200)"
+            ))
+            .unwrap();
+        }
+        for tbl in ["f", "a", "b"] {
+            for _ in 0..4 {
+                let _ = query_rows(&htap, &format!("SELECT SUM(k) FROM {tbl}"));
+            }
+        }
+        let q = "SELECT COUNT(*) FROM f JOIN a ON f.k = a.k JOIN b ON f.k = b.k";
+        let want = query_rows(&oracle, q);
+        assert_eq!(want, vec![vec![ExactCell::Int(40_000)]]);
+
+        // Under 1 MiB budget, O(depth) cursor stack fits easily (~250 KiB build + 32 B stack).
+        htap.execute("PRAGMA cache_size = -1024").unwrap();
+        let before_1m = htap.versioned_storage().unwrap().copy_counts();
+        assert_eq!(query_rows(&htap, q), want);
+        let after_1m = htap.versioned_storage().unwrap().copy_counts();
+        assert!(
+            after_1m.joins_served > before_1m.joins_served,
+            "O(depth) cursor stack fits cleanly in 1 MiB budget: before={before_1m:?} after={after_1m:?}"
+        );
+
+        // Under minimum statement cache (800 KiB floor), expand `a` past 800 KiB (~1.2 MiB) so
+        // `read_join` declines cleanly to fallback without OOM while matching the row-store oracle.
+        for c in [&htap, &oracle] {
+            c.execute(format!(
+                "INSERT INTO a SELECT value, 1, '{pad}' FROM generate_series(201, 2200)"
+            ))
+            .unwrap();
+        }
+        let want_big = query_rows(&oracle, q);
+        assert_eq!(want_big, vec![vec![ExactCell::Int(440_000)]]);
+        htap.execute("PRAGMA cache_size = -128").unwrap();
+        let before_tight = htap.versioned_storage().unwrap().copy_counts();
+        assert_eq!(query_rows(&htap, q), want_big);
+        let after_tight = htap.versioned_storage().unwrap().copy_counts();
+        assert_eq!(
+            after_tight.joins_served, before_tight.joins_served,
+            "read_join must decline when build tables exceed tight statement budget"
+        );
+
+        // LIMIT 0 short-circuits without pushing rows.
+        htap.execute("PRAGMA cache_size = -2048").unwrap();
+        assert!(query_rows(&htap, "SELECT id, pad FROM a LIMIT 0").is_empty());
     }
 }
