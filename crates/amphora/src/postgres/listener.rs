@@ -508,20 +508,36 @@ impl PgTransport {
     }
 }
 
-/// A session's receive buffer (docs/design/daemon.md section 3): the bytes read and not yet
-/// stepped are `buf[head..tail]`. `buf` is zero-filled only when it grows, so a read never fills
-/// it; stepping a frame moves `head`, and the unread bytes move to the front only when the room
-/// past `tail` is too short for the next read. Empty, it holds no buffer at all ([`Self::release`]).
-#[derive(Default)]
+/// A session's receive buffer (docs/design/daemon.md section 3): small single-query Unix wake
+/// chunks (`< UNIX_WAKE_PEEK_BYTES`) stay in `inline` with zero heap allocation and zero budget
+/// syscalls; larger frames or bursts promote to `buf`, charged to the memory budget before growth.
+/// When `buf` is empty, unread bytes live in `inline[head..tail]`; otherwise in `buf[head..tail]`.
+/// Empty, it holds no heap buffer at all ([`Self::release`]).
 struct Inbox {
+    inline: [u8; UNIX_WAKE_PEEK_BYTES],
     buf: Vec<u8>,
     head: usize,
     tail: usize,
 }
 
+impl Default for Inbox {
+    fn default() -> Self {
+        Self {
+            inline: [0u8; UNIX_WAKE_PEEK_BYTES],
+            buf: Vec::new(),
+            head: 0,
+            tail: 0,
+        }
+    }
+}
+
 impl Inbox {
     fn unread(&self) -> &[u8] {
-        self.buf.get(self.head..self.tail).unwrap_or_default()
+        if self.buf.is_empty() {
+            self.inline.get(self.head..self.tail).unwrap_or_default()
+        } else {
+            self.buf.get(self.head..self.tail).unwrap_or_default()
+        }
     }
 
     fn len(&self) -> usize {
@@ -541,6 +557,28 @@ impl Inbox {
         }
     }
 
+    /// Inline buffer passed to [`PgTransport::wait_readable`] on Unix domain sockets.
+    fn peek_buf(&mut self) -> &mut [u8] {
+        &mut self.inline
+    }
+
+    /// Records `n` bytes read directly into [`Self::peek_buf`] while `self` holds no heap buffer
+    /// and no prior unread bytes.
+    fn filled_inline(&mut self, n: usize) {
+        self.head = 0;
+        self.tail = n.min(self.inline.len());
+    }
+
+    /// Copies `n` bytes read into [`Self::peek_buf`] onto the end of the heap buffer after
+    /// [`Self::make_room`].
+    fn append_peek(&mut self, n: usize) {
+        let end = self.tail.saturating_add(n);
+        if let (Some(dst), Some(src)) = (self.buf.get_mut(self.tail..end), self.inline.get(..n)) {
+            dst.copy_from_slice(src);
+            self.tail = end;
+        }
+    }
+
     /// The length the buffer needs for a read toward `total` unread bytes: the whole frame, and
     /// never less than one `chunk`, PostgreSQL's one read (`PQ_RECV_BUFFER_SIZE - PqRecvLength`,
     /// REL_19_0 src/backend/libpq/pqcomm.c `pq_recvbuf`). A buffer already that long keeps its
@@ -549,12 +587,29 @@ impl Inbox {
         total.max(chunk).max(self.buf.len())
     }
 
-    /// Makes the buffer `len` long ([`Self::wanted`]) with room past the unread bytes for the read
-    /// PostgreSQL makes toward `total`: the rest of the frame, or up to one `chunk` in all. The
-    /// unread bytes move to the front only when the room past them is shorter than that, and only
-    /// the bytes the buffer never held are zero-filled.
+    /// Makes the heap buffer `len` long ([`Self::wanted`]) with room past the unread bytes for the
+    /// read PostgreSQL makes toward `total`: the rest of the frame, or up to one `chunk` in all.
+    /// Any unread bytes in `inline` are copied to the front of the newly allocated heap buffer.
     fn make_room(&mut self, len: usize, total: usize, chunk: usize) {
         let unread = self.len();
+        if self.buf.is_empty() {
+            if len == 0 {
+                return;
+            }
+            self.buf.reserve_exact(len);
+            self.buf.resize(len, 0);
+            if unread > 0
+                && let (Some(dst), Some(src)) = (
+                    self.buf.get_mut(..unread),
+                    self.inline.get(self.head..self.tail),
+                )
+            {
+                dst.copy_from_slice(src);
+            }
+            self.head = 0;
+            self.tail = unread.min(self.buf.len());
+            return;
+        }
         let missing = total.max(chunk).saturating_sub(unread);
         if self.buf.len().saturating_sub(self.tail) >= missing && len <= self.buf.len() {
             return;
@@ -596,6 +651,12 @@ impl Inbox {
 
     /// Takes the unread bytes out, leaving the inbox empty and holding nothing.
     fn take(&mut self) -> Vec<u8> {
+        if self.buf.is_empty() {
+            let out = self.unread().to_vec();
+            self.head = 0;
+            self.tail = 0;
+            return out;
+        }
         let mut buf = std::mem::take(&mut self.buf);
         buf.truncate(self.tail);
         buf.drain(..self.head.min(buf.len()));
@@ -604,7 +665,7 @@ impl Inbox {
         buf
     }
 
-    /// Gives the buffer back: an idle session holds no receive room (AC-MB.1.2).
+    /// Gives the heap buffer back: an idle session holds no receive room (AC-MB.1.2).
     fn release(&mut self) {
         self.buf = Vec::new();
         self.head = 0;
@@ -1064,7 +1125,6 @@ pub(crate) async fn drive_pg_session<R: Roles>(
     let mut drive = Drive::Step;
     let mut auth_timer = policy.auth_deadline.map(|d| Box::pin(sleep(nanos(d))));
     let mut last_read_short = false;
-    let mut unix_peek = [0u8; UNIX_WAKE_PEEK_BYTES];
     loop {
         if out.capacity() == 0 && !inbox.is_empty() {
             out.reserve(wire::EXTENDED_SINGLE_ROW_MIN_BYTES);
@@ -1163,13 +1223,18 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                     if conn.is_unix() {
                         park(&mut inbox, &mut held, &mut out, conn, &mut session);
                         match race_auth_deadline(
-                            conn.wait_readable(&mut unix_peek),
+                            conn.wait_readable(inbox.peek_buf()),
                             &mut auth_timer,
                         )
                         .await
                         {
                             Some(Ok(Some(0))) => return Ended::PeerClosed { partial: false },
                             Some(Ok(Some(n))) => {
+                                if n < UNIX_WAKE_PEEK_BYTES {
+                                    inbox.filled_inline(n);
+                                    last_read_short = true;
+                                    continue;
+                                }
                                 let len = inbox.wanted(total.max(n), PQ_RECV_BUFFER_SIZE);
                                 if policy.charge_frames
                                     && let Err((charge, refusal)) =
@@ -1192,24 +1257,15 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                                     .await;
                                 }
                                 inbox.make_room(len, total.max(n), PQ_RECV_BUFFER_SIZE);
-                                if let (Some(dst), Some(src)) =
-                                    (inbox.spare().get_mut(..n), unix_peek.get(..n))
-                                {
-                                    dst.copy_from_slice(src);
-                                    inbox.filled(n);
-                                }
-                                if n == unix_peek.len() {
-                                    let spare_len = inbox.spare().len();
-                                    match conn.try_read(inbox.spare()).await {
-                                        Ok(Some(more)) if more > 0 => {
-                                            last_read_short = more < spare_len;
-                                            inbox.filled(more);
-                                        }
-                                        Ok(_) => last_read_short = true,
-                                        Err(error) => return map_tls_err(error),
+                                inbox.append_peek(n);
+                                let spare_len = inbox.spare().len();
+                                match conn.try_read(inbox.spare()).await {
+                                    Ok(Some(more)) if more > 0 => {
+                                        last_read_short = more < spare_len;
+                                        inbox.filled(more);
                                     }
-                                } else {
-                                    last_read_short = true;
+                                    Ok(_) => last_read_short = true,
+                                    Err(error) => return map_tls_err(error),
                                 }
                                 continue;
                             }
@@ -1264,7 +1320,7 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                         }
                         park(&mut inbox, &mut held, &mut out, conn, &mut session);
                         match race_auth_deadline(
-                            conn.wait_readable(&mut unix_peek),
+                            conn.wait_readable(inbox.peek_buf()),
                             &mut auth_timer,
                         )
                         .await
@@ -1276,54 +1332,54 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                                 };
                             }
                             Some(Ok(Some(n))) => {
-                                let len = inbox.wanted(
-                                    total.max(inbox.len().saturating_add(n)),
-                                    PQ_RECV_BUFFER_SIZE,
-                                );
-                                if policy.charge_frames
-                                    && let Err((charge, refusal)) =
-                                        charge_inbox(budget, &mut held, len)
-                                {
-                                    let unread =
-                                        total.saturating_sub(inbox.len().saturating_add(n));
-                                    inbox.release();
-                                    let refused = Refused {
-                                        charge,
-                                        unread,
-                                        refusal,
-                                    };
-                                    return refuse_frame(
-                                        conn,
-                                        &mut out,
-                                        &mut fences,
-                                        &mut session,
-                                        refused,
-                                    )
-                                    .await;
-                                }
-                                inbox.make_room(
-                                    len,
-                                    total.max(inbox.len().saturating_add(n)),
-                                    PQ_RECV_BUFFER_SIZE,
-                                );
-                                if let (Some(dst), Some(src)) =
-                                    (inbox.spare().get_mut(..n), unix_peek.get(..n))
-                                {
-                                    dst.copy_from_slice(src);
-                                    inbox.filled(n);
-                                }
-                                if n == unix_peek.len() {
-                                    let spare_len = inbox.spare().len();
-                                    match conn.try_read(inbox.spare()).await {
-                                        Ok(Some(more)) if more > 0 => {
-                                            last_read_short = more < spare_len;
-                                            inbox.filled(more);
-                                        }
-                                        Ok(_) => last_read_short = true,
-                                        Err(error) => return map_tls_err(error),
-                                    }
-                                } else {
+                                if inbox.is_empty() && n < UNIX_WAKE_PEEK_BYTES {
+                                    inbox.filled_inline(n);
                                     last_read_short = true;
+                                } else {
+                                    let len = inbox.wanted(
+                                        total.max(inbox.len().saturating_add(n)),
+                                        PQ_RECV_BUFFER_SIZE,
+                                    );
+                                    if policy.charge_frames
+                                        && let Err((charge, refusal)) =
+                                            charge_inbox(budget, &mut held, len)
+                                    {
+                                        let unread =
+                                            total.saturating_sub(inbox.len().saturating_add(n));
+                                        inbox.release();
+                                        let refused = Refused {
+                                            charge,
+                                            unread,
+                                            refusal,
+                                        };
+                                        return refuse_frame(
+                                            conn,
+                                            &mut out,
+                                            &mut fences,
+                                            &mut session,
+                                            refused,
+                                        )
+                                        .await;
+                                    }
+                                    inbox.make_room(
+                                        len,
+                                        total.max(inbox.len().saturating_add(n)),
+                                        PQ_RECV_BUFFER_SIZE,
+                                    );
+                                    inbox.append_peek(n);
+                                    if n == UNIX_WAKE_PEEK_BYTES {
+                                        let spare_len = inbox.spare().len();
+                                        match conn.try_read(inbox.spare()).await {
+                                            Ok(Some(more)) if more > 0 => {
+                                                last_read_short = more < spare_len;
+                                                inbox.filled(more);
+                                            }
+                                            Ok(_) => last_read_short = true,
+                                            Err(error) => return map_tls_err(error),
+                                        }
+                                    } else {
+                                        last_read_short = true;
+                                    }
                                 }
                             }
                             Some(Err(error)) => return map_tls_err(error),

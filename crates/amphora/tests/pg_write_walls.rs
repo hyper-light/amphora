@@ -29,7 +29,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::thread;
@@ -678,4 +678,140 @@ fn a_pipelined_select_counts_the_coalesced_insert_before_it() {
         );
         assert_eq!(first_integers(&client.answer().unwrap()), [id]);
     }
+}
+
+/// AC-T1.1.1, T-PG.10.1 (lock-free `adopt_database_schema` DDL visibility). Do: while eight
+/// concurrent reader sessions hammer point reads on `base`, a writer commits `CREATE TABLE`,
+/// `ALTER TABLE ADD COLUMN`, `CREATE INDEX`, `DROP INDEX`, and `DROP TABLE` across 8 rounds; after
+/// each DDL commits, warm sibling sessions immediately query the new/altered/dropped objects.
+/// Expect: zero stale schema reads, exact post-DDL rows/columns visible immediately, and `42P01`
+/// immediately after `DROP TABLE`.
+#[test]
+fn concurrent_ddl_invalidation_and_point_reads_never_see_stale_schema() {
+    const BG_READERS: usize = 8;
+    const ROUNDS: i64 = 8;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ddl_vis.db");
+    let server = Server::start(&path);
+    let mut writer = Client::connect(server.addr);
+    writer.keyed("base", "v");
+    for id in 1..=32 {
+        writer.run(&format!(
+            "INSERT INTO base(id, v) VALUES ({id}, {})",
+            id * 10
+        ));
+    }
+
+    // Warm sibling reader sessions so every connection has already adopted the initial schema epoch.
+    let mut warm_readers: Vec<Client> = (0..4).map(|_| Client::connect(server.addr)).collect();
+    for r in &mut warm_readers {
+        assert_eq!(r.integers("SELECT v FROM base WHERE id = 7"), [70]);
+    }
+
+    let stop_bg = Arc::new(AtomicBool::new(false));
+    struct StopGuard(Arc<AtomicBool>);
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let bg_reads = Arc::new(AtomicU64::new(0));
+    let addr = server.addr;
+
+    thread::scope(|scope| {
+        let _stop_guard = StopGuard(Arc::clone(&stop_bg));
+        let mut handles = Vec::new();
+        for tid in 0..BG_READERS {
+            let stop_bg = Arc::clone(&stop_bg);
+            let bg_reads = Arc::clone(&bg_reads);
+            handles.push(scope.spawn(move || {
+                let mut client = Client::connect(addr);
+                let mut i = 0i64;
+                while !stop_bg.load(Ordering::Acquire) {
+                    let id = ((tid as i64 + i) % 32) + 1;
+                    assert_eq!(
+                        client.integers(&format!("SELECT v FROM base WHERE id = {id}")),
+                        [id * 10]
+                    );
+                    i += 1;
+                    bg_reads.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+
+        for round in 1..=ROUNDS {
+            let tbl = format!("dyn_t_{round}");
+            let idx = format!("dyn_idx_{round}");
+            let col = format!("extra_{round}");
+
+            // 1. CREATE TABLE + PRIMARY KEY + INSERT: warm readers must immediately see the table.
+            writer.keyed(&tbl, "v");
+            writer.run(&format!(
+                "INSERT INTO {tbl}(id, v) VALUES (1, {})",
+                round * 100
+            ));
+            for r in &mut warm_readers {
+                assert_eq!(
+                    r.integers(&format!("SELECT v FROM {tbl} WHERE id = 1")),
+                    [round * 100],
+                    "round {round}: warm reader missed CREATE TABLE {tbl}"
+                );
+            }
+
+            // 2. ALTER TABLE ADD COLUMN + UPDATE: warm readers must immediately see the new column.
+            writer.run(&format!("ALTER TABLE {tbl} ADD COLUMN {col} int"));
+            writer.run(&format!(
+                "UPDATE {tbl} SET {col} = {} WHERE id = 1",
+                round * 1000 + 7
+            ));
+            for r in &mut warm_readers {
+                assert_eq!(
+                    r.integers(&format!("SELECT {col} FROM {tbl} WHERE id = 1")),
+                    [round * 1000 + 7],
+                    "round {round}: warm reader missed ALTER TABLE ADD COLUMN {col}"
+                );
+            }
+
+            // 3. CREATE INDEX + DROP INDEX: point reads remain exact throughout.
+            writer.run(&format!("CREATE INDEX {idx} ON {tbl}(v)"));
+            for r in &mut warm_readers {
+                assert_eq!(
+                    r.integers(&format!("SELECT id FROM {tbl} WHERE v = {}", round * 100)),
+                    [1],
+                    "round {round}: warm reader failed after CREATE INDEX {idx}"
+                );
+            }
+            writer.run(&format!("DROP INDEX {idx}"));
+            for r in &mut warm_readers {
+                assert_eq!(
+                    r.integers(&format!("SELECT id FROM {tbl} WHERE v = {}", round * 100)),
+                    [1],
+                    "round {round}: warm reader failed after DROP INDEX {idx}"
+                );
+            }
+
+            // 4. DROP TABLE: warm readers must immediately observe SQLSTATE 42P01 (never stale schema).
+            writer.run(&format!("DROP TABLE {tbl}"));
+            for r in &mut warm_readers {
+                let ans = r
+                    .query(&format!("SELECT v FROM {tbl} WHERE id = 1"))
+                    .expect("server answers");
+                let err_code = ans
+                    .iter()
+                    .find(|(tag, _)| *tag == b'E')
+                    .map(|(_, body)| sqlstate(body));
+                assert_eq!(
+                    err_code.as_deref(),
+                    Some("42P01"),
+                    "round {round}: warm reader saw stale dropped table {tbl}: {ans:?}"
+                );
+            }
+        }
+
+        stop_bg.store(true, Ordering::Release);
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    assert!(bg_reads.load(Ordering::Relaxed) > 0);
 }

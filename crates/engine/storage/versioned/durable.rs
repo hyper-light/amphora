@@ -1460,38 +1460,62 @@ struct Regroup {
     last: Option<(Instant, Duration)>,
     /// How long the flush before it took.
     before: Duration,
-    /// How long the clients of the flush before it took to commit again, if they all did.
-    back: Option<Duration>,
+    /// Commits released by the last flush (the target count for the active `regroup_at` window).
+    released: u64,
+    /// How long the clients of the flush before the last took to commit again, together with the
+    /// number of commits that flush released (`count > 0`).
+    back: Option<(Duration, u64)>,
 }
 
 impl Regroup {
-    /// A flush took `took` and ended at `ended`; the clients the one before it released were all
-    /// back `back` after that one ended.
-    fn flushed(&mut self, ended: Instant, took: Duration, back: Option<Duration>) {
+    /// A flush took `took`, released `released` commits, and ended at `ended`; the clients the one
+    /// before it released were all back `back` after that one ended.
+    fn flushed(&mut self, ended: Instant, took: Duration, released: u64, back: Option<Duration>) {
+        let prev_released = self.released;
         self.before = self.last.map_or(Duration::ZERO, |(_, took)| took);
         self.last = Some((ended, took));
-        self.back = back;
+        self.released = released;
+        self.back = back
+            .filter(|_| prev_released > 0)
+            .map(|dur| (dur, prev_released));
     }
 
     /// Until when the next flush is worth holding for the `missing` released clients not back yet,
     /// while `waiting` commits wait on it: not at all unless what the returning save (a flush, less
-    /// the time they take) passes what the waiting lose (that time); then no longer than it takes
-    /// the waiting to lose as much as the missing could save.
+    /// the time they are expected to take) passes what the waiting lose (that time); then no longer
+    /// than it takes the waiting to lose as much as the missing could save.
+    ///
+    /// Expected return time scales up by `missing / back_count` whenever `missing > back_count`
+    /// (never down below `back_dur`): under a steady CPU-paced arrival stream a small fast flush
+    /// never fools a much larger following batch into waiting past a flush duration.
     fn hold_until(&self, waiting: u64, missing: u64) -> Option<Instant> {
+        if missing == 0 {
+            return None;
+        }
         let (ended, took) = self.last?;
         // One slow flush says little of the next: the shorter of the last two bounds the hold.
         let flush = took.min(self.before);
-        let back = self.back.filter(|back| *back < flush)?;
-        let lost = back.as_nanos().checked_mul(u128::from(waiting))?;
-        let saved = flush
-            .saturating_sub(back)
-            .as_nanos()
+        let flush_ns = flush.as_nanos();
+        let (back_dur, back_count) = self.back?;
+        if back_count == 0 {
+            return None;
+        }
+        let back_ns = back_dur.as_nanos();
+        let scaled_ns = back_ns
+            .checked_mul(u128::from(missing))?
+            .checked_div(u128::from(back_count))?;
+        let expected_back_ns = back_ns.max(scaled_ns);
+        if expected_back_ns >= flush_ns {
+            return None;
+        }
+        let lost = expected_back_ns.checked_mul(u128::from(waiting))?;
+        let saved = flush_ns
+            .saturating_sub(expected_back_ns)
             .checked_mul(u128::from(missing))?;
         if lost >= saved {
             return None;
         }
-        let share = flush
-            .as_nanos()
+        let share = flush_ns
             .checked_mul(u128::from(missing))?
             .checked_div(u128::from(waiting).checked_add(u128::from(missing))?)?;
         ended.checked_add(Duration::from_nanos(u64::try_from(share).ok()?))
@@ -1711,12 +1735,15 @@ impl DurableFlusher {
             return;
         }
         let clock = &db.v.clock;
-        let waiting = clock
-            .newest_committed()
-            .saturating_sub(clock.durable_published());
-        let Some(until) = regroup.hold_until(waiting, missing(at)) else {
+        let newest = clock.newest_committed();
+        let waiting = newest.saturating_sub(clock.durable_published());
+        let est_missing = at.saturating_sub(self.requested.load(Ordering::SeqCst).max(newest));
+        let Some(until) = regroup.hold_until(waiting, est_missing) else {
             return;
         };
+        if Instant::now() >= until {
+            return;
+        }
         let mut work = self.work.lock();
         self.holding.store(true, Ordering::SeqCst);
         while missing(at) > 0 && !work.stop && !self.has_error.load(Ordering::Acquire) {
@@ -1734,7 +1761,7 @@ impl DurableFlusher {
         let back = regroup.last.filter(|_| us != u64::MAX).map(|(ended, _)| {
             Duration::from_micros(us).saturating_sub(ended.saturating_duration_since(self.started))
         });
-        regroup.flushed(Instant::now(), began.elapsed(), back);
+        regroup.flushed(Instant::now(), began.elapsed(), released, back);
         let newest = db.v.clock.newest_committed();
         self.regroup_at
             .store(newest.saturating_add(released), Ordering::SeqCst);
@@ -13937,20 +13964,40 @@ mod seal_settlement_tests {
         use std::time::{Duration, Instant};
         let ms = Duration::from_millis;
         let ended = Instant::now();
-        let seen = |took: u64, back: Option<u64>| {
+        let seen = |took: u64, prev_released: u64, back: Option<u64>| {
             let mut regroup = super::Regroup::default();
-            regroup.flushed(ended, ms(4), None);
-            regroup.flushed(ended, ms(took), back.map(ms));
+            regroup.flushed(ended, ms(4), prev_released, None);
+            regroup.flushed(ended, ms(took), prev_released, back.map(ms));
             regroup
         };
-        assert_eq!(seen(4, Some(1)).hold_until(16, 16), Some(ended + ms(2)));
-        assert_eq!(seen(4, Some(3)).hold_until(16, 16), None);
-        assert_eq!(seen(4, None).hold_until(16, 16), None);
-        assert_eq!(seen(4, Some(1)).hold_until(160, 16), None);
+        assert_eq!(seen(4, 16, Some(1)).hold_until(16, 16), Some(ended + ms(2)));
+        assert_eq!(seen(4, 16, Some(3)).hold_until(16, 16), None);
+        assert_eq!(seen(4, 16, None).hold_until(16, 16), None);
+        assert_eq!(seen(4, 16, Some(1)).hold_until(160, 16), None);
         let mut first = super::Regroup::default();
-        first.flushed(ended, ms(4), Some(ms(1)));
+        first.flushed(ended, ms(4), 16, Some(ms(1)));
         assert_eq!(first.hold_until(16, 16), None);
-        assert_eq!(seen(100, Some(1)).hold_until(16, 16), Some(ended + ms(2)));
+        assert_eq!(
+            seen(100, 16, Some(1)).hold_until(16, 16),
+            Some(ended + ms(2))
+        );
+        // Steady high-concurrency arrival stream: 30 commits returned in 1.7 ms (~17.6/ms), so
+        // 90 missing commits take ~5.1 ms (> 4 ms flush) — never hold.
+        let mut steady = super::Regroup::default();
+        steady.flushed(ended, ms(4), 30, None);
+        steady.flushed(ended, ms(4), 90, Some(Duration::from_micros(1_700)));
+        assert_eq!(steady.hold_until(50, 90), None);
+        // Never scale return time down below the observed duration when a large flush took longer
+        // than a flush to return.
+        let mut slow = super::Regroup::default();
+        slow.flushed(ended, ms(4), 100, None);
+        slow.flushed(ended, ms(4), 50, Some(ms(5)));
+        assert_eq!(slow.hold_until(20, 50), None);
+        // Two-wave merge into one wave (16 -> 31 returning quickly, 1 waiting) still holds.
+        let mut merged = super::Regroup::default();
+        merged.flushed(ended, ms(4), 16, None);
+        merged.flushed(ended, ms(4), 32, Some(Duration::from_micros(500)));
+        assert!(merged.hold_until(1, 31).is_some());
     }
 
     /// AC-T1.1.1, T-PG.10.1: a held flush never waits on a client that doesn't come back. Do: make

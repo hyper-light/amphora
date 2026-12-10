@@ -5107,7 +5107,7 @@ impl Executor {
             .is_ok();
         let bulk = if ready {
             conn.maybe_update_schema();
-            if conn.current_schema().schema_version == batch.plan.schema_version {
+            if conn.schema_version() == batch.plan.schema_version {
                 let cols: Vec<&str> = batch.plan.columns.iter().map(String::as_str).collect();
                 Some(conn.bulk_insert_rows(
                     &batch.plan.table,
@@ -5477,7 +5477,7 @@ impl Executor {
 
     fn sync_coalesce_cache(&mut self, conn: &Arc<Connection>) -> u32 {
         conn.maybe_update_schema();
-        let schema_version = conn.current_schema().schema_version;
+        let schema_version = conn.schema_version();
         if self.coalesce_cache.schema_version != Some(schema_version) {
             self.coalesce_cache = CoalesceSessionCache {
                 schema_version: Some(schema_version),
@@ -5620,6 +5620,13 @@ impl Executor {
         {
             return Ok(None);
         }
+        let Some(batch) = self.fused.as_ref() else {
+            return Ok(None);
+        };
+        if batch.rows.len() != 1 || batch.bound.is_some() {
+            return Ok(None);
+        }
+        let plan = Rc::clone(&batch.plan);
         let Some(conn) = self.conn.as_ref().map(Arc::clone) else {
             return Ok(None);
         };
@@ -5627,19 +5634,9 @@ impl Executor {
             return Ok(None);
         }
         let cur_schema_version = self.sync_coalesce_cache(&conn);
-
-        let plan = {
-            let Some(batch) = self.fused.as_ref() else {
-                return Ok(None);
-            };
-            if batch.rows.len() != 1
-                || batch.bound.is_some()
-                || batch.plan.schema_version != cur_schema_version
-            {
-                return Ok(None);
-            }
-            Rc::clone(&batch.plan)
-        };
+        if plan.schema_version != cur_schema_version {
+            return Ok(None);
+        }
 
         let fk_enabled = conn.foreign_keys_enabled();
         let cache_hit = self.coalesce_cache.extended.as_ref().is_some_and(|cached| {
@@ -6078,7 +6075,7 @@ impl Executor {
                 let plan = prepared.fused.as_ref().map(Rc::clone)?;
                 let schema_ok = self.conn_opt().is_some_and(|conn| {
                     conn.maybe_update_schema();
-                    conn.current_schema().schema_version == plan.schema_version
+                    conn.schema_version() == plan.schema_version
                 });
                 if schema_ok {
                     Some((prepared, plan))
