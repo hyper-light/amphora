@@ -2700,6 +2700,10 @@ pub struct Database {
     committed_pg_next_oid: AtomicU32,
     /// Lock-free mirror of `header.schema_cookie` updated under `header` lock.
     schema_cookie: AtomicU32,
+    /// Optional observer invoked under `Clock::publish` right after `schema_cookie` updates so
+    /// `Storage::read_hot.schema_cookie_packed` stays atomic with `db.schema_cookie()` even while
+    /// `SchemaHeaderWriteGuard` holds an odd generation.
+    schema_cookie_observer: OnceLock<(Weak<super::switch::Storage>, u64)>,
     /// Persisted [`HeaderAuthority`] state (`Absent`, `V1Partial`, or `V2Complete`).
     header_authority: AtomicU8,
     /// Commit timestamp of the latest explicit `Op::Header` updating non-OID fields
@@ -3764,6 +3768,7 @@ impl Database {
             header: HeaderHistory::new(recovered_header),
             committed_pg_next_oid: AtomicU32::new(recovered_header.pg_next_oid),
             schema_cookie: AtomicU32::new(recovered_header.schema_cookie),
+            schema_cookie_observer: OnceLock::new(),
             header_authority: AtomicU8::new(header_authority as u8),
             header_content_ts: AtomicU64::new(0),
             header_field_ts: [const { AtomicU64::new(0) }; HeaderDelta::FIELD_COUNT],
@@ -4140,6 +4145,7 @@ impl Database {
             header: HeaderHistory::new(initial_header),
             committed_pg_next_oid: AtomicU32::new(initial_header.pg_next_oid),
             schema_cookie: AtomicU32::new(initial_header.schema_cookie),
+            schema_cookie_observer: OnceLock::new(),
             header_authority: AtomicU8::new(HeaderAuthority::V2Complete as u8),
             header_content_ts: AtomicU64::new(0),
             header_field_ts: [const { AtomicU64::new(0) }; HeaderDelta::FIELD_COUNT],
@@ -4353,6 +4359,16 @@ impl Database {
     #[must_use]
     pub fn schema_cookie(&self) -> u32 {
         self.schema_cookie.load(Ordering::SeqCst)
+    }
+
+    /// Attaches the owning [`super::switch::Storage`] generation so committed schema cookie
+    /// updates publish directly into `Storage`'s packed lock-free cache under `Clock::publish`.
+    pub(super) fn attach_schema_cookie_observer(
+        &self,
+        storage: Weak<super::switch::Storage>,
+        gen_id: u64,
+    ) {
+        let _ = self.schema_cookie_observer.set((storage, gen_id));
     }
 
     /// Current persisted [`HeaderAuthority`] state (`Absent`, `V1Partial`, or `V2Complete`).
@@ -6222,6 +6238,14 @@ impl Database {
                             .store(effective.pg_next_oid, Ordering::Release);
                         self.schema_cookie
                             .store(effective.schema_cookie, Ordering::SeqCst);
+                        if let Some((storage_weak, gen_id)) = self.schema_cookie_observer.get() {
+                            if let Some(storage) = storage_weak.upgrade() {
+                                storage.publish_committed_schema_cookie(
+                                    *gen_id,
+                                    effective.schema_cookie,
+                                );
+                            }
+                        }
                         self.header_authority
                             .store(HeaderAuthority::V2Complete as u8, Ordering::Release);
                         if updated_content_mask != 0 {

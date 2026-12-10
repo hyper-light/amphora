@@ -39,7 +39,7 @@ use super::version::{
 };
 use crate::error::LimboError;
 use crate::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use crate::sync::{Arc, Mutex, OnceLock, RwLock};
+use crate::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use crate::translate::collate::CollationSeq;
 use crate::translate::direct::{
     coerce_and_validate_column, eval_direct_value, not_null_error, unique_pk_error,
@@ -544,6 +544,9 @@ struct StorageReadHot {
 pub struct Storage {
     /// Hot read-mostly atomics isolated onto their own cache line.
     read_hot: super::version::CachePadded<StorageReadHot>,
+    /// Weak self-handle attached to each published [`Generation`]'s `durable::Database` so
+    /// committed schema cookie changes publish directly into `read_hot.schema_cookie_packed`.
+    self_weak: OnceLock<Weak<Self>>,
     /// Root disk holding flat gen-0 files or `<path>-versioned/CURRENT` + `gen-<u64>/` subdirs.
     root_disk: Arc<dyn Disk>,
     lanes: usize,
@@ -678,9 +681,8 @@ impl Drop for SchemaHeaderWriteGuard<'_> {
             .schema_cookie_packed
             .load(Ordering::SeqCst);
         loop {
-            let latest_cookie = self.storage.current_gen.load().db.schema_cookie();
             let next_gen = (cur >> 32).wrapping_add(1) & 0xffff_ffff;
-            let packed = (next_gen << 32) | u64::from(latest_cookie);
+            let packed = (next_gen << 32) | (cur & 0xffff_ffff);
             match self
                 .storage
                 .read_hot
@@ -691,7 +693,6 @@ impl Drop for SchemaHeaderWriteGuard<'_> {
                 Err(actual) => cur = actual,
             }
         }
-        self.storage.sync_schema_cookie_from_db();
     }
 }
 
@@ -781,12 +782,13 @@ pub fn open_recovering_through(
         Arc::clone(&source),
         initial_rebuy,
     ));
-    Ok(Arc::new(Storage {
+    let storage = Arc::new(Storage {
         read_hot: super::version::CachePadded(StorageReadHot {
             storage_gen: AtomicU64::new(gen_id),
             schema_cookie_packed: AtomicU64::new(u64::from(initial_cookie)),
             escrow_registered_at: AtomicU64::new(0),
         }),
+        self_weak: OnceLock::new(),
         root_disk,
         lanes: effective_lanes,
         stop_threads_on_drop: true,
@@ -818,7 +820,15 @@ pub fn open_recovering_through(
         pending_escrow_flag: AtomicBool::new(false),
         pending_escrow: Mutex::new(Vec::new()),
         escrow_capacity: AtomicUsize::new(0),
-    }))
+    });
+    let weak = Arc::downgrade(&storage);
+    let _ = storage.self_weak.set(weak.clone());
+    storage
+        .current_gen
+        .load()
+        .db
+        .attach_schema_cookie_observer(weak, gen_id);
+    Ok(storage)
 }
 
 impl Storage {
@@ -908,19 +918,42 @@ impl Storage {
         }
     }
 
-    /// Lock-free committed `schema_cookie` read (single `Acquire` load when no DDL header write
-    /// is in flight; falls back to the authoritative `db.schema_cookie()` while
-    /// [`SchemaHeaderWriteGuard`] holds an odd generation so concurrent `CheckSchemaCookie`
-    /// never observes a pre-commit stale cookie after `catalog.changed_at` / `visible` advance —
-    /// `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.2`, `AC-NS.2.1`).
+    /// Publishes a committed `schema_cookie` directly into `schema_cookie_packed` under
+    /// `Clock::publish`, preserving the odd parity of any active [`SchemaHeaderWriteGuard`] so
+    /// lock-free [`Self::schema_cookie`] observes committed cookies monotonically without
+    /// regressing across guard entry/exit (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.2`,
+    /// `AC-NS.2.1`).
+    pub(super) fn publish_committed_schema_cookie(&self, gen_id: u64, cookie: u32) {
+        let mut cur = self.read_hot.schema_cookie_packed.load(Ordering::SeqCst);
+        loop {
+            if self.read_hot.storage_gen.load(Ordering::SeqCst) != gen_id {
+                return;
+            }
+            if (cur & 0xffff_ffff) == u64::from(cookie) {
+                return;
+            }
+            let next_gen = (cur >> 32).wrapping_add(2) & 0xffff_ffff;
+            let next = (next_gen << 32) | u64::from(cookie);
+            match self.read_hot.schema_cookie_packed.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Lock-free committed `schema_cookie` read (single `Acquire` load, zero mutex acquisition —
+    /// `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.2`, `AC-NS.2.1`). Updated atomically under
+    /// `Clock::publish` even while [`SchemaHeaderWriteGuard`] holds an odd generation.
     #[inline]
     #[must_use]
     pub fn schema_cookie(&self) -> u32 {
-        let packed = self.read_hot.schema_cookie_packed.load(Ordering::Acquire);
-        if ((packed >> 32) & 1) != 0 {
-            return self.current_gen.load().db.schema_cookie();
-        }
-        u32::try_from(packed & 0xffff_ffff).unwrap_or(0)
+        u32::try_from(self.read_hot.schema_cookie_packed.load(Ordering::Acquire) & 0xffff_ffff)
+            .unwrap_or(0)
     }
 
     /// True iff no schema header write is in flight and the verified committed schema cookie
@@ -1627,6 +1660,7 @@ impl Storage {
                 schema_cookie_packed: AtomicU64::new(u64::from(initial_cookie)),
                 escrow_registered_at: AtomicU64::new(0),
             }),
+            self_weak: OnceLock::new(),
             root_disk: staged_disk,
             lanes,
             stop_threads_on_drop: false,
@@ -1841,6 +1875,11 @@ impl Storage {
             return Err(err);
         }
         new_gen.db.enable_background_checkpoint();
+        if let Some(weak) = self.self_weak.get() {
+            new_gen
+                .db
+                .attach_schema_cookie_observer(weak.clone(), next_gen_id);
+        }
         let old_gen = {
             let clock_guard = self.commit_sec_clock.lock();
             if let Some(clock) = clock_guard.as_ref() {
@@ -1856,7 +1895,7 @@ impl Storage {
         };
         self.read_hot
             .storage_gen
-            .store(next_gen_id, Ordering::Release);
+            .store(next_gen_id, Ordering::SeqCst);
         self.skipping_epoch.on_generation_swap(next_gen_id);
         self.invalidate_schema_cookie();
         self.read_hot

@@ -4638,7 +4638,7 @@ fn postgres_dialect_mixed_vdbe_direct_and_fresh_copy_auto_rowids_never_collide()
     );
     for key in [1i64, 1001, 2001, 2150, 2300] {
         let got = conn
-            .prepare(&format!("SELECT a, b FROM led WHERE a = {key}"))
+            .prepare(format!("SELECT a, b FROM led WHERE a = {key}"))
             .unwrap()
             .run_collect_rows()
             .unwrap();
