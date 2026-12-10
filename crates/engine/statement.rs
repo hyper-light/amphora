@@ -1840,6 +1840,18 @@ impl Statement {
                     }
                     DeltaClassification::Fallback => return Ok(None),
                     DeltaClassification::Error(err) => {
+                        *self.state.n_change.get_mut() = 0;
+                        *self.state.n_total_change.get_mut() = 0;
+                        if matches!(
+                            err,
+                            LimboError::Constraint(_)
+                                | LimboError::ForeignKeyConstraint(_)
+                                | LimboError::Raise(..)
+                        ) || (matches!(err, LimboError::Postgres { .. })
+                            && self.program.change_cnt_on)
+                        {
+                            conn.set_changes(0);
+                        }
                         self.state.execution_state = ProgramExecutionState::Failed;
                         self.busy = false;
                         return Err(err);
@@ -2014,6 +2026,8 @@ impl Statement {
         &mut self,
         began_pager_read: bool,
     ) -> Result<Option<StepResult>> {
+        *self.state.n_change.get_mut() = 0;
+        *self.state.n_total_change.get_mut() = 0;
         if began_pager_read {
             self.pager.end_read_tx();
         }
@@ -2032,6 +2046,8 @@ impl Statement {
         began_pager_read: bool,
     ) -> Result<Option<StepResult>> {
         let conn = &self.program.connection;
+        *self.state.n_change.get_mut() = 0;
+        *self.state.n_total_change.get_mut() = 0;
         match err {
             LimboError::WriteWriteConflict
             | LimboError::SchemaConflict
@@ -2046,6 +2062,30 @@ impl Statement {
                     conn.set_tx_state(TransactionState::Read);
                 }
                 conn.set_changes(0);
+            }
+            LimboError::Constraint(_)
+            | LimboError::ForeignKeyConstraint(_)
+            | LimboError::Raise(..) => {
+                if !in_txn {
+                    if began_pager_read {
+                        self.pager.end_read_tx();
+                    }
+                } else if began_pager_read {
+                    conn.set_tx_state(TransactionState::Read);
+                }
+                conn.set_changes(0);
+            }
+            LimboError::Postgres { .. } => {
+                if !in_txn {
+                    if began_pager_read {
+                        self.pager.end_read_tx();
+                    }
+                } else if began_pager_read {
+                    conn.set_tx_state(TransactionState::Read);
+                }
+                if self.program.change_cnt_on {
+                    conn.set_changes(0);
+                }
             }
             _ => {
                 if !in_txn {
@@ -2589,7 +2629,14 @@ impl Statement {
 
         // The interpreter chain carries a boxed error to keep per-row returns
         // register-sized; unbox once at the public boundary.
-        res.map_err(|err| *err)
+        res.map_err(|err| {
+            let err = *err;
+            if let Some(switch) = self.program.connection.main_versioned() {
+                switch.map_dropped_tree_error(err)
+            } else {
+                err
+            }
+        })
     }
 
     #[inline]
@@ -3470,6 +3517,8 @@ impl Statement {
             self.fast_rowid_state = FastRowidState::Inactive;
             self.state.result_row = None;
             self.state.execution_state = ProgramExecutionState::Init;
+            *self.state.n_change.get_mut() = 0;
+            *self.state.n_total_change.get_mut() = 0;
             self.busy = false;
             self.query_timeout_override = None;
             self.has_returned_row = false;
