@@ -11,12 +11,20 @@
 //! readiness registrations are `kevent`'s, and the tick on Apple silicon is a few microseconds, so
 //! the timer takes none. rustix's timer filter sets no `NOTE_CRITICAL`, so this call is libc's.
 //!
-//! On macOS a readiness arm makes no system call of its own: its `EV_ADD | EV_ONESHOT` changes ride in
-//! the next wait's `kevent` call, which the loop makes anyway, beside the timer's change. A socket this
-//! crate opened ([`crate::interests::SOCKET_TAG`]) is armed without asking the OS what it is; any other
-//! descriptor is asked once an arm (`fstat`), so a named FIFO keeps its select path. One-shot changes
-//! name their descriptor afresh each arm, so a descriptor closed and its number reused is never mistaken
-//! for the one registered before it.
+//! On macOS a readiness arm makes no system call of its own: what it changes rides in the next wait's
+//! `kevent` call, which the loop makes anyway, beside the timer's change.
+//!
+//! - A socket this crate opened is registered for reads once, `EV_ADD | EV_CLEAR`, by its first read wait,
+//!   and the edges are kept in user space ([`crate::epoll_state::EdgeTable`], as the epoll driver keeps
+//!   `EPOLLET`'s): every read wait after it changes nothing in the kernel. A one-shot registration
+//!   allocated and dropped a knote a wait, half of what a one-query exchange cost a server of 16 shards
+//!   in CPU (9.8 to 10.9 µs against 4.6 to 5.5 µs, M5 Max, measured 2026-12-10).
+//! - Its write waits stay one-shot (`EV_ADD | EV_ONESHOT`): XNU signals a socket's write filter each time
+//!   the peer reads (`sowwakeup`), so a registration that stayed would wake the shard for every answer
+//!   read, where a write waits only once its send buffer fills.
+//! - Any other descriptor is one-shot in both directions and asked its kind once an arm (`fstat`), so a
+//!   named FIFO keeps its select path. One-shot changes name their descriptor afresh each arm, so a
+//!   descriptor closed and its number reused is never mistaken for the one registered before it.
 //!
 //! The queue is created and its kick event registered by [`prepare`] on whatever thread builds
 //! the shard's seed (the registry owns the descriptor and pins each foreign borrow);
@@ -37,6 +45,8 @@ use rustix::event::kqueue::{
 };
 
 use crate::driver::{Completion, Driver, DriverKind, Kick, nanos_since, refused};
+#[cfg(target_os = "macos")]
+use crate::epoll_state::{ArmAction, EdgeTable};
 use crate::error::RtError;
 use crate::interests::{HandleNews, Readiness};
 
@@ -69,6 +79,9 @@ pub struct KqueueDriver {
     /// A timed wait's timer (macOS).
     #[cfg(target_os = "macos")]
     timer: Timer,
+    /// The sockets registered once for reads, and the edges they reported (macOS).
+    #[cfg(target_os = "macos")]
+    edges: EdgeTable,
     /// Darwin's named FIFOs do not report empty-writer EOF through kqueue or poll.
     /// They share this reactor's wait through unlimited select, including its kqueue FD.
     #[cfg(target_os = "macos")]
@@ -125,11 +138,39 @@ enum Path {
     Queue { ident: usize },
 }
 
-/// A timed wait's one-shot timer: whether one a wait armed has not yet fired.
+/// A timed wait's one-shot timer: whether one a wait armed has not yet fired, and when it does.
 #[cfg(target_os = "macos")]
 #[derive(Debug, Default)]
 struct Timer {
     armed: bool,
+    /// When the armed timer fires, on the driver's clock.
+    due_ns: u64,
+    /// The most a timed wait may end late ([`Driver::set_timer_slack_ns`]).
+    slack_ns: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl Timer {
+    /// Whether the armed timer already ends a wait due at `due_ns`, within the slack a wait may end late:
+    /// a deadline carried from wait to wait is read against the clock again by each, so it moves by the
+    /// time between two readings.
+    fn ends_at(&self, due_ns: u64) -> bool {
+        self.armed && self.due_ns.abs_diff(due_ns) <= self.slack_ns
+    }
+}
+
+/// Whether `tag` names a socket this crate opened by its number and a generation of its own: one tag, one
+/// socket, so its registration can outlive a wait.
+#[cfg(target_os = "macos")]
+fn names_one_socket(raw: i32, tag: u64) -> bool {
+    crate::interests::is_socket_tag(tag) && tag != crate::interests::socket_tag_of(raw)
+}
+
+/// Whether `change` is a one-shot arm's, which the next arm of its descriptor takes back; a socket's one
+/// registration, and its deletion, are not.
+#[cfg(target_os = "macos")]
+fn is_one_shot(change: &libc::kevent) -> bool {
+    change.flags & libc::EV_ONESHOT != 0
 }
 
 /// The change that arms (`EV_ADD | EV_ONESHOT`, replacing one armed) or removes (`EV_DELETE`) the
@@ -202,6 +243,8 @@ impl KqueueDriver {
             #[cfg(target_os = "macos")]
             timer: Timer::default(),
             #[cfg(target_os = "macos")]
+            edges: EdgeTable::new(),
+            #[cfg(target_os = "macos")]
             fifos: Vec::new(),
             #[cfg(target_os = "macos")]
             handle_bound: EVENTS_PER_WAIT,
@@ -272,7 +315,7 @@ impl KqueueDriver {
         let same = self
             .changes
             .iter()
-            .filter(|change| change.ident == ident)
+            .filter(|change| change.ident == ident && is_one_shot(change))
             .count();
         let other = self.changes.len().saturating_sub(same);
         if other.saturating_add(needed) > room {
@@ -281,8 +324,8 @@ impl KqueueDriver {
         Ok(Path::Queue { ident })
     }
 
-    /// Makes early the queued changes of every descriptor but `ident`, whose `same` changes the arm of
-    /// `ident` takes back: they leave the queue unmade, and come back to it when the call fails.
+    /// Makes early the queued changes but `ident`'s `same` one-shot ones, which the arm of `ident` takes
+    /// back: they leave the queue unmade, and come back to it when the call fails.
     #[cfg(target_os = "macos")]
     fn flush_others(&mut self, ident: usize, same: usize) -> Result<(), RtError> {
         // An arm queues one change a direction and takes back those before it (`disarm`).
@@ -295,7 +338,7 @@ impl KqueueDriver {
         }
         let mut slots = saved.iter_mut();
         self.changes.retain(|change| {
-            if change.ident != ident {
+            if change.ident != ident || !is_one_shot(change) {
                 return true;
             }
             if let Some(slot) = slots.next() {
@@ -332,11 +375,102 @@ impl KqueueDriver {
         }
     }
 
+    /// Queues `flags` on `ident`'s read filter, registered under `data`, for the next wait's call; the
+    /// changes queued before it are made early when the call has no room for one more.
+    #[cfg(target_os = "macos")]
+    fn queue_read_filter(&mut self, ident: usize, flags: u16, data: u64) -> Result<(), RtError> {
+        let room = self.change_room();
+        if room == 0 {
+            return Err(RtError::Capacity {
+                what: "kevent changes",
+                bound: room,
+            });
+        }
+        if self.changes.len() >= room {
+            self.flush_changes()?;
+        }
+        self.changes.push(libc::kevent {
+            ident,
+            filter: libc::EVFILT_READ,
+            flags,
+            fflags: 0,
+            data: 0,
+            udata: core::ptr::without_provenance_mut(usize::try_from(data).unwrap_or(usize::MAX)),
+        });
+        Ok(())
+    }
+
+    /// Waits for the next read edge of the socket `tag` names: on the registration its first wait made, or
+    /// on one queued now for a socket the table does not know, or whose number an earlier socket held.
+    #[cfg(target_os = "macos")]
+    fn arm_read_edge(&mut self, raw: i32, tag: u64) -> Result<(), RtError> {
+        let ident =
+            usize::try_from(raw).map_err(|_| refused("kevent(EV_ADD)", rustix::io::Errno::BADF))?;
+        let data = match self.edges.arm(raw, Readiness::READ, tag)? {
+            ArmAction::None => return Ok(()),
+            ArmAction::Add { data } | ArmAction::Replace { data } => data,
+        };
+        self.forget_queued_registration(ident);
+        self.queue_read_filter(ident, libc::EV_ADD | libc::EV_CLEAR, data)
+            .inspect_err(|_| self.edges.rollback_add(raw, data))
+    }
+
+    /// Takes back a registration of `ident` queued and not yet made; whether there was one.
+    #[cfg(target_os = "macos")]
+    fn forget_queued_registration(&mut self, ident: usize) -> bool {
+        let queued = self.changes.len();
+        self.changes
+            .retain(|change| change.ident != ident || change.flags & libc::EV_CLEAR == 0);
+        self.changes.len() != queued
+    }
+
+    /// Takes back what earlier one-shot arms left under `raw`: its FIFO record, the changes queued for it
+    /// and the refusal held for it.
+    #[cfg(target_os = "macos")]
+    fn take_back(&mut self, raw: i32) {
+        if let Ok(index) = self.fifos.binary_search_by_key(&raw, |f| f.raw) {
+            self.fifos.remove(index);
+        }
+        if let Ok(ident) = usize::try_from(raw) {
+            self.changes
+                .retain(|change| change.ident != ident || !is_one_shot(change));
+        }
+        self.held.retain(|held| held.raw != raw);
+    }
+
+    /// Arms `raw` one-shot in the directions `want` names (not none), under `tag`.
+    #[cfg(target_os = "macos")]
+    fn arm_one_shot(&mut self, raw: i32, want: Readiness, tag: u64) -> Result<(), RtError> {
+        let path = self.path(raw, want, tag)?;
+        // This arm names every direction waited on `raw`, and the next wait reports its registration's
+        // outcome: what an earlier arm left under the number (a FIFO record, queued changes, a held
+        // refusal) is stale, so a descriptor closed and its number reused takes none of it.
+        self.take_back(raw);
+        match path {
+            Path::Fifo => {
+                let index = self.fifos.partition_point(|fifo| fifo.raw < raw);
+                self.fifos.insert(
+                    index,
+                    Fifo {
+                        raw,
+                        want,
+                        tag,
+                        fired: Readiness::NONE,
+                    },
+                );
+            }
+            // One filter per direction, each its own registration (ident and filter), so arming one never
+            // touches the other; a filter armed earlier and no longer wanted fires once, to no waiter.
+            Path::Queue { ident } => self.queue_changes(ident, want, tag),
+        }
+        Ok(())
+    }
+
     /// Makes the queued changes now, each asking for its receipt (`EV_RECEIPT`) into a buffer with room for
     /// no more, so the call drains nothing the next wait is owed, neither a kick nor any readiness
     /// (kevent(2): `EV_RECEIPT` "is useful for making bulk changes to a kqueue without draining any pending
     /// events"). A change the OS refused is held, its descriptor's refusal, for the next wait. A call that
-    /// fails leaves every change queued: each is an `EV_ADD` safe to make twice.
+    /// fails leaves every change queued: each is safe to make twice, in the order queued.
     #[cfg(target_os = "macos")]
     fn flush_changes(&mut self) -> Result<(), RtError> {
         use std::os::fd::AsRawFd;
@@ -407,13 +541,9 @@ impl KqueueDriver {
             // Each change names a descriptor taken from an `i32` (`path`).
             let held = i32::try_from(receipt.ident)
                 .map_err(|_| refused("kevent(EV_RECEIPT)", rustix::io::Errno::INVAL))
-                .and_then(|raw| {
-                    hold(
-                        &mut self.held,
-                        self.handle_bound,
-                        raw,
-                        refusal(receipt, code),
-                    )
+                .and_then(|raw| match refused_change(&mut self.edges, receipt, code) {
+                    Some(refusal) => hold(&mut self.held, self.handle_bound, raw, refusal),
+                    None => Ok(()),
                 });
             if let Err(error) = held {
                 kept = Err(error);
@@ -474,9 +604,9 @@ impl KqueueDriver {
     }
 
     /// Waits for events into `out`, for at most `timeout_ns` (none: until one), the timeout a
-    /// one-shot timer in the same call: a timed wait arms it (replacing one an earlier wait left)
-    /// and waits untimed, a zero timeout needs none, and an untimed wait removes the one an earlier
-    /// wait left, which would end it.
+    /// one-shot timer in the same call: a timed wait arms it (replacing one an earlier wait left, or
+    /// keeping it where it fires at this wait's deadline) and waits untimed, a zero timeout needs none,
+    /// and an untimed wait removes the one an earlier wait left, which would end it.
     #[cfg(target_os = "macos")]
     fn collect_kqueue(
         &mut self,
@@ -486,11 +616,16 @@ impl KqueueDriver {
         from: usize,
     ) -> Result<bool, RtError> {
         use std::os::fd::AsRawFd;
-        let timer = match timeout_ns {
-            Some(0) => None,
-            Some(ns) => Some(timer_change(libc::EV_ADD | libc::EV_ONESHOT, ns)),
-            None if self.timer.armed => Some(timer_change(libc::EV_DELETE, 0)),
-            None => None,
+        let due_ns = match timeout_ns {
+            None | Some(0) => None,
+            Some(ns) => Some(self.now_ns().saturating_add(ns)),
+        };
+        let timer = match (timeout_ns, due_ns) {
+            (Some(ns), Some(due)) if !self.timer.ends_at(due) => {
+                Some(timer_change(libc::EV_ADD | libc::EV_ONESHOT, ns))
+            }
+            (None, _) if self.timer.armed => Some(timer_change(libc::EV_DELETE, 0)),
+            _ => None,
         };
         // Room for it: the readiness changes stop one short of the buffer (`change_room`).
         self.changes.extend(timer);
@@ -525,8 +660,8 @@ impl KqueueDriver {
             let errno = rustix::io::Errno::from_raw_os_error(error.raw_os_error().unwrap_or(0));
             if errno != rustix::io::Errno::INTR {
                 // The call failed outright, so which changes it made is unknown: each readiness change is
-                // an `EV_ADD` safe to make twice and stays for the next wait; the timer's goes, and the
-                // timer is as it was.
+                // safe to make twice and stays for the next wait; the timer's goes, and the timer is as it
+                // was.
                 if timer.is_some() {
                     self.changes.pop();
                 }
@@ -538,10 +673,9 @@ impl KqueueDriver {
         }
         // A change is applied before the call waits, so an interrupted wait applied it too.
         self.changes.clear();
-        match timeout_ns {
-            Some(0) => {}
-            Some(_) => self.timer.armed = true,
-            None => self.timer.armed = false,
+        if timer.is_some() {
+            self.timer.armed = due_ns.is_some();
+            self.timer.due_ns = due_ns.unwrap_or(0);
         }
         let Ok(filled) = outcome else {
             return Ok(true);
@@ -574,7 +708,9 @@ impl KqueueDriver {
                 }
                 // A readiness registration the OS refused, which refuses the handle's waits in the
                 // directions it names (`Driver::arm`).
-                report(out, from, refusal(ev, code));
+                if let Some(refusal) = refused_change(&mut self.edges, ev, code) {
+                    report(out, from, refusal);
+                }
                 continue;
             }
             // Kick events carry nothing; other filters become completions keyed by udata.
@@ -583,14 +719,18 @@ impl KqueueDriver {
                 libc::EVFILT_WRITE => Readiness::WRITE,
                 _ => Readiness::READ,
             };
-            report(
-                out,
-                from,
-                Completion {
-                    user_data: u64::try_from(ev.udata.addr()).unwrap_or(0),
+            let user_data = u64::try_from(ev.udata.addr()).unwrap_or(0);
+            let done = if ev.flags & libc::EV_CLEAR != 0 {
+                self.edges.on_kernel_event(user_data, fired)
+            } else {
+                Some(Completion {
+                    user_data,
                     result: fired.bits(),
-                },
-            );
+                })
+            };
+            if let Some(done) = done {
+                report(out, from, done);
+            }
         }
         Ok(filled != 0)
     }
@@ -781,11 +921,29 @@ fn hold(
     Ok(())
 }
 
-/// The refusal an `EV_ERROR` record of a readiness registration reports, `code` the OS's: a descriptor it
-/// does not hold open (`EBADF`) refuses both directions, any other code only the filter's (a kqueue's own
-/// descriptor takes a read filter alone, so its write filter is refused while its read filter stands).
+/// What the `EV_ERROR` record of a readiness change tells the waits on its descriptor, `code` the OS's:
+/// nothing for a deletion (a socket closed before its deletion was made took its registration with it) or
+/// for a registration whose socket is gone, else the refusal, under the tag the waits are known by.
 #[cfg(target_os = "macos")]
-fn refusal(ev: &libc::kevent, code: i32) -> Completion {
+fn refused_change(edges: &mut EdgeTable, ev: &libc::kevent, code: i32) -> Option<Completion> {
+    if ev.flags & libc::EV_DELETE != 0 {
+        return None;
+    }
+    let udata = u64::try_from(ev.udata.addr()).unwrap_or(0);
+    let tag = if ev.flags & libc::EV_CLEAR != 0 {
+        edges.refuse(i32::try_from(ev.ident).ok()?, udata)?
+    } else {
+        udata
+    };
+    Some(refusal(ev, tag, code))
+}
+
+/// The refusal an `EV_ERROR` record of a readiness registration reports under `tag`, `code` the OS's: a
+/// descriptor it does not hold open (`EBADF`) refuses both directions, any other code only the filter's (a
+/// kqueue's own descriptor takes a read filter alone, so its write filter is refused while its read filter
+/// stands).
+#[cfg(target_os = "macos")]
+fn refusal(ev: &libc::kevent, tag: u64, code: i32) -> Completion {
     let directions = if code == libc::EBADF {
         Readiness::READ.union(Readiness::WRITE)
     } else if ev.filter == libc::EVFILT_WRITE {
@@ -794,7 +952,7 @@ fn refusal(ev: &libc::kevent, code: i32) -> Completion {
         Readiness::READ
     };
     Completion {
-        user_data: u64::try_from(ev.udata.addr()).unwrap_or(0),
+        user_data: tag,
         result: HandleNews {
             fired: Readiness::NONE,
             refused: Some(crate::interests::Refusal { directions, code }),
@@ -860,6 +1018,10 @@ impl Driver for KqueueDriver {
             out.extend(self.held.drain(..).map(|held| held.completion));
             timeout_ns = Some(0);
         }
+        #[cfg(target_os = "macos")]
+        if self.edges.drain_pending(out) {
+            timeout_ns = Some(0);
+        }
         self.collect(timeout_ns, out, from)
     }
 
@@ -874,29 +1036,21 @@ impl Driver for KqueueDriver {
             self.disarm(raw);
             return Ok(());
         }
-        let path = self.path(raw, want, tag)?;
-        // This arm names every direction waited on `raw`, and the next wait reports its registration's
-        // outcome: what an earlier arm left under the number (a FIFO record, queued changes, a held
-        // refusal) is stale, so a descriptor closed and its number reused takes none of it.
-        self.disarm(raw);
-        match path {
-            Path::Fifo => {
-                let index = self.fifos.partition_point(|fifo| fifo.raw < raw);
-                self.fifos.insert(
-                    index,
-                    Fifo {
-                        raw,
-                        want,
-                        tag,
-                        fired: Readiness::NONE,
-                    },
-                );
-            }
-            // One filter per direction, each its own registration (ident and filter), so arming one never
-            // touches the other; a filter armed earlier and no longer wanted fires once, to no waiter.
-            Path::Queue { ident } => self.queue_changes(ident, want, tag),
+        if !names_one_socket(raw, tag) {
+            return self.arm_one_shot(raw, want, tag);
         }
-        Ok(())
+        let writes = want.difference(Readiness::READ);
+        if writes.is_empty() {
+            self.take_back(raw);
+        } else {
+            self.arm_one_shot(raw, writes, tag)?;
+        }
+        if want.contains(Readiness::READ) {
+            self.arm_read_edge(raw, tag)
+        } else {
+            self.edges.disarm(raw);
+            Ok(())
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -931,27 +1085,52 @@ impl Driver for KqueueDriver {
         Ok(())
     }
 
-    /// No wait is left on `raw`: its FIFO record, the changes queued for it and the refusal held for it go.
+    /// No wait is left on `raw`: its FIFO record, the changes queued for it and the refusal held for it go,
+    /// and a socket's registration stays for its next wait.
     #[cfg(target_os = "macos")]
     fn disarm(&mut self, raw: i32) {
-        if let Ok(index) = self.fifos.binary_search_by_key(&raw, |f| f.raw) {
-            self.fifos.remove(index);
+        self.take_back(raw);
+        self.edges.disarm(raw);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clear_readiness(&mut self, raw: i32, direction: Readiness, tag: u64) {
+        self.edges.clear_readiness(raw, direction, tag);
+    }
+
+    /// The socket closed, or moved to another shard, where its data would go on waking this one: a
+    /// registration not yet made is taken back, one made is deleted in the next wait's call. A deletion
+    /// the queue refuses leaves a registration whose events name no entry.
+    #[cfg(target_os = "macos")]
+    fn deregister(&mut self, raw: i32, tag: u64) {
+        if !self.edges.deregister(raw, tag) {
+            return;
         }
-        if let Ok(ident) = usize::try_from(raw) {
-            self.changes.retain(|change| change.ident != ident);
+        if let Ok(ident) = usize::try_from(raw)
+            && !self.forget_queued_registration(ident)
+        {
+            let _ = self.queue_read_filter(ident, libc::EV_DELETE, 0);
         }
-        self.held.retain(|held| held.raw != raw);
+    }
+
+    /// The shard's timer tick, which bounds how late a timed wait may end: the timer itself takes none of
+    /// it (module doc), and one already armed within it of a wait's deadline is not armed again.
+    #[cfg(target_os = "macos")]
+    fn set_timer_slack_ns(&mut self, slack_ns: u64) -> Result<(), RtError> {
+        self.timer.slack_ns = slack_ns;
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
     fn reserve_handles(&mut self, handles: usize) -> Result<(), RtError> {
         self.handle_bound = handles;
+        self.edges.reserve_handles(handles);
         Ok(())
     }
 
     fn has_pending(&self) -> bool {
         #[cfg(target_os = "macos")]
-        if !self.held.is_empty() {
+        if !self.held.is_empty() || self.edges.has_pending() {
             return true;
         }
         !self.nops.is_empty()
@@ -1890,6 +2069,393 @@ mod tests {
             drop(driver);
             drop(registration);
         }
+        Ok(())
+    }
+
+    /// The tag of the socket of `generation` at `raw`, as the loop arms a socket this crate opened.
+    fn one_socket(raw: i32, generation: u32) -> u64 {
+        crate::interests::socket_tag_of_gen(raw, generation)
+    }
+
+    /// The readability of the socket `tag` names, alone.
+    fn readable(tag: u64) -> [Completion; 1] {
+        [Completion {
+            user_data: tag,
+            result: Readiness::READ.bits(),
+        }]
+    }
+
+    /// Arms `tag`'s socket to be read after a read found it empty, as the loop does.
+    fn arm_empty(driver: &mut KqueueDriver, raw: i32, tag: u64) -> Result<(), RtError> {
+        driver.clear_readiness(raw, Readiness::READ, tag);
+        driver.arm(raw, Readiness::READ, tag)
+    }
+
+    /// Do: ask of the tags a driver may be armed with, a plain word, a descriptor's, a socket's with no
+    /// generation and one's with it, whether each names one socket. Expect: what the epoll driver asks of
+    /// them, a socket's tag with a generation that is not zero: the two drivers watch the same sockets
+    /// once.
+    #[test]
+    fn a_tag_names_one_socket_where_the_epoll_driver_says_so() {
+        let raw = 7;
+        for tag in [
+            PLAIN_TAG,
+            crate::interests::tag_of(raw),
+            crate::interests::socket_tag_of(raw),
+            one_socket(raw, 1),
+            one_socket(raw, (1 << 30) - 1),
+        ] {
+            assert_eq!(
+                names_one_socket(raw, tag),
+                crate::interests::is_socket_tag(tag) && crate::interests::socket_gen_of(tag) != 0,
+                "{tag:#x}"
+            );
+        }
+    }
+
+    /// Do: round after round, find a socket empty, arm it, have its peer send, wait, and read it; every
+    /// fourth round the byte comes before the arm. Expect: each wait returns that socket's readability
+    /// alone, the first carries the registration, and no arm after it changes anything in the kernel: no
+    /// change queued, one call a wait, one registration in all.
+    #[test]
+    fn a_sockets_read_waits_after_its_first_change_nothing_in_the_kernel()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+        /// Shape: request and answer rounds on one connection.
+        const ROUNDS: u64 = 256;
+        let (mut ours, mut peer) = std::os::unix::net::UnixStream::pair()?;
+        ours.set_nonblocking(true)?;
+        let (mut driver, registration, _kick) = fixture()?;
+        let raw = ours.as_raw_fd();
+        let tag = one_socket(raw, 41);
+        let mut byte = [0u8; 1];
+        let mut out = Vec::new();
+        for round in 0..ROUNDS {
+            assert_eq!(
+                ours.read(&mut byte).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            let sent = [u8::try_from(round % 251)?];
+            if round % 4 == 0 {
+                peer.write_all(&sent)?;
+            }
+            arm_empty(&mut driver, raw, tag)?;
+            assert_eq!(
+                driver.changes.len(),
+                usize::from(round == 0),
+                "round {round}: the first arm registers, no other changes anything"
+            );
+            if round % 4 != 0 {
+                peer.write_all(&sent)?;
+            }
+            out.clear();
+            driver.wait(None, &mut out)?;
+            assert_eq!(out, readable(tag), "round {round}");
+            assert_eq!(ours.read(&mut byte)?, 1);
+            assert_eq!(byte, sent);
+        }
+        assert_eq!(
+            driver.syscalls,
+            Syscalls {
+                kevent: ROUNDS,
+                fstat: 0
+            }
+        );
+        assert_eq!(driver.edges.stats().adds, 1);
+        drop(driver);
+        drop(registration);
+        Ok(())
+    }
+
+    /// Do: have a peer send eight bytes, wait, read four and arm again without having found the socket
+    /// empty; read the rest, find it empty, and have the peer send once more before the arm; then close the
+    /// peer, with bytes of its own still unread. Expect: the unread four are told at once, the byte that
+    /// came before the arm by the next wait, and the close by the one after, whose read ends the stream:
+    /// no edge is lost to a partial read, to a send that raced the arm, or to a close.
+    #[test]
+    fn no_edge_is_lost_to_a_partial_read_a_racing_send_or_a_close()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+        let (mut ours, mut peer) = std::os::unix::net::UnixStream::pair()?;
+        ours.set_nonblocking(true)?;
+        let (mut driver, registration, _kick) = fixture()?;
+        let raw = ours.as_raw_fd();
+        let tag = one_socket(raw, 5);
+        let mut four = [0u8; 4];
+        let mut out = Vec::new();
+
+        arm_empty(&mut driver, raw, tag)?;
+        peer.write_all(b"abcdefgh")?;
+        driver.wait(Some(LONG_NS), &mut out)?;
+        assert_eq!(out, readable(tag));
+        ours.read_exact(&mut four)?;
+        assert_eq!(&four, b"abcd");
+
+        driver.arm(raw, Readiness::READ, tag)?;
+        assert!(driver.has_pending(), "the unread bytes are known already");
+        out.clear();
+        driver.wait(None, &mut out)?;
+        assert_eq!(out, readable(tag), "the partial read's rest");
+        ours.read_exact(&mut four)?;
+        assert_eq!(&four, b"efgh");
+
+        assert!(ours.read(&mut four).is_err(), "found empty");
+        peer.write_all(b"i")?;
+        arm_empty(&mut driver, raw, tag)?;
+        out.clear();
+        driver.wait(Some(LONG_NS), &mut out)?;
+        assert_eq!(out, readable(tag), "the send that raced the arm");
+        assert_eq!(ours.read(&mut four)?, 1);
+
+        assert!(ours.read(&mut four).is_err(), "found empty again");
+        arm_empty(&mut driver, raw, tag)?;
+        peer.write_all(b"z")?;
+        drop(peer);
+        out.clear();
+        driver.wait(Some(LONG_NS), &mut out)?;
+        assert_eq!(out, readable(tag), "the last byte and the close");
+        assert_eq!(ours.read(&mut four)?, 1);
+        assert_eq!(ours.read(&mut four)?, 0, "the stream ended");
+        drop(driver);
+        drop(registration);
+        Ok(())
+    }
+
+    /// Do: wait on a socket, then close it and open another at its number with the old one's readability
+    /// still unread on the queue; once telling the driver the first closed, once not (its owner dropped it
+    /// on another shard and the word has not come). Then wait on the new one, empty, and have its peer send.
+    /// Expect: the empty socket reports nothing, its data is reported under its own tag, and a late word of
+    /// the first one's close takes nothing from it.
+    #[test]
+    fn a_number_reused_by_another_socket_takes_no_edge_of_the_first()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write as _;
+        for (slot, told) in [(7, true), (8, false)] {
+            let (mut driver, registration, _kick) = fixture()?;
+            let number = spare_number(slot)?;
+            let (first, second) = (one_socket(number, 100), one_socket(number, 101));
+            let (socket, mut peer) = pair_at(number)?;
+            arm_empty(&mut driver, number, first)?;
+            let mut out = Vec::new();
+            driver.wait(Some(0), &mut out)?;
+            assert!(out.is_empty(), "registered, with nothing to read");
+            peer.write_all(b"x")?;
+            drop(socket);
+            if told {
+                driver.deregister(number, first);
+            }
+            let (socket, mut peer) = pair_at(number)?;
+            arm_empty(&mut driver, number, second)?;
+            for _ in 0..2 {
+                driver.wait(Some(0), &mut out)?;
+            }
+            assert!(
+                out.is_empty(),
+                "told: {told}: the first one's edge: {out:?}"
+            );
+            driver.deregister(number, first);
+            peer.write_all(b"y")?;
+            driver.wait(Some(LONG_NS), &mut out)?;
+            assert_eq!(out, readable(second), "told: {told}");
+            drop(socket);
+            drop(driver);
+            drop(registration);
+        }
+        Ok(())
+    }
+
+    /// Do: register a socket, then tell the driver it left for another shard, still open, and have its peer
+    /// send; and tell it the same of one whose registration has not been made yet. Expect: the queue holds
+    /// nothing ready after the next wait: neither socket's data wakes the shard it left.
+    #[test]
+    fn a_socket_that_left_the_shard_wakes_it_no_more() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+        let (mut driver, registration, _kick) = fixture()?;
+        for made in [true, false] {
+            let (ours, mut peer) = std::os::unix::net::UnixStream::pair()?;
+            let raw = ours.as_raw_fd();
+            let tag = one_socket(raw, 9);
+            arm_empty(&mut driver, raw, tag)?;
+            let mut out = Vec::new();
+            if made {
+                driver.wait(Some(0), &mut out)?;
+            }
+            driver.deregister(raw, tag);
+            assert_eq!(
+                driver.changes.len(),
+                usize::from(made),
+                "a registration made is deleted, one not made is taken back"
+            );
+            driver.wait(Some(0), &mut out)?;
+            assert!(out.is_empty(), "{out:?}");
+            peer.write_all(b"x")?;
+            let ready = ready_on_queue(&driver)?;
+            assert!(ready.is_empty(), "made: {made}: {ready:?}");
+        }
+        drop(driver);
+        drop(registration);
+        Ok(())
+    }
+
+    /// Do: arm a socket's number that no process holds open, in the next wait's own call and, behind a
+    /// wait's room of others, in an early one; then a live socket's. Expect: each refusal comes back under
+    /// the tag its waits are known by and gives its entry up, and the live socket still wakes.
+    #[test]
+    fn a_registration_refused_is_told_under_its_sockets_tag_and_keeps_no_entry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+        let (mut driver, registration, _kick) = fixture()?;
+        // Past the per-process descriptor limit (`kern.maxfilesperproc`), so never open here.
+        let closed = i32::MAX - 1;
+        let tag = one_socket(closed, 3);
+        let decoys = decoys(&driver)?;
+        for early in [false, true] {
+            driver.reserve_handles(decoys.len() + 1)?;
+            driver.arm(closed, Readiness::READ, tag)?;
+            if early {
+                arm_decoys(&mut driver, &decoys)?;
+                assert_eq!(driver.held.len(), 1, "the early call's refusal held");
+            }
+            let mut out = Vec::new();
+            driver.wait(Some(0), &mut out)?;
+            assert_eq!(
+                out,
+                [Completion {
+                    user_data: tag,
+                    result: REFUSED_BADF,
+                }],
+                "early: {early}"
+            );
+            assert!(!driver.edges.deregister(closed, tag), "no entry is left");
+        }
+        let (ours, mut peer) = std::os::unix::net::UnixStream::pair()?;
+        let live = one_socket(ours.as_raw_fd(), 4);
+        arm_empty(&mut driver, ours.as_raw_fd(), live)?;
+        peer.write_all(b"x")?;
+        let mut out = Vec::new();
+        driver.wait(Some(LONG_NS), &mut out)?;
+        assert_eq!(out, readable(live));
+        drop(driver);
+        drop(registration);
+        Ok(())
+    }
+
+    /// Do: register more sockets than one wait's call may carry, each with a byte to read, then have every
+    /// peer send again. Expect: every socket's readability arrives once for each send, the registrations
+    /// made early among them.
+    #[test]
+    fn registrations_past_one_waits_room_lose_no_edge() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+        let (mut driver, registration, _kick) = fixture()?;
+        let mut pairs = (0..=2 * driver.change_room())
+            .map(|_| std::os::unix::net::UnixStream::pair())
+            .collect::<Result<Vec<_>, _>>()?;
+        driver.reserve_handles(pairs.len())?;
+        for send in 0..3 {
+            let mut expected = Vec::new();
+            for (ours, peer) in &mut pairs {
+                let tag = one_socket(ours.as_raw_fd(), 1);
+                arm_empty(&mut driver, ours.as_raw_fd(), tag)?;
+                peer.write_all(b"x")?;
+                expected.push(tag);
+            }
+            let mut told: Vec<u64> = Vec::new();
+            while told.len() < expected.len() {
+                let mut out = Vec::new();
+                driver.wait(Some(LONG_NS), &mut out)?;
+                assert!(!out.is_empty(), "send {send}: {} told", told.len());
+                told.extend(out.iter().map(|done| done.user_data));
+            }
+            told.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(told, expected, "send {send}");
+            for (ours, _) in &mut pairs {
+                assert_eq!(ours.read(&mut [0u8; 8])?, 1);
+            }
+        }
+        drop(driver);
+        drop(registration);
+        Ok(())
+    }
+
+    /// Do: wait on one socket in both directions, writable and with nothing to read, then have its peer read
+    /// what it sent while only its reads are waited on. Expect: writability is told once, the reader's wait
+    /// stays, and the peer's reading wakes nothing: a socket's write filter never outlives its wait.
+    #[test]
+    fn a_peer_that_reads_wakes_no_one_once_the_write_wait_ended()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+        let (mut ours, mut peer) = std::os::unix::net::UnixStream::pair()?;
+        let (mut driver, registration, _kick) = fixture()?;
+        let raw = ours.as_raw_fd();
+        let tag = one_socket(raw, 8);
+        driver.arm(raw, Readiness::READ.union(Readiness::WRITE), tag)?;
+        let mut out = Vec::new();
+        driver.wait(Some(LONG_NS), &mut out)?;
+        assert_eq!(
+            out,
+            [Completion {
+                user_data: tag,
+                result: Readiness::WRITE.bits()
+            }]
+        );
+        // The loop arms again what is left waited on, under the tag that fired.
+        driver.arm(raw, Readiness::READ, tag)?;
+        ours.write_all(b"answer")?;
+        assert_eq!(peer.read(&mut [0u8; 16])?, 6);
+        let ready = ready_on_queue(&driver)?;
+        assert!(
+            ready.is_empty(),
+            "the peer's read woke the shard: {ready:?}"
+        );
+        peer.write_all(b"x")?;
+        out.clear();
+        driver.wait(Some(LONG_NS), &mut out)?;
+        assert_eq!(out, readable(tag), "the reader's wait stood");
+        drop(driver);
+        drop(registration);
+        Ok(())
+    }
+
+    /// Do: give the driver a slack, and make timed waits a kick ends: two whose deadlines are within it, one
+    /// due past it, and one the timer ends. Expect: the second leaves the first one's timer armed as it was,
+    /// the third arms its own, and the last is not ended before its own deadline less the slack: a deadline
+    /// carried from wait to wait costs one change.
+    #[test]
+    fn a_timer_armed_for_the_same_deadline_is_not_armed_again()
+    -> Result<(), Box<dyn std::error::Error>> {
+        /// Shape: far more than the time between two readings of the clock on a loaded host.
+        const SLACK_NS: u64 = 1_000_000_000;
+        let (mut driver, registration, kick) = fixture()?;
+        driver.set_timer_slack_ns(SLACK_NS)?;
+        let deadline = driver.now_ns() + 20 * SLACK_NS;
+        let mut out = Vec::new();
+        let mut waited = |driver: &mut KqueueDriver, deadline: u64| {
+            kick.kick();
+            let timeout = deadline.saturating_sub(driver.now_ns());
+            driver
+                .wait(Some(timeout), &mut out)
+                .map(|()| driver.timer.due_ns)
+        };
+        let first = waited(&mut driver, deadline)?;
+        assert!(driver.timer.armed && first.abs_diff(deadline) < SLACK_NS);
+        assert_eq!(waited(&mut driver, deadline)?, first, "kept as armed");
+        let later = waited(&mut driver, deadline + 2 * SLACK_NS)?;
+        assert!(later > first + SLACK_NS, "another deadline arms its own");
+        let before = driver.now_ns();
+        driver.timer.slack_ns = 0;
+        driver.wait(Some(WAIT_NS), &mut out)?;
+        assert!(!driver.timer.armed, "the timer ended the wait");
+        assert!(driver.now_ns() >= before + WAIT_NS);
+        assert!(out.is_empty());
+        drop(driver);
+        drop(registration);
         Ok(())
     }
 

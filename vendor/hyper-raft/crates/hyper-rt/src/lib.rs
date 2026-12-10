@@ -97,7 +97,7 @@ pub mod wakes;
 mod afd;
 #[cfg(target_os = "linux")]
 pub mod epoll;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod epoll_state;
 #[cfg(target_os = "windows")]
 pub mod iocp;

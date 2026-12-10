@@ -1,11 +1,12 @@
-//! Generation-tagged persistent `EPOLLET` state machine for [`crate::epoll::EpollDriver`].
+//! Generation-tagged state machine of the sockets registered once with an edge-triggered queue: Linux's
+//! `EpollDriver` (`EPOLLET`) and macOS's `KqueueDriver` (`EV_CLEAR`).
 //!
-//! Separated from kernel syscalls so every transition — persistent first-arm `ADD`, zero-`MOD`
-//! re-arm, `EAGAIN` readiness clearing, cached-edge immediate delivery, wait cancellation (`disarm`),
-//! close deregistration (`deregister`), and fd-reuse generation replacement — is verified on every
-//! host OS alongside the native Linux epoll tests.
+//! Separated from kernel syscalls so every transition — persistent first-arm `ADD`, re-arm with no
+//! kernel change, `EAGAIN` readiness clearing, cached-edge immediate delivery, wait cancellation
+//! (`disarm`), close deregistration (`deregister`), and fd-reuse generation replacement — is verified on
+//! every host OS alongside the native drivers' tests.
 //!
-//! Packed `epoll_event.data` encoding:
+//! Packed encoding of the registration's user word (`epoll_event.data`, `kevent.udata`):
 //! - bit 63: `0` (disjoint from [`crate::interests::HANDLE_TAG`], `KICK_TAG`, and `TIMER_TAG`, all of
 //!   which set bit 63).
 //! - bits 32..63: 31-bit non-zero `entry_gen` (`1..=ENTRY_GEN_MASK`), incremented on every slot reuse,
@@ -14,7 +15,7 @@
 
 use crate::driver::Completion;
 use crate::error::RtError;
-use crate::interests::{Readiness, socket_gen_of};
+use crate::interests::Readiness;
 use crate::mem::MemError;
 
 /// Format: mask of the 31-bit non-zero entry generation carried in bits 32..63 of `epoll_event.data`.
@@ -62,8 +63,8 @@ pub(crate) struct EdgeStats {
 #[derive(Clone, Copy, Debug)]
 struct EdgeEntry {
     raw: i32,
-    socket_gen: u32,
     entry_gen: u32,
+    /// The socket's tag, its number and its generation together, so one tag names one socket.
     tag: u64,
     wanted: Readiness,
     ready: Readiness,
@@ -74,7 +75,6 @@ impl EdgeEntry {
     const fn empty() -> Self {
         Self {
             raw: -1,
-            socket_gen: 0,
             entry_gen: 0,
             tag: 0,
             wanted: Readiness::NONE,
@@ -115,7 +115,7 @@ fn oom(len: usize) -> RtError {
     RtError::Mem(MemError::RegionRefused { len, code: None })
 }
 
-/// Bounded, lazily grown table of persistent `EPOLLET` socket registrations.
+/// Bounded, lazily grown table of persistent edge-triggered socket registrations.
 #[derive(Debug)]
 pub(crate) struct EdgeTable {
     entries: Vec<EdgeEntry>,
@@ -172,31 +172,29 @@ impl EdgeTable {
 
     /// Clears cached readiness for `raw` in `direction` after the caller observed `WouldBlock`/`EAGAIN`.
     pub(crate) fn clear_readiness(&mut self, raw: i32, direction: Readiness, tag: u64) {
-        let sgen = socket_gen_of(tag);
         let Some(slot) = self.find_slot(raw) else {
             return;
         };
         let Some(entry) = self.entries.get_mut(slot) else {
             return;
         };
-        if entry.occupied && entry.socket_gen == sgen {
+        if entry.occupied && entry.tag == tag {
             entry.ready = entry.ready.difference(direction);
         }
     }
 
-    /// Arms persistent `EPOLLET` tracking for crate-owned socket `(raw, tag)` wanting `want`.
-    /// Returns the kernel `epoll_ctl` action required (if any); steady-state re-arms return `ArmAction::None`.
+    /// Arms persistent edge tracking for crate-owned socket `(raw, tag)` wanting `want`.
+    /// Returns the kernel change required (if any); steady-state re-arms return `ArmAction::None`.
     pub(crate) fn arm(
         &mut self,
         raw: i32,
         want: Readiness,
         tag: u64,
     ) -> Result<ArmAction, RtError> {
-        let sgen = socket_gen_of(tag);
         if let Some(slot) = self.find_slot(raw) {
-            return self.arm_existing(slot, want, tag, sgen);
+            return self.arm_existing(slot, want, tag);
         }
-        self.arm_new(raw, want, tag, sgen)
+        self.arm_new(raw, want, tag)
     }
 
     fn arm_existing(
@@ -204,16 +202,14 @@ impl EdgeTable {
         slot: usize,
         want: Readiness,
         tag: u64,
-        sgen: u32,
     ) -> Result<ArmAction, RtError> {
         let Some(entry) = self.entries.get_mut(slot) else {
             return Err(RtError::Capacity {
-                what: "epoll edge table",
+                what: "socket edge table",
                 bound: self.bound,
             });
         };
-        if entry.socket_gen == sgen {
-            entry.tag = tag;
+        if entry.tag == tag {
             entry.wanted = want;
             let immediate = entry.wanted.intersection(entry.ready);
             if !immediate.is_empty() {
@@ -235,11 +231,10 @@ impl EdgeTable {
         // Fd number was reused by a new socket (old one dropped off-shard or via close): rotate entry_gen
         // so any stale kernel event is discarded, reset cached readiness, and replace the kernel registration.
         let slot_u32 = u32::try_from(slot).map_err(|_| RtError::Capacity {
-            what: "epoll edge table",
+            what: "socket edge table",
             bound: self.bound,
         })?;
         entry.entry_gen = next_entry_gen(entry.entry_gen);
-        entry.socket_gen = sgen;
         entry.tag = tag;
         entry.wanted = want;
         entry.ready = Readiness::NONE;
@@ -252,16 +247,10 @@ impl EdgeTable {
         })
     }
 
-    fn arm_new(
-        &mut self,
-        raw: i32,
-        want: Readiness,
-        tag: u64,
-        sgen: u32,
-    ) -> Result<ArmAction, RtError> {
+    fn arm_new(&mut self, raw: i32, want: Readiness, tag: u64) -> Result<ArmAction, RtError> {
         if self.live >= self.bound {
             return Err(RtError::Capacity {
-                what: "epoll edge handles",
+                what: "socket edge handles",
                 bound: self.bound,
             });
         }
@@ -269,14 +258,13 @@ impl EdgeTable {
         let slot = self.alloc_slot()?;
         let Some(entry) = self.entries.get_mut(slot) else {
             return Err(RtError::Capacity {
-                what: "epoll edge handles",
+                what: "socket edge handles",
                 bound: self.bound,
             });
         };
         let entry_gen = next_entry_gen(entry.entry_gen);
         *entry = EdgeEntry {
             raw,
-            socket_gen: sgen,
             entry_gen,
             tag,
             wanted: want,
@@ -310,8 +298,22 @@ impl EdgeTable {
         }
     }
 
+    /// Takes back the entry whose registration `data` the kernel refused in a later call than
+    /// [`EdgeTable::arm`]'s, giving the tag its waits are known by; `None` once the socket is gone.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn refuse(&mut self, raw: i32, data: u64) -> Option<u64> {
+        let (slot_u32, ev_gen) = unpack_data(data);
+        let tag = self
+            .entries
+            .get(usize::try_from(slot_u32).ok()?)
+            .filter(|e| e.occupied && e.raw == raw && e.entry_gen == ev_gen)?
+            .tag;
+        self.rollback_add(raw, data);
+        Some(tag)
+    }
+
     /// Clears `wanted` when all waits on `raw` were withdrawn/cancelled while keeping the persistent
-    /// kernel registration intact so the next await still costs zero `epoll_ctl` syscalls.
+    /// kernel registration intact so the next await still makes no kernel change.
     pub(crate) fn disarm(&mut self, raw: i32) {
         let Some(slot) = self.find_slot(raw) else {
             return;
@@ -322,16 +324,16 @@ impl EdgeTable {
     }
 
     /// Releases the persistent entry for closing/moving socket `(raw, tag)` and increments `entry_gen`
-    /// so any stale kernel event is rejected. Returns `true` when the caller should run `epoll_ctl(DEL)`.
+    /// so any stale kernel event is rejected. Returns `true` when the caller should delete the kernel's
+    /// registration.
     pub(crate) fn deregister(&mut self, raw: i32, tag: u64) -> bool {
-        let sgen = socket_gen_of(tag);
         let Some(slot) = self.find_slot(raw) else {
             return false;
         };
         let matches = self
             .entries
             .get(slot)
-            .is_some_and(|e| e.occupied && e.socket_gen == sgen);
+            .is_some_and(|e| e.occupied && e.tag == tag);
         if !matches {
             return false;
         }
@@ -374,14 +376,14 @@ impl EdgeTable {
     fn alloc_slot(&mut self) -> Result<usize, RtError> {
         if let Some(slot_u32) = self.free.pop() {
             return usize::try_from(slot_u32).map_err(|_| RtError::Capacity {
-                what: "epoll edge handles",
+                what: "socket edge handles",
                 bound: self.bound,
             });
         }
         let next = self.entries.len();
         if next >= self.bound || next >= usize::try_from(EMPTY_SLOT).unwrap_or(usize::MAX) {
             return Err(RtError::Capacity {
-                what: "epoll edge handles",
+                what: "socket edge handles",
                 bound: self.bound,
             });
         }
@@ -440,7 +442,7 @@ impl EdgeTable {
             .max(INITIAL_BUCKETS)
             .checked_next_power_of_two()
             .ok_or(RtError::Capacity {
-                what: "epoll edge buckets",
+                what: "socket edge buckets",
                 bound: self.bound,
             })?;
         let mut fresh = Vec::new();
