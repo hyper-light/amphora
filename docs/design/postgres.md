@@ -98,6 +98,41 @@ off unless set, as in PostgreSQL). A session is a state machine with its memory 
 process budget; a session refused for room is refused with `53300` (too_many_connections) or
 `53200` (out_of_memory), typed, never dropped.
 
+**Transports.** One loop, `listener.rs`'s `drive_pg_session`, drives a session over each of these,
+with the same SCRAM, `max_connections` and memory budget:
+
+| Flag (`amphora start`, `amphora postgres`) | Client connects to | Platforms |
+|---|---|---|
+| `--pg <addr>`, `--listen <addr>` | TCP, plain or TLS | all |
+| `--pg-unix-dir <dir>` | `<dir>/.s.PGSQL.<port>` | macOS, Linux |
+| `--pg-shm <path>` | a shared-memory ring pair handed out at `<path>` (`hyper_rt::shm::ShmChannel::connect`) | all |
+
+`off` or `none` leaves a local transport unserved, as leaving its flag out does.
+
+- **One read and one write a query.** A read shorter than its buffer took all the client had sent, so
+  the answer leaves at once and the session waits. The bytes that wake it are read into a 128-byte
+  buffer in the session, so a single `Bind`, `Execute` and `Sync` takes no heap buffer and no charge
+  for one, on TCP as on a Unix socket; a longer message, or a fuller burst, moves to a charged buffer.
+- **Shared memory.** The client must run as the server's OS user (the kernel's word, not the client's);
+  any other is closed unanswered. A channel holds two 32 KiB rings, one a direction: room for two of
+  PostgreSQL's 8 KiB sends and their headers, rounded up to the power of two a ring takes. It is charged
+  to the sessions' budget with its header page and one more ring, for a frame longer than the read that
+  meets it, as it is accepted, so each shard maps at most one channel not yet charged: one there is no
+  room for is closed unanswered, and one past `max_connections` is told `53300` like any other. A side makes a system call only to sleep, or to wake
+  a peer that sleeps. The bytes are the v3 protocol's, so a driver needs a transport for the ring, not a
+  new protocol; libpq has none, so `psql` and `pgbench` connect over TCP or the Unix socket.
+- **Use the Unix socket for speed.** The rings are slower today. One client program, over each in turn
+  against one server, made 42k point SELECTs a second over the rings to the socket's 58k at one client,
+  199k to 347k at 32, and 4.9M to 11.2M at 32 in pipelines of 64: 0.64, 0.63 and 0.48 of it, and less in
+  each of the 15 rounds (M5 Max, a loaded host, 2026-12-10: a smoke run, not a recorded benchmark). A
+  client that waits for each answer has both sides asleep between messages, and the ring's doorbell then
+  takes more system calls than the socket's own read and write: a byte sent and two receives a side, and
+  on macOS a descriptor check and a one-shot registration a wait (`hyper_rt::shm`). What would show this
+  wrong is the same run once the doorbell is registered once, as a socket's reads are.
+- **The path.** Each local listener removes a socket no one listens on before it binds (macOS and Linux;
+  Windows refuses any file there), refuses a path that holds anything else, and unlinks its own when it
+  stops.
+
 Execution is shared with lane P's SQLite-rows request and with `amphora serve`: requests are
 admitted by `Admission` (`crates/amphora/src/database.rs:79`), which charges queues to the memory
 budget and refuses `Full`; reads run on readers (`Database::query`, `database.rs:1624`), and a

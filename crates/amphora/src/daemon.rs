@@ -88,6 +88,7 @@ use crate::postgres::session::{
     Config as PgSessionConfig, Copy as PgCopy, Flow, Session as PgSession, Statements, TxStatus,
     WaitLimits,
 };
+use crate::postgres::shm::{PgShmServing, serve_pg_shm};
 use crate::postgres::unix::{DEFAULT_PG_PORT, PgUnixServing, serve_pg_unix};
 use crate::postgres::wire::{self, PgError};
 use crate::replication::ReplicaHandle;
@@ -268,6 +269,15 @@ pub struct ServerSpec {
     /// The memory budget this daemon's connections (their frames, sessions and decoded requests)
     /// and its versioned `state.db` charge; `None`: the process's ([`crate::memory::process`]).
     pub budget: Option<Arc<Budget>>,
+}
+
+/// Where a daemon serves PostgreSQL to clients on its own machine, beside [`ServerSpec::pg_listen`].
+#[derive(Clone, Debug, Default)]
+pub struct PgLocal {
+    /// The folder of a Unix domain socket, `<dir>/.s.PGSQL.<port>`.
+    pub unix_dir: Option<PathBuf>,
+    /// The path clients over shared-memory rings connect to ([`crate::postgres::shm`]).
+    pub shm: Option<PathBuf>,
 }
 
 impl ServerSpec {
@@ -2609,6 +2619,7 @@ pub struct Daemon<S = Arc<Database>> {
     ctx: Arc<DaemonContext>,
     pg_serving: Option<Serving>,
     pg_unix_serving: Option<PgUnixServing>,
+    pg_shm_serving: Option<PgShmServing>,
     native_serving: Option<Serving>,
     metrics_serving: Option<Serving>,
     local_path: Option<PathBuf>,
@@ -2787,16 +2798,12 @@ impl Daemon {
     /// Starts all enabled protocol listeners over one shared `hyper-rt` multi-shard runtime, with
     /// `state.db` on the store's [`Database`].
     pub fn start(spec: ServerSpec) -> anyhow::Result<Self> {
-        Self::launch(spec, None, open_records)
+        Self::launch(spec, PgLocal::default(), open_records)
     }
 
-    /// Starts the daemon as [`Self::start`] does, additionally binding a PostgreSQL 19 Unix domain
-    /// socket listener (`<dir>/.s.PGSQL.<port>`) when `pg_unix_dir` is `Some`.
-    pub fn start_with_pg_unix(
-        spec: ServerSpec,
-        pg_unix_dir: Option<PathBuf>,
-    ) -> anyhow::Result<Self> {
-        Self::launch(spec, pg_unix_dir, open_records)
+    /// Starts the daemon as [`Self::start`] does, serving PostgreSQL over `pg_local` too.
+    pub fn start_with_pg_local(spec: ServerSpec, pg_local: PgLocal) -> anyhow::Result<Self> {
+        Self::launch(spec, pg_local, open_records)
     }
 
     #[must_use]
@@ -2810,17 +2817,16 @@ impl Daemon<Arc<SqliteVersionedDb>> {
     /// `state.db` is on the versioned engine: no store writer, reader pool or worker hop, each `Q`
     /// connection a session on the shard that accepted it.
     pub fn start_versioned(spec: ServerSpec) -> anyhow::Result<Self> {
-        Self::launch(spec, None, open_sqlite)
+        Self::launch(spec, PgLocal::default(), open_sqlite)
     }
 
-    /// Starts the versioned standalone daemon as [`Self::start_versioned`] does, additionally
-    /// binding a PostgreSQL 19 Unix domain socket listener (`<dir>/.s.PGSQL.<port>`) when
-    /// `pg_unix_dir` is `Some`.
-    pub fn start_versioned_with_pg_unix(
+    /// Starts the versioned standalone daemon as [`Self::start_versioned`] does, serving PostgreSQL
+    /// over `pg_local` too.
+    pub fn start_versioned_with_pg_local(
         spec: ServerSpec,
-        pg_unix_dir: Option<PathBuf>,
+        pg_local: PgLocal,
     ) -> anyhow::Result<Self> {
-        Self::launch(spec, pg_unix_dir, open_sqlite)
+        Self::launch(spec, pg_local, open_sqlite)
     }
 
     #[must_use]
@@ -2832,7 +2838,7 @@ impl Daemon<Arc<SqliteVersionedDb>> {
 impl<S> Daemon<S> {
     fn launch(
         spec: ServerSpec,
-        pg_unix_dir: Option<PathBuf>,
+        pg_local: PgLocal,
         open: impl FnOnce(&ServerSpec, Instant) -> anyhow::Result<Opened<S>>,
     ) -> anyhow::Result<Self> {
         if let Some(pg_addr) = spec.pg_listen
@@ -2930,7 +2936,9 @@ impl<S> Daemon<S> {
             .saturating_add(16)
             .min(fd_half.saturating_add(16));
 
-        let (pg_runtime, pg_db_path) = if spec.pg_listen.is_some() || pg_unix_dir.is_some() {
+        let serves_pg =
+            spec.pg_listen.is_some() || pg_local.unix_dir.is_some() || pg_local.shm.is_some();
+        let (pg_runtime, pg_db_path) = if serves_pg {
             let path = spec.data_dir.join("postgres.db");
             let require_tls = pg_tls.is_some() && spec.pg_tls_mode == PgTlsMode::Require;
             let runtime = match &spec.cluster {
@@ -3049,7 +3057,7 @@ impl<S> Daemon<S> {
             None => None,
         };
 
-        let pg_unix_serving = match pg_unix_dir {
+        let pg_unix_serving = match pg_local.unix_dir {
             Some(dir) => {
                 let port = pg_serving
                     .as_ref()
@@ -3073,6 +3081,21 @@ impl<S> Daemon<S> {
                             }
                         }
                     })?;
+                Some(serving)
+            }
+            None => None,
+        };
+
+        let pg_shm_serving = match pg_local.shm {
+            Some(path) => {
+                let conn_budget = ConnectionBudget::new(conn_budget_cap)
+                    .map_err(|e| anyhow!("PG shared-memory connection budget: {e}"))?;
+                let handler_ctx = Arc::clone(&ctx);
+                let rings = Arc::clone(&ctx.budget);
+                let serving = serve_pg_shm(&runtime, &path, rings, conn_budget, move |stream| {
+                    let transport = PgTransport::Shm(Box::new(stream));
+                    handle_pg_transport(transport, None, false, Arc::clone(&handler_ctx))
+                })?;
                 Some(serving)
             }
             None => None,
@@ -3274,6 +3297,7 @@ impl<S> Daemon<S> {
             ctx,
             pg_serving,
             pg_unix_serving,
+            pg_shm_serving,
             native_serving,
             metrics_serving,
             local_path,
@@ -3303,6 +3327,12 @@ impl<S> Daemon<S> {
         self.pg_unix_serving
             .as_ref()
             .map(PgUnixServing::socket_path)
+    }
+
+    /// The path PostgreSQL clients over shared-memory rings connect to, when configured.
+    #[must_use]
+    pub fn pg_shm_path(&self) -> Option<&Path> {
+        self.pg_shm_serving.as_ref().map(PgShmServing::path)
     }
 
     #[must_use]
@@ -3401,6 +3431,7 @@ impl<S> Daemon<S> {
         }
         self.pg_serving.take();
         self.pg_unix_serving.take();
+        self.pg_shm_serving.take();
         self.native_serving.take();
         self.metrics_serving.take();
         if let Some(rt) = self.runtime.take() {
@@ -3813,9 +3844,16 @@ fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String
         spec.pg_listen
     };
     spec.pg_listen = parse_opt_addr(flag_value(rest, "--pg")?, default_pg)?;
-    let pg_unix_dir = match flag_value(rest, "--pg-unix-dir")? {
-        None | Some("off" | "none") => None,
-        Some(dir) => Some(PathBuf::from(dir)),
+    let local_pg = |flag: &str| {
+        flag_value(rest, flag).map(|value| {
+            value
+                .filter(|path| !matches!(*path, "off" | "none"))
+                .map(PathBuf::from)
+        })
+    };
+    let pg_local = PgLocal {
+        unix_dir: local_pg("--pg-unix-dir")?,
+        shm: local_pg("--pg-shm")?,
     };
     spec.native_listen = parse_opt_addr(flag_value(rest, "--listen")?, spec.native_listen)?;
     spec.metrics_listen = parse_opt_addr(flag_value(rest, "--metrics")?, None)?;
@@ -3888,10 +3926,10 @@ fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String
         is_replicated,
     )? {
         SqliteEngine::Store => {
-            serve_until_stopping(Daemon::start_with_pg_unix(spec, pg_unix_dir)?, ready)
+            serve_until_stopping(Daemon::start_with_pg_local(spec, pg_local)?, ready)
         }
         SqliteEngine::Versioned => serve_until_stopping(
-            Daemon::start_versioned_with_pg_unix(spec, pg_unix_dir)?,
+            Daemon::start_versioned_with_pg_local(spec, pg_local)?,
             ready,
         ),
     }
@@ -3949,6 +3987,9 @@ fn serve_until_stopping<S>(daemon: Daemon<S>, ready: impl FnOnce(&str)) -> anyho
     }
     if let Some(pg_unix) = daemon.pg_unix_path() {
         parts.push(format!("pg_unix={}", pg_unix.display()));
+    }
+    if let Some(pg_shm) = daemon.pg_shm_path() {
+        parts.push(format!("pg_shm={}", pg_shm.display()));
     }
     if let Some(native) = daemon.native_addr() {
         parts.push(format!("native={native}"));
