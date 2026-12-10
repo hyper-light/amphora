@@ -121,14 +121,21 @@ with the same SCRAM, `max_connections` and memory budget:
   room for is closed unanswered, and one past `max_connections` is told `53300` like any other. A side makes a system call only to sleep, or to wake
   a peer that sleeps. The bytes are the v3 protocol's, so a driver needs a transport for the ring, not a
   new protocol; libpq has none, so `psql` and `pgbench` connect over TCP or the Unix socket.
-- **Use the Unix socket for speed.** The rings are slower today. One client program, over each in turn
-  against one server, made 42k point SELECTs a second over the rings to the socket's 58k at one client,
-  199k to 347k at 32, and 4.9M to 11.2M at 32 in pipelines of 64: 0.64, 0.63 and 0.48 of it, and less in
-  each of the 15 rounds (M5 Max, a loaded host, 2026-12-10: a smoke run, not a recorded benchmark). A
-  client that waits for each answer has both sides asleep between messages, and the ring's doorbell then
-  takes more system calls than the socket's own read and write: a byte sent and two receives a side, and
-  on macOS a descriptor check and a one-shot registration a wait (`hyper_rt::shm`). What would show this
-  wrong is the same run once the doorbell is registered once, as a socket's reads are.
+- **How a ring waits.** A side that finds its ring empty looks again for as long as sleeping would cost it,
+  in CPU it measured on itself (the rule the shards' idle spin follows), then sleeps in the kernel at no CPU.
+  It says in shared memory that it sleeps, and only then does the other side ring it, once a sleep, with a
+  byte on the local socket they share; that socket also ends when a side is killed, which ends the other's
+  sleep. So while both keep up, an exchange makes no system call. On Windows, which keeps no fine per-thread
+  CPU clock, a side sleeps at once and each exchange rings twice (`vendor/hyper-raft`, patch `0025`).
+- **Which shard serves a ring.** Each shard accepts, and a new client goes to the accepting shard with the
+  fewest rings open, as a socket's does.
+- **Use the rings for speed, except in long pipelines.** One client program, over each in turn against one
+  server, made 649k point SELECTs a second over the rings to the Unix socket's 66k at one client, and 3.03M
+  to 357k at 32: 9.9 and 8.5 times it, more in each of 5 rounds. In pipelines of 64 at 32 clients the socket
+  is still ahead, 11.9M to 11.1M (0.93 of it, and more in 1 round of 5), most likely because a batch takes
+  longer than a side looks before it sleeps, so both sides pay for the look and then for the sleep; that is
+  inferred, not profiled. All of it is a smoke run on an M5 Max that other work kept at load 116 to 143
+  (2026-12-10), not a recorded benchmark, and neither Linux nor Windows is measured. What would show it wrong is the same run on a quiet host.
 - **The path.** Each local listener removes a socket no one listens on before it binds (macOS and Linux;
   Windows refuses any file there), refuses a path that holds anything else, and unlinks its own when it
   stops.

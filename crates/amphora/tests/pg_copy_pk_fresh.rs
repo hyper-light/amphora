@@ -870,3 +870,194 @@ fn copy_fresh_errors_explicit_txn_mutations_and_fallbacks() {
         vec![vec![Some("25".into())]]
     );
 }
+
+/// What one `COPY <table> FROM STDIN` of `chunks`, a `CopyData` message each, did: its command tag or
+/// its error's SQLSTATE, message and CONTEXT, and the rows the table then holds.
+#[derive(Debug, PartialEq, Eq)]
+struct Copied {
+    tag: Option<String>,
+    error: Option<(String, String, String)>,
+    rows: Vec<Vec<Option<String>>>,
+}
+
+fn copy_into(session: &mut Session, columns: &str, chunks: &[&[u8]]) -> Copied {
+    drive(session, &query_msg("DROP TABLE IF EXISTS en"));
+    assert_eq!(
+        command_tags(&drive(
+            session,
+            &query_msg(&format!("CREATE TABLE en ({columns})"))
+        )),
+        vec!["CREATE TABLE"]
+    );
+    let mut wire = query_msg("COPY en FROM STDIN");
+    for chunk in chunks {
+        wire.extend(copy_data_msg(chunk));
+    }
+    wire.extend(copy_done_msg());
+    let msgs = drive(session, &wire);
+    let error = msgs.iter().find(|(t, _)| *t == b'E').map(|(_, body)| {
+        let field = |code| error_field(body, code).unwrap_or_default();
+        (field(b'C'), field(b'M'), field(b'W'))
+    });
+    Copied {
+        tag: command_tags(&msgs).pop(),
+        error,
+        rows: data_rows(&drive(session, &query_msg("SELECT * FROM en"))),
+    }
+}
+
+fn stored(rows: &[&[&str]]) -> Copied {
+    Copied {
+        tag: Some(format!("COPY {}", rows.len())),
+        error: None,
+        rows: rows
+            .iter()
+            .map(|row| row.iter().map(|v| Some((*v).to_owned())).collect())
+            .collect(),
+    }
+}
+
+fn refused(message: &str, context: &str) -> Copied {
+    Copied {
+        tag: None,
+        error: Some(("22P04".into(), message.into(), context.into())),
+        rows: Vec::new(),
+    }
+}
+
+/// A name, a table's columns, the bytes copied into it, and the rows it then holds.
+type Stored<'a> = (&'a str, &'a str, &'a [u8], &'a [&'a [&'a str]]);
+
+/// `T-PG.11.1`: copies text-format values that hold a backslash before a line feed into a fresh table,
+/// whole and cut after every byte into two messages. PostgreSQL 19's COPY page, "Text Format": a
+/// backslash before a newline is that newline as data, and two backslashes are one. Expects the rows
+/// PostgreSQL 19 stores, however the bytes are cut.
+#[test]
+fn copy_text_backslash_before_newline_is_data_however_the_bytes_are_cut() {
+    let _guard = db_slot();
+    let dir = tempfile::tempdir().unwrap();
+    let (_conn, mut session) = open_session_with_conn(&dir.path().join("copy_escaped.db"), None);
+    let cases: [Stored<'_>; 7] = [
+        (
+            "one backslash",
+            "s text",
+            b"first\\\nsecond\n",
+            &[&["first\nsecond"]],
+        ),
+        (
+            "two backslashes",
+            "s text",
+            b"a\\\\\nb\n",
+            &[&["a\\"], &["b"]],
+        ),
+        (
+            "three backslashes",
+            "s text",
+            b"a\\\\\\\nb\n",
+            &[&["a\\\nb"]],
+        ),
+        (
+            "between plain lines",
+            "a int, s text",
+            b"1\tx\n2\ty\\\n3\\tz\n4\tw\n",
+            &[&["1", "x"], &["2", "y\n3\tz"], &["4", "w"]],
+        ),
+        (
+            "in the first column",
+            "s text, u text",
+            b"k\\\nl\tv\nm\tn\n",
+            &[&["k\nl", "v"], &["m", "n"]],
+        ),
+        (
+            "two in one value",
+            "a int, s text",
+            b"1\tp\\\nq\\\nr\n2\ts\n",
+            &[&["1", "p\nq\nr"], &["2", "s"]],
+        ),
+        (
+            "nothing after the end marker",
+            "a int, s text",
+            b"1\tx\n\\.\n2\ty\n",
+            &[&["1", "x"]],
+        ),
+    ];
+    for (name, columns, data, rows) in cases {
+        assert_eq!(
+            copy_into(&mut session, columns, &[data]),
+            stored(rows),
+            "{name}, whole"
+        );
+        for cut in 1..data.len() {
+            let (head, tail) = data.split_at(cut);
+            assert_eq!(
+                copy_into(&mut session, columns, &[head, tail]),
+                stored(rows),
+                "{name}, cut after byte {cut}"
+            );
+        }
+    }
+}
+
+/// `T-PG.11.1`: copies lines that end differently from the first into a fresh table, whole and cut after
+/// every byte. PostgreSQL 19 takes how the first line ends for the rest (`CopyReadLineText`,
+/// `copyfromparse.c`) and refuses another end 22P04; every line alike is taken, each way of ending one.
+/// Expects its message and its line, and no row kept.
+#[test]
+fn copy_text_lines_that_end_differently_are_refused_22p04() {
+    let _guard = db_slot();
+    let dir = tempfile::tempdir().unwrap();
+    let (_conn, mut session) = open_session_with_conn(&dir.path().join("copy_mixed_eol.db"), None);
+    let columns = "a int, s text";
+    let carriage_return = "literal carriage return found in data";
+    let newline = "literal newline found in data";
+    let two: &[&[&str]] = &[&["1", "x"], &["2", "y"]];
+    let cases: [(&str, &[u8], Copied); 8] = [
+        (
+            "LF then CRLF",
+            b"1\tx\n2\ty\r\n",
+            refused(carriage_return, "COPY en, line 2"),
+        ),
+        (
+            "LF LF CRLF",
+            b"1\tx\n2\ty\n3\tz\r\n",
+            refused(carriage_return, "COPY en, line 3"),
+        ),
+        (
+            "LF then CR",
+            b"1\tx\n2\ty\r3\tz\n",
+            refused(carriage_return, "COPY en, line 2"),
+        ),
+        (
+            "CRLF then LF",
+            b"1\tx\r\n2\ty\n",
+            refused(newline, "COPY en, line 2"),
+        ),
+        (
+            "CR then LF",
+            b"1\tx\r2\ty\n",
+            refused(newline, "COPY en, line 2"),
+        ),
+        ("all LF", b"1\tx\n2\ty\n", stored(two)),
+        ("all CRLF", b"1\tx\r\n2\ty\r\n", stored(two)),
+        (
+            "an escaped CR is data",
+            b"1\tx\n2\ty\\\rz\n",
+            stored(&[&["1", "x"], &["2", "y\rz"]]),
+        ),
+    ];
+    for (name, data, expected) in cases {
+        assert_eq!(
+            copy_into(&mut session, columns, &[data]),
+            expected,
+            "{name}, whole"
+        );
+        for cut in 1..data.len() {
+            let (head, tail) = data.split_at(cut);
+            assert_eq!(
+                copy_into(&mut session, columns, &[head, tail]),
+                expected,
+                "{name}, cut after byte {cut}"
+            );
+        }
+    }
+}

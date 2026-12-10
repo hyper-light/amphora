@@ -3,6 +3,8 @@
 //! 2. Hostile peer truncation refusal, unsealed regular-file rejection, and out-of-bounds index /
 //!    corrupt frame-length injection across separate OS processes.
 //! 3. Abrupt peer `SIGKILL` disconnect detection while parked (blocking and async `LocalRuntime`).
+//! 4. The doorbell's protocol, seen from a raw peer: one ring a sleep, none to a side that is awake, and no
+//!    death hidden in a doorbell's edge.
 
 #![cfg(unix)]
 #![allow(
@@ -105,10 +107,10 @@ fn runtime_config() -> RuntimeConfig {
     }
 }
 
-/// Raw hostile client that connects via `AF_UNIX`, receives the `SCM_RIGHTS` SHM fd (+ eventfds on
-/// Linux), and returns `(ctrl_fd, shm_fd, optional_wake_tx_efd)` so test code can attempt illegal
-/// truncation or corrupt shared-memory headers directly without exposing test backdoors in `hyper_rt::shm`.
-fn raw_hostile_attach(path: &std::path::Path) -> (OwnedFd, OwnedFd, Option<OwnedFd>) {
+/// Raw hostile client that connects via `AF_UNIX`, receives the `SCM_RIGHTS` SHM fd, and returns
+/// `(ctrl_fd, shm_fd)` so test code can attempt illegal truncation or corrupt shared-memory headers directly
+/// without exposing test backdoors in `hyper_rt::shm`.
+fn raw_hostile_attach(path: &std::path::Path) -> (OwnedFd, OwnedFd) {
     use rustix::net::{
         AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SocketAddrUnix,
         SocketFlags, SocketType, connect, recvmsg, socket_with,
@@ -125,7 +127,7 @@ fn raw_hostile_attach(path: &std::path::Path) -> (OwnedFd, OwnedFd, Option<Owned
 
     let mut payload = [0u8; 16];
     let mut iov = [IoSliceMut::new(&mut payload)];
-    let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(3))];
+    let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
     let msg = recvmsg(&ctrl, &mut iov, &mut control, RecvFlags::empty()).unwrap();
     assert_eq!(msg.bytes, 16);
@@ -138,24 +140,11 @@ fn raw_hostile_attach(path: &std::path::Path) -> (OwnedFd, OwnedFd, Option<Owned
     }
     let mut iter = fds.into_iter();
     let shm_fd = iter.next().expect("expected shm fd");
-    #[cfg(target_os = "linux")]
-    let wake_tx = {
-        let _rx_efd = iter.next().expect("expected peer rx eventfd");
-        Some(iter.next().expect("expected peer tx eventfd"))
-    };
-    #[cfg(not(target_os = "linux"))]
-    let wake_tx = None;
-
-    (ctrl, shm_fd, wake_tx)
+    (ctrl, shm_fd)
 }
 
-fn hostile_wake_parent(ctrl: &OwnedFd, wake_tx: Option<&OwnedFd>) {
-    if let Some(efd) = wake_tx {
-        let one = 1u64.to_ne_bytes();
-        let _ = rustix::io::write(efd, &one);
-    } else {
-        let _ = rustix::io::write(ctrl, &[1u8]);
-    }
+fn hostile_wake_parent(ctrl: &OwnedFd) {
+    let _ = rustix::io::write(ctrl, &[1u8]);
 }
 
 /// 1. Two-process bidirectional wrap-around round-trip + zero-idle-CPU park-then-wake.
@@ -235,7 +224,7 @@ fn hostile_peer_truncation_unsealed_fd_and_corrupt_header_never_crash() {
     match std::env::var(ENV_ROLE).as_deref() {
         Ok("hostile_index") => {
             let path = PathBuf::from(std::env::var(ENV_SOCK).unwrap());
-            let (ctrl, shm_fd, wake_tx) = raw_hostile_attach(&path);
+            let (ctrl, shm_fd) = raw_hostile_attach(&path);
             // Attempt hostile peer truncation to 0 bytes: kernel MUST refuse!
             // SAFETY: testing kernel refusal of `ftruncate` on our received SHM fd.
             let rc = unsafe { libc::ftruncate(shm_fd.as_raw_fd(), 0) };
@@ -259,7 +248,7 @@ fn hostile_peer_truncation_unsealed_fd_and_corrupt_header_never_crash() {
                 let tail = &*(ptr.cast::<u8>().add(OFF_BA_TAIL).cast::<AtomicU64>());
                 tail.store(1_000_000, Ordering::Release);
             }
-            hostile_wake_parent(&ctrl, wake_tx.as_ref());
+            hostile_wake_parent(&ctrl);
             // Keep mapping alive briefly until parent reads it, then unmap.
             std::thread::sleep(Duration::from_millis(100));
             // SAFETY: unmapping the mapping created above.
@@ -268,7 +257,7 @@ fn hostile_peer_truncation_unsealed_fd_and_corrupt_header_never_crash() {
         }
         Ok("hostile_frame") => {
             let path = PathBuf::from(std::env::var(ENV_SOCK).unwrap());
-            let (ctrl, shm_fd, wake_tx) = raw_hostile_attach(&path);
+            let (ctrl, shm_fd) = raw_hostile_attach(&path);
             let total = HEADER_BYTES + 2 * RING_BYTES;
             // SAFETY: mapping our received SHM fd of size `total`.
             let ptr = unsafe {
@@ -296,7 +285,7 @@ fn hostile_peer_truncation_unsealed_fd_and_corrupt_header_never_crash() {
                 let tail = &*(ptr.cast::<u8>().add(OFF_BA_TAIL).cast::<AtomicU64>());
                 tail.store(16, Ordering::Release);
             }
-            hostile_wake_parent(&ctrl, wake_tx.as_ref());
+            hostile_wake_parent(&ctrl);
             std::thread::sleep(Duration::from_millis(100));
             // SAFETY: unmapping the mapping created above.
             unsafe { libc::munmap(ptr, total) };
@@ -543,24 +532,8 @@ fn partial_handshake_writes_with_scm_rights_succeed_blocking_and_async() {
 
             // Chunk 1: first 5 bytes + SCM_RIGHTS fd(s).
             let mut space =
-                [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(3))];
+                [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(1))];
             let mut control = SendAncillaryBuffer::new(&mut space);
-            #[cfg(target_os = "linux")]
-            let (efd1, efd2) = (
-                rustix::event::eventfd(
-                    0,
-                    rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
-                )
-                .unwrap(),
-                rustix::event::eventfd(
-                    0,
-                    rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
-                )
-                .unwrap(),
-            );
-            #[cfg(target_os = "linux")]
-            let fds = [shm_fd.as_fd(), efd1.as_fd(), efd2.as_fd()];
-            #[cfg(not(target_os = "linux"))]
             let fds = [shm_fd.as_fd()];
             assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
             let iov = [IoSlice::new(&hdr[..5])];
@@ -670,4 +643,200 @@ fn create_test_sealed_shm(total_bytes: usize) -> OwnedFd {
         libc::munmap(ptr, total_bytes);
     }
     fd
+}
+
+/// Creator-to-peer ring: the consumer's announcement that it sleeps.
+const OFF_AB_CONS_PARKED: usize = 264;
+/// Peer-to-creator ring: the consumer's announcement that it sleeps.
+const OFF_BA_CONS_PARKED: usize = 520;
+
+/// A peer that speaks the protocol by hand: the mapping and the control socket, and nothing that looks after
+/// them.
+struct RawPeer {
+    ctrl: OwnedFd,
+    map: *mut u8,
+}
+
+// SAFETY: the mapping belongs to the process, not to a thread, and only its owner unmaps it.
+unsafe impl Send for RawPeer {}
+
+impl RawPeer {
+    fn attach(path: &std::path::Path) -> Self {
+        let (ctrl, shm_fd) = raw_hostile_attach(path);
+        // SAFETY: maps the whole object its handshake described, shared, at an address the kernel picks.
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                HEADER_BYTES + 2 * RING_BYTES,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                shm_fd.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+        Self {
+            ctrl,
+            map: map.cast(),
+        }
+    }
+
+    fn flag(&self, offset: usize) -> &std::sync::atomic::AtomicU32 {
+        // SAFETY: `offset` is one of the header's 4-byte aligned words, inside the live mapping.
+        unsafe { &*self.map.add(offset).cast() }
+    }
+
+    /// Publishes `payload` as the first frame of the peer-to-creator ring.
+    fn publish_first(&self, payload: &[u8]) {
+        let len = u32::try_from(payload.len()).unwrap();
+        let mut frame = len.to_le_bytes().to_vec();
+        frame.extend(FRAME_MAGIC.to_le_bytes());
+        frame.extend(payload);
+        frame.resize(frame.len().next_multiple_of(8), 0);
+        // SAFETY: the frame fits the ring that starts at `HEADER_BYTES + RING_BYTES`, which no one reads before
+        // the tail below says so.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                frame.as_ptr(),
+                self.map.add(HEADER_BYTES + RING_BYTES),
+                frame.len(),
+            );
+            (*self.map.add(OFF_BA_TAIL).cast::<AtomicU64>())
+                .store(u64::try_from(frame.len()).unwrap(), Ordering::SeqCst);
+        }
+    }
+
+    /// The doorbell bytes waiting in the control socket now.
+    fn bells(&self) -> usize {
+        usize::try_from(rustix::io::ioctl_fionread(&self.ctrl).unwrap()).unwrap()
+    }
+}
+
+impl Drop for RawPeer {
+    fn drop(&mut self) {
+        // SAFETY: unmaps once what `attach` mapped.
+        unsafe { libc::munmap(self.map.cast(), HEADER_BYTES + 2 * RING_BYTES) };
+    }
+}
+
+/// A listener's channel and the raw peer connected to it.
+fn channel_and_raw_peer(tag: &str) -> (TempDir, ShmChannel, RawPeer) {
+    let dir = TempDir::new(tag);
+    let sock = dir.sock("ipc.sock");
+    let listener = ShmListener::bind(&sock, RING_BYTES).unwrap();
+    let path = sock.clone();
+    let attached = std::thread::spawn(move || RawPeer::attach(&path));
+    let channel = listener.accept_blocking().unwrap();
+    (dir, channel, attached.join().unwrap())
+}
+
+/// Do: send three frames to a peer that never announced a sleep, then announce one and send three more.
+/// Expect: no doorbell for the peer that is awake, and one for the whole sleep, its announcement claimed.
+#[test]
+fn a_sleep_is_rung_once_and_a_side_awake_never() {
+    let (_dir, mut channel, peer) = channel_and_raw_peer("bells");
+    for _ in 0..3 {
+        channel.try_send(b"to a side awake").unwrap();
+    }
+    assert_eq!(peer.bells(), 0, "a side awake is not rung");
+    peer.flag(OFF_AB_CONS_PARKED).store(1, Ordering::SeqCst);
+    for _ in 0..3 {
+        channel.try_send(b"to a side asleep").unwrap();
+    }
+    assert_eq!(peer.bells(), 1, "one sleep, one doorbell");
+    assert_eq!(peer.flag(OFF_AB_CONS_PARKED).load(Ordering::SeqCst), 0);
+}
+
+/// Do: while a shard's task sleeps on the ring, publish a frame, ring and die, all before the shard next asks
+/// its driver, so the doorbell and the peer's end are one edge, which an edge-triggered driver tells once.
+/// Expect: the frame, then `PeerDisconnected`, though nothing ever wakes the task again.
+#[test]
+fn a_death_in_a_doorbells_own_edge_is_told_after_the_frame() {
+    let (_dir, mut channel, peer) = channel_and_raw_peer("merged");
+    let mut rt = LocalRuntime::new(&runtime_config()).unwrap();
+    rt.block_on(async move {
+        hyper_rt::futures::spawn_detached(async move {
+            while peer.flag(OFF_BA_CONS_PARKED).load(Ordering::SeqCst) == 0 {
+                hyper_rt::futures::yield_now().await;
+            }
+            peer.publish_first(b"last words");
+            hostile_wake_parent(&peer.ctrl);
+            drop(peer);
+        })
+        .unwrap();
+        let mut frame = [0u8; 64];
+        let n = channel.recv_into(&mut frame).await.unwrap();
+        assert_eq!(&frame[..n], b"last words");
+        let told = hyper_rt::combine::race2(
+            channel.recv_into(&mut frame),
+            hyper_rt::futures::sleep(10_000_000_000),
+        )
+        .await;
+        assert_eq!(
+            told,
+            hyper_rt::combine::Either::First(Err(ShmError::PeerDisconnected)),
+            "the peer's death was told with its doorbell and lost"
+        );
+    })
+    .unwrap();
+}
+
+/// Do: accept on every one of four shards, connect eight clients one after another, close the two one shard
+/// serves, then connect two more. Expect: each shard serving two, and the last two going to the shard that
+/// had none left.
+#[test]
+fn connections_go_to_the_accepting_shard_with_the_fewest_open() {
+    use std::sync::{Arc, mpsc};
+    let dir = TempDir::new("dealt");
+    let sock = dir.sock("ipc.sock");
+    let config = RuntimeConfig {
+        shards: 4,
+        ..runtime_config()
+    };
+    let runtime = hyper_rt::runtime::Runtime::start(&config).unwrap();
+    let listener = Arc::new(ShmListener::bind(&sock, RING_BYTES).unwrap());
+    let (ended, ends) = mpsc::channel();
+    for (shard, id) in (0u16..).zip(runtime.shard_ids()) {
+        let (listener, ended) = (Arc::clone(&listener), ended.clone());
+        runtime
+            .spawn_on(*id, async move {
+                loop {
+                    let mut channel = listener.accept().await.unwrap();
+                    let ended = ended.clone();
+                    hyper_rt::futures::spawn_detached(async move {
+                        channel.send(&shard.to_le_bytes()).await.unwrap();
+                        let mut end = [0u8; 8];
+                        assert_eq!(
+                            channel.recv_into(&mut end).await,
+                            Err(ShmError::PeerDisconnected)
+                        );
+                        drop(channel);
+                        ended.send(()).unwrap();
+                    })
+                    .unwrap();
+                }
+            })
+            .unwrap();
+    }
+    let connect = || {
+        let mut client = ShmChannel::connect_blocking(&sock).unwrap();
+        let mut shard = [0u8; 2];
+        let wait = Some(Duration::from_secs(10));
+        assert_eq!(client.recv_blocking(&mut shard, wait).unwrap(), 2);
+        (u16::from_le_bytes(shard), client)
+    };
+    let mut clients: Vec<_> = (0..8).map(|_| connect()).collect();
+    for shard in 0..4 {
+        let served = clients.iter().filter(|(on, _)| *on == shard).count();
+        assert_eq!(served, 2, "shard {shard} of {clients:?}");
+    }
+    let emptied = clients[0].0;
+    clients.retain(|(on, _)| *on != emptied);
+    for _ in 0..2 {
+        ends.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+    for _ in 0..2 {
+        clients.push(connect());
+    }
+    assert!(clients[6..].iter().all(|(on, _)| *on == emptied));
 }

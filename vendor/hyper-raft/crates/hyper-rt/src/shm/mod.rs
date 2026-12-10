@@ -19,10 +19,19 @@
 //!   (`MEM_MAPPED`, `RegionSize >= expected`) on open, and relies on the authenticated same-user
 //!   `AF_UNIX` control socket (directory ACL + [`ShmChannel::peer_identity`]) since Win32
 //!   `VirtualQuery` does not distinguish pagefile-backed from file-backed `MEM_MAPPED` sections.
-//! - **Zero-spin cross-process wakes:** Linux uses `eventfd` + paired `AF_UNIX` liveness socket;
-//!   macOS and Windows use a paired `AF_UNIX` control socket (`poll`/`kqueue`/`WSAPoll`/IOCP AFD —
-//!   never Windows process-local `WaitOnAddress`), delivering 0% idle CPU while parked and immediate
-//!   peer-death (`SIGKILL`) disconnect detection.
+//!
+//! # Waiting
+//!
+//! A side that finds nothing in its ring looks again for as long as a sleep costs it in CPU, which it measures
+//! (the shard's own measured park cost on a shard), then announces that it sleeps, looks once more and sleeps in
+//! the kernel at `0%` CPU. The other side rings the doorbell, a byte on the paired `AF_UNIX` control socket,
+//! only for an announcement, which it claims, so a side awake is never rung and a sleep is rung once: two sides
+//! that keep up with each other make no system call. The same socket on all three OSes (`kqueue`, `epoll`, AFD;
+//! never Windows's process-local `WaitOnAddress`) ends with the peer, so a peer killed while this side sleeps
+//! ends the sleep at once. On a shard the socket is registered with an edge-triggered driver once, and its
+//! doorbells are left unread but for a buffer of them; before a sleep it is asked for the peer's end unless a
+//! ring of the peer's just found it open, since an end that came in a doorbell's own edge is told only once.
+//! Where the OS keeps no fine per-thread CPU clock (Windows), a side sleeps without the second look.
 
 mod layout;
 mod os;

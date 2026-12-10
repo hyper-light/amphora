@@ -192,3 +192,44 @@ fn a_local_streams_accept_reads_and_writes_each_wait_on_readiness() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+/// Do: while a server waits to read, write five bytes and shut the write half, both before the shard next
+/// asks its driver, so the bytes and the stream's end are one edge, which an edge-triggered driver tells
+/// once. The server reads them into a longer buffer, then reads again. Expect: the five bytes, then the end
+/// of stream: a read that came back short shows the bytes taken, never that the stream goes on.
+#[test]
+fn an_end_of_stream_in_the_last_bytes_own_edge_is_told() {
+    let path = path("merged-end");
+    let mut rt = LocalRuntime::new(&config()).unwrap();
+    let server_path = path.clone();
+    rt.block_on(async move {
+        let listener = LocalListener::bind(&server_path, 1).unwrap();
+        let (waits, waiting) = hyper_rt::sync::oneshot().unwrap();
+        hyper_rt::futures::spawn_detached(async move {
+            let client = LocalStream::connect(&server_path).await.unwrap();
+            waiting.await.unwrap();
+            client.write_all(b"hello").await.unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            // The other half stays open, so the end of this one is all the server is told.
+            hyper_rt::futures::sleep(u64::MAX).await.unwrap();
+        })
+        .unwrap();
+        let server = listener.accept().await.unwrap();
+        waits.send(()).unwrap();
+        let mut buffer = [0u8; 64];
+        assert_eq!(server.read(&mut buffer).await.unwrap(), 5);
+        assert_eq!(&buffer[..5], b"hello");
+        let end = hyper_rt::combine::race2(
+            server.read(&mut buffer),
+            hyper_rt::futures::sleep(10_000_000_000),
+        )
+        .await;
+        assert_eq!(
+            end,
+            hyper_rt::combine::Either::First(Ok(0)),
+            "the end of the stream was told with its last bytes and lost"
+        );
+    })
+    .unwrap();
+    let _ = std::fs::remove_file(&path);
+}

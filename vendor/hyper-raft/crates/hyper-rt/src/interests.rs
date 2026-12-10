@@ -210,6 +210,21 @@ impl SocketRegistration {
         }
     }
 
+    /// Whether `direction` was last found with nothing to tell in the current wait epoch
+    /// ([`SocketRegistration::note_eagain`]): after every edge this shard's driver told so far. False on
+    /// non-persistent drivers and off a shard.
+    #[inline]
+    pub(crate) fn drained(&self, direction: Readiness) -> bool {
+        let recorded = self
+            .eagain_slot(direction)
+            .map_or(0, |slot| slot.load(Ordering::Relaxed));
+        recorded != 0
+            && crate::registry::with_current(|ctx| {
+                ctx.persistent_sockets() && ctx.wait_epoch() == recorded
+            })
+            .unwrap_or(false)
+    }
+
     /// Consumes any recorded `EAGAIN` epoch for `direction` and binds this socket to the current
     /// persistent-driver shard (deregistering any previous persistent shard owner). Returns the
     /// shard wait epoch to check before clearing cached edge readiness (`0` = do not clear).
