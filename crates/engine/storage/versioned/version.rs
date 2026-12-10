@@ -610,6 +610,9 @@ struct ParEpochLane {
     local_seq: AtomicU64,
     /// Highest commit timestamp stamped by this lane in the active parallel epoch (`0` when idle).
     max_ts: AtomicU64,
+    /// Cumulative write commits published on this lane across all epochs (never reset on seal;
+    /// read only on cold `DurableFlusher` regroup checks).
+    commits: AtomicU64,
 }
 
 impl ParEpochLane {
@@ -617,6 +620,7 @@ impl ParEpochLane {
         Self {
             local_seq: AtomicU64::new(0),
             max_ts: AtomicU64::new(0),
+            commits: AtomicU64::new(0),
         }
     }
 }
@@ -663,6 +667,8 @@ pub struct Clock {
     /// Monotonic count of `publish_gate.write()` acquisitions (cold exclusive path only; read by
     /// tests proving wait-free `ReadOnlySnap` takes zero exclusive publish locks).
     publish_gate_writes: CachePadded<AtomicU64>,
+    /// Cumulative write commits published on the exclusive/combiner path (cold path only).
+    serial_commits: CachePadded<AtomicU64>,
     /// Per-thread cache-line-isolated parallel epoch lanes assigning disjoint strictly ascending
     /// timestamps (`epoch_base + 2 + (local_seq << par_lane_shift) + lane_idx`) with zero global
     /// shared cache-line writes per commit (`no-shared-writes`, `T-T1.3.1`).
@@ -6463,6 +6469,7 @@ impl Clock {
             max_out_first_commit_ts: CachePadded(AtomicU64::new(0)),
             publish_gate: ShardedGate::new(),
             publish_gate_writes: CachePadded(AtomicU64::new(0)),
+            serial_commits: CachePadded(AtomicU64::new(0)),
             par_lanes,
             par_lane_shift,
             epoch_base: CachePadded(AtomicU64::new(0)),
@@ -7485,6 +7492,17 @@ impl Clock {
         self.parallel_max_ts.load(Ordering::Acquire)
     }
 
+    /// Cumulative write commits published across serial and parallel epoch lanes
+    /// (`no-shared-writes`: sums per-lane counters only on cold `DurableFlusher` checks).
+    #[inline]
+    pub(crate) fn committed_commits(&self) -> u64 {
+        let mut total = self.serial_commits.load(Ordering::Acquire);
+        for lane in &self.par_lanes {
+            total = total.saturating_add(lane.commits.load(Ordering::Acquire));
+        }
+        total
+    }
+
     /// Assigns a unique strictly ascending per-lane timestamp within the active parallel epoch
     /// under `publish_gate.read()` with zero shared cache-line writes (`no-shared-writes`).
     /// Leaves `epoch_base + 1` empty so an unsealed/torn tail epoch is never replayed by the
@@ -7515,6 +7533,7 @@ impl Clock {
         if lane.max_ts.load(Ordering::Relaxed) < ts {
             lane.max_ts.fetch_max(ts, Ordering::Release);
         }
+        lane.commits.fetch_add(1, Ordering::Release);
         Ok(ts)
     }
 
@@ -15892,6 +15911,9 @@ impl Versioned {
                     }
                 }
             }
+        }
+        if has_changes {
+            self.clock.serial_commits.fetch_add(1, Ordering::Release);
         }
         *ctx.batch_ts = ts;
         Ok(ts)

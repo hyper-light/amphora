@@ -1480,15 +1480,17 @@ impl Regroup {
             .map(|dur| (dur, prev_released));
     }
 
-    /// Until when the next flush is worth holding for the `missing` released clients not back yet,
-    /// while `waiting` commits wait on it: not at all unless what the returning save (a flush, less
-    /// the time they are expected to take) passes what the waiting lose (that time); then no longer
-    /// than it takes the waiting to lose as much as the missing could save.
+    /// Returns `(expected_until, max_until)` when holding the next flush pays for the `missing`
+    /// released clients not back yet while `waiting` commits wait on it:
+    /// - `expected_until = ended + expected_back` (measured return duration scaled up by
+    ///   `missing / back_count` when `missing > back_count`, never below `back_dur`),
+    /// - `max_until = ended + share` (`flush * missing / (waiting + missing)`, where what
+    ///   `waiting` lose equals what `missing` save).
     ///
-    /// Expected return time scales up by `missing / back_count` whenever `missing > back_count`
-    /// (never down below `back_dur`): under a steady CPU-paced arrival stream a small fast flush
-    /// never fools a much larger following batch into waiting past a flush duration.
-    fn hold_until(&self, waiting: u64, missing: u64) -> Option<Instant> {
+    /// Re-evaluating after `expected_until` lets [`DurableFlusher::hold_for_returning`] flush
+    /// promptly when almost all clients returned and a single straggler remains (`waiting >>
+    /// missing`), while still holding up to `max_until` when a full wave is genuinely in flight.
+    fn hold_step(&self, waiting: u64, missing: u64) -> Option<(Instant, Instant)> {
         if missing == 0 {
             return None;
         }
@@ -1518,7 +1520,16 @@ impl Regroup {
         let share = flush_ns
             .checked_mul(u128::from(missing))?
             .checked_div(u128::from(waiting).checked_add(u128::from(missing))?)?;
-        ended.checked_add(Duration::from_nanos(u64::try_from(share).ok()?))
+        let max_until = ended.checked_add(Duration::from_nanos(u64::try_from(share).ok()?))?;
+        let expected_until =
+            ended.checked_add(Duration::from_nanos(u64::try_from(expected_back_ns).ok()?))?;
+        Some((expected_until, max_until))
+    }
+
+    #[cfg(test)]
+    fn hold_until(&self, waiting: u64, missing: u64) -> Option<Instant> {
+        self.hold_step(waiting, missing)
+            .map(|(_, max_until)| max_until)
     }
 }
 
@@ -1709,62 +1720,109 @@ impl DurableFlusher {
         woke_async
     }
 
-    /// Asks for a flush through `ts`. The one request that brings the clients the last flush
-    /// released back to their number notes when, and wakes a flusher holding a flush for them.
+    /// Asks for a flush through `ts`. The request that brings cumulative write commits up to the
+    /// last flush's `regroup_at` target records when those clients returned and wakes a flusher
+    /// holding for them (using exact commit counts rather than strided parallel-epoch timestamps).
     #[inline]
-    fn request(&self, ts: Ts) {
-        let before = self.requested.fetch_max(ts, Ordering::SeqCst);
-        let at = self.regroup_at.load(Ordering::SeqCst);
-        if at == 0 || before >= at || ts < at {
+    fn request(&self, db: &Database, ts: Ts) {
+        self.requested.fetch_max(ts, Ordering::SeqCst);
+        let at = self.regroup_at.load(Ordering::Acquire);
+        if at == 0 || self.regrouped_us.load(Ordering::Relaxed) != u64::MAX {
+            return;
+        }
+        if db.v.clock.committed_commits() < at {
             return;
         }
         let now = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        self.regrouped_us.store(now, Ordering::SeqCst);
-        if self.holding.load(Ordering::SeqCst) {
+        if self
+            .regrouped_us
+            .compare_exchange(u64::MAX, now, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+            && self.holding.load(Ordering::SeqCst)
+        {
             let _g = self.work.lock();
             self.work_cv.notify_one();
         }
     }
 
     /// Holds the flush about to begin for the clients the last one released, while `regroup` says
-    /// it pays: until they are back, the hold's end, or the flusher is told to stop.
+    /// it pays: wakes early when all released commits return, re-evaluates after `expected_until`
+    /// so a lone straggler never stalls a full returned wave, and stops at `max_until` or stop.
     fn hold_for_returning(&self, db: &Database, regroup: &Regroup) {
-        let missing = |at: u64| at.saturating_sub(self.requested.load(Ordering::SeqCst));
-        let at = self.regroup_at.load(Ordering::SeqCst);
-        if missing(at) == 0 {
+        let at = self.regroup_at.load(Ordering::Acquire);
+        if at == 0 {
             return;
         }
-        let clock = &db.v.clock;
-        let newest = clock.newest_committed();
-        let waiting = newest.saturating_sub(clock.durable_published());
-        let est_missing = at.saturating_sub(self.requested.load(Ordering::SeqCst).max(newest));
-        let Some(until) = regroup.hold_until(waiting, est_missing) else {
+        let committed = db.v.clock.committed_commits();
+        let initial_missing = at.saturating_sub(committed);
+        if initial_missing == 0 {
+            return;
+        }
+        let durable_commits = db.redo.counters().records;
+        let initial_waiting = committed.saturating_sub(durable_commits);
+        let Some((expected_until, max_until)) = regroup.hold_step(initial_waiting, initial_missing)
+        else {
             return;
         };
-        if Instant::now() >= until {
+        if Instant::now() >= max_until {
             return;
         }
         let mut work = self.work.lock();
         self.holding.store(true, Ordering::SeqCst);
-        while missing(at) > 0 && !work.stop && !self.has_error.load(Ordering::Acquire) {
-            if self.work_cv.wait_until(&mut work, until).timed_out() {
+        let mut cur_expected = expected_until;
+        let mut cur_max = max_until;
+        loop {
+            if work.stop || self.has_error.load(Ordering::Acquire) {
                 break;
+            }
+            let committed_now = db.v.clock.committed_commits();
+            let missing_now = at.saturating_sub(committed_now);
+            if missing_now == 0 {
+                break;
+            }
+            let now = Instant::now();
+            if now >= cur_max {
+                break;
+            }
+            let target = if now < cur_expected {
+                cur_expected.min(cur_max)
+            } else {
+                cur_max
+            };
+            let timed_out = self.work_cv.wait_until(&mut work, target).timed_out();
+            if timed_out {
+                let committed_after = db.v.clock.committed_commits();
+                let missing_after = at.saturating_sub(committed_after);
+                if missing_after == 0 {
+                    break;
+                }
+                let waiting_after = committed_after.saturating_sub(durable_commits);
+                let Some((next_expected, next_max)) =
+                    regroup.hold_step(waiting_after, missing_after)
+                else {
+                    break;
+                };
+                if Instant::now() >= next_max {
+                    break;
+                }
+                cur_expected = next_expected;
+                cur_max = next_max;
             }
         }
         self.holding.store(false, Ordering::SeqCst);
     }
 
     /// Tells `regroup` the flush that began at `began` ended with `released` commits durable, and
-    /// counts its clients' return from here.
+    /// counts its clients' return from `committed_commits() + released`.
     fn regroup_after(&self, db: &Database, regroup: &mut Regroup, began: Instant, released: u64) {
         let us = self.regrouped_us.swap(u64::MAX, Ordering::SeqCst);
         let back = regroup.last.filter(|_| us != u64::MAX).map(|(ended, _)| {
             Duration::from_micros(us).saturating_sub(ended.saturating_duration_since(self.started))
         });
         regroup.flushed(Instant::now(), began.elapsed(), released, back);
-        let newest = db.v.clock.newest_committed();
+        let committed = db.v.clock.committed_commits();
         self.regroup_at
-            .store(newest.saturating_add(released), Ordering::SeqCst);
+            .store(committed.saturating_add(released), Ordering::SeqCst);
     }
 
     #[inline]
@@ -1784,7 +1842,7 @@ impl DurableFlusher {
             return Ok(true);
         }
         self.current_error(&db.redo)?;
-        self.request(ts);
+        self.request(db, ts);
         #[cfg(test)]
         if let Some(hook) = self.before_push.lock().take() {
             hook();
@@ -1861,7 +1919,7 @@ impl DurableFlusher {
             return Ok(());
         }
         self.current_error(&db.redo)?;
-        self.request(ts);
+        self.request(db, ts);
         self.sync_waiters.fetch_add(1, Ordering::SeqCst);
         struct SyncWaitGuard<'a>(&'a AtomicUsize);
         impl Drop for SyncWaitGuard<'_> {
@@ -6369,7 +6427,7 @@ impl Database {
             return;
         }
         let flusher = self.durable_flusher();
-        flusher.request(target_ts);
+        flusher.request(self, target_ts);
         flusher.kick_if_sleeping();
     }
 
@@ -14092,11 +14150,16 @@ mod seal_settlement_tests {
         slow.flushed(ended, ms(4), 100, None);
         slow.flushed(ended, ms(4), 50, Some(ms(5)));
         assert_eq!(slow.hold_until(20, 50), None);
-        // Two-wave merge into one wave (16 -> 31 returning quickly, 1 waiting) still holds.
+        // Two-wave merge into one wave (16 -> 31 returning quickly, 1 waiting) still holds, and
+        // `hold_step` exposes `expected_until < max_until` so a single straggler re-evaluates to
+        // a short cutoff instead of stalling 31 returned clients for ~4 ms.
         let mut merged = super::Regroup::default();
         merged.flushed(ended, ms(4), 16, None);
         merged.flushed(ended, ms(4), 32, Some(Duration::from_micros(500)));
         assert!(merged.hold_until(1, 31).is_some());
+        let (exp_u, max_u) = merged.hold_step(1, 31).unwrap();
+        assert!(exp_u < max_u);
+        assert_eq!(merged.hold_step(31, 1), None);
     }
 
     /// AC-T1.1.1, T-PG.10.1: a held flush never waits on a client that doesn't come back. Do: make

@@ -13,7 +13,7 @@ use crate::function::Func;
 use crate::pg_catalog_vtab::{PgCatalog, PgCatalogTable};
 use crate::schema::{BTreeTable, PrimaryKeyLayout, Schema};
 use crate::sync::atomic::{AtomicU32, Ordering};
-use crate::sync::{Arc, Mutex};
+use crate::sync::Arc;
 use crate::{Connection, LimboError, Numeric, Value};
 use amphora_engine_parser::ast;
 use amphora_pg_analysis::datetime::TimeZone;
@@ -22,7 +22,6 @@ use amphora_pg_analysis::{array, coerce, lower, Column, Relations, Session, Valu
 use amphora_pg_catalog::data::type_oid;
 use amphora_pg_catalog::{Proc, SearchPath};
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 /// What follows the prefix in a stored definition: `/* pg_class.oid <oid> */ ` or
@@ -41,10 +40,6 @@ pub struct PostgresDialect {
     /// and an open loads ([`super::Dialect::load_next_oid`]): a reopen continues from it, never
     /// from the OIDs live tables hold (section 7).
     next_oid: AtomicU32,
-    /// The last rowid given in each table, by its root page, once one was asked for since the database
-    /// was opened. PostgreSQL's rows have no rowid, so two sessions' inserts never meet on one: each is
-    /// given once, a rolled-back transaction's too.
-    rowids: Mutex<HashMap<i64, i64>>,
 }
 
 impl Default for PostgresDialect {
@@ -57,7 +52,6 @@ impl PostgresDialect {
     pub fn new() -> Self {
         Self {
             next_oid: AtomicU32::new(amphora_pg_catalog::FIRST_NORMAL_OBJECT_ID),
-            rowids: Mutex::new(HashMap::new()),
         }
     }
 
@@ -326,21 +320,20 @@ impl super::Dialect for PostgresDialect {
         ))
     }
 
+    /// Standalone PostgreSQL delegates auto-rowid allocation to the storage's lock-free per-tree
+    /// `VTree::rowid_alloc` (`Ok(None)`) so VDBE `INSERT`, `COPY`/`bulk_insert_rows`,
+    /// `FreshCopySession`, and `DirectPlan::PointInsert` share one unified monotonic counter
+    /// (`T-PG.9.3`, `AC-NS.2.1`).
     fn next_rowid(
         &self,
-        root_page: i64,
-        largest: &mut dyn FnMut() -> crate::Result<Option<i64>>,
+        _root_page: i64,
+        _largest: &mut dyn FnMut() -> crate::Result<Option<i64>>,
     ) -> crate::Result<Option<i64>> {
-        let mut rowids = self.rowids.lock();
-        let last = match rowids.get(&root_page) {
-            Some(last) => *last,
-            None => largest()?.unwrap_or_default(),
-        };
-        let next = last.checked_add(1).ok_or(LimboError::DatabaseFull)?;
-        rowids.insert(root_page, next);
-        Ok(Some(next))
+        Ok(None)
     }
 
+    /// Kept `true` because `ReplicatedPostgresDialect` delegates `allocates_own_rowids()` here
+    /// while overriding `next_rowid()` with Raft `RowidShare`-partitioned counters.
     fn allocates_own_rowids(&self) -> bool {
         true
     }

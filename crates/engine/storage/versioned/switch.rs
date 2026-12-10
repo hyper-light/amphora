@@ -908,13 +908,19 @@ impl Storage {
         }
     }
 
-    /// Lock-free committed `schema_cookie` read (single `Acquire` load, zero mutex acquisition —
-    /// `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.2`).
+    /// Lock-free committed `schema_cookie` read (single `Acquire` load when no DDL header write
+    /// is in flight; falls back to the authoritative `db.schema_cookie()` while
+    /// [`SchemaHeaderWriteGuard`] holds an odd generation so concurrent `CheckSchemaCookie`
+    /// never observes a pre-commit stale cookie after `catalog.changed_at` / `visible` advance —
+    /// `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.2`, `AC-NS.2.1`).
     #[inline]
     #[must_use]
     pub fn schema_cookie(&self) -> u32 {
-        u32::try_from(self.read_hot.schema_cookie_packed.load(Ordering::Acquire) & 0xffff_ffff)
-            .unwrap_or(0)
+        let packed = self.read_hot.schema_cookie_packed.load(Ordering::Acquire);
+        if ((packed >> 32) & 1) != 0 {
+            return self.current_gen.load().db.schema_cookie();
+        }
+        u32::try_from(packed & 0xffff_ffff).unwrap_or(0)
     }
 
     /// True iff no schema header write is in flight and the verified committed schema cookie
@@ -9121,8 +9127,8 @@ impl Switch {
             }
         };
         let sp = {
-            let guard = shared.lock();
-            let Some(txn) = guard.as_ref() else {
+            let mut guard = shared.lock();
+            let Some(txn) = guard.as_mut() else {
                 drop(guard);
                 self.rollback_opened_for_fallback_on(gen, opened_txn)?;
                 return Ok(None);
@@ -9135,6 +9141,10 @@ impl Switch {
                 drop(guard);
                 self.rollback_opened_for_fallback_on(gen, opened_txn)?;
                 return Ok(None);
+            }
+            if txn.has_staged_fresh_trees() {
+                let mut d = Descender::new();
+                gen.db.v.demote_staged_fresh_trees(&mut d, txn)?;
             }
             if in_txn {
                 Some(txn.savepoint())
@@ -17086,6 +17096,48 @@ mod tests {
         let final_db = storage.db().schema_cookie();
         assert_eq!(storage.schema_cookie(), final_db);
         assert!(final_db > 0);
+    }
+
+    /// Regression (`AC-NS.2.1`): while [`SchemaHeaderWriteGuard`] holds an odd generation (e.g.
+    /// after `CREATE INDEX` commits `HeaderDelta::schema_cookie` and `catalog.changed_at` while
+    /// waiting on `DurableFlusher` before publishing the new `Schema`), `Storage::schema_cookie()`
+    /// and idle `Switch::effective_schema_cookie()` must return the authoritative committed
+    /// `db.schema_cookie()` rather than the pre-guard stale cookie in `schema_cookie_packed`.
+    #[test]
+    fn schema_cookie_reads_authoritative_db_cookie_while_header_write_guard_active() {
+        let storage = super::open(":memory:", true, None).unwrap();
+        let reader = super::Switch::new(Arc::clone(&storage));
+        storage
+            .commit_header_delta(super::HeaderDelta::schema_cookie(1))
+            .unwrap();
+        assert_eq!(storage.schema_cookie(), 1);
+        assert_eq!(reader.effective_schema_cookie(), 1);
+        assert!(storage.schema_cookie_matches(1));
+
+        let guard = storage.begin_schema_header_write();
+        assert!(!storage.schema_cookie_matches(1));
+        assert_eq!(storage.cached_schema_cookie(), None);
+        assert_eq!(storage.schema_cookie(), 1);
+
+        // Simulate `main.finish(false)` committing cookie=2 while `_header_guard` is still held.
+        let mut d = super::Descender::new();
+        let db = storage.db();
+        let mut txn = db.begin().unwrap();
+        db.set_header_delta(&mut txn, super::HeaderDelta::schema_cookie(2))
+            .unwrap();
+        db.commit(txn, &mut d, db.lane(), false).unwrap();
+
+        assert_eq!(storage.schema_cookie(), 2);
+        assert_eq!(reader.effective_schema_cookie(), 2);
+        assert!(!storage.schema_cookie_matches(1));
+        assert!(!storage.schema_cookie_matches(2));
+        assert_eq!(storage.cached_schema_cookie(), None);
+
+        drop(guard);
+        assert_eq!(storage.schema_cookie(), 2);
+        assert_eq!(reader.effective_schema_cookie(), 2);
+        assert!(storage.schema_cookie_matches(2));
+        assert_eq!(storage.cached_schema_cookie(), Some(2));
     }
 
     /// R2 Finding #1: `db.collect()` preserves `HeaderHistory` for a pinned wait-free
