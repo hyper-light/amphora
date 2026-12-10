@@ -100,24 +100,81 @@ impl RefusalReason {
     }
 }
 
-/// Lock-free atomic daemon telemetry read directly by `/metrics` without taking any lock.
+/// 128-byte cache-line-aligned per-shard counter bank eliminating cross-core false sharing
+/// across `hyper-rt` shards (128B matches Apple Silicon L1/L2 cache lines and spans two 64B x86/ARM
+/// cache lines).
+#[repr(align(128))]
 #[derive(Default)]
-pub struct DaemonMetrics {
-    sessions_active: [AtomicU64; 3],
-    sessions_limit: AtomicU64,
+struct MetricShard {
     connections_accepted: [AtomicU64; 4],
-    connections_refused: [AtomicU64; 4],
     queries_ok: [AtomicU64; 3],
     queries_err: [AtomicU64; 3],
     query_duration_ns: [AtomicU64; 3],
+}
+
+fn shard_slot_count() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    cores.clamp(1, hyper_rt::registry::MAX_SHARDS.max(1))
+}
+
+fn current_metric_shard(len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    if let Some(shard) = hyper_rt::registry::current_shard() {
+        return usize::from(shard).checked_rem(len).unwrap_or(0);
+    }
+    static NEXT_OFF_SHARD_SLOT: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static THREAD_SLOT: usize = usize::try_from(
+            NEXT_OFF_SHARD_SLOT.fetch_add(1, Ordering::Relaxed)
+        )
+        .unwrap_or(0);
+    }
+    let slot = THREAD_SLOT.with(|&s| s);
+    slot.checked_rem(len).unwrap_or(0)
+}
+
+/// Lock-free atomic daemon telemetry read directly by `/metrics` without taking any lock.
+pub struct DaemonMetrics {
+    shards: Box<[MetricShard]>,
+    sessions_active: [AtomicU64; 3],
+    sessions_limit: AtomicU64,
+    connections_refused: [AtomicU64; 4],
     peer_records_shed: AtomicU64,
     scrapes: AtomicU64,
+}
+
+impl Default for DaemonMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DaemonMetrics {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        let count = shard_slot_count();
+        let mut shards = Vec::with_capacity(count);
+        for _ in 0..count {
+            shards.push(MetricShard::default());
+        }
+        Self {
+            shards: shards.into_boxed_slice(),
+            sessions_active: std::array::from_fn(|_| AtomicU64::new(0)),
+            sessions_limit: AtomicU64::new(0),
+            connections_refused: std::array::from_fn(|_| AtomicU64::new(0)),
+            peer_records_shed: AtomicU64::new(0),
+            scrapes: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn local_shard(&self) -> Option<&MetricShard> {
+        let idx = current_metric_shard(self.shards.len());
+        self.shards.get(idx)
     }
 
     pub fn set_sessions_limit(&self, limit: u64) {
@@ -125,7 +182,9 @@ impl DaemonMetrics {
     }
 
     pub fn session_opened(&self, protocol: Protocol) {
-        if let Some(counter) = self.connections_accepted.get(protocol.index()) {
+        if let Some(shard) = self.local_shard()
+            && let Some(counter) = shard.connections_accepted.get(protocol.index())
+        {
             counter.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(gauge) = self.sessions_active.get(protocol.index()) {
@@ -142,7 +201,9 @@ impl DaemonMetrics {
     }
 
     pub fn connection_accepted(&self, protocol: Protocol) {
-        if let Some(counter) = self.connections_accepted.get(protocol.index()) {
+        if let Some(shard) = self.local_shard()
+            && let Some(counter) = shard.connections_accepted.get(protocol.index())
+        {
             counter.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -155,18 +216,21 @@ impl DaemonMetrics {
 
     pub fn queries_finished(&self, protocol: Protocol, ok: u64, err: u64, elapsed: Duration) {
         let idx = protocol.index();
+        let Some(shard) = self.local_shard() else {
+            return;
+        };
         if ok > 0
-            && let Some(counter) = self.queries_ok.get(idx)
+            && let Some(counter) = shard.queries_ok.get(idx)
         {
             counter.fetch_add(ok, Ordering::Relaxed);
         }
         if err > 0
-            && let Some(counter) = self.queries_err.get(idx)
+            && let Some(counter) = shard.queries_err.get(idx)
         {
             counter.fetch_add(err, Ordering::Relaxed);
         }
         if (ok > 0 || err > 0)
-            && let Some(ns_slot) = self.query_duration_ns.get(idx)
+            && let Some(ns_slot) = shard.query_duration_ns.get(idx)
         {
             let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
             if ns > 0 {
@@ -181,6 +245,46 @@ impl DaemonMetrics {
         } else {
             self.queries_finished(protocol, 0, 1, elapsed);
         }
+    }
+
+    fn sum_connections_accepted(&self, idx: usize) -> u64 {
+        self.shards.iter().fold(0u64, |acc, s| {
+            acc.saturating_add(
+                s.connections_accepted
+                    .get(idx)
+                    .map_or(0, |c| c.load(Ordering::Relaxed)),
+            )
+        })
+    }
+
+    fn sum_queries_ok(&self, idx: usize) -> u64 {
+        self.shards.iter().fold(0u64, |acc, s| {
+            acc.saturating_add(
+                s.queries_ok
+                    .get(idx)
+                    .map_or(0, |c| c.load(Ordering::Relaxed)),
+            )
+        })
+    }
+
+    fn sum_queries_err(&self, idx: usize) -> u64 {
+        self.shards.iter().fold(0u64, |acc, s| {
+            acc.saturating_add(
+                s.queries_err
+                    .get(idx)
+                    .map_or(0, |c| c.load(Ordering::Relaxed)),
+            )
+        })
+    }
+
+    fn sum_query_duration_ns(&self, idx: usize) -> u64 {
+        self.shards.iter().fold(0u64, |acc, s| {
+            acc.saturating_add(
+                s.query_duration_ns
+                    .get(idx)
+                    .map_or(0, |c| c.load(Ordering::Relaxed)),
+            )
+        })
     }
 
     pub fn peer_record_shed(&self) {
@@ -400,10 +504,7 @@ pub fn render_metrics(ctx: &MetricsContext) -> String {
         "# TYPE amphora_daemon_connections_accepted_total counter"
     );
     for proto in Protocol::ALL {
-        let val = m
-            .connections_accepted
-            .get(proto.index())
-            .map_or(0, |c| c.load(Ordering::Relaxed));
+        let val = m.sum_connections_accepted(proto.index());
         let _ = writeln!(
             out,
             "amphora_daemon_connections_accepted_total{{protocol=\"{}\"}} {val}",
@@ -437,14 +538,8 @@ pub fn render_metrics(ctx: &MetricsContext) -> String {
     );
     let _ = writeln!(out, "# TYPE amphora_daemon_queries_total counter");
     for proto in Protocol::QUERY_PROTOCOLS {
-        let ok = m
-            .queries_ok
-            .get(proto.index())
-            .map_or(0, |c| c.load(Ordering::Relaxed));
-        let err = m
-            .queries_err
-            .get(proto.index())
-            .map_or(0, |c| c.load(Ordering::Relaxed));
+        let ok = m.sum_queries_ok(proto.index());
+        let err = m.sum_queries_err(proto.index());
         let _ = writeln!(
             out,
             "amphora_daemon_queries_total{{protocol=\"{}\",outcome=\"ok\"}} {ok}",
@@ -466,10 +561,7 @@ pub fn render_metrics(ctx: &MetricsContext) -> String {
         "# TYPE amphora_daemon_query_duration_seconds_total counter"
     );
     for proto in Protocol::QUERY_PROTOCOLS {
-        let ns = m
-            .query_duration_ns
-            .get(proto.index())
-            .map_or(0, |c| c.load(Ordering::Relaxed));
+        let ns = m.sum_query_duration_ns(proto.index());
         let secs = ns as f64 / 1_000_000_000.0;
         let _ = writeln!(
             out,
