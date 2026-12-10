@@ -47,7 +47,7 @@ use super::unix::{PgUnixServing, serve_pg_unix};
 use super::wire::{self, PgError, SqlState};
 #[cfg(feature = "cli")]
 use crate::memory::StorageMemory;
-use crate::memory::{Budget, Charge, Use};
+use crate::memory::{Budget, Charge, ShardCharge, Use};
 
 const TARGET: &str = "amphora.postgres.listener";
 
@@ -412,6 +412,52 @@ async fn take_unread_unix(local: &LocalStream, limit: usize) -> Result<usize, Rt
     Ok(taken)
 }
 
+/// What [`PgTransport::wait_readable`] obtained after parking.
+enum WakeRead {
+    /// Transport is readable (TLS decrypts into its own record buffer).
+    Ready,
+    /// Peer closed its write side cleanly.
+    Eof,
+    /// `n` bytes were read into the caller's inline peek buffer.
+    Peek(usize),
+    /// `n` bytes were read in a single call into a shard-pooled `PQ_RECV_BUFFER_SIZE` buffer.
+    Buf(Vec<u8>, usize),
+}
+
+thread_local! {
+    /// One reusable `PQ_RECV_BUFFER_SIZE` buffer per shard thread so active pipelined sessions
+    /// avoid per-batch `malloc`/`memset(8192)`/`free` while parked sessions hold zero heap bytes
+    /// (`AC-MB.1.2`).
+    static SHARD_RECV_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_shard_recv_buf() -> Vec<u8> {
+    let pooled = SHARD_RECV_BUF.with(|slot| match slot.try_borrow_mut() {
+        Ok(mut buf) if buf.len() == PQ_RECV_BUFFER_SIZE => std::mem::take(&mut *buf),
+        _ => Vec::new(),
+    });
+    if pooled.len() == PQ_RECV_BUFFER_SIZE {
+        return pooled;
+    }
+    let mut buf = Vec::new();
+    buf.reserve_exact(PQ_RECV_BUFFER_SIZE);
+    buf.resize(PQ_RECV_BUFFER_SIZE, 0);
+    buf
+}
+
+fn return_shard_recv_buf(buf: Vec<u8>) {
+    if buf.len() != PQ_RECV_BUFFER_SIZE || buf.capacity() != PQ_RECV_BUFFER_SIZE {
+        return;
+    }
+    SHARD_RECV_BUF.with(|slot| {
+        if let Ok(mut cached) = slot.try_borrow_mut()
+            && cached.is_empty()
+        {
+            *cached = buf;
+        }
+    });
+}
+
 /// Active transport under one PostgreSQL wire session: plaintext TCP before upgrade, TLS after,
 /// a local Unix domain socket stream, or a local client's shared-memory rings.
 pub(crate) enum PgTransport {
@@ -481,20 +527,37 @@ impl PgTransport {
         }
     }
 
-    /// Waits for the client's next bytes and reads the first of them into `peek`, so a parked session
-    /// holds no heap bytes: how many, zero at the peer's end. `None` on TLS, whose records are opened
-    /// into a buffer of their own: the socket is readable.
-    async fn wait_readable(&mut self, peek: &mut [u8]) -> Result<Option<usize>, TlsIoError> {
+    /// Waits for the client's next bytes while the parked session holds zero heap buffer:
+    /// plaintext TCP awaits readiness and completes one `PQ_RECV_BUFFER_SIZE` read into a
+    /// shard-pooled buffer; Unix and shared-memory streams read into `peek`; TLS awaits readiness.
+    async fn wait_readable(&mut self, peek: &mut [u8]) -> Result<WakeRead, TlsIoError> {
         match self {
-            Self::Plain(stream) => stream
-                .read(peek)
-                .await
-                .map(Some)
-                .map_err(TlsIoError::Socket),
-            Self::Tls(tls) => tls.readable().await.map(|()| None),
+            Self::Plain(stream) => loop {
+                stream.readable().await.map_err(TlsIoError::Socket)?;
+                let mut buf = take_shard_recv_buf();
+                match stream.try_read(&mut buf) {
+                    Ok(Some(0)) => {
+                        return_shard_recv_buf(buf);
+                        return Ok(WakeRead::Eof);
+                    }
+                    Ok(Some(n)) => return Ok(WakeRead::Buf(buf, n)),
+                    Ok(None) => return_shard_recv_buf(buf),
+                    Err(err) => {
+                        return_shard_recv_buf(buf);
+                        return Err(TlsIoError::Socket(err));
+                    }
+                }
+            },
+            Self::Tls(tls) => tls.readable().await.map(|()| WakeRead::Ready),
             #[cfg(unix)]
-            Self::Unix(local) => local.read(peek).await.map(Some).map_err(TlsIoError::Socket),
-            Self::Shm(shm) => shm.read(peek).await.map(Some).map_err(TlsIoError::Ring),
+            Self::Unix(local) => match local.read(peek).await.map_err(TlsIoError::Socket)? {
+                0 => Ok(WakeRead::Eof),
+                n => Ok(WakeRead::Peek(n)),
+            },
+            Self::Shm(shm) => match shm.read(peek).await.map_err(TlsIoError::Ring)? {
+                0 => Ok(WakeRead::Eof),
+                n => Ok(WakeRead::Peek(n)),
+            },
         }
     }
 
@@ -567,6 +630,34 @@ impl Inbox {
         self.tail = n.min(self.inline.len());
     }
 
+    /// Copies `src` (`<= WAKE_PEEK_BYTES`) into `inline` while `self` holds no heap buffer and no
+    /// prior unread bytes.
+    fn fill_inline_from(&mut self, src: &[u8]) {
+        let n = src.len().min(self.inline.len());
+        if let (Some(dst), Some(bytes)) = (self.inline.get_mut(..n), src.get(..n)) {
+            dst.copy_from_slice(bytes);
+            self.head = 0;
+            self.tail = n;
+        }
+    }
+
+    /// Adopts a shard-pooled `buf` already holding `n` unread bytes at `0..n` when `self` is empty
+    /// and has no heap buffer, avoiding any copy or allocation.
+    fn adopt_buf(&mut self, buf: Vec<u8>, n: usize) {
+        self.buf = buf;
+        self.head = 0;
+        self.tail = n.min(self.buf.len());
+    }
+
+    /// Copies `bytes` onto the end of the heap buffer after [`Self::make_room`].
+    fn append_bytes(&mut self, bytes: &[u8]) {
+        let end = self.tail.saturating_add(bytes.len());
+        if let Some(dst) = self.buf.get_mut(self.tail..end) {
+            dst.copy_from_slice(bytes);
+            self.tail = end;
+        }
+    }
+
     /// Copies `n` bytes read into [`Self::peek_buf`] onto the end of the heap buffer after
     /// [`Self::make_room`].
     fn append_peek(&mut self, n: usize) {
@@ -594,8 +685,12 @@ impl Inbox {
             if len == 0 {
                 return;
             }
-            self.buf.reserve_exact(len);
-            self.buf.resize(len, 0);
+            if len == PQ_RECV_BUFFER_SIZE {
+                self.buf = take_shard_recv_buf();
+            } else {
+                self.buf.reserve_exact(len);
+                self.buf.resize(len, 0);
+            }
             if unread > 0
                 && let (Some(dst), Some(src)) = (
                     self.buf.get_mut(..unread),
@@ -665,7 +760,8 @@ impl Inbox {
 
     /// Gives the heap buffer back: an idle session holds no receive room (AC-MB.1.2).
     fn release(&mut self) {
-        self.buf = Vec::new();
+        let buf = std::mem::take(&mut self.buf);
+        return_shard_recv_buf(buf);
         self.head = 0;
         self.tail = 0;
     }
@@ -1145,8 +1241,9 @@ pub(crate) async fn drive_pg_session<R: Roles>(
     let mut inbox = Inbox::default();
     let mut out = Vec::new();
     let mut fences = Fences::default();
-    // The charge for what `inbox` holds: exactly its length, taken before it grows.
-    let mut held: Option<Charge> = None;
+    // The charge for what `inbox` holds: exactly its length, taken from the shard's lockless
+    // credit before it grows (zero `Arc` refcount churn and zero OS calls in steady state).
+    let mut held: Option<ShardCharge<'_>> = None;
     let mut drive = Drive::Step;
     let mut auth_timer = policy.auth_deadline.map(|d| Box::pin(sleep(nanos(d))));
     let mut last_read_short = false;
@@ -1301,13 +1398,54 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                 match race_auth_deadline(conn.wait_readable(inbox.peek_buf()), &mut auth_timer)
                     .await
                 {
-                    Some(Ok(None)) => {}
-                    Some(Ok(Some(0))) => {
+                    Some(Ok(WakeRead::Ready)) => {}
+                    Some(Ok(WakeRead::Eof)) => {
                         return Ended::PeerClosed {
                             partial: !inbox.is_empty(),
                         };
                     }
-                    Some(Ok(Some(n))) => {
+                    Some(Ok(WakeRead::Buf(buf, n))) => {
+                        if inbox.is_empty() && n < WAKE_PEEK_BYTES {
+                            inbox.fill_inline_from(buf.get(..n).unwrap_or_default());
+                            return_shard_recv_buf(buf);
+                            last_read_short = true;
+                        } else {
+                            let target = total.max(inbox.len().saturating_add(n));
+                            let len = inbox.wanted(target, PQ_RECV_BUFFER_SIZE);
+                            if policy.charge_frames
+                                && let Err((charge, refusal)) = charge_inbox(budget, &mut held, len)
+                            {
+                                return_shard_recv_buf(buf);
+                                let unread = total.saturating_sub(inbox.len().saturating_add(n));
+                                inbox.release();
+                                let refused = Refused {
+                                    charge,
+                                    unread,
+                                    refusal,
+                                };
+                                return refuse_frame(
+                                    conn,
+                                    &mut out,
+                                    &mut fences,
+                                    &mut session,
+                                    refused,
+                                )
+                                .await;
+                            }
+                            last_read_short = n < buf.len();
+                            if inbox.is_empty()
+                                && inbox.buf.is_empty()
+                                && len == PQ_RECV_BUFFER_SIZE
+                            {
+                                inbox.adopt_buf(buf, n);
+                            } else {
+                                inbox.make_room(len, target, PQ_RECV_BUFFER_SIZE);
+                                inbox.append_bytes(buf.get(..n).unwrap_or_default());
+                                return_shard_recv_buf(buf);
+                            }
+                        }
+                    }
+                    Some(Ok(WakeRead::Peek(n))) => {
                         if inbox.is_empty() && n < WAKE_PEEK_BYTES {
                             inbox.filled_inline(n);
                             last_read_short = true;
@@ -1514,9 +1652,9 @@ fn take_unread(plain: &TcpStream, limit: usize) -> Result<usize, hyper_rt::RtErr
 
 /// Charges the `len` bytes `inbox` is about to hold ([`Inbox::wanted`]) before it grows: a charge
 /// already that size is kept. `Err` names the charge the budget refused.
-fn charge_inbox(
-    budget: &Arc<Budget>,
-    held: &mut Option<Charge>,
+fn charge_inbox<'a>(
+    budget: &'a Budget,
+    held: &mut Option<ShardCharge<'a>>,
     len: usize,
 ) -> Result<(), (u64, amphora_api::Refusal)> {
     let charge = u64::try_from(len).unwrap_or(u64::MAX);
@@ -1525,7 +1663,7 @@ fn charge_inbox(
     }
     drop(held.take());
     let taken = budget
-        .take(Use::Sessions, charge)
+        .take_sharded_borrowed(Use::Sessions, charge)
         .map_err(|refusal| (charge, refusal))?;
     *held = Some(taken);
     Ok(())
@@ -1571,7 +1709,7 @@ async fn refuse_frame(
 /// spare leased session bytes return to the shared budget.
 fn park(
     inbox: &mut Inbox,
-    held: &mut Option<Charge>,
+    held: &mut Option<ShardCharge<'_>>,
     out: &mut Vec<u8>,
     conn: &mut PgTransport,
     session: &mut Session,

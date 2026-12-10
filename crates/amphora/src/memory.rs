@@ -465,6 +465,45 @@ struct QueueHooks {
     hooks: Vec<(u64, PressureHook)>,
 }
 
+/// Per-use live and pre-authorized credit counters for one shard slot.
+#[derive(Default)]
+struct UseSlot {
+    /// Bytes actively charged by callers on this shard (counted in [`Budget::held`]).
+    live: AtomicU64,
+    /// Pre-authorized spare credit owned by this shard, already counted in `Budget::reserved`.
+    credit: AtomicU64,
+}
+
+/// 128-byte cache-line-aligned per-shard memory credit bank eliminating cross-core false sharing
+/// across Apple Silicon (128 B lines) and x86_64/arm64 (64 B adjacent-line prefetcher pairs).
+#[repr(align(128))]
+#[derive(Default)]
+struct ShardSlot {
+    uses: [UseSlot; 5],
+}
+
+impl ShardSlot {
+    fn of(&self, used: Use) -> &UseSlot {
+        let [queues, images, caches, chunks, sessions] = &self.uses;
+        match used {
+            Use::Queues => queues,
+            Use::Images => images,
+            Use::Caches => caches,
+            Use::Chunks => chunks,
+            Use::Sessions => sessions,
+        }
+    }
+}
+
+/// Number of per-shard credit slots, derived strictly from live host parallelism clamped to
+/// `hyper-rt`'s shard table ceiling (zero picked constants).
+fn shard_slot_count() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    cores.clamp(1, hyper_rt::registry::MAX_SHARDS.max(1))
+}
+
 /// The process's memory budget (MB.1): its limit, read where it runs, shared out to each [`Use`]
 /// as that use's measured bytes. Each use charges what it holds as it takes it ([`Budget::take`])
 /// and gives it back as it lets it go; a use's room is the limit less what everything else holds,
@@ -472,7 +511,19 @@ struct QueueHooks {
 /// No share is picked: a use has what the others leave, as measured now.
 pub struct Budget {
     readings: Box<dyn Readings>,
-    held: [AtomicU64; 5],
+    /// Total bytes reserved against the OS limit per [`Use`]:
+    /// `direct_held[u] + sum_s (shards[s].uses[u].live + shards[s].uses[u].credit)`.
+    reserved: [AtomicU64; 5],
+    /// Live bytes held outside per-shard credit slots (`Budget::take`, `Budget::hold`, and
+    /// off-shard `Lease`s).
+    direct_held: [AtomicU64; 5],
+    /// Per-shard 128 B-aligned live + spare credit slots for lockless steady-state charges on
+    /// `hyper-rt` shards.
+    shards: Box<[ShardSlot]>,
+    /// Serializes cold-path shard credit drains (`credit.swap(0)` + `sub_reserved`) so no
+    /// concurrent reclaimer ever observes `credit == 0` while its bytes remain in `reserved`.
+    /// Never acquired on steady-state hot paths.
+    shard_reclaim: Mutex<()>,
     /// The streams of each use open now, each of which may hold a charge at once ([`Stream`]).
     streams: [AtomicU64; 5],
     /// The holders waiting for room ([`Budget::take_until`]).
@@ -483,8 +534,9 @@ pub struct Budget {
     pressure_waiters: AtomicU64,
     /// Registered store callbacks woken outside every budget lock when room is tight.
     queue_hooks: Mutex<QueueHooks>,
-    /// The spare bytes of each [`Lease`] open on this budget, with its use: a holder short of
-    /// room takes them back ([`Budget::reclaim`]). One entry per live lease, removed as it drops.
+    /// The spare bytes of each off-shard [`Lease`] open on this budget, with its use: a holder
+    /// short of room takes them back ([`Budget::reclaim`]). One entry per live off-shard lease,
+    /// removed as it drops.
     leases: Mutex<Vec<(Use, Arc<Spare>)>>,
 }
 
@@ -576,6 +628,7 @@ pub struct Charge {
     budget: Arc<Budget>,
     used: Use,
     bytes: u64,
+    shard: Option<usize>,
 }
 
 impl Charge {
@@ -588,42 +641,102 @@ impl Charge {
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        self.budget.give(self.used, self.bytes);
+        match self.shard {
+            Some(shard) => self.budget.shard_give(shard, self.used, self.bytes),
+            None => self.budget.give(self.used, self.bytes),
+        }
+    }
+}
+
+/// Borrowed bytes held against a [`Budget`] without `Arc` refcount traffic: on a `hyper-rt`
+/// shard, served from that shard's lockless credit slot and returned to it on drop; off a shard,
+/// charged and returned directly.
+pub struct ShardCharge<'a> {
+    budget: &'a Budget,
+    used: Use,
+    bytes: u64,
+    shard: Option<usize>,
+}
+
+impl ShardCharge<'_> {
+    /// The bytes this charge holds.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for ShardCharge<'_> {
+    fn drop(&mut self) {
+        match self.shard {
+            Some(shard) => self.budget.shard_give(shard, self.used, self.bytes),
+            None => self.budget.give(self.used, self.bytes),
+        }
     }
 }
 
 /// One use's charges handed out from bytes held ahead for them (MB.1, `AC-MB.1.2`): a charge
-/// within the lease's spare bytes takes them with one compare-and-swap on the lease's own counter,
-/// with no reading of the system and no touch of the budget's shared counters. Past them, the
-/// lease gives its spare bytes back and takes what it needs with one reading: the charge's bytes at
-/// least, and up to as much as makes it hold twice what it held (docs/design/memory.md, decision
-/// 2). So `n` equal charges held at once read the system at most `1 + ceil(log2 n)` times while the
-/// room covers them. A charge the room can't cover is refused as [`Budget::take`] refuses the same
-/// bytes with the lease's spare given back, and nothing more is held. A lease that holds nothing
-/// reads the system even for a charge of no bytes, so the refusals of [`Budget::take`]'s are its.
+/// within the lease's spare bytes (or its `hyper-rt` shard's lockless credit slot) takes them
+/// with one atomic update on its own cache line, with no reading of the system and no touch of
+/// the budget's shared counters. Past them, the lease gives its spare bytes back and takes what
+/// it needs with one reading: the charge's bytes at least, and up to as much as makes it hold
+/// twice what it held (docs/design/memory.md, decision 2). So `n` equal charges held at once read
+/// the system at most `1 + ceil(log2 n)` times while the room covers them. A charge the room
+/// can't cover is refused as [`Budget::take`] refuses the same bytes with the spare given back,
+/// and nothing more is held. A lease that holds nothing reads the system even for a charge of no
+/// bytes, so the refusals of [`Budget::take`]'s are its.
 ///
 /// The spare bytes are idle credit: a holder short of room ([`Budget::take`],
 /// [`Budget::take_until`], [`StorageMemory`]) takes them back, and while a holder waits for room
-/// the lease keeps none.
-/// [`Lease::release`] gives them back while it lives; dropping it gives back all it holds, its
-/// live charges' bytes too. It holds its budget, so it may live in what outlives any borrow;
-/// its live charges' count is the owner's alone (`Send`, not `Sync`).
+/// none is kept.
+/// [`Lease::release`] gives an off-shard lease's spare back while it lives (a shard-backed lease
+/// already keeps its idle bytes in its shard's credit slot, outside [`Budget::held`]); dropping
+/// it gives back all it holds, its live charges' bytes too. It holds its budget, so it may live
+/// in what outlives any borrow; its live charges' count is the owner's alone (`Send`, not `Sync`).
 pub struct Lease {
     budget: Arc<Budget>,
     used: Use,
     /// The bytes of the lease's live charges ([`Lease::hold`], [`Lease::take`]).
     out: Cell<u64>,
-    /// Shared with its budget's registry.
-    spare: Arc<Spare>,
+    /// Shard credit slot when created on a `hyper-rt` shard (`None` off-shard).
+    shard: Cell<Option<usize>>,
+    /// Shared with its budget's registry when `shard` is `None`.
+    spare: Option<Arc<Spare>>,
 }
 
 impl Lease {
+    /// Returns this lease's active shard slot if shard-backed, migrating its live balance if the
+    /// owning session moved to a different shard.
+    fn active_shard(&self) -> Option<usize> {
+        let current = self.shard.get()?;
+        if let Some(now) = self.budget.current_shard_slot()
+            && now != current
+        {
+            let out = self.out.get();
+            if out > 0 {
+                self.budget.move_shard_live(current, now, self.used, out);
+            }
+            self.shard.set(Some(now));
+            return Some(now);
+        }
+        Some(current)
+    }
+
     /// `bytes` more charged to the lease's use, for a holder that counts its own and gives them
     /// back with [`Lease::give`] ([`Lease`]).
     pub fn hold(&self, bytes: u64) -> Result<(), Refusal> {
         let out = self.out.get();
-        let from_spare = self
-            .spare
+        if let Some(shard) = self.active_shard() {
+            self.budget.shard_take(shard, self.used, bytes)?;
+            self.out.set(out.saturating_add(bytes));
+            return Ok(());
+        }
+        let Some(spare_slot) = self.spare.as_ref() else {
+            self.budget.take_direct_between(self.used, bytes, bytes)?;
+            self.out.set(out.saturating_add(bytes));
+            return Ok(());
+        };
+        let from_spare = spare_slot
             .bytes
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |spare| {
                 spare.checked_sub(bytes).filter(|_| spare > 0 || out > 0)
@@ -636,7 +749,7 @@ impl Lease {
                 let held = out.saturating_add(spare);
                 bytes.max(held.saturating_mul(2).saturating_sub(out))
             };
-            let granted = self.budget.take_between(self.used, bytes, most)?;
+            let granted = self.budget.take_direct_between(self.used, bytes, most)?;
             self.keep(granted.saturating_sub(bytes));
         }
         self.out.set(out.saturating_add(bytes));
@@ -649,6 +762,10 @@ impl Lease {
         let out = self.out.get();
         let given = bytes.min(out);
         self.out.set(out.saturating_sub(given));
+        if let Some(shard) = self.active_shard() {
+            self.budget.shard_give(shard, self.used, given);
+            return;
+        }
         self.keep(given);
     }
 
@@ -661,13 +778,19 @@ impl Lease {
     /// What the lease holds past its live charges given back to the budget, and the holders
     /// waiting for room woken to look again ([`Budget::give`]).
     pub fn release(&self) {
+        if self.shard.get().is_some() {
+            return;
+        }
         self.give_spare();
     }
 
     /// [`Lease::release`], answering the bytes given back ([`Budget::take_back`]), the waiters
     /// woken past the spare's lock.
     fn give_spare(&self) -> u64 {
-        let spare = self.budget.take_back(self.used, &self.spare);
+        let Some(spare_slot) = self.spare.as_ref() else {
+            return 0;
+        };
+        let spare = self.budget.take_back(self.used, spare_slot);
         if spare > 0 {
             self.budget.waiters.given();
         }
@@ -677,9 +800,11 @@ impl Lease {
     /// The bytes held against the budget for this lease: its live charges' and its spare.
     #[must_use]
     pub fn held(&self) -> u64 {
-        self.out
-            .get()
-            .saturating_add(self.spare.bytes.load(Ordering::SeqCst))
+        let spare = self
+            .spare
+            .as_ref()
+            .map_or(0, |s| s.bytes.load(Ordering::SeqCst));
+        self.out.get().saturating_add(spare)
     }
 
     /// The bytes of the lease's live charges.
@@ -696,8 +821,11 @@ impl Lease {
         if bytes == 0 {
             return;
         }
-        let _ = self
-            .spare
+        let Some(spare_slot) = self.spare.as_ref() else {
+            self.budget.give(self.used, bytes);
+            return;
+        };
+        let _ = spare_slot
             .bytes
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |spare| {
                 Some(spare.saturating_add(bytes))
@@ -712,6 +840,20 @@ impl Drop for Lease {
     /// No charge outlives its lease, and what a holder counts itself ([`Lease::hold`]) goes back
     /// with the rest: all the lease holds goes back, and its spare leaves the budget's registry.
     fn drop(&mut self) {
+        if let Some(shard) = self.shard.get() {
+            let out = self.out.replace(0);
+            if out > 0 {
+                self.budget.shard_give(shard, self.used, out);
+            }
+            return;
+        }
+        let Some(spare_slot) = self.spare.as_ref() else {
+            let out = self.out.replace(0);
+            if out > 0 {
+                self.budget.give(self.used, out);
+            }
+            return;
+        };
         let mut leases = self
             .budget
             .leases
@@ -719,16 +861,16 @@ impl Drop for Lease {
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(at) = leases
             .iter()
-            .position(|(_, spare)| Arc::ptr_eq(spare, &self.spare))
+            .position(|(_, spare)| Arc::ptr_eq(spare, spare_slot))
         {
             leases.swap_remove(at);
         }
         let held = self
             .out
             .replace(0)
-            .saturating_add(self.spare.bytes.swap(0, Ordering::SeqCst));
+            .saturating_add(spare_slot.bytes.swap(0, Ordering::SeqCst));
         if held > 0 {
-            self.budget.sub_held(self.used, held);
+            self.budget.sub_direct(self.used, held);
         }
         drop(leases);
         if held > 0 {
@@ -766,7 +908,7 @@ pub struct StorageMemory(pub Arc<Budget>);
 
 impl amphora_engine::storage::versioned::memory::Source for StorageMemory {
     fn take(&self, what: &'static str, bytes: u64) -> amphora_engine::Result<()> {
-        let held = match self.0.hold_between(Use::Caches, bytes, bytes) {
+        let held = match self.0.hold_direct_between(Use::Caches, bytes, bytes) {
             (Ok(_), _) => Ok(()),
             (Err(Refusal::TooLarge { .. }), Some(limit)) if bytes <= limit => {
                 self.0.reclaim();
@@ -810,9 +952,16 @@ impl Budget {
     /// A budget over `readings`.
     #[must_use]
     pub fn new(readings: Box<dyn Readings>) -> Arc<Self> {
+        let shards = (0..shard_slot_count())
+            .map(|_| ShardSlot::default())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Arc::new(Self {
             readings,
-            held: Default::default(),
+            reserved: Default::default(),
+            direct_held: Default::default(),
+            shards,
+            shard_reclaim: Mutex::new(()),
             streams: Default::default(),
             waiters: Waiters::new(),
             pressure_waiters: AtomicU64::new(0),
@@ -821,11 +970,159 @@ impl Budget {
         })
     }
 
+    /// Maps the current `hyper-rt` shard thread to its cache-line-aligned credit slot (`None`
+    /// off-shard).
+    fn current_shard_slot(&self) -> Option<usize> {
+        let shard = hyper_rt::registry::current_shard()?;
+        usize::from(shard).checked_rem(self.shards.len())
+    }
+
+    /// Transfers `bytes` of live balance between shard slots when a shard-backed `Lease`
+    /// migrates across shards (`sum_s live` and `reserved` stay unchanged).
+    fn move_shard_live(&self, from: usize, to: usize, used: Use, bytes: u64) {
+        if from == to || bytes == 0 {
+            return;
+        }
+        if let (Some(src), Some(dst)) = (self.shards.get(from), self.shards.get(to)) {
+            dst.of(used).live.fetch_add(bytes, Ordering::SeqCst);
+            let _ = src
+                .of(used)
+                .live
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |live| {
+                    Some(live.saturating_sub(bytes))
+                });
+        }
+    }
+
+    /// Charges `bytes` from shard `shard_idx`'s lockless credit slot for `used`, refilling from
+    /// the budget with the doubling rule only when the shard's spare credit runs out.
+    fn shard_take(&self, shard_idx: usize, used: Use, bytes: u64) -> Result<(), Refusal> {
+        let Some(slot) = self.shards.get(shard_idx).map(|shard| shard.of(used)) else {
+            self.take_direct_between(used, bytes, bytes)?;
+            return Ok(());
+        };
+        let from_credit = slot
+            .credit
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |credit| {
+                credit
+                    .checked_sub(bytes)
+                    .filter(|_| credit > 0 || slot.live.load(Ordering::Relaxed) > 0)
+            });
+        if from_credit.is_ok() {
+            if bytes > 0 {
+                slot.live.fetch_add(bytes, Ordering::SeqCst);
+            }
+            return Ok(());
+        }
+        let prior_credit = self.reclaim_one_shard(shard_idx, used);
+        let live = slot.live.load(Ordering::Acquire);
+        let most = if self.waited_on() {
+            bytes
+        } else {
+            let held = live.saturating_add(prior_credit);
+            bytes.max(held.saturating_mul(2).saturating_sub(live))
+        };
+        let granted = self.take_between(used, bytes, most)?;
+        if bytes > 0 {
+            slot.live.fetch_add(bytes, Ordering::SeqCst);
+        }
+        let excess = granted.saturating_sub(bytes);
+        if excess > 0 {
+            slot.credit.fetch_add(excess, Ordering::SeqCst);
+            if self.waited_on() {
+                self.reclaim_one_shard_and_wake(shard_idx, used);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `bytes` of live charge on shard `shard_idx` back to that shard's lockless credit
+    /// slot (or straight to the budget while any holder waits for room).
+    fn shard_give(&self, shard_idx: usize, used: Use, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let Some(slot) = self.shards.get(shard_idx).map(|shard| shard.of(used)) else {
+            self.give(used, bytes);
+            return;
+        };
+        slot.credit.fetch_add(bytes, Ordering::SeqCst);
+        let _ = slot
+            .live
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |live| {
+                Some(live.saturating_sub(bytes))
+            });
+        if self.waited_on() {
+            self.reclaim_one_shard_and_wake(shard_idx, used);
+        }
+    }
+
+    /// Returns one shard slot's spare credit for `used` back to `reserved` under the cold-path
+    /// `shard_reclaim` lock, returning the reclaimed bytes (waiters not woken).
+    fn reclaim_one_shard(&self, shard_idx: usize, used: Use) -> u64 {
+        let Some(slot) = self.shards.get(shard_idx).map(|shard| shard.of(used)) else {
+            return 0;
+        };
+        let _guard = self
+            .shard_reclaim
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let bytes = slot.credit.swap(0, Ordering::SeqCst);
+        if bytes > 0 {
+            self.sub_reserved(used, bytes);
+        }
+        bytes
+    }
+
+    fn reclaim_one_shard_and_wake(&self, shard_idx: usize, used: Use) {
+        if self.reclaim_one_shard(shard_idx, used) > 0 {
+            self.waiters.given();
+        }
+    }
+
+    fn drain_all_shards_locked(&self) -> bool {
+        let mut gave = false;
+        for shard in &self.shards {
+            for used in Use::ALL {
+                let slot = shard.of(used);
+                if slot.credit.load(Ordering::SeqCst) > 0 {
+                    let bytes = slot.credit.swap(0, Ordering::SeqCst);
+                    if bytes > 0 {
+                        self.sub_reserved(used, bytes);
+                        gave = true;
+                    }
+                }
+            }
+        }
+        gave
+    }
+
+    fn reclaim_all_shards(&self) -> bool {
+        let _guard = self
+            .shard_reclaim
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.drain_all_shards_locked()
+    }
+
+    /// Non-blocking shard credit sweep for [`Budget::hold`] / [`Budget::try_take`] on tight room.
+    fn try_reclaim_all_shards(&self) -> bool {
+        let gave = match self.shard_reclaim.try_lock() {
+            Ok(_guard) => self.drain_all_shards_locked(),
+            Err(_) => false,
+        };
+        if gave {
+            self.waiters.given();
+        }
+        gave
+    }
+
     /// The idle credit of every holder given back: the engine's version budgets'
-    /// (`reclaim_idle_credits`) and the spare bytes of this budget's leases ([`Lease`]).
+    /// (`reclaim_idle_credits`), every shard credit slot, and the spare bytes of off-shard
+    /// leases ([`Lease`]).
     fn reclaim(&self) {
         amphora_engine::storage::versioned::memory::reclaim_idle_credits();
-        let mut gave = false;
+        let mut gave = self.reclaim_all_shards();
         let leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
         for (used, spare) in leases.iter() {
             gave |= self.take_back(*used, spare) > 0;
@@ -845,7 +1142,7 @@ impl Budget {
         let _leaving = spare.leaving.lock().unwrap_or_else(PoisonError::into_inner);
         let bytes = spare.bytes.swap(0, Ordering::SeqCst);
         if bytes > 0 {
-            self.sub_held(used, bytes);
+            self.sub_direct(used, bytes);
         }
         bytes
     }
@@ -931,9 +1228,14 @@ impl Budget {
             .len()
     }
 
-    /// The counter of what `used` holds.
-    fn slot(&self, used: Use) -> &AtomicU64 {
-        Self::of(&self.held, used)
+    /// The counter of total bytes reserved against the OS limit for `used`.
+    fn reserved_slot(&self, used: Use) -> &AtomicU64 {
+        Self::of(&self.reserved, used)
+    }
+
+    /// The counter of direct (non-shard-slot) live bytes held by `used`.
+    fn direct_slot(&self, used: Use) -> &AtomicU64 {
+        Self::of(&self.direct_held, used)
     }
 
     /// The counter of `used`'s streams open now.
@@ -978,14 +1280,25 @@ impl Budget {
             .unwrap_or(0))
     }
 
-    /// The bytes `used` holds now, as charged.
+    /// The bytes `used` holds live now, as charged (excluding unallocated per-shard spare credit).
     #[must_use]
     pub fn held(&self, used: Use) -> u64 {
-        self.slot(used).load(Ordering::Acquire)
+        let direct = self.direct_slot(used).load(Ordering::Acquire);
+        let sharded = self.shards.iter().fold(0u64, |sum, shard| {
+            sum.saturating_add(shard.of(used).live.load(Ordering::Acquire))
+        });
+        direct
+            .saturating_add(sharded)
+            .min(self.reserved_bytes(used))
+    }
+
+    /// Total bytes reserved against the OS limit for `used` (live bytes plus per-shard credit).
+    fn reserved_bytes(&self, used: Use) -> u64 {
+        self.reserved_slot(used).load(Ordering::Acquire)
     }
 
     /// The bytes `used` may hold at most now: the limit less what the rest of the process holds
-    /// (the larger of its resident bytes and every charge counted, `used`'s own given back).
+    /// (the larger of its resident bytes and every charge counted, `used`'s own charge given back).
     /// Refused, typed and naming the platform, when the limit can't be read.
     pub fn room(&self, used: Use) -> Result<u64, Refusal> {
         self.room_in(self.readings.read(), used)
@@ -995,20 +1308,23 @@ impl Budget {
     /// `used`'s room under `reading` ([`Budget::room`]), and the limit `reading` gave.
     fn room_in(&self, reading: Reading, used: Use) -> Result<(u64, u64), Refusal> {
         let limit = reading.limit.ok_or_else(|| unread("memory limit"))?;
-        let own = self.held(used);
+        let own_reserved = self.reserved_bytes(used);
+        let own_live = self.held(used).min(own_reserved);
         let others_charged = Use::ALL
             .iter()
             .filter(|each| **each != used)
-            .fold(0u64, |sum, each| sum.saturating_add(self.held(*each)));
+            .fold(0u64, |sum, each| {
+                sum.saturating_add(self.reserved_bytes(*each))
+            });
         let others = reading.resident.map_or(others_charged, |resident| {
-            resident.saturating_sub(own).max(others_charged)
+            resident.saturating_sub(own_live).max(others_charged)
         });
         Ok((limit.saturating_sub(others), limit))
     }
 
-    /// Between `least` and `most` more bytes held by `used`, as many as its room leaves, from one
-    /// reading of the system: the bytes held, or the refusal [`Budget::hold`] gives `least`; and
-    /// the limit that reading gave, where it gave one.
+    /// Between `least` and `most` more bytes reserved by `used`, as many as its room leaves, from
+    /// one reading of the system: the bytes reserved, or the refusal [`Budget::hold`] gives
+    /// `least`; and the limit that reading gave, where it gave one. Updates `reserved` only.
     fn hold_between(
         &self,
         used: Use,
@@ -1021,7 +1337,7 @@ impl Budget {
         };
         let mut granted = 0;
         let held = self
-            .slot(used)
+            .reserved_slot(used)
             .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
                 granted = room.checked_sub(held)?.min(most);
                 (granted >= least).then(|| held.saturating_add(granted))
@@ -1035,9 +1351,25 @@ impl Budget {
         (held, Some(limit))
     }
 
+    /// As [`Budget::hold_between`], also recording granted bytes in `direct_held`.
+    fn hold_direct_between(
+        &self,
+        used: Use,
+        least: u64,
+        most: u64,
+    ) -> (Result<u64, Refusal>, Option<u64>) {
+        let (held, limit) = self.hold_between(used, least, most);
+        if let Ok(granted) = held
+            && granted > 0
+        {
+            self.direct_slot(used).fetch_add(granted, Ordering::SeqCst);
+        }
+        (held, limit)
+    }
+
     /// As [`Budget::hold_between`]; refused for room the limit could hold, the idle credit of
     /// other holders reclaimed and asked once more, and the queues told of the pressure if it is
-    /// refused again.
+    /// refused again. Updates `reserved` only.
     fn take_between(&self, used: Use, least: u64, most: u64) -> Result<u64, Refusal> {
         let could_fit = |refusal: &Refusal, limit: Option<u64>| {
             matches!(refusal, Refusal::TooLarge { .. }) && limit.is_some_and(|limit| least <= limit)
@@ -1056,21 +1388,63 @@ impl Budget {
         held
     }
 
+    /// As [`Budget::take_between`], also recording granted bytes in `direct_held`.
+    fn take_direct_between(&self, used: Use, least: u64, most: u64) -> Result<u64, Refusal> {
+        let granted = self.take_between(used, least, most)?;
+        if granted > 0 {
+            self.direct_slot(used).fetch_add(granted, Ordering::SeqCst);
+        }
+        Ok(granted)
+    }
+
     /// `bytes` more held by `used`, refused typed (past its room, [`Refusal::TooLarge`] naming the
     /// use and the room) when they would pass it.
     pub fn take(self: &Arc<Self>, used: Use, bytes: u64) -> Result<Charge, Refusal> {
-        self.take_between(used, bytes, bytes)?;
+        self.take_direct_between(used, bytes, bytes)?;
         Ok(Charge {
             budget: Arc::clone(self),
             used,
             bytes,
+            shard: None,
         })
     }
 
-    /// A lease of `used`'s room for a run of charges ([`Lease`]): it holds nothing until its first,
-    /// and its spare bytes are open to this budget's reclaim until it drops.
+    /// `bytes` more held by `used`, served from the current `hyper-rt` shard's lockless credit
+    /// slot with zero `Arc` refcount traffic and zero OS calls in steady state; falls back to
+    /// [`Budget::take`]'s direct path off-shard.
+    pub fn take_sharded_borrowed(&self, used: Use, bytes: u64) -> Result<ShardCharge<'_>, Refusal> {
+        if let Some(shard) = self.current_shard_slot() {
+            self.shard_take(shard, used, bytes)?;
+            return Ok(ShardCharge {
+                budget: self,
+                used,
+                bytes,
+                shard: Some(shard),
+            });
+        }
+        self.take_direct_between(used, bytes, bytes)?;
+        Ok(ShardCharge {
+            budget: self,
+            used,
+            bytes,
+            shard: None,
+        })
+    }
+
+    /// A lease of `used`'s room for a run of charges ([`Lease`]): on a `hyper-rt` shard, backed
+    /// directly by that shard's lockless credit slot without registering in `leases`; off-shard,
+    /// holds nothing until its first charge and its spare is open to reclaim until it drops.
     #[must_use]
     pub fn lease(self: &Arc<Self>, used: Use) -> Lease {
+        if let Some(shard) = self.current_shard_slot() {
+            return Lease {
+                budget: Arc::clone(self),
+                used,
+                out: Cell::new(0),
+                shard: Cell::new(Some(shard)),
+                spare: None,
+            };
+        }
         let spare = Arc::new(Spare::default());
         self.leases
             .lock()
@@ -1080,29 +1454,41 @@ impl Budget {
             budget: Arc::clone(self),
             used,
             out: Cell::new(0),
-            spare,
+            shard: Cell::new(None),
+            spare: Some(spare),
         }
     }
 
-    /// `bytes` more held by `used`, as [`Budget::take`], never waiting and never sweeping other
-    /// holders' idle credit (that sweep takes their locks): for an async task's thread, which must
-    /// not block. Past the room, its refusal.
+    /// `bytes` more held by `used`, as [`Budget::take`], never waiting and never blocking on
+    /// `leases` locks (sweeps per-shard credit non-blockingly if tight): for an async task's
+    /// thread, which must not block. Past the room, its refusal.
     pub fn try_take(self: &Arc<Self>, used: Use, bytes: u64) -> Result<Charge, Refusal> {
         self.hold(used, bytes)?;
         Ok(Charge {
             budget: Arc::clone(self),
             used,
             bytes,
+            shard: None,
         })
     }
 
     /// `bytes` more held by `used`, as [`Budget::take`], for a holder that counts its own and
     /// gives them back with [`Budget::give`] (the engine's versioned storage, which takes a run of
-    /// frames or a step of its versions' reservation at a time). Like [`Budget::try_take`] it never
-    /// sweeps other holders' idle credit, whose leases' lock it would take, so an async task's
-    /// thread may call it: past the room, its refusal, leases' spare bytes not taken back.
+    /// frames or a step of its versions' reservation at a time). Never blocks on `leases` locks so
+    /// an async task's thread may call it, while reclaiming idle per-shard credit non-blockingly
+    /// on tight room.
     pub fn hold(&self, used: Use, bytes: u64) -> Result<(), Refusal> {
-        self.hold_between(used, bytes, bytes).0.map(|_| ())
+        match self.hold_direct_between(used, bytes, bytes) {
+            (Ok(_), _) => Ok(()),
+            (Err(refusal @ Refusal::TooLarge { .. }), Some(limit)) if bytes <= limit => {
+                if self.try_reclaim_all_shards() {
+                    self.hold_direct_between(used, bytes, bytes).0.map(|_| ())
+                } else {
+                    Err(refusal)
+                }
+            }
+            (Err(other), _) => Err(other),
+        }
     }
 
     /// `bytes` more held by `used`, as [`Budget::take`], waiting for room until `until`: woken by
@@ -1122,12 +1508,13 @@ impl Budget {
     ) -> Result<Charge, Refusal> {
         // Room found takes no lock, as Linux's `wait_event` looks before it joins the queue
         // (include/linux/wait.h); the look under the lock below is the one a give can't slip past.
-        match self.hold_between(used, bytes, bytes) {
+        match self.hold_direct_between(used, bytes, bytes) {
             (Ok(_), _) => {
                 return Ok(Charge {
                     budget: Arc::clone(self),
                     used,
                     bytes,
+                    shard: None,
                 });
             }
             (Err(refusal), None) => return Err(refusal),
@@ -1135,10 +1522,10 @@ impl Budget {
             (Err(_), Some(_)) => {}
         }
         // Enter the process-wide waiter guard and this budget's pressure count BEFORE running one
-        // off-lock idle-credit reclaim so concurrent version-budget releases and leases' gives
-        // ([`Lease::give`]) either finish before the reclaim sweep or observe the waiter and
-        // return freed bytes directly to `Source::give` / [`Budget::give`], waking `Waiters`
-        // immediately with zero locks held during reclaim.
+        // off-lock idle-credit reclaim so concurrent version-budget releases, shard credit gives,
+        // and leases' gives ([`Lease::give`]) either finish before the reclaim sweep or observe
+        // the waiter and return freed bytes directly to `Source::give` / [`Budget::give`], waking
+        // `Waiters` immediately with zero locks held during reclaim.
         let _pressure = PressureWaitGuard::enter(self);
         let _waiter = owner.reason().is_none().then(|| {
             let guard = amphora_engine::storage::versioned::memory::enter_waiter();
@@ -1150,6 +1537,7 @@ impl Budget {
                 budget: Arc::clone(self),
                 used,
                 bytes,
+                shard: None,
             });
         }
         self.notify_queue_pressure();
@@ -1158,7 +1546,7 @@ impl Budget {
             until,
             owner,
             || {
-                let (held, limit) = self.hold_between(used, bytes, bytes);
+                let (held, limit) = self.hold_direct_between(used, bytes, bytes);
                 let room = match held {
                     Ok(_) => return Ok(()),
                     Err(Refusal::TooLarge { limit, .. }) => limit,
@@ -1175,6 +1563,7 @@ impl Budget {
             budget: Arc::clone(self),
             used,
             bytes,
+            shard: None,
         })
     }
 
@@ -1187,15 +1576,25 @@ impl Budget {
     /// `bytes` held by `used` ([`Budget::hold`]) given back, and the holders waiting for room
     /// ([`Budget::take_until`]) woken to look again.
     pub fn give(&self, used: Use, bytes: u64) {
-        self.sub_held(used, bytes);
+        self.sub_direct(used, bytes);
         self.waiters.given();
     }
 
-    /// `bytes` held by `used` given back, the waiters not woken: for a giver under a lock of the
-    /// leases', who wakes them once past it ([`Budget::take_back`], [`Lease`]'s drop).
-    fn sub_held(&self, used: Use, bytes: u64) {
+    /// `bytes` held directly by `used` given back (updating `direct_held` then `reserved`), the
+    /// waiters not woken.
+    fn sub_direct(&self, used: Use, bytes: u64) {
         let _ = self
-            .slot(used)
+            .direct_slot(used)
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+                Some(held.saturating_sub(bytes))
+            });
+        self.sub_reserved(used, bytes);
+    }
+
+    /// Subtracts `bytes` from `reserved[used]`, the waiters not woken.
+    fn sub_reserved(&self, used: Use, bytes: u64) {
+        let _ = self
+            .reserved_slot(used)
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
                 Some(held.saturating_sub(bytes))
             });
@@ -2351,5 +2750,232 @@ pub(crate) mod tests {
             refused.err()
         );
         assert_eq!((unread_reads.load(Ordering::SeqCst), waits), (1, 0));
+    }
+
+    /// PG-BIG-10C (`AC-MB.1.1`, `AC-MB.1.2`): 1,000+ repeated charge/release/park cycles across
+    /// per-shard credit slots read the OS only `O(log N)` times (zero readings in steady state),
+    /// and a shard-backed `Lease` bypasses `Budget::leases` and survives `Lease::release()` with
+    /// zero extra OS readings while keeping `Budget::held` exact.
+    #[test]
+    fn mb1_shard_credit_steady_state_cycles_read_os_o_log_n() {
+        const CYCLES: usize = 2_000;
+        const BATCH: u64 = 8_192;
+        const SCRATCH: u64 = 512;
+        let fed = Fed::new(Some(64 << 20), Some(0));
+        let (budget, reads) = counted(&fed);
+        let shards = budget.shards.len().min(4);
+
+        // 1. Repeated single-charge/release cycles across multiple shard slots: 1 reading per
+        //    shard on first fill, 0 readings for the remaining 1,999 cycles.
+        for s in 0..shards {
+            for _ in 0..CYCLES {
+                budget.shard_take(s, Use::Sessions, BATCH).unwrap();
+                assert_eq!(budget.held(Use::Sessions), BATCH);
+                budget.shard_give(s, Use::Sessions, BATCH);
+                assert_eq!(budget.held(Use::Sessions), 0);
+            }
+        }
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            u64::try_from(shards).unwrap()
+        );
+
+        // 2. Growing concurrent hold across 1,024 live charges on shard 0 doubles credit:
+        //    at most 1 + ceil(log2(1024)) + 1 = 12 readings, then 0 after release+re-charge.
+        let before_grow = reads.load(Ordering::Relaxed);
+        for _ in 0..1_024 {
+            budget.shard_take(0, Use::Sessions, SCRATCH).unwrap();
+        }
+        assert_eq!(budget.held(Use::Sessions), 1_024 * SCRATCH);
+        let grow_reads = reads.load(Ordering::Relaxed) - before_grow;
+        assert!(
+            grow_reads <= 12,
+            "doubling 1,024 concurrent shard charges must take O(log N) readings, got {grow_reads}"
+        );
+        for _ in 0..1_024 {
+            budget.shard_give(0, Use::Sessions, SCRATCH);
+        }
+        assert_eq!(budget.held(Use::Sessions), 0);
+
+        // 3. Real hyper-rt LocalRuntime shard: Lease + take_sharded_borrowed across 1,000 park
+        //    and Lease::release cycles take 0 steady readings and register 0 entries in `leases`.
+        let (rt_budget, rt_reads) = counted(&fed);
+        let b = Arc::clone(&rt_budget);
+        let mut rt = hyper_rt::runtime::LocalRuntime::new(&hyper_rt::runtime::RuntimeConfig {
+            shards: 1,
+            tasks_per_shard: 32,
+            timers_per_shard: 32,
+            interests_per_shard: 32,
+            ring_entries: 32,
+            step_budget_ns: 1_000_000_000,
+            timer_tick_ns: 100_000,
+            batch: 32,
+            pin: false,
+            cores: Vec::new(),
+            page_bytes: 4096,
+            spin_ns: 0,
+            wake_tracking: None,
+            latency_objective_ns: None,
+        })
+        .unwrap();
+        rt.block_on(async move {
+            let lease = b.lease(Use::Sessions);
+            assert_eq!(
+                b.leases_open(),
+                0,
+                "shard-backed Lease must skip leases mutex"
+            );
+            // Warmup cycle.
+            let inbox = b.take_sharded_borrowed(Use::Sessions, BATCH).unwrap();
+            lease.hold(SCRATCH).unwrap();
+            assert_eq!(b.held(Use::Sessions), BATCH + SCRATCH);
+            lease.give(SCRATCH);
+            lease.release();
+            drop(inbox);
+            assert_eq!(b.held(Use::Sessions), 0);
+
+            let after_warm = rt_reads.load(Ordering::Relaxed);
+            assert!(after_warm <= 2, "warmup took {after_warm} readings");
+            for _ in 0..1_000 {
+                let inbox = b.take_sharded_borrowed(Use::Sessions, BATCH).unwrap();
+                lease.hold(SCRATCH).unwrap();
+                assert_eq!(b.held(Use::Sessions), BATCH + SCRATCH);
+                lease.give(SCRATCH);
+                lease.release();
+                drop(inbox);
+                assert_eq!(b.held(Use::Sessions), 0);
+            }
+            assert_eq!(
+                rt_reads.load(Ordering::Relaxed),
+                after_warm,
+                "1,000 steady-state park/release cycles must take 0 OS readings"
+            );
+            drop(lease);
+            assert_eq!(b.held(Use::Sessions), 0);
+        })
+        .unwrap();
+    }
+
+    /// PG-BIG-10C (`AC-MB.1.1`, `AC-MB.1.2`): on refusal or tight room every shard credit is
+    /// reclaimed atomically before deciding, non-blocking `try_take`/`hold` is never starved by
+    /// idle shard credit, and while any waiter is present (`take_until` / `waited_on`) zero bytes
+    /// remain in shard credit and returned bytes wake the waiter immediately.
+    #[test]
+    fn mb1_shard_credit_reclaims_on_refusal_and_keeps_zero_while_waited_on() {
+        let fed = Fed::new(Some(1_000), Some(0));
+        let budget = Budget::new(Box::new(fed.clone()));
+
+        // Leave 800 B idle credit in shard 0.
+        budget.shard_take(0, Use::Sessions, 800).unwrap();
+        budget.shard_give(0, Use::Sessions, 800);
+        assert_eq!(budget.held(Use::Sessions), 0);
+        assert_eq!(budget.reserved_bytes(Use::Sessions), 800);
+
+        // Straight `take` for another use must reclaim shard 0 credit before deciding.
+        let img = budget.take(Use::Images, 500).unwrap();
+        assert_eq!(budget.reserved_bytes(Use::Sessions), 0);
+        drop(img);
+
+        // Non-blocking `try_take` and `hold` must also reclaim idle shard credit cleanly.
+        budget.shard_take(0, Use::Sessions, 800).unwrap();
+        budget.shard_give(0, Use::Sessions, 800);
+        let nonblocking = budget.try_take(Use::Queues, 500).unwrap();
+        assert_eq!(budget.reserved_bytes(Use::Sessions), 0);
+        drop(nonblocking);
+
+        // Tightened limit: a request within the whole limit (`500 <= 600`) that cannot fit due to
+        // live `Use::Queues` (`200 B`) must reclaim shard 0's `800 B` idle credit before refusing
+        // `TooLarge` naming the exact remaining room (`400 B`).
+        budget.shard_take(0, Use::Sessions, 800).unwrap();
+        budget.shard_give(0, Use::Sessions, 800);
+        let live_q = budget.take(Use::Queues, 200).unwrap();
+        fed.set(Some(600), Some(0));
+        let refused = budget.take(Use::Images, 500).err();
+        assert!(
+            matches!(
+                refused,
+                Some(Refusal::TooLarge {
+                    size: 500,
+                    limit: 400,
+                    ..
+                })
+            ),
+            "expected TooLarge(500, 400) after reclaiming shard credit, got {refused:?}"
+        );
+        assert_eq!(budget.reserved_bytes(Use::Sessions), 0);
+        drop(live_q);
+        // Asking the full tightened limit succeeds after shard credit reclaim.
+        let fit = budget.take(Use::Images, 600).unwrap();
+        assert_eq!(budget.reserved_bytes(Use::Sessions), 0);
+        drop(fit);
+
+        // While a waiter blocks in `take_until`, `shard_give` keeps ZERO credit and wakes it.
+        fed.set(Some(1_000), Some(0));
+        budget.shard_take(0, Use::Sessions, 800).unwrap();
+        let (waiting, waits) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let far = Instant::now() + std::time::Duration::from_secs(3600);
+                budget
+                    .take_until(Use::Queues, 500, far, &Ending::new(), || {
+                        let _ = waiting.send(());
+                    })
+                    .map(|charge| charge.bytes())
+            });
+            waits.recv().unwrap();
+            budget.shard_give(0, Use::Sessions, 800);
+            assert_eq!(waiter.join().unwrap(), Ok(500));
+        });
+        assert_eq!(
+            (
+                budget.held(Use::Sessions),
+                budget.reserved_bytes(Use::Sessions),
+            ),
+            (0, 0)
+        );
+    }
+
+    /// PG-BIG-10C (`AC-MB.1.2`): concurrent shard credit takes/gives/reclaims across threads never
+    /// exceed the budget limit and leave zero leaked bytes once all holders finish.
+    #[test]
+    fn mb1_shard_credit_concurrent_reclaim_never_exceeds_limit_or_leaks() {
+        const LIMIT: u64 = 16_384;
+        const ROUNDS: usize = 128;
+        let budget = Budget::new(Box::new(Fed::new(Some(LIMIT), Some(0))));
+        let slots = budget.shards.len().max(1);
+        for _ in 0..ROUNDS {
+            let barrier = std::sync::Barrier::new(6);
+            std::thread::scope(|scope| {
+                for t in 0..4usize {
+                    let (budget, barrier) = (&budget, &barrier);
+                    scope.spawn(move || {
+                        let slot = t % slots;
+                        barrier.wait();
+                        for _ in 0..32 {
+                            if budget.shard_take(slot, Use::Sessions, 2_048).is_ok() {
+                                assert!(budget.reserved_bytes(Use::Sessions) <= LIMIT);
+                                budget.shard_give(slot, Use::Sessions, 2_048);
+                            }
+                        }
+                    });
+                }
+                for _ in 0..2 {
+                    let (budget, barrier) = (&budget, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        for _ in 0..16 {
+                            if let Ok(c) = budget.take(Use::Sessions, 8_192) {
+                                assert!(budget.held(Use::Sessions) <= LIMIT);
+                                assert!(budget.reserved_bytes(Use::Sessions) <= LIMIT);
+                                drop(c);
+                            }
+                        }
+                    });
+                }
+            });
+            budget.reclaim();
+            assert_eq!(Use::ALL.map(|used| budget.held(used)), [0; 5]);
+            assert_eq!(Use::ALL.map(|used| budget.reserved_bytes(used)), [0; 5]);
+        }
     }
 }
