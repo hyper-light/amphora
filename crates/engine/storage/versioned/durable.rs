@@ -5174,7 +5174,10 @@ impl Database {
 
     #[inline]
     fn has_column_feed_locked(&self, tree: u64) -> bool {
-        self.columns.read().iter().any(|f| f.tree() == tree)
+        self.columns
+            .read()
+            .iter()
+            .any(|f| !f.is_abandoned() && f.tree() == tree)
     }
 
     /// A redo lane for a fixed-lane writer to commit on: its own while there are as many lanes as
@@ -5501,6 +5504,7 @@ impl Database {
             None => None,
         };
 
+        let mut any_abandoned_feed = false;
         let ts = {
             let _gate_exclusive = txn_has_ddl.then(|| self.gate.write());
             let _gate_shared = (!txn_has_ddl).then(|| self.gate.read());
@@ -5641,10 +5645,11 @@ impl Database {
                 } else {
                     None
                 };
-                let fresh_col_ops =
+                let (fresh_col_ops, fresh_col_oom) =
                     if txn.has_staged_fresh_trees() && self.has_columns.load(Ordering::Acquire) {
                         match self.extract_staged_fresh_column_ops(txn) {
-                            Ok(ops) => Some(ops),
+                            Ok(ops) => (Some(ops), false),
+                            Err(LimboError::MemoryBudget(_)) => (None, true),
                             Err(err) => {
                                 drop(bulk_redo);
                                 let _ = self.v.abort_in_place(txn, d, ScratchRecycle::Drop);
@@ -5652,7 +5657,7 @@ impl Database {
                             }
                         }
                     } else {
-                        None
+                        (None, false)
                     };
                 let prepare = |redo: &RedoBuf| {
                     let has_ddl_bytes =
@@ -5720,44 +5725,78 @@ impl Database {
                             self.v.clock.budget(),
                         )?
                     };
-                    let whole = if !self.has_columns.load(Ordering::Acquire) {
+                    let (whole, whole_oom) = if !self.has_columns.load(Ordering::Acquire) {
                         drop(fresh_col_ops);
-                        None
+                        (None, false)
+                    } else if fresh_col_oom {
+                        drop(fresh_col_ops);
+                        (None, true)
                     } else {
-                        let kept_trees: SmallVec<[u64; 4]> =
-                            self.columns.read().iter().map(|f| f.tree()).collect();
+                        let kept_trees: SmallVec<[u64; 4]> = self
+                            .columns
+                            .read()
+                            .iter()
+                            .filter(|f| !f.is_abandoned())
+                            .map(|f| f.tree())
+                            .collect();
                         if kept_trees.is_empty() {
                             drop(fresh_col_ops);
-                            None
+                            (None, false)
                         } else {
-                            let mut ops =
-                                self.whole_from_redo_budgeted(redo, fresh_col_ops, &kept_trees)?;
-                            for ddl in &pending_ddl {
-                                match ddl {
-                                    PendingDdl::Made { tree } => {
-                                        ops.push_unit(Op::Made { tree: *tree })?;
-                                    }
-                                    PendingDdl::Ordered { tree, order } => {
-                                        ops.push_ordered(*tree, order)?;
-                                    }
-                                    PendingDdl::Dropped { tree } => {
-                                        ops.push_unit(Op::Dropped { tree: *tree })?;
+                            let built: Result<BudgetedColumnOps<'_>> = (|| {
+                                let mut ops = self.whole_from_redo_budgeted(
+                                    redo,
+                                    fresh_col_ops,
+                                    &kept_trees,
+                                )?;
+                                for ddl in &pending_ddl {
+                                    match ddl {
+                                        PendingDdl::Made { tree } => {
+                                            ops.push_unit(Op::Made { tree: *tree })?;
+                                        }
+                                        PendingDdl::Ordered { tree, order } => {
+                                            ops.push_ordered(*tree, order)?;
+                                        }
+                                        PendingDdl::Dropped { tree } => {
+                                            ops.push_unit(Op::Dropped { tree: *tree })?;
+                                        }
                                     }
                                 }
+                                Ok(ops)
+                            })(
+                            );
+                            match built {
+                                Ok(ops) => (Some(ops), false),
+                                Err(LimboError::MemoryBudget(_)) => (None, true),
+                                Err(err) => return Err(err),
                             }
-                            Some(ops)
                         }
                     };
-                    Ok((frame, compressed, combined_owned, total_op_count, whole))
+                    Ok((
+                        frame,
+                        compressed,
+                        combined_owned,
+                        total_op_count,
+                        whole,
+                        whole_oom,
+                    ))
                 };
                 let log = |ts: Ts,
                            redo: &RedoBuf,
-                           (frame, compressed, combined_owned, total_op_count, whole): (
+                           (
+                    frame,
+                    compressed,
+                    combined_owned,
+                    total_op_count,
+                    whole,
+                    mut whole_oom,
+                ): (
                     redo::PreparedFrame,
                     Option<Lz4ScratchGuard<'_>>,
                     Option<BudgetedBulkBytes<'_>>,
                     u32,
                     Option<BudgetedColumnOps<'_>>,
+                    bool,
                 )| {
                     let lane = opts.fixed_lane.unwrap_or_else(|| self.redo.route_lane(ts));
                     chosen_lane = lane;
@@ -5894,12 +5933,27 @@ impl Database {
                     let whole = match feeds.as_ref() {
                         None => None,
                         Some(feeds) if feeds.is_empty() => None,
+                        Some(_) if whole_oom => None,
                         Some(feeds) => match whole {
                             Some(whole) => Some(whole),
                             None => {
-                                let kept_trees: SmallVec<[u64; 4]> =
-                                    feeds.iter().map(|f| f.tree()).collect();
-                                Some(self.whole_from_redo_budgeted(redo, None, &kept_trees)?)
+                                let kept_trees: SmallVec<[u64; 4]> = feeds
+                                    .iter()
+                                    .filter(|f| !f.is_abandoned())
+                                    .map(|f| f.tree())
+                                    .collect();
+                                if kept_trees.is_empty() {
+                                    None
+                                } else {
+                                    match self.whole_from_redo_budgeted(redo, None, &kept_trees) {
+                                        Ok(ops) => Some(ops),
+                                        Err(LimboError::MemoryBudget(_)) => {
+                                            whole_oom = true;
+                                            None
+                                        }
+                                        Err(err) => return Err(err),
+                                    }
+                                }
                             }
                         },
                     };
@@ -5979,9 +6033,18 @@ impl Database {
                     }
                     drop(compressed);
                     drop(combined_owned);
-                    if let (Some(whole), Some(feeds)) = (whole, feeds) {
-                        for feed in feeds.iter() {
-                            feed.offer(ts, whole.as_slice());
+                    if let Some(feeds) = feeds {
+                        if let Some(whole) = whole {
+                            for feed in feeds.iter() {
+                                feed.offer(ts, whole.as_slice());
+                            }
+                        } else if whole_oom {
+                            for feed in feeds.iter() {
+                                feed.mark_lost(ts);
+                            }
+                        }
+                        if feeds.iter().any(|f| f.is_abandoned()) {
+                            any_abandoned_feed = true;
                         }
                     }
                     Ok(())
@@ -6008,6 +6071,9 @@ impl Database {
                 commit_ts
             }
         };
+        if any_abandoned_feed {
+            self.drop_abandoned_columns();
+        }
         match opts.durability {
             CommitDurability::SyncInline => {
                 if !self.v.clock.has_unsettled_seal() {
@@ -6561,6 +6627,7 @@ impl Database {
             usize::try_from(redo.op_count()).unwrap_or(0),
             prefix_ops,
             kept_trees,
+            true,
         )
     }
 
@@ -6570,10 +6637,11 @@ impl Database {
         reserve_hint: usize,
         prefix_ops: Option<BudgetedColumnOps<'a>>,
         kept_trees: &[u64],
+        filter_to_kept: bool,
     ) -> Result<BudgetedColumnOps<'a>> {
         let mut open: rustc_hash::FxHashMap<Vec<u8>, usize> = rustc_hash::FxHashMap::default();
         let mut out = prefix_ops.unwrap_or_else(|| BudgetedColumnOps::new(self.v.clock.budget()));
-        if reserve_hint > 0 {
+        if !filter_to_kept && reserve_hint > 0 {
             out.reserve_vec_more(reserve_hint)?;
         }
         for (idx, op) in out.as_slice().iter().enumerate() {
@@ -6596,6 +6664,9 @@ impl Database {
                 OpRef::Remove { tree, .. } if tree == self.overflow => {}
                 OpRef::Put { tree, .. } if redo::is_system_tree(tree) => {}
                 OpRef::Put { tree, key, value } => {
+                    if filter_to_kept && !kept_trees.contains(&tree) {
+                        continue;
+                    }
                     let mut prefix = overflow::chunk_key(tree, key, 0);
                     prefix.truncate(prefix.len().saturating_sub(4));
                     if overflow::continues(key, value) {
@@ -6606,14 +6677,29 @@ impl Database {
                     out.push_put(tree, key, value)?;
                 }
                 OpRef::Remove { tree, key } => {
+                    if filter_to_kept && !kept_trees.contains(&tree) {
+                        continue;
+                    }
                     let mut prefix = overflow::chunk_key(tree, key, 0);
                     prefix.truncate(prefix.len().saturating_sub(4));
                     open.remove(&prefix);
                     out.push_remove(tree, key)?;
                 }
-                OpRef::Made { tree } => out.push_unit(Op::Made { tree })?,
-                OpRef::Dropped { tree } => out.push_unit(Op::Dropped { tree })?,
-                OpRef::Ordered { tree, order } => out.push_ordered(tree, order)?,
+                OpRef::Made { tree } => {
+                    if !filter_to_kept || kept_trees.contains(&tree) {
+                        out.push_unit(Op::Made { tree })?;
+                    }
+                }
+                OpRef::Dropped { tree } => {
+                    if !filter_to_kept || kept_trees.contains(&tree) {
+                        out.push_unit(Op::Dropped { tree })?;
+                    }
+                }
+                OpRef::Ordered { tree, order } => {
+                    if !filter_to_kept || kept_trees.contains(&tree) {
+                        out.push_ordered(tree, order)?;
+                    }
+                }
                 OpRef::EscrowAdd { tree, .. } => {
                     if kept_trees.contains(&tree) {
                         return Err(escrow_not_columnar());
@@ -6629,7 +6715,7 @@ impl Database {
     fn whole_from_redo_bytes(&self, bytes: &[u8], reserve_hint: usize) -> Result<Vec<Op>> {
         let kept_trees: SmallVec<[u64; 4]> = self.columns.read().iter().map(|f| f.tree()).collect();
         Ok(self
-            .whole_from_redo_budgeted_bytes(bytes, reserve_hint, None, &kept_trees)?
+            .whole_from_redo_budgeted_bytes(bytes, reserve_hint, None, &kept_trees, false)?
             .into_ops())
     }
 
@@ -6649,17 +6735,22 @@ impl Database {
         // `has_columns == true` and feeds every post-registration row without dropping any.
         let _alone = self.gate.write();
         let tree = feed.tree();
-        if self.has_column_feed_locked(tree) {
-            return Err(LimboError::InternalError(format!(
-                "versioned storage: tree {tree} already keeps a column copy"
-            )));
+        {
+            let mut feeds = self.columns.write();
+            feeds.retain(|f| !f.is_abandoned());
+            self.has_columns.store(!feeds.is_empty(), Ordering::Release);
+            if feeds.iter().any(|f| f.tree() == tree) {
+                return Err(LimboError::InternalError(format!(
+                    "versioned storage: tree {tree} already keeps a column copy"
+                )));
+            }
         }
         if self.v.tree_has_active_escrow(tree) {
             let mut d = Descender::new();
             let _ = self.quiesce_escrow_tree_gate_held(&mut d, tree)?;
         }
         let mut feeds = self.columns.write();
-        if feeds.iter().any(|f| f.tree() == tree) {
+        if feeds.iter().any(|f| !f.is_abandoned() && f.tree() == tree) {
             return Err(LimboError::InternalError(format!(
                 "versioned storage: tree {tree} already keeps a column copy"
             )));
@@ -6674,9 +6765,17 @@ impl Database {
         let _alone = self.gate.write();
         let mut feeds = self.columns.write();
         let before = feeds.len();
-        feeds.retain(|f| f.tree() != tree);
+        feeds.retain(|f| !f.is_abandoned() && f.tree() != tree);
         self.has_columns.store(!feeds.is_empty(), Ordering::Release);
         feeds.len() != before
+    }
+
+    /// Prunes feeds already abandoned by write-pressure or memory-budget eviction.
+    pub fn drop_abandoned_columns(&self) {
+        let _alone = self.gate.write();
+        let mut feeds = self.columns.write();
+        feeds.retain(|f| !f.is_abandoned());
+        self.has_columns.store(!feeds.is_empty(), Ordering::Release);
     }
 
     /// The newest commit published: what a column copy kept as a file must be current as of.

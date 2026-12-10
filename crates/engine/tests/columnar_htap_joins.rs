@@ -1210,6 +1210,7 @@ fn w4_b6a_fix_join_build_eviction_upkeep_and_iterative_stack_budget() {
                 "INSERT INTO b SELECT value, 1, '{pad}' FROM generate_series(1, 200)"
             ))
             .unwrap();
+            c.execute("ANALYZE").unwrap();
         }
         for tbl in ["f", "a", "b"] {
             for _ in 0..4 {
@@ -1230,16 +1231,22 @@ fn w4_b6a_fix_join_build_eviction_upkeep_and_iterative_stack_budget() {
             "O(depth) cursor stack fits cleanly in 1 MiB budget: before={before_1m:?} after={after_1m:?}"
         );
 
-        // Under minimum statement cache (800 KiB floor), expand `a` past 800 KiB (~1.2 MiB) so
+        // Under minimum statement cache (800 KiB floor), expand BOTH `a` and `b` past 800 KiB
+        // (~1.1 MiB each) so every join order has at least one oversized build table and
         // `read_join` declines cleanly to fallback without OOM while matching the row-store oracle.
+        let big_pad = "x".repeat(4096);
         for c in [&htap, &oracle] {
             c.execute(format!(
-                "INSERT INTO a SELECT value, 1, '{pad}' FROM generate_series(201, 2200)"
+                "INSERT INTO a SELECT value, 1, '{big_pad}' FROM generate_series(201, 450)"
+            ))
+            .unwrap();
+            c.execute(format!(
+                "INSERT INTO b SELECT value, 1, '{big_pad}' FROM generate_series(201, 450)"
             ))
             .unwrap();
         }
         let want_big = query_rows(&oracle, q);
-        assert_eq!(want_big, vec![vec![ExactCell::Int(440_000)]]);
+        assert_eq!(want_big, vec![vec![ExactCell::Int(202_500)]]);
         htap.execute("PRAGMA cache_size = -128").unwrap();
         let before_tight = htap.versioned_storage().unwrap().copy_counts();
         assert_eq!(query_rows(&htap, q), want_big);

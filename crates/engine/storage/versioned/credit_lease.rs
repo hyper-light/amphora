@@ -605,6 +605,7 @@ impl HierarchicalBudget {
         let mut from_pool_acc = 0u64;
         let mut stolen_slots_acc = 0u64;
         let mut did_global_reclaim = false;
+        let mut did_pressure_evict = false;
 
         loop {
             let have = from_pool_acc.saturating_add(stolen_slots_acc);
@@ -763,6 +764,12 @@ impl HierarchicalBudget {
                         did_global_reclaim = true;
                         let reclaimed = memory::reclaim_idle_credits();
                         if reclaimed > 0 {
+                            continue;
+                        }
+                    }
+                    if !did_pressure_evict {
+                        did_pressure_evict = true;
+                        if memory::reclaim_pressure_for(upstream) > 0 {
                             continue;
                         }
                     }

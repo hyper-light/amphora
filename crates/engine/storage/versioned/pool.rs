@@ -1498,9 +1498,20 @@ impl Pool {
         };
         match source.take(what, bytes) {
             Ok(()) => Ok(true),
-            Err(LimboError::MemoryBudget(_)) if !source.reclaims_on_refusal() => {
-                super::memory::reclaim_idle_credits();
-                source.take(what, bytes).map(|()| true)
+            Err(LimboError::MemoryBudget(err)) => {
+                if !source.reclaims_on_refusal() {
+                    super::memory::reclaim_idle_credits();
+                    match source.take(what, bytes) {
+                        Ok(()) => return Ok(true),
+                        Err(LimboError::MemoryBudget(_)) => {}
+                        Err(other) => return Err(other),
+                    }
+                }
+                if super::memory::reclaim_pressure_for(source.as_ref()) > 0 {
+                    source.take(what, bytes).map(|()| true)
+                } else {
+                    Err(LimboError::MemoryBudget(err))
+                }
             }
             Err(err) => Err(err),
         }

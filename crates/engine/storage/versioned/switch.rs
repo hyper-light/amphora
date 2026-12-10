@@ -1431,6 +1431,12 @@ impl Storage {
         self.current_gen.load().db.background_checkpoints()
     }
 
+    /// Stops and joins the background checkpointer thread so test budget checks observe steady room.
+    #[cfg(test)]
+    pub(crate) fn quiesce_background_checkpoint(&self) {
+        self.current_gen.load().db.stop_background_checkpoint();
+    }
+
     /// Current committed atomic database header metadata (`Op::Header`: `schema_cookie`,
     /// `user_version`, `application_id`, monotonic `pg_next_oid`).
     pub fn header_metadata(&self) -> HeaderMetadata {

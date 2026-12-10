@@ -221,20 +221,40 @@ pub(crate) fn translate(
     // storage don't keep a table's rows in.
     // On the versioned storage the hook reads a table's column copy instead (G11 step 5, CS.5),
     // for the tables declared COLUMNAR (docs/design/columnar.md, decision 1, item 1).
+    let allow_morsels = connection.parallel_mode() == crate::vdbe::morsel::ParallelMode::On
+        && !connection.db.cost_fit.is_on()
+        && !{
+            #[cfg(any(test, injected_yields))]
+            {
+                connection.yield_injector().is_some()
+            }
+            #[cfg(not(any(test, injected_yields)))]
+            {
+                false
+            }
+        };
     use crate::translate::emitter::MorselHookFor;
     resolver.set_morsel_hook(if connection.mvcc_enabled() {
         MorselHookFor::Off
     } else if connection.versioned.is_some() {
-        if connection.parallel_mode() == crate::vdbe::morsel::ParallelMode::On {
+        if allow_morsels {
             MorselHookFor::Versioned
         } else {
             MorselHookFor::Copies
         }
-    } else if connection.parallel_mode() == crate::vdbe::morsel::ParallelMode::On {
+    } else if allow_morsels {
         MorselHookFor::Morsels
     } else {
         MorselHookFor::Off
     });
+    resolver.set_skipping(
+        connection
+            .db
+            .skipping
+            .state()
+            .has_active()
+            .then_some(&connection.db.skipping),
+    );
     resolver.set_versioned_storage(
         connection
             .versioned

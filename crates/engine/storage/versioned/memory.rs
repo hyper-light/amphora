@@ -238,6 +238,82 @@ pub fn reclaim_idle_credits() -> u64 {
         .fold(0u64, |sum, cb| sum.saturating_add(cb()))
 }
 
+#[derive(Default)]
+struct PressureRegistry {
+    next_id: u64,
+    entries: Vec<(u64, usize, ReclaimCallback)>,
+}
+
+fn pressure_registry() -> &'static std::sync::Mutex<PressureRegistry> {
+    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<PressureRegistry>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(PressureRegistry::default()))
+}
+
+/// Stable pointer identity of a shared [`Source`] handle (zero `unsafe`).
+#[inline]
+fn source_key(source: &dyn Source) -> usize {
+    (source as *const dyn Source).cast::<()>() as usize
+}
+
+/// Deregisters a source-scoped pressure evictor at most once (explicitly or on drop).
+pub(crate) struct PressureGuard {
+    id: u64,
+    active: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for PressureGuard {
+    fn drop(&mut self) {
+        if self.active.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let mut reg = pressure_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pos) = reg.entries.iter().position(|(id, _, _)| *id == self.id) {
+                reg.entries.swap_remove(pos);
+            }
+        }
+    }
+}
+
+/// Registers a callback that evicts discretionary caches (e.g. auto-rented columnar copies)
+/// strictly when foreground allocations against `source` hit [`LimboError::MemoryBudget`].
+pub(crate) fn register_pressure_evictor(
+    source: &dyn Source,
+    cb: Arc<dyn Fn() -> u64 + Send + Sync>,
+) -> PressureGuard {
+    let key = source_key(source);
+    let mut reg = pressure_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = reg.next_id;
+    reg.next_id = reg.next_id.wrapping_add(1);
+    reg.entries.push((id, key, cb));
+    PressureGuard {
+        id,
+        active: std::sync::atomic::AtomicBool::new(true),
+    }
+}
+
+/// Invokes pressure evictors registered for `source` outside the registry lock and returns the
+/// total bytes released back to `source`.
+pub(crate) fn reclaim_pressure_for(source: &dyn Source) -> u64 {
+    let key = source_key(source);
+    let callbacks: Vec<ReclaimCallback> = {
+        let reg = pressure_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.entries
+            .iter()
+            .rev()
+            .filter(|(_, entry_key, _)| *entry_key == key)
+            .map(|(_, _, cb)| Arc::clone(cb))
+            .collect()
+    };
+    callbacks
+        .into_iter()
+        .fold(0u64, |sum, cb| sum.saturating_add(cb()))
+}
+
 static WAITING_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// RAII guard marking an active caller waiting for memory room (such as

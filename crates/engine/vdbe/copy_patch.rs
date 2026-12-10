@@ -8675,6 +8675,14 @@ pub(crate) mod vdbe_loop {
                             .and_then(|pc| u32::try_from(pc).ok())
                             .ok_or_else(|| Box::new(LimboError::IntegerOverflow))?;
                         state.pc = after;
+                        if !state.columnar_walks.is_empty() {
+                            if let Some(mut walk) =
+                                state.columnar_walks.remove(&active.loop_plan.cursor_id)
+                            {
+                                walk.finish(true, state.metrics.rows_read)
+                                    .map_err(Box::new)?;
+                            }
+                        }
                     }
                 }
                 match pending_io {

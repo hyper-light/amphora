@@ -268,6 +268,8 @@ pub struct Resolver<'a> {
     automatic_indexes: bool,
     /// Amphora: what the hook ahead of a qualifying scan is for, if anything.
     morsel_hook: MorselHookFor,
+    /// Amphora: active database skipping registry when any table has a summary installed.
+    skipping: Option<&'a crate::skipping::SkipRegistry>,
     /// Amphora: live versioned storage handle for columnar access-method cost estimation.
     versioned_storage: Option<Arc<crate::storage::versioned::switch::Storage>>,
     /// Cached flag: true when this connection has an active temp database.
@@ -418,6 +420,7 @@ impl<'a> Resolver<'a> {
             adaptive_joins: false,
             automatic_indexes: true,
             morsel_hook: MorselHookFor::Off,
+            skipping: None,
             versioned_storage: None,
             has_temp_schema,
             fk_action_compile_stack: FkActionCompileStack::default(),
@@ -654,6 +657,15 @@ impl<'a> Resolver<'a> {
         self.morsel_hook = hook;
     }
 
+    pub(crate) fn set_skipping(&mut self, skipping: Option<&'a crate::skipping::SkipRegistry>) {
+        self.skipping = skipping;
+    }
+
+    pub(crate) fn table_has_skipping(&self, root_page: i64) -> bool {
+        self.skipping
+            .is_some_and(|skipping| skipping.column_of(root_page).is_some())
+    }
+
     pub(crate) fn versioned_storage(&self) -> Option<&crate::storage::versioned::switch::Storage> {
         self.versioned_storage.as_deref()
     }
@@ -709,6 +721,7 @@ impl<'a> Resolver<'a> {
             adaptive_joins: self.adaptive_joins,
             automatic_indexes: self.automatic_indexes,
             morsel_hook: self.morsel_hook,
+            skipping: self.skipping,
             versioned_storage: self.versioned_storage.clone(),
             has_temp_schema: self.has_temp_schema,
             fk_action_compile_stack: self.fk_action_compile_stack.clone(),
@@ -761,6 +774,7 @@ impl<'a> Resolver<'a> {
             adaptive_joins: self.adaptive_joins,
             automatic_indexes: self.automatic_indexes,
             morsel_hook: self.morsel_hook,
+            skipping: self.skipping,
             versioned_storage: self.versioned_storage.clone(),
             has_temp_schema: self.has_temp_schema,
             fk_action_compile_stack: self.fk_action_compile_stack.clone(),

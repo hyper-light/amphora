@@ -25012,12 +25012,17 @@ pub fn op_morsel_aggregate(
         }
         _ => false,
     };
-    let bound;
-    let data: &crate::vdbe::insn::MorselAggregateData = if data
+    let needs_bind = data
         .filter
         .iter()
         .any(|p| matches!(p, Predicate::Parameter { .. }) || on_rowid(p))
-    {
+        || data.joins.iter().any(|join| {
+            join.filter
+                .iter()
+                .any(|p| matches!(p, Predicate::Parameter { .. }))
+        });
+    let bound;
+    let data: &crate::vdbe::insn::MorselAggregateData = if needs_bind {
         let mut filter = Vec::new();
         filter
             .try_reserve_exact(data.filter.len())
@@ -25028,6 +25033,26 @@ pub fn op_morsel_aggregate(
                     .map_err(refused)?,
             );
         }
+        let mut joins = Vec::new();
+        joins
+            .try_reserve_exact(data.joins.len())
+            .map_err(|_| Box::new(LimboError::OutOfMemory))?;
+        for join in &data.joins {
+            let mut join_filter = Vec::new();
+            join_filter
+                .try_reserve_exact(join.filter.len())
+                .map_err(|_| Box::new(LimboError::OutOfMemory))?;
+            for p in &join.filter {
+                join_filter.push(
+                    p.bind(&state.parameters, connection.fp_digits())
+                        .map_err(refused)?,
+                );
+            }
+            joins.push(crate::vdbe::insn::MorselJoinData {
+                filter: join_filter,
+                ..join.clone()
+            });
+        }
         let rowid_range = match data.rowid_alias {
             Some(alias) if data.joins.is_empty() => {
                 crate::vdbe::morsel::rowid_range(&filter, alias, data.rowid_range)
@@ -25036,6 +25061,7 @@ pub fn op_morsel_aggregate(
         };
         bound = crate::vdbe::insn::MorselAggregateData {
             filter,
+            joins,
             rowid_range,
             ..(**data).clone()
         };
@@ -25082,8 +25108,12 @@ pub fn op_morsel_aggregate(
             is_columnar,
         )?;
         match handed {
-            Handed::Copy(rows) => return morsel_rows(state, data, rows),
-            Handed::CopyDirect(rows) => {
+            Handed::Copy(rows, scanned) => {
+                state.record_rows_read(scanned);
+                return morsel_rows(state, data, rows);
+            }
+            Handed::CopyDirect(rows, scanned) => {
+                state.record_rows_read(scanned);
                 state.morsel_rows = Some(rows.into_iter());
                 state.pc = next_pc(state)?;
                 return Ok(InsnFunctionStepResult::Step);
@@ -25134,6 +25164,10 @@ pub fn op_morsel_aggregate(
         return Ok(InsnFunctionStepResult::Step);
     }
     let body_rows_before = connection.morsel_body_rows();
+    let direct_rows_before = connection
+        .morsel_join_direct_rows
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let simple_scanned = std::sync::atomic::AtomicU64::new(0);
     // The costs are taken for the run and put back after, so a statement learns from the last.
     let taken = connection.morsel_costs.lock().take();
     let mut costs = match taken {
@@ -25222,7 +25256,10 @@ pub fn op_morsel_aggregate(
                         lowered: &lowered,
                         executor: executor.as_ref(),
                         dialect: jit_dialect,
-                        ran: data.body.as_ref().map(|_| &connection.morsel_body_rows),
+                        ran: Some(match data.body.as_ref() {
+                            Some(_) => &connection.morsel_body_rows,
+                            None => &simple_scanned,
+                        }),
                     };
                     match pipeline.run_mode(connection.parallel_mode(), &mut costs, &budget) {
                         Ok((rows, _)) => return Ok((rows, false)),
@@ -25286,6 +25323,7 @@ pub fn op_morsel_aggregate(
             let pipeline = TableAggregate {
                 table: &table,
                 shape: &shape,
+                ran: Some(&simple_scanned),
             };
             return pipeline
                 .run_mode(connection.parallel_mode(), &mut costs, &budget)
@@ -25574,14 +25612,22 @@ pub fn op_morsel_aggregate(
                     )?;
                 }
             }
+            let scanned = connection
+                .morsel_body_rows()
+                .saturating_sub(body_rows_before)
+                .saturating_add(
+                    connection
+                        .morsel_join_direct_rows
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .saturating_sub(direct_rows_before),
+                )
+                .saturating_add(simple_scanned.load(std::sync::atomic::Ordering::Relaxed));
+            state.record_rows_read(scanned);
             if let (Some(switch), Some(timed), Some(started)) = (
                 connection.versioned.as_ref(),
                 versioned_timed,
                 versioned_run_start,
             ) {
-                let scanned = connection
-                    .morsel_body_rows()
-                    .saturating_sub(body_rows_before);
                 switch.pinned_generation().copies.rows_measured_elapsed(
                     timed,
                     scanned,
