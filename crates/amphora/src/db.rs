@@ -321,6 +321,286 @@ type SchemaTreeOrder = (
     amphora_engine::storage::versioned::cursor::KeyOrder,
 );
 
+/// SQL dialect owned by a Raft-replicated `Versioned` [`crate::replication::Machine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MachineDialect {
+    #[default]
+    Sqlite,
+    Postgres,
+}
+
+impl MachineDialect {
+    fn build_engine_dialect(self) -> (Arc<dyn Dialect>, Option<Arc<ReplicatedPostgresDialect>>) {
+        match self {
+            Self::Sqlite => (Arc::new(SqliteDialect), None),
+            Self::Postgres => {
+                let pg = Arc::new(ReplicatedPostgresDialect::new());
+                let dyn_dialect: Arc<dyn Dialect> = pg.clone();
+                (dyn_dialect, Some(pg))
+            }
+        }
+    }
+}
+
+fn is_internal_amphora_table(name: &str) -> bool {
+    const PREFIX: &str = "__amphora_";
+    name.get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
+}
+
+/// Widens non-PK `INTEGER` columns on internal `__amphora_*` tables to `BIGINT` so `direct.rs`
+/// under PostgreSQL dialect treats 64-bit timestamps/indices as `int8` instead of `int4`, while
+/// keeping `INTEGER PRIMARY KEY` intact as SQLite's exact rowid alias.
+fn widen_internal_table_body(
+    body: &amphora_engine_parser::ast::CreateTableBody,
+) -> amphora_engine_parser::ast::CreateTableBody {
+    let mut cloned = body.clone();
+    if let amphora_engine_parser::ast::CreateTableBody::ColumnsAndConstraints {
+        columns,
+        constraints: _,
+        options: _,
+    } = &mut cloned
+    {
+        for col in columns {
+            let is_col_pk = col.constraints.iter().any(|c| {
+                matches!(
+                    c.constraint,
+                    amphora_engine_parser::ast::ColumnConstraint::PrimaryKey { .. }
+                )
+            });
+            if !is_col_pk
+                && let Some(ty) = col.col_type.as_mut()
+                && ty.name.eq_ignore_ascii_case("INTEGER")
+            {
+                ty.name = "BIGINT".to_string();
+            }
+        }
+    }
+    cloned
+}
+
+/// PostgreSQL 19 [`Dialect`] adapter for a Raft-replicated `Versioned` `Machine`:
+/// - keeps Amphora's internal `__amphora_*` Raft metadata tables out of `pg_class` / `pg_attribute`
+///   with zero `pg_next_oid` consumption (`SqliteDialect` storage SQL);
+/// - guards [`Dialect::next_rowid`] with per-table atomic counters (no global lock across B-tree
+///   seeks, pruned on DDL/snapshot install) so a promoted follower never collides with rows applied
+///   from a prior leader via `apply_resolved`;
+/// - serializes `pg_next_oid` raises against `CREATE TABLE` OID allocation so concurrent DDL can
+///   never have its allocated OID overwritten by a stale `sync_pg_dialect(false)`.
+struct ReplicatedPostgresDialect {
+    inner: PostgresDialect,
+    rowids: std::sync::Mutex<std::collections::HashMap<i64, Arc<std::sync::atomic::AtomicI64>>>,
+    oid_mu: std::sync::Mutex<()>,
+}
+
+impl ReplicatedPostgresDialect {
+    fn new() -> Self {
+        Self {
+            inner: PostgresDialect::new(),
+            rowids: std::sync::Mutex::new(std::collections::HashMap::new()),
+            oid_mu: std::sync::Mutex::new(()),
+        }
+    }
+
+    /// Raises `pg_next_oid` monotonically to at least `stored` without overwriting a concurrent
+    /// `allocate_oid` call.
+    fn raise_next_oid(&self, stored: u32) {
+        if stored == 0 {
+            return;
+        }
+        let Ok(_guard) = self.oid_mu.lock() else {
+            return;
+        };
+        let current = self.inner.current_next_oid();
+        if stored > current {
+            self.inner.load_next_oid(stored);
+        }
+    }
+
+    /// Sets `pg_next_oid` to `stored` atomically against concurrent DDL (used after snapshot
+    /// `install()`).
+    fn set_exact_next_oid(&self, stored: u32) {
+        let Ok(_guard) = self.oid_mu.lock() else {
+            return;
+        };
+        self.inner.load_next_oid(stored);
+    }
+
+    /// Evicts cached per-table rowid counters for dropped/replaced tables so `rowids` stays bounded
+    /// by the live schema (`CLAUDE.md §2`).
+    fn prune_rowids(&self, live_roots: &std::collections::HashSet<i64>) {
+        if let Ok(mut rowids) = self.rowids.lock() {
+            rowids.retain(|root, _| live_roots.contains(root));
+        }
+    }
+}
+
+impl Dialect for ReplicatedPostgresDialect {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn parse(
+        &self,
+        sql: &str,
+    ) -> amphora_engine::Result<(Option<amphora_engine_parser::ast::Cmd>, usize)> {
+        self.inner.parse(sql)
+    }
+
+    fn parse_table_sql(
+        &self,
+        sql: &str,
+        root_page: i64,
+    ) -> amphora_engine::Result<amphora_engine::schema::BTreeTable> {
+        self.inner.parse_table_sql(sql, root_page)
+    }
+
+    fn parse_table_sql_ast(
+        &self,
+        sql: &str,
+    ) -> amphora_engine::Result<amphora_engine_parser::ast::Stmt> {
+        self.inner.parse_table_sql_ast(sql)
+    }
+
+    fn table_sql_for_replay(&self, sql: &str) -> amphora_engine::Result<String> {
+        self.inner.table_sql_for_replay(sql)
+    }
+
+    fn format_table_sql(
+        &self,
+        input: &str,
+        tbl_name: &amphora_engine_parser::ast::QualifiedName,
+        body: &amphora_engine_parser::ast::CreateTableBody,
+    ) -> amphora_engine::Result<String> {
+        if is_internal_amphora_table(tbl_name.name.as_str()) {
+            let widened = widen_internal_table_body(body);
+            return SqliteDialect.format_table_sql(input, tbl_name, &widened);
+        }
+        self.inner.format_table_sql(input, tbl_name, body)
+    }
+
+    fn format_created_table_sql(
+        &self,
+        conn: &Arc<Connection>,
+        input: &str,
+        tbl_name: &amphora_engine_parser::ast::QualifiedName,
+        body: &amphora_engine_parser::ast::CreateTableBody,
+    ) -> amphora_engine::Result<String> {
+        if is_internal_amphora_table(tbl_name.name.as_str()) {
+            let widened = widen_internal_table_body(body);
+            return SqliteDialect.format_created_table_sql(conn, input, tbl_name, &widened);
+        }
+        let _guard = self.oid_mu.lock().map_err(|_| {
+            LimboError::InternalError("replicated postgres OID lock was poisoned".to_owned())
+        })?;
+        self.inner
+            .format_created_table_sql(conn, input, tbl_name, body)
+    }
+
+    fn next_rowid(
+        &self,
+        root_page: i64,
+        largest: &mut dyn FnMut() -> amphora_engine::Result<Option<i64>>,
+    ) -> amphora_engine::Result<Option<i64>> {
+        let counter = {
+            let mut rowids = self.rowids.lock().map_err(|_| {
+                LimboError::InternalError(
+                    "replicated postgres rowid table lock was poisoned".to_owned(),
+                )
+            })?;
+            Arc::clone(
+                rowids
+                    .entry(root_page)
+                    .or_insert_with(|| Arc::new(std::sync::atomic::AtomicI64::new(0))),
+            )
+        };
+        let on_disk = largest()?.unwrap_or(0);
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            let next = cur
+                .max(on_disk)
+                .checked_add(1)
+                .ok_or(LimboError::DatabaseFull)?;
+            match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(Some(next)),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    fn allocates_own_rowids(&self) -> bool {
+        self.inner.allocates_own_rowids()
+    }
+
+    fn format_rewritten_table_sql(
+        &self,
+        stored_sql: &str,
+        stmt: &amphora_engine_parser::ast::Stmt,
+    ) -> amphora_engine::Result<String> {
+        self.inner.format_rewritten_table_sql(stored_sql, stmt)
+    }
+
+    fn format_altered_table_sql(&self, canonical: String) -> amphora_engine::Result<String> {
+        self.inner.format_altered_table_sql(canonical)
+    }
+
+    fn register_catalog(
+        &self,
+        schema: &mut amphora_engine::schema::Schema,
+        enable_custom_types: bool,
+    ) -> amphora_engine::Result<()> {
+        self.inner.register_catalog(schema, enable_custom_types)
+    }
+
+    fn load_next_oid(&self, stored: u32) {
+        self.set_exact_next_oid(stored);
+    }
+
+    fn current_next_oid(&self) -> u32 {
+        self.inner.current_next_oid()
+    }
+
+    fn next_oid_after(&self, stored_sql: &str) -> amphora_engine::Result<Option<u32>> {
+        self.inner.next_oid_after(stored_sql)
+    }
+
+    fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
+        self.inner.register_native_extensions(options)
+    }
+
+    fn resolve_function(
+        &self,
+        name: &str,
+        arg_count: usize,
+    ) -> amphora_engine::Result<Option<amphora_engine::Func>> {
+        self.inner.resolve_function(name, arg_count)
+    }
+
+    fn exec_scalar_function(
+        &self,
+        conn: &Connection,
+        name: &str,
+        args: &[Value],
+    ) -> amphora_engine::Result<Value> {
+        self.inner.exec_scalar_function(conn, name, args)
+    }
+
+    fn requires_custom_types(&self) -> bool {
+        self.inner.requires_custom_types()
+    }
+
+    fn qualified_column_uses_nearest_table_only(&self) -> bool {
+        self.inner.qualified_column_uses_nearest_table_only()
+    }
+
+    fn new_table_pk_layout(&self, tbl_name: &str) -> amphora_engine::schema::PrimaryKeyLayout {
+        if is_internal_amphora_table(tbl_name) {
+            return amphora_engine::schema::PrimaryKeyLayout::Sqlite;
+        }
+        self.inner.new_table_pk_layout(tbl_name)
+    }
+}
+
 pub struct Db {
     io: Arc<dyn IO>,
     db: Arc<Database>,
@@ -339,6 +619,8 @@ pub struct Db {
     lock: Option<crate::xgroup::TxnId>,
     /// True while this connection is inside a wait-free MVCC `ReadOnlySnap` closure.
     in_read_only_snap: bool,
+    /// Shared replicated PostgreSQL dialect handle when opened with [`MachineDialect::Postgres`].
+    pg_dialect: Option<Arc<ReplicatedPostgresDialect>>,
 }
 
 /// What a reader's opener and the flusher keep of their database: the engine's handles, then the
@@ -1002,18 +1284,26 @@ impl Db {
             backup: None,
             lock: None,
             in_read_only_snap: false,
+            pg_dialect: None,
         })
     }
 
     /// Opens a database directly on `Versioned` storage charged to the process's memory budget,
     /// creating parent directories as needed.
     pub fn open_versioned(path: &Path) -> anyhow::Result<Self> {
+        Self::open_versioned_with_dialect(path, MachineDialect::Sqlite)
+    }
+
+    pub(crate) fn open_versioned_with_dialect(
+        path: &Path,
+        dialect: MachineDialect,
+    ) -> anyhow::Result<Self> {
         if let Some(dir) = path.parent()
             && !dir.as_os_str().is_empty()
         {
             std::fs::create_dir_all(dir)?;
         }
-        Self::open_versioned_made(path)
+        Self::open_versioned_made_with_dialect(path, dialect)
     }
 
     /// Opens a writable SQL handle bound directly to an unpublished disk-backed staged
@@ -1021,12 +1311,16 @@ impl Db {
     /// validate and initialize snapshot catalogs before swapping `CURRENT`, with `O(page_size)`
     /// RAM and `1x` write amplification). Callers must drop this handle before returning from the
     /// validator so no reference to the staged storage escapes.
-    pub(crate) fn open_versioned_staged(storage: Arc<VersionedStorage>) -> anyhow::Result<Self> {
+    pub(crate) fn open_versioned_staged_with_dialect(
+        storage: Arc<VersionedStorage>,
+        dialect: MachineDialect,
+    ) -> anyhow::Result<Self> {
         let io: Arc<dyn IO> = Arc::new(StagedStorageIo {
             inner: MemoryIO::new(),
             storage,
         });
-        let opts = OpenOptions::new(Arc::new(SqliteDialect))
+        let (engine_dialect, pg_dialect) = dialect.build_engine_dialect();
+        let opts = OpenOptions::new(engine_dialect)
             .db_opts(
                 DatabaseOpts::new()
                     .with_without_rowid(true)
@@ -1052,6 +1346,7 @@ impl Db {
             backup: None,
             lock: None,
             in_read_only_snap: false,
+            pg_dialect,
         };
         d.exec("PRAGMA foreign_keys = ON")?;
         Ok(d)
@@ -1059,10 +1354,13 @@ impl Db {
 
     /// Opens a database directly on `Versioned` storage in an existing directory (`SyncMode::Full`
     /// by default; replicated machines explicitly opt into deferred sync via [`Db::set_deferred_sync`]).
-    pub(crate) fn open_versioned_made(path: &Path) -> anyhow::Result<Self> {
+    pub(crate) fn open_versioned_made_with_dialect(
+        path: &Path,
+        dialect: MachineDialect,
+    ) -> anyhow::Result<Self> {
         ensure_restored(path)?;
         let io: Arc<dyn IO> = Arc::new(PlatformIO::new().map_err(fail)?);
-        Self::open_versioned_any(path, io, None, false)
+        Self::open_versioned_any(path, io, None, false, dialect)
     }
 
     /// Opens a database directly on `Versioned` storage backed by a custom [`VersionedDisk`]
@@ -1074,7 +1372,7 @@ impl Db {
         disk: Arc<dyn VersionedDisk>,
     ) -> anyhow::Result<Self> {
         let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-        Self::open_versioned_any(path, io, Some(disk), true)
+        Self::open_versioned_any(path, io, Some(disk), true, MachineDialect::Sqlite)
     }
 
     fn open_versioned_any(
@@ -1082,11 +1380,13 @@ impl Db {
         io: Arc<dyn IO>,
         disk: Option<Arc<dyn VersionedDisk>>,
         bypass_registry: bool,
+        dialect: MachineDialect,
     ) -> anyhow::Result<Self> {
         let name = path
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("the path isn't UTF-8: {}", path.display()))?;
-        let mut opts = OpenOptions::new(Arc::new(SqliteDialect))
+        let (engine_dialect, pg_dialect) = dialect.build_engine_dialect();
+        let mut opts = OpenOptions::new(engine_dialect)
             .db_opts(
                 DatabaseOpts::new()
                     .with_without_rowid(true)
@@ -1130,9 +1430,62 @@ impl Db {
             backup: None,
             lock: None,
             in_read_only_snap: false,
+            pg_dialect,
         };
         d.exec("PRAGMA foreign_keys = ON")?;
         Ok(d)
+    }
+
+    /// Underlying engine [`Database`] handle (shared with PG wire sessions in replicated PG 19).
+    pub(crate) fn engine_database(&self) -> Arc<Database> {
+        Arc::clone(&self.db)
+    }
+
+    /// Synchronizes `PostgresDialect`'s in-memory monotonic `pg_next_oid` floor from live
+    /// `Versioned` `HeaderMetadata` after `apply_resolved` (`exact_oid == false`) or snapshot
+    /// `install()` (`exact_oid == true`).
+    pub(crate) fn sync_pg_dialect(&self, exact_oid: bool) {
+        let Some(storage) = self.conn.versioned_storage() else {
+            return;
+        };
+        let stored = storage.header_metadata().pg_next_oid;
+        if let Some(pg) = &self.pg_dialect {
+            if exact_oid {
+                pg.set_exact_next_oid(stored);
+            } else {
+                pg.raise_next_oid(stored);
+            }
+        } else if exact_oid {
+            self.db.dialect().load_next_oid(stored);
+        } else if stored > 0 {
+            let current = self.db.dialect().current_next_oid();
+            self.db.dialect().load_next_oid(stored.max(current));
+        }
+    }
+
+    /// Reparses `sqlite_schema` from live `Versioned` storage into the shared engine `Database`
+    /// schema after `apply_resolved` DDL or snapshot `install()` so sibling connections immediately
+    /// observe the new schema version, table definitions, and `pg_class` OIDs, and prunes
+    /// [`ReplicatedPostgresDialect`]'s cached per-table rowid counters against live table roots.
+    pub(crate) fn refresh_schema_from_versioned(&self, force: bool) -> anyhow::Result<()> {
+        // Run `maybe_reparse_schema` first so `Switch::refresh_if_needed()` synchronizes any
+        // `install_snapshot` generation advance (`schema_gen_stale` + `replace_schema_for_gen`)
+        // before `force_reparse_schema` scans `sqlite_schema`.
+        self.conn.maybe_reparse_schema().map_err(fail)?;
+        if force {
+            self.conn.force_reparse_schema().map_err(fail)?;
+        }
+        self.conn.maybe_update_schema();
+        if let Some(pg) = &self.pg_dialect {
+            let schema = self.conn.current_schema();
+            let live_roots: std::collections::HashSet<i64> = schema
+                .tables
+                .values()
+                .filter_map(|table| table.btree().map(|btree| btree.root_page))
+                .collect();
+            pg.prune_rowids(&live_roots);
+        }
+        Ok(())
     }
 
     /// Bound SQL VM work by the request's absolute deadline. The owning caller drops this guard
@@ -1278,6 +1631,7 @@ impl Db {
             backup: None,
             lock: None,
             in_read_only_snap: false,
+            pg_dialect: None,
         };
         d.db.keep_wal_writes(
             d.kept_log_bytes(),
@@ -1346,6 +1700,7 @@ impl Db {
             backup: None,
             lock: None,
             in_read_only_snap: false,
+            pg_dialect: self.pg_dialect.clone(),
         };
         if !is_versioned {
             let keep = pages.unwrap_or_else(|| reader_cache_pages(&peer.conn));
@@ -1486,6 +1841,7 @@ impl Db {
                 backup: None,
                 lock: None,
                 in_read_only_snap: false,
+                pg_dialect: None,
             };
             if !is_versioned {
                 let keep = fixed_pages.unwrap_or_else(|| reader_cache_pages(&r.conn));
@@ -2743,7 +3099,7 @@ impl Db {
     /// Emits [`Op::Ordered`] for every newly created `WITHOUT ROWID` table or index tree in `ops`
     /// that did not already record its [`KeyOrder`], so `apply_resolved` and recovery construct
     /// the B-link tree with the exact SQLite record comparator instead of raw rowid byte order.
-    fn append_missing_made_tree_orders(
+    pub(crate) fn append_missing_made_tree_orders(
         schema: &amphora_engine::schema::Schema,
         ops: &mut Vec<amphora_engine::storage::versioned::redo::Op>,
     ) -> anyhow::Result<()> {
@@ -4710,6 +5066,7 @@ mod tests {
                 backup: None,
                 lock: None,
                 in_read_only_snap: false,
+                pg_dialect: None,
             };
             d.db.keep_wal_writes(
                 d.kept_log_bytes(),

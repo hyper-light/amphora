@@ -229,6 +229,17 @@ pub trait Statements {
     fn sync(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError>;
     /// Answers with `error` a message that can't be read, and ends what a statement's refusal ends.
     fn refuse(&mut self, error: &PgError, out: &mut Vec<u8>) -> Result<(), PgError>;
+    /// Like [`Self::refuse`], returning [`Flow::Committing`] when an aborted replicated DDL must
+    /// commit its `spent_pg_next_oid` floor to Raft quorum before emitting `ErrorResponse`.
+    fn refuse_flow(
+        &mut self,
+        error: &PgError,
+        flow_on_done: Flow,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        self.refuse(error, out)?;
+        Ok(flow_on_done)
+    }
     /// The newest commit fence this session made, taken before a message so [`Statements::fence`]
     /// sees the commits the message made.
     fn mark(&self) -> DurableFence;
@@ -1169,10 +1180,12 @@ impl Session {
                             Err(step) => return Ok(step),
                         };
                         match &mut self.statements {
-                            Some(statements) => statements.refuse(&error, out)?,
-                            None => wire::error_response(out, &error)?,
+                            Some(statements) => statements.refuse_flow(&error, Flow::Done, out)?,
+                            None => {
+                                wire::error_response(out, &error)?;
+                                Flow::Done
+                            }
                         }
-                        Flow::Done
                     }
                 };
                 next = self.settle(Origin::Query, flow, &mut skip, &mut next_activity, out)?;
@@ -1206,10 +1219,14 @@ impl Session {
                             Err(step) => return Ok(step),
                         };
                         match &mut self.statements {
-                            Some(statements) => statements.refuse(&error, out)?,
-                            None => wire::error_response(out, &not_yet())?,
+                            Some(statements) => {
+                                statements.refuse_flow(&error, Flow::Refused, out)?
+                            }
+                            None => {
+                                wire::error_response(out, &not_yet())?;
+                                Flow::Refused
+                            }
                         }
-                        Flow::Refused
                     }
                 };
                 next = self.settle(Origin::Execute, flow, &mut skip, &mut next_activity, out)?;
@@ -1232,10 +1249,12 @@ impl Session {
                         };
                         let error = error.of_statement();
                         match &mut self.statements {
-                            Some(statements) => statements.refuse(&error, out)?,
-                            None => wire::error_response(out, &error)?,
+                            Some(statements) => statements.refuse_flow(&error, Flow::Done, out)?,
+                            None => {
+                                wire::error_response(out, &error)?;
+                                Flow::Done
+                            }
                         }
-                        Flow::Done
                     }
                 };
                 next = self.settle(Origin::Sync, flow, &mut skip, &mut next_activity, out)?;
@@ -1259,11 +1278,14 @@ impl Session {
                         Err(step) => return Ok(step),
                     };
                     let error = error.of_statement();
-                    match &mut self.statements {
-                        Some(statements) => statements.refuse(&error, out)?,
-                        None => wire::error_response(out, &error)?,
-                    }
-                    skip = true;
+                    let flow = match &mut self.statements {
+                        Some(statements) => statements.refuse_flow(&error, Flow::Refused, out)?,
+                        None => {
+                            wire::error_response(out, &error)?;
+                            Flow::Refused
+                        }
+                    };
+                    next = self.settle(Origin::Flush, flow, &mut skip, &mut next_activity, out)?;
                 }
             },
             // Copy messages outside a COPY, which PostgreSQL also ignores (`postgres.c:5098-5108`).

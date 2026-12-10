@@ -4057,3 +4057,38 @@ After `RAFT-V7-S2A` moved follower validation onto disk-backed `gen-<N+1>/`, thr
 - any intermediate `.snap` staging file or `> 1×` page write amplification during follower install;
 - `CURRENT` swapping before `SnapshotReader`, catalog validation, `checkpoint(Full)`, final stream digest, and Raft snapshot acceptance all succeed;
 - any leaked `gen-*` staging directory or non-zero `Use::Images` charge after disconnect, chunk corruption, term change, hostile input, or drop.
+
+## Decision (`RAFT-V7-S2B`, Blueprint V7 §S2b): Multi-group replicated PostgreSQL 19 on the unified `Versioned` Raft `Machine` (2026-12-09; built)
+
+### What was wrong
+
+`Machine` opened exclusively in `SqliteDialect` and assumed Records/floor tables on every open, bootstrap, snapshot validation, and refresh, while `Daemon::start` refused `ClusterMode::Replicated` + `pg_listen: Some(_)` with `DaemonStartError::ReplicatedPostgresUnsupported`.
+
+### The decision
+
+- **Dialect-aware `Machine` (`crates/amphora/src/db.rs`, `crates/amphora/src/replication.rs`):**
+  - `MachineDialect::{Sqlite, Postgres}` parameterizes `Machine::open_with_dialect`, `compute_image_bytes`, `encode_snapshot_meta_envelope`, `validate_staged_snapshot_generation`, and `Actor::refresh`. In `MachineDialect::Postgres`, Records-only `bootstrap_db` and `unproven_floor` checks are skipped, `ReplicatedPostgresDialect` keeps internal `__amphora_*` tables invisible to `pg_catalog` with zero `pg_next_oid` consumption and guards `next_rowid` across failovers, and `advance_with` / `apply_installed_state` / `apply_seed` refresh engine schema, sync `pg_next_oid`, and increment lock-free `catalog_epoch: AtomicU64`.
+  - Unconditional monotonic `PG_OID_FLOOR_MAGIC` (`b"amphora.pg_oid.v1\0"`) entries apply `HeaderDelta::pg_next_oid(spent)` in `Machine::apply` (and are classified as `readsets::Wrote::Empty` in `Actor::rebase_writes` so concurrent DML never conflicts), while `on_base`-conflicted PG `.v2` deltas still preserve their `HeaderDelta::BIT_PG_NEXT_OID` floor atomically.
+  - `Db::refresh_schema_from_versioned(force)` refreshes in a fixed order: `Connection::maybe_reparse_schema` first, then `force_reparse_schema` when `force` is set (snapshot `install()`, `apply_seed`), then `maybe_update_schema`. `maybe_reparse_schema` calls `Switch::refresh_if_needed()`, so the connection adopts the installed snapshot's storage generation and marks it synced before any scan of `sqlite_schema`. A forced rescan alone does not refresh the `Switch`: right after an `install()` its internal `SELECT ... FROM sqlite_schema` met the new generation mid-statement, `CheckSchemaCookie` answered `SchemaUpdated`, and `apply_installed_state` turned that error into `Fatal`, fencing the `Machine`. It showed only under parallel cluster load, where lagging followers take snapshots. Errors from the refresh still fence the `Machine`; nothing retries them.
+- **Non-blocking async PG seam on `ReplicaHandle` (`crates/amphora/src/database/replicated.rs`):**
+  - `ReplicaHandle` exposes Waker-driven `ReplicaWaiter<T>` methods (`read_index_async`, `propose_pg_prepared_async`, `advance_pg_next_oid_async`) enqueuing via non-blocking `Room::place` (`MemoryBudget`-bounded) without stalling `hyper-rt` shards, plus shared `engine_database()`, `catalog_epoch()`, and `published_read_point()`.
+  - `Input::ReadIndex` unifies sync and async waiters via `ReadReply`; `Input::ProposePgPrepared` and `Input::AdvancePgNextOid` flow through `propose_stamped` on both leader (with OCC/Escrow rebase) and followers (forwarded via `MsgPropose` + leader `rebase_forward`), failing closed with `Refusal::UnknownOutcome` on displacement, term/leader change, or timeout to guarantee zero double-apply.
+  - `Actor::publish_status` increments `catalog_epoch` on leader/term changes, invalidating session catalog and prepared caches.
+- **Multi-group authenticated peer wire demux (`crates/amphora/src/serve.rs`, `crates/amphora/src/daemon.rs`):**
+  - `PG_RECORDS = b'P'` and `PG_CONTROL = b'G'` carry `Route::Log` and `Route::Control` traffic for `<data_dir>/postgres.db` + `<data_dir>/postgres-raft.log` over the existing native mTLS + `HMAC(secret, nonce || kind)` peer listener with independent `peer_disconnected` streaming-snapshot cancellation. Outbound peer queues classify records via `ReplicaHandle::drain_classified`: sheddable records (`MsgAppend`, heartbeats, bulk snapshot chunks) shed at each group's `per_peer_bound`, while sent-once RPCs (`MsgReadIndex`, `MsgReadIndexResp`, `MsgPropose`, votes, hand-offs) evict older sheddable records first and are admitted up to the replica's `MemoryBudget`-derived queue room share so concurrent follower writes never stall or drop RPCs.
+  - A node restarted after an abrupt stop rebinds its native (peer) and PG ports at once: `vendor/patches/hyper-raft/0022-hyper-rt-set-so-reuseaddr-on-unix-tcp-binds.patch` sets `SO_REUSEADDR` in `hyper-rt`'s `tcpsys::bound` on Unix while leaving Windows unchanged ([Microsoft: Using SO_REUSEADDR and SO_EXCLUSIVEADDRUSE](https://learn.microsoft.com/en-us/windows/win32/winsock/using-so-reuseaddr-and-so-exclusiveaddruse), cited in `local-owner-transport.md`), so `Daemon` calls `hyper_rt::tcp::serve` on every platform and preserves `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM` accept-error recovery and `Serving::ended` reporting.
+  - `Daemon::shutdown` follows `lifecycle::graceful_shutdown` order strictly: refuse new admissions (`57P01`), drain in-flight native and PG sessions, then transfer leadership of both `state.db` and `postgres.db` Raft groups before tearing down peer links.
+
+### Evidence
+
+- `crates/amphora/tests/postgres_replicated.rs` (`--release`, 6 3-node cluster tests) and `crates/amphora/tests/daemon_lifecycle.rs::replicated_mode_supports_pg_listener_and_cli_peers_defaults_pg_off`.
+
+### Falsified by
+
+- any replicated PG write acknowledging (`CommandComplete`/`ReadyForQuery`) before Raft quorum commit or double-applying across failover;
+- any aborted PG DDL (`ROLLBACK` or error/25P02) reusing an allocated `pg_class.oid` after immediate leader kill & election;
+- any stale `PgCatalog`, prepared statement, or `WireTemplate`/`BridgedAst` read after DDL, streaming snapshot `install()`, or leader failover;
+- any `Machine` fenced (`Fatal`) by `SchemaUpdated` while refreshing its schema after `install()`, `apply_seed`, or a DDL apply, including with the six `postgres_replicated` tests run in parallel;
+- a restarted node refused its own native or PG port on Unix while its stopped predecessor's connections sit in `TIME_WAIT`;
+- any `__amphora_*` metadata table appearing in `pg_class`/`pg_attribute` or consuming `pg_next_oid`;
+- any regression to standalone PG 19 (`postgres_wire_1000x`, `pg_olap_joins`, `lib postgres::`) or SQLite/Records replication (`replication`, `sqlite_wire_versioned`).

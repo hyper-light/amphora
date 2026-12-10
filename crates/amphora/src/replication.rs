@@ -34,14 +34,14 @@ use amphora_engine::storage::versioned::switch::{
 };
 use amphora_engine::storage::versioned::txn_arena::HeaderDelta;
 use amphora_engine::storage::versioned::version::{
-    Snapshot as VersionedSnapshot, VersionedOverlay,
+    ResolvedCommit, Snapshot as VersionedSnapshot, VersionedOverlay,
 };
 use hyper_durable::{EntryRef, Fatal, Point, StateMachine};
 use hyper_raft::proto::{ConfChangeV2, ConfState};
 use hyper_raft::wire::Record;
 use serde::{Deserialize, Serialize};
 
-use crate::db::Db;
+use crate::db::{Db, MachineDialect};
 
 pub use crate::database::replicated::{ReceiveReceipt, ReplicaHandle, SnapshotStreamStats};
 pub use closed::{PITR_V2_MAGIC, PitrClose, PitrCut, resolve_pitr_cut};
@@ -63,6 +63,23 @@ pub use virtual_log_raft::{
 pub const DELTA_V2_MAGIC: &[u8] = b"amphora.delta.v2\0";
 /// Fixed prefix length of an `amphora.delta.v2\0` entry: magic + LE `base_index` + LE `base_term`.
 pub(crate) const DELTA_V2_HEAD_LEN: usize = DELTA_V2_MAGIC.len().saturating_add(16);
+
+/// Outer magic tag for unconditional monotonic PostgreSQL `spent_pg_next_oid` floor entries
+/// (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.2 / `S2b`): magic + 4-byte LE `u32` OID ceiling.
+pub(crate) const PG_OID_FLOOR_MAGIC: &[u8] = b"amphora.pg_oid.v1\0";
+
+pub(crate) fn encode_pg_oid_floor(spent_pg_next_oid: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PG_OID_FLOOR_MAGIC.len().saturating_add(4));
+    out.extend_from_slice(PG_OID_FLOOR_MAGIC);
+    out.extend_from_slice(&spent_pg_next_oid.to_le_bytes());
+    out
+}
+
+pub(crate) fn decode_pg_oid_floor(data: &[u8]) -> Option<u32> {
+    let rest = data.strip_prefix(PG_OID_FLOOR_MAGIC)?;
+    let bytes: [u8; 4] = rest.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
 
 const LEGACY_DELTA_V1: &[u8] = b"amphora.delta.v1\0";
 const LEGACY_LOCK_V1: &[u8] = b"amphora.lock.v1\0";
@@ -916,7 +933,7 @@ pub struct Prepared {
 #[derive(Clone)]
 pub(crate) struct SessionBase {
     point: Point,
-    baseline: Option<api::replication::Bootstrap>,
+    pub(crate) baseline: Option<api::replication::Bootstrap>,
     timed: bool,
 }
 
@@ -975,6 +992,28 @@ pub(crate) fn prepare_at<R>(
 }
 
 impl Prepared {
+    /// Constructs a proposable [`Prepared`] delta from a PostgreSQL 19 speculative capture
+    /// (`Connection::finish_speculative`) pinned at committed Raft `base`.
+    pub(crate) fn from_resolved_pg(
+        base: Point,
+        orig_schema_cookie: u32,
+        resolved: ResolvedCommit,
+    ) -> Self {
+        let read_set = Some(readsets::LogicalReadSet::from(&resolved.read_set));
+        Self {
+            base_index: base.index,
+            base_term: base.term,
+            baseline: None,
+            lock: None,
+            orig_schema_cookie,
+            ops: resolved.ops,
+            header_delta: resolved.header_delta,
+            escrow_specs: resolved.escrow_specs,
+            read_set,
+            overlay: Some(resolved.overlay),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(
         base: Point,
@@ -1207,6 +1246,9 @@ pub(crate) fn verdict(data: &[u8], before: Point) -> Result<Result<(), Refusal>,
         inner.len(),
         COMMAND_BYTES.saturating_add(COMMAND_ENVELOPE),
     )?;
+    if decode_pg_oid_floor(inner).is_some() {
+        return Ok(Ok(()));
+    }
     let rest = inner.strip_prefix(DELTA_V2_MAGIC).ok_or_else(|| {
         api::invalid(
             "replicated command",
@@ -1244,6 +1286,9 @@ pub struct Applied {
 pub struct Machine {
     db: Db,
     storage: Arc<VersionedStorage>,
+    dialect: MachineDialect,
+    /// Monotonic catalog/leader invalidation epoch observed wait-free by PG sessions.
+    catalog_epoch: Arc<AtomicU64>,
     /// The last entry applied.
     point: Point,
     /// The last entry a finished flush of `Versioned` redo covers ([`StateMachine::durable`]).
@@ -2028,8 +2073,9 @@ fn compute_image_bytes(
     declaration: Option<&api::replication::Bootstrap>,
     class: Option<&api::replication::Durability>,
     closed_micros: Option<u64>,
+    dialect: MachineDialect,
 ) -> Result<u64, Refusal> {
-    let has_unproven_floor = unproven_floor(db).is_err();
+    let has_unproven_floor = dialect == MachineDialect::Sqlite && unproven_floor(db).is_err();
     let meta = SnapshotMeta {
         declaration: declaration.cloned(),
         class: class.cloned(),
@@ -2048,11 +2094,15 @@ fn compute_image_bytes(
         .saturating_add(counter.0))
 }
 
-fn open_versioned_for_owner(path: &Path, owner: &crate::database::Owned) -> Result<Db, Refusal> {
+fn open_versioned_for_owner(
+    path: &Path,
+    owner: &crate::database::Owned,
+    dialect: MachineDialect,
+) -> Result<Db, Refusal> {
     if !owner.guarded() {
-        Db::open_versioned(path).map_err(unavailable)
+        Db::open_versioned_with_dialect(path, dialect).map_err(unavailable)
     } else {
-        Db::open_versioned_made(path).map_err(unavailable)
+        Db::open_versioned_made_with_dialect(path, dialect).map_err(unavailable)
     }
 }
 
@@ -2075,13 +2125,34 @@ impl Machine {
         bootstrap: Option<api::replication::Bootstrap>,
         replicated: bool,
     ) -> Result<Self, Refusal> {
-        Self::open_db(
-            |owner| open_versioned_for_owner(path, owner),
+        Self::open_with_dialect(
+            path,
             initial,
             owner,
             node_id,
             bootstrap,
             replicated,
+            MachineDialect::Sqlite,
+        )
+    }
+
+    pub(crate) fn open_with_dialect(
+        path: &Path,
+        initial: ConfState,
+        owner: crate::database::Owned,
+        node_id: u64,
+        bootstrap: Option<api::replication::Bootstrap>,
+        replicated: bool,
+        dialect: MachineDialect,
+    ) -> Result<Self, Refusal> {
+        Self::open_db(
+            |owner| open_versioned_for_owner(path, owner, dialect),
+            initial,
+            owner,
+            node_id,
+            bootstrap,
+            replicated,
+            dialect,
         )
     }
 
@@ -2116,6 +2187,7 @@ impl Machine {
             node_id,
             bootstrap,
             replicated,
+            MachineDialect::Sqlite,
         )
     }
 
@@ -2126,6 +2198,7 @@ impl Machine {
         node_id: u64,
         bootstrap: Option<api::replication::Bootstrap>,
         replicated: bool,
+        dialect: MachineDialect,
     ) -> Result<Self, Refusal> {
         if let Some(declaration) = &bootstrap
             && (node_id == 0 || !initial.voters.contains(&declaration.source_node))
@@ -2142,7 +2215,9 @@ impl Machine {
             .versioned_storage()
             .ok_or_else(|| unavailable("replica machine requires versioned storage"))?;
         // Check before retaining a baseline image or writing a replica marker.
-        unproven_floor(&db).map_err(|e| crate::database::refused(&e))?;
+        if dialect == MachineDialect::Sqlite {
+            unproven_floor(&db).map_err(|e| crate::database::refused(&e))?;
+        }
         let mut marked = false;
         db.query(
             "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '__amphora_replica'",
@@ -2262,7 +2337,9 @@ impl Machine {
             // inside ONE atomic transaction so a power cut can never leave an empty
             // `__amphora_replica` table (`safe-to-rerun`).
             db.transaction(|db| {
-                crate::database::bootstrap_db(db)?;
+                if dialect == MachineDialect::Sqlite {
+                    crate::database::bootstrap_db(db)?;
+                }
                 db.exec(META)?;
                 closed::init_tables(db)?;
                 class::init_table(db)?;
@@ -2322,6 +2399,9 @@ impl Machine {
                 storage.sync_through(outcome.ts).map_err(unavailable)?;
             }
         }
+        if dialect == MachineDialect::Postgres {
+            db.sync_pg_dialect(true);
+        }
         let opened_bytes = if baseline.pending() {
             storage.encoded_snapshot_bytes()
         } else {
@@ -2331,6 +2411,7 @@ impl Machine {
                 baseline.declaration(),
                 recorded.as_ref(),
                 time,
+                dialect,
             )?
         };
         let gen_id = storage.storage_gen();
@@ -2346,6 +2427,8 @@ impl Machine {
         Ok(Self {
             db,
             storage,
+            dialect,
+            catalog_epoch: Arc::new(AtomicU64::new(0)),
             point,
             flushed: point,
             watermarks: Watermarks::new(),
@@ -2398,6 +2481,25 @@ impl Machine {
     #[must_use]
     pub(crate) fn storage(&self) -> &Arc<VersionedStorage> {
         &self.storage
+    }
+
+    /// SQL dialect owned by this state machine (`Sqlite` or `Postgres`).
+    #[must_use]
+    pub(crate) fn dialect(&self) -> MachineDialect {
+        self.dialect
+    }
+
+    /// Shared engine [`amphora_engine::Database`] handle for opening PG wire sessions on the same
+    /// `Versioned` storage and synchronized dialect/catalog state.
+    #[must_use]
+    pub(crate) fn engine_database(&self) -> Arc<amphora_engine::Database> {
+        self.db.engine_database()
+    }
+
+    /// Lock-free monotonic catalog/leader invalidation epoch observed by PG sessions.
+    #[must_use]
+    pub(crate) fn catalog_epoch(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.catalog_epoch)
     }
 
     /// Lock-free published [`AppliedReadPoint`] handle for caller-thread wait-free reads.
@@ -2592,7 +2694,8 @@ impl Machine {
     /// Encodes the outer `amphora.snapshot.v2\0` + `SnapshotMeta` envelope for the current applied
     /// state.
     fn encode_snapshot_meta_envelope(&self) -> Result<Vec<u8>, Fatal> {
-        let has_unproven_floor = unproven_floor(&self.db).is_err();
+        let has_unproven_floor =
+            self.dialect == MachineDialect::Sqlite && unproven_floor(&self.db).is_err();
         let meta = SnapshotMeta {
             declaration: self.baseline.declaration().cloned(),
             class: self.class.clone(),
@@ -2782,6 +2885,7 @@ impl Machine {
             gen_id: next_gen_hint,
         };
         let storage = Arc::clone(&self.storage);
+        let dialect = self.dialect;
         let stated = self.stated.clone();
         let baseline_decl = self.baseline.declaration().cloned();
         let worker_conf = configuration.clone();
@@ -2810,6 +2914,7 @@ impl Machine {
                     |staged_storage| {
                         let checked = validate_staged_snapshot_generation(
                             staged_storage,
+                            dialect,
                             at,
                             &worker_conf,
                             &meta,
@@ -2896,6 +3001,13 @@ impl Machine {
         validated: ValidatedSnapshot,
     ) -> Result<(), Fatal> {
         self.db.clear_statement_cache().map_err(failed)?;
+        if self.dialect == MachineDialect::Postgres {
+            self.db.sync_pg_dialect(true);
+            self.db
+                .refresh_schema_from_versioned(true)
+                .map_err(failed)?;
+            self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         self.point = at;
         self.flushed = at;
         self.watermarks.clear();
@@ -3094,7 +3206,9 @@ impl Machine {
     }
 
     pub(crate) fn prepare_bootstrap(&self, entry_room: usize) -> Result<Option<Vec<u8>>, Refusal> {
-        unproven_floor(&self.db).map_err(|e| crate::database::refused(&e))?;
+        if self.dialect == MachineDialect::Sqlite {
+            unproven_floor(&self.db).map_err(|e| crate::database::refused(&e))?;
+        }
         self.baseline.proposal(entry_room)
     }
 
@@ -3322,6 +3436,13 @@ impl Machine {
             .map_err(failed)?;
         if outcome.schema_or_header_changed {
             self.db.clear_statement_cache().map_err(failed)?;
+            if self.dialect == MachineDialect::Postgres {
+                self.db.sync_pg_dialect(false);
+                self.db
+                    .refresh_schema_from_versioned(false)
+                    .map_err(failed)?;
+                self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
+            }
         }
         if flush {
             #[cfg(test)]
@@ -3492,16 +3613,20 @@ impl Machine {
 
 fn validate_staged_snapshot_generation(
     staged_storage: &Arc<VersionedStorage>,
+    dialect: MachineDialect,
     at: Point,
     configuration: &ConfState,
     meta: &SnapshotMeta,
     stated: &Option<api::replication::Durability>,
     baseline_decl: Option<&api::replication::Bootstrap>,
 ) -> Result<ValidatedSnapshot, Fatal> {
-    let mut staged_db = Db::open_versioned_staged(Arc::clone(staged_storage)).map_err(failed)?;
+    let mut staged_db = Db::open_versioned_staged_with_dialect(Arc::clone(staged_storage), dialect)
+        .map_err(failed)?;
     let checked = (|| -> Result<ValidatedSnapshot, Fatal> {
         validate_staged_system_tables(&staged_db, baseline_decl).map_err(failed)?;
-        unproven_floor(&staged_db).map_err(failed)?;
+        if dialect == MachineDialect::Sqlite {
+            unproven_floor(&staged_db).map_err(failed)?;
+        }
         let staged_class = class::recorded(&staged_db).map_err(failed)?;
         if let (Some(stated), Some(record)) = (stated, &staged_class)
             && !class::compatible(stated, record)
@@ -3646,10 +3771,13 @@ impl StateMachine for Machine {
                 mvcc_ts: self.storage.latest_sealed(),
                 gen_id: self.storage.storage_gen(),
             };
+            let dialect = self.dialect;
             let applied_seed = self
                 .baseline
                 .apply_seed(&mut self.db, data, next_rp, &marker_bytes, |db| {
-                    crate::database::bootstrap_db(db)?;
+                    if dialect == MachineDialect::Sqlite {
+                        crate::database::bootstrap_db(db)?;
+                    }
                     db.exec(META)?;
                     closed::init_tables(db)?;
                     class::init_table(db)?;
@@ -3660,6 +3788,13 @@ impl StateMachine for Machine {
                 .map_err(failed)?;
             if applied_seed {
                 self.db.warm_schema_tree_orders(true).map_err(failed)?;
+                if self.dialect == MachineDialect::Postgres {
+                    self.db.sync_pg_dialect(true);
+                    self.db
+                        .refresh_schema_from_versioned(true)
+                        .map_err(failed)?;
+                    self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
+                }
                 if self.baseline.pending() {
                     self.storage
                         .sync_through(self.storage.latest_published())
@@ -3799,6 +3934,40 @@ impl StateMachine for Machine {
             return Ok(());
         }
 
+        // 4b. Monotonic PostgreSQL `pg_next_oid` floor raise after aborted DDL (`S2b`).
+        if let Some(spent_oid) = decode_pg_oid_floor(data) {
+            self.require_baseline().map_err(failed)?;
+            let ops = [
+                amphora_engine::storage::versioned::redo::encode_header_delta_op(
+                    HeaderDelta::pg_next_oid(spent_oid),
+                ),
+            ];
+            let before_last_data_index = self.pitr_state.last_data_index;
+            let mut next_pitr = self.pitr_state;
+            next_pitr.last_data_index = at.index;
+            if stamp_sec > next_pitr.observed_causal_sec {
+                next_pitr.observed_causal_sec = stamp_sec;
+            }
+            let configuration = self.configuration.clone();
+            self.advance_with(at, &ops, &configuration, false, next.time, |db| {
+                closed::record(db, before, next.time)?;
+                closed::pitr_save_state(db, next_pitr)
+            })?;
+            self.pitr_state = next_pitr;
+            if at.term > self.last_data_term {
+                self.prev_term_data_index = before_last_data_index;
+                self.last_data_term = at.term;
+            }
+            self.record_lifted(next);
+            answers.push(Applied {
+                index: entry.index,
+                time: next.time,
+                context: entry.context.to_vec(),
+                result: Ok(()),
+            });
+            return Ok(());
+        }
+
         // 5. Ordinary resolved `.v2` delta (or empty Raft election no-op).
         // Fail closed on `.v1` or untagged non-empty entries BEFORE mutating any state!
         let mut result = Ok(());
@@ -3816,6 +3985,16 @@ impl StateMachine for Machine {
                 user_ops = prepared.ops;
                 lock = prepared.lock;
                 applied_data = true;
+            } else if self.dialect == MachineDialect::Postgres
+                && let Some(delta) = prepared.header_delta
+                && (delta.mask & HeaderDelta::BIT_PG_NEXT_OID) != 0
+                && delta.values.pg_next_oid > 0
+            {
+                user_ops.push(
+                    amphora_engine::storage::versioned::redo::encode_header_delta_op(
+                        HeaderDelta::pg_next_oid(delta.values.pg_next_oid),
+                    ),
+                );
             }
         }
 
@@ -3968,6 +4147,7 @@ impl StateMachine for Machine {
 
         let mut validated: Option<ValidatedSnapshot> = None;
         let mut validation_fatal: Option<Fatal> = None;
+        let dialect = self.dialect;
         let stated = &self.stated;
         let baseline_decl = self.baseline.declaration();
 
@@ -3977,6 +4157,7 @@ impl StateMachine for Machine {
             Some(&marker_bytes),
             |staged_storage| match validate_staged_snapshot_generation(
                 staged_storage,
+                dialect,
                 at,
                 configuration,
                 &meta,

@@ -38,7 +38,7 @@ use amphora_pg_parser::tree::{LockWait, Node, NodeId, TransactionStmtKind, Tree}
 
 use super::execute::{
     Block, ChangeSource, Executor, LeasedCharge, Ran, ScratchCharge, Stop, Undone, aborted,
-    complete, engine, refusal, unparsed,
+    complete, engine, refusal, refuse_reserved_amphora_names, unparsed,
 };
 use super::extended::{FormatSpec, Object, Paired, Values, text};
 use super::session::{Flow, whole};
@@ -964,6 +964,17 @@ impl Prepared {
     /// Its kept program, taken out: none where it keeps none.
     pub(super) fn take_kept(&self) -> Option<Compiled> {
         self.compiled.try_borrow_mut().ok()?.take()
+    }
+
+    /// Drops cached analysis (`WireTemplatePlan`, `AnyPointPlan`, `Query`) and compiled engine
+    /// `Statement` / `BridgedAst` on replicated DDL, snapshot install, or leader change (`S2b`).
+    pub(super) fn invalidate_cached(&self) {
+        if let Ok(mut analyzed) = self.analyzed.try_borrow_mut() {
+            let _ = analyzed.take();
+        }
+        if let Ok(mut compiled) = self.compiled.try_borrow_mut() {
+            let _ = compiled.take();
+        }
     }
 
     /// Classification for unified `Bind + [Describe] + Execute` execution on the unnamed portal.
@@ -2468,6 +2479,7 @@ impl Executor {
             if self.block == Block::Failed && !what.is_exit() {
                 return Err(aborted());
             }
+            refuse_reserved_amphora_names(&tree, id)?;
             match (what, node) {
                 (What::Optimizable(_), _) => {
                     self.take_snapshot()?;
@@ -4226,9 +4238,10 @@ impl Executor {
                     ));
                 }
                 analyzed = Some(meta.clone());
-                if let Some(any) = any_point
-                    .as_ref()
-                    .filter(|a| a.eligible.get() != Some(false))
+                if !self.is_replicated()
+                    && let Some(any) = any_point
+                        .as_ref()
+                        .filter(|a| a.eligible.get() != Some(false))
                     && let Some((rows, refused, rows_charge)) =
                         self.try_collect_any_point_values(prepared, any, &meta, params)?
                 {
@@ -4245,7 +4258,7 @@ impl Executor {
                     if query.command == Command::Select {
                         let (mut statement, keep) =
                             self.compiled_template_from_values(prepared, tpl, params)?;
-                        let (rows, refused) = collect(&mut statement);
+                        let (rows, refused) = self.collect_select(&mut statement);
                         if refused.is_none() {
                             keep.give_back_template(statement);
                         } else {
@@ -4281,7 +4294,7 @@ impl Executor {
                         Planned::Refused(error) => Run::Refused(error),
                         Planned::Select(lowered) => {
                             let (mut statement, keep) = self.compiled(prepared, &lowered)?;
-                            let (rows, refused) = collect(&mut statement);
+                            let (rows, refused) = self.collect_select(&mut statement);
                             if refused.is_none() {
                                 keep.give_back(statement, &lowered.source);
                             } else {

@@ -1,0 +1,39 @@
+Subject: hyper-rt: set SO_REUSEADDR on Unix TCP binds
+Why: RAFT-V7-S2B-FIX: allow restarting listeners to rebind immediately over TIME_WAIT on Unix inside hyper_rt::tcp::serve while preserving EMFILE/ENFILE/ENOBUFS/ENOMEM accept-error recovery and Serving::ended reporting; Windows keeps SO_REUSEADDR off per Microsoft Winsock rules.
+
+diff --git a/crates/hyper-rt/src/tcpsys.rs b/crates/hyper-rt/src/tcpsys.rs
+index d33028169f1c19cbf8d117de9c4348e7f04d3771..eef06c5d6073fc2689af4fe8473fefd48876c8ef 100644
+--- a/crates/hyper-rt/src/tcpsys.rs
++++ b/crates/hyper-rt/src/tcpsys.rs
+@@ -134,6 +134,13 @@ mod imp {
+         stream.fd
+     }
+ 
++    /// Lets a restarting listener rebind immediately over kernel `TIME_WAIT` sockets (`SO_REUSEADDR`)
++    /// without permitting duplicate active listening sockets on Unix (socket(7)).
++    pub(crate) fn set_reuseaddr(stream: &Stream) -> Result<(), RtError> {
++        rustix::net::sockopt::set_socket_reuseaddr(&stream.fd, true)
++            .map_err(|e| refused("setsockopt(SO_REUSEADDR)", e))
++    }
++
+     /// Lets every shard bind its own listener to one address, the kernel spreading connections among them
+     /// (`SO_REUSEPORT`; on Linux by a hash of the connection's addresses, socket(7)).
+     pub(crate) fn set_reuseport(stream: &Stream) -> Result<(), RtError> {
+@@ -895,7 +902,7 @@ mod imp {
+ }
+ 
+ #[cfg(unix)]
+-pub(crate) use imp::set_reuseport;
++pub(crate) use imp::{set_reuseaddr, set_reuseport};
+ pub(crate) use imp::{
+     OwnedStream, Stream, accept, adopt, bind, connect, into_owned, listen, local_addr, nodelay,
+     notsent_lowat, peer_addr, read, read_vectored, set_no_sigpipe, set_notsent_lowat, set_options,
+@@ -906,6 +913,8 @@ pub(crate) use imp::{
+ pub(crate) fn bound(addr: SocketAddr, reuseport: bool) -> Result<Stream, RtError> {
+     let stream = stream_socket(Family::of(addr))?;
+     #[cfg(unix)]
++    set_reuseaddr(&stream)?;
++    #[cfg(unix)]
+     if reuseport {
+         set_reuseport(&stream)?;
+     }
