@@ -57,7 +57,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::collections::{HashMap, VecDeque};
 use std::task::Waker;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const HEADER_MAGIC: u64 = 0x4144_4548_4f52_5041;
 const JOURNAL_MAGIC: u64 = 0x4c4e_524a_4f52_5041;
@@ -1445,6 +1445,59 @@ impl Drop for DurableAdvanceSubscription {
     }
 }
 
+/// What the last flushes say about holding the next one back for the clients just released.
+///
+/// Clients that commit, wait and commit again settle into two groups under plain group commit:
+/// one returns while the other's flush runs, so every commit waits out two flushes. A flush held
+/// until the released clients are back serves both groups at once, as PostgreSQL's `commit_delay`
+/// does where an administrator sets it (REL_19_0 src/backend/access/transam/xlog.c `XLogFlush`);
+/// here both the choice and the length of the hold are measured. Overlapping the two groups'
+/// flushes on separate files is no substitute where the drive serves flushes in turn: on an Apple
+/// M5 Max two `F_FULLFSYNC`s at once took 8.5 ms each, on two files or one, and one alone 4.3 ms.
+#[derive(Default)]
+struct Regroup {
+    /// When the last flush ended, and how long it took.
+    last: Option<(Instant, Duration)>,
+    /// How long the flush before it took.
+    before: Duration,
+    /// How long the clients of the flush before it took to commit again, if they all did.
+    back: Option<Duration>,
+}
+
+impl Regroup {
+    /// A flush took `took` and ended at `ended`; the clients the one before it released were all
+    /// back `back` after that one ended.
+    fn flushed(&mut self, ended: Instant, took: Duration, back: Option<Duration>) {
+        self.before = self.last.map_or(Duration::ZERO, |(_, took)| took);
+        self.last = Some((ended, took));
+        self.back = back;
+    }
+
+    /// Until when the next flush is worth holding for the `missing` released clients not back yet,
+    /// while `waiting` commits wait on it: not at all unless what the returning save (a flush, less
+    /// the time they take) passes what the waiting lose (that time); then no longer than it takes
+    /// the waiting to lose as much as the missing could save.
+    fn hold_until(&self, waiting: u64, missing: u64) -> Option<Instant> {
+        let (ended, took) = self.last?;
+        // One slow flush says little of the next: the shorter of the last two bounds the hold.
+        let flush = took.min(self.before);
+        let back = self.back.filter(|back| *back < flush)?;
+        let lost = back.as_nanos().checked_mul(u128::from(waiting))?;
+        let saved = flush
+            .saturating_sub(back)
+            .as_nanos()
+            .checked_mul(u128::from(missing))?;
+        if lost >= saved {
+            return None;
+        }
+        let share = flush
+            .as_nanos()
+            .checked_mul(u128::from(missing))?
+            .checked_div(u128::from(waiting).checked_add(u128::from(missing))?)?;
+        ended.checked_add(Duration::from_nanos(u64::try_from(share).ok()?))
+    }
+}
+
 /// Built-in event-driven group-commit `F_FULLFSYNC` flusher shared by all synchronous
 /// (`Statement::step`) and async (`Statement::step_with_waker`) SQL callers on a [`Database`]
 /// (`T-T1.3.1`, `event-driven`, `no-shared-writes`).
@@ -1469,6 +1522,13 @@ struct DurableFlusher {
     /// meet it: a commit nobody waits on (`PRAGMA synchronous = OFF`, a deferred commit) stays
     /// buffered until a durable commit or read, a checkpoint or a close needs it (AC-NS.2.1).
     requested: AtomicU64,
+    /// The commit by which as many are asked for as the last flush released ([`Regroup`]), `0`
+    /// before one ends; when it was, in microseconds since `started` (`u64::MAX` until then); and
+    /// whether the flusher holds a flush back for it.
+    regroup_at: AtomicU64,
+    regrouped_us: AtomicU64,
+    holding: AtomicBool,
+    started: Instant,
     work: parking_lot::Mutex<FlusherWork>,
     work_cv: parking_lot::Condvar,
     done_cv: parking_lot::Condvar,
@@ -1503,6 +1563,10 @@ impl DurableFlusher {
             sleeping: AtomicBool::new(false),
             sync_waiters: AtomicUsize::new(0),
             requested: AtomicU64::new(0),
+            regroup_at: AtomicU64::new(0),
+            regrouped_us: AtomicU64::new(u64::MAX),
+            holding: AtomicBool::new(false),
+            started: Instant::now(),
             work: parking_lot::Mutex::new(FlusherWork::default()),
             work_cv: parking_lot::Condvar::new(),
             done_cv: parking_lot::Condvar::new(),
@@ -1621,6 +1685,61 @@ impl DurableFlusher {
         woke_async
     }
 
+    /// Asks for a flush through `ts`. The one request that brings the clients the last flush
+    /// released back to their number notes when, and wakes a flusher holding a flush for them.
+    #[inline]
+    fn request(&self, ts: Ts) {
+        let before = self.requested.fetch_max(ts, Ordering::SeqCst);
+        let at = self.regroup_at.load(Ordering::SeqCst);
+        if at == 0 || before >= at || ts < at {
+            return;
+        }
+        let now = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.regrouped_us.store(now, Ordering::SeqCst);
+        if self.holding.load(Ordering::SeqCst) {
+            let _g = self.work.lock();
+            self.work_cv.notify_one();
+        }
+    }
+
+    /// Holds the flush about to begin for the clients the last one released, while `regroup` says
+    /// it pays: until they are back, the hold's end, or the flusher is told to stop.
+    fn hold_for_returning(&self, db: &Database, regroup: &Regroup) {
+        let missing = |at: u64| at.saturating_sub(self.requested.load(Ordering::SeqCst));
+        let at = self.regroup_at.load(Ordering::SeqCst);
+        if missing(at) == 0 {
+            return;
+        }
+        let clock = &db.v.clock;
+        let waiting = clock
+            .newest_committed()
+            .saturating_sub(clock.durable_published());
+        let Some(until) = regroup.hold_until(waiting, missing(at)) else {
+            return;
+        };
+        let mut work = self.work.lock();
+        self.holding.store(true, Ordering::SeqCst);
+        while missing(at) > 0 && !work.stop && !self.has_error.load(Ordering::Acquire) {
+            if self.work_cv.wait_until(&mut work, until).timed_out() {
+                break;
+            }
+        }
+        self.holding.store(false, Ordering::SeqCst);
+    }
+
+    /// Tells `regroup` the flush that began at `began` ended with `released` commits durable, and
+    /// counts its clients' return from here.
+    fn regroup_after(&self, db: &Database, regroup: &mut Regroup, began: Instant, released: u64) {
+        let us = self.regrouped_us.swap(u64::MAX, Ordering::SeqCst);
+        let back = regroup.last.filter(|_| us != u64::MAX).map(|(ended, _)| {
+            Duration::from_micros(us).saturating_sub(ended.saturating_duration_since(self.started))
+        });
+        regroup.flushed(Instant::now(), began.elapsed(), back);
+        let newest = db.v.clock.newest_committed();
+        self.regroup_at
+            .store(newest.saturating_add(released), Ordering::SeqCst);
+    }
+
     #[inline]
     fn kick_if_sleeping(&self) {
         atomic::fence(Ordering::SeqCst);
@@ -1638,7 +1757,7 @@ impl DurableFlusher {
             return Ok(true);
         }
         self.current_error(&db.redo)?;
-        self.requested.fetch_max(ts, Ordering::SeqCst);
+        self.request(ts);
         #[cfg(test)]
         if let Some(hook) = self.before_push.lock().take() {
             hook();
@@ -1715,7 +1834,7 @@ impl DurableFlusher {
             return Ok(());
         }
         self.current_error(&db.redo)?;
-        self.requested.fetch_max(ts, Ordering::SeqCst);
+        self.request(ts);
         self.sync_waiters.fetch_add(1, Ordering::SeqCst);
         struct SyncWaitGuard<'a>(&'a AtomicUsize);
         impl Drop for SyncWaitGuard<'_> {
@@ -1762,6 +1881,7 @@ impl DurableFlusher {
 
     fn run_loop(&self, weak_db: &Weak<Database>) {
         let mut woke_from_sleep = false;
+        let mut regroup = Regroup::default();
         loop {
             #[cfg(test)]
             self.park_while_held();
@@ -1780,6 +1900,7 @@ impl DurableFlusher {
                 } else {
                     woke_from_sleep = false;
                 }
+                self.hold_for_returning(&db, &regroup);
                 let target = db.v.clock.published();
                 let t0 = Instant::now();
                 let records_before = db.redo.counters().records;
@@ -1792,6 +1913,7 @@ impl DurableFlusher {
                 if let Err(ref e) = res {
                     self.record_error(e);
                 }
+                self.regroup_after(&db, &mut regroup, t0, records);
                 let now_errored = self.has_error.load(Ordering::Acquire);
                 let now_durable = db.v.clock.durable_published();
                 db.notify_durable_advance(now_durable, res.as_ref().err());
@@ -6154,7 +6276,7 @@ impl Database {
             return;
         }
         let flusher = self.durable_flusher();
-        flusher.requested.fetch_max(target_ts, Ordering::SeqCst);
+        flusher.request(target_ts);
         flusher.kick_if_sleeping();
     }
 
@@ -13802,6 +13924,71 @@ mod seal_settlement_tests {
             std::mem::forget(db);
         }
         assert_durable_finish_kept(disk, pts, claimed, "control sync_through");
+    }
+
+    /// T-PG.10.1: when a flush is held for the clients the last one released
+    /// ([`super::Regroup::hold_until`]), worked by hand for 4 ms flushes. Do: ask with 16 commits
+    /// waiting and 16 clients not back, having returned in 1 ms last time; in 3 ms; never seen back;
+    /// with 160 waiting on 16; after a single flush; after one flush of 100 ms. Expect: held until
+    /// 2 ms past the last flush's end (half a flush for half the clients); never in the next four;
+    /// and after the slow flush still 2 ms.
+    #[test]
+    fn a_flush_is_held_for_returning_clients_only_while_it_pays() {
+        use std::time::{Duration, Instant};
+        let ms = Duration::from_millis;
+        let ended = Instant::now();
+        let seen = |took: u64, back: Option<u64>| {
+            let mut regroup = super::Regroup::default();
+            regroup.flushed(ended, ms(4), None);
+            regroup.flushed(ended, ms(took), back.map(ms));
+            regroup
+        };
+        assert_eq!(seen(4, Some(1)).hold_until(16, 16), Some(ended + ms(2)));
+        assert_eq!(seen(4, Some(3)).hold_until(16, 16), None);
+        assert_eq!(seen(4, None).hold_until(16, 16), None);
+        assert_eq!(seen(4, Some(1)).hold_until(160, 16), None);
+        let mut first = super::Regroup::default();
+        first.flushed(ended, ms(4), Some(ms(1)));
+        assert_eq!(first.hold_until(16, 16), None);
+        assert_eq!(seen(100, Some(1)).hold_until(16, 16), Some(ended + ms(2)));
+    }
+
+    /// AC-T1.1.1, T-PG.10.1: a held flush never waits on a client that doesn't come back. Do: make
+    /// pairs of commits durable from two threads until the flusher has seen both return, then commit
+    /// from one thread alone, over and over. Expect: every lone commit is made durable.
+    #[test]
+    fn a_held_flush_goes_on_without_a_client_that_never_returns() {
+        let disk = Arc::new(Simulated::new(41, 1).unwrap());
+        let cmp = || -> Comparator { Box::new(|a: &[u8], b: &[u8]| a.cmp(b)) };
+        let db = Arc::new(Database::open(disk, 2_000, 1, cmp).unwrap());
+        let commit = |key: &[u8]| {
+            let mut d = Descender::new();
+            let mut txn = db.begin().unwrap();
+            db.put(&mut d, &mut txn, 0, key, b"v").unwrap();
+            let (ts, _, _) = db
+                .commit_opt_with_routed_returning_scratch(
+                    txn,
+                    &mut d,
+                    CommitDurability::GroupFlusher,
+                    None::<fn() -> Result<()>>,
+                )
+                .unwrap();
+            db.wait_durable(ts).unwrap();
+            assert!(db.durable_published() >= ts);
+        };
+        std::thread::scope(|scope| {
+            for client in 0..2u8 {
+                let commit = &commit;
+                scope.spawn(move || {
+                    for round in 0..64u8 {
+                        commit(&[client, round]);
+                    }
+                });
+            }
+        });
+        for round in 0..64u8 {
+            commit(&[2, round]);
+        }
     }
 
     /// T-T1.3.1: with seal S reserved and unwritten, a commit C > S lands on lane 0's stripe and a
