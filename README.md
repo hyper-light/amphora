@@ -88,8 +88,16 @@ await branch.merge();
 # Run a live 3-node mTLS Raft cluster locally with one script (plus 7 interactive chaos fire drills):
 bash scripts/cluster.sh
 
-# Or launch individual nodes directly:
-amphora start --data ./n1 --node 1 --peers 1@127.0.0.1:7401,2@127.0.0.1:7402,3@127.0.0.1:7403
+# Or launch individual nodes directly. Every node must hold the same `secret` file: a node started
+# without one makes its own, and the others refuse it.
+(umask 077 && mkdir -p n1 n2 n3 && openssl rand -hex 32 | tee n1/secret n2/secret n3/secret > /dev/null)
+PEERS=1@127.0.0.1:7401,2@127.0.0.1:7402,3@127.0.0.1:7403
+amphora start --data ./n1 --node 1 --peers "$PEERS" --listen 127.0.0.1:7401 --pg 127.0.0.1:5433 &
+amphora start --data ./n2 --node 2 --peers "$PEERS" --listen 127.0.0.1:7402 --pg 127.0.0.1:5434 &
+amphora start --data ./n3 --node 3 --peers "$PEERS" --listen 127.0.0.1:7403 --pg 127.0.0.1:5435 &
+
+# Any node takes reads and writes:
+psql "postgresql://amphora:amphora@127.0.0.1:5434/amphora" -c "SELECT 1"
 ```
 
 ---
