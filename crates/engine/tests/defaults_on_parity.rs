@@ -536,3 +536,235 @@ fn defaults_on_p1_skipping_consulted_under_default_parallel_mode() {
         "PRAGMA skipping summary must be consulted under default parallel_mode=true"
     );
 }
+
+#[test]
+fn defaults_on_star_join_pushes_bloom_filters_into_columnar_copy() {
+    for dialect in BOTH_DIALECTS {
+        let (_db, conn) = open_default_versioned(dialect);
+        let (_db_o, oracle) = open_default_versioned(dialect);
+        oracle.set_parallel_mode(ParallelMode::Off);
+        let pk = dialect.pk_ddl();
+        let it = dialect.int_type();
+        for c in [&conn, &oracle] {
+            c.execute(format!("CREATE TABLE dim_r (id {pk}, reg {it}, tg {it})"))
+                .unwrap();
+            c.execute(format!("CREATE TABLE dim_c (id {pk}, act {it}, wt {it})"))
+                .unwrap();
+            c.execute(format!(
+                "CREATE TABLE fact_s (id {pk}, rid {it}, cid {it}, grp {it}, amt {it}, qty {it})"
+            ))
+            .unwrap();
+            c.execute(
+                "INSERT INTO dim_r SELECT value, value % 20, value % 10 FROM generate_series(1, 200)",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO dim_c SELECT value, CASE WHEN value <= 5 THEN 1 ELSE 0 END, value % 7 FROM generate_series(1, 100)",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO fact_s SELECT value, ((value * 37) % 200) + 1, ((value * 53) % 100) + 1, value % 64, (value * 17) % 1000, (value % 5) + 1 FROM generate_series(1, 10000)",
+            )
+            .unwrap();
+            c.execute("CREATE INDEX idx_fact_grp ON fact_s(grp)")
+                .unwrap();
+            c.execute("ANALYZE").unwrap();
+        }
+        let sql = "SELECT COUNT(*), SUM(f.amt) FROM fact_s AS f \
+                   JOIN dim_c AS c ON f.cid = c.id \
+                   JOIN dim_r AS r ON f.rid = r.id \
+                   WHERE c.act = 1 AND r.reg = 3";
+        let eqp = eqp_lines(&conn, sql);
+        let want = query_exact(&oracle, sql);
+        for _ in 0..5 {
+            assert_eq!(
+                query_exact(&conn, sql),
+                want,
+                "{dialect:?}: star join mismatch"
+            );
+        }
+        let k = conn.versioned_storage().unwrap().copy_counts();
+        assert!(
+            k.auto_rented >= 1 && k.joins_served >= 2,
+            "{dialect:?}: eqp={eqp:?} {k:?}"
+        );
+        assert!(
+            k.bloom_probes > 0 && k.bloom_rejects > 0,
+            "{dialect:?}: defaults-on star join must push Bloom filters into columns/scan.rs: eqp={eqp:?} {k:?}"
+        );
+    }
+}
+
+#[test]
+fn ungrouped_aggregates_auto_rent_and_avoid_repeated_sizer_rebuilds() {
+    for dialect in BOTH_DIALECTS {
+        for mode in [ParallelMode::Off, ParallelMode::On] {
+            let (_db, conn) = open_default_versioned(dialect);
+            conn.set_parallel_mode(mode);
+            let pk = dialect.pk_ddl();
+            let it = dialect.int_type();
+            conn.execute(format!("CREATE TABLE fact (id {pk}, amt {it}, qty {it})"))
+                .unwrap();
+            conn.execute(
+                "INSERT INTO fact SELECT value, (value * 17) % 1000, (value % 5) + 1 FROM generate_series(1, 10000)",
+            )
+            .unwrap();
+            let sql =
+                "SELECT COUNT(*), SUM(amt), SUM(qty), MIN(amt), MAX(amt) FROM fact WHERE amt > 500";
+            let (mut cnt, mut sum_a, mut sum_q, mut min_a, mut max_a) =
+                (0i64, 0i64, 0i64, i64::MAX, i64::MIN);
+            for v in 1i64..=10_000 {
+                let a = (v * 17) % 1000;
+                if a > 500 {
+                    cnt += 1;
+                    sum_a += a;
+                    sum_q += (v % 5) + 1;
+                    min_a = min_a.min(a);
+                    max_a = max_a.max(a);
+                }
+            }
+            let want = vec![vec![
+                ExactCell::Int(cnt),
+                ExactCell::Int(sum_a),
+                ExactCell::Int(sum_q),
+                ExactCell::Int(min_a),
+                ExactCell::Int(max_a),
+            ]];
+            for _ in 0..6 {
+                assert_eq!(query_exact(&conn, sql), want, "{dialect:?} {mode:?}");
+            }
+            let k = conn.versioned_storage().unwrap().copy_counts();
+            assert!(
+                k.auto_rented >= 1 && k.kept >= 1 && k.copy >= 3,
+                "{dialect:?} {mode:?}: ungrouped aggregate must auto-rent and use copy: {k:?}"
+            );
+            assert_eq!(
+                k.rebuilds, 1,
+                "{dialect:?} {mode:?}: multi-granule copy must not repeatedly rebuild on filtered agg: {k:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn auto_rent_feed_evicts_at_rebuild_cost_and_under_budget_pressure() {
+    use amphora_engine::storage::versioned::memory::{Capped, Source};
+
+    for dialect in BOTH_DIALECTS {
+        let pk = dialect.pk_ddl();
+        let it = dialect.int_type();
+        let src: Arc<dyn Source> = Arc::new(Capped::new(6_000_000));
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", dialect.make()).unwrap();
+        let conn = db
+            .connect(
+                ConnectOpts::new()
+                    .with_versioned_storage()
+                    .with_memory(src.clone()),
+            )
+            .unwrap();
+        let pad = "x".repeat(60);
+        for t in ["acct", "other"] {
+            conn.execute(format!("CREATE TABLE {t} (id {pk}, v {it}, pad TEXT)"))
+                .unwrap();
+            conn.execute(format!(
+                "INSERT INTO {t} SELECT value, 0, '{pad}' FROM generate_series(1, 2000)"
+            ))
+            .unwrap();
+        }
+        for _ in 0..3 {
+            assert_eq!(query_exact(&conn, "SELECT id, v FROM acct").len(), 2000);
+        }
+        let after_rent = conn.versioned_storage().unwrap().copy_counts();
+        assert!(after_rent.auto_rented >= 1, "{dialect:?}: {after_rent:?}");
+
+        let param_sql = match dialect {
+            EngineDialect::Sqlite => "UPDATE acct SET v = v + 1 WHERE id = ?1",
+            EngineDialect::Postgres => "UPDATE acct SET v = v + 1 WHERE id = $1",
+        };
+        let mut st = conn.prepare(param_sql).unwrap();
+        for i in 0..40_000i64 {
+            st.reset().unwrap();
+            st.bind_at(
+                std::num::NonZero::new(1).unwrap(),
+                Value::from_i64((i % 2000) + 1),
+            )
+            .unwrap();
+            st.run_with_row_callback(|_| Ok(())).unwrap();
+        }
+        conn.execute("UPDATE other SET v = 1 WHERE id = 1").unwrap();
+        let c2 = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        c2.execute("INSERT INTO other VALUES (999999, 1, 'y')")
+            .unwrap();
+        let after_writes = conn.versioned_storage().unwrap().copy_counts();
+        assert!(
+            after_writes.dropped >= 1,
+            "{dialect:?}: feed exceeding rebuild cost must evict auto-rented copy: {after_writes:?}"
+        );
+        assert_eq!(
+            query_exact(&conn, "SELECT SUM(v) FROM acct"),
+            vec![vec![ExactCell::Int(40_000)]],
+            "{dialect:?}: post-eviction sum must match exact committed writes"
+        );
+    }
+
+    // Memory-budget pressure from writes to an unrelated table must evict idle auto-rented copies
+    // before refusing any foreground write.
+    let cap: u64 = 5_000_000;
+    let src: Arc<dyn Source> = Arc::new(Capped::new(cap));
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = Database::open_file(io, ":memory:", Arc::new(PostgresDialect::new())).unwrap();
+    let conn = db
+        .connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(src.clone()),
+        )
+        .unwrap();
+    conn.execute("CREATE TABLE cold_big (id BIGINT PRIMARY KEY, v BIGINT, pad TEXT)")
+        .unwrap();
+    conn.execute("CREATE TABLE hot_w (id BIGINT PRIMARY KEY, pad TEXT)")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO cold_big SELECT value, value, repeat('a', 120) FROM generate_series(1, 5000)",
+    )
+    .unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            query_exact(&conn, "SELECT COUNT(*), SUM(v) FROM cold_big"),
+            vec![vec![ExactCell::Int(5000), ExactCell::Int(5000 * 5001 / 2)]]
+        );
+    }
+    let before = conn.versioned_storage().unwrap().copy_counts();
+    assert!(before.auto_rented >= 1 && before.kept >= 1, "{before:?}");
+    amphora_engine::storage::versioned::memory::reclaim_idle_credits();
+    let room_before_writes = src.room().unwrap();
+    // Hold almost all remaining room outside the DB so foreground writes to `hot_w` hit
+    // `MemoryBudget` and force eviction of `cold_big`'s idle auto-rented copy.
+    let squeeze = room_before_writes.saturating_sub(4_096);
+    src.take("test_pressure", squeeze).unwrap();
+    for batch in 0..20i64 {
+        let lo = batch * 25 + 1;
+        let hi = lo + 24;
+        conn.execute(format!(
+            "INSERT INTO hot_w SELECT value, repeat('b', 120) FROM generate_series({lo}, {hi})"
+        ))
+        .unwrap();
+    }
+    src.give(squeeze);
+    let after = conn.versioned_storage().unwrap().copy_counts();
+    assert!(
+        after.dropped > before.dropped,
+        "foreground write pressure on unrelated table must evict auto-rented copy: before={before:?} after={after:?}"
+    );
+    assert_eq!(
+        query_exact(&conn, "SELECT COUNT(*) FROM hot_w"),
+        vec![vec![ExactCell::Int(500)]]
+    );
+    assert_eq!(
+        query_exact(&conn, "SELECT COUNT(*), SUM(v) FROM cold_big"),
+        vec![vec![ExactCell::Int(5000), ExactCell::Int(5000 * 5001 / 2)]]
+    );
+}

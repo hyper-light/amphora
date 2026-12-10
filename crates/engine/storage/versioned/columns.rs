@@ -49,7 +49,7 @@ use amphora_columnar::{
     Values as ColValues,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 
 pub mod scan;
 
@@ -85,6 +85,8 @@ pub struct FeedCounts {
     pub put_bytes: u64,
 }
 
+type AbandonCallback = Arc<dyn Fn(u64) + Send + Sync>;
+
 /// The copy's queue: the commits' records for one tree, handed over under the publish lock.
 pub struct Feed {
     tree: u64,
@@ -93,6 +95,13 @@ pub struct Feed {
     room: Arc<dyn Source>,
     /// The caller's clock, read at each offer: what the freshness lag is measured from.
     tick: Box<dyn Fn() -> u64 + Send + Sync>,
+    /// Rebuild-cost byte cap on queued changes (`0` = uncapped raw feed). Once queued bytes pass
+    /// this cap, draining and rebuilding on the next read is cheaper than continuing to queue.
+    queue_byte_cap: AtomicU64,
+    /// When set, overflowing `queue_byte_cap` or hitting memory refusal drops this auto-rented
+    /// copy immediately instead of retaining an unused feed.
+    on_abandon: Option<AbandonCallback>,
+    abandoned: AtomicBool,
     queue: Mutex<Queue>,
     counts: Mutex<FeedCounts>,
 }
@@ -111,14 +120,93 @@ impl Feed {
             tree,
             room,
             tick,
+            queue_byte_cap: AtomicU64::new(0),
+            on_abandon: None,
+            abandoned: AtomicBool::new(false),
             queue: Mutex::new(Queue::default()),
             counts: Mutex::new(FeedCounts::default()),
         }
     }
 
-    /// The commit `ts`'s changes (call in timestamp order: under the publish lock). Never refuses the commit: a record its memory source refuses is not queued, and the
-    /// copy is behind from it until a rebuild after it (counted in [`Feed::counts`]).
+    /// A feed for an auto-rented copy: invokes `on_abandon(tree)` outside all `Feed` locks if
+    /// queued changes exceed the copy's rebuild byte cost or memory pressure refuses an offer.
+    pub(crate) fn new_with_abandon(
+        tree: u64,
+        room: Arc<dyn Source>,
+        tick: Box<dyn Fn() -> u64 + Send + Sync>,
+        on_abandon: AbandonCallback,
+    ) -> Self {
+        Self {
+            tree,
+            room,
+            tick,
+            queue_byte_cap: AtomicU64::new(0),
+            on_abandon: Some(on_abandon),
+            abandoned: AtomicBool::new(false),
+            queue: Mutex::new(Queue::default()),
+            counts: Mutex::new(FeedCounts::default()),
+        }
+    }
+
+    /// Sets the derived rebuild-cost byte bound on queued changes (`0` disables the cap).
+    pub(crate) fn set_rebuild_cap(&self, bytes: u64) {
+        self.queue_byte_cap.store(bytes, AtomicOrdering::Release);
+    }
+
+    /// Whether this feed has been abandoned and its copy evicted.
+    #[inline]
+    pub fn is_abandoned(&self) -> bool {
+        self.abandoned.load(AtomicOrdering::Acquire)
+    }
+
+    /// Marks this feed abandoned, drops all queued records, and returns the exact bytes released
+    /// back to its memory source. Never calls `on_abandon` (caller already owns eviction).
+    pub(crate) fn abandon(&self) -> u64 {
+        self.abandoned.store(true, AtomicOrdering::Release);
+        let freed = {
+            let mut q = self.queue.lock();
+            q.records.clear();
+            std::mem::take(&mut q.bytes)
+        };
+        self.released(freed);
+        as_u64(freed)
+    }
+
+    /// Marks commit `ts` lost when memory pressure prevented decoding column ops for the commit.
+    pub(crate) fn mark_lost(&self, ts: Ts) {
+        if self.is_abandoned() {
+            return;
+        }
+        let mut notify_abandon = false;
+        let freed = {
+            let mut q = self.queue.lock();
+            q.lost = Some(q.lost.map_or((ts, ts), |(first, _)| (first, ts)));
+            let mut counts = self.counts.lock();
+            counts.lost = counts.lost.saturating_add(1);
+            if self.on_abandon.is_some() {
+                q.records.clear();
+                self.abandoned.store(true, AtomicOrdering::Release);
+                notify_abandon = true;
+                std::mem::take(&mut q.bytes)
+            } else {
+                0
+            }
+        };
+        self.released(freed);
+        if notify_abandon {
+            if let Some(cb) = &self.on_abandon {
+                cb(self.tree);
+            }
+        }
+    }
+
+    /// The commit `ts`'s changes (call in timestamp order: under the publish lock). Never refuses
+    /// the commit: a record its memory source refuses or that pushes queued bytes past the copy's
+    /// rebuild byte cost is not queued, and the copy is behind (or evicted when auto-rented).
     pub fn offer(&self, ts: Ts, ops: &[Op]) {
+        if self.is_abandoned() {
+            return;
+        }
         let mut changes = Vec::new();
         for op in ops {
             match op {
@@ -144,17 +232,49 @@ impl Feed {
             .filter(|c| c.value.is_some())
             .fold(0usize, |n, c| n.saturating_add(change_bytes(c)));
         let at = (self.tick)();
-        let mut q = self.queue.lock();
-        let fits = self.room.take(QUEUE, as_u64(bytes)).is_ok();
-        let mut counts = self.counts.lock();
-        counts.put_bytes = counts.put_bytes.saturating_add(as_u64(puts));
-        if fits {
-            q.bytes = q.bytes.saturating_add(bytes);
-            q.records.push_back(Queued { ts, at, changes });
-            counts.offered = counts.offered.saturating_add(1);
-        } else {
-            q.lost = Some(q.lost.map_or((ts, ts), |(first, _)| (first, ts)));
-            counts.lost = counts.lost.saturating_add(1);
+        let cap = self.queue_byte_cap.load(AtomicOrdering::Acquire);
+        // Reserve from `self.room` strictly OUTSIDE `self.queue` lock so any reclaimer callback
+        // invoked by `Source::take` can call `self.abandon()` on this feed without self-deadlock.
+        let within_cap = cap == 0 || as_u64(bytes) <= cap;
+        let taken = within_cap && self.room.take(QUEUE, as_u64(bytes)).is_ok();
+        let mut release_bytes = 0usize;
+        let mut notify_abandon = false;
+        {
+            let mut q = self.queue.lock();
+            let mut counts = self.counts.lock();
+            counts.put_bytes = counts.put_bytes.saturating_add(as_u64(puts));
+            if self.abandoned.load(AtomicOrdering::Acquire) {
+                if taken {
+                    release_bytes = bytes;
+                }
+            } else {
+                let over_cap = cap > 0 && as_u64(q.bytes.saturating_add(bytes)) > cap;
+                if taken && !over_cap {
+                    q.bytes = q.bytes.saturating_add(bytes);
+                    q.records.push_back(Queued { ts, at, changes });
+                    counts.offered = counts.offered.saturating_add(1);
+                } else {
+                    if taken {
+                        release_bytes = release_bytes.saturating_add(bytes);
+                    }
+                    q.lost = Some(q.lost.map_or((ts, ts), |(first, _)| (first, ts)));
+                    counts.lost = counts.lost.saturating_add(1);
+                    if over_cap || self.on_abandon.is_some() {
+                        q.records.clear();
+                        release_bytes = release_bytes.saturating_add(std::mem::take(&mut q.bytes));
+                        if self.on_abandon.is_some() {
+                            self.abandoned.store(true, AtomicOrdering::Release);
+                            notify_abandon = true;
+                        }
+                    }
+                }
+            }
+        }
+        self.released(release_bytes);
+        if notify_abandon {
+            if let Some(cb) = &self.on_abandon {
+                cb(self.tree);
+            }
         }
     }
 
@@ -8653,9 +8773,21 @@ pub struct Sizer {
     /// By size: nanoseconds and rows scanned at it.
     measured: BTreeMap<usize, (u128, u128)>,
     current: Option<usize>,
+    /// Optional hardware-derived initial granule cap (rows per block) before any size is measured.
+    initial_cap: Option<usize>,
 }
 
 impl Sizer {
+    /// A sizer whose initial block cut is bounded by `cap` rows (derived from hardware L1d cache)
+    /// so large tables start multi-granule for core parallelism and zone-map pruning.
+    pub(crate) fn with_initial_cap(cap: usize) -> Self {
+        Self {
+            measured: BTreeMap::new(),
+            current: None,
+            initial_cap: Some(cap.max(1)),
+        }
+    }
+
     fn cost(&self, size: usize) -> Option<(u128, u128)> {
         self.measured
             .get(&size)
@@ -8676,8 +8808,8 @@ impl Sizer {
         self.current = Some(size.min(rows.max(1)));
     }
 
-    /// The size to cut a generation of at most `rows` rows at: all of them, one block, while no
-    /// size is measured.
+    /// The size to cut a generation of at most `rows` rows at: all of them (capped by
+    /// `initial_cap` when set) while no size is measured.
     fn choose(&self, rows: usize) -> usize {
         let rows = rows.max(1);
         // Least measured cost per row: a*rb < b*ra compares a/ra with b/rb without division.
@@ -8688,7 +8820,7 @@ impl Sizer {
             .min_by(|(_, (a, ra)), (_, (b, rb))| a.saturating_mul(*rb).cmp(&b.saturating_mul(*ra)))
             .map(|(size, _)| *size);
         match best {
-            None => rows,
+            None => self.initial_cap.map_or(rows, |cap| rows.min(cap)),
             Some(best) => {
                 let half = best.checked_shr(1).unwrap_or(0);
                 if half > 0 && self.cost(half).is_none() {
@@ -8825,6 +8957,20 @@ impl<B: Block> Columns<B> {
     /// A copy fed by `feed`, empty until [`Columns::rebuild`] makes its first generation.
     /// Its blocks and deltas take their bytes from `room`.
     pub fn new(feed: Arc<Feed>, room: Arc<dyn Source>) -> Self {
+        Self::with_sizer(feed, room, Sizer::default())
+    }
+
+    /// A copy whose initial generation block size is capped at `initial_cap` rows (derived from
+    /// hardware cache capacity).
+    pub(crate) fn new_with_initial_cap(
+        feed: Arc<Feed>,
+        room: Arc<dyn Source>,
+        initial_cap: usize,
+    ) -> Self {
+        Self::with_sizer(feed, room, Sizer::with_initial_cap(initial_cap))
+    }
+
+    fn with_sizer(feed: Arc<Feed>, room: Arc<dyn Source>, sizer: Sizer) -> Self {
         Self {
             feed,
             room,
@@ -8833,7 +8979,7 @@ impl<B: Block> Columns<B> {
                 previous: None,
                 behind: None,
                 previous_behind: None,
-                sizer: Sizer::default(),
+                sizer,
                 rebuilds: Rebuilds::default(),
                 lags: Vec::new(),
             }),
