@@ -419,6 +419,8 @@ pub struct Statement {
     fast_rowid_registers_dirty: bool,
     /// Cached `(catalog_epoch, VTree, Descender, scratch)` for the direct `SeekRowid` fast path.
     fast_rowid_cache: Option<Box<crate::storage::versioned::switch::FastRowidCache>>,
+    /// Adaptive single-descent rowid-offset cache for verified `UniqueIntIndex` point lookups.
+    unique_int_affine: Option<UniqueIntAffineCache>,
     /// The record [`Statement::try_stream_point_fast`] last read, kept for the next read's bytes:
     /// at most one leaf cell's value (a row spilling past its leaf is the VDBE's).
     fast_point_row: Vec<u8>,
@@ -454,6 +456,121 @@ enum FastRowidState {
 enum FastPointTxMode {
     Autocommit,
     ExplicitTxn { needs_begin_read: bool },
+}
+
+/// Learned single-descent rowid-offset cache for `PointLookupRoute::UniqueIntIndex`:
+/// resolves the indexed column position strictly from live schema metadata at `schema_cookie`,
+/// activates after two agreeing 2-hop observations of `rowid - key`, and verifies every
+/// speculative single-descent table lookup against the visible row's physical column value
+/// (`col[key_col_idx] == Integer(key)`) under the exact MVCC snapshot before accepting it.
+#[derive(Debug, Clone, Copy)]
+struct UniqueIntAffineCache {
+    schema_cookie: u32,
+    index_root: i64,
+    table_root: i64,
+    key_col_idx: Option<usize>,
+    delta: Option<i64>,
+    active: bool,
+}
+
+impl UniqueIntAffineCache {
+    fn resolve(conn: &Connection, schema_cookie: u32, index_root: i64, table_root: i64) -> Self {
+        let key_col_idx = {
+            let schema = conn.schema.read();
+            schema
+                .tables
+                .values()
+                .filter_map(|t| t.btree())
+                .find(|bt| bt.root_page == table_root)
+                .and_then(|bt| {
+                    if !bt.has_rowid {
+                        return None;
+                    }
+                    let idx = schema
+                        .get_indices(&bt.name)
+                        .find(|idx| idx.root_page == index_root)?;
+                    if !idx.unique
+                        || idx.where_clause.is_some()
+                        || idx.columns.len() != 1
+                        || !bt.index_is_unique_int_be8(idx)
+                    {
+                        return None;
+                    }
+                    let col = idx.columns.first()?;
+                    if col.expr.is_some() {
+                        return None;
+                    }
+                    let pos = col.pos_in_table;
+                    bt.columns()
+                        .get(pos)
+                        .is_some_and(|table_col| !table_col.is_rowid_alias())
+                        .then_some(pos)
+                })
+        };
+        Self {
+            schema_cookie,
+            index_root,
+            table_root,
+            key_col_idx,
+            delta: None,
+            active: false,
+        }
+    }
+
+    #[inline]
+    fn matches(&self, schema_cookie: u32, index_root: i64, table_root: i64) -> bool {
+        self.schema_cookie == schema_cookie
+            && self.index_root == index_root
+            && self.table_root == table_root
+    }
+
+    #[inline]
+    fn candidate(&self, key: i64) -> Option<(usize, i64)> {
+        if !self.active {
+            return None;
+        }
+        let col_idx = self.key_col_idx?;
+        let cand_rowid = key.checked_add(self.delta?)?;
+        Some((col_idx, cand_rowid))
+    }
+
+    #[inline]
+    fn note_miss(&mut self) {
+        self.active = false;
+    }
+
+    #[inline]
+    fn observe(&mut self, key: i64, rowid: i64) {
+        if self.key_col_idx.is_none() {
+            return;
+        }
+        let observed = rowid.checked_sub(key);
+        if observed.is_some() && self.delta == observed {
+            self.active = true;
+        } else {
+            self.delta = observed;
+            self.active = false;
+        }
+    }
+}
+
+#[inline]
+fn record_col_equals_i64(
+    record_bytes: &[u8],
+    col_idx: usize,
+    overrides: &[(u16, i64)],
+    expected: i64,
+) -> bool {
+    if overrides.iter().any(|&(c, _)| usize::from(c) == col_idx) {
+        return false;
+    }
+    let Ok(mut iter) = crate::types::ValueIterator::new(record_bytes) else {
+        return false;
+    };
+    matches!(
+        iter.nth(col_idx),
+        Some(Ok(ValueRef::Numeric(crate::numeric::Numeric::Integer(v)))) if v == expected
+    )
 }
 
 /// Amphora (PL.7): a run timed for the fitted cost model (`optimizer::cost_fit`): its counters
@@ -572,6 +689,7 @@ impl Statement {
             fast_rowid_state: FastRowidState::Inactive,
             fast_rowid_registers_dirty: false,
             fast_rowid_cache: None,
+            unique_int_affine: None,
             fast_point_row: Vec::new(),
             durable_wait: DurableWaitState::None,
         }
@@ -1465,43 +1583,139 @@ impl Statement {
         let cache = self
             .fast_rowid_cache
             .get_or_insert_with(FastRowidCache::new_boxed);
+        let affine_candidate = if tx_mode == FastPointTxMode::Autocommit {
+            if let crate::translate::direct::PointLookupRoute::UniqueIntIndex {
+                index_root,
+                table_root,
+            } = route
+            {
+                let entry = match self.unique_int_affine {
+                    Some(existing) if existing.matches(schema_cookie, index_root, table_root) => {
+                        existing
+                    }
+                    _ => UniqueIntAffineCache::resolve(conn, schema_cookie, index_root, table_root),
+                };
+                self.unique_int_affine = Some(entry);
+                entry
+                    .candidate(key)
+                    .map(|(col_idx, cand_rowid)| (table_root, col_idx, cand_rowid))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // A read retried over a concurrent change hands its bytes again: `visit` sees only the
         // last, once the read is done.
         let row = &mut self.fast_point_row;
         let mut found_rowid = key;
         let mut found_overrides: smallvec::SmallVec<[(u16, i64); 2]> = smallvec::SmallVec::new();
-        let keep = |rowid: i64, record_bytes: &[u8], overrides: &[(u16, i64)]| {
-            found_rowid = rowid;
-            row.clear();
-            row.extend_from_slice(record_bytes);
-            found_overrides.clear();
-            found_overrides.extend_from_slice(overrides);
-            Ok(())
-        };
-        let (read, opened_txn) = match (burst, tx_mode) {
-            (Some(burst), FastPointTxMode::Autocommit) => (
-                switch.read_rowid_point_in_burst(burst, route, schema_cookie, key, cache, keep),
-                false,
-            ),
-            (None, FastPointTxMode::Autocommit) => (
-                switch.read_rowid_point_fast(route, schema_cookie, key, is_postgres, cache, keep),
-                false,
-            ),
-            (None, FastPointTxMode::ExplicitTxn { .. }) => {
-                match switch.read_rowid_point_in_txn(
-                    route,
-                    schema_cookie,
-                    key,
-                    is_postgres,
-                    cache,
-                    keep,
-                ) {
-                    Ok((outcome, opened)) => (Ok(outcome), opened),
-                    Err(err) => (Err(err), false),
+        let mut speculative_hit: Option<Result<FastRowidOutcome>> = None;
+        if let Some((table_root, key_col_idx, cand_rowid)) = affine_candidate {
+            let direct_route = crate::translate::direct::PointLookupRoute::Rowid { table_root };
+            let probe = {
+                let mut keep = |rowid: i64, record_bytes: &[u8], overrides: &[(u16, i64)]| {
+                    found_rowid = rowid;
+                    row.clear();
+                    row.extend_from_slice(record_bytes);
+                    found_overrides.clear();
+                    found_overrides.extend_from_slice(overrides);
+                    Ok(())
+                };
+                match burst {
+                    Some(burst) => switch.read_rowid_point_in_burst(
+                        burst,
+                        direct_route,
+                        schema_cookie,
+                        cand_rowid,
+                        cache,
+                        &mut keep,
+                    ),
+                    None => switch.read_rowid_point_fast(
+                        direct_route,
+                        schema_cookie,
+                        cand_rowid,
+                        is_postgres,
+                        cache,
+                        &mut keep,
+                    ),
+                }
+            };
+            match probe {
+                Ok(FastRowidOutcome::Found)
+                    if record_col_equals_i64(row, key_col_idx, &found_overrides, key) =>
+                {
+                    speculative_hit = Some(Ok(FastRowidOutcome::Found));
+                }
+                Err(err) => {
+                    speculative_hit = Some(Err(err));
+                }
+                Ok(_) => {
+                    if let Some(entry) = self.unique_int_affine.as_mut() {
+                        entry.note_miss();
+                    }
                 }
             }
-            (Some(_), FastPointTxMode::ExplicitTxn { .. }) => {
-                (Ok(FastRowidOutcome::Fallback), false)
+        }
+        let (read, opened_txn) = match speculative_hit {
+            Some(res) => (res, false),
+            None => {
+                let mut keep = |rowid: i64, record_bytes: &[u8], overrides: &[(u16, i64)]| {
+                    found_rowid = rowid;
+                    row.clear();
+                    row.extend_from_slice(record_bytes);
+                    found_overrides.clear();
+                    found_overrides.extend_from_slice(overrides);
+                    Ok(())
+                };
+                let (res, opened) = match (burst, tx_mode) {
+                    (Some(burst), FastPointTxMode::Autocommit) => (
+                        switch.read_rowid_point_in_burst(
+                            burst,
+                            route,
+                            schema_cookie,
+                            key,
+                            cache,
+                            &mut keep,
+                        ),
+                        false,
+                    ),
+                    (None, FastPointTxMode::Autocommit) => (
+                        switch.read_rowid_point_fast(
+                            route,
+                            schema_cookie,
+                            key,
+                            is_postgres,
+                            cache,
+                            &mut keep,
+                        ),
+                        false,
+                    ),
+                    (None, FastPointTxMode::ExplicitTxn { .. }) => {
+                        match switch.read_rowid_point_in_txn(
+                            route,
+                            schema_cookie,
+                            key,
+                            is_postgres,
+                            cache,
+                            &mut keep,
+                        ) {
+                            Ok((outcome, opened)) => (Ok(outcome), opened),
+                            Err(err) => (Err(err), false),
+                        }
+                    }
+                    (Some(_), FastPointTxMode::ExplicitTxn { .. }) => {
+                        (Ok(FastRowidOutcome::Fallback), false)
+                    }
+                };
+                if matches!(res, Ok(FastRowidOutcome::Found))
+                    && tx_mode == FastPointTxMode::Autocommit
+                {
+                    if let Some(entry) = self.unique_int_affine.as_mut() {
+                        entry.observe(key, found_rowid);
+                    }
+                }
+                (res, opened)
             }
         };
         // An interrupt taken while this statement was the connection's running root ends the
@@ -1624,32 +1838,109 @@ impl Statement {
         let cache = self
             .fast_rowid_cache
             .get_or_insert_with(FastRowidCache::new_boxed);
+        let affine_candidate = if tx_mode == FastPointTxMode::Autocommit {
+            if let crate::translate::direct::PointLookupRoute::UniqueIntIndex {
+                index_root,
+                table_root,
+            } = route
+            {
+                let entry = match self.unique_int_affine {
+                    Some(existing) if existing.matches(schema_cookie, index_root, table_root) => {
+                        existing
+                    }
+                    _ => UniqueIntAffineCache::resolve(conn, schema_cookie, index_root, table_root),
+                };
+                self.unique_int_affine = Some(entry);
+                entry
+                    .candidate(key)
+                    .map(|(col_idx, cand_rowid)| (table_root, col_idx, cand_rowid))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // A read retried over a concurrent change, or decoded before it fails, may leave a row
         // partly written in the result registers: marked here, a failed or fallen-back read
         // clears them before the VDBE runs. A miss keeps them, never shown (every result
         // register is written before a row is), so a hit after it reuses their buffers.
         self.fast_rowid_registers_dirty = true;
         let registers = self.state.registers_mut();
-        let decode = |rowid, record_bytes: &[u8], overrides: &[(u16, i64)]| {
-            plan.decode_row_with_escrow(key, rowid, record_bytes, registers, overrides)
-        };
-        let (read, opened_txn) = match tx_mode {
-            FastPointTxMode::Autocommit => (
-                switch.read_rowid_point_fast(route, schema_cookie, key, is_postgres, cache, decode),
-                false,
-            ),
-            FastPointTxMode::ExplicitTxn { .. } => {
-                match switch.read_rowid_point_in_txn(
-                    route,
-                    schema_cookie,
-                    key,
-                    is_postgres,
-                    cache,
-                    decode,
-                ) {
-                    Ok((outcome, opened)) => (Ok(outcome), opened),
-                    Err(err) => (Err(err), false),
+        let mut speculative_hit: Option<Result<FastRowidOutcome>> = None;
+        if let Some((table_root, key_col_idx, cand_rowid)) = affine_candidate {
+            let mut matched = false;
+            let direct_route = crate::translate::direct::PointLookupRoute::Rowid { table_root };
+            let probe = switch.read_rowid_point_fast(
+                direct_route,
+                schema_cookie,
+                cand_rowid,
+                is_postgres,
+                cache,
+                |rowid, record_bytes: &[u8], overrides: &[(u16, i64)]| {
+                    matched = record_col_equals_i64(record_bytes, key_col_idx, overrides, key);
+                    if matched {
+                        plan.decode_row_with_escrow(key, rowid, record_bytes, registers, overrides)
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            match probe {
+                Ok(FastRowidOutcome::Found) if matched => {
+                    speculative_hit = Some(Ok(FastRowidOutcome::Found));
                 }
+                Err(err) => {
+                    speculative_hit = Some(Err(err));
+                }
+                Ok(_) => {
+                    if let Some(entry) = self.unique_int_affine.as_mut() {
+                        entry.note_miss();
+                    }
+                }
+            }
+        }
+        let (read, opened_txn) = match speculative_hit {
+            Some(res) => (res, false),
+            None => {
+                let mut found_rowid = key;
+                let decode = |rowid, record_bytes: &[u8], overrides: &[(u16, i64)]| {
+                    found_rowid = rowid;
+                    plan.decode_row_with_escrow(key, rowid, record_bytes, registers, overrides)
+                };
+                let (res, opened) = match tx_mode {
+                    FastPointTxMode::Autocommit => (
+                        switch.read_rowid_point_fast(
+                            route,
+                            schema_cookie,
+                            key,
+                            is_postgres,
+                            cache,
+                            decode,
+                        ),
+                        false,
+                    ),
+                    FastPointTxMode::ExplicitTxn { .. } => {
+                        match switch.read_rowid_point_in_txn(
+                            route,
+                            schema_cookie,
+                            key,
+                            is_postgres,
+                            cache,
+                            decode,
+                        ) {
+                            Ok((outcome, opened)) => (Ok(outcome), opened),
+                            Err(err) => (Err(err), false),
+                        }
+                    }
+                };
+                if matches!(res, Ok(FastRowidOutcome::Found))
+                    && tx_mode == FastPointTxMode::Autocommit
+                {
+                    if let Some(entry) = self.unique_int_affine.as_mut() {
+                        entry.observe(key, found_rowid);
+                    }
+                }
+                (res, opened)
             }
         };
         // An interrupt taken during the read ends the run, as it ends the VDBE's: answering the

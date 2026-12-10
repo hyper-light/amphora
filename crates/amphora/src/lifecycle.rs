@@ -148,10 +148,54 @@ pub struct ShutdownReport {
     pub leadership_transferred: Option<ReplicaStatus>,
 }
 
+/// Read-mostly lifecycle state isolated on its own 128-byte cache line (Apple Silicon L1/L2
+/// cache line size) so steady-state `check_admission` loads stay `Shared` across every shard.
+#[repr(align(128))]
+struct PaddedState(AtomicU8);
+
+/// 128-byte cache-line-aligned per-shard in-flight operation counter eliminating cross-core
+/// atomic cache-line bouncing across `hyper-rt` shards.
+#[repr(align(128))]
+struct InFlightShard(AtomicU64);
+
+fn in_flight_shard_count() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    cores.clamp(1, hyper_rt::registry::MAX_SHARDS.max(1))
+}
+
+fn current_in_flight_shard(len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    if let Some(shard) = hyper_rt::registry::current_shard() {
+        return usize::from(shard).checked_rem(len).unwrap_or(0);
+    }
+    static NEXT_OFF_SHARD_SLOT: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static THREAD_SLOT: usize = usize::try_from(
+            NEXT_OFF_SHARD_SLOT.fetch_add(1, Ordering::Relaxed)
+        )
+        .unwrap_or(0);
+    }
+    let slot = THREAD_SLOT.with(|&s| s);
+    slot.checked_rem(len).unwrap_or(0)
+}
+
+/// Zero-refcount token representing one admitted in-flight operation on a specific shard counter.
+/// Callers holding an `Arc<Lifecycle>` avoid per-query `Arc::clone`/`Arc::drop` atomic bouncing
+/// by pairing [`Lifecycle::enter_in_flight_token`] with [`Lifecycle::leave_in_flight_token`].
+#[must_use]
+#[derive(Debug)]
+pub struct InFlightToken {
+    shard: usize,
+}
+
 /// Shared daemon lifecycle state, in-flight admission tracker, and event-driven shutdown bell.
 pub struct Lifecycle {
-    state: AtomicU8,
-    in_flight: AtomicU64,
+    state: PaddedState,
+    in_flight: Box<[InFlightShard]>,
     reloads_ok: AtomicU64,
     reloads_err: AtomicU64,
     shutdown_wakers: Mutex<Vec<Waker>>,
@@ -170,9 +214,14 @@ impl Default for Lifecycle {
 impl Lifecycle {
     #[must_use]
     pub fn new() -> Self {
+        let count = in_flight_shard_count();
+        let mut shards = Vec::with_capacity(count);
+        for _ in 0..count {
+            shards.push(InFlightShard(AtomicU64::new(0)));
+        }
         Self {
-            state: AtomicU8::new(LifecycleState::Starting as u8),
-            in_flight: AtomicU64::new(0),
+            state: PaddedState(AtomicU8::new(LifecycleState::Starting as u8)),
+            in_flight: shards.into_boxed_slice(),
             reloads_ok: AtomicU64::new(0),
             reloads_err: AtomicU64::new(0),
             shutdown_wakers: Mutex::new(Vec::new()),
@@ -186,7 +235,7 @@ impl Lifecycle {
     /// Current lifecycle state (wait-free atomic load).
     #[must_use]
     pub fn state(&self) -> LifecycleState {
-        LifecycleState::from_u8(self.state.load(Ordering::Acquire))
+        LifecycleState::from_u8(self.state.0.load(Ordering::Acquire))
     }
 
     /// Whether the daemon is currently accepting traffic (`/readyz` = 200).
@@ -201,10 +250,18 @@ impl Lifecycle {
         self.state().is_stopping()
     }
 
-    /// Count of active in-flight operations (wait-free atomic load).
+    /// Count of active in-flight operations summed across shard counters.
     #[must_use]
     pub fn in_flight(&self) -> u64 {
-        self.in_flight.load(Ordering::Acquire)
+        self.in_flight.iter().fold(0u64, |acc, s| {
+            acc.saturating_add(s.0.load(Ordering::Acquire))
+        })
+    }
+
+    fn in_flight_seqcst(&self) -> u64 {
+        self.in_flight.iter().fold(0u64, |acc, s| {
+            acc.saturating_add(s.0.load(Ordering::SeqCst))
+        })
     }
 
     /// Count of successful live TLS/config reloads.
@@ -231,6 +288,7 @@ impl Lifecycle {
     /// Transitions `Starting -> Ready`. Returns `true` if the transition succeeded.
     pub fn mark_ready(&self) -> bool {
         self.state
+            .0
             .compare_exchange(
                 LifecycleState::Starting as u8,
                 LifecycleState::Ready as u8,
@@ -245,8 +303,9 @@ impl Lifecycle {
     pub fn begin_shutdown(&self) -> bool {
         let transitioned = self
             .state
+            .0
             .try_update(
-                Ordering::AcqRel,
+                Ordering::SeqCst,
                 Ordering::Acquire,
                 |cur| match LifecycleState::from_u8(cur) {
                     LifecycleState::Starting | LifecycleState::Ready => {
@@ -260,7 +319,7 @@ impl Lifecycle {
             .is_ok();
         if transitioned {
             self.wake_shutdown();
-            if self.in_flight.load(Ordering::SeqCst) == 0 {
+            if self.in_flight_seqcst() == 0 {
                 self.wake_drained();
             }
         }
@@ -271,8 +330,9 @@ impl Lifecycle {
     pub fn mark_fenced(&self) -> bool {
         let transitioned = self
             .state
+            .0
             .try_update(
-                Ordering::AcqRel,
+                Ordering::SeqCst,
                 Ordering::Acquire,
                 |cur| match LifecycleState::from_u8(cur) {
                     LifecycleState::Stopped => None,
@@ -282,7 +342,7 @@ impl Lifecycle {
             .is_ok();
         if transitioned {
             self.wake_shutdown();
-            if self.in_flight.load(Ordering::SeqCst) == 0 {
+            if self.in_flight_seqcst() == 0 {
                 self.wake_drained();
             }
         }
@@ -292,6 +352,7 @@ impl Lifecycle {
     /// Transitions to terminal `Stopped` state and wakes all waiters.
     pub fn mark_stopped(&self) {
         self.state
+            .0
             .store(LifecycleState::Stopped as u8, Ordering::Release);
         self.wake_shutdown();
         self.wake_drained();
@@ -307,20 +368,56 @@ impl Lifecycle {
         }
     }
 
-    /// Acquires an RAII guard tracking one in-flight operation. Refuses atomically if the daemon
-    /// is not in [`LifecycleState::Ready`].
-    pub fn enter_in_flight(self: &Arc<Self>) -> Result<InFlightGuard, Refused> {
+    fn check_admission_seqcst(&self) -> Result<(), Refused> {
+        match LifecycleState::from_u8(self.state.0.load(Ordering::SeqCst)) {
+            LifecycleState::Ready => Ok(()),
+            LifecycleState::Starting => Err(Refused::Starting),
+            LifecycleState::Draining | LifecycleState::Stopped => Err(Refused::ShuttingDown),
+            LifecycleState::Fenced => Err(Refused::Fenced),
+        }
+    }
+
+    /// Acquires a zero-refcount [`InFlightToken`] tracking one in-flight operation on the caller's
+    /// cache-line-isolated shard slot. Must be released with [`Self::leave_in_flight_token`].
+    pub fn enter_in_flight_token(&self) -> Result<InFlightToken, Refused> {
         self.check_admission()?;
-        self.in_flight.fetch_add(1, Ordering::SeqCst);
-        if let Err(refused) = self.check_admission() {
-            let prev = self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            if prev == 1 {
-                self.wake_drained();
+        let shard = current_in_flight_shard(self.in_flight.len());
+        if let Some(slot) = self.in_flight.get(shard) {
+            slot.0.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Err(refused) = self.check_admission_seqcst() {
+            if let Some(slot) = self.in_flight.get(shard) {
+                let prev = slot.0.fetch_sub(1, Ordering::SeqCst);
+                if prev == 1 && self.in_flight_seqcst() == 0 {
+                    self.wake_drained();
+                }
             }
             return Err(refused);
         }
+        Ok(InFlightToken { shard })
+    }
+
+    /// Releases an [`InFlightToken`] returned by [`Self::enter_in_flight_token`], waking any
+    /// graceful drain waiter when the final in-flight operation completes during shutdown.
+    pub fn leave_in_flight_token(&self, token: InFlightToken) {
+        if let Some(slot) = self.in_flight.get(token.shard) {
+            let prev = slot.0.fetch_sub(1, Ordering::SeqCst);
+            if prev == 1
+                && LifecycleState::from_u8(self.state.0.load(Ordering::SeqCst)).is_stopping()
+                && self.in_flight_seqcst() == 0
+            {
+                self.wake_drained();
+            }
+        }
+    }
+
+    /// Acquires an RAII guard tracking one in-flight operation. Refuses atomically if the daemon
+    /// is not in [`LifecycleState::Ready`].
+    pub fn enter_in_flight(self: &Arc<Self>) -> Result<InFlightGuard, Refused> {
+        let token = self.enter_in_flight_token()?;
         Ok(InFlightGuard {
             lifecycle: Arc::clone(self),
+            token: Some(token),
         })
     }
 
@@ -351,14 +448,14 @@ impl Lifecycle {
     /// Blocks the calling plain thread event-driven until `in_flight == 0` or `until` elapses.
     /// Returns `true` if all in-flight operations drained completely.
     pub fn wait_drained(&self, until: Instant) -> bool {
-        if self.in_flight.load(Ordering::SeqCst) == 0 {
+        if self.in_flight_seqcst() == 0 {
             return true;
         }
         let mut guard = self
             .drain_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        while self.in_flight.load(Ordering::SeqCst) > 0 {
+        while self.in_flight_seqcst() > 0 {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return false;
@@ -403,6 +500,7 @@ impl Lifecycle {
 /// shutdown immediately.
 pub struct InFlightGuard {
     lifecycle: Arc<Lifecycle>,
+    token: Option<InFlightToken>,
 }
 
 impl std::fmt::Debug for InFlightGuard {
@@ -416,9 +514,8 @@ impl std::fmt::Debug for InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        let prev = self.lifecycle.in_flight.fetch_sub(1, Ordering::SeqCst);
-        if prev == 1 && self.lifecycle.is_stopping() {
-            self.lifecycle.wake_drained();
+        if let Some(token) = self.token.take() {
+            self.lifecycle.leave_in_flight_token(token);
         }
     }
 }

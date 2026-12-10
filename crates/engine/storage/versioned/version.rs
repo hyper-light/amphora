@@ -1560,8 +1560,12 @@ impl BudgetInner {
         // still reclaim this budget's own sibling shards.
         let reclaimed_local = self.reclaim_idle();
         let source_reclaims = self.source_reclaims_on_refusal();
-        if matches!(self.backing, Backing::Shared { .. }) && !source_reclaims {
-            memory::reclaim_idle_credits();
+        let mut reclaimed_pressure = 0u64;
+        if let Backing::Shared { source, .. } = &self.backing {
+            if !source_reclaims {
+                memory::reclaim_idle_credits();
+            }
+            reclaimed_pressure = memory::reclaim_pressure_for(source.as_ref());
         }
 
         let (mut prev_need, held_after, waiting_pass2) = {
@@ -1587,6 +1591,7 @@ impl BudgetInner {
         if let Some((err, tried_need, min_held)) = pass1_refusal {
             if source_reclaims
                 && reclaimed_local == 0
+                && reclaimed_pressure == 0
                 && !waiting_pass1
                 && !waiting_pass2
                 && self.taken() >= taken_after_pass1

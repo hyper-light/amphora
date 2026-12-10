@@ -3467,10 +3467,10 @@ impl Database {
                 crate::connection::JoinSearchBudget::Fixed,
             ),
             carried_join_orders: crate::connection::AtomicCarriedJoinOrders::new(
-                crate::connection::CarriedJoinOrders::Off,
+                crate::connection::CarriedJoinOrders::WithinMargin,
             ),
             bushy_left_join_probes: crate::connection::AtomicBushyLeftJoinProbes::new(
-                crate::connection::BushyLeftJoinProbes::Off,
+                crate::connection::BushyLeftJoinProbes::ByCost,
             ),
             background_search: crate::connection::AtomicBackgroundSearch::new(
                 crate::connection::BackgroundSearch::Off,
@@ -3485,8 +3485,8 @@ impl Database {
             star_filter_order: crate::connection::AtomicStarFilterOrder::new(
                 crate::connection::StarFilterOrder::Planned,
             ),
-            sorted_fetches: AtomicBool::new(false),
-            adaptive_joins: AtomicBool::new(false),
+            sorted_fetches: AtomicBool::new(true),
+            adaptive_joins: AtomicBool::new(true),
             adaptive_join_switches: AtomicU64::new(0),
             adaptive_replans: AtomicU64::new(0),
             adaptive_build_checks: AtomicU64::new(0),
@@ -3498,10 +3498,10 @@ impl Database {
             adaptive_handoffs: AtomicU64::new(0),
             pinned_cost_weights: crate::sync::RwLock::new(None),
             automatic_indexes: AtomicBool::new(true),
-            parallel_mode: AtomicBool::new(false),
-            parallel_limit: AtomicBool::new(false),
+            parallel_mode: AtomicBool::new(true),
+            parallel_limit: AtomicBool::new(true),
             parallel_cores: std::sync::atomic::AtomicUsize::new(0),
-            parallel_join_direct: AtomicBool::new(false),
+            parallel_join_direct: AtomicBool::new(true),
             parallel_outer_probe: crate::connection::AtomicOuterJoinProbe::new(
                 crate::connection::OuterJoinProbe::Padded,
             ),
@@ -3511,12 +3511,12 @@ impl Database {
             morsel_join_direct_rows: AtomicU64::new(0),
             morsel_outer: crate::vdbe::morsel_scan::OuterCounters::default(),
             parallel_searched_links: crate::connection::AtomicSearchedLinks::new(
-                crate::connection::SearchedLinks::Off,
+                crate::connection::SearchedLinks::Seek,
             ),
-            real_sums: crate::connection::AtomicRealSums::new(crate::connection::RealSums::Serial),
+            real_sums: crate::connection::AtomicRealSums::new(crate::connection::RealSums::Exact),
             morsel_searched_links: AtomicU64::new(0),
             morsel_seek_links: AtomicU64::new(0),
-            vectorized_scans: AtomicBool::new(false),
+            vectorized_scans: AtomicBool::new(true),
             enable_load_extension: AtomicBool::new(self.can_load_extensions()),
             fk_pragma: AtomicBool::new(false),
             recursive_triggers: AtomicBool::new(false),

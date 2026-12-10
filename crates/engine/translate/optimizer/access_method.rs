@@ -1709,6 +1709,86 @@ fn find_best_access_method_for_btree(
                     params,
                     whole_reads,
                 );
+            } else if maybe_order_target.is_none()
+                && row_goal.is_none()
+                && matches!(
+                    &best_access_method.params,
+                    AccessMethodParams::BTreeTable {
+                        index: None,
+                        build_index: false,
+                        constraint_refs,
+                        ..
+                    } if constraint_refs.is_empty()
+                )
+            {
+                // When unsorted random table lookups lost to a full table scan, a rowid-sorted
+                // fetch over a non-covering secondary index can still beat the full scan.
+                for candidate in &rhs_constraints.candidates {
+                    let Some(index) = candidate.index.as_ref() else {
+                        continue;
+                    };
+                    if index.index_method.is_some() || rhs_table.index_is_covering(index) {
+                        continue;
+                    }
+                    let usable_constraint_refs = usable_constraints_for_lhs_mask(
+                        &rhs_constraints.constraints,
+                        &candidate.refs,
+                        lhs_mask,
+                        rhs_table_idx,
+                    );
+                    if usable_constraint_refs.is_empty() {
+                        continue;
+                    }
+                    let mut consumed_where_terms = consumed_where_terms_from_constraint_refs(
+                        &rhs_constraints.constraints,
+                        &usable_constraint_refs,
+                    )?;
+                    if let Some(partial) = partial_index(Some(index)) {
+                        consume_partial_index_predicate_terms(
+                            &mut consumed_where_terms,
+                            partial,
+                            rhs_table,
+                            where_clause,
+                        )?;
+                    }
+                    let plain_candidate = AccessMethod {
+                        star_filter: None,
+                        cost: best_access_method.cost,
+                        estimated_rows_per_outer_row: best_access_method
+                            .estimated_rows_per_outer_row,
+                        consumed_where_terms,
+                        params: AccessMethodParams::BTreeTable {
+                            iter_dir: IterationDirection::Forwards,
+                            index: Some(index.clone()),
+                            build_index: false,
+                            constraint_refs: usable_constraint_refs.into_vec(),
+                        },
+                    };
+                    if let Some(sorted_fetch) = consider_sorted_fetch(
+                        rhs_table,
+                        rhs_constraints,
+                        &plain_candidate,
+                        table_references,
+                        available_indexes,
+                        subqueries,
+                        schema,
+                        input_cardinality,
+                        base_row_count,
+                        params,
+                        alternative_cost_limit(&best_access_method, best_cost_with_filters),
+                        analyze_stats,
+                    )? {
+                        replace_if_cheaper(
+                            &mut best_access_method,
+                            &mut best_cost_with_filters,
+                            sorted_fetch,
+                            ready_where,
+                            input_cardinality,
+                            params,
+                            whole_reads,
+                        );
+                    }
+                }
             }
         }
 

@@ -199,10 +199,15 @@ moving rows out of blocks over positional deltas, which complicate reads [c80].
    `CopyCounts::zone_map_fallbacks`; falling back to keeping all granules when predicates cannot
    be proven to skip), column projection width, queued deltas, and measured copy-vs-row scan rates
    so both dialects pick columnar scans over non-covering indexes when cheaper while keeping point
-   lookups and non-aggregate queries on row B-tree or secondary-index seeks. When `ParallelMode::On` is
-   enabled on versioned storage, row tables, multi-table joins, and declined columnar queries
-   execute via optimistic, latch-fallback B-link key-range morsels pinned to the query's MVCC
-   snapshot. Beyond COUNT, MIN, MAX, SUM
+   lookups and non-aggregate queries on row B-tree or secondary-index seeks. New connections enable
+   `ParallelMode::On`, `parallel_limit`, `parallel_join_direct`, `SearchedLinks::Seek`,
+   `RealSums::Exact`, `vectorized_scans`, `adaptive_joins`, `sorted_fetches`,
+   `BushyLeftJoinProbes::ByCost`, and `CarriedJoinOrders::WithinMargin` by default
+   (`crates/engine/database.rs`, keeping `BackgroundSearch::Off` to avoid idle background threads),
+   so on versioned storage row tables, multi-table joins, and declined columnar queries execute via
+   optimistic, latch-fallback B-link key-range morsels pinned to the query's MVCC snapshot out of
+   the box (declining non-`MAIN_DB_ID` attached/temp tables and tables with active `PRAGMA skipping`
+   summaries to the serial cursor path). Beyond COUNT, MIN, MAX, SUM
    and AVG of a column, it hands over:
    - a whole table's `COUNT(*)` (whether the planner scans the table B-tree or a non-partial
      covering secondary index), which the serial loop answers with `Insn::Count`. Only the copies
@@ -214,12 +219,13 @@ moving rows out of blocks over positional deltas, which complicate reads [c80].
      number true) or an INTEGER column against an integer literal, `a` and `b` each a column or an
      integer literal. The pager's morsels decline it to the serial loop.
    SQLite sums REALs with Kahan-Babuška-Neumaier compensation in row order, and its sum depends on
-   that order: partial sums merged from workers round differently. Under `RealSums::Exact` the
+   that order: partial sums merged from workers round differently. Under the default
+   `RealSums::Exact`, the
    copy sums exactly on any number of cores and rounds once, as every path does there: `AVG` folds
    integers and REALs into `ExactSum` without narrowing through `i64`, while `SUM` and `SUM(CASE)`
    still track midway integer overflow cleared only by a REAL (matching `vdbe::execute`'s
    `exact_sum_step`); any parallel pure-integer `SUM` whose positive or negative totals could
-   overflow midway declines to the serial loop for exact row-order checking. Under the default
+   overflow midway declines to the serial loop for exact row-order checking. Under opt-in
    `RealSums::Serial` (and `RowOrder`), a statement that sums a REAL, or computes a CASE, runs one
    pass over the granules in key order on the statement's thread and folds each row by SQLite's
    Kahan-Babuška-Neumaier steps (finalized through `vdbe::execute`'s `finalize_kbn_sum` and

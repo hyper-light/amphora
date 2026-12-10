@@ -2092,6 +2092,9 @@ pub struct Pager {
     /// once strictly past `page_cache.capacity()`, subsequent misses carry [`ReadHint::Scan`]
     /// (PostgreSQL `BAS_BULKREAD` principle).
     tx_shared_misses: AtomicUsize,
+    /// Amphora (W3E-3b): set when a parallel bulk scan exceeds `page_cache.capacity()` so
+    /// concurrent workers bypass `SharedPages` instead of promoting shifting cold prefixes.
+    tx_bulk_scan: AtomicBool,
     /// Amphora (Fix-B R2): live database page span observed from `header.database_size` or page
     /// reads, used to size `SharedPages` `ReadHint::Normal` metadata-only 2Q `A1out` ghost windows
     /// without header I/O.
@@ -2520,6 +2523,7 @@ impl Pager {
             shared_registered: AtomicBool::new(shared_registered),
             wal_prune_epoch: AtomicU64::new(wal_prune_epoch),
             tx_shared_misses: AtomicUsize::new(0),
+            tx_bulk_scan: AtomicBool::new(false),
             known_db_pages: AtomicUsize::new(0),
             #[cfg(test)]
             spill_yield: SpillYieldHook::new(),
@@ -3970,6 +3974,9 @@ impl Pager {
         if self.tx_shared_misses.load(Ordering::Relaxed) != 0 {
             self.tx_shared_misses.store(0, Ordering::Relaxed);
         }
+        if self.tx_bulk_scan.load(Ordering::Relaxed) {
+            self.tx_bulk_scan.store(false, Ordering::Relaxed);
+        }
     }
 
     /// Amphora (W3E-3b): counts a reader `SharedPages` miss in the active read transaction without
@@ -3983,6 +3990,19 @@ impl Pager {
         self.tx_shared_misses
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1)
+    }
+
+    /// Amphora (W3E-3b): marks a bulk sequential/parallel scan whose leaf count exceeds the
+    /// connection's L1 page cache so `SharedPages` uses `ReadHint::Scan` from the first cold leaf
+    /// rather than letting parallel workers promote shifting cold prefixes into shared cache.
+    #[inline]
+    pub(crate) fn note_bulk_scan(&self, leaves: usize) {
+        let l1_cap = self.page_cache.read().capacity();
+        if leaves > l1_cap {
+            self.tx_shared_misses
+                .fetch_max(l1_cap.saturating_add(1), Ordering::Relaxed);
+            self.tx_bulk_scan.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Amphora (Fix-B): records the live `header.database_size` observed when page 1 is read or
@@ -5447,6 +5467,9 @@ impl Pager {
         page_idx: i64,
         group: Option<&mut CompletionGroup>,
     ) -> Result<SharedReadResult> {
+        if self.tx_bulk_scan.load(Ordering::Relaxed) {
+            return Ok(SharedReadResult::Bypass);
+        }
         let (Some(shared), Some(wal)) = (self.db_file.shared_pages(), self.wal.as_ref()) else {
             return Ok(SharedReadResult::Bypass);
         };

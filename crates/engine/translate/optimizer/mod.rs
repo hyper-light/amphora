@@ -4787,6 +4787,7 @@ pub(crate) mod bushy_test_hook {
         fn t7_q05_late_terms_priced_per_visit_keep_the_late_match_out() {
             use crate::translate::optimizer::learned_costs::LearnedWeights;
             let (conn, sql, nested_loops, late_match) = q05_shape();
+            conn.set_parallel_mode(crate::morsel::ParallelMode::Off);
             let pin = |factor: f64, where_step: f64| {
                 conn.pin_cost_weights(Some(LearnedWeights {
                     row_in_pages: Some(0.00027),
@@ -4839,6 +4840,7 @@ pub(crate) mod bushy_test_hook {
             let io = Arc::new(MemoryIO::new());
             let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
             let conn = db.connect(ConnectOpts::new()).unwrap();
+            conn.set_parallel_mode(crate::morsel::ParallelMode::Off);
             for sql in [
                 "CREATE TABLE p(id INTEGER PRIMARY KEY, brand INT, container INT, size INT)",
                 "CREATE TABLE l(id INTEGER PRIMARY KEY, pk INT, qty INT, mode INT, instr INT, \
@@ -5377,12 +5379,14 @@ pub(crate) mod bushy_search_tests {
                         where_step: 1.0,
                         page_miss: None,
                     }));
+                    conn.set_bushy_left_join_probes(BushyLeftJoinProbes::Off);
                     BUSHY_PLANS.with(|plans| plans.set(0));
                     LEFT_JOINS_IN_RUNS.with(|runs| runs.set(0));
                     let searched = rows(&conn, &sql);
                     let made_bushy = BUSHY_PLANS.with(Cell::get);
                     let in_runs = LEFT_JOINS_IN_RUNS.with(Cell::get);
                     let plan = rows(&conn, &format!("EXPLAIN QUERY PLAN {sql}"));
+                    conn.set_bushy_left_join_probes(BushyLeftJoinProbes::ByCost);
                     conn.pin_cost_weights(None);
                     eprintln!("bushy={made_bushy} in_runs={in_runs}: {sql}: {plan:?}");
                     assert_eq!(searched, nested_loops, "{sql}: {plan:?}");
@@ -5835,7 +5839,7 @@ pub(crate) mod bushy_search_tests {
         #[test]
         fn t_pl_8_14_ab_left_join_probes_change_bushy_plans_only_where_cheaper() {
             let (_db, conn) = facts();
-            assert_eq!(conn.bushy_left_join_probes(), BushyLeftJoinProbes::Off);
+            assert_eq!(conn.bushy_left_join_probes(), BushyLeftJoinProbes::ByCost);
             let queries = bushy_queries();
             let (mut changed, mut probing) = (0, 0);
             for sql in &queries {
