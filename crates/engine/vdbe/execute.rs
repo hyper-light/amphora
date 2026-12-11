@@ -25072,11 +25072,11 @@ pub fn op_morsel_aggregate(
         Predicate, ScanAggregate,
     };
     use crate::vdbe::morsel_scan::{
-        bind_like_filter, no_real_outputs, try_build_unique_i64_index, DirectAggSource,
+        bind_like_filter, no_real_outputs, try_build_direct_key_index, DirectAggSource,
         JitTableAggregate, JoinStage, OwnedScanAggregate, OwnedTableAggregate, OwnedTableBuild,
-        SeekLink, TableBodyAggregate, TableBodyRows, TableChain, TableDateBucketAggregate,
-        TableJoinAggregate, TableJoinDirectAggregate, TableJoinRows, TableOuterJoin, TableRawRows,
-        TableSource,
+        OwnedTableRows, SeekLink, TableBodyAggregate, TableBodyRows, TableChain,
+        TableDateBucketAggregate, TableJoinAggregate, TableJoinDirectAggregate, TableJoinRows,
+        TableOuterJoin, TableRawRows, TableSource,
     };
     load_insn!(MorselAggregate { data }, insn);
     let refused = |error: MorselError| -> Box<LimboError> {
@@ -25515,6 +25515,241 @@ pub fn op_morsel_aggregate(
         // together (a partition per core the switch lets run), charged to the statement's one
         // budget, a chain's links in turn (lane qs6-10); the joined rows' filter is the probe's.
         let mode = connection.parallel_mode();
+        // Fast path check before building `PartitionedTable` for 2-table inner equi-join + GROUP BY:
+        // collect filtered build rows via `OwnedTableRows` (skipping `Partitioner`/`HashTable` work
+        // that `TableJoinDirectAggregate` would otherwise discard) and fall back cleanly to
+        // `HashProbe::build` from the already-collected rows if keys aren't unique integers.
+        let direct_candidate = if data.outer.is_none() && data.joined_rows.is_none() {
+            if let (Some(body), [join_data]) = (data.body.as_ref(), data.joins.as_slice()) {
+                let direct_map = if connection.parallel_join_direct() {
+                    body.direct.as_deref()
+                } else {
+                    None
+                };
+                let seek_pair = join_data.searched
+                    && connection.parallel_searched_links() == crate::SearchedLinks::Seek
+                    && join_data
+                        .rowid_alias
+                        .is_some_and(|alias| join_data.build_key.contains(&alias));
+                if let (Some(direct_map), false, [probe_key_col], [build_key_col]) = (
+                    direct_map,
+                    seek_pair,
+                    join_data.probe_key.as_slice(),
+                    join_data.build_key.as_slice(),
+                ) {
+                    let probe_cols = data.columns;
+                    let mut group_by_build_cols = Vec::new();
+                    let mut ok = true;
+                    for &gb_out_idx in &body.group_by {
+                        match direct_map.get(gb_out_idx).copied().flatten() {
+                            Some(joined_col) if joined_col >= probe_cols => {
+                                group_by_build_cols.push(joined_col.saturating_sub(probe_cols));
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    let mut agg_sources = Vec::new();
+                    if ok {
+                        use crate::vdbe::morsel::Aggregate;
+                        for &agg in &body.aggregates {
+                            let mapped = match agg {
+                                Aggregate::CountStar => Some(DirectAggSource::CountStar),
+                                Aggregate::Count(out_idx)
+                                | Aggregate::Sum(out_idx)
+                                | Aggregate::Avg(out_idx)
+                                | Aggregate::Total(out_idx)
+                                | Aggregate::Min(out_idx)
+                                | Aggregate::Max(out_idx) => {
+                                    let zero_agg = match agg {
+                                        Aggregate::Count(_) => Aggregate::Count(0),
+                                        Aggregate::Sum(_) => Aggregate::Sum(0),
+                                        Aggregate::Avg(_) => Aggregate::Avg(0),
+                                        Aggregate::Total(_) => Aggregate::Total(0),
+                                        Aggregate::Min(_) => Aggregate::Min(0),
+                                        Aggregate::Max(_) => Aggregate::Max(0),
+                                        other => other,
+                                    };
+                                    match direct_map.get(out_idx).copied() {
+                                        Some(None) => Some(DirectAggSource::ProbeCol {
+                                            agg: zero_agg,
+                                            probe_col: 0,
+                                            probe_rowid: true,
+                                            probe_is_real: false,
+                                        }),
+                                        Some(Some(joined_col)) if joined_col < probe_cols => {
+                                            Some(DirectAggSource::ProbeCol {
+                                                agg: zero_agg,
+                                                probe_col: joined_col,
+                                                probe_rowid: false,
+                                                probe_is_real: data.reals.contains(&joined_col),
+                                            })
+                                        }
+                                        Some(Some(joined_col)) => Some(DirectAggSource::BuildCol {
+                                            agg: zero_agg,
+                                            build_col: joined_col.saturating_sub(probe_cols),
+                                        }),
+                                        None => None,
+                                    }
+                                }
+                                Aggregate::SumCase(_) => None,
+                            };
+                            match mapped {
+                                Some(src) => agg_sources.push(src),
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if ok {
+                        Some((
+                            *probe_key_col,
+                            *build_key_col,
+                            group_by_build_cols,
+                            agg_sources,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let (
+            Some((probe_key_col, build_key_col, group_by_build_cols, agg_sources)),
+            Some(body),
+            [join],
+        ) = (direct_candidate, data.body.as_ref(), data.joins.as_slice())
+        {
+            let mut build_table = open_table(
+                join.root_page,
+                join.columns,
+                join.rowid_alias,
+                join.defaults.clone(),
+            )?;
+            let (lower, upper) = join.rowid_range;
+            build_table.restrict(lower, upper);
+            let rows = OwnedTableRows {
+                table: Arc::new(build_table),
+                filter: join.filter.clone(),
+                key: join.build_key.clone(),
+                keep_unkeyed: false,
+            }
+            .run_mode(mode, &mut costs, &budget)?;
+            morsel_build_rows =
+                morsel_build_rows.saturating_add(u64::try_from(rows.len()).unwrap_or(u64::MAX));
+            connection
+                .morsel_join_links
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if join.searched {
+                connection
+                    .morsel_searched_links
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let no_real = no_real_outputs(body, connection.real_sums())?;
+            let probe_cols = data.columns;
+            let direct_map = body.direct.as_deref().unwrap_or(&[]);
+            let no_real_ok = no_real.iter().all(|&out_idx| {
+                let Some(Some(joined_col)) = direct_map.get(out_idx).copied() else {
+                    return false;
+                };
+                if joined_col < probe_cols {
+                    return false;
+                }
+                let build_col = joined_col.saturating_sub(probe_cols);
+                rows.iter().all(|row| {
+                    !matches!(
+                        row.get(build_col),
+                        Some(Value::Numeric(crate::Numeric::Float(_)))
+                    )
+                })
+            });
+            if no_real_ok {
+                if let Some(build_index) = try_build_direct_key_index(&rows, build_key_col)? {
+                    let gb_slots: Vec<usize> = (0..group_by_build_cols.len()).collect();
+                    let direct_shape = OwnedScanAggregate {
+                        filter: Vec::new(),
+                        group_by: gb_slots,
+                        aggregates: body.aggregates.clone(),
+                        sums: connection.real_sums(),
+                    };
+                    let pipeline = TableJoinDirectAggregate {
+                        table: Arc::new(table),
+                        probe_filter: data.filter.clone(),
+                        probe_key_col,
+                        build_rows: rows,
+                        build_index,
+                        group_by_build_cols,
+                        agg_sources,
+                        shape: direct_shape,
+                        ran: std::sync::atomic::AtomicU64::new(0),
+                    };
+                    let (out_rows, matched, stats) =
+                        pipeline.run_mode(mode, &mut costs, &budget)?;
+                    morsel_workers = stats.workers.max(1);
+                    if matched > 0 {
+                        connection
+                            .morsel_join_direct_rows
+                            .fetch_add(matched, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    return Ok((out_rows, false));
+                }
+            }
+            // Fallback without rescanning build table: build `HashProbe` over collected `rows`.
+            let probe = HashProbe::build(&rows, &join.build_key, &[], &join.probe_key, &budget)?;
+            let stages = vec![JoinStage {
+                probe,
+                rows,
+                seek: None,
+            }];
+            let shape = ScanAggregate {
+                rows: &[],
+                filter: &[],
+                group_by: &body.group_by,
+                aggregates: &body.aggregates,
+                sums: connection.real_sums(),
+            };
+            let direct = if connection.parallel_join_direct() {
+                body.direct.as_deref()
+            } else {
+                None
+            };
+            let looped = TableBodyAggregate {
+                table: &table,
+                body,
+                program,
+                pager,
+                registers: &registers,
+                parameters: &parameters,
+                shape: &shape,
+                ran: if direct.is_some() {
+                    &connection.morsel_join_direct_rows
+                } else {
+                    &connection.morsel_body_rows
+                },
+                direct,
+                no_real: &no_real,
+            };
+            let pipeline = TableJoinAggregate {
+                table: &table,
+                probe_filter: &data.filter,
+                stages: &stages,
+                body: &looped,
+                pad_last: None,
+            };
+            return pipeline
+                .run_mode(mode, &mut costs, &budget)
+                .map(|(out_rows, _)| (out_rows, false));
+        }
         let partitioner = Partitioner::new(match mode {
             ParallelMode::On => costs.cores(),
             ParallelMode::Off => std::num::NonZeroUsize::MIN,
@@ -25745,150 +25980,6 @@ pub fn op_morsel_aggregate(
                 row.truncate(rows.width);
             }
             return Ok((out, true));
-        }
-        // Direct zero-allocation fast path for 2-table inner equi-join + GROUP BY where all group
-        // keys come from the build table and the build join key is a unique integer (e.g. PK/FK).
-        let direct_plan = if let (Some(direct_map), None, [stage], [join_data]) =
-            (direct, data.outer, stages.as_slice(), data.joins.as_slice())
-        {
-            let probe_cols = data.columns;
-            // Every output listed in `no_real` (e.g. GROUP BY keys or MIN/MAX inputs; SUM/AVG/TOTAL
-            // are already removed by `no_real_outputs` under Exact/RowOrder) must come from the
-            // materialized build side and hold zero runtime REAL values so exact integer-vs-real
-            // SQLite semantics are preserved.
-            let no_real_ok = no_real.iter().all(|&out_idx| {
-                let Some(Some(joined_col)) = direct_map.get(out_idx).copied() else {
-                    return false;
-                };
-                if joined_col < probe_cols {
-                    return false;
-                }
-                let build_col = joined_col.saturating_sub(probe_cols);
-                stage.rows.iter().all(|row| {
-                    !matches!(
-                        row.get(build_col),
-                        Some(Value::Numeric(crate::Numeric::Float(_)))
-                    )
-                })
-            });
-            if stage.seek.is_none()
-                && join_data.probe_key.len() == 1
-                && join_data.build_key.len() == 1
-                && no_real_ok
-            {
-                if let (Some(&probe_key_col), Some(&build_key_col)) =
-                    (join_data.probe_key.first(), join_data.build_key.first())
-                {
-                    let mut group_by_build_cols = Vec::new();
-                    let mut all_groups_from_build = true;
-                    for &gb_out_idx in &body.group_by {
-                        match direct_map.get(gb_out_idx).copied().flatten() {
-                            Some(joined_col) if joined_col >= probe_cols => {
-                                group_by_build_cols.push(joined_col.saturating_sub(probe_cols));
-                            }
-                            _ => {
-                                all_groups_from_build = false;
-                                break;
-                            }
-                        }
-                    }
-                    let mut agg_sources = Vec::new();
-                    let mut all_aggs_direct = all_groups_from_build;
-                    if all_aggs_direct {
-                        use crate::vdbe::morsel::Aggregate;
-                        for &agg in &body.aggregates {
-                            let mapped = match agg {
-                                Aggregate::CountStar => Some(DirectAggSource::CountStar),
-                                Aggregate::Count(out_idx)
-                                | Aggregate::Sum(out_idx)
-                                | Aggregate::Avg(out_idx)
-                                | Aggregate::Total(out_idx)
-                                | Aggregate::Min(out_idx)
-                                | Aggregate::Max(out_idx) => {
-                                    let zero_agg = match agg {
-                                        Aggregate::Count(_) => Aggregate::Count(0),
-                                        Aggregate::Sum(_) => Aggregate::Sum(0),
-                                        Aggregate::Avg(_) => Aggregate::Avg(0),
-                                        Aggregate::Total(_) => Aggregate::Total(0),
-                                        Aggregate::Min(_) => Aggregate::Min(0),
-                                        Aggregate::Max(_) => Aggregate::Max(0),
-                                        other => other,
-                                    };
-                                    match direct_map.get(out_idx).copied() {
-                                        Some(None) => Some(DirectAggSource::ProbeCol {
-                                            agg: zero_agg,
-                                            probe_col: 0,
-                                            probe_rowid: true,
-                                        }),
-                                        Some(Some(joined_col)) if joined_col < probe_cols => {
-                                            Some(DirectAggSource::ProbeCol {
-                                                agg: zero_agg,
-                                                probe_col: joined_col,
-                                                probe_rowid: false,
-                                            })
-                                        }
-                                        Some(Some(joined_col)) => Some(DirectAggSource::BuildCol {
-                                            agg: zero_agg,
-                                            build_col: joined_col.saturating_sub(probe_cols),
-                                        }),
-                                        None => None,
-                                    }
-                                }
-                                Aggregate::SumCase(_) => None,
-                            };
-                            match mapped {
-                                Some(src) => agg_sources.push(src),
-                                None => {
-                                    all_aggs_direct = false;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if all_aggs_direct {
-                        try_build_unique_i64_index(&stage.rows, build_key_col)?.map(|build_index| {
-                            (probe_key_col, build_index, group_by_build_cols, agg_sources)
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some((probe_key_col, build_index, group_by_build_cols, agg_sources)) = direct_plan {
-            let gb_slots: Vec<usize> = (0..group_by_build_cols.len()).collect();
-            let direct_shape = OwnedScanAggregate {
-                filter: Vec::new(),
-                group_by: gb_slots,
-                aggregates: body.aggregates.clone(),
-                sums: connection.real_sums(),
-            };
-            let build_rows = stages.pop().map_or_else(Vec::new, |s| s.rows);
-            let pipeline = TableJoinDirectAggregate {
-                table: Arc::new(table),
-                probe_filter: data.filter.clone(),
-                probe_key_col,
-                probe_reals: data.reals.clone(),
-                build_rows,
-                build_index,
-                group_by_build_cols,
-                agg_sources,
-                shape: direct_shape,
-                ran: std::sync::atomic::AtomicU64::new(0),
-            };
-            let (rows, matched, _) = pipeline.run_mode(mode, &mut costs, &budget)?;
-            if matched > 0 {
-                connection
-                    .morsel_join_direct_rows
-                    .fetch_add(matched, std::sync::atomic::Ordering::Relaxed);
-            }
-            return Ok((rows, false));
         }
         let pipeline = TableJoinAggregate {
             table: &table,

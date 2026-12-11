@@ -2342,7 +2342,7 @@ fn shape_join<'p>(
     if joined.len() < 2 {
         return None;
     }
-    if !plan.table_references.predicate_transfer().is_empty() {
+    if joined.len() >= 3 && !plan.table_references.predicate_transfer().is_empty() {
         return None;
     }
     if !(if rows_mode {

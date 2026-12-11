@@ -19,7 +19,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::alloc::TryClone;
@@ -774,64 +774,73 @@ struct WorkerResult<T> {
 /// A `'static` parallel wave task executed by persistent [`MorselWorkerPool`] workers (zero
 /// `unsafe`, zero per-query OS thread spawn/teardown).
 pub(crate) trait PoolTask: Send + Sync + 'static {
-    fn run_worker(&self);
+    fn run_worker(&self, helper_slot: usize);
 }
 
-struct PoolWaveState {
-    closed: bool,
-    entered: usize,
-    finished: usize,
-    panicked: bool,
-}
+const WAVE_CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
 
 struct PoolWave {
+    epoch: u64,
     task: std::sync::Arc<dyn PoolTask>,
     max_helpers: usize,
-    mu: std::sync::Mutex<PoolWaveState>,
-    done_cv: std::sync::Condvar,
+    /// High bit = `closed`; low bits = number of helpers that entered this wave.
+    entered_and_closed: AtomicUsize,
+    finished: AtomicUsize,
+    panicked: AtomicBool,
+    caller: std::thread::Thread,
 }
 
 impl PoolWave {
-    fn new(task: std::sync::Arc<dyn PoolTask>, max_helpers: usize) -> Self {
+    fn new(
+        epoch: u64,
+        task: std::sync::Arc<dyn PoolTask>,
+        max_helpers: usize,
+        caller: std::thread::Thread,
+    ) -> Self {
         Self {
+            epoch,
             task,
             max_helpers,
-            mu: std::sync::Mutex::new(PoolWaveState {
-                closed: false,
-                entered: 0,
-                finished: 0,
-                panicked: false,
-            }),
-            done_cv: std::sync::Condvar::new(),
+            entered_and_closed: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
+            panicked: AtomicBool::new(false),
+            caller,
         }
     }
 
-    fn try_enter(&self) -> bool {
-        let Ok(mut guard) = self.mu.lock() else {
-            return false;
-        };
-        if guard.closed || guard.entered >= self.max_helpers {
-            return false;
+    /// Lock-free entry returning a unique helper slot index `0..max_helpers` for this wave.
+    fn try_enter(&self) -> Option<usize> {
+        let mut cur = self.entered_and_closed.load(Ordering::Acquire);
+        loop {
+            if (cur & WAVE_CLOSED_BIT) != 0 || cur >= self.max_helpers {
+                return None;
+            }
+            match self.entered_and_closed.compare_exchange_weak(
+                cur,
+                cur.saturating_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(cur),
+                Err(actual) => cur = actual,
+            }
         }
-        guard.entered = guard.entered.saturating_add(1);
-        true
     }
 
     fn close_and_wait(&self) -> Result<usize, MorselError> {
-        let Ok(mut guard) = self.mu.lock() else {
-            return Err(MorselError::WorkerLost { worker: 1 });
-        };
-        guard.closed = true;
-        while guard.finished < guard.entered {
-            match self.done_cv.wait(guard) {
-                Ok(next) => guard = next,
-                Err(_) => return Err(MorselError::WorkerLost { worker: 1 }),
-            }
+        // SeqCst pairs with `WaveExitGuard::drop`'s SeqCst `finished.fetch_add` (Dekker barrier)
+        // so neither side can miss the other's write and lose the final wakeup.
+        let prev = self
+            .entered_and_closed
+            .fetch_or(WAVE_CLOSED_BIT, Ordering::SeqCst);
+        let entered = prev & !WAVE_CLOSED_BIT;
+        while self.finished.load(Ordering::SeqCst) < entered {
+            std::thread::park();
         }
-        if guard.panicked {
+        if self.panicked.load(Ordering::Acquire) {
             Err(MorselError::WorkerLost { worker: 1 })
         } else {
-            Ok(guard.entered.saturating_add(1))
+            Ok(entered.saturating_add(1))
         }
     }
 }
@@ -843,31 +852,53 @@ struct WaveExitGuard<'a> {
 
 impl Drop for WaveExitGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.wave.mu.lock() {
-            if !self.completed {
-                guard.panicked = true;
-            }
-            guard.finished = guard.finished.saturating_add(1);
-            if guard.closed && guard.finished >= guard.entered {
-                self.wave.done_cv.notify_one();
-            }
+        if !self.completed {
+            self.wave.panicked.store(true, Ordering::Release);
+        }
+        let done = self
+            .wave
+            .finished
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        let state = self.wave.entered_and_closed.load(Ordering::SeqCst);
+        if (state & WAVE_CLOSED_BIT) != 0 && done >= (state & !WAVE_CLOSED_BIT) {
+            self.wave.caller.unpark();
         }
     }
 }
 
-struct PoolState {
-    epoch: u64,
-    active: Option<std::sync::Arc<PoolWave>>,
-    started: usize,
-    ping_active: bool,
-    acks: usize,
+#[repr(align(128))]
+struct HelperSlot {
+    target_epoch: AtomicU64,
+    thread: std::sync::OnceLock<std::thread::Thread>,
 }
 
-/// Lazily spawned persistent `'static` worker pool (`cores - 1` helper threads derived from
-/// `available_parallelism()`, zero picked constants, zero `unsafe`). Idle workers park in
-/// `Condvar::wait` (0% idle CPU).
+struct PoolShared {
+    active_wave: arc_swap::ArcSwapOption<PoolWave>,
+    slots: Vec<HelperSlot>,
+    ready_count: AtomicUsize,
+    ping_acks: AtomicUsize,
+    init_waiter: std::sync::OnceLock<std::thread::Thread>,
+}
+
+struct DispatchGuard<'a> {
+    pool: &'a MorselWorkerPool,
+}
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        self.pool.shared.active_wave.store(None);
+        self.pool.dispatch_busy.store(false, Ordering::Release);
+    }
+}
+
+/// Lazily spawned lock-free persistent `'static` worker pool (`cores - 1` helper threads derived
+/// from `available_parallelism()`, zero picked constants, zero `unsafe`, zero shared mutexes).
+/// Idle workers sleep in `std::thread::park()` (0% idle CPU) and wake via targeted `Thread::unpark`.
 pub(crate) struct MorselWorkerPool {
-    state: std::sync::Arc<(std::sync::Mutex<PoolState>, std::sync::Condvar)>,
+    shared: std::sync::Arc<PoolShared>,
+    dispatch_busy: AtomicBool,
+    epoch: AtomicU64,
     cores: NonZeroUsize,
     helpers: usize,
     wakeup_nanos: f64,
@@ -878,58 +909,66 @@ impl MorselWorkerPool {
     fn new() -> Option<Self> {
         let cores = std::thread::available_parallelism().ok()?;
         let helpers = cores.get().saturating_sub(1);
-        let state = std::sync::Arc::new((
-            std::sync::Mutex::new(PoolState {
-                epoch: 0,
-                active: None,
-                started: 0,
-                ping_active: false,
-                acks: 0,
-            }),
-            std::sync::Condvar::new(),
-        ));
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(helpers).ok()?;
+        for _ in 0..helpers {
+            slots.push(HelperSlot {
+                target_epoch: AtomicU64::new(0),
+                thread: std::sync::OnceLock::new(),
+            });
+        }
+        let shared = std::sync::Arc::new(PoolShared {
+            active_wave: arc_swap::ArcSwapOption::empty(),
+            slots,
+            ready_count: AtomicUsize::new(0),
+            ping_acks: AtomicUsize::new(0),
+            init_waiter: std::sync::OnceLock::new(),
+        });
+        let _ = shared.init_waiter.set(std::thread::current());
         let mut spawned = 0usize;
         for idx in 0..helpers {
-            let shared = std::sync::Arc::clone(&state);
+            let pool_shared = std::sync::Arc::clone(&shared);
             let builder = std::thread::Builder::new().name(format!("amphora-morsel-{idx}"));
             if builder
                 .spawn(move || {
-                    let (mu, cv) = &*shared;
-                    let mut seen_epoch = 0u64;
-                    if let Ok(mut guard) = mu.lock() {
-                        guard.started = guard.started.saturating_add(1);
-                        cv.notify_all();
-                    } else {
+                    let Some(slot) = pool_shared.slots.get(idx) else {
                         return;
+                    };
+                    let _ = slot.thread.set(std::thread::current());
+                    let _ = pool_shared.ready_count.fetch_add(1, Ordering::SeqCst);
+                    if let Some(waiter) = pool_shared.init_waiter.get() {
+                        waiter.unpark();
                     }
+                    let mut seen_epoch = 0u64;
                     loop {
-                        let wave = {
-                            let Ok(mut guard) = mu.lock() else {
-                                return;
-                            };
-                            while guard.epoch == seen_epoch {
-                                match cv.wait(guard) {
-                                    Ok(next) => guard = next,
-                                    Err(_) => return,
-                                }
+                        while slot.target_epoch.load(Ordering::Acquire) == seen_epoch {
+                            std::thread::park();
+                        }
+                        let next = slot.target_epoch.load(Ordering::Acquire);
+                        seen_epoch = next;
+                        if next == 1 {
+                            let _ = pool_shared.ping_acks.fetch_add(1, Ordering::SeqCst);
+                            if let Some(waiter) = pool_shared.init_waiter.get() {
+                                waiter.unpark();
                             }
-                            seen_epoch = guard.epoch;
-                            if guard.ping_active {
-                                guard.acks = guard.acks.saturating_add(1);
-                                cv.notify_all();
-                                continue;
-                            }
-                            guard.active.clone()
+                            continue;
+                        }
+                        let wave_guard = pool_shared.active_wave.load();
+                        let Some(wave_ref) = wave_guard.as_ref() else {
+                            continue;
                         };
-                        if let Some(wave) = wave {
-                            if wave.try_enter() {
-                                let mut exit = WaveExitGuard {
-                                    wave: &wave,
-                                    completed: false,
-                                };
-                                wave.task.run_worker();
-                                exit.completed = true;
-                            }
+                        if wave_ref.epoch != next {
+                            continue;
+                        }
+                        let wave = std::sync::Arc::clone(wave_ref);
+                        drop(wave_guard);
+                        if let Some(helper_slot) = wave.try_enter() {
+                            let mut exit = WaveExitGuard {
+                                wave: &wave,
+                                completed: false,
+                            };
+                            wave.task.run_worker(helper_slot);
+                            exit.completed = true;
                         }
                     }
                 })
@@ -939,41 +978,37 @@ impl MorselWorkerPool {
             }
             spawned = spawned.saturating_add(1);
         }
-        // Wait for every spawned helper to park, then measure one live wakeup round-trip per
-        // helper so `choose_degree` prices persistent pool wakeups from real hardware latency.
+        // Wait for every spawned helper to register its Thread handle, then measure one live
+        // unpark round-trip per helper so `choose_degree` prices wakeups from real hardware cost.
         let wakeup_nanos = if spawned > 0 {
-            let (mu, cv) = &*state;
-            if let Ok(mut guard) = mu.lock() {
-                while guard.started < spawned {
-                    match cv.wait(guard) {
-                        Ok(next) => guard = next,
-                        Err(_) => return None,
-                    }
-                }
-                let before = Instant::now();
-                guard.ping_active = true;
-                guard.epoch = guard.epoch.wrapping_add(1);
-                cv.notify_all();
-                while guard.acks < spawned {
-                    match cv.wait(guard) {
-                        Ok(next) => guard = next,
-                        Err(_) => return None,
-                    }
-                }
-                guard.ping_active = false;
-                (nanos(before.elapsed()) / spawned as f64).max(1.0)
-            } else {
-                1.0
+            while shared.ready_count.load(Ordering::SeqCst) < spawned {
+                std::thread::park();
             }
+            let before = Instant::now();
+            for slot in shared.slots.iter().take(spawned) {
+                slot.target_epoch.store(1, Ordering::Release);
+                if let Some(t) = slot.thread.get() {
+                    t.unpark();
+                }
+            }
+            while shared.ping_acks.load(Ordering::SeqCst) < spawned {
+                std::thread::park();
+            }
+            (nanos(before.elapsed()) / spawned as f64).max(1.0)
         } else {
             1.0
         };
         let dispatch_counter = AtomicUsize::new(0);
+        let samples = cores.get().max(1);
         let d0 = Instant::now();
-        dispatch_counter.fetch_add(1, Ordering::Relaxed);
-        let dispatch_nanos = nanos(d0.elapsed()).max(1.0);
+        for _ in 0..samples {
+            dispatch_counter.fetch_add(1, Ordering::Relaxed);
+        }
+        let dispatch_nanos = (nanos(d0.elapsed()) / samples as f64).max(1.0);
         Some(Self {
-            state,
+            shared,
+            dispatch_busy: AtomicBool::new(false),
+            epoch: AtomicU64::new(1),
             cores,
             helpers: spawned,
             wakeup_nanos,
@@ -988,8 +1023,8 @@ impl MorselWorkerPool {
     }
 
     /// Tries to dispatch `task` across up to `workers` threads (including the caller running
-    /// `caller_work`). Returns `Ok(None)` without running `caller_work` if another wave currently
-    /// owns the pool.
+    /// `caller_work`) using zero mutexes and targeted per-helper unparks. Returns `Ok(None)`
+    /// without running `caller_work` if another wave currently owns the pool.
     pub(crate) fn try_dispatch_wave<T: PoolTask, R>(
         &self,
         task: std::sync::Arc<T>,
@@ -1000,40 +1035,37 @@ impl MorselWorkerPool {
         if want_helpers == 0 {
             return Ok(Some((caller_work(), 1)));
         }
-        let task: std::sync::Arc<dyn PoolTask> = task;
-        let wave = std::sync::Arc::new(PoolWave::new(task, want_helpers));
-        let (mu, cv) = &*self.state;
-        let acquired = if let Ok(mut guard) = mu.lock() {
-            if guard.active.is_none() {
-                guard.active = Some(std::sync::Arc::clone(&wave));
-                guard.epoch = guard.epoch.wrapping_add(1);
-                if want_helpers >= self.helpers {
-                    cv.notify_all();
-                } else {
-                    for _ in 0..want_helpers {
-                        cv.notify_one();
-                    }
-                }
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if !acquired {
+        if self
+            .dispatch_busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Ok(None);
         }
-        let out = caller_work();
-        if let Ok(mut guard) = mu.lock() {
-            if guard
-                .active
-                .as_ref()
-                .is_some_and(|active| std::sync::Arc::ptr_eq(active, &wave))
-            {
-                guard.active = None;
+        let _guard = DispatchGuard { pool: self };
+        let mut next_epoch = self.epoch.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if next_epoch <= 1 {
+            next_epoch = 2;
+            self.epoch.store(2, Ordering::Relaxed);
+        }
+        let task: std::sync::Arc<dyn PoolTask> = task;
+        let wave = std::sync::Arc::new(PoolWave::new(
+            next_epoch,
+            task,
+            want_helpers,
+            std::thread::current(),
+        ));
+        self.shared
+            .active_wave
+            .store(Some(std::sync::Arc::clone(&wave)));
+        for slot in self.shared.slots.iter().take(want_helpers) {
+            slot.target_epoch.store(next_epoch, Ordering::Release);
+            if let Some(t) = slot.thread.get() {
+                t.unpark();
             }
         }
+        let out = caller_work();
+        self.shared.active_wave.store(None);
         let participated = wave.close_and_wait()?;
         Ok(Some((out, participated)))
     }
@@ -1066,6 +1098,11 @@ pub(crate) fn morsel_worker_pool() -> Option<&'static MorselWorkerPool> {
     POOL.get_or_init(MorselWorkerPool::new).as_ref()
 }
 
+#[repr(align(128))]
+struct HelperResultSlot<T> {
+    result: crate::sync::Mutex<Option<WorkerResult<T>>>,
+}
+
 struct OwnedMorselJob<P: Pipeline + Send + 'static>
 where
     P::Partial: 'static,
@@ -1079,7 +1116,7 @@ where
     workers: usize,
     next: AtomicUsize,
     stop: AtomicBool,
-    helper_results: crate::sync::Mutex<Vec<WorkerResult<P::Partial>>>,
+    helper_slots: Vec<HelperResultSlot<P::Partial>>,
 }
 
 impl<P: Pipeline + Send + 'static> OwnedMorselJob<P>
@@ -1087,15 +1124,12 @@ where
     P::Partial: 'static,
 {
     fn claim_and_run(&self, mut partial: P::Partial) -> WorkerResult<P::Partial> {
-        let mut claim_nanos = 0.0;
         let mut claims = 0u64;
         loop {
             if self.pipeline.done() {
                 break;
             }
-            let before = Instant::now();
             let index = self.next.fetch_add(1, Ordering::Relaxed);
-            claim_nanos += nanos(before.elapsed());
             claims = claims.saturating_add(1);
             if index >= self.morsels || self.stop.load(Ordering::Relaxed) {
                 break;
@@ -1119,7 +1153,7 @@ where
                 let now = Instant::now();
                 return WorkerResult {
                     partial: Err(error),
-                    claim_nanos,
+                    claim_nanos: 0.0,
                     claims,
                     began: now,
                     finished: now,
@@ -1129,7 +1163,7 @@ where
         let now = Instant::now();
         WorkerResult {
             partial: Ok(partial),
-            claim_nanos,
+            claim_nanos: 0.0,
             claims,
             began: now,
             finished: now,
@@ -1141,12 +1175,16 @@ impl<P: Pipeline + Send + 'static> PoolTask for OwnedMorselJob<P>
 where
     P::Partial: 'static,
 {
-    fn run_worker(&self) {
+    fn run_worker(&self, helper_slot: usize) {
         let began = Instant::now();
         let mut result = self.claim_and_run(self.pipeline.empty_for(self.workers, &self.budget));
         result.began = began;
         result.finished = Instant::now();
-        self.helper_results.lock().push(result);
+        if let Some(slot) = self.helper_slots.get(helper_slot) {
+            *slot.result.lock() = Some(result);
+        } else if let Ok(partial) = result.partial {
+            self.pipeline.refund(partial, &self.budget);
+        }
     }
 }
 
@@ -1181,11 +1219,13 @@ where
         return execute(&*pipeline, mode, costs, budget);
     };
     let mut pool_costs = pool.costs(Some(costs.cores()));
+    let mut using_stated = false;
     if let (Some(stated), Some(measured)) =
         (costs.worker_start.mean(), pool_costs.worker_start.mean())
     {
         if stated < measured {
             pool_costs = costs.clone();
+            using_stated = true;
         }
     }
     let Some(start_nanos) = pool_costs.worker_start.mean() else {
@@ -1201,15 +1241,32 @@ where
     let began = Instant::now();
     let mut done = 0usize;
     let mut size = 1usize;
+    let mut first_nanos = 0.0f64;
+    let mut rest_nanos = 0.0f64;
+    let mut rest_calls = 0usize;
+    let mut rest_units = 0usize;
     while done < total && !pipeline.done() {
         let end = done.saturating_add(size).min(total);
+        let units = end.saturating_sub(done);
+        let call_start = Instant::now();
         if let Err(err) = pipeline.run(done..end, &mut partial, budget) {
             pipeline.refund(partial, budget);
             return Err(err);
         }
+        let call_ns = nanos(call_start.elapsed());
+        if stats.morsels == 0 {
+            first_nanos = call_ns;
+        } else {
+            rest_nanos += call_ns;
+            rest_calls = rest_calls.saturating_add(1);
+            rest_units = rest_units.saturating_add(units);
+        }
         stats.morsels = stats.morsels.saturating_add(1);
         done = end;
-        if nanos(began.elapsed()) >= start_nanos {
+        // Run at least a second pilot call (`size = 2`) when total >= 3 so fixed per-morsel setup
+        // cost (e.g., B-tree root-to-leaf descent) can be separated from marginal per-unit work.
+        let need_setup_sample = !using_stated && stats.morsels == 1 && total >= 3;
+        if !need_setup_sample && nanos(began.elapsed()) >= start_nanos {
             break;
         }
         size = size.saturating_mul(2);
@@ -1219,8 +1276,25 @@ where
     if rest == 0 || pipeline.done() {
         return Ok((partial, stats));
     }
-    let row_nanos = nanos(began.elapsed()) / done.max(1) as f64;
-    let degree = choose_degree(mode, rest, row_nanos, &pool_costs);
+    let total_pilot_nanos = nanos(began.elapsed());
+    let mean_row_nanos = (total_pilot_nanos / done.max(1) as f64).max(1.0);
+    let (row_nanos, degree_costs) = if !using_stated && rest_calls > 0 && rest_units > rest_calls {
+        let denom = rest_units.saturating_sub(rest_calls) as f64;
+        let marginal = (rest_nanos - (rest_calls as f64) * first_nanos) / denom;
+        let (r, setup) = if marginal.is_finite() && marginal > 0.0 && marginal <= first_nanos {
+            (marginal, (first_nanos - marginal).max(0.0))
+        } else {
+            (mean_row_nanos, (first_nanos - mean_row_nanos).max(0.0))
+        };
+        let eff_dispatch = pool_costs.dispatch.mean().unwrap_or(1.0) + setup;
+        (
+            r,
+            MachineCosts::stated(pool_costs.cores(), start_nanos, eff_dispatch),
+        )
+    } else {
+        (mean_row_nanos, pool_costs)
+    };
+    let degree = choose_degree(mode, rest, row_nanos, &degree_costs);
     let (combined, run) = execute_owned_at_with_seed(
         pipeline,
         done,
@@ -1273,6 +1347,14 @@ where
         }
     };
     let morsels = rest.div_ceil(morsel_rows);
+    let want_helpers = workers.saturating_sub(1).min(pool.helpers);
+    let mut helper_slots = Vec::new();
+    helper_slots.try_reserve_exact(want_helpers)?;
+    for _ in 0..want_helpers {
+        helper_slots.push(HelperResultSlot {
+            result: crate::sync::Mutex::new(None),
+        });
+    }
     let job = std::sync::Arc::new(OwnedMorselJob {
         pipeline: std::sync::Arc::clone(&pipeline),
         budget: budget.clone(),
@@ -1283,7 +1365,7 @@ where
         workers,
         next: AtomicUsize::new(0),
         stop: AtomicBool::new(false),
-        helper_results: crate::sync::Mutex::new(Vec::new()),
+        helper_slots,
     });
     let dispatched_at = Instant::now();
     let wave_res = pool.run_wave_with_caller(std::sync::Arc::clone(&job), workers, || {
@@ -1300,26 +1382,27 @@ where
             if let Some(leftover) = seed {
                 pipeline.refund(leftover, budget);
             }
-            for result in std::mem::take(&mut *job.helper_results.lock()) {
-                if let Ok(partial) = result.partial {
-                    pipeline.refund(partial, budget);
+            for slot in &job.helper_slots {
+                if let Some(result) = slot.result.lock().take() {
+                    if let Ok(partial) = result.partial {
+                        pipeline.refund(partial, budget);
+                    }
                 }
             }
             return Err(err);
         }
     };
-    let helper_results = std::mem::take(&mut *job.helper_results.lock());
+    let mut helper_results = Vec::new();
+    helper_results.try_reserve_exact(job.helper_slots.len())?;
+    for slot in &job.helper_slots {
+        if let Some(result) = slot.result.lock().take() {
+            helper_results.push(result);
+        }
+    }
     if let Some(costs) = costs {
         for result in &helper_results {
             let wake = result.began.saturating_duration_since(dispatched_at);
             costs.worker_start.record(nanos(wake));
-        }
-        for result in std::iter::once(&mine).chain(helper_results.iter()) {
-            if result.claims > 0 {
-                costs
-                    .dispatch
-                    .record(result.claim_nanos / result.claims as f64);
-            }
         }
     }
     let mut partials = Vec::new();
@@ -4256,7 +4339,7 @@ impl ScanAggregate<'_> {
             }
         }
         impl PoolTask for ScatterJob {
-            fn run_worker(&self) {
+            fn run_worker(&self, _helper_slot: usize) {
                 let res = self.run_one();
                 self.helper_out.lock().push(res);
             }
@@ -4484,7 +4567,7 @@ impl ScanAggregate<'_> {
             }
         }
         impl PoolTask for CombineJob {
-            fn run_worker(&self) {
+            fn run_worker(&self, _helper_slot: usize) {
                 let res = self.run_one();
                 self.helper_out.lock().push(res);
             }

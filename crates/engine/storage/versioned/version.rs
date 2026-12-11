@@ -23291,7 +23291,7 @@ impl CountBatch {
 }
 
 impl crate::vdbe::morsel::PoolTask for CountBatch {
-    fn run_worker(&self) {
+    fn run_worker(&self, _helper_slot: usize) {
         self.drain_work();
     }
 }

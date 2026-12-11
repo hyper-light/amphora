@@ -2287,6 +2287,178 @@ impl TableBuild<'_> {
     }
 }
 
+/// Owned `'static` build-side row collector for [`TableJoinDirectAggregate`]: filters raw leaf
+/// records before decoding non-filter columns and skips `Partitioner`/`PartitionedTable` work.
+pub struct OwnedTableRows {
+    pub table: Arc<TableSource>,
+    pub filter: Vec<Predicate>,
+    pub key: Vec<usize>,
+    pub keep_unkeyed: bool,
+}
+
+#[derive(Default)]
+pub struct RowsRun {
+    runs: Vec<(usize, Vec<Vec<Value>>)>,
+    charged: usize,
+}
+
+impl Pipeline for OwnedTableRows {
+    type Partial = RowsRun;
+
+    fn rows(&self) -> usize {
+        self.table.leaves()
+    }
+
+    fn empty(&self) -> Self::Partial {
+        RowsRun::default()
+    }
+
+    fn run(
+        &self,
+        leaves: Range<usize>,
+        partial: &mut Self::Partial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        let mut filter_cols: Vec<usize> = Vec::new();
+        for pred in &self.filter {
+            let col = match pred {
+                Predicate::Compare { column, .. }
+                | Predicate::IsNull { column }
+                | Predicate::NotNull { column }
+                | Predicate::Parameter { column, .. } => *column,
+            };
+            if col < self.table.columns {
+                filter_cols.push(col);
+            }
+        }
+        filter_cols.sort_unstable();
+        filter_cols.dedup();
+
+        let first = leaves.start;
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        let mut local_charged = 0usize;
+        let mut filter_row: Vec<Value> = Vec::new();
+        if !filter_cols.is_empty() {
+            filter_row.try_reserve_exact(self.table.columns)?;
+            filter_row.resize(self.table.columns, Value::Null);
+        }
+        let mut header = RowHeader::new(self.table.columns);
+        let mut reg = crate::vdbe::Register::Value(Value::Null);
+
+        let res = self.table.scan_raw_while(leaves, |rowid, payload| {
+            header.forget();
+            if !filter_cols.is_empty() {
+                for &col in &filter_cols {
+                    let val = self.table.decode_col_from_header(
+                        &mut header,
+                        payload,
+                        rowid,
+                        col,
+                        &mut reg,
+                    )?;
+                    let slot = filter_row.get_mut(col).ok_or(MorselError::NoColumn {
+                        column: col,
+                        width: self.table.columns,
+                    })?;
+                    *slot = val;
+                }
+                for term in &self.filter {
+                    if !term.holds(&filter_row)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            let mut full_row = Vec::new();
+            full_row.try_reserve_exact(self.table.columns)?;
+            for col in 0..self.table.columns {
+                let val = if filter_cols.binary_search(&col).is_ok() {
+                    filter_row.get(col).cloned().unwrap_or(Value::Null)
+                } else {
+                    self.table
+                        .decode_col_from_header(&mut header, payload, rowid, col, &mut reg)?
+                };
+                full_row.push(val);
+            }
+            if !self.keep_unkeyed {
+                for &kcol in &self.key {
+                    let v = full_row.get(kcol).ok_or(MorselError::NoColumn {
+                        column: kcol,
+                        width: self.table.columns,
+                    })?;
+                    if matches!(v, Value::Null) {
+                        return Ok(true);
+                    }
+                }
+            }
+            let bytes = full_row.iter().fold(
+                std::mem::size_of::<Value>().saturating_mul(full_row.len()),
+                |sum, value| {
+                    sum.saturating_add(match value {
+                        Value::Text(text) => text.as_str().len(),
+                        Value::Blob(blob) => blob.len(),
+                        _ => 0,
+                    })
+                },
+            );
+            budget.charge(bytes)?;
+            local_charged = local_charged.saturating_add(bytes);
+            rows.try_reserve(1)?;
+            rows.push(full_row);
+            Ok(true)
+        });
+        if let Err(err) = res {
+            budget.release(local_charged);
+            return Err(err);
+        }
+        if let Err(err) = partial.runs.try_reserve(1) {
+            budget.release(local_charged);
+            return Err(err.into());
+        }
+        partial.charged = partial.charged.saturating_add(local_charged);
+        partial.runs.push((first, rows));
+        Ok(())
+    }
+
+    fn merge(
+        &self,
+        into: &mut Self::Partial,
+        from: Self::Partial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        if let Err(err) = into.runs.try_reserve(from.runs.len()) {
+            self.refund(from, budget);
+            return Err(err.into());
+        }
+        into.runs.extend(from.runs);
+        into.charged = into.charged.saturating_add(from.charged);
+        Ok(())
+    }
+
+    fn refund(&self, partial: Self::Partial, budget: &MemoryBudget) {
+        budget.release(partial.charged);
+    }
+}
+
+impl OwnedTableRows {
+    pub fn run_mode(
+        self,
+        mode: ParallelMode,
+        costs: &mut MachineCosts,
+        budget: &MemoryBudget,
+    ) -> Result<Vec<Vec<Value>>, MorselError> {
+        let pipe = Arc::new(self);
+        let (mut collected, _) = execute_owned(pipe, mode, costs, budget)?;
+        collected.runs.sort_unstable_by_key(|(first, _)| *first);
+        let total_rows: usize = collected.runs.iter().map(|(_, r)| r.len()).sum();
+        let mut out = Vec::new();
+        out.try_reserve_exact(total_rows)?;
+        for (_, mut run_rows) in collected.runs {
+            out.append(&mut run_rows);
+        }
+        Ok(out)
+    }
+}
+
 /// Owned `'static` [`TableBuild`] executed on the persistent morsel worker pool.
 pub struct OwnedTableBuild {
     pub table: Arc<TableSource>,
@@ -4375,12 +4547,43 @@ pub enum DirectAggSource {
         agg: Aggregate,
         probe_col: usize,
         probe_rowid: bool,
+        probe_is_real: bool,
     },
     /// Aggregate over build table column (`agg` uses slot 0 over the build row value).
     BuildCol {
         agg: Aggregate,
         build_col: usize,
     },
+}
+
+/// Compact unique-integer join index for [`TableJoinDirectAggregate`]: uses a flat L1-resident
+/// direct-mapped array when key span fits in L1 data cache (`MachineProfile::current().l1d_bytes`),
+/// falling back to `FxHashMap` for wide sparse keys (zero picked constants).
+pub enum DirectKeyIndex {
+    Dense {
+        min_key: i64,
+        /// `u32::MAX` denotes absent; otherwise `0..build_rows.len()`.
+        slots: Vec<u32>,
+    },
+    Hash(rustc_hash::FxHashMap<i64, u32>),
+}
+
+impl DirectKeyIndex {
+    #[inline]
+    pub fn get(&self, key: i64) -> Option<usize> {
+        match self {
+            DirectKeyIndex::Dense { min_key, slots } => {
+                let offset = usize::try_from(key.checked_sub(*min_key)?).ok()?;
+                let slot = *slots.get(offset)?;
+                if slot == u32::MAX {
+                    None
+                } else {
+                    usize::try_from(slot).ok()
+                }
+            }
+            DirectKeyIndex::Hash(map) => map.get(&key).and_then(|&s| usize::try_from(s).ok()),
+        }
+    }
 }
 
 /// Fast zero-allocation parallel inner hash-join + eager per-build-row aggregation for 2-table
@@ -4391,9 +4594,8 @@ pub struct TableJoinDirectAggregate {
     pub table: Arc<TableSource>,
     pub probe_filter: Vec<Predicate>,
     pub probe_key_col: usize,
-    pub probe_reals: Vec<usize>,
     pub build_rows: Vec<Vec<Value>>,
-    pub build_index: rustc_hash::FxHashMap<i64, u32>,
+    pub build_index: DirectKeyIndex,
     pub group_by_build_cols: Vec<usize>,
     pub agg_sources: Vec<DirectAggSource>,
     pub shape: OwnedScanAggregate,
@@ -4612,12 +4814,9 @@ impl Pipeline for TableJoinDirectAggregate {
             else {
                 return Ok(true);
             };
-            let Some(&build_idx_u32) = self.build_index.get(&join_key) else {
+            let Some(build_idx) = self.build_index.get(join_key) else {
                 return Ok(true);
             };
-            let build_idx = usize::try_from(build_idx_u32).map_err(|_| MorselError::Overflow {
-                what: "direct join build index",
-            })?;
             matched = matched.saturating_add(1);
             let pos = position(rowid)?;
             let slot = partial
@@ -4649,23 +4848,21 @@ impl Pipeline for TableJoinDirectAggregate {
                         agg,
                         probe_col,
                         probe_rowid,
+                        probe_is_real,
                     } => {
-                        let mut val = if probe_rowid {
+                        let val = if probe_rowid {
                             Value::from_i64(rowid)
                         } else {
-                            self.table.decode_col_from_header(
+                            decode_raw_probe_value(
+                                &self.table,
                                 &mut header,
                                 payload,
                                 rowid,
                                 probe_col,
+                                probe_is_real,
                                 &mut reg,
                             )?
                         };
-                        if !probe_rowid && self.probe_reals.contains(&probe_col) {
-                            if let Value::Numeric(crate::numeric::Numeric::Integer(i)) = val {
-                                val = Value::from_f64(i as f64);
-                            }
-                        }
                         acc.step(agg, std::slice::from_ref(&val), pos, budget)?;
                     }
                     DirectAggSource::BuildCol { agg, build_col } => {
@@ -4727,16 +4924,133 @@ impl Pipeline for TableJoinDirectAggregate {
     }
 }
 
+/// Fast zero-allocation decode for raw probe columns (direct integer/f64 decode from record bytes
+/// without constructing an intermediate `Register`, falling back to `decode_col_from_header` for
+/// text/blob/default columns).
+#[inline]
+fn decode_raw_probe_value(
+    table: &TableSource,
+    header: &mut RowHeader,
+    payload: &[u8],
+    rowid: i64,
+    col: usize,
+    is_real: bool,
+    reg: &mut crate::vdbe::Register,
+) -> Result<Value, MorselError> {
+    if table.rowid_alias == Some(col) {
+        return Ok(if is_real {
+            Value::from_f64(rowid as f64)
+        } else {
+            Value::from_i64(rowid)
+        });
+    }
+    match header.raw_column(payload, col).map_err(storage)? {
+        RawColumn::Null => Ok(Value::Null),
+        RawColumn::Numeric { serial_type, data } => match serial_type {
+            7 => {
+                let b: [u8; 8] = data
+                    .try_into()
+                    .map_err(|_| MorselError::Corrupt("truncated f64"))?;
+                Ok(Value::from_f64(f64::from_be_bytes(b)))
+            }
+            8 => Ok(if is_real {
+                Value::from_f64(0.0)
+            } else {
+                Value::from_i64(0)
+            }),
+            9 => Ok(if is_real {
+                Value::from_f64(1.0)
+            } else {
+                Value::from_i64(1)
+            }),
+            1..=6 => {
+                let i = match serial_type {
+                    1 => {
+                        i64::from(*data.first().ok_or(MorselError::Corrupt("truncated i8"))? as i8)
+                    }
+                    2 => {
+                        let b: [u8; 2] = data
+                            .try_into()
+                            .map_err(|_| MorselError::Corrupt("truncated i16"))?;
+                        i64::from(i16::from_be_bytes(b))
+                    }
+                    3 => {
+                        let [b0, b1, b2]: [u8; 3] = data
+                            .try_into()
+                            .map_err(|_| MorselError::Corrupt("truncated i24"))?;
+                        let sign = if (b0 & 0x80) != 0 { 0xff } else { 0x00 };
+                        i64::from(i32::from_be_bytes([sign, b0, b1, b2]))
+                    }
+                    4 => {
+                        let b: [u8; 4] = data
+                            .try_into()
+                            .map_err(|_| MorselError::Corrupt("truncated i32"))?;
+                        i64::from(i32::from_be_bytes(b))
+                    }
+                    5 => {
+                        let [b0, b1, b2, b3, b4, b5]: [u8; 6] = data
+                            .try_into()
+                            .map_err(|_| MorselError::Corrupt("truncated i48"))?;
+                        let sign = if (b0 & 0x80) != 0 { 0xff } else { 0x00 };
+                        i64::from_be_bytes([sign, sign, b0, b1, b2, b3, b4, b5])
+                    }
+                    _ => {
+                        let b: [u8; 8] = data
+                            .try_into()
+                            .map_err(|_| MorselError::Corrupt("truncated i64"))?;
+                        i64::from_be_bytes(b)
+                    }
+                };
+                Ok(if is_real {
+                    Value::from_f64(i as f64)
+                } else {
+                    Value::from_i64(i)
+                })
+            }
+            _ => {
+                let mut val = table.decode_col_from_header(header, payload, rowid, col, reg)?;
+                if is_real {
+                    if let Value::Numeric(crate::numeric::Numeric::Integer(i)) = val {
+                        val = Value::from_f64(i as f64);
+                    }
+                }
+                Ok(val)
+            }
+        },
+        _ => {
+            let mut val = table.decode_col_from_header(header, payload, rowid, col, reg)?;
+            if is_real {
+                if let Value::Numeric(crate::numeric::Numeric::Integer(i)) = val {
+                    val = Value::from_f64(i as f64);
+                }
+            }
+            Ok(val)
+        }
+    }
+}
+
 /// Builds a compact unique-integer join index `key -> build_row_idx` for [`TableJoinDirectAggregate`].
+/// Uses a flat L1-resident direct array when key span fits in L1 data cache, else `FxHashMap`.
 /// Returns `None` if any build key is non-integer, NULL, or duplicated (caller falls back to
 /// general [`TableJoinAggregate`]).
-pub fn try_build_unique_i64_index(
+pub fn try_build_direct_key_index(
     build_rows: &[Vec<Value>],
     build_key_col: usize,
-) -> Result<Option<rustc_hash::FxHashMap<i64, u32>>, MorselError> {
-    let mut map: rustc_hash::FxHashMap<i64, u32> = rustc_hash::FxHashMap::default();
-    map.try_reserve(build_rows.len())?;
-    for (idx, row) in build_rows.iter().enumerate() {
+) -> Result<Option<DirectKeyIndex>, MorselError> {
+    if build_rows.is_empty() {
+        return Ok(Some(DirectKeyIndex::Dense {
+            min_key: 0,
+            slots: Vec::new(),
+        }));
+    }
+    if build_rows.len() >= usize::try_from(u32::MAX).unwrap_or(usize::MAX) {
+        return Ok(None);
+    }
+    let mut keys: Vec<i64> = Vec::new();
+    keys.try_reserve_exact(build_rows.len())?;
+    let mut min_key = i64::MAX;
+    let mut max_key = i64::MIN;
+    for row in build_rows {
         let val = row.get(build_key_col).ok_or(MorselError::NoColumn {
             column: build_key_col,
             width: row.len(),
@@ -4744,6 +5058,49 @@ pub fn try_build_unique_i64_index(
         let KeyPart::Int(k) = key_part(val) else {
             return Ok(None);
         };
+        if k < min_key {
+            min_key = k;
+        }
+        if k > max_key {
+            max_key = k;
+        }
+        keys.push(k);
+    }
+    let l1_slots = crate::storage::machine_profile::MachineProfile::current()
+        .ok()
+        .and_then(|p| p.l1d_bytes)
+        .map_or(0, std::num::NonZeroUsize::get)
+        .checked_div(std::mem::size_of::<u32>())
+        .unwrap_or(0);
+    if let Some(span_u64) = max_key.abs_diff(min_key).checked_add(1) {
+        if let Ok(span) = usize::try_from(span_u64) {
+            if span <= l1_slots {
+                let mut slots = Vec::new();
+                slots.try_reserve_exact(span)?;
+                slots.resize(span, u32::MAX);
+                for (idx, k) in keys.iter().enumerate() {
+                    let off = usize::try_from(k.abs_diff(min_key)).map_err(|_| {
+                        MorselError::Overflow {
+                            what: "direct join key offset",
+                        }
+                    })?;
+                    let slot = slots.get_mut(off).ok_or(MorselError::Overflow {
+                        what: "direct join dense slot",
+                    })?;
+                    if *slot != u32::MAX {
+                        return Ok(None);
+                    }
+                    *slot = u32::try_from(idx).map_err(|_| MorselError::Overflow {
+                        what: "direct join build row index",
+                    })?;
+                }
+                return Ok(Some(DirectKeyIndex::Dense { min_key, slots }));
+            }
+        }
+    }
+    let mut map: rustc_hash::FxHashMap<i64, u32> = rustc_hash::FxHashMap::default();
+    map.try_reserve(keys.len())?;
+    for (idx, k) in keys.into_iter().enumerate() {
         let idx_u32 = u32::try_from(idx).map_err(|_| MorselError::Overflow {
             what: "direct join build row index",
         })?;
@@ -4751,7 +5108,7 @@ pub fn try_build_unique_i64_index(
             return Ok(None);
         }
     }
-    Ok(Some(map))
+    Ok(Some(DirectKeyIndex::Hash(map)))
 }
 
 #[cfg(test)]

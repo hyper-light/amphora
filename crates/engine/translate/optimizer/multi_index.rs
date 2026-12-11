@@ -1024,6 +1024,10 @@ pub fn consider_sorted_fetch(
     else {
         return Ok(None);
     };
+    // Skip-scans omit the leading index column and require `estimate_skip_scan_cost` (multi-seek
+    // pricing) rather than single-seek `estimate_cost_for_scan_or_seek`, and wrapping them in a
+    // `MultiIndexScan` also forces full write-set materialization on DML.
+    let is_skip_scan = !constraint_refs.iter().any(|cref| cref.index_col_pos == 0);
     // Secondary B-tree entries are tie-broken by trailing `rowid`, so constraining every indexed
     // column by equality already delivers matching rowids in monotonic order.
     let all_index_cols_equal = !index.columns.is_empty()
@@ -1033,6 +1037,7 @@ pub fn consider_sorted_fetch(
                 .any(|cref| cref.index_col_pos == col_pos && cref.eq.is_some())
         });
     if constraint_refs.is_empty()
+        || is_skip_scan
         || index.index_method.is_some()
         || rhs_table.index_is_covering(index)
         || all_index_cols_equal
