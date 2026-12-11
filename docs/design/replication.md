@@ -4520,11 +4520,10 @@ landed, for the reason under "Not landed". Followers answering reads from leases
 
 ### Not landed: Amphora's groups turning leases on
 
-With leases on, 291 of the 301 `database::replicated` and `replication::` tests pass. Of the 10 that fail, five
-reopen a member and campaign at once in the test harness (`Driven::elect`), which the restart window now refuses
-(`Error::Granted`) as it must, so the harness has to wait the window out; one
-(`w3d3a_idle_heartbeats_never_collapse_carried_window_below_entry_size`) is not yet diagnosed (a heartbeat now carries
-eight bytes more). The other four (`w12b1_writes_behind_a_barrier_in_flight_join_its_writes_batch`,
+With leases on, 297 of the 301 `database::replicated` and `replication::` tests pass. A member that opens with a
+term now refuses a campaign inside its restart window (`Error::Granted`), as it must, so the test harness's
+`Driven::elect` starts every reopened member's window and waits it out once before it campaigns (on that branch).
+The four that fail (`w12b1_writes_behind_a_barrier_in_flight_join_its_writes_batch`,
 `c4_a_write_that_came_after_its_batchs_barrier_was_asked_waits_for_its_own`,
 `c4_pipelined_a_next_batch_at_its_barrier_wakes_its_owner_at_its_deadline`,
 `an_owners_session_lasts_its_roles_raft_timing`) show a real interaction: a leader whose lease holds answers its own
