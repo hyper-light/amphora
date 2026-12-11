@@ -1257,6 +1257,7 @@ fn w14_p3_raw_json_in_semi_anti_three_join_and_date_bucket_parity() {
 /// - `join_three` (batched sorted PK-lookup star join with `RealSums::Serial` `AVG`)
 /// - `window_row_number` (resident typed numeric sort fast path)
 /// - `date_bucket` (zone-map O(1) granule shortcut + cached month boundaries, pre-1970 & leap-day)
+///
 /// Tested on empty tables, NULLs, boundary ranges, duplicate keys, and live MVCC overlays.
 #[test]
 fn w14_p4_all_eight_olap_fast_paths_exact_parity_edge_cases_and_mvcc() {

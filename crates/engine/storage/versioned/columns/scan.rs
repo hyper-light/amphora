@@ -4453,6 +4453,9 @@ fn fold_selected_granule(
     }
 }
 
+/// Output rows, scan counters, and parallel run statistics from [`Plan::run_on_cores`].
+type CoreRunOutput = (Vec<Vec<Cell>>, Counts, RunStats);
+
 /// A statement over a scan's granules, run granule range by granule range into partial states
 /// that merge: the morsel executor's pipeline shape, with granules as its unit.
 pub struct Plan<'a> {
@@ -4560,7 +4563,7 @@ impl Plan<'_> {
         mode: ParallelMode,
         sums: crate::RealSums,
         budget: &MemoryBudget,
-    ) -> std::result::Result<Option<(Vec<Vec<Cell>>, Counts, RunStats)>, MorselError> {
+    ) -> std::result::Result<Option<CoreRunOutput>, MorselError> {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let [group_col] = self.query.group.as_slice() else {
@@ -5669,13 +5672,16 @@ impl Plan<'_> {
             MaxReal(Vec<Option<f64>>),
         }
 
+        type KeyPartRows = Vec<Vec<Cell>>;
+        type KeyPartSlot = crate::sync::Mutex<Option<Result<KeyPartRows>>>;
+
         struct KeyPartTask {
             granules: Vec<Placed>,
             group_col: usize,
             aggs: Vec<Agg>,
             agg_is_real: Vec<bool>,
             ranges: Vec<(i64, usize)>,
-            out: Vec<crate::sync::Mutex<Option<Result<Vec<Vec<Cell>>>>>>,
+            out: Vec<KeyPartSlot>,
         }
 
         impl KeyPartTask {

@@ -3464,6 +3464,9 @@ pub(crate) fn aggregate_raw_rows_resident(
                     let esc_copy = *escape;
                     let inner_owned: Arc<[u8]> = Arc::from(inner);
 
+                    type LikeGranuleHits = std::result::Result<Vec<usize>, bool>;
+                    type LikeHitSlot = crate::sync::Mutex<Option<LikeGranuleHits>>;
+
                     struct LikeWaveTask {
                         granules: Vec<Placed>,
                         key_range: KeyRange,
@@ -3474,8 +3477,7 @@ pub(crate) fn aggregate_raw_rows_resident(
                         pattern: String,
                         escape: Option<char>,
                         next: std::sync::atomic::AtomicUsize,
-                        hits:
-                            Vec<crate::sync::Mutex<Option<std::result::Result<Vec<usize>, bool>>>>,
+                        hits: Vec<LikeHitSlot>,
                     }
 
                     impl LikeWaveTask {
@@ -5082,6 +5084,9 @@ pub(crate) fn join_direct_aggregate_resident(
 
     // Parallel Phase 1: probe `probe_key_col` across granules on `morsel_worker_pool()`, recording
     // compact `(row_idx, build_idx)` matches per granule in exact granule order.
+    type DirectProbeMatches = std::result::Result<Vec<(u32, u32)>, ()>;
+    type DirectProbeSlot = crate::sync::Mutex<Option<DirectProbeMatches>>;
+
     struct DirectProbeTask {
         granules: Vec<Placed>,
         key_range: KeyRange,
@@ -5090,7 +5095,7 @@ pub(crate) fn join_direct_aggregate_resident(
         probe_rowid_alias: Option<usize>,
         build_index: crate::vdbe::morsel_scan::DirectKeyIndex,
         next: std::sync::atomic::AtomicUsize,
-        hits: Vec<crate::sync::Mutex<Option<std::result::Result<Vec<(u32, u32)>, ()>>>>,
+        hits: Vec<DirectProbeSlot>,
     }
     impl DirectProbeTask {
         fn work(&self) {
@@ -5288,7 +5293,7 @@ pub(crate) fn join_direct_aggregate_resident(
                         if let DirectJoinAcc::Count(c) = acc {
                             *c = c.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
                         } else {
-                            let _ = acc.step_i64(1, pos, agg, &budget)?;
+                            acc.step_i64(1, pos, agg, &budget)?;
                         }
                     }
                     DirectAggSource::ProbeCol {
@@ -5355,7 +5360,7 @@ pub(crate) fn join_direct_aggregate_resident(
     }
 
     let mut out = Vec::new();
-    for (gkey, accs_opt) in group_keys.into_iter().zip(group_accs.into_iter()) {
+    for (gkey, accs_opt) in group_keys.into_iter().zip(group_accs) {
         let Some(accs) = accs_opt else {
             continue;
         };
@@ -6054,7 +6059,7 @@ pub(crate) fn pk_star_join_aggregate_resident(
     }
 
     let mut out = Vec::with_capacity(group_keys.len());
-    for (gkey, accs) in group_keys.into_iter().zip(group_accs.into_iter()) {
+    for (gkey, accs) in group_keys.into_iter().zip(group_accs) {
         let mut row = Vec::with_capacity(gkey.len().saturating_add(accs.len()));
         row.extend(gkey);
         for a in accs {
