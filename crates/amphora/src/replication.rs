@@ -659,6 +659,31 @@ impl PublishedReadPoint {
     }
 }
 
+/// A leader's read lease as its owner last published it, before any message naming its commit
+/// left (replication.md, "Decision (W16A-2): leases a follower grants"): the end of the lease on the
+/// suspend-counting clock (`hyper_rt::machine::clock::shard_clock_ns`), zero for none, and the
+/// commit it covers. The owner alone writes it; callers read it lock-free.
+#[derive(Debug, Default)]
+pub(crate) struct PublishedLease {
+    until_ns: AtomicU64,
+    commit: AtomicU64,
+}
+
+impl PublishedLease {
+    /// Publishes the commit first, so a reader that sees this lease sees a commit at least as new.
+    pub(crate) fn publish(&self, until_ns: u64, commit: u64) {
+        self.commit.store(commit, Ordering::Release);
+        self.until_ns.store(until_ns, Ordering::Release);
+    }
+
+    /// Whether the lease answers a read at `now_ns` from a point applied through `applied`: it
+    /// holds then, and the point has applied the commit it covers.
+    pub(crate) fn serves(&self, now_ns: u64, applied: u64) -> bool {
+        let until_ns = self.until_ns.load(Ordering::Acquire);
+        now_ns < until_ns && applied >= self.commit.load(Ordering::Acquire)
+    }
+}
+
 /// Bounded coalesced `(ts, Point)` ring mapping deferred `Versioned` commit timestamps to Raft
 /// applied points so `StateMachine::durable()` advances cleanly as `Versioned`'s flusher settles.
 /// Capacity is derived from one storage page (`PAGE_BYTES / size_of::<(u64, Point)>()`).

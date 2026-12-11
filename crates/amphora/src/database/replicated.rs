@@ -771,6 +771,9 @@ struct Control {
     bell: Arc<Bell>,
     /// Lock-free published [`AppliedReadPoint`] updated atomically on every apply and install.
     published: Arc<crate::replication::PublishedReadPoint>,
+    /// This member's read lease while it leads, published before any message naming its commit
+    /// leaves; a read checks it on the caller's thread ([`ReplicaHandle::leased_point`]).
+    lease: crate::replication::PublishedLease,
     /// Shared engine [`amphora_engine::Database`] handle for replicated PG 19 wire sessions.
     engine_db: Arc<amphora_engine::Database>,
     /// Lock-free monotonic catalog/leader invalidation epoch observed by PG sessions.
@@ -3462,6 +3465,9 @@ impl ReplicaHandle {
         &self,
         until: Instant,
     ) -> Result<crate::replication::AppliedReadPoint, Refusal> {
+        if let Some(point) = self.leased_point() {
+            return Ok(point);
+        }
         if Instant::now() >= until {
             return Err(Refusal::Timeout);
         }
@@ -3479,6 +3485,25 @@ impl ReplicaHandle {
                 mpsc::RecvTimeoutError::Timeout => Refusal::Timeout,
                 mpsc::RecvTimeoutError::Disconnected => fenced("replica owner ended"),
             })?
+    }
+
+    /// The read point this member's lease answers at once, on the caller's thread with no round
+    /// trip and no hop to the owner: the published applied point, when the lease the owner
+    /// published holds now and that point has applied the commit it covers. None otherwise, and
+    /// the read takes `read_index`'s round trip.
+    fn leased_point(&self) -> Option<crate::replication::AppliedReadPoint> {
+        let shared = &self.shared;
+        if shared.fenced.load(Ordering::Acquire) || !shared.local.is_live() {
+            return None;
+        }
+        let (point, _) = shared.published.load();
+        shared
+            .lease
+            .serves(
+                hyper_rt::machine::clock::shard_clock_ns(),
+                point.applied_index,
+            )
+            .then_some(point)
     }
 
     /// Shared engine [`amphora_engine::Database`] handle for opening PG wire connections directly
@@ -3505,10 +3530,14 @@ impl ReplicaHandle {
         &self,
         until: Instant,
     ) -> Result<ReplicaWaiter<crate::replication::AppliedReadPoint>, Refusal> {
+        let (sender, waiter) = AsyncSender::pair();
+        if let Some(point) = self.leased_point() {
+            sender.complete(Ok(point));
+            return Ok(waiter);
+        }
         if Instant::now() >= until {
             return Err(Refusal::Timeout);
         }
-        let (sender, waiter) = AsyncSender::pair();
         self.enqueue_nonblocking(
             Input::ReadIndex {
                 until,
@@ -4368,6 +4397,7 @@ fn open_on<F: BlockFile + 'static>(
         local,
         bell: Arc::clone(&bell),
         published: published_read_point,
+        lease: crate::replication::PublishedLease::default(),
         engine_db,
         catalog_epoch,
         closed: Mutex::new(Closed {
@@ -4663,7 +4693,7 @@ fn settings(
         super::drain::Window::Picked => (4, 64 << 20),
         super::drain::Window::Carried => (usize::MAX, held),
     };
-    let core = hyper_raft::Config {
+    let mut core = hyper_raft::Config {
         fates,
         apply_unpersisted,
         // A follower answers a heartbeat with what its disk holds without waiting for its write,
@@ -4688,6 +4718,13 @@ fn settings(
     // The owner's quiet period is its learned election timeout (lane constants-21; was focal
     // F17's picked 50 ms): at open the start pace's, then the pace's as it is learned (`repace`).
     let quiet = quiet_period(core.election_tick, TICK);
+    // Leases a follower grants (replication.md, "Decision (W16A-2): leases a follower grants"):
+    // asked and granted for at most the election timeout at the start pace, `election_tick`
+    // periods of `TICK`.
+    core.lease_read = Some(hyper_raft::LeaseReadConfig {
+        lease_duration_ns: u64::try_from(quiet.as_nanos())
+            .map_err(|_| fenced("the lease's duration overflowed its nanoseconds"))?,
+    });
     Ok(hyper_durable::Settings {
         core,
         // CP-T2.2: preserve flush-proved group durability during API reconciliation.
@@ -5197,6 +5234,14 @@ impl<F: BlockFile + 'static> Actor<F> {
     }
     /// One step at its clock's reading: the input first, then a tick if one is due, the core's
     /// work, deadlines, and what waits.
+    /// The core with its lease clock read now, just before it steps, ticks or judges a read: a
+    /// grant starts no earlier than the heartbeat it answers arrived, and a lease is judged at the
+    /// moment a read is asked (replication.md, "Decision (W16A-2): leases a follower grants").
+    fn clocked(&mut self) -> &mut Durable<F> {
+        self.replica
+            .set_lease_clock(hyper_rt::machine::clock::shard_clock_ns());
+        &mut self.replica
+    }
     fn run_step(
         &mut self,
         input: Option<Envelope>,
@@ -5287,7 +5332,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 .ok_or_else(|| fenced("the quorum patience overflowed its gauge"))?;
             self.control.meter.patience(shown);
             if !paused {
-                self.replica.tick().map_err(raft_error)?;
+                self.clocked().tick().map_err(raft_error)?;
             }
             #[cfg(test)]
             if let Some(stalls) = &self.stalls {
@@ -7269,7 +7314,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                         answer(response, Err(refusal.clone()));
                         return Err(refusal);
                     }
-                    match self.replica.read(context.clone()) {
+                    match self.clocked().read(context.clone()) {
                         Ok(()) => {
                             // The submits waiting now came before this barrier: they may join
                             // this write's batch, and no later one (`Actor::drain`).
@@ -7318,7 +7363,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                             return Err(refusal);
                         }
                     };
-                    match self.replica.read(context.clone()) {
+                    match self.clocked().read(context.clone()) {
                         Ok(()) => {
                             self.changing = Some(Changing {
                                 context,
@@ -7434,7 +7479,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                         }
                         return Err(refusal);
                     }
-                    match self.replica.read(context.clone()) {
+                    match self.clocked().read(context.clone()) {
                         Ok(()) => {
                             self.read_index_waiters.insert(context, waiters);
                             self.driving = true;
@@ -8117,14 +8162,14 @@ impl<F: BlockFile + 'static> Actor<F> {
             };
             self.slot_ended(read.ended);
             let stepped = match read.step {
-                Some((message, _reservation)) => self.replica.step(message).map_err(raft_error),
+                Some((message, _reservation)) => self.clocked().step(message).map_err(raft_error),
                 None => Ok(()),
             };
             self.start_slot()?;
             self.step_ready()?;
             return stepped;
         }
-        self.replica.step(message).map_err(raft_error)
+        self.clocked().step(message).map_err(raft_error)
     }
     /// Processes a leader's forwarded `MsgPropose` (either through the write slot or directly when
     /// `slot_off`), strictly after `pitr_ready()` has completed in the current term.
@@ -8162,7 +8207,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             term: log.term(last).map_err(unavailable)?,
         };
         self.rebase_forward(&mut message, before)?;
-        self.replica.step(message).map_err(raft_error)
+        self.clocked().step(message).map_err(raft_error)
     }
     /// Ensures any causal/clock jump carried by a forwarded `MsgPropose` is sealed by a preceding
     /// pre-jump `PitrClose` before the forwarded entries append. Returns `Ok(false)` if the
@@ -8233,7 +8278,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             before = Point { index, term };
         }
         let entries = u64::try_from(message.entries.len()).ok();
-        self.replica.step(message).map_err(raft_error)?;
+        self.clocked().step(message).map_err(raft_error)?;
         let appended = self
             .replica
             .core()
@@ -8472,7 +8517,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             } else if proposal {
                 self.step_forward(from, message)
             } else {
-                self.replica.step(message).map_err(raft_error)
+                self.clocked().step(message).map_err(raft_error)
             };
             match stepped {
                 Err(fenced @ Refusal::Fenced(_)) => return Err(fenced),
@@ -8966,6 +9011,11 @@ impl<F: BlockFile + 'static> Actor<F> {
         Ok(())
     }
     fn release(&mut self, output: Output<crate::replication::Applied>) -> Result<(), Refusal> {
+        // The lease and the commit it covers, before any message naming that commit leaves.
+        let raft = &self.replica.core().raft;
+        self.control
+            .lease
+            .publish(raft.lease_until_ns(), raft.log().committed());
         // Publish durable follower and leader state before releasing any result or read.
         if self.replica.applied().index != self.published {
             self.refresh()?;
@@ -9058,7 +9108,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                     Phase::Bootstrap(operation) => match applied.result {
                         Ok(()) => {
                             pending.phase = Phase::Barrier(operation);
-                            match self.replica.read(pending.context.clone()) {
+                            match self.clocked().read(pending.context.clone()) {
                                 Ok(()) => {
                                     self.pending = Some(pending);
                                     continue;
@@ -9882,7 +9932,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                         })),
                         ..Message::default()
                     };
-                    if let Err(err) = self.replica.step(msg) {
+                    if let Err(err) = self.clocked().step(msg) {
                         let refusal = raft_error(err);
                         if matches!(refusal, Refusal::Fenced(_)) {
                             return Err(refusal);
@@ -11163,7 +11213,7 @@ impl<F: BlockFile + 'static> Actor<F> {
     /// once, so it leaves now, not at the next wake (CP-T1.8, lane V16).
     fn send_slot_close(&mut self) -> Result<bool, Refusal> {
         let context = self.read_context()?;
-        if let Err(error) = self.replica.read(context) {
+        if let Err(error) = self.clocked().read(context) {
             let refusal = raft_error(error);
             if matches!(refusal, Refusal::Fenced(_)) {
                 return Err(refusal);
@@ -11214,7 +11264,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             return Ok(());
         }
         let context = self.context()?;
-        self.replica.read(context.clone()).map_err(raft_error)?;
+        self.clocked().read(context.clone()).map_err(raft_error)?;
         // One internal attempt has a finite lease, its role's (`own_session_lease`); committed
         // chunk progress survives its expiry. User requests retain their own deadlines in the
         // bounded waiting queue throughout.
@@ -11387,7 +11437,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         self.floor_requesting = false;
         self.tail = None;
         let context = self.context()?;
-        self.replica.read(context.clone()).map_err(raft_error)?;
+        self.clocked().read(context.clone()).map_err(raft_error)?;
         let until = self
             .at
             .checked_add(self.own_session_lease()?)
@@ -12171,7 +12221,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             return Ok(false);
         }
         let context = self.write_context(until)?;
-        match self.replica.read(context.clone()).map_err(raft_error) {
+        match self.clocked().read(context.clone()).map_err(raft_error) {
             Ok(()) => {}
             Err(error @ Refusal::Fenced(_)) => return Err(error),
             // The barrier already passed stands for the write and those that came before it.
@@ -30249,6 +30299,63 @@ mod tests {
         );
         owner_thread.join().unwrap();
         assert!(matches!(handle.flapping(), Err(Refusal::Fenced(_))));
+    }
+
+    /// CP-T1.8 (C2): a leader whose lease holds (a group of one: its own grant never ends) answers
+    /// a linearizable read on the caller's thread, with no owner step and no round trip: asked with
+    /// its deadline already past, which the owner's `ReadIndex` path refuses, it answers at a point
+    /// holding the last write. A follower holds no lease, and the same read takes the owner's path.
+    #[test]
+    fn c2_a_leased_leader_reads_on_the_callers_thread_and_a_follower_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let single = vec![driven.open(&dir.path().join("one"), 1, vec![1], None)];
+        let mut pump = Pump::new(&single);
+        let leader = driven.elect(&mut pump, &single, 0, 1);
+        driven
+            .call(&mut pump, &single[leader], |db| {
+                db.exec("CREATE TABLE items(v INTEGER PRIMARY KEY)")?;
+                db.exec("INSERT INTO items VALUES (7)")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+        let committed = driven.owner(leader).replica.core().raft.log().committed();
+        let point = single[leader]
+            .read_index(Instant::now())
+            .expect("a leased read takes no owner step");
+        assert!(point.applied_index >= committed);
+        let seen: i64 = single[leader]
+            .read_local_at(Some(point), driven.until(), |db| {
+                let mut v = 0;
+                db.query("SELECT max(v) FROM items", [], |r| {
+                    v = r.get(0)?;
+                    Ok(false)
+                })?;
+                Ok(v)
+            })
+            .unwrap();
+        assert_eq!(seen, 7);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let clients: Vec<Client> = (1..=3)
+            .map(|n| driven.open(dir.path(), n, vec![1, 2, 3], None))
+            .collect();
+        let mut pump = Pump::new(&clients);
+        let leader = driven.elect(&mut pump, &clients, 0, 1);
+        let follower = (leader + 1) % 3;
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("CREATE TABLE items(v INTEGER PRIMARY KEY)")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+        assert!(matches!(
+            clients[follower].read_index(Instant::now()),
+            Err(Refusal::Timeout)
+        ));
     }
 
     /// S2a / §1.4 / §2 #6: wait-free caller-thread `ReadIndex` / `read_local` / `wait_closed`:
