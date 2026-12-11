@@ -67,7 +67,8 @@ use crate::pe_iat::{
     HookTarget, ImportDllKind, parse_pe64_image_size, resolve_pe64_export_ordinal,
     scan_pe64_imports,
 };
-use crate::stream::{ParkGuard, ShmCore, ShmRxState, ShmTxState, verify_shm_header};
+use crate::stream::{ParkDir, ParkGuard, ShmCore, ShmRxState, ShmTxState, verify_shm_header};
+use crate::wait_mux::ExtPollerGuard;
 
 /// Number of cache-line-aligned shards in the Windows `SOCKET` directory (`64` power-of-two).
 const SOCKET_SHARDS: usize = 64;
@@ -874,16 +875,130 @@ fn poll_all_shm_win(
             sleep: wait_sleep,
         };
 
-        let mut guards: Vec<ParkGuard<'_>> = Vec::with_capacity(watches.len().saturating_mul(2));
-        for w in watches.iter() {
+        // Single-SHM fast path: share the Leader-Follower `WaitMux` coordinator directly with
+        // concurrent `send_blocking` / `recv_blocking` threads (zero extra handles, zero stolen bells).
+        if watches.len() == 1
+            && let Some(w) = watches.first()
+        {
+            let mut guards: Vec<ParkGuard<'_>> = Vec::with_capacity(2);
             if w.want_in {
                 guards.push(ParkGuard::arm(
+                    ParkDir::Rx,
                     w.conn.core.mapping.atomic_u32(w.conn.core.rx.cons_parked),
                     &w.conn.core.wake,
                 ));
             }
             if w.want_out {
                 guards.push(ParkGuard::arm(
+                    ParkDir::Tx,
+                    w.conn.core.mapping.atomic_u32(w.conn.core.tx.prod_parked),
+                    &w.conn.core.wake,
+                ));
+            }
+            let start_epoch = if let Some(first) = guards.first() {
+                first.start_epoch()
+            } else {
+                let g = ParkGuard::arm(ParkDir::Rx, None, &w.conn.core.wake);
+                let ep = g.start_epoch();
+                guards.push(g);
+                ep
+            };
+
+            let rev_now = win_watch_revents(w);
+            if rev_now != 0 {
+                drop(guards);
+                if let Some(slot) = out_revents.get_mut(w.idx) {
+                    *slot = rev_now;
+                }
+                return 1;
+            }
+
+            let measure_sleep = w.conn.core.cached_sleep_due.load(Ordering::Relaxed);
+            let cpu_before = if measure_sleep {
+                thread_cpu_now()
+            } else {
+                None
+            };
+            let wait_res = w
+                .conn
+                .core
+                .wake
+                .wait_blocking_since(remaining_timeout(deadline), start_epoch);
+            let measured_sleep = match (
+                cpu_before,
+                if measure_sleep {
+                    thread_cpu_now()
+                } else {
+                    None
+                },
+            ) {
+                (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+                _ => None,
+            };
+            drop(guards);
+
+            let woken = match wait_res {
+                Ok(woken) => woken,
+                Err(ShmError::PeerDisconnected) => {
+                    w.conn.core.ctrl_eof.store(true, Ordering::Release);
+                    true
+                }
+                Err(err) => {
+                    set_wsa_err(map_shm_wsa_err(&err));
+                    return SOCKET_ERROR;
+                }
+            };
+
+            if let Some(cost) = measured_sleep {
+                let mut costs = w.conn.lock_costs();
+                if woken || costs.sleep.mean_ns().is_none() {
+                    costs.sleep.record(cost);
+                }
+                if woken {
+                    costs.woke(wait_meta, w.conn.core.peer_rang());
+                }
+                w.conn.core.sync_cost_cache(&mut costs);
+            } else if woken {
+                let mut costs = w.conn.lock_costs();
+                costs.woke(wait_meta, w.conn.core.peer_rang());
+                w.conn.core.sync_cost_cache(&mut costs);
+            }
+
+            let rev_after = win_watch_revents(w);
+            if rev_after != 0 {
+                if let Some(slot) = out_revents.get_mut(w.idx) {
+                    *slot = rev_after;
+                }
+                return 1;
+            }
+            if !woken || deadline.is_some_and(|end| Instant::now() >= end) {
+                return 0;
+            }
+            continue;
+        }
+
+        let mut ext_guards: Vec<ExtPollerGuard<'_, os_win::WinExtWaker>> =
+            Vec::with_capacity(watches.len());
+        for w in watches.iter() {
+            if let Some(g) = w.conn.core.wake.try_enter_ext_uncontended() {
+                ext_guards.push(g);
+            } else {
+                ext_guards.push(w.conn.core.wake.enter_ext(None));
+            }
+        }
+
+        let mut guards: Vec<ParkGuard<'_>> = Vec::with_capacity(watches.len().saturating_mul(2));
+        for w in watches.iter() {
+            if w.want_in {
+                guards.push(ParkGuard::arm(
+                    ParkDir::Rx,
+                    w.conn.core.mapping.atomic_u32(w.conn.core.rx.cons_parked),
+                    &w.conn.core.wake,
+                ));
+            }
+            if w.want_out {
+                guards.push(ParkGuard::arm(
+                    ParkDir::Tx,
                     w.conn.core.mapping.atomic_u32(w.conn.core.tx.prod_parked),
                     &w.conn.core.wake,
                 ));
@@ -902,6 +1017,7 @@ fn poll_all_shm_win(
         }
         if recheck_ready > 0 {
             drop(guards);
+            drop(ext_guards);
             return recheck_ready;
         }
 
@@ -959,16 +1075,23 @@ fn poll_all_shm_win(
         drop(guards);
 
         if rc == SOCKET_ERROR {
+            drop(ext_guards);
             return SOCKET_ERROR;
         }
 
-        for (pfd, w) in pfds.iter().zip(watches.iter()) {
+        let mut deferred_to_leader = false;
+        for (watch_pos, (pfd, w)) in pfds.iter().zip(watches.iter()).enumerate() {
             let rev = pfd.revents;
             if rev != 0 {
-                if let Err(ShmError::PeerDisconnected) = w.conn.core.wake.drain_wakes() {
-                    w.conn.core.ctrl_eof.store(true, Ordering::Release);
-                } else if (rev & (POLLHUP | POLLERR)) != 0 && (rev & POLLRDNORM) == 0 {
-                    w.conn.core.ctrl_eof.store(true, Ordering::Release);
+                let wid = ext_guards.get(watch_pos).and_then(ExtPollerGuard::waker_id);
+                let hup_only = (rev & (POLLHUP | POLLERR)) != 0 && (rev & POLLRDNORM) == 0;
+                match w.conn.core.wake.drain_wakes_ext(wid, hup_only) {
+                    Ok(true) => {}
+                    Ok(false) => deferred_to_leader = true,
+                    Err(ShmError::PeerDisconnected) => {
+                        w.conn.core.ctrl_eof.store(true, Ordering::Release);
+                    }
+                    Err(_) => {}
                 }
             }
             if let Some(cost) = measured_sleep {
@@ -986,6 +1109,7 @@ fn poll_all_shm_win(
                 w.conn.core.sync_cost_cache(&mut costs);
             }
         }
+        drop(ext_guards);
 
         let mut woken_ready = 0i32;
         for w in watches.iter() {
@@ -1002,6 +1126,9 @@ fn poll_all_shm_win(
         }
         if rc == 0 || deadline.is_some_and(|end| Instant::now() >= end) {
             return 0;
+        }
+        if deferred_to_leader {
+            std::thread::yield_now();
         }
     }
 }
@@ -1087,16 +1214,28 @@ fn poll_mixed_win(fds: &mut [WSAPOLLFD], watches: &WinWatchList, timeout: Option
             return eof_ready;
         }
 
+        let mut ext_guards: Vec<ExtPollerGuard<'_, os_win::WinExtWaker>> =
+            Vec::with_capacity(watches.len());
+        for w in watches.iter() {
+            if let Some(g) = w.conn.core.wake.try_enter_ext_uncontended() {
+                ext_guards.push(g);
+            } else {
+                ext_guards.push(w.conn.core.wake.enter_ext(None));
+            }
+        }
+
         let mut guards: Vec<ParkGuard<'_>> = Vec::with_capacity(watches.len().saturating_mul(2));
         for w in watches.iter() {
             if w.want_in {
                 guards.push(ParkGuard::arm(
+                    ParkDir::Rx,
                     w.conn.core.mapping.atomic_u32(w.conn.core.rx.cons_parked),
                     &w.conn.core.wake,
                 ));
             }
             if w.want_out {
                 guards.push(ParkGuard::arm(
+                    ParkDir::Tx,
                     w.conn.core.mapping.atomic_u32(w.conn.core.tx.prod_parked),
                     &w.conn.core.wake,
                 ));
@@ -1115,6 +1254,7 @@ fn poll_mixed_win(fds: &mut [WSAPOLLFD], watches: &WinWatchList, timeout: Option
         }
         if recheck > 0 {
             drop(guards);
+            drop(ext_guards);
             return recheck;
         }
 
@@ -1135,21 +1275,33 @@ fn poll_mixed_win(fds: &mut [WSAPOLLFD], watches: &WinWatchList, timeout: Option
         drop(guards);
 
         if rc == SOCKET_ERROR {
+            drop(ext_guards);
             return SOCKET_ERROR;
         }
+
+        let mut deferred_to_leader = false;
+        for (watch_pos, w) in watches.iter().enumerate() {
+            if let Some(p) = fds.get(w.idx)
+                && p.revents != 0
+            {
+                let wid = ext_guards.get(watch_pos).and_then(ExtPollerGuard::waker_id);
+                let hup_only =
+                    (p.revents & (POLLHUP | POLLERR)) != 0 && (p.revents & POLLRDNORM) == 0;
+                match w.conn.core.wake.drain_wakes_ext(wid, hup_only) {
+                    Ok(true) => {}
+                    Ok(false) => deferred_to_leader = true,
+                    Err(ShmError::PeerDisconnected) => {
+                        w.conn.core.ctrl_eof.store(true, Ordering::Release);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        drop(ext_guards);
 
         let mut total_ready = 0i32;
         for (idx, p) in fds.iter_mut().enumerate() {
             if let Some(w) = watches.find_by_idx(idx) {
-                if p.revents != 0 {
-                    if let Err(ShmError::PeerDisconnected) = w.conn.core.wake.drain_wakes() {
-                        w.conn.core.ctrl_eof.store(true, Ordering::Release);
-                    } else if (p.revents & (POLLHUP | POLLERR)) != 0
-                        && (p.revents & POLLRDNORM) == 0
-                    {
-                        w.conn.core.ctrl_eof.store(true, Ordering::Release);
-                    }
-                }
                 p.revents = win_watch_revents(w);
             }
             if p.revents != 0 {
@@ -1161,6 +1313,9 @@ fn poll_mixed_win(fds: &mut [WSAPOLLFD], watches: &WinWatchList, timeout: Option
         }
         if rc == 0 || deadline.is_some_and(|end| Instant::now() >= end) {
             return 0;
+        }
+        if deferred_to_leader {
+            std::thread::yield_now();
         }
     }
 }
@@ -2147,17 +2302,30 @@ unsafe extern "system" fn hook_wsa_wait_for_multiple_events(
             sleep: wait_sleep,
         };
 
+        let mut ext_guards: Vec<ExtPollerGuard<'_, os_win::WinExtWaker>> =
+            Vec::with_capacity(bound.len());
+        for &(_, h, ref b) in &bound {
+            ext_guards.push(
+                b.conn
+                    .core
+                    .wake
+                    .enter_ext(Some(os_win::WinExtWaker::WsaEvent(handle_to_wsa_event(h)))),
+            );
+        }
+
         let mut guards: Vec<ParkGuard<'_>> = Vec::with_capacity(bound.len().saturating_mul(2));
         for (_, _, b) in &bound {
             let want = b.network_events.load(Ordering::Acquire);
             if (want & fd_read) != 0 {
                 guards.push(ParkGuard::arm(
+                    ParkDir::Rx,
                     b.conn.core.mapping.atomic_u32(b.conn.core.rx.cons_parked),
                     &b.conn.core.wake,
                 ));
             }
             if (want & fd_write) != 0 {
                 guards.push(ParkGuard::arm(
+                    ParkDir::Tx,
                     b.conn.core.mapping.atomic_u32(b.conn.core.tx.prod_parked),
                     &b.conn.core.wake,
                 ));
@@ -2171,6 +2339,7 @@ unsafe extern "system" fn hook_wsa_wait_for_multiple_events(
                 let _ = unsafe { WSASetEvent(handle_to_wsa_event(h)) };
                 if fwaitall == 0 {
                     drop(guards);
+                    drop(ext_guards);
                     return WAIT_OBJECT_0.saturating_add(u32::try_from(idx).unwrap_or(0));
                 }
             }
@@ -2213,12 +2382,22 @@ unsafe extern "system" fn hook_wsa_wait_for_multiple_events(
         drop(guards);
 
         if wrc == WSA_WAIT_FAILED {
+            drop(ext_guards);
             return WSA_WAIT_FAILED;
         }
 
-        for (_, _, b) in &bound {
-            if let Err(ShmError::PeerDisconnected) = b.conn.core.wake.drain_wakes() {
-                b.conn.core.ctrl_eof.store(true, Ordering::Release);
+        let mut deferred_to_leader = false;
+        for (pos, (_, _, b)) in bound.iter().enumerate() {
+            if wrc != WAIT_TIMEOUT {
+                let wid = ext_guards.get(pos).and_then(ExtPollerGuard::waker_id);
+                match b.conn.core.wake.drain_wakes_ext(wid, false) {
+                    Ok(true) => {}
+                    Ok(false) => deferred_to_leader = true,
+                    Err(ShmError::PeerDisconnected) => {
+                        b.conn.core.ctrl_eof.store(true, Ordering::Release);
+                    }
+                    Err(_) => {}
+                }
             }
             if let Some(cost) = measured_sleep {
                 let mut costs = b.conn.lock_costs();
@@ -2231,6 +2410,7 @@ unsafe extern "system" fn hook_wsa_wait_for_multiple_events(
                 b.conn.core.sync_cost_cache(&mut costs);
             }
         }
+        drop(ext_guards);
 
         if fwaitall != 0 {
             return wrc;
@@ -2252,6 +2432,9 @@ unsafe extern "system" fn hook_wsa_wait_for_multiple_events(
         }
         if wrc == WAIT_TIMEOUT || deadline.is_some_and(|end| Instant::now() >= end) {
             return WSA_WAIT_TIMEOUT;
+        }
+        if deferred_to_leader {
+            std::thread::yield_now();
         }
     }
 }
