@@ -76,9 +76,11 @@ where its sessions run:
   queue, which neither the loopback nor a Unix socket has, for microseconds someone has to pick, and
   raising them takes `CAP_NET_ADMIN` (socket(7)). A shard already looks for its next request before it
   sleeps, for as long as a sleep costs it.
-- **On Windows** a listener on a loopback address and a connection to one ask for the loopback's fast path
-  (`SIO_LOOPBACK_FAST_PATH`), each before it accepts or connects, and go on without it where Windows
-  refuses. It is checked for the Windows targets and has not been run on one.
+- **Windows loopback does not set `SIO_LOOPBACK_FAST_PATH`.** Microsoft Learn marks
+  `SIO_LOOPBACK_FAST_PATH` as deprecated and not recommended on Windows 10/11+: the standard Windows
+  TCP/IP loopback stack is already natively optimized, and Windows Filtering Platform (WFP) callouts
+  override the IOCTL. Local Windows bypass is delivered via `amphora-pq-shm` over `--pg-shm`
+  shared-memory rings (`hyper_rt::shm`).
 - **A wake is not part of a request's time.** Counting it (the shard's estimate, for requests it slept
   through the arrival of) took the count past the best, to one shard, and 16 processes' point SELECTs
   over a Unix socket from 718k to 465k a second in one run of 8 s each. Left out, both TCP and Unix

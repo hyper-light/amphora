@@ -23,13 +23,6 @@ pub enum Shutdown {
     Both,
 }
 
-/// Whether `addr` is on this machine's loopback, whose connections Windows can pass over a path of their own
-/// (`imp::ask_fast_path`). An address that takes connections from everywhere is not.
-#[cfg(any(windows, test))]
-fn on_loopback(addr: SocketAddr) -> bool {
-    addr.ip().is_loopback()
-}
-
 // ============================================================================== Unix (rustix)
 
 #[cfg(unix)]
@@ -526,12 +519,11 @@ mod imp {
 
     use windows_sys::Win32::Networking::WinSock::{
         AF_INET, AF_INET6, INVALID_SOCKET, IPPROTO_IPV6, IPPROTO_TCP, IPV6_V6ONLY, SD_BOTH,
-        SD_RECEIVE, SD_SEND, SIO_LOOPBACK_FAST_PATH, SO_ERROR, SO_TYPE, SOCK_STREAM, SOCKADDR,
-        SOCKADDR_STORAGE, SOCKET, SOCKET_ERROR, SOL_SOCKET, TCP_MAXRTMS, TCP_NODELAY, WSABUF,
-        WSAECONNABORTED, WSAECONNRESET, WSAEINPROGRESS, WSAEINTR, WSAENOTCONN, WSAEWOULDBLOCK,
-        WSAGetLastError, WSAIoctl, WSARecv, WSASend, accept as ws_accept, bind as ws_bind,
-        closesocket, connect as ws_connect, getpeername, getsockname, listen as ws_listen, recv,
-        send, shutdown as ws_shutdown, socket as ws_socket,
+        SD_RECEIVE, SD_SEND, SO_ERROR, SO_TYPE, SOCK_STREAM, SOCKADDR, SOCKADDR_STORAGE, SOCKET,
+        SOCKET_ERROR, SOL_SOCKET, TCP_MAXRTMS, TCP_NODELAY, WSABUF, WSAECONNABORTED, WSAECONNRESET,
+        WSAEINPROGRESS, WSAEINTR, WSAENOTCONN, WSAEWOULDBLOCK, WSAGetLastError, WSARecv, WSASend,
+        accept as ws_accept, bind as ws_bind, closesocket, connect as ws_connect, getpeername,
+        getsockname, listen as ws_listen, recv, send, shutdown as ws_shutdown, socket as ws_socket,
     };
 
     use super::Shutdown;
@@ -690,35 +682,7 @@ mod imp {
         unsafe { OwnedStream::from_raw_socket(raw) }
     }
 
-    /// Asks for the loopback's fast path where `addr` is this machine's own, which passes a connection's bytes
-    /// over without the network stack's layers. Both ends ask, each before its `connect` or its `accept`
-    /// (Winsock IOCTLs, `SIO_LOOPBACK_FAST_PATH`), and an accepted socket has what its listener asked for. A
-    /// Windows that has none refuses, and the connection goes the way it would have.
-    fn ask_fast_path(stream: &Stream, addr: SocketAddr) {
-        if !super::on_loopback(addr) {
-            return;
-        }
-        let enable: u32 = 1;
-        let mut returned: u32 = 0;
-        // SAFETY: the control takes one `u32`, live for the call, and writes nothing back; no overlapped
-        // structure, so it ends here.
-        let _ = unsafe {
-            WSAIoctl(
-                stream.socket,
-                SIO_LOOPBACK_FAST_PATH,
-                (&raw const enable).cast::<core::ffi::c_void>(),
-                count_of(size_of::<u32>()),
-                std::ptr::null_mut(),
-                0,
-                &raw mut returned,
-                std::ptr::null_mut(),
-                None,
-            )
-        };
-    }
-
     pub(crate) fn bind(stream: &Stream, addr: SocketAddr) -> Result<(), RtError> {
-        ask_fast_path(stream, addr);
         let (sa, len) = sockaddr(addr);
         // SAFETY: `sa` is a live socket address of `len` bytes, passed as the generic SOCKADDR.
         let rc = unsafe {
@@ -766,7 +730,6 @@ mod imp {
     /// Starts a connection: `WouldBlock` while the handshake runs (Winsock reports `WSAEWOULDBLOCK` for a
     /// non-blocking connect in progress).
     pub(crate) fn connect(stream: &Stream, addr: SocketAddr) -> Result<Io<()>, RtError> {
-        ask_fast_path(stream, addr);
         let (sa, len) = sockaddr(addr);
         // SAFETY: `sa` is a live socket address of `len` bytes.
         let rc = unsafe {
@@ -996,29 +959,4 @@ pub(crate) fn bound(addr: SocketAddr, reuseport: bool) -> Result<Stream, RtError
     }
     bind(&stream, addr)?;
     Ok(stream)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::on_loopback;
-
-    /// T-T1-RT-LOOP-1. Do: ask of addresses of both families. Expect: every address of `127.0.0.0/8` and `::1`
-    /// are the loopback's (RFC 1122 section 3.2.1.3, RFC 4291 section 2.5.3); an address that takes
-    /// connections from everywhere, a link's own and a network's are not.
-    #[test]
-    fn the_loopback_is_this_machines_own_addresses_only() {
-        for ours in ["127.0.0.1:5432", "127.255.0.9:1", "[::1]:5432"] {
-            assert!(on_loopback(ours.parse().unwrap()), "{ours}");
-        }
-        for other in [
-            "0.0.0.0:5432",
-            "[::]:5432",
-            "10.0.0.1:5432",
-            "169.254.0.1:1",
-            "[fe80::1]:1",
-            "[::ffff:10.0.0.1]:1",
-        ] {
-            assert!(!on_loopback(other.parse().unwrap()), "{other}");
-        }
-    }
 }
