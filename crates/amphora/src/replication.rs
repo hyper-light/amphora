@@ -943,6 +943,7 @@ pub(crate) struct Written {
     pub(crate) base_index: u64,
     pub(crate) ops: Vec<Op>,
     pub(crate) read_set: readsets::LogicalReadSet,
+    pub(crate) escrow_specs: Vec<EscrowSpec>,
 }
 
 /// The state a session is prepared at (`Machine::session_base`).
@@ -1021,6 +1022,9 @@ struct Folded {
     later: Vec<Option<Op>>,
     /// Where each row is written.
     written: std::collections::HashMap<(u64, Vec<u8>), Vec<Place>>,
+    /// `(tree, key, col_idx)` targets where a second add folded into an earlier write/add, so
+    /// neither step's individual bounds describe the combined delta.
+    folded_cols: std::collections::HashSet<(u64, Vec<u8>, u16)>,
 }
 
 #[derive(Clone, Copy)]
@@ -1054,6 +1058,7 @@ impl Folded {
                 if let Some(held) = held.and_then(Option::as_mut)
                     && add(held, col_idx, delta)?
                 {
+                    self.folded_cols.insert((row.0, row.1.clone(), col_idx));
                     self.written.insert(row, places);
                     return Ok(());
                 }
@@ -1144,12 +1149,12 @@ impl Prepared {
         last: (u64, ResolvedCommit, readsets::LogicalReadSet),
     ) -> Result<Self, Refusal> {
         let (last_index, resolved, last_reads) = last;
-        let mut escrow_specs = resolved.escrow_specs;
         let mut steps = earlier;
         steps.push(Written {
             base_index: last_index,
             ops: resolved.ops,
             read_set: last_reads,
+            escrow_specs: resolved.escrow_specs,
         });
         let mut later = Vec::new();
         let mut steps = steps.into_iter();
@@ -1157,15 +1162,17 @@ impl Prepared {
             api::invalid("replicated transaction", "a transaction with no snapshot")
         })?;
         let read_set = Some(first.read_set);
-        let ops = if steps.len() == 0 {
-            first.ops
+        let (ops, escrow_specs) = if steps.len() == 0 {
+            (first.ops, first.escrow_specs)
         } else {
             let mut folded = Folded::default();
+            let mut all_specs = first.escrow_specs;
             for op in first.ops {
                 folded.push(op, true)?;
             }
             for step in steps {
                 let before = folded.later.len();
+                all_specs.extend(step.escrow_specs);
                 for op in step.ops {
                     folded.push(op, false)?;
                 }
@@ -1176,10 +1183,20 @@ impl Prepared {
                     read_set: step.read_set,
                 });
             }
-            let mut ops: Vec<Op> = folded.first.into_iter().flatten().collect();
-            escrow_specs.retain(|spec| ops.contains(&spec.into_redo_op()));
+            let first_ops: Vec<Op> = folded.first.into_iter().flatten().collect();
+            let mut kept_specs = Vec::with_capacity(all_specs.len());
+            for spec in all_specs {
+                if !folded
+                    .folded_cols
+                    .contains(&(spec.tree, spec.key.clone(), spec.col_idx))
+                    && first_ops.contains(&spec.into_redo_op())
+                {
+                    kept_specs.push(spec);
+                }
+            }
+            let mut ops = first_ops;
             ops.extend(folded.later.into_iter().flatten());
-            ops
+            (ops, kept_specs)
         };
         Ok(Self {
             base_index: base.index,
@@ -6428,6 +6445,7 @@ mod batch_tests {
                         base_index: 10 + step,
                         ops: resolved.ops,
                         read_set: reads,
+                        escrow_specs: Vec::new(),
                     });
                 }
             }
@@ -6505,6 +6523,7 @@ mod batch_tests {
             base_index: 10,
             ops: vec![insert.clone()],
             read_set: reads(),
+            escrow_specs: Vec::new(),
         }];
         let base = Point { index: 10, term: 2 };
         let prepared =
@@ -6544,5 +6563,127 @@ mod batch_tests {
             value: two_ints(3, 3),
         }));
         assert!(!rebased_past(insert));
+    }
+
+    /// W12B-1 Fix 2 (`AC-T1.9.1`, `tpcb_like` shape): an `EscrowAdd` staged in an earlier step
+    /// (`Written::escrow_specs`, e.g. `UPDATE pgbench_branches` before `INSERT INTO pgbench_history`)
+    /// preserves its `WHERE`/`CHECK`/domain bounds through `Prepared::from_resolved_pg` and rebases
+    /// past concurrent `Op::EscrowAdd`s only while bounds hold; two cancelling adds (`+d` then `-d`)
+    /// across steps fold to empty ops and leave no stale spec.
+    #[test]
+    fn w12b1_an_add_in_an_earlier_step_keeps_its_bounds_and_rebases_past_anothers_add() {
+        use amphora_engine::storage::versioned::escrow_bamboo::IntDomain;
+        use amphora_engine::storage::versioned::memory::Capped;
+        let (tree, key) = (5, rowid_key(1).to_vec());
+        let guarded_spec = |delta: i64| EscrowSpec {
+            tree,
+            key: key.clone(),
+            col_idx: 1,
+            delta,
+            domain: IntDomain::Int4,
+            min_bound: None,
+            max_bound: None,
+            where_min: Some(50),
+            where_max: None,
+            max_inline_bytes: 256,
+        };
+        let insert_history = Op::Put {
+            tree: 6,
+            key: rowid_key(9).to_vec(),
+            value: two_ints(1, 1),
+        };
+        let reads = readsets::LogicalReadSet::default;
+
+        // Case 1: earlier step stages guarded EscrowAdd(-40, where_min=50); last step inserts history.
+        let spec_ok = guarded_spec(-40);
+        let earlier = vec![Written {
+            base_index: 10,
+            ops: vec![spec_ok.into_redo_op()],
+            read_set: reads(),
+            escrow_specs: vec![spec_ok],
+        }];
+        let mut last_resolved = VersionedOverlay::new(
+            Arc::new(Capped::new(1 << 20)),
+            None,
+            1,
+            0,
+            Default::default(),
+            8,
+        )
+        .into_resolved_commit();
+        last_resolved.ops = vec![insert_history.clone()];
+        let prepared = Prepared::from_resolved_pg(
+            Point { index: 10, term: 2 },
+            1,
+            earlier,
+            (11, last_resolved, reads()),
+        )
+        .unwrap();
+        let write = readsets::Write::decode(&prepared.encode().unwrap()).unwrap();
+        let rebase_with = |intervening_delta: i64| {
+            let intervening = [(
+                12,
+                readsets::Wrote::Delta {
+                    ops: vec![Op::EscrowAdd {
+                        tree,
+                        key: key.clone(),
+                        col_idx: 1,
+                        delta: intervening_delta,
+                    }],
+                    header_delta: None,
+                },
+            )];
+            readsets::validate_rebase(
+                std::slice::from_ref(&write),
+                &readsets::RebaseContext {
+                    orig_base_index: 10,
+                    applied_index: 11,
+                    intervening: &intervening,
+                    prior_unapplied: &[],
+                    internal_trees: &[],
+                    is_byte_order: |_: u64| true,
+                    unique: &Default::default(),
+                    read_applied_row: |_: u64, _: &[u8]| Some(two_ints(100, 100)),
+                },
+            )
+        };
+        // 100 + (-10) = 90 >= 50 (pre-bound holds) and 90 + (-40) = 50 -> rebase succeeds.
+        assert!(rebase_with(-10));
+        // 100 + (-55) = 45 < 50 -> where_min bound from the earlier step is violated -> rebase rejects!
+        assert!(!rebase_with(-55));
+
+        // Case 2: cancelling adds (+25 in earlier step, -25 in last step) fold cleanly to zero ops.
+        let spec_plus = guarded_spec(25);
+        let spec_minus = guarded_spec(-25);
+        let earlier_cancel = vec![Written {
+            base_index: 10,
+            ops: vec![spec_plus.into_redo_op()],
+            read_set: reads(),
+            escrow_specs: vec![spec_plus],
+        }];
+        let mut last_cancel = VersionedOverlay::new(
+            Arc::new(Capped::new(1 << 20)),
+            None,
+            1,
+            0,
+            Default::default(),
+            8,
+        )
+        .into_resolved_commit();
+        last_cancel.ops = vec![spec_minus.into_redo_op(), insert_history];
+        last_cancel.escrow_specs = vec![spec_minus];
+        let prepared_cancel = Prepared::from_resolved_pg(
+            Point { index: 10, term: 2 },
+            1,
+            earlier_cancel,
+            (11, last_cancel, reads()),
+        )
+        .unwrap();
+        let write_cancel = readsets::Write::decode(&prepared_cancel.encode().unwrap()).unwrap();
+        assert_eq!(
+            write_cancel.escrow_specs.len(),
+            0,
+            "cancelling adds across steps must not keep stale EscrowSpecs"
+        );
     }
 }

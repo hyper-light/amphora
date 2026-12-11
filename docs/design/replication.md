@@ -4179,3 +4179,33 @@ Three nodes on one host and one NVMe drive (M5 Max, loopback, `F_FULLFSYNC` 4.2 
 - a speculative walk, either way, answering other than a map of the same rows (`a_speculative_cursor_walks_its_chain_over_the_committed_rows_as_one_table`), or keeping a span other than the one it read (`a_speculative_cursor_keeps_exactly_the_spans_it_reads`);
 - `Budget::held` off by a byte with the storage quiet, or more reserved than the limit while threads free what others took (`mb1_storage_charges_freed_on_other_threads_stay_within_the_limit_and_all_come_back`);
 - a folded delta leaving rows its steps applied in turn do not (`w12b1_a_transactions_folded_steps_apply_as_its_steps_one_after_another`).
+
+## Decision (`W12B-1-ESCROW`): production replicated PostgreSQL `Op::EscrowAdd` (2026-12-11; built)
+
+### What was wrong
+
+After `W12B-1-UNLOCK`, `Folded` and `readsets::validate_rebase` supported commutative `Op::EscrowAdd` deltas in `replication.rs`, but no production statement staged one (`Db::record_speculative_escrow` was `#[cfg(test)]` only and `Written` carried no earlier-step `EscrowSpec`s). Under 3-node `pgbench -M prepared` `tpcb_like` at scale 1, every transaction updated the single hot branch row (`pgbench_branches(bid = 1)`) via a whole-row `Op::Put` plus read-set entry, causing `79%–96%` `40001` serialization aborts (`6.7–7.7 TPS` at `c = 8..64`).
+
+### The decision
+
+- **Production replicated PG escrow staging (`crates/amphora/src/postgres/execute.rs`, `Executor::change` -> `try_stage_replicated_escrow_change`):** when a replicated PG session executes an `UPDATE` (both SimpleQuery `StmtSource::Sql` and Extended Query `StmtSource::Bridged`, zero re-parsing for bridged statements) of the form `UPDATE t SET col = col +/- $delta WHERE pk = $k [AND col >= lo] [AND col <= hi]` (matching both raw binary `+/-` and `pg-analysis`-lowered `pg_proc_177/181/463/464`), Amphora checks full eligibility (`!has_returning`, no triggers, no secondary index on `col`, no foreign keys on `col`, not generated, no multi-column `CHECK`, single-column `CHECK` bounds via `classify_escrow_spec_bounds`, inline width within `max_inline_bytes`, non-null `INT4`/`INT8` cell with exact overflow/bound check). Eligible updates record only the PK index lookup key (`UniqueIntBe8`) in `read_keys` (avoiding table-row read-set pollution) and stage `Op::EscrowAdd` + `EscrowSpec` via `conn.record_speculative_escrow(...)`.
+- **Read-after-write demotion (`demote_read_escrow_steps`) and multi-step `Written::escrow_specs` (`crates/amphora/src/replication.rs`):** `ReplicatedSpec` tracks `active_overlay: SharedSpeculative`. Across `renew_capture()` and `finish_replicated_speculative()`, if a later statement in the same transaction reads a row modified by an earlier step's `Op::EscrowAdd` (e.g., `SELECT abalance` after `UPDATE pgbench_accounts`), that `Op::EscrowAdd` is demoted to a materialized `Op::Put` plus table read-set key so serializable read-your-writes is strictly preserved. Untouched earlier-step `EscrowSpec`s travel in `Written::escrow_specs` (charged to the session memory budget) into `Prepared::from_resolved_pg`, while `Folded::folded_cols` ensures any folded or cancelling (`delta == 0`) add drops stale individual specs.
+
+### Evidence
+
+- Deterministic unit & 3-node integration tests:
+  - `replication::batch_tests::w12b1_an_add_in_an_earlier_step_keeps_its_bounds_and_rebases_past_anothers_add`
+  - `postgres_replicated::w12b1_replicated_pg_tpcb_like_concurrent_branch_escrow_commits_without_aborts` (red on `6ce5f085` at `42/48 = 87%` aborts; green after, verifying `WHERE` guard `UPDATE 0`, `INT4` overflow `22003`, and 3-node conservation across branches, tellers, accounts, and history).
+- Paired 3-node loopback `pgbench -M prepared` (`repl_ab.py`, `w12b1_fix_persisted_escrow_2026_12_11/pg_ab.jsonl`, `load1 = 4.1–5.1`, scale 1):
+  - `tpcb_like c=1`: `28.9 TPS (0.0% abort)` -> `29.2 TPS (0.0% abort)`
+  - `tpcb_like c=8`: `7.7 TPS (86.4% abort, 24 ok / 152 failed)` -> **`58.8 TPS (0.0% abort, 183 ok / 0 failed)`** (`7.6×`)
+  - `tpcb_like c=32`: `6.7 TPS (92.7% abort, 23 ok / 291 failed)` -> **`138.6 TPS (0.0% abort, 447 ok / 0 failed)`** (`20.7×`)
+  - `tpcb_like c=64`: `6.7 TPS (96.0% abort, 23 ok / 558 failed)` -> **`252.5 TPS (0.0% abort, 810 ok / 0 failed)`** (`37.5×`)
+- **`pgbench -i -s 1 -I tgp` (`100k ADD PRIMARY KEY`):** 5/5 consecutive passes on `6ce5f085` (`13.27–16.36s`, `load1 = 2.9–3.7`) plus `12.67s` pass in `pg_ab.jsonl`. The earlier `1/3` `"outcome unknown across leadership change"` failure in `pg_ab.log` occurred under heavy host contention (`load1 = 6.2–16.5`) when the ~100k-op `ADD PRIMARY KEY` Raft entry (~5 MiB sync) exceeded initial unadapted `election_tick * TICK` (`100 ms`) before `repace()` adapted to NVMe flush latency, causing a follower election and leader step-down (`Refusal::UnknownOutcome`, fail-closed without double-apply).
+- **Still open (`persisted w=8` regression from `7e0312ca`):** `52f453d9` ran `173.3 w/s` (`avg/wf = 5.84`, `47` full batches of 8, `p50 = 44.0 ms`) vs `6ce5f085`'s `98.0 w/s` (`avg/wf = 3.24`, `0` batches of 8, `p50 = 76.8 ms`) because removing the ~3–4 ms `inspect_redo_segments()` stall in `Actor::flush()` unmasked unbounded `chain.laid` sub-wave fragmentation (`{1:19, 2:21, 3:35}`) and `0-delta` commit-alone flushes (`100` `0d` frames vs `116` write-frames). A prototype combining idle-gated `Versioned` redo flushing and `chain.laid.len() == 1` lifted `persisted:1/32/128` (`+49%/+28%/+58%`) and `replicated:8/32/128` (`+60%/+50%/+31%`) but only lifted `persisted:8` to `114.3 w/s` (`p99 = 282.6 ms`) and broke two `Driven` test timing assumptions (`a28`, `c4_pipelined_a_followers_write_slot`), so it was reverted before commit pending a proper commit-ride / `persisted:8` fix.
+
+### Falsified by
+
+- a concurrent `UPDATE ... SET c = c + $1 WHERE pk = $k` committing past a `WHERE` or `CHECK` bound or overflowing `INT4`/`INT8`;
+- a transaction reading a column after staging `Op::EscrowAdd` failing to demote to `Op::Put` + `read_keys` and missing a concurrent write conflict;
+- an earlier-step `EscrowSpec` losing its bounds through `Prepared::from_resolved_pg` or a cancelling add (`+d`, `-d`) leaving a stale `EscrowSpec`.
