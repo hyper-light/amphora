@@ -6356,6 +6356,7 @@ impl Drop for Txn {
                                         usize::try_from(loc.open_shard).unwrap_or(0),
                                         self.id,
                                         key.as_slice(),
+                                        OpenInlineRemoval::LeftAbortedInLeaf,
                                     );
                                 });
                             }
@@ -9013,14 +9014,36 @@ struct OpenInlineEntry {
     key: ReadKey,
 }
 
+/// Outcome of removing an active [`OpenInlineEntry`] from its [`OpenInlineShard`], tracking
+/// whether the leaf still holds a committed live cell or an uncleaned aborted cell.
+#[derive(Clone, Copy)]
+enum OpenInlineRemoval {
+    RemovedFromLeaf,
+    Committed(Ts),
+    LeftAbortedInLeaf,
+}
+
+/// Snapshot of a clean [`VTree`]'s MVCC write state proving every cell across every leaf is
+/// committed and live at `snap.start` when re-verified after an optimistic leaf-header count.
+struct LiveTreeEpoch {
+    head_state: u64,
+    shard_epochs: SmallVec<[u64; 32]>,
+}
+
 /// Cache-line-isolated thread-striped shard of open inline writes (`no-shared-writes`).
 #[repr(align(128))]
 struct OpenInlineShard {
     entries: Mutex<Vec<OpenInlineEntry>>,
     count: AtomicUsize,
     /// In-flight mutating operations pinned on this thread stripe for lock-free Dekker exclusion
-    /// against [`VTree::claim_fresh_builder`].
+    /// against [`VTree::claim_fresh_builder`] and clean-leaf count verification.
     in_flight: AtomicUsize,
+    /// Monotonic counter bumped on every write entry to prevent ABA races during clean-leaf count.
+    write_epoch: AtomicU64,
+    /// Highest commit timestamp of any inline cell committed through this shard.
+    max_committed_ts: AtomicU64,
+    /// Set if an aborted transaction dropped without physically removing its inline cell.
+    dropped_aborted: AtomicBool,
 }
 
 impl OpenInlineShard {
@@ -9029,6 +9052,9 @@ impl OpenInlineShard {
             entries: Mutex::new(Vec::new()),
             count: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
+            write_epoch: AtomicU64::new(0),
+            max_committed_ts: AtomicU64::new(0),
+            dropped_aborted: AtomicBool::new(false),
         }
     }
 }
@@ -9256,9 +9282,63 @@ impl VTree {
             LimboError::InternalError("versioned storage: missing open inline shard".into())
         })?;
         shard.in_flight.fetch_add(1, Ordering::SeqCst);
+        shard.write_epoch.fetch_add(1, Ordering::SeqCst);
         let pin = VTreeWritePin { shard };
         self.check_writable_for(txn)?;
         Ok(pin)
+    }
+
+    /// Captures a clean-tree proof token when zero version heads, zero active/dropped-aborted
+    /// inline writes, zero newer commits (`> snap.start`), zero in-flight writers, and zero
+    /// graveyard entries affect `snap`, enabling O(1) leaf-header `n_cells` counting.
+    fn capture_live_tree_epoch(&self, snap: &Snapshot) -> Option<LiveTreeEpoch> {
+        if self.published_at.load(Ordering::Acquire) > snap.start
+            || self.needs_graveyard(snap.start)
+        {
+            return None;
+        }
+        let head_state = self.head_state.load(Ordering::Acquire);
+        if (head_state & HEAD_ANY_BIT) != 0 {
+            return None;
+        }
+        let mut shard_epochs = SmallVec::with_capacity(self.open_inline.len());
+        for shard in &self.open_inline {
+            let ep = shard.write_epoch.load(Ordering::Acquire);
+            if shard.in_flight.load(Ordering::SeqCst) != 0
+                || shard.count.load(Ordering::Acquire) != 0
+                || shard.dropped_aborted.load(Ordering::Acquire)
+                || shard.max_committed_ts.load(Ordering::Acquire) > snap.start
+            {
+                return None;
+            }
+            shard_epochs.push(ep);
+        }
+        Some(LiveTreeEpoch {
+            head_state,
+            shard_epochs,
+        })
+    }
+
+    /// Re-verifies that no write, head transition, inline commit/abort, or graveyard update
+    /// invalidated `captured` while leaf headers were counted.
+    fn verify_live_tree_epoch(&self, snap: &Snapshot, captured: &LiveTreeEpoch) -> bool {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.head_state.load(Ordering::Acquire) != captured.head_state
+            || self.needs_graveyard(snap.start)
+        {
+            return false;
+        }
+        for (shard, &ep) in self.open_inline.iter().zip(captured.shard_epochs.iter()) {
+            if shard.in_flight.load(Ordering::Acquire) != 0
+                || shard.count.load(Ordering::Acquire) != 0
+                || shard.dropped_aborted.load(Ordering::Acquire)
+                || shard.max_committed_ts.load(Ordering::Acquire) > snap.start
+                || shard.write_epoch.load(Ordering::Acquire) != ep
+            {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -9291,8 +9371,23 @@ impl VTree {
     }
 
     #[inline]
-    fn remove_open_inline(&self, shard_idx: usize, txn_id: u64, key: &[u8]) {
+    fn remove_open_inline(
+        &self,
+        shard_idx: usize,
+        txn_id: u64,
+        key: &[u8],
+        outcome: OpenInlineRemoval,
+    ) {
         if let Some(shard) = self.open_inline.get(shard_idx) {
+            match outcome {
+                OpenInlineRemoval::Committed(ts) => {
+                    shard.max_committed_ts.fetch_max(ts, Ordering::Release);
+                }
+                OpenInlineRemoval::LeftAbortedInLeaf => {
+                    shard.dropped_aborted.store(true, Ordering::Release);
+                }
+                OpenInlineRemoval::RemovedFromLeaf => {}
+            }
             let mut entries = shard.entries.lock();
             if let Some(pos) = entries
                 .iter()
@@ -9313,14 +9408,28 @@ impl VTree {
     fn forget_open_inline(&self, txn_id: u64, key: &[u8]) {
         for (idx, shard) in self.open_inline.iter().enumerate() {
             if shard.count.load(Ordering::Acquire) > 0 {
-                self.remove_open_inline(idx, txn_id, key);
+                self.remove_open_inline(idx, txn_id, key, OpenInlineRemoval::RemovedFromLeaf);
             }
         }
     }
 
     #[inline]
-    fn remove_all_open_inline_for_txn(&self, shard_idx: usize, txn_id: u64) {
+    fn remove_all_open_inline_for_txn(
+        &self,
+        shard_idx: usize,
+        txn_id: u64,
+        outcome: OpenInlineRemoval,
+    ) {
         if let Some(shard) = self.open_inline.get(shard_idx) {
+            match outcome {
+                OpenInlineRemoval::Committed(ts) => {
+                    shard.max_committed_ts.fetch_max(ts, Ordering::Release);
+                }
+                OpenInlineRemoval::LeftAbortedInLeaf => {
+                    shard.dropped_aborted.store(true, Ordering::Release);
+                }
+                OpenInlineRemoval::RemovedFromLeaf => {}
+            }
             let mut entries = shard.entries.lock();
             let before = entries.len();
             entries.retain(|e| e.txn_id != txn_id);
@@ -10308,6 +10417,7 @@ impl VTree {
                             return Err(e);
                         }
                     };
+                    self.mark_has_heads();
                     if let Some(w) = superseded_inline {
                         self.forget_open_inline(w, key);
                     }
@@ -10321,7 +10431,6 @@ impl VTree {
                         },
                     );
                     shard.len.store(heads.len(), Ordering::Release);
-                    self.mark_has_heads();
                 }
             }
             let flags = Flags {
@@ -11193,6 +11302,7 @@ impl VTree {
                             usize::try_from(loc.open_shard).unwrap_or(0),
                             txn.id,
                             key,
+                            OpenInlineRemoval::RemovedFromLeaf,
                         );
                     }
                 }
@@ -11397,7 +11507,12 @@ impl VTree {
                         open_shard: u32::try_from(open_shard).unwrap_or(0),
                         hint: InlineStampHint::default(),
                     }) {
-                        self.remove_open_inline(open_shard, txn.id, key);
+                        self.remove_open_inline(
+                            open_shard,
+                            txn.id,
+                            key,
+                            OpenInlineRemoval::RemovedFromLeaf,
+                        );
                         txn.undo_prepared_changed_push(noted_key);
                         return Err(e);
                     }
@@ -11452,7 +11567,12 @@ impl VTree {
             }
             Err(e) => {
                 if let Some((changed_idx, open_shard)) = inline_added {
-                    self.remove_open_inline(open_shard, txn.id, key);
+                    self.remove_open_inline(
+                        open_shard,
+                        txn.id,
+                        key,
+                        OpenInlineRemoval::RemovedFromLeaf,
+                    );
                     if txn
                         .inline_writes
                         .last()
@@ -11740,7 +11860,12 @@ impl VTree {
                                 ..InlineStampHint::default()
                             },
                         }) {
-                            self.remove_open_inline(open_shard, txn.id, key);
+                            self.remove_open_inline(
+                                open_shard,
+                                txn.id,
+                                key,
+                                OpenInlineRemoval::RemovedFromLeaf,
+                            );
                             txn.undo_prepared_changed_push(noted_key);
                             return Err(e);
                         }
@@ -12339,6 +12464,781 @@ impl VTree {
         Ok(true)
     }
 
+    /// Counts visible rows in `slice` strictly below `hi_exclusive` (and graveyard rows in
+    /// `[lo_inclusive, hi_exclusive)` within `[slice.low, slice.high)`) without copying payloads.
+    /// Returns `(counted, reached_hi)`.
+    fn leaf_count_bounded(
+        &self,
+        clock: &Clock,
+        snap: &Snapshot,
+        slice: LeafSlice<'_>,
+        lo_inclusive: Option<&[u8]>,
+        hi_exclusive: Option<&[u8]>,
+    ) -> Result<(usize, bool)> {
+        let cmp = self.tree.compare();
+        if !self.needs_graveyard(snap.start) {
+            let has_any_heads = self.has_any_heads();
+            let mut counted = 0usize;
+            for i in slice.cells {
+                let key = page::key(slice.page, i)?;
+                if hi_exclusive.is_some_and(|hi| cmp(key, hi) != Order::Less) {
+                    return Ok((counted, true));
+                }
+                let (flags, inline_writer, value) = page::leaf_cell(slice.page, i)?;
+                let cell = Cell {
+                    flags,
+                    inline_writer,
+                    value,
+                };
+                let visible = if let Some(w) = cell.inline_writer {
+                    self.inline_writer_seen(clock, snap, w)? && !cell.flags.removed
+                } else if cell.flags.versioned && (cell.flags.removed || has_any_heads) {
+                    self.is_cell_visible(clock, snap, key, cell)?
+                } else {
+                    !cell.flags.removed
+                };
+                if visible {
+                    counted = counted.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                }
+            }
+            return Ok((counted, false));
+        }
+
+        let gy_rows = self.collect_graveyard_rows(snap.start, |k| {
+            let in_leaf = slice.low.is_none_or(|l| cmp(k, l) != Order::Less)
+                && slice.high.is_none_or(|h| cmp(k, h) == Order::Less);
+            if !in_leaf {
+                return Ok(false);
+            }
+            let in_lo = lo_inclusive.is_none_or(|lo| cmp(k, lo) != Order::Less);
+            let in_hi = hi_exclusive.is_none_or(|hi| cmp(k, hi) == Order::Less);
+            Ok(in_lo && in_hi)
+        })?;
+        let mut gy_iter = gy_rows.into_iter().peekable();
+        let mut counted = 0usize;
+        let mut reached_hi = false;
+
+        for i in slice.cells {
+            let key = page::key(slice.page, i)?;
+            if hi_exclusive.is_some_and(|hi| cmp(key, hi) != Order::Less) {
+                reached_hi = true;
+                break;
+            }
+            while let Some((gk, _)) = gy_iter.peek() {
+                match cmp(gk, key) {
+                    Order::Less => {
+                        let _ = gy_iter.next();
+                        counted = counted.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                    }
+                    Order::Equal => {
+                        let _ = gy_iter.next();
+                        break;
+                    }
+                    Order::Greater => break,
+                }
+            }
+            let (flags, inline_writer, value) = page::leaf_cell(slice.page, i)?;
+            let cell = Cell {
+                flags,
+                inline_writer,
+                value,
+            };
+            if self.is_cell_visible(clock, snap, key, cell)? {
+                counted = counted.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+            }
+        }
+        for _ in gy_iter {
+            counted = counted.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        }
+        Ok((counted, reached_hi))
+    }
+
+    /// Counts visible rows of one strictly interior leaf without copying payloads or latching.
+    /// When `target.all_live` is true (verified by [`VTree::capture_live_tree_epoch`] /
+    /// [`VTree::verify_live_tree_epoch`]), returns the leaf header's 2-byte `n_cells` directly in
+    /// O(1) without scanning individual cell headers.
+    fn try_count_leaf_optimistic(
+        &self,
+        pool: &Pool,
+        clock: &Clock,
+        snap: &Snapshot,
+        target: LeafCountTarget<'_>,
+        high_buf: &mut [u8; page::MAX_CELL],
+    ) -> Result<Option<OptimisticLeafCount>> {
+        use super::seqlock_pool::ReadRefused;
+        if !target.all_live && self.needs_graveyard(snap.start) {
+            return Ok(None);
+        }
+        let h0 = self.head_state.load(Ordering::Acquire);
+        if (h0 & HEAD_ANY_BIT) != 0 {
+            return Ok(None);
+        }
+        let cmp = self.tree.compare();
+        let read_high = target.need_high || target.hi_exclusive.is_some();
+        let res = pool.try_read_optimistic(target.leaf, |rs| {
+            let kind_level = rs.read_u16(0)?;
+            if (kind_level & 0x00ff) != 1 {
+                return Err(ReadRefused::Changed);
+            }
+            let count = usize::from(rs.read_u16(2)?);
+            let right_raw = rs.read_u64_le(8)?;
+            let right = if right_raw != 0 {
+                Some(right_raw)
+            } else {
+                None
+            };
+
+            let high_len = if read_high {
+                let high_off = usize::from(rs.read_u16(6)?);
+                if high_off != 0 {
+                    let high_hdr = rs.read_u16(high_off)?;
+                    let len = usize::from(high_hdr & page::KEY_LEN);
+                    let start = high_off.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
+                    let end = start.checked_add(len).ok_or(ReadRefused::OutOfFrame)?;
+                    let dst = high_buf.get_mut(..len).ok_or(ReadRefused::Changed)?;
+                    rs.read_bytes(start..end, dst)?;
+                    Some(len)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let stop_after = match target.hi_exclusive {
+                Some(hi_bytes) => {
+                    let Some(hlen) = high_len else {
+                        return Err(ReadRefused::Changed);
+                    };
+                    let hslice = high_buf.get(..hlen).ok_or(ReadRefused::Changed)?;
+                    match cmp(hslice, hi_bytes) {
+                        Order::Greater => return Err(ReadRefused::Changed),
+                        Order::Equal => true,
+                        Order::Less => right.is_none(),
+                    }
+                }
+                None => right.is_none(),
+            };
+
+            if target.all_live {
+                return Ok(OptimisticLeafCount {
+                    live: count,
+                    right,
+                    stop_after,
+                    high_len,
+                });
+            }
+
+            let mut live = 0usize;
+            let mut last_writer: Option<(u64, bool)> = None;
+            for i in 0..count {
+                let slot_pos = i
+                    .checked_mul(2)
+                    .and_then(|o| o.checked_add(24))
+                    .ok_or(ReadRefused::OutOfFrame)?;
+                let cell_off = usize::from(rs.read_u16(slot_pos)?);
+                let k_hdr = rs.read_u16(cell_off)?;
+                if (k_hdr & (page::REMOVED | page::INLINE_WRITER)) == 0 {
+                    live = live.saturating_add(1);
+                } else if (k_hdr & page::INLINE_WRITER) != 0 {
+                    let k_len = usize::from(k_hdr & page::KEY_LEN);
+                    let w_off = cell_off
+                        .checked_add(2)
+                        .and_then(|o| o.checked_add(k_len))
+                        .ok_or(ReadRefused::OutOfFrame)?;
+                    let writer = rs.read_u64_le(w_off)?;
+                    let seen = match last_writer {
+                        Some((w, s)) if w == writer => s,
+                        _ => match self.inline_writer_seen_cell(clock, snap, writer) {
+                            Ok(Some(s)) => {
+                                last_writer = Some((writer, s));
+                                s
+                            }
+                            Ok(None) | Err(_) => return Err(ReadRefused::Changed),
+                        },
+                    };
+                    if seen && (k_hdr & page::REMOVED) == 0 {
+                        live = live.saturating_add(1);
+                    }
+                } else if (k_hdr & page::VERSIONED) != 0 {
+                    return Err(ReadRefused::Changed);
+                }
+            }
+            Ok(OptimisticLeafCount {
+                live,
+                right,
+                stop_after,
+                high_len,
+            })
+        })?;
+        let Some((out, _ver)) = res else {
+            return Ok(None);
+        };
+        if self.head_state.load(Ordering::Acquire) != h0
+            || (!target.all_live && self.needs_graveyard(snap.start))
+        {
+            return Ok(None);
+        }
+        Ok(Some(out))
+    }
+
+    /// Counts all visible rows of this tree at `snap` within the half-open key interval
+    /// `[lo_inclusive, hi_exclusive)`.
+    fn count_key_range(
+        &self,
+        pool: &Pool,
+        clock: &Clock,
+        snap: &Snapshot,
+        lo_inclusive: Option<&[u8]>,
+        hi_exclusive: Option<&[u8]>,
+        conn: Option<&crate::Connection>,
+    ) -> Result<usize> {
+        if let Some(live_epoch) = self.capture_live_tree_epoch(snap) {
+            let total = self.count_key_range_inner(
+                pool,
+                clock,
+                snap,
+                KeyRangeCount {
+                    lo_inclusive,
+                    hi_exclusive,
+                    all_live: true,
+                },
+                conn,
+            )?;
+            if self.verify_live_tree_epoch(snap, &live_epoch) {
+                return Ok(total);
+            }
+        }
+        self.count_key_range_inner(
+            pool,
+            clock,
+            snap,
+            KeyRangeCount {
+                lo_inclusive,
+                hi_exclusive,
+                all_live: false,
+            },
+            conn,
+        )
+    }
+
+    fn count_key_range_inner(
+        &self,
+        pool: &Pool,
+        clock: &Clock,
+        snap: &Snapshot,
+        range: KeyRangeCount<'_>,
+        conn: Option<&crate::Connection>,
+    ) -> Result<usize> {
+        let KeyRangeCount {
+            lo_inclusive,
+            hi_exclusive,
+            all_live,
+        } = range;
+        let cmp = self.tree.compare();
+        let mut descender = Descender::new();
+        let (mut leaf, initial_low) =
+            self.tree.leaf_for(pool, &mut descender, &mut |k: &[u8]| {
+                Ok(lo_inclusive.is_some_and(|lo| cmp(k, lo) == Order::Less))
+            })?;
+
+        let mut prev_high_buf = [0u8; page::MAX_CELL];
+        let mut prev_high_len: Option<usize> = None;
+        let mut prev_high_overflow: Option<Vec<u8>> = None;
+        if let Some(low_vec) = initial_low {
+            if let Some(dst) = prev_high_buf.get_mut(..low_vec.len()) {
+                dst.copy_from_slice(&low_vec);
+                prev_high_len = Some(low_vec.len());
+            } else {
+                prev_high_overflow = Some(low_vec);
+            }
+        }
+        let mut next_high_buf = [0u8; page::MAX_CELL];
+        let mut first_leaf = true;
+        let mut total = 0usize;
+        let mut steps = 0u64;
+        let max_pages = pool.allocated().saturating_add(1);
+
+        loop {
+            if conn.is_some_and(crate::Connection::is_interrupted) {
+                return Err(LimboError::Interrupt);
+            }
+            steps = steps.saturating_add(1);
+            if steps > max_pages && steps > pool.allocated().saturating_add(1) {
+                return Err(LimboError::Corrupt(
+                    "versioned b-link count walk exceeded allocated pages".into(),
+                ));
+            }
+            let lo_ok = lo_inclusive.is_none() || !first_leaf;
+            if lo_ok {
+                if let Some(OptimisticLeafCount {
+                    live,
+                    right,
+                    stop_after,
+                    high_len: next_hlen,
+                }) = self.try_count_leaf_optimistic(
+                    pool,
+                    clock,
+                    snap,
+                    LeafCountTarget {
+                        leaf,
+                        hi_exclusive,
+                        need_high: false,
+                        all_live,
+                    },
+                    &mut next_high_buf,
+                )? {
+                    total = total.checked_add(live).ok_or(LimboError::IntegerOverflow)?;
+                    if stop_after {
+                        break;
+                    }
+                    let Some(next) = right else {
+                        break;
+                    };
+                    prev_high_overflow = None;
+                    if let Some(len) = next_hlen {
+                        if let (Some(src), Some(dst)) =
+                            (next_high_buf.get(..len), prev_high_buf.get_mut(..len))
+                        {
+                            dst.copy_from_slice(src);
+                            prev_high_len = Some(len);
+                        } else {
+                            prev_high_len = None;
+                        }
+                    } else {
+                        prev_high_len = None;
+                    }
+                    leaf = next;
+                    first_leaf = false;
+                    continue;
+                }
+            }
+
+            let cur_low_vec = if let Some(v) = prev_high_overflow.take() {
+                Some(v)
+            } else if let Some(len) = prev_high_len {
+                prev_high_buf.get(..len).map(<[u8]>::to_vec)
+            } else {
+                None
+            };
+            let mut next_low_saved: Option<Vec<u8>> = None;
+            let mut next_low_stack_len: Option<usize> = None;
+            let (counted, right, stop_after) = self.tree.read_leaf(
+                pool,
+                leaf,
+                cur_low_vec,
+                &mut |k: &[u8]| {
+                    Ok(first_leaf && lo_inclusive.is_some_and(|lo| cmp(k, lo) == Order::Less))
+                },
+                |lf| {
+                    let count = page::count(lf.page)?;
+                    let high = page::high(lf.page)?;
+                    let right = page::right(lf.page)?;
+                    if let Some(h) = high {
+                        if let Some(dst) = next_high_buf.get_mut(..h.len()) {
+                            dst.copy_from_slice(h);
+                            next_low_stack_len = Some(h.len());
+                        } else {
+                            next_low_saved = Some(h.to_vec());
+                        }
+                    }
+                    let start_cell = if first_leaf { lf.split } else { 0 };
+                    let (counted, reached_hi) = self.leaf_count_bounded(
+                        clock,
+                        snap,
+                        LeafSlice {
+                            page: lf.page,
+                            cells: start_cell..count,
+                            low: lf.low,
+                            high,
+                        },
+                        lo_inclusive,
+                        hi_exclusive,
+                    )?;
+                    let high_at_or_past_hi = hi_exclusive
+                        .is_some_and(|hi| high.is_some_and(|h| cmp(h, hi) != Order::Less));
+                    Ok((
+                        counted,
+                        right,
+                        reached_hi || high_at_or_past_hi || right.is_none(),
+                    ))
+                },
+            )?;
+            total = total
+                .checked_add(counted)
+                .ok_or(LimboError::IntegerOverflow)?;
+            if stop_after {
+                break;
+            }
+            let Some(next) = right else {
+                break;
+            };
+            prev_high_overflow = next_low_saved;
+            if let Some(len) = next_low_stack_len {
+                if let (Some(src), Some(dst)) =
+                    (next_high_buf.get(..len), prev_high_buf.get_mut(..len))
+                {
+                    dst.copy_from_slice(src);
+                    prev_high_len = Some(len);
+                } else {
+                    prev_high_len = None;
+                }
+            } else {
+                prev_high_len = None;
+            }
+            leaf = next;
+            first_leaf = false;
+        }
+        Ok(total)
+    }
+
+    /// Counts all visible rows in this B-link tree at `snap` using zero-copy seqlock leaf reads,
+    /// scaling automatically across persistent worker threads via measured wakeup costs
+    /// (`choose_degree`) on multi-leaf trees while preserving exact MVCC visibility and
+    /// concurrent-split safety.
+    pub(super) fn count_all(
+        vt: &Arc<VTree>,
+        db: &Arc<super::durable::Database>,
+        snap: Snapshot,
+        conn: &crate::sync::Weak<crate::Connection>,
+    ) -> Result<usize> {
+        let pool = &db.v.pool;
+        let clock = &db.v.clock;
+        let conn_ref = conn.upgrade();
+        let check_interrupted = || -> Result<()> {
+            if conn_ref
+                .as_deref()
+                .is_some_and(crate::Connection::is_interrupted)
+            {
+                Err(LimboError::Interrupt)
+            } else {
+                Ok(())
+            }
+        };
+        // Step 1: Descend from root to level 1 (or detect a single-leaf tree at level 0).
+        let mut page_no = vt.tree.root();
+        let mut at_level_one = false;
+        for _ in 0..super::blink::MAX_LEVELS {
+            let (level, first_child) = match pool.try_read_optimistic(page_no, |rs| {
+                let kind_level = rs.read_u16(0)?;
+                let level = u8::try_from(kind_level >> 8).unwrap_or(0);
+                let first = if level > 0 { rs.read_u64_le(16)? } else { 0 };
+                Ok((level, first))
+            })? {
+                Some((pair, _)) => pair,
+                None => {
+                    let guard = pool.read(page_no)?;
+                    let level = page::level(&guard)?;
+                    let first = if level > 0 { page::first(&guard)? } else { 0 };
+                    (level, first)
+                }
+            };
+            if level == 0 {
+                return vt.count_key_range(pool, clock, &snap, None, None, conn_ref.as_deref());
+            }
+            if level == 1 {
+                at_level_one = true;
+                break;
+            }
+            page_no = first_child;
+        }
+        if !at_level_one {
+            return Err(LimboError::Corrupt(
+                "versioned b-link tree exceeds MAX_LEVELS".into(),
+            ));
+        }
+
+        // Step 2: Walk level-1 interior headers (zero 4 KiB memcpy) to learn total leaf count and
+        // locate exact evenly-spaced separator keys only if parallelism beats serial.
+        let mut l1_pages: Vec<(u64, usize)> = Vec::new();
+        let mut total_leaves = 0usize;
+        let mut first_leaf: Option<u64> = None;
+        let mut cur_l1 = page_no;
+        let mut steps = 0u64;
+        loop {
+            check_interrupted()?;
+            steps = steps.saturating_add(1);
+            let max_pages = pool.allocated().saturating_add(1);
+            if steps > max_pages {
+                return Err(LimboError::Corrupt(
+                    "versioned b-link level-1 count walk exceeded allocated pages".into(),
+                ));
+            }
+            let (cell_count, right, first_ptr) = match pool.try_read_optimistic(cur_l1, |rs| {
+                let count = usize::from(rs.read_u16(2)?);
+                let right_raw = rs.read_u64_le(8)?;
+                let first_ptr = if first_leaf.is_none() {
+                    Some(rs.read_u64_le(16)?)
+                } else {
+                    None
+                };
+                Ok((count, (right_raw != 0).then_some(right_raw), first_ptr))
+            })? {
+                Some((triple, _)) => triple,
+                None => {
+                    let guard = pool.read(cur_l1)?;
+                    let count = page::count(&guard)?;
+                    let right = page::right(&guard)?;
+                    let first_ptr = if first_leaf.is_none() {
+                        Some(page::first(&guard)?)
+                    } else {
+                        None
+                    };
+                    (count, right, first_ptr)
+                }
+            };
+            if first_leaf.is_none() {
+                first_leaf = first_ptr;
+            }
+            let children = cell_count.saturating_add(1);
+            l1_pages
+                .try_reserve(1)
+                .map_err(|_| LimboError::OutOfMemory)?;
+            l1_pages.push((cur_l1, children));
+            total_leaves = total_leaves.saturating_add(children);
+            match right {
+                Some(r) => cur_l1 = r,
+                None => break,
+            }
+        }
+
+        if total_leaves <= 1 {
+            return vt.count_key_range(pool, clock, &snap, None, None, conn_ref.as_deref());
+        }
+
+        // Step 3: Measure one pilot leaf (leftmost leaf) so `choose_degree` decides serial vs
+        // worker count from live measured pool-wakeup cost with zero picked thresholds.
+        let Some(leftmost_leaf) = first_leaf else {
+            return vt.count_key_range(pool, clock, &snap, None, None, conn_ref.as_deref());
+        };
+        let pilot_epoch = vt.capture_live_tree_epoch(&snap);
+        let pilot_start = Instant::now();
+        let mut pilot_high_buf = [0u8; page::MAX_CELL];
+        let fast_pilot = if let Some(ref epoch) = pilot_epoch {
+            vt.try_count_leaf_optimistic(
+                pool,
+                clock,
+                &snap,
+                LeafCountTarget {
+                    leaf: leftmost_leaf,
+                    hi_exclusive: None,
+                    need_high: true,
+                    all_live: true,
+                },
+                &mut pilot_high_buf,
+            )?
+            .filter(|_| vt.verify_live_tree_epoch(&snap, epoch))
+        } else {
+            vt.try_count_leaf_optimistic(
+                pool,
+                clock,
+                &snap,
+                LeafCountTarget {
+                    leaf: leftmost_leaf,
+                    hi_exclusive: None,
+                    need_high: true,
+                    all_live: false,
+                },
+                &mut pilot_high_buf,
+            )?
+        };
+        let (pilot_count, pilot_high, pilot_done) = if let Some(OptimisticLeafCount {
+            live,
+            right,
+            stop_after,
+            high_len: hlen,
+        }) = fast_pilot
+        {
+            let high_key = hlen.and_then(|l| pilot_high_buf.get(..l).map(<[u8]>::to_vec));
+            (live, high_key, stop_after || right.is_none())
+        } else {
+            let mut high_key: Option<Vec<u8>> = None;
+            let (live, right) =
+                vt.tree
+                    .read_leaf(pool, leftmost_leaf, None, &mut |_: &[u8]| Ok(false), |lf| {
+                        let count = page::count(lf.page)?;
+                        let high = page::high(lf.page)?;
+                        let right = page::right(lf.page)?;
+                        high_key = high.map(<[u8]>::to_vec);
+                        let (counted, _) = vt.leaf_count_bounded(
+                            clock,
+                            &snap,
+                            LeafSlice {
+                                page: lf.page,
+                                cells: 0..count,
+                                low: lf.low,
+                                high,
+                            },
+                            None,
+                            None,
+                        )?;
+                        Ok((counted, right))
+                    })?;
+            (live, high_key, right.is_none())
+        };
+        let pilot_nanos = pilot_start.elapsed().as_secs_f64() * 1e9;
+        if pilot_done {
+            return Ok(pilot_count);
+        }
+        let Some(pilot_high) = pilot_high else {
+            return Ok(pilot_count);
+        };
+
+        let remaining_leaves = total_leaves.saturating_sub(1);
+        let mpool = crate::vdbe::morsel::morsel_worker_pool();
+        let workers = match mpool {
+            Some(mp) => {
+                let pool_costs = mp.costs(None);
+                match crate::vdbe::morsel::choose_degree(
+                    crate::vdbe::morsel::ParallelMode::On,
+                    remaining_leaves,
+                    pilot_nanos.max(1.0),
+                    &pool_costs,
+                ) {
+                    crate::vdbe::morsel::Degree::Parallel { workers, .. } => workers.get(),
+                    crate::vdbe::morsel::Degree::Serial => 1,
+                }
+            }
+            None => 1,
+        };
+        if workers <= 1 {
+            let rest = vt.count_key_range(
+                pool,
+                clock,
+                &snap,
+                Some(pilot_high.as_slice()),
+                None,
+                conn_ref.as_deref(),
+            )?;
+            return pilot_count
+                .checked_add(rest)
+                .ok_or(LimboError::IntegerOverflow);
+        }
+
+        // Step 4: Extract at most `workers - 1` strictly ascending separator keys above `pilot_high`.
+        let cmp = vt.tree.compare();
+        let mut seps: Vec<Vec<u8>> = Vec::new();
+        seps.try_reserve(workers)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        let mut page_buf = [0u8; page::PAGE_SIZE];
+        let mut l1_idx = 0usize;
+        let mut base_leaf = 0usize;
+        for slot in 1..workers {
+            let target_leaf = 1usize.saturating_add(
+                remaining_leaves
+                    .saturating_mul(slot)
+                    .checked_div(workers)
+                    .unwrap_or(0),
+            );
+            while let Some(&(_, children)) = l1_pages.get(l1_idx) {
+                if base_leaf.saturating_add(children) > target_leaf {
+                    break;
+                }
+                base_leaf = base_leaf.saturating_add(children);
+                l1_idx = l1_idx.saturating_add(1);
+            }
+            let Some(&(l1_page_no, _)) = l1_pages.get(l1_idx) else {
+                break;
+            };
+            let cell_offset_in_l1 = target_leaf.saturating_sub(base_leaf);
+            let Some(cell_idx) = cell_offset_in_l1.checked_sub(1) else {
+                continue;
+            };
+            let sep_key = if pool
+                .try_read_page_optimistic(l1_page_no, &mut page_buf)?
+                .is_some()
+            {
+                let count = page::count(&page_buf)?;
+                if cell_idx < count {
+                    Some(page::key(&page_buf, cell_idx)?.to_vec())
+                } else {
+                    None
+                }
+            } else {
+                let guard = pool.read(l1_page_no)?;
+                let count = page::count(&guard)?;
+                if cell_idx < count {
+                    Some(page::key(&guard, cell_idx)?.to_vec())
+                } else {
+                    None
+                }
+            };
+            if let Some(sep) = sep_key {
+                let prev = seps.last().map_or(pilot_high.as_slice(), Vec::as_slice);
+                if cmp(&sep, prev) == Order::Greater {
+                    seps.push(sep);
+                }
+            }
+        }
+        if seps.is_empty() {
+            let rest = vt.count_key_range(
+                pool,
+                clock,
+                &snap,
+                Some(pilot_high.as_slice()),
+                None,
+                conn_ref.as_deref(),
+            )?;
+            return pilot_count
+                .checked_add(rest)
+                .ok_or(LimboError::IntegerOverflow);
+        }
+
+        // Step 5: Dispatch `[pilot_high, +inf)` across the persistent worker pool (zero OS thread
+        // spawn/teardown overhead), falling back to serial if another query already holds the pool.
+        let mut owned_ranges: Vec<OwnedKeyRange> = Vec::new();
+        owned_ranges
+            .try_reserve(seps.len().saturating_add(1))
+            .map_err(|_| LimboError::OutOfMemory)?;
+        let mut prev_lo = pilot_high;
+        for sep in seps {
+            owned_ranges.push((Some(prev_lo), Some(sep.clone())));
+            prev_lo = sep;
+        }
+        owned_ranges.push((Some(prev_lo), None));
+
+        let parallel_sum = if let Some(mp) = mpool {
+            let batch = Arc::new(CountBatch {
+                vt: Arc::clone(vt),
+                db: Arc::clone(db),
+                snap,
+                conn: conn.clone(),
+                ranges: owned_ranges,
+                next_range: AtomicUsize::new(0),
+                total: AtomicUsize::new(0),
+                overflowed: AtomicBool::new(false),
+                first_err: Mutex::new(None),
+            });
+            let _ = mp
+                .run_wave_with_caller(Arc::clone(&batch), workers, || batch.drain_work())
+                .map_err(|err| LimboError::InternalError(format!("parallel count: {err}")))?;
+            if let Some(err) = batch.first_err.lock().take() {
+                return Err(err);
+            }
+            if batch.overflowed.load(Ordering::Acquire) {
+                return Err(LimboError::IntegerOverflow);
+            }
+            batch.total.load(Ordering::Acquire)
+        } else {
+            let mut sum = 0usize;
+            for (lo, hi) in &owned_ranges {
+                let part = vt.count_key_range(
+                    pool,
+                    clock,
+                    &snap,
+                    lo.as_deref(),
+                    hi.as_deref(),
+                    conn_ref.as_deref(),
+                )?;
+                sum = sum.checked_add(part).ok_or(LimboError::IntegerOverflow)?;
+            }
+            sum
+        };
+        pilot_count
+            .checked_add(parallel_sum)
+            .ok_or(LimboError::IntegerOverflow)
+    }
+
     /// Puts `value` (none: removed) back in place as `txn`'s version of the row under `key`, which
     /// it holds: a rollback to a savepoint after which it changed the row again. With none given, the
     /// version it locked ([`VTree::lock`]) and had not changed. Returns where the reset left the
@@ -12430,7 +13330,10 @@ impl VTree {
     ) -> Result<()> {
         self.tree
             .remove_inline_writer(pool, d, leaf_page, key, txn.id)?;
-        self.remove_open_inline(open_shard, txn.id, key);
+        if let Some(shard) = self.open_inline.get(open_shard) {
+            shard.write_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        self.remove_open_inline(open_shard, txn.id, key, OpenInlineRemoval::RemovedFromLeaf);
         Ok(())
     }
 
@@ -12706,6 +13609,12 @@ pub(crate) struct HeldTree {
 }
 
 impl HeldTree {
+    /// The underlying [`VTree`] reference.
+    #[inline]
+    pub(super) fn arc(&self) -> &Arc<VTree> {
+        &self.vtree
+    }
+
     /// The tree's id.
     #[inline]
     pub(crate) fn id(&self) -> u64 {
@@ -16750,6 +17659,7 @@ impl Versioned {
                                             usize::try_from(loc.open_shard).unwrap_or(0),
                                             txn.id,
                                             key.as_slice(),
+                                            OpenInlineRemoval::Committed(ts),
                                         );
                                     }
                                     res
@@ -17489,6 +18399,7 @@ impl Versioned {
                                             usize::try_from(loc.open_shard).unwrap_or(0),
                                             txn.id,
                                             key.as_slice(),
+                                            OpenInlineRemoval::Committed(ts),
                                         );
                                     }
                                     return res;
@@ -17596,7 +18507,11 @@ impl Versioned {
                                     cur = cur.saturating_add(1);
                                 }
                                 for &shard_idx in &open_shards {
-                                    t.remove_all_open_inline_for_txn(shard_idx, txn.id);
+                                    t.remove_all_open_inline_for_txn(
+                                        shard_idx,
+                                        txn.id,
+                                        OpenInlineRemoval::Committed(ts),
+                                    );
                                 }
                                 Ok(())
                             }) {
@@ -18821,6 +19736,7 @@ impl Versioned {
                                 usize::try_from(loc.open_shard).unwrap_or(0),
                                 txn.id,
                                 key,
+                                OpenInlineRemoval::LeftAbortedInLeaf,
                             );
                         });
                     }
@@ -22295,6 +23211,298 @@ impl VersionedOverlay {
             overlay: Arc::new(self),
         }
     }
+}
+
+/// Target parameters for [`VTree::try_count_leaf_optimistic`].
+struct LeafCountTarget<'a> {
+    leaf: u64,
+    hi_exclusive: Option<&'a [u8]>,
+    need_high: bool,
+    all_live: bool,
+}
+
+/// Bounds and cleanliness flag for [`VTree::count_key_range_inner`].
+struct KeyRangeCount<'a> {
+    lo_inclusive: Option<&'a [u8]>,
+    hi_exclusive: Option<&'a [u8]>,
+    all_live: bool,
+}
+
+/// Result of a lock-free seqlock count on one strictly interior leaf page.
+struct OptimisticLeafCount {
+    live: usize,
+    right: Option<u64>,
+    stop_after: bool,
+    high_len: Option<usize>,
+}
+
+type OwnedKeyRange = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+struct CountBatch {
+    vt: Arc<VTree>,
+    db: Arc<super::durable::Database>,
+    snap: Snapshot,
+    conn: Weak<crate::Connection>,
+    ranges: Vec<OwnedKeyRange>,
+    next_range: AtomicUsize,
+    total: AtomicUsize,
+    overflowed: AtomicBool,
+    first_err: Mutex<Option<LimboError>>,
+}
+
+impl CountBatch {
+    fn execute_one(&self, idx: usize, conn: Option<&crate::Connection>) {
+        let Some((lo, hi)) = self.ranges.get(idx) else {
+            return;
+        };
+        match self.vt.count_key_range(
+            &self.db.v.pool,
+            &self.db.v.clock,
+            &self.snap,
+            lo.as_deref(),
+            hi.as_deref(),
+            conn,
+        ) {
+            Ok(part) => {
+                let prev = self.total.fetch_add(part, Ordering::Relaxed);
+                if prev.checked_add(part).is_none() {
+                    self.overflowed.store(true, Ordering::Release);
+                }
+            }
+            Err(err) => {
+                let mut guard = self.first_err.lock();
+                if guard.is_none() {
+                    *guard = Some(err);
+                }
+            }
+        }
+    }
+
+    fn drain_work(&self) {
+        let conn = self.conn.upgrade();
+        loop {
+            let idx = self.next_range.fetch_add(1, Ordering::Relaxed);
+            if idx >= self.ranges.len() {
+                break;
+            }
+            self.execute_one(idx, conn.as_deref());
+        }
+    }
+}
+
+impl crate::vdbe::morsel::PoolTask for CountBatch {
+    fn run_worker(&self, _helper_slot: usize) {
+        self.drain_work();
+    }
+}
+
+/// Zero-allocation B-link descent to the leaf page holding `start_key` (or leftmost leaf when
+/// `None`) using a stack page buffer and optimistic reads, eliminating per-morsel `Descender`
+/// heap allocations.
+fn descend_rowid_leaf_zero_alloc(
+    vt: &VTree,
+    pool: &Pool,
+    start_key: Option<&[u8]>,
+    page_buf: &mut [u8; page::PAGE_SIZE],
+) -> Result<u64> {
+    let mut page_no = vt.tree().root();
+    let max_pages = pool.allocated().saturating_add(1);
+    for _ in 0..super::blink::MAX_LEVELS {
+        let mut moves = 0u64;
+        loop {
+            if pool.try_read_page_optimistic(page_no, page_buf)?.is_none() {
+                let guard = pool.read(page_no)?;
+                page_buf.copy_from_slice(&guard);
+            }
+            if let Some(sk) = start_key {
+                if page::high(page_buf)?.is_some_and(|h| h <= sk) {
+                    let Some(next) = page::right(page_buf)? else {
+                        break;
+                    };
+                    moves = moves.saturating_add(1);
+                    if moves > max_pages {
+                        return Err(LimboError::Corrupt(
+                            "versioned b-link descent exceeded allocated pages".into(),
+                        ));
+                    }
+                    page_no = next;
+                    continue;
+                }
+            }
+            break;
+        }
+        if page::level(page_buf)? == 0 {
+            return Ok(page_no);
+        }
+        page_no = match start_key {
+            None => page::first(page_buf)?,
+            Some(sk) => {
+                let count = page::count(page_buf)?;
+                let (mut lo, mut hi) = (0usize, count);
+                while lo < hi {
+                    let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+                    if page::key(page_buf, mid)? <= sk {
+                        lo = mid.saturating_add(1);
+                    } else {
+                        hi = mid;
+                    }
+                }
+                match lo.checked_sub(1) {
+                    None => page::first(page_buf)?,
+                    Some(i) => page::child(page_buf, i)?,
+                }
+            }
+        };
+    }
+    Err(LimboError::Corrupt(
+        "versioned b-link tree exceeds MAX_LEVELS".into(),
+    ))
+}
+
+/// Zero-allocation raw-payload scan over visible rows of rowid `tree` at `snap` with
+/// `lower_exclusive < rowid <= upper_inclusive`. Uses lock-free optimistic page copies when no
+/// MVCC version heads or graveyard entries apply, handing inline record slices directly to `each`
+/// without per-row heap allocations and reassembling overflow records only when `overflow::continues`
+/// is set.
+pub(crate) fn scan_versioned_rowid_range_raw(
+    db: &super::durable::Database,
+    snap: &Snapshot,
+    tree: u64,
+    lower_exclusive: Option<i64>,
+    upper_inclusive: Option<i64>,
+    mut each: impl FnMut(i64, &[u8]) -> Result<bool>,
+) -> Result<()> {
+    let start_key = match lower_exclusive {
+        None => None,
+        Some(lo) => match lo.checked_add(1) {
+            Some(first_rowid) => Some(super::cursor::rowid_key(first_rowid)),
+            None => return Ok(()),
+        },
+    };
+    let upper_key = upper_inclusive.map(super::cursor::rowid_key);
+    let held = db.v.tree_arc(tree, snap)?;
+    let vt = held.arc();
+
+    let mut page_buf = [0u8; page::PAGE_SIZE];
+    let mut join_descender: Option<Descender> = None;
+    let mut leaf = descend_rowid_leaf_zero_alloc(
+        vt,
+        &db.v.pool,
+        start_key.as_ref().map(|k| k.as_slice()),
+        &mut page_buf,
+    )?;
+
+    let mut overflow_buf: Vec<u8> = Vec::new();
+    let mut last_emitted: Option<i64> = lower_exclusive;
+    let mut first_leaf = true;
+    let mut steps = 0u64;
+
+    loop {
+        steps = steps.saturating_add(1);
+        let max_pages = db.v.pool.allocated().saturating_add(1);
+        if steps > max_pages {
+            return Err(LimboError::Corrupt(
+                "versioned b-link raw leaf walk exceeded allocated pages".into(),
+            ));
+        }
+
+        // Fast lock-free optimistic path when neither graveyard nor version heads apply.
+        let clean_opt = if !vt.needs_graveyard(snap.start) {
+            let h0 = vt.head_state.load(Ordering::Acquire);
+            (h0 & HEAD_ANY_BIT) == 0
+                && db
+                    .v
+                    .pool
+                    .try_read_page_optimistic(leaf, &mut page_buf)?
+                    .is_some()
+                && vt.head_state.load(Ordering::Acquire) == h0
+                && !vt.needs_graveyard(snap.start)
+                && page::kind(&page_buf)? == page::Kind::Leaf
+        } else {
+            false
+        };
+
+        if !clean_opt {
+            return super::columns_path::scan_versioned_rowid_range(
+                db,
+                snap,
+                tree,
+                last_emitted,
+                upper_inclusive,
+                each,
+            );
+        }
+
+        let count = page::count(&page_buf)?;
+        let high = page::high(&page_buf)?;
+        let right = page::right(&page_buf)?;
+        // Under a concurrent B-link split, follow right siblings until high > start_key.
+        if first_leaf
+            && start_key
+                .as_ref()
+                .is_some_and(|sk| high.is_some_and(|h| h <= sk.as_slice()))
+        {
+            let Some(next) = right else {
+                break;
+            };
+            leaf = next;
+            continue;
+        }
+        let mut past_upper = false;
+        for i in 0..count {
+            let key = page::key(&page_buf, i)?;
+            let rowid = super::cursor::key_rowid(key)?;
+            if last_emitted.is_some_and(|lo| rowid <= lo) {
+                continue;
+            }
+            if upper_inclusive.is_some_and(|hi| rowid > hi) {
+                past_upper = true;
+                break;
+            }
+            let (flags, inline_writer, value) = page::leaf_cell(&page_buf, i)?;
+            if let Some(w) = inline_writer {
+                if !vt.inline_writer_seen(&db.v.clock, snap, w)? || flags.removed {
+                    continue;
+                }
+            } else if flags.removed {
+                if flags.versioned {
+                    return Err(LimboError::InternalError(
+                        "versioned storage: a versioned cell with no versions beside it".into(),
+                    ));
+                }
+                continue;
+            }
+            last_emitted = Some(rowid);
+            let cont = if overflow::continues(key, value) {
+                overflow_buf.clear();
+                overflow_buf
+                    .try_reserve(value.len())
+                    .map_err(|_| LimboError::OutOfMemory)?;
+                overflow_buf.extend_from_slice(value);
+                let key_bytes = super::cursor::rowid_key(rowid);
+                let jd = join_descender.get_or_insert_with(Descender::new);
+                db.join(jd, snap, tree, &key_bytes, &mut overflow_buf)?;
+                each(rowid, &overflow_buf)?
+            } else {
+                each(rowid, value)?
+            };
+            if !cont {
+                return Ok(());
+            }
+        }
+        let high_past_upper = upper_key
+            .as_ref()
+            .is_some_and(|uk| high.is_some_and(|h| h > uk.as_slice()));
+        if past_upper || high_past_upper {
+            break;
+        }
+        let Some(next) = right else {
+            break;
+        };
+        leaf = next;
+        first_leaf = false;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

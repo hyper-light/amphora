@@ -76,6 +76,16 @@ mod imp {
             self.registration.note_ready(direction);
         }
 
+        /// Whether `direction` was found with nothing to tell since the driver was last waited on.
+        pub(crate) fn drained(&self, direction: Readiness) -> bool {
+            self.registration.drained(direction)
+        }
+
+        /// The stream's tag on the driver, its own among the sockets its process opens.
+        pub(crate) fn tag(&self) -> u64 {
+            crate::interests::socket_tag_of_gen(self.raw_id(), self.registration.generation())
+        }
+
         /// Builds a generation-tagged readiness target for `direction`, consuming any pending `EAGAIN`.
         pub(crate) fn target(&self, direction: Readiness) -> crate::readiness::Target {
             crate::readiness::Target::Socket {
@@ -295,6 +305,15 @@ mod imp {
         )?;
         let _ = stream;
         Ok(())
+    }
+
+    /// Acknowledges now what was read, which Linux may be putting off to send with an answer (`TCP_QUICKACK`,
+    /// tcp(7): for this once, not for good). Where it is refused, and on macOS, which has no such call, the
+    /// acknowledgement goes when the kernel sends it.
+    pub(crate) fn acknowledge(stream: &Stream) {
+        #[cfg(target_os = "linux")]
+        let _ = rustix::net::sockopt::set_tcp_quickack(&stream.fd, true);
+        let _ = stream;
     }
 
     /// Whether `TCP_NODELAY` is set, read back.
@@ -564,6 +583,16 @@ mod imp {
             self.registration.note_ready(direction);
         }
 
+        /// Whether `direction` was found with nothing to tell since the driver was last waited on.
+        pub(crate) fn drained(&self, direction: Readiness) -> bool {
+            self.registration.drained(direction)
+        }
+
+        /// The stream's tag on the driver, its own among the sockets its process opens.
+        pub(crate) fn tag(&self) -> u64 {
+            crate::interests::socket_tag_of_gen(self.raw_id(), self.registration.generation())
+        }
+
         /// Builds a generation-tagged readiness target for `direction`.
         pub(crate) fn target(&self, direction: Readiness) -> crate::readiness::Target {
             crate::readiness::Target::Socket {
@@ -823,6 +852,9 @@ mod imp {
         )
     }
 
+    /// Windows has no call that acknowledges what was read: it goes when the system sends it.
+    pub(crate) fn acknowledge(_stream: &Stream) {}
+
     /// Windows raises no `SIGPIPE`.
     pub(crate) fn set_no_sigpipe(_stream: &Stream) -> Result<(), RtError> {
         Ok(())
@@ -904,9 +936,10 @@ mod imp {
 #[cfg(unix)]
 pub(crate) use imp::{set_reuseaddr, set_reuseport};
 pub(crate) use imp::{
-    OwnedStream, Stream, accept, adopt, bind, connect, into_owned, listen, local_addr, nodelay,
-    notsent_lowat, peer_addr, read, read_vectored, set_no_sigpipe, set_notsent_lowat, set_options,
-    set_user_timeout, shutdown, stream_socket, take_error, user_timeout_ms, write, write_vectored,
+    OwnedStream, Stream, accept, acknowledge, adopt, bind, connect, into_owned, listen, local_addr,
+    nodelay, notsent_lowat, peer_addr, read, read_vectored, set_no_sigpipe, set_notsent_lowat,
+    set_options, set_user_timeout, shutdown, stream_socket, take_error, user_timeout_ms, write,
+    write_vectored,
 };
 
 /// A stream socket of `addr`'s family, bound to it.

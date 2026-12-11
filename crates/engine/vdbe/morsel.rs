@@ -19,7 +19,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::alloc::TryClone;
@@ -137,18 +137,29 @@ impl MachineCosts {
             worker_start: MeanNanos::default(),
             dispatch: MeanNanos::default(),
         };
+        let helpers = cores.get().saturating_sub(1).max(1);
         let before = Instant::now();
-        let began = std::thread::scope(|scope| {
-            let handle = std::thread::Builder::new()
-                .spawn_scoped(scope, Instant::now)
-                .map_err(MorselError::Spawn)?;
-            handle
-                .join()
-                .map_err(|_| MorselError::WorkerLost { worker: 1 })
+        std::thread::scope(|scope| -> Result<(), MorselError> {
+            let mut handles = Vec::new();
+            handles.try_reserve_exact(helpers)?;
+            for _ in 0..helpers {
+                let handle = std::thread::Builder::new()
+                    .spawn_scoped(scope, || {})
+                    .map_err(MorselError::Spawn)?;
+                handles.push(handle);
+            }
+            for (idx, handle) in handles.into_iter().enumerate() {
+                handle.join().map_err(|_| MorselError::WorkerLost {
+                    worker: idx.saturating_add(1),
+                })?;
+            }
+            Ok(())
         })?;
+        // Measure contended multi-thread scoped lifecycle (spawn + join + stack teardown) per
+        // helper so `choose_degree` prices OS thread overhead accurately without picked constants.
         costs
             .worker_start
-            .record(nanos(began.saturating_duration_since(before)));
+            .record(nanos(before.elapsed()) / helpers as f64);
         let next = AtomicUsize::new(0);
         let before = Instant::now();
         next.fetch_add(1, Ordering::Relaxed);
@@ -269,36 +280,45 @@ fn morsel_rows(n: f64, k: f64, row_nanos: f64, dispatch: f64, most: usize) -> us
 /// The statement's memory, shared by its workers: each charge is refused once the total would pass
 /// the limit, so no worker allocates past what the statement has left.
 #[derive(Debug)]
-pub struct MemoryBudget {
+struct MemoryBudgetInner {
     limit: usize,
     used: AtomicUsize,
+}
+
+#[derive(Clone, Debug)]
+pub struct MemoryBudget {
+    inner: std::sync::Arc<MemoryBudgetInner>,
 }
 
 impl MemoryBudget {
     pub fn new(limit: usize) -> Self {
         MemoryBudget {
-            limit,
-            used: AtomicUsize::new(0),
+            inner: std::sync::Arc::new(MemoryBudgetInner {
+                limit,
+                used: AtomicUsize::new(0),
+            }),
         }
     }
 
     pub fn limit(&self) -> usize {
-        self.limit
+        self.inner.limit
     }
 
     pub fn charge(&self, bytes: usize) -> Result<(), MorselError> {
         if bytes == 0 {
             return Ok(());
         }
-        self.used
+        self.inner
+            .used
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes).filter(|total| *total <= self.limit)
+                used.checked_add(bytes)
+                    .filter(|total| *total <= self.inner.limit)
             })
             .map(|_| ())
             .map_err(|used| MorselError::MemoryBudget {
                 asked: bytes,
                 used,
-                budget: self.limit,
+                budget: self.inner.limit,
             })
     }
 
@@ -309,6 +329,7 @@ impl MemoryBudget {
             return;
         }
         let _ = self
+            .inner
             .used
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 Some(used.saturating_sub(bytes))
@@ -316,7 +337,7 @@ impl MemoryBudget {
     }
 
     pub fn used(&self) -> usize {
-        self.used.load(Ordering::Acquire)
+        self.inner.used.load(Ordering::Acquire)
     }
 }
 
@@ -598,19 +619,23 @@ fn execute_at_with_seed<P: Pipeline>(
             if let Err(error) = ran {
                 stop.store(true, Ordering::Relaxed);
                 pipeline.refund(partial, budget);
+                let now = Instant::now();
                 return WorkerResult {
                     partial: Err(error),
                     claim_nanos,
                     claims,
-                    began: Instant::now(),
+                    began: now,
+                    finished: now,
                 };
             }
         }
+        let now = Instant::now();
         WorkerResult {
             partial: Ok(partial),
             claim_nanos,
             claims,
-            began: Instant::now(),
+            began: now,
+            finished: now,
         }
     };
     let work = &work;
@@ -625,6 +650,7 @@ fn execute_at_with_seed<P: Pipeline>(
                 let began = Instant::now();
                 let mut result = work(pipeline.empty_for(workers, budget));
                 result.began = began;
+                result.finished = Instant::now();
                 result
             });
             match spawned {
@@ -648,9 +674,16 @@ fn execute_at_with_seed<P: Pipeline>(
         results.push(mine);
         let mut lost = None;
         for (worker, (spawned_at, handle)) in handles.into_iter().enumerate() {
+            let join_start = Instant::now();
             match handle.join() {
                 Ok(result) => {
-                    starts.push(nanos(result.began.saturating_duration_since(spawned_at)));
+                    let teardown =
+                        Instant::now().saturating_duration_since(result.finished.max(join_start));
+                    let lifecycle = result
+                        .began
+                        .saturating_duration_since(spawned_at)
+                        .saturating_add(teardown);
+                    starts.push(nanos(lifecycle));
                     results.push(result);
                 }
                 Err(_) => lost = Some(worker.saturating_add(1)),
@@ -735,6 +768,682 @@ struct WorkerResult<T> {
     claim_nanos: f64,
     claims: u64,
     began: Instant,
+    finished: Instant,
+}
+
+/// A `'static` parallel wave task executed by persistent [`MorselWorkerPool`] workers (zero
+/// `unsafe`, zero per-query OS thread spawn/teardown).
+pub(crate) trait PoolTask: Send + Sync + 'static {
+    fn run_worker(&self, helper_slot: usize);
+}
+
+const WAVE_CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
+
+struct PoolWave {
+    epoch: u64,
+    task: std::sync::Arc<dyn PoolTask>,
+    max_helpers: usize,
+    /// High bit = `closed`; low bits = number of helpers that entered this wave.
+    entered_and_closed: AtomicUsize,
+    finished: AtomicUsize,
+    panicked: AtomicBool,
+    caller: std::thread::Thread,
+}
+
+impl PoolWave {
+    fn new(
+        epoch: u64,
+        task: std::sync::Arc<dyn PoolTask>,
+        max_helpers: usize,
+        caller: std::thread::Thread,
+    ) -> Self {
+        Self {
+            epoch,
+            task,
+            max_helpers,
+            entered_and_closed: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
+            panicked: AtomicBool::new(false),
+            caller,
+        }
+    }
+
+    /// Lock-free entry returning a unique helper slot index `0..max_helpers` for this wave.
+    fn try_enter(&self) -> Option<usize> {
+        let mut cur = self.entered_and_closed.load(Ordering::Acquire);
+        loop {
+            if (cur & WAVE_CLOSED_BIT) != 0 || cur >= self.max_helpers {
+                return None;
+            }
+            match self.entered_and_closed.compare_exchange_weak(
+                cur,
+                cur.saturating_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(cur),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn close_and_wait(&self) -> Result<usize, MorselError> {
+        // SeqCst pairs with `WaveExitGuard::drop`'s SeqCst `finished.fetch_add` (Dekker barrier)
+        // so neither side can miss the other's write and lose the final wakeup.
+        let prev = self
+            .entered_and_closed
+            .fetch_or(WAVE_CLOSED_BIT, Ordering::SeqCst);
+        let entered = prev & !WAVE_CLOSED_BIT;
+        while self.finished.load(Ordering::SeqCst) < entered {
+            std::thread::park();
+        }
+        if self.panicked.load(Ordering::Acquire) {
+            Err(MorselError::WorkerLost { worker: 1 })
+        } else {
+            Ok(entered.saturating_add(1))
+        }
+    }
+}
+
+struct WaveExitGuard<'a> {
+    wave: &'a PoolWave,
+    completed: bool,
+}
+
+impl Drop for WaveExitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.wave.panicked.store(true, Ordering::Release);
+        }
+        let done = self
+            .wave
+            .finished
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        let state = self.wave.entered_and_closed.load(Ordering::SeqCst);
+        if (state & WAVE_CLOSED_BIT) != 0 && done >= (state & !WAVE_CLOSED_BIT) {
+            self.wave.caller.unpark();
+        }
+    }
+}
+
+#[repr(align(128))]
+struct HelperSlot {
+    target_epoch: AtomicU64,
+    thread: std::sync::OnceLock<std::thread::Thread>,
+}
+
+struct PoolShared {
+    active_wave: arc_swap::ArcSwapOption<PoolWave>,
+    slots: Vec<HelperSlot>,
+    ready_count: AtomicUsize,
+    ping_acks: AtomicUsize,
+    init_waiter: std::sync::OnceLock<std::thread::Thread>,
+}
+
+struct DispatchGuard<'a> {
+    pool: &'a MorselWorkerPool,
+}
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        self.pool.shared.active_wave.store(None);
+        self.pool.dispatch_busy.store(false, Ordering::Release);
+    }
+}
+
+/// Lazily spawned lock-free persistent `'static` worker pool (`cores - 1` helper threads derived
+/// from `available_parallelism()`, zero picked constants, zero `unsafe`, zero shared mutexes).
+/// Idle workers sleep in `std::thread::park()` (0% idle CPU) and wake via targeted `Thread::unpark`.
+pub(crate) struct MorselWorkerPool {
+    shared: std::sync::Arc<PoolShared>,
+    dispatch_busy: AtomicBool,
+    epoch: AtomicU64,
+    cores: NonZeroUsize,
+    helpers: usize,
+    wakeup_nanos: f64,
+    dispatch_nanos: f64,
+}
+
+impl MorselWorkerPool {
+    fn new() -> Option<Self> {
+        let cores = std::thread::available_parallelism().ok()?;
+        let helpers = cores.get().saturating_sub(1);
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(helpers).ok()?;
+        for _ in 0..helpers {
+            slots.push(HelperSlot {
+                target_epoch: AtomicU64::new(0),
+                thread: std::sync::OnceLock::new(),
+            });
+        }
+        let shared = std::sync::Arc::new(PoolShared {
+            active_wave: arc_swap::ArcSwapOption::empty(),
+            slots,
+            ready_count: AtomicUsize::new(0),
+            ping_acks: AtomicUsize::new(0),
+            init_waiter: std::sync::OnceLock::new(),
+        });
+        let _ = shared.init_waiter.set(std::thread::current());
+        let mut spawned = 0usize;
+        for idx in 0..helpers {
+            let pool_shared = std::sync::Arc::clone(&shared);
+            let builder = std::thread::Builder::new().name(format!("amphora-morsel-{idx}"));
+            if builder
+                .spawn(move || {
+                    let Some(slot) = pool_shared.slots.get(idx) else {
+                        return;
+                    };
+                    let _ = slot.thread.set(std::thread::current());
+                    let _ = pool_shared.ready_count.fetch_add(1, Ordering::SeqCst);
+                    if let Some(waiter) = pool_shared.init_waiter.get() {
+                        waiter.unpark();
+                    }
+                    let mut seen_epoch = 0u64;
+                    loop {
+                        while slot.target_epoch.load(Ordering::Acquire) == seen_epoch {
+                            std::thread::park();
+                        }
+                        let next = slot.target_epoch.load(Ordering::Acquire);
+                        seen_epoch = next;
+                        if next == 1 {
+                            let _ = pool_shared.ping_acks.fetch_add(1, Ordering::SeqCst);
+                            if let Some(waiter) = pool_shared.init_waiter.get() {
+                                waiter.unpark();
+                            }
+                            continue;
+                        }
+                        let wave_guard = pool_shared.active_wave.load();
+                        let Some(wave_ref) = wave_guard.as_ref() else {
+                            continue;
+                        };
+                        if wave_ref.epoch != next {
+                            continue;
+                        }
+                        let wave = std::sync::Arc::clone(wave_ref);
+                        drop(wave_guard);
+                        if let Some(helper_slot) = wave.try_enter() {
+                            let mut exit = WaveExitGuard {
+                                wave: &wave,
+                                completed: false,
+                            };
+                            wave.task.run_worker(helper_slot);
+                            exit.completed = true;
+                        }
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+            spawned = spawned.saturating_add(1);
+        }
+        // Wait for every spawned helper to register its Thread handle, then measure one live
+        // unpark round-trip per helper so `choose_degree` prices wakeups from real hardware cost.
+        let wakeup_nanos = if spawned > 0 {
+            while shared.ready_count.load(Ordering::SeqCst) < spawned {
+                std::thread::park();
+            }
+            let before = Instant::now();
+            for slot in shared.slots.iter().take(spawned) {
+                slot.target_epoch.store(1, Ordering::Release);
+                if let Some(t) = slot.thread.get() {
+                    t.unpark();
+                }
+            }
+            while shared.ping_acks.load(Ordering::SeqCst) < spawned {
+                std::thread::park();
+            }
+            (nanos(before.elapsed()) / spawned as f64).max(1.0)
+        } else {
+            1.0
+        };
+        let dispatch_counter = AtomicUsize::new(0);
+        let samples = cores.get().max(1);
+        let d0 = Instant::now();
+        for _ in 0..samples {
+            dispatch_counter.fetch_add(1, Ordering::Relaxed);
+        }
+        let dispatch_nanos = (nanos(d0.elapsed()) / samples as f64).max(1.0);
+        Some(Self {
+            shared,
+            dispatch_busy: AtomicBool::new(false),
+            epoch: AtomicU64::new(1),
+            cores,
+            helpers: spawned,
+            wakeup_nanos,
+            dispatch_nanos,
+        })
+    }
+
+    pub(crate) fn costs(&self, cap: Option<NonZeroUsize>) -> MachineCosts {
+        let mut costs = MachineCosts::stated(self.cores, self.wakeup_nanos, self.dispatch_nanos);
+        costs.cap(cap);
+        costs
+    }
+
+    /// Tries to dispatch `task` across up to `workers` threads (including the caller running
+    /// `caller_work`) using zero mutexes and targeted per-helper unparks. Returns `Ok(None)`
+    /// without running `caller_work` if another wave currently owns the pool.
+    pub(crate) fn try_dispatch_wave<T: PoolTask, R>(
+        &self,
+        task: std::sync::Arc<T>,
+        workers: usize,
+        caller_work: impl FnOnce() -> R,
+    ) -> Result<Option<(R, usize)>, MorselError> {
+        let want_helpers = workers.saturating_sub(1).min(self.helpers);
+        if want_helpers == 0 {
+            return Ok(Some((caller_work(), 1)));
+        }
+        if self
+            .dispatch_busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let _guard = DispatchGuard { pool: self };
+        let mut next_epoch = self.epoch.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if next_epoch <= 1 {
+            next_epoch = 2;
+            self.epoch.store(2, Ordering::Relaxed);
+        }
+        let task: std::sync::Arc<dyn PoolTask> = task;
+        let wave = std::sync::Arc::new(PoolWave::new(
+            next_epoch,
+            task,
+            want_helpers,
+            std::thread::current(),
+        ));
+        self.shared
+            .active_wave
+            .store(Some(std::sync::Arc::clone(&wave)));
+        for slot in self.shared.slots.iter().take(want_helpers) {
+            slot.target_epoch.store(next_epoch, Ordering::Release);
+            if let Some(t) = slot.thread.get() {
+                t.unpark();
+            }
+        }
+        let out = caller_work();
+        self.shared.active_wave.store(None);
+        let participated = wave.close_and_wait()?;
+        Ok(Some((out, participated)))
+    }
+
+    /// Runs `task` across up to `workers` threads (including the caller running `caller_work`),
+    /// falling back directly to the caller thread when another concurrent query holds the pool.
+    pub(crate) fn run_wave_with_caller<T: PoolTask, R>(
+        &self,
+        task: std::sync::Arc<T>,
+        workers: usize,
+        caller_work: impl FnOnce() -> R,
+    ) -> Result<(R, usize), MorselError> {
+        let mut caller_opt = Some(caller_work);
+        if let Some(done) =
+            self.try_dispatch_wave(task, workers, || caller_opt.take().map(|f| f()))?
+        {
+            if let Some(out) = done.0 {
+                return Ok((out, done.1));
+            }
+        }
+        match caller_opt {
+            Some(f) => Ok((f(), 1)),
+            None => Err(MorselError::WorkerLost { worker: 0 }),
+        }
+    }
+}
+
+pub(crate) fn morsel_worker_pool() -> Option<&'static MorselWorkerPool> {
+    static POOL: std::sync::OnceLock<Option<MorselWorkerPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(MorselWorkerPool::new).as_ref()
+}
+
+#[repr(align(128))]
+struct HelperResultSlot<T> {
+    result: crate::sync::Mutex<Option<WorkerResult<T>>>,
+}
+
+struct OwnedMorselJob<P: Pipeline + Send + 'static>
+where
+    P::Partial: 'static,
+{
+    pipeline: std::sync::Arc<P>,
+    budget: MemoryBudget,
+    first: usize,
+    total: usize,
+    morsel_rows: usize,
+    morsels: usize,
+    workers: usize,
+    next: AtomicUsize,
+    stop: AtomicBool,
+    helper_slots: Vec<HelperResultSlot<P::Partial>>,
+}
+
+impl<P: Pipeline + Send + 'static> OwnedMorselJob<P>
+where
+    P::Partial: 'static,
+{
+    fn claim_and_run(&self, mut partial: P::Partial) -> WorkerResult<P::Partial> {
+        let mut claims = 0u64;
+        loop {
+            if self.pipeline.done() {
+                break;
+            }
+            let index = self.next.fetch_add(1, Ordering::Relaxed);
+            claims = claims.saturating_add(1);
+            if index >= self.morsels || self.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let low = index
+                .checked_mul(self.morsel_rows)
+                .and_then(|offset| offset.checked_add(self.first))
+                .ok_or(MorselError::Overflow {
+                    what: "a morsel's first row",
+                });
+            let ran = low.and_then(|low| {
+                self.pipeline.run(
+                    low..low.saturating_add(self.morsel_rows).min(self.total),
+                    &mut partial,
+                    &self.budget,
+                )
+            });
+            if let Err(error) = ran {
+                self.stop.store(true, Ordering::Relaxed);
+                self.pipeline.refund(partial, &self.budget);
+                let now = Instant::now();
+                return WorkerResult {
+                    partial: Err(error),
+                    claim_nanos: 0.0,
+                    claims,
+                    began: now,
+                    finished: now,
+                };
+            }
+        }
+        let now = Instant::now();
+        WorkerResult {
+            partial: Ok(partial),
+            claim_nanos: 0.0,
+            claims,
+            began: now,
+            finished: now,
+        }
+    }
+}
+
+impl<P: Pipeline + Send + 'static> PoolTask for OwnedMorselJob<P>
+where
+    P::Partial: 'static,
+{
+    fn run_worker(&self, helper_slot: usize) {
+        let began = Instant::now();
+        let mut result = self.claim_and_run(self.pipeline.empty_for(self.workers, &self.budget));
+        result.began = began;
+        result.finished = Instant::now();
+        if let Some(slot) = self.helper_slots.get(helper_slot) {
+            *slot.result.lock() = Some(result);
+        } else if let Ok(partial) = result.partial {
+            self.pipeline.refund(partial, &self.budget);
+        }
+    }
+}
+
+/// Runs a `'static` pipeline on the persistent [`MorselWorkerPool`] using live measured pool
+/// wakeup costs (`choose_degree`), eliminating per-query OS thread spawn/teardown overhead.
+pub fn execute_owned<P: Pipeline + Send + 'static>(
+    pipeline: std::sync::Arc<P>,
+    mode: ParallelMode,
+    costs: &mut MachineCosts,
+    budget: &MemoryBudget,
+) -> Result<(P::Partial, RunStats), MorselError>
+where
+    P::Partial: 'static,
+{
+    let total = pipeline.rows();
+    let mut partial = pipeline.empty();
+    let mut stats = RunStats {
+        workers: 1,
+        ..RunStats::default()
+    };
+    if mode != ParallelMode::On {
+        if let Err(err) = pipeline.run(0..total, &mut partial, budget) {
+            pipeline.refund(partial, budget);
+            return Err(err);
+        }
+        stats.morsels = 1;
+        stats.morsel_rows = total;
+        stats.pilot_rows = total;
+        return Ok((partial, stats));
+    }
+    let Some(pool) = morsel_worker_pool() else {
+        return execute(&*pipeline, mode, costs, budget);
+    };
+    let mut pool_costs = pool.costs(Some(costs.cores()));
+    let mut using_stated = false;
+    if let (Some(stated), Some(measured)) =
+        (costs.worker_start.mean(), pool_costs.worker_start.mean())
+    {
+        if stated < measured {
+            pool_costs = costs.clone();
+            using_stated = true;
+        }
+    }
+    let Some(start_nanos) = pool_costs.worker_start.mean() else {
+        if let Err(err) = pipeline.run(0..total, &mut partial, budget) {
+            pipeline.refund(partial, budget);
+            return Err(err);
+        }
+        stats.morsels = 1;
+        stats.morsel_rows = total;
+        stats.pilot_rows = total;
+        return Ok((partial, stats));
+    };
+    let began = Instant::now();
+    let mut done = 0usize;
+    let mut size = 1usize;
+    let mut first_nanos = 0.0f64;
+    let mut rest_nanos = 0.0f64;
+    let mut rest_calls = 0usize;
+    let mut rest_units = 0usize;
+    while done < total && !pipeline.done() {
+        let end = done.saturating_add(size).min(total);
+        let units = end.saturating_sub(done);
+        let call_start = Instant::now();
+        if let Err(err) = pipeline.run(done..end, &mut partial, budget) {
+            pipeline.refund(partial, budget);
+            return Err(err);
+        }
+        let call_ns = nanos(call_start.elapsed());
+        if stats.morsels == 0 {
+            first_nanos = call_ns;
+        } else {
+            rest_nanos += call_ns;
+            rest_calls = rest_calls.saturating_add(1);
+            rest_units = rest_units.saturating_add(units);
+        }
+        stats.morsels = stats.morsels.saturating_add(1);
+        done = end;
+        // Run at least a second pilot call (`size = 2`) when total >= 3 so fixed per-morsel setup
+        // cost (e.g., B-tree root-to-leaf descent) can be separated from marginal per-unit work.
+        let need_setup_sample = !using_stated && stats.morsels == 1 && total >= 3;
+        if !need_setup_sample && nanos(began.elapsed()) >= start_nanos {
+            break;
+        }
+        size = size.saturating_mul(2);
+    }
+    stats.pilot_rows = done;
+    let rest = total.saturating_sub(done);
+    if rest == 0 || pipeline.done() {
+        return Ok((partial, stats));
+    }
+    let total_pilot_nanos = nanos(began.elapsed());
+    let mean_row_nanos = (total_pilot_nanos / done.max(1) as f64).max(1.0);
+    let (row_nanos, degree_costs) = if !using_stated && rest_calls > 0 && rest_units > rest_calls {
+        let denom = rest_units.saturating_sub(rest_calls) as f64;
+        let marginal = (rest_nanos - (rest_calls as f64) * first_nanos) / denom;
+        let (r, setup) = if marginal.is_finite() && marginal > 0.0 && marginal <= first_nanos {
+            (marginal, (first_nanos - marginal).max(0.0))
+        } else {
+            (mean_row_nanos, (first_nanos - mean_row_nanos).max(0.0))
+        };
+        let eff_dispatch = pool_costs.dispatch.mean().unwrap_or(1.0) + setup;
+        (
+            r,
+            MachineCosts::stated(pool_costs.cores(), start_nanos, eff_dispatch),
+        )
+    } else {
+        (mean_row_nanos, pool_costs)
+    };
+    let degree = choose_degree(mode, rest, row_nanos, &degree_costs);
+    let (combined, run) = execute_owned_at_with_seed(
+        pipeline,
+        done,
+        degree,
+        pool,
+        Some(costs),
+        budget,
+        Some(partial),
+    )?;
+    stats.workers = run.workers;
+    stats.morsels = stats.morsels.saturating_add(run.morsels);
+    stats.morsel_rows = run.morsel_rows;
+    Ok((combined, stats))
+}
+
+fn execute_owned_at_with_seed<P: Pipeline + Send + 'static>(
+    pipeline: std::sync::Arc<P>,
+    first: usize,
+    degree: Degree,
+    pool: &MorselWorkerPool,
+    costs: Option<&mut MachineCosts>,
+    budget: &MemoryBudget,
+    mut seed: Option<P::Partial>,
+) -> Result<(P::Partial, RunStats), MorselError>
+where
+    P::Partial: 'static,
+{
+    let total = pipeline.rows();
+    let rest = total.saturating_sub(first);
+    let (workers, morsel_rows) = match degree {
+        Degree::Parallel {
+            workers,
+            morsel_rows,
+        } if workers.get() > 1 && rest > 0 => (workers.get(), morsel_rows.get()),
+        _ => {
+            let mut partial = seed.unwrap_or_else(|| pipeline.empty_for(1, budget));
+            if let Err(err) = pipeline.run(first..total.max(first), &mut partial, budget) {
+                pipeline.refund(partial, budget);
+                return Err(err);
+            }
+            return Ok((
+                partial,
+                RunStats {
+                    workers: 1,
+                    morsels: 1,
+                    morsel_rows: rest,
+                    pilot_rows: 0,
+                },
+            ));
+        }
+    };
+    let morsels = rest.div_ceil(morsel_rows);
+    let want_helpers = workers.saturating_sub(1).min(pool.helpers);
+    let mut helper_slots = Vec::new();
+    helper_slots.try_reserve_exact(want_helpers)?;
+    for _ in 0..want_helpers {
+        helper_slots.push(HelperResultSlot {
+            result: crate::sync::Mutex::new(None),
+        });
+    }
+    let job = std::sync::Arc::new(OwnedMorselJob {
+        pipeline: std::sync::Arc::clone(&pipeline),
+        budget: budget.clone(),
+        first,
+        total,
+        morsel_rows,
+        morsels,
+        workers,
+        next: AtomicUsize::new(0),
+        stop: AtomicBool::new(false),
+        helper_slots,
+    });
+    let dispatched_at = Instant::now();
+    let wave_res = pool.run_wave_with_caller(std::sync::Arc::clone(&job), workers, || {
+        let mut mine_partial = seed
+            .take()
+            .unwrap_or_else(|| job.pipeline.empty_for(workers, &job.budget));
+        job.pipeline
+            .prepare_worker(&mut mine_partial, workers, &job.budget);
+        job.claim_and_run(mine_partial)
+    });
+    let (mine, participated) = match wave_res {
+        Ok(ok) => ok,
+        Err(err) => {
+            if let Some(leftover) = seed {
+                pipeline.refund(leftover, budget);
+            }
+            for slot in &job.helper_slots {
+                if let Some(result) = slot.result.lock().take() {
+                    if let Ok(partial) = result.partial {
+                        pipeline.refund(partial, budget);
+                    }
+                }
+            }
+            return Err(err);
+        }
+    };
+    let mut helper_results = Vec::new();
+    helper_results.try_reserve_exact(job.helper_slots.len())?;
+    for slot in &job.helper_slots {
+        if let Some(result) = slot.result.lock().take() {
+            helper_results.push(result);
+        }
+    }
+    if let Some(costs) = costs {
+        for result in &helper_results {
+            let wake = result.began.saturating_duration_since(dispatched_at);
+            costs.worker_start.record(nanos(wake));
+        }
+    }
+    let mut partials = Vec::new();
+    if let Err(err) = partials.try_reserve_exact(helper_results.len().saturating_add(1)) {
+        if let Ok(partial) = mine.partial {
+            pipeline.refund(partial, budget);
+        }
+        for result in helper_results {
+            if let Ok(partial) = result.partial {
+                pipeline.refund(partial, budget);
+            }
+        }
+        return Err(err.into());
+    }
+    let mut first_err: Option<MorselError> = None;
+    for result in std::iter::once(mine).chain(helper_results) {
+        match result.partial {
+            Ok(partial) => partials.push(partial),
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        for partial in partials {
+            pipeline.refund(partial, budget);
+        }
+        return Err(err);
+    }
+    let merged = pipeline.combine_all(partials, participated, budget)?;
+    Ok((
+        merged,
+        RunStats {
+            workers: participated,
+            morsels,
+            morsel_rows,
+            pilot_rows: 0,
+        },
+    ))
 }
 
 /// A REAL sum kept exact until its one rounding: the non-overlapping partials of Shewchuk's
@@ -1018,6 +1727,120 @@ fn column(row: &[Value], column: usize) -> Result<&Value, MorselError> {
     })
 }
 
+/// Format supported by zero-allocation integer `strftime(..., 'unixepoch')` grouping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateBucketFormat {
+    /// `strftime('%Y', ..., 'unixepoch')` -> `"YYYY"`, bucket key is `year`.
+    Year,
+    /// `strftime('%Y-%m', ..., 'unixepoch')` -> `"YYYY-MM"`, bucket key is `year * 12 + (month - 1)`.
+    YearMonth,
+    /// `strftime('%Y-%m-%d', ..., 'unixepoch')` -> `"YYYY-MM-DD"`, bucket key is `days` since epoch.
+    YearMonthDay,
+}
+
+/// Specification for transforming an integer timestamp column into a zero-alloc date bucket key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DateBucketSpec {
+    pub format: DateBucketFormat,
+    /// Positive integer divisor applied with SQLite truncating integer division (`col / divisor`).
+    pub divisor: i64,
+}
+
+/// Inclusive Unix-second bounds matching SQLite's proleptic Gregorian years `0000-01-01 00:00:00`
+/// through `9999-12-31 23:59:59` (`JD 1721059.5 .. 5373484.5`).
+const UNIX_SECS_YEAR_0000: i64 = -62_167_219_200;
+const UNIX_SECS_YEAR_9999_END: i64 = 253_402_300_799;
+
+/// Converts Unix epoch seconds into a packed sortable integer date-bucket key using Howard
+/// Hinnant's exact civil-from-days algorithm (`chrono`-free, zero allocations). Returns `None`
+/// outside `0000-01-01..=9999-12-31` so callers fall back identically to `exec_strftime`.
+#[inline]
+pub(crate) fn civil_bucket_key(unix_secs: i64, format: DateBucketFormat) -> Option<i64> {
+    if !(UNIX_SECS_YEAR_0000..=UNIX_SECS_YEAR_9999_END).contains(&unix_secs) {
+        return None;
+    }
+    let days = unix_secs.div_euclid(86_400);
+    if matches!(format, DateBucketFormat::YearMonthDay) {
+        return Some(days);
+    }
+    let (year, month, _) = civil_from_days(days)?;
+    match format {
+        DateBucketFormat::Year => Some(year),
+        DateBucketFormat::YearMonth => year
+            .checked_mul(12)
+            .and_then(|ym| ym.checked_add(month.checked_sub(1)?)),
+        DateBucketFormat::YearMonthDay => Some(days),
+    }
+}
+
+#[inline]
+fn civil_from_days(days: i64) -> Option<(i64, i64, i64)> {
+    let z = days.checked_add(719_468)?;
+    let era = z.div_euclid(146_097);
+    let doe = z.checked_sub(era.checked_mul(146_097)?)?;
+    let yoe = doe
+        .checked_sub(doe.checked_div(1_460)?)?
+        .checked_add(doe.checked_div(36_524)?)?
+        .checked_sub(doe.checked_div(146_096)?)?
+        .checked_div(365)?;
+    let y = yoe.checked_add(era.checked_mul(400)?)?;
+    let doy = doe.checked_sub(
+        yoe.checked_mul(365)?
+            .checked_add(yoe.checked_div(4)?)?
+            .checked_sub(yoe.checked_div(100)?)?,
+    )?;
+    let mp = doy.checked_mul(5)?.checked_add(2)?.checked_div(153)?;
+    let day = doy
+        .checked_sub(mp.checked_mul(153)?.checked_add(2)?.checked_div(5)?)?
+        .checked_add(1)?;
+    let month = if mp < 10 {
+        mp.checked_add(3)?
+    } else {
+        mp.checked_sub(9)?
+    };
+    let year = if month <= 2 { y.checked_add(1)? } else { y };
+    Some((year, month, day))
+}
+
+/// Formats a packed integer bucket key produced by [`civil_bucket_key`] back to SQLite `strftime`
+/// text (called once per distinct output group).
+pub(crate) fn format_date_bucket(
+    bucket_key: i64,
+    format: DateBucketFormat,
+) -> Result<Value, MorselError> {
+    match format {
+        DateBucketFormat::Year => Ok(Value::build_text(format!("{bucket_key:04}"))),
+        DateBucketFormat::YearMonth => {
+            let year = bucket_key.div_euclid(12);
+            let month = bucket_key.rem_euclid(12).saturating_add(1);
+            Ok(Value::build_text(format!("{year:04}-{month:02}")))
+        }
+        DateBucketFormat::YearMonthDay => {
+            let (year, month, day) = civil_from_days(bucket_key).ok_or(MorselError::Overflow {
+                what: "a date bucket key",
+            })?;
+            Ok(Value::build_text(format!("{year:04}-{month:02}-{day:02}")))
+        }
+    }
+}
+
+/// Operand source for a raw-scan `LIKE` pattern or `ESCAPE` clause.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LikeOperand {
+    Literal(String),
+    Parameter(NonZeroUsize),
+}
+
+/// `column [NOT] LIKE pattern [ESCAPE escape]` evaluated directly on raw record slices in
+/// [`crate::vdbe::morsel_scan::TableRawRows`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LikeFilter {
+    pub column: usize,
+    pub pattern: LikeOperand,
+    pub escape: Option<LikeOperand>,
+    pub negated: bool,
+}
+
 /// A comparison of a column with a constant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CmpOp {
@@ -1266,7 +2089,7 @@ pub enum Arm {
 pub(crate) const DOUBLE_EXACT: u128 = 1 << 53;
 
 #[derive(Clone, Debug)]
-enum Accumulator {
+pub(crate) enum Accumulator {
     Count(u64),
     /// Integers summed in 128 bits (no overflow before 2^64 rows), REALs exactly; `seen` is false
     /// while only NULLs have come. `pos_bound` and `neg_bound` upper-bound the sum of positive
@@ -1305,7 +2128,7 @@ enum Accumulator {
 }
 
 impl Accumulator {
-    fn new(aggregate: Aggregate, sums: RealSums) -> Self {
+    pub(crate) fn new(aggregate: Aggregate, sums: RealSums) -> Self {
         use crate::function::AggFunc;
         match aggregate {
             Aggregate::Sum(_) | Aggregate::Avg(_) | Aggregate::Total(_)
@@ -1349,7 +2172,7 @@ impl Accumulator {
         }
     }
 
-    fn step(
+    pub(crate) fn step(
         &mut self,
         aggregate: Aggregate,
         row: &[Value],
@@ -1476,7 +2299,7 @@ impl Accumulator {
         Ok(())
     }
 
-    fn merge(&mut self, other: Accumulator) -> Result<(), MorselError> {
+    pub(crate) fn merge(&mut self, other: Accumulator) -> Result<(), MorselError> {
         match (self, other) {
             (Accumulator::Ordered { inputs, .. }, Accumulator::Ordered { inputs: more, .. }) => {
                 inputs.try_reserve(more.len())?;
@@ -2818,6 +3641,107 @@ impl ScanAggregate<'_> {
         }
     }
 
+    /// Returns sorted unique column indices referenced by `filter`, `group_by`, and `aggregates`
+    /// so scanners decode only needed columns and skip unreferenced payloads.
+    pub(crate) fn needed_columns(&self, width: usize) -> Vec<usize> {
+        let mut cols: Vec<usize> = Vec::new();
+        for pred in self.filter {
+            let col = match pred {
+                Predicate::Compare { column, .. }
+                | Predicate::IsNull { column }
+                | Predicate::NotNull { column }
+                | Predicate::Parameter { column, .. } => *column,
+            };
+            if col < width {
+                cols.push(col);
+            }
+        }
+        for &col in self.group_by {
+            if col < width {
+                cols.push(col);
+            }
+        }
+        for agg in self.aggregates {
+            match agg {
+                Aggregate::CountStar => {}
+                Aggregate::Count(c)
+                | Aggregate::Sum(c)
+                | Aggregate::Avg(c)
+                | Aggregate::Total(c)
+                | Aggregate::Min(c)
+                | Aggregate::Max(c) => {
+                    if *c < width {
+                        cols.push(*c);
+                    }
+                }
+                Aggregate::SumCase(case) => {
+                    match case.when {
+                        When::Truthy(c) | When::Compare { column: c, .. } if c < width => {
+                            cols.push(c);
+                        }
+                        _ => {}
+                    }
+                    if let Arm::Column(c) = case.then {
+                        if c < width {
+                            cols.push(c);
+                        }
+                    }
+                    if let Arm::Column(c) = case.otherwise {
+                        if c < width {
+                            cols.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        cols.sort_unstable();
+        cols.dedup();
+        cols
+    }
+
+    /// Merges one pre-aggregated group (`key_vals` + `accs`) into `partial`, combining matching
+    /// group keys identically to [`ScanAggregate::merge`].
+    pub(crate) fn merge_group_accs(
+        &self,
+        key_vals: &[Value],
+        first_row: usize,
+        accs: Vec<Accumulator>,
+        partial: &mut AggregatePartial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        let mut key_refs: smallvec::SmallVec<[KeyPartRef<'_>; 4]> = smallvec::SmallVec::new();
+        for val in key_vals {
+            key_refs.push(key_part_ref(val));
+        }
+        let hash = hash_key_refs(&key_refs);
+        let group_idx = match partial.table.find(hash, &key_refs)? {
+            Some(idx) => {
+                if let Some(group) = partial.table.groups.get_mut(idx) {
+                    if first_row < group.first_row {
+                        group.first_row = first_row;
+                        let dst_reps = partial.table.rep_slice_mut(idx)?;
+                        for (dst, src) in dst_reps.iter_mut().zip(key_vals.iter()) {
+                            *dst = src.try_clone().map_err(|_| MorselError::Alloc)?;
+                        }
+                    }
+                }
+                idx
+            }
+            None => {
+                // Create a synthetic row containing `key_vals` aligned to `self.group_by` slots.
+                // Callers pass `key_vals` in `self.group_by` order (i.e., `group_by == 0..key_vals.len()`).
+                partial
+                    .table
+                    .insert_new_from_row(hash, &key_refs, key_vals, self, first_row, budget)?
+            }
+        };
+        let dst_accs = partial.table.accs_mut(group_idx)?;
+        for (dst, src) in dst_accs.iter_mut().zip(accs) {
+            dst.merge(src)?;
+        }
+        Ok(())
+    }
+
     /// Finalizes all groups into output rows without sorting (`O(groups)`), used when callers
     /// either need no order or apply their own `group_order`.
     pub fn finish_unordered(
@@ -3124,11 +4048,17 @@ impl ScanAggregate<'_> {
     ) -> Result<Vec<Vec<Value>>, MorselError> {
         let mut partial = self.empty();
         if let Some(lowered) = lower_scan_aggregate(self, reals) {
-            let mut driver = JitMorselDriver::new(&lowered, self, executor, dialect)?;
+            let ctx = JitRunCtx {
+                lowered: &lowered,
+                shape: self,
+                executor,
+                dialect,
+            };
+            let mut driver = JitMorselDriver::new(&lowered)?;
             for (pos, row) in self.rows.iter().enumerate() {
-                driver.push_row(row, pos, &mut partial, budget)?;
+                driver.push_row(&ctx, row, pos, &mut partial, budget)?;
             }
-            driver.flush(&mut partial, budget)?;
+            driver.flush(&ctx, &mut partial, budget)?;
         } else {
             for (pos, row) in self.rows.iter().enumerate() {
                 self.fold(row, pos, &mut partial, budget)?;
@@ -3181,8 +4111,17 @@ impl ScanAggregate<'_> {
         }
         let num_keys = self.group_by.len();
         let num_aggs = self.aggregates.len();
-        // Fast path: ungrouped or single non-empty partial with no L2 spill.
-        if num_keys == 0 || workers <= 1 {
+        let total_partial_bytes: usize = non_empty
+            .iter()
+            .map(|p| p.table.charged)
+            .fold(0usize, usize::saturating_add);
+        // Fast path: ungrouped, single worker, or all partials combined fit inside one core's
+        // L2 pre-agg budget (`worker_l2_agg_bytes()` from `MachineProfile`) with zero L2 spills,
+        // avoiding radix allocation and barrier overhead on low-cardinality group tables.
+        if num_keys == 0
+            || workers <= 1
+            || (total_spills == 0 && total_partial_bytes <= worker_l2_agg_bytes())
+        {
             let mut iter = non_empty.into_iter();
             let Some(mut acc) = iter.next() else {
                 return Ok(self.empty());
@@ -3219,7 +4158,193 @@ impl ScanAggregate<'_> {
         let radix_bits = p_count.trailing_zeros();
 
         // Step 2a: scatter each worker's remaining L2 table (and any mismatched spills) into `P`
-        // radix partitions in parallel across `workers` threads.
+        // radix partitions in parallel across `workers` threads (preferring persistent pool).
+        struct ScatterJob {
+            partial_slots: Vec<crate::sync::Mutex<Option<AggregatePartial>>>,
+            next_scatter: AtomicUsize,
+            stop_scatter: AtomicBool,
+            p_count: usize,
+            radix_bits: u32,
+            num_keys: usize,
+            num_aggs: usize,
+            budget: MemoryBudget,
+            helper_out: crate::sync::Mutex<Vec<Result<Vec<Vec<SpillPartition>>, MorselError>>>,
+        }
+        impl ScatterJob {
+            fn run_one(&self) -> Result<Vec<Vec<SpillPartition>>, MorselError> {
+                let budget = &self.budget;
+                let p_count = self.p_count;
+                let radix_bits = self.radix_bits;
+                let num_keys = self.num_keys;
+                let num_aggs = self.num_aggs;
+                let mut local_out: Vec<Vec<SpillPartition>> = Vec::new();
+                loop {
+                    if self.stop_scatter.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = self.next_scatter.fetch_add(1, Ordering::Relaxed);
+                    let Some(slot) = self.partial_slots.get(idx) else {
+                        break;
+                    };
+                    let Some(mut partial) = slot.lock().take() else {
+                        continue;
+                    };
+                    let mut buckets = if partial.spilled.len() == p_count {
+                        std::mem::take(&mut partial.spilled)
+                    } else {
+                        let old_spilled = std::mem::take(&mut partial.spilled);
+                        let mut fresh = Vec::new();
+                        if let Err(err) = fresh.try_reserve_exact(p_count) {
+                            partial.refund(budget);
+                            for s in old_spilled {
+                                s.refund(budget);
+                            }
+                            for vecs in local_out {
+                                for s in vecs {
+                                    s.refund(budget);
+                                }
+                            }
+                            self.stop_scatter.store(true, Ordering::Relaxed);
+                            return Err(err.into());
+                        }
+                        fresh.resize_with(p_count, || SpillPartition::new(num_keys, num_aggs));
+                        for mut old in old_spilled {
+                            if old.is_empty() {
+                                old.refund(budget);
+                                continue;
+                            }
+                            let mut rem_charge = old.charged;
+                            let mut key_refs: smallvec::SmallVec<[KeyPartRef<'_>; 4]> =
+                                smallvec::SmallVec::new();
+                            for g_idx in 0..old.groups.len() {
+                                let group = match old.groups.get(g_idx).copied() {
+                                    Some(g) => g,
+                                    None => break,
+                                };
+                                let step = (|| -> Result<(), MorselError> {
+                                    extract_key_refs(
+                                        group.key,
+                                        &old.arena_bytes,
+                                        &old.multi_parts,
+                                        &mut key_refs,
+                                    )?;
+                                    let r0 = g_idx.saturating_mul(old.num_keys);
+                                    let r1 = r0.saturating_add(old.num_keys);
+                                    let a0 = g_idx.saturating_mul(old.num_aggs);
+                                    let a1 = a0.saturating_add(old.num_aggs);
+                                    let reps = old
+                                        .rep_values
+                                        .get_mut(r0..r1)
+                                        .ok_or(MorselError::Corrupt("rescat reps out of bounds"))?;
+                                    let accs = old
+                                        .accs
+                                        .get_mut(a0..a1)
+                                        .ok_or(MorselError::Corrupt("rescat accs out of bounds"))?;
+                                    let bytes = entry_payload_bytes(&key_refs, reps, old.num_aggs)
+                                        .min(rem_charge);
+                                    rem_charge = rem_charge.saturating_sub(bytes);
+                                    let p = radix_partition_of(group.hash, radix_bits);
+                                    let dst = fresh.get_mut(p).ok_or(MorselError::Overflow {
+                                        what: "radix partition",
+                                    })?;
+                                    dst.push_moved(
+                                        group.hash,
+                                        group.first_row,
+                                        &key_refs,
+                                        reps,
+                                        accs,
+                                        bytes,
+                                    )
+                                })();
+                                if let Err(err) = step {
+                                    budget.release(
+                                        rem_charge.saturating_add(ordered_input_bytes(&old.accs)),
+                                    );
+                                    partial.refund(budget);
+                                    for s in fresh {
+                                        s.refund(budget);
+                                    }
+                                    for vecs in local_out {
+                                        for s in vecs {
+                                            s.refund(budget);
+                                        }
+                                    }
+                                    self.stop_scatter.store(true, Ordering::Relaxed);
+                                    return Err(err);
+                                }
+                            }
+                            if rem_charge > 0 {
+                                budget.release(rem_charge);
+                            }
+                        }
+                        fresh
+                    };
+                    if !partial.table.is_empty() {
+                        if let Err(err) =
+                            partial
+                                .table
+                                .scatter_into(&mut buckets, radix_bits, false, budget)
+                        {
+                            partial.refund(budget);
+                            for s in buckets {
+                                s.refund(budget);
+                            }
+                            for vecs in local_out {
+                                for s in vecs {
+                                    s.refund(budget);
+                                }
+                            }
+                            self.stop_scatter.store(true, Ordering::Relaxed);
+                            return Err(err);
+                        }
+                    } else {
+                        partial.table.refund(budget);
+                    }
+                    for mut combined_table in partial.combined {
+                        if !combined_table.is_empty() {
+                            if let Err(err) =
+                                combined_table.scatter_into(&mut buckets, radix_bits, false, budget)
+                            {
+                                combined_table.refund(budget);
+                                for s in buckets {
+                                    s.refund(budget);
+                                }
+                                for vecs in local_out {
+                                    for s in vecs {
+                                        s.refund(budget);
+                                    }
+                                }
+                                self.stop_scatter.store(true, Ordering::Relaxed);
+                                return Err(err);
+                            }
+                        } else {
+                            combined_table.refund(budget);
+                        }
+                    }
+                    if let Err(err) = local_out.try_reserve(1) {
+                        for s in buckets {
+                            s.refund(budget);
+                        }
+                        for vecs in local_out {
+                            for s in vecs {
+                                s.refund(budget);
+                            }
+                        }
+                        self.stop_scatter.store(true, Ordering::Relaxed);
+                        return Err(err.into());
+                    }
+                    local_out.push(buckets);
+                }
+                Ok(local_out)
+            }
+        }
+        impl PoolTask for ScatterJob {
+            fn run_worker(&self, _helper_slot: usize) {
+                let res = self.run_one();
+                self.helper_out.lock().push(res);
+            }
+        }
+
         let mut partial_slots: Vec<crate::sync::Mutex<Option<AggregatePartial>>> = Vec::new();
         if let Err(err) = partial_slots.try_reserve_exact(non_empty.len()) {
             for p in non_empty {
@@ -3232,202 +4357,38 @@ impl ScanAggregate<'_> {
                 .into_iter()
                 .map(|p| crate::sync::Mutex::new(Some(p))),
         );
-
-        let next_scatter = AtomicUsize::new(0);
-        let stop_scatter = AtomicBool::new(false);
-        let scatter_worker = || -> Result<Vec<Vec<SpillPartition>>, MorselError> {
-            let mut local_out: Vec<Vec<SpillPartition>> = Vec::new();
-            loop {
-                if stop_scatter.load(Ordering::Relaxed) {
-                    break;
-                }
-                let idx = next_scatter.fetch_add(1, Ordering::Relaxed);
-                let Some(slot) = partial_slots.get(idx) else {
-                    break;
-                };
-                let Some(mut partial) = slot.lock().take() else {
-                    continue;
-                };
-                let mut buckets = if partial.spilled.len() == p_count {
-                    std::mem::take(&mut partial.spilled)
-                } else {
-                    let old_spilled = std::mem::take(&mut partial.spilled);
-                    let mut fresh = Vec::new();
-                    if let Err(err) = fresh.try_reserve_exact(p_count) {
-                        partial.refund(budget);
-                        for s in old_spilled {
-                            s.refund(budget);
-                        }
-                        for vecs in local_out {
-                            for s in vecs {
-                                s.refund(budget);
-                            }
-                        }
-                        stop_scatter.store(true, Ordering::Relaxed);
-                        return Err(err.into());
-                    }
-                    fresh.resize_with(p_count, || SpillPartition::new(num_keys, num_aggs));
-                    // Re-partition any old spills (e.g. if partition count differed).
-                    for mut old in old_spilled {
-                        if old.is_empty() {
-                            old.refund(budget);
-                            continue;
-                        }
-                        let mut rem_charge = old.charged;
-                        let mut key_refs: smallvec::SmallVec<[KeyPartRef<'_>; 4]> =
-                            smallvec::SmallVec::new();
-                        for g_idx in 0..old.groups.len() {
-                            let group = match old.groups.get(g_idx).copied() {
-                                Some(g) => g,
-                                None => break,
-                            };
-                            let step = (|| -> Result<(), MorselError> {
-                                extract_key_refs(
-                                    group.key,
-                                    &old.arena_bytes,
-                                    &old.multi_parts,
-                                    &mut key_refs,
-                                )?;
-                                let r0 = g_idx.saturating_mul(old.num_keys);
-                                let r1 = r0.saturating_add(old.num_keys);
-                                let a0 = g_idx.saturating_mul(old.num_aggs);
-                                let a1 = a0.saturating_add(old.num_aggs);
-                                let reps = old
-                                    .rep_values
-                                    .get_mut(r0..r1)
-                                    .ok_or(MorselError::Corrupt("rescat reps out of bounds"))?;
-                                let accs = old
-                                    .accs
-                                    .get_mut(a0..a1)
-                                    .ok_or(MorselError::Corrupt("rescat accs out of bounds"))?;
-                                let bytes = entry_payload_bytes(&key_refs, reps, old.num_aggs)
-                                    .min(rem_charge);
-                                rem_charge = rem_charge.saturating_sub(bytes);
-                                let p = radix_partition_of(group.hash, radix_bits);
-                                let dst = fresh.get_mut(p).ok_or(MorselError::Overflow {
-                                    what: "radix partition",
-                                })?;
-                                dst.push_moved(
-                                    group.hash,
-                                    group.first_row,
-                                    &key_refs,
-                                    reps,
-                                    accs,
-                                    bytes,
-                                )
-                            })();
-                            if let Err(err) = step {
-                                budget.release(
-                                    rem_charge.saturating_add(ordered_input_bytes(&old.accs)),
-                                );
-                                partial.refund(budget);
-                                for s in fresh {
-                                    s.refund(budget);
-                                }
-                                for vecs in local_out {
-                                    for s in vecs {
-                                        s.refund(budget);
-                                    }
-                                }
-                                stop_scatter.store(true, Ordering::Relaxed);
-                                return Err(err);
-                            }
-                        }
-                        if rem_charge > 0 {
-                            budget.release(rem_charge);
-                        }
-                    }
-                    fresh
-                };
-                if !partial.table.is_empty() {
-                    if let Err(err) =
-                        partial
-                            .table
-                            .scatter_into(&mut buckets, radix_bits, false, budget)
-                    {
-                        partial.refund(budget);
-                        for s in buckets {
-                            s.refund(budget);
-                        }
-                        for vecs in local_out {
-                            for s in vecs {
-                                s.refund(budget);
-                            }
-                        }
-                        stop_scatter.store(true, Ordering::Relaxed);
-                        return Err(err);
-                    }
-                } else {
-                    partial.table.refund(budget);
-                }
-                for mut combined_table in partial.combined {
-                    if !combined_table.is_empty() {
-                        if let Err(err) =
-                            combined_table.scatter_into(&mut buckets, radix_bits, false, budget)
-                        {
-                            combined_table.refund(budget);
-                            for s in buckets {
-                                s.refund(budget);
-                            }
-                            for vecs in local_out {
-                                for s in vecs {
-                                    s.refund(budget);
-                                }
-                            }
-                            stop_scatter.store(true, Ordering::Relaxed);
-                            return Err(err);
-                        }
-                    } else {
-                        combined_table.refund(budget);
-                    }
-                }
-                if let Err(err) = local_out.try_reserve(1) {
-                    for s in buckets {
-                        s.refund(budget);
-                    }
-                    for vecs in local_out {
-                        for s in vecs {
-                            s.refund(budget);
-                        }
-                    }
-                    stop_scatter.store(true, Ordering::Relaxed);
-                    return Err(err.into());
-                }
-                local_out.push(buckets);
-            }
-            Ok(local_out)
-        };
-
         let scatter_threads = workers.min(partial_slots.len()).max(1);
-        let scatter_res =
-            std::thread::scope(|scope| -> Result<Vec<Vec<SpillPartition>>, MorselError> {
-                let mut handles = Vec::new();
-                handles.try_reserve_exact(scatter_threads.saturating_sub(1))?;
-                for _ in 1..scatter_threads {
-                    if let Ok(h) = std::thread::Builder::new().spawn_scoped(scope, scatter_worker) {
-                        handles.push(h);
-                    }
-                }
-                let mine = scatter_worker();
+        let scatter_job = std::sync::Arc::new(ScatterJob {
+            partial_slots,
+            next_scatter: AtomicUsize::new(0),
+            stop_scatter: AtomicBool::new(false),
+            p_count,
+            radix_bits,
+            num_keys,
+            num_aggs,
+            budget: budget.clone(),
+            helper_out: crate::sync::Mutex::new(Vec::new()),
+        });
+
+        let pool_scatter = if let Some(pool) = morsel_worker_pool() {
+            pool.try_dispatch_wave(std::sync::Arc::clone(&scatter_job), scatter_threads, || {
+                scatter_job.run_one()
+            })?
+        } else {
+            None
+        };
+        let scatter_res: Result<Vec<Vec<SpillPartition>>, MorselError> = match pool_scatter {
+            Some((mine, _)) => {
                 let mut all_buckets = Vec::new();
                 let mut first_err = None;
-                match mine {
-                    Ok(v) => all_buckets.extend(v),
-                    Err(e) => first_err = Some(e),
-                }
-                for (idx, h) in handles.into_iter().enumerate() {
-                    match h.join() {
-                        Ok(Ok(v)) => all_buckets.extend(v),
-                        Ok(Err(e)) => {
+                for res in
+                    std::iter::once(mine).chain(std::mem::take(&mut *scatter_job.helper_out.lock()))
+                {
+                    match res {
+                        Ok(v) => all_buckets.extend(v),
+                        Err(e) => {
                             if first_err.is_none() {
                                 first_err = Some(e);
-                            }
-                        }
-                        Err(_) => {
-                            if first_err.is_none() {
-                                first_err = Some(MorselError::WorkerLost {
-                                    worker: idx.saturating_add(1),
-                                });
                             }
                         }
                     }
@@ -3438,14 +4399,63 @@ impl ScanAggregate<'_> {
                             s.refund(budget);
                         }
                     }
-                    return Err(err);
+                    Err(err)
+                } else {
+                    Ok(all_buckets)
                 }
-                Ok(all_buckets)
-            });
+            }
+            None => {
+                let job_ref = &scatter_job;
+                std::thread::scope(|scope| -> Result<Vec<Vec<SpillPartition>>, MorselError> {
+                    let mut handles = Vec::new();
+                    handles.try_reserve_exact(scatter_threads.saturating_sub(1))?;
+                    for _ in 1..scatter_threads {
+                        if let Ok(h) =
+                            std::thread::Builder::new().spawn_scoped(scope, || job_ref.run_one())
+                        {
+                            handles.push(h);
+                        }
+                    }
+                    let mine = job_ref.run_one();
+                    let mut all_buckets = Vec::new();
+                    let mut first_err = None;
+                    match mine {
+                        Ok(v) => all_buckets.extend(v),
+                        Err(e) => first_err = Some(e),
+                    }
+                    for (idx, h) in handles.into_iter().enumerate() {
+                        match h.join() {
+                            Ok(Ok(v)) => all_buckets.extend(v),
+                            Ok(Err(e)) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                            Err(_) => {
+                                if first_err.is_none() {
+                                    first_err = Some(MorselError::WorkerLost {
+                                        worker: idx.saturating_add(1),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = first_err {
+                        for vecs in all_buckets {
+                            for s in vecs {
+                                s.refund(budget);
+                            }
+                        }
+                        return Err(err);
+                    }
+                    Ok(all_buckets)
+                })
+            }
+        };
         let all_buckets = match scatter_res {
             Ok(v) => v,
             Err(err) => {
-                for slot in partial_slots {
+                for slot in &scatter_job.partial_slots {
                     if let Some(p) = slot.lock().take() {
                         p.refund(budget);
                     }
@@ -3494,116 +4504,190 @@ impl ScanAggregate<'_> {
         }
         part_slots.extend(by_part.into_iter().map(crate::sync::Mutex::new));
 
-        // Step 2b: All workers combine disjoint radix partitions in parallel.
-        let next_part = AtomicUsize::new(0);
-        let stop_combine = AtomicBool::new(false);
-        let combine_worker = || -> Result<(Vec<FlatGroupTable>, usize, bool), MorselError> {
-            let mut out_tables: Vec<FlatGroupTable> = Vec::new();
-            let mut parts_done = 0usize;
-            loop {
-                if stop_combine.load(Ordering::Relaxed) {
-                    break;
-                }
-                let p = next_part.fetch_add(1, Ordering::Relaxed);
-                let Some(slot) = part_slots.get(p) else {
-                    break;
-                };
-                let spills = std::mem::take(&mut *slot.lock());
-                if spills.is_empty() {
-                    continue;
-                }
-                let mut table = FlatGroupTable::new(num_keys, num_aggs);
-                let mut iter = spills.into_iter();
-                for spill in &mut iter {
-                    if let Err(err) = fold_spill_into(&mut table, spill, budget) {
+        // Step 2b: All workers combine disjoint radix partitions in parallel (preferring persistent pool).
+        type CombineWorkerOut = Result<(Vec<FlatGroupTable>, usize, bool), MorselError>;
+        struct CombineJob {
+            part_slots: Vec<crate::sync::Mutex<Vec<SpillPartition>>>,
+            next_part: AtomicUsize,
+            stop_combine: AtomicBool,
+            num_keys: usize,
+            num_aggs: usize,
+            budget: MemoryBudget,
+            helper_out: crate::sync::Mutex<Vec<CombineWorkerOut>>,
+        }
+        impl CombineJob {
+            fn run_one(&self) -> CombineWorkerOut {
+                let budget = &self.budget;
+                let mut out_tables: Vec<FlatGroupTable> = Vec::new();
+                let mut parts_done = 0usize;
+                loop {
+                    if self.stop_combine.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let p = self.next_part.fetch_add(1, Ordering::Relaxed);
+                    let Some(slot) = self.part_slots.get(p) else {
+                        break;
+                    };
+                    let spills = std::mem::take(&mut *slot.lock());
+                    if spills.is_empty() {
+                        continue;
+                    }
+                    let mut table = FlatGroupTable::new(self.num_keys, self.num_aggs);
+                    let mut iter = spills.into_iter();
+                    for spill in &mut iter {
+                        if let Err(err) = fold_spill_into(&mut table, spill, budget) {
+                            table.refund(budget);
+                            for rest in iter {
+                                rest.refund(budget);
+                            }
+                            for t in out_tables {
+                                t.refund(budget);
+                            }
+                            self.stop_combine.store(true, Ordering::Relaxed);
+                            return Err(err);
+                        }
+                    }
+                    if !table.is_empty() {
+                        if let Err(err) = out_tables.try_reserve(1) {
+                            table.refund(budget);
+                            for t in out_tables {
+                                t.refund(budget);
+                            }
+                            self.stop_combine.store(true, Ordering::Relaxed);
+                            return Err(err.into());
+                        }
+                        out_tables.push(table);
+                        parts_done = parts_done.saturating_add(1);
+                    } else {
                         table.refund(budget);
-                        for rest in iter {
-                            rest.refund(budget);
-                        }
-                        for t in out_tables {
-                            t.refund(budget);
-                        }
-                        stop_combine.store(true, Ordering::Relaxed);
-                        return Err(err);
                     }
                 }
-                if !table.is_empty() {
-                    if let Err(err) = out_tables.try_reserve(1) {
-                        table.refund(budget);
-                        for t in out_tables {
-                            t.refund(budget);
-                        }
-                        stop_combine.store(true, Ordering::Relaxed);
-                        return Err(err.into());
-                    }
-                    out_tables.push(table);
-                    parts_done = parts_done.saturating_add(1);
-                } else {
-                    table.refund(budget);
-                }
+                let did_work = parts_done > 0;
+                Ok((out_tables, parts_done, did_work))
             }
-            let did_work = parts_done > 0;
-            Ok((out_tables, parts_done, did_work))
-        };
+        }
+        impl PoolTask for CombineJob {
+            fn run_worker(&self, _helper_slot: usize) {
+                let res = self.run_one();
+                self.helper_out.lock().push(res);
+            }
+        }
 
-        let combine_res = std::thread::scope(
-            |scope| -> Result<(Vec<FlatGroupTable>, usize, usize), MorselError> {
-                let mut handles = Vec::new();
-                handles.try_reserve_exact(workers.saturating_sub(1))?;
-                for _ in 1..workers {
-                    if let Ok(h) = std::thread::Builder::new().spawn_scoped(scope, combine_worker) {
-                        handles.push(h);
-                    }
-                }
-                let mine = combine_worker();
-                let mut all_tables = Vec::new();
-                let mut total_parts = 0usize;
-                let mut active_workers = 0usize;
-                let mut first_err = None;
-                match mine {
-                    Ok((tables, parts, active)) => {
-                        all_tables.extend(tables);
-                        total_parts = total_parts.saturating_add(parts);
-                        active_workers = active_workers.saturating_add(usize::from(active));
-                    }
-                    Err(e) => first_err = Some(e),
-                }
-                for (idx, h) in handles.into_iter().enumerate() {
-                    match h.join() {
-                        Ok(Ok((tables, parts, active))) => {
-                            all_tables.extend(tables);
-                            total_parts = total_parts.saturating_add(parts);
-                            active_workers = active_workers.saturating_add(usize::from(active));
-                        }
-                        Ok(Err(e)) => {
-                            if first_err.is_none() {
-                                first_err = Some(e);
+        let combine_job = std::sync::Arc::new(CombineJob {
+            part_slots,
+            next_part: AtomicUsize::new(0),
+            stop_combine: AtomicBool::new(false),
+            num_keys,
+            num_aggs,
+            budget: budget.clone(),
+            helper_out: crate::sync::Mutex::new(Vec::new()),
+        });
+
+        let pool_combine = if let Some(pool) = morsel_worker_pool() {
+            pool.try_dispatch_wave(std::sync::Arc::clone(&combine_job), workers, || {
+                combine_job.run_one()
+            })?
+        } else {
+            None
+        };
+        let combine_res: Result<(Vec<FlatGroupTable>, usize, usize), MorselError> =
+            match pool_combine {
+                Some((mine, _)) => {
+                    let mut all_tables = Vec::new();
+                    let mut total_parts = 0usize;
+                    let mut active_workers = 0usize;
+                    let mut first_err = None;
+                    for res in std::iter::once(mine)
+                        .chain(std::mem::take(&mut *combine_job.helper_out.lock()))
+                    {
+                        match res {
+                            Ok((tables, parts, active)) => {
+                                all_tables.extend(tables);
+                                total_parts = total_parts.saturating_add(parts);
+                                active_workers = active_workers.saturating_add(usize::from(active));
+                            }
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
                             }
                         }
-                        Err(_) => {
-                            if first_err.is_none() {
-                                first_err = Some(MorselError::WorkerLost {
-                                    worker: idx.saturating_add(1),
-                                });
-                            }
+                    }
+                    if let Some(err) = first_err {
+                        for t in all_tables {
+                            t.refund(budget);
                         }
+                        Err(err)
+                    } else {
+                        Ok((all_tables, total_parts, active_workers))
                     }
                 }
-                if let Some(err) = first_err {
-                    for t in all_tables {
-                        t.refund(budget);
-                    }
-                    return Err(err);
+                None => {
+                    let job_ref = &combine_job;
+                    std::thread::scope(
+                        |scope| -> Result<(Vec<FlatGroupTable>, usize, usize), MorselError> {
+                            let mut handles = Vec::new();
+                            handles.try_reserve_exact(workers.saturating_sub(1))?;
+                            for _ in 1..workers {
+                                if let Ok(h) = std::thread::Builder::new()
+                                    .spawn_scoped(scope, || job_ref.run_one())
+                                {
+                                    handles.push(h);
+                                }
+                            }
+                            let mine = job_ref.run_one();
+                            let mut all_tables = Vec::new();
+                            let mut total_parts = 0usize;
+                            let mut active_workers = 0usize;
+                            let mut first_err = None;
+                            match mine {
+                                Ok((tables, parts, active)) => {
+                                    all_tables.extend(tables);
+                                    total_parts = total_parts.saturating_add(parts);
+                                    active_workers =
+                                        active_workers.saturating_add(usize::from(active));
+                                }
+                                Err(e) => first_err = Some(e),
+                            }
+                            for (idx, h) in handles.into_iter().enumerate() {
+                                match h.join() {
+                                    Ok(Ok((tables, parts, active))) => {
+                                        all_tables.extend(tables);
+                                        total_parts = total_parts.saturating_add(parts);
+                                        active_workers =
+                                            active_workers.saturating_add(usize::from(active));
+                                    }
+                                    Ok(Err(e)) => {
+                                        if first_err.is_none() {
+                                            first_err = Some(e);
+                                        }
+                                    }
+                                    Err(_) => {
+                                        if first_err.is_none() {
+                                            first_err = Some(MorselError::WorkerLost {
+                                                worker: idx.saturating_add(1),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(err) = first_err {
+                                for t in all_tables {
+                                    t.refund(budget);
+                                }
+                                return Err(err);
+                            }
+                            Ok((all_tables, total_parts, active_workers))
+                        },
+                    )
                 }
-                Ok((all_tables, total_parts, active_workers))
-            },
-        );
+            };
 
         // Refund any untouched partitions on error.
         let (combined_tables, total_parts, active_workers) = match combine_res {
             Ok(ok) => ok,
             Err(err) => {
-                for slot in part_slots {
+                for slot in &combine_job.part_slots {
                     for spill in std::mem::take(&mut *slot.lock()) {
                         spill.refund(budget);
                     }
@@ -4037,43 +5121,42 @@ pub fn lower_scan_aggregate(
     Some(LoweredScanAggregate { plan, inputs, mode })
 }
 
+/// Borrowed execution context passed to [`JitMorselDriver`] so the driver itself is `'static`.
+pub(crate) struct JitRunCtx<'a> {
+    pub(crate) lowered: &'a LoweredScanAggregate,
+    pub(crate) shape: &'a ScanAggregate<'a>,
+    pub(crate) executor: &'a super::copy_patch::Executor,
+    pub(crate) dialect: super::copy_patch::Dialect,
+}
+
 /// Per-worker copy-and-patch batch driver shared by [`ScanAggregate::run_with_jit`] and
 /// [`super::morsel_scan::JitTableAggregate`]. Holds no shared mutable state across workers.
-pub(crate) struct JitMorselDriver<'a> {
-    lowered: &'a LoweredScanAggregate,
-    shape: &'a ScanAggregate<'a>,
-    executor: &'a super::copy_patch::Executor,
-    dialect: super::copy_patch::Dialect,
+pub(crate) struct JitMorselDriver {
     batch: super::copy_patch::Batch,
     batch_rows: usize,
     buffered: usize,
     first_position: usize,
-    staged_rows: Vec<(usize, Vec<Value>)>,
+    staged_positions: Vec<usize>,
+    staged_values: Vec<Value>,
+    staged_width: usize,
     interp_ns: u64,
     compiled_kernel: Option<super::copy_patch::CompiledKernel>,
     batches_run: usize,
 }
 
-impl<'a> JitMorselDriver<'a> {
-    pub(crate) fn new(
-        lowered: &'a LoweredScanAggregate,
-        shape: &'a ScanAggregate<'a>,
-        executor: &'a super::copy_patch::Executor,
-        dialect: super::copy_patch::Dialect,
-    ) -> Result<Self, MorselError> {
+impl JitMorselDriver {
+    pub(crate) fn new(lowered: &LoweredScanAggregate) -> Result<Self, MorselError> {
         let batch_rows = super::copy_patch::Executor::l1_batch_rows(lowered.plan.slots());
         let batch = super::copy_patch::Batch::new(&lowered.plan, batch_rows)
             .map_err(|_| MorselError::Alloc)?;
         Ok(Self {
-            lowered,
-            shape,
-            executor,
-            dialect,
             batch,
             batch_rows,
             buffered: 0,
             first_position: usize::MAX,
-            staged_rows: Vec::new(),
+            staged_positions: Vec::new(),
+            staged_values: Vec::new(),
+            staged_width: 0,
             interp_ns: 0,
             compiled_kernel: None,
             batches_run: 0,
@@ -4084,6 +5167,7 @@ impl<'a> JitMorselDriver<'a> {
     /// mismatch (in which case the prefix is flushed first and this row folds via `shape.fold`).
     pub(crate) fn push_row(
         &mut self,
+        ctx: &JitRunCtx<'_>,
         row: &[Value],
         position: usize,
         partial: &mut AggregatePartial,
@@ -4096,11 +5180,12 @@ impl<'a> JitMorselDriver<'a> {
                 .prepare_rows(self.batch_rows)
                 .map_err(|_| MorselError::Alloc)?;
             self.first_position = position;
+            self.staged_width = row.len();
         }
 
         // Validate every input column's dynamic type before writing into the batch slot.
         let mut can_encode = true;
-        for input in &self.lowered.inputs {
+        for input in &ctx.lowered.inputs {
             match *input {
                 MorselInput::Column { column: at, ty } => {
                     let val = column(row, at)?;
@@ -4123,13 +5208,13 @@ impl<'a> JitMorselDriver<'a> {
             }
         }
 
-        if !can_encode {
-            self.flush(partial, budget)?;
-            return self.shape.fold(row, position, partial, budget);
+        if !can_encode || row.len() != self.staged_width {
+            self.flush(ctx, partial, budget)?;
+            return ctx.shape.fold(row, position, partial, budget);
         }
 
         let row_idx = self.buffered;
-        for (slot, input) in self.lowered.inputs.iter().enumerate() {
+        for (slot, input) in ctx.lowered.inputs.iter().enumerate() {
             let slot_u16 = u16::try_from(slot).map_err(|_| MorselError::Overflow {
                 what: "a jit batch slot",
             })?;
@@ -4161,14 +5246,14 @@ impl<'a> JitMorselDriver<'a> {
             }
         }
 
-        if matches!(self.lowered.mode, LoweredMorselMode::FilterOnly { .. }) {
-            let mut owned = Vec::new();
-            owned.try_reserve_exact(row.len())?;
+        if matches!(ctx.lowered.mode, LoweredMorselMode::FilterOnly { .. }) {
+            self.staged_positions.try_reserve(1)?;
+            self.staged_positions.push(position);
+            self.staged_values.try_reserve(row.len())?;
             for value in row {
-                owned.push(value.try_clone().map_err(|_| MorselError::Alloc)?);
+                self.staged_values
+                    .push(value.try_clone().map_err(|_| MorselError::Alloc)?);
             }
-            self.staged_rows.try_reserve(1)?;
-            self.staged_rows.push((position, owned));
         }
 
         if position < self.first_position {
@@ -4176,7 +5261,7 @@ impl<'a> JitMorselDriver<'a> {
         }
         self.buffered = self.buffered.saturating_add(1);
         if self.buffered >= self.batch_rows {
-            self.flush(partial, budget)?;
+            self.flush(ctx, partial, budget)?;
         }
         Ok(())
     }
@@ -4185,6 +5270,7 @@ impl<'a> JitMorselDriver<'a> {
     /// results into `partial`.
     pub(crate) fn flush(
         &mut self,
+        ctx: &JitRunCtx<'_>,
         partial: &mut AggregatePartial,
         budget: &MemoryBudget,
     ) -> Result<(), MorselError> {
@@ -4205,16 +5291,16 @@ impl<'a> JitMorselDriver<'a> {
             .map_err(|_| MorselError::Corrupt("jit batch compact failed"))?;
 
         let mut session = ScanSession::with_carry(
-            self.executor,
-            &self.lowered.plan,
-            self.dialect,
+            ctx.executor,
+            &ctx.lowered.plan,
+            ctx.dialect,
             self.interp_ns,
             self.compiled_kernel,
             true,
         );
         session.set_batches_run(self.batches_run);
 
-        match self.lowered.mode {
+        match ctx.lowered.mode {
             LoweredMorselMode::FusedAgg => {
                 let run_res = session.step_batch_agg(&mut self.batch);
                 self.interp_ns = session.cumulative_interp_ns();
@@ -4223,15 +5309,11 @@ impl<'a> JitMorselDriver<'a> {
                 match run_res {
                     Ok(()) => {
                         let finished = session.finish();
-                        self.shape
+                        ctx.shape
                             .merge_jit_agg(&finished, first_pos, partial, budget)?;
                     }
                     Err(KernelError::IntegerOverflow) => {
-                        // Replay into 128-bit `Accumulator::Sum` with exact per-row sign bounds so
-                        // `[i64::MAX, 1, 0.5]` preserves SQLite float promotion, all-int overflow
-                        // `[i64::MAX, 1]` fails at `finish()`, and order-sensitive cancelling sums
-                        // `[i64::MAX, 1, -10]` delegate via `Unsupported` to serial VDBE.
-                        let agg_where = self
+                        let agg_where = ctx
                             .lowered
                             .plan
                             .agg()
@@ -4240,10 +5322,10 @@ impl<'a> JitMorselDriver<'a> {
                         for row in 0..count {
                             let mut single_agg = AggState::default();
                             eval_tier0_row(
-                                &self.lowered.plan,
+                                &ctx.lowered.plan,
                                 &self.batch,
                                 row,
-                                self.dialect,
+                                ctx.dialect,
                                 &mut single_agg,
                                 &mut regs,
                             )
@@ -4269,7 +5351,7 @@ impl<'a> JitMorselDriver<'a> {
                                 min: val,
                                 max: val,
                             };
-                            self.shape
+                            ctx.shape
                                 .merge_jit_agg(&single, first_pos, partial, budget)?;
                         }
                     }
@@ -4285,11 +5367,27 @@ impl<'a> JitMorselDriver<'a> {
                 self.interp_ns = session.cumulative_interp_ns();
                 self.compiled_kernel = session.compiled_kernel();
                 self.batches_run = session.batches_run();
-                for ((pos, row), &pred) in self.staged_rows.drain(..).zip(preds.iter()) {
+                let width = self.staged_width;
+                let mut res = Ok(());
+                for (row_idx, (&pos, &pred)) in
+                    self.staged_positions.iter().zip(preds.iter()).enumerate()
+                {
                     if truthy(pred) {
-                        self.shape.fold_filtered(&row, pos, partial, budget)?;
+                        let start = row_idx.saturating_mul(width);
+                        let end = start.saturating_add(width);
+                        let Some(row) = self.staged_values.get(start..end) else {
+                            res = Err(MorselError::Corrupt("jit staged row out of bounds"));
+                            break;
+                        };
+                        if let Err(err) = ctx.shape.fold_filtered(row, pos, partial, budget) {
+                            res = Err(err);
+                            break;
+                        }
                     }
                 }
+                self.staged_positions.clear();
+                self.staged_values.clear();
+                res?;
             }
         }
         Ok(())
@@ -4429,8 +5527,8 @@ impl Partitioner {
         let mut lists = Vec::new();
         lists.try_reserve_exact(count)?;
         lists.extend(by_partition.into_iter().map(crate::sync::Mutex::new));
-        let fill = Fill { lists };
-        let (mut filled, stats) = execute(&fill, mode, costs, budget)?;
+        let fill = std::sync::Arc::new(Fill { lists });
+        let (mut filled, stats) = execute_owned(fill, mode, costs, budget)?;
         filled.sort_by_key(|(partition, _)| *partition);
         if filled.len() != count {
             return Err(MorselError::Overflow {

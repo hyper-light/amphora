@@ -418,6 +418,13 @@ trait Socket {
 
     /// Reads into `dst` what the socket holds now: `None` when it is empty, `Some(0)` at the peer's end.
     fn try_read(&self, dst: &mut [u8]) -> Result<Option<usize>, RtError>;
+
+    /// Looks for the client's next bytes with `take` for as long as looking pays, before the session waits:
+    /// `None` where it found none.
+    async fn look<T>(
+        &self,
+        take: impl FnMut() -> Result<Option<T>, RtError>,
+    ) -> Result<Option<T>, RtError>;
 }
 
 impl Socket for TcpStream {
@@ -427,6 +434,13 @@ impl Socket for TcpStream {
 
     fn try_read(&self, dst: &mut [u8]) -> Result<Option<usize>, RtError> {
         TcpStream::try_read(self, dst)
+    }
+
+    async fn look<T>(
+        &self,
+        take: impl FnMut() -> Result<Option<T>, RtError>,
+    ) -> Result<Option<T>, RtError> {
+        TcpStream::look(self, take).await
     }
 }
 
@@ -439,29 +453,43 @@ impl Socket for LocalStream {
     fn try_read(&self, dst: &mut [u8]) -> Result<Option<usize>, RtError> {
         LocalStream::try_read(self, dst)
     }
+
+    async fn look<T>(
+        &self,
+        take: impl FnMut() -> Result<Option<T>, RtError>,
+    ) -> Result<Option<T>, RtError> {
+        LocalStream::look(self, take).await
+    }
 }
 
-/// Waits until `socket` is readable and takes what it holds in one read of `PQ_RECV_BUFFER_SIZE` into the
-/// shard's pooled buffer, none of it held while waiting.
+/// Takes what `socket` holds in one read of `PQ_RECV_BUFFER_SIZE` into the shard's pooled buffer, which goes back
+/// where there was nothing to take.
+fn take_ready(socket: &impl Socket) -> Result<Option<WakeRead>, RtError> {
+    let mut buf = take_shard_recv_buf();
+    let read = match socket.try_read(&mut buf) {
+        Ok(Some(n)) if n > 0 => return Ok(Some(WakeRead::Buf(buf, n))),
+        read => read,
+    };
+    return_shard_recv_buf(buf);
+    Ok(read?.map(|_| WakeRead::Eof))
+}
+
+/// What `socket`'s client sends next: looked for while looking pays ([`TcpStream::look`]), then waited for with
+/// no buffer held.
 async fn read_when_ready(
     socket: &impl Socket,
     request: &mut Request,
 ) -> Result<WakeRead, TlsIoError> {
+    let looked = socket.look(|| take_ready(socket)).await;
+    if let Some(read) = looked.map_err(TlsIoError::Socket)? {
+        request.found();
+        return Ok(read);
+    }
     loop {
         socket.readable().await.map_err(TlsIoError::Socket)?;
         request.came();
-        let mut buf = take_shard_recv_buf();
-        match socket.try_read(&mut buf) {
-            Ok(Some(0)) => {
-                return_shard_recv_buf(buf);
-                return Ok(WakeRead::Eof);
-            }
-            Ok(Some(n)) => return Ok(WakeRead::Buf(buf, n)),
-            Ok(None) => return_shard_recv_buf(buf),
-            Err(err) => {
-                return_shard_recv_buf(buf);
-                return Err(TlsIoError::Socket(err));
-            }
+        if let Some(read) = take_ready(socket).map_err(TlsIoError::Socket)? {
+            return Ok(read);
         }
     }
 }
@@ -478,6 +506,11 @@ impl Request {
     /// The socket is ready with a request: asked as the wait ends, before anything is read.
     fn came(&mut self) {
         self.ready_ns = self.placement.map(|placement| placement.ready_ns());
+    }
+
+    /// The session found the request itself as it came, so it waited behind no other session of the shard.
+    fn found(&mut self) {
+        self.ready_ns = self.placement.map(|_| now_ns());
     }
 
     /// The session waits for its client. Where it `answered` the request whole, that took its time on this
@@ -975,7 +1008,7 @@ pub(crate) fn open_pg_executor(
     if has_non_default_startup_gucs(startup.client_encoding, &startup.options) {
         executor = executor.with_non_default_gucs();
     }
-    Ok(executor)
+    executor.with_startup_settings(&startup.options)
 }
 
 /// A live session's place among `max_connections`, given back when the session ends.
