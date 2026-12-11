@@ -15813,7 +15813,28 @@ mod tests {
             first: usize,
             applied: u64,
         ) -> usize {
-            self.owner_mut(first).replica.campaign().unwrap();
+            match self.owner_mut(first).clocked().campaign() {
+                // Members that opened with a term keep the window of the longest lease they may
+                // have granted (replication.md, "Decision (W16A-2)"), each from its first clock
+                // reading: every live member's starts now, and the campaign waits for that stated
+                // deadline, since no clock here moves on its own to campaign again.
+                Err(hyper_durable::ReplicaError::Refused(hyper_raft::Error::Granted)) => {
+                    let window = self
+                        .owner(first)
+                        .replica
+                        .core()
+                        .raft
+                        .config()
+                        .lease_read
+                        .map_or(0, |lease| lease.lease_duration_ns);
+                    for (owner, _) in self.owners.iter_mut().flatten() {
+                        owner.clocked();
+                    }
+                    std::thread::sleep(Duration::from_nanos(window));
+                    self.owner_mut(first).clocked().campaign().unwrap();
+                }
+                campaigned => campaigned.unwrap(),
+            }
             self.follow(pump, clients, applied)
         }
         /// Rounds, time standing still, until every owner follows one leader with at least
