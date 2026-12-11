@@ -60,6 +60,12 @@ const HELD: u8 = 1 << 5;
 /// R-8's narrowing of a mark). Only an append's answer, a heartbeat and a heartbeat's answer carry
 /// them, so a leader's append costs what its window is charged ([`MESSAGE_RECORD_FIXED_BYTES`]).
 const TOLD: u8 = 1 << 6;
+/// Flag bit of a message: a lease follows, after the incarnation and end ([`Message::lease_ns`]):
+/// asked on a heartbeat, granted on its answer. Only those two kinds carry it, and a member that
+/// does not know it refuses the record, so absent it decodes as no lease.
+const LEASE: u8 = 1 << 7;
+/// Bytes of a message's lease ([`LEASE`]).
+const MESSAGE_LEASE_BYTES: usize = 8;
 /// Bytes of a message's incarnation and end ([`TOLD`]).
 pub const MESSAGE_TOLD_BYTES: usize = 2 * 8;
 /// Bytes of a hard state's promise, its index and term after its commit, written only when it
@@ -590,6 +596,7 @@ fn message_flags(message: &Message) -> u8 {
         (message.classic.is_some(), CLASSIC),
         (message.held, HELD),
         (message.incarnation != 0, TOLD),
+        (message.lease_ns != 0, LEASE),
     ]
     .into_iter()
     .filter(|(set, _)| *set)
@@ -632,6 +639,9 @@ fn put_message_tail(message: &Message, out: &mut Vec<u8>) {
         out.extend_from_slice(&message.incarnation.to_le_bytes());
         out.extend_from_slice(&message.end.to_le_bytes());
     }
+    if message.lease_ns != 0 {
+        out.extend_from_slice(&message.lease_ns.to_le_bytes());
+    }
 }
 
 impl Record for Message {
@@ -650,6 +660,11 @@ impl Record for Message {
                 0
             } else {
                 MESSAGE_TOLD_BYTES
+            })
+            .saturating_add(if self.lease_ns == 0 {
+                0
+            } else {
+                MESSAGE_LEASE_BYTES
             })
     }
     fn put_body(&self, out: &mut Vec<u8>) {
@@ -675,7 +690,7 @@ impl Record for Message {
     fn take_body(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let msg_type = take_message_kind(reader.byte()?)?;
         let flags = reader.byte()?;
-        if flags & !(REJECT | HAS_SNAPSHOT | LOST | KEPT | CLASSIC | HELD | TOLD) != 0 {
+        if flags & !(REJECT | HAS_SNAPSHOT | LOST | KEPT | CLASSIC | HELD | TOLD | LEASE) != 0 {
             return Err(DecodeError::Unknown {
                 what: "message flags",
                 value: flags,
@@ -745,6 +760,29 @@ impl Record for Message {
         } else {
             (0, 0)
         };
+        let lease_ns = if flags & LEASE != 0 {
+            // A heartbeat asks and its answer grants; a lease of zero states none, so neither is
+            // ever written.
+            if !matches!(
+                msg_type,
+                MessageType::MsgHeartbeat | MessageType::MsgHeartbeatResponse
+            ) {
+                return Err(DecodeError::Unknown {
+                    what: "message flags",
+                    value: flags,
+                });
+            }
+            let lease_ns = reader.u64()?;
+            if lease_ns == 0 {
+                return Err(DecodeError::Unknown {
+                    what: "message lease",
+                    value: 0,
+                });
+            }
+            lease_ns
+        } else {
+            0
+        };
         Ok(Self {
             msg_type,
             to,
@@ -767,6 +805,7 @@ impl Record for Message {
             context,
             priority,
             classic,
+            lease_ns,
         })
     }
 }
@@ -976,6 +1015,7 @@ mod tests {
             held: false,
             incarnation: 0,
             end: 0,
+            lease_ns: 0,
         }
     }
 
@@ -1066,6 +1106,39 @@ mod tests {
             end: 45,
             ..Message::default()
         }
+    }
+
+    /// A heartbeat asks a lease and its answer grants one (flag bit 7, after the incarnation and
+    /// end); absent, it decodes as none; any other kind that states one is refused (CP-T1.8).
+    #[test]
+    fn a_lease_rides_a_heartbeat_and_its_answer_alone() {
+        for kind in [MessageType::MsgHeartbeat, MessageType::MsgHeartbeatResponse] {
+            let leased = Message {
+                msg_type: kind,
+                lease_ns: 200_000_000,
+                ..told()
+            };
+            let bytes = leased.encode_to_vec();
+            assert_eq!(Message::decode(&bytes), Ok(leased.clone()));
+            let bare = Message {
+                lease_ns: 0,
+                ..leased
+            };
+            let bare_bytes = bare.encode_to_vec();
+            assert_eq!(Message::decode(&bare_bytes).map(|m| m.lease_ns), Ok(0));
+            assert_eq!(bytes.len(), bare_bytes.len() + 8);
+        }
+        let append = Message {
+            lease_ns: 5,
+            ..classic()
+        };
+        assert!(matches!(
+            Message::decode(&append.encode_to_vec()),
+            Err(DecodeError::Unknown {
+                what: "message flags",
+                ..
+            })
+        ));
     }
 
     /// A hard state with a promise (R-8): the last entry its member may answer for in memory.

@@ -1143,7 +1143,8 @@ impl Outgoing {
 struct Outbox<'a, S> {
     log: &'a Log<S>,
     msgs: &'a mut Outgoing,
-    lease: Option<&'a mut LeaseState>,
+    /// The lease each heartbeat asks ([`LeaseState::ask_ns`]); zero for none.
+    lease_ask_ns: u64,
     id: NodeId,
     term: u64,
     priority: i64,
@@ -1246,13 +1247,6 @@ impl<S: Storage> Outbox<'_, S> {
             Some(payload),
         )
     }
-    fn record_append(&mut self, to: NodeId, entries: &[Entry]) {
-        if let (Some(first), Some(last), Some(lease)) =
-            (entries.first(), entries.last(), self.lease.as_deref_mut())
-        {
-            lease.record_append(to, first.index, last.index);
-        }
-    }
     fn snapshot(
         &mut self,
         message: &mut Message,
@@ -1332,7 +1326,6 @@ impl<S: Storage> Outbox<'_, S> {
                         // Charged by the rule the page was cut by, counted
                         // as it was chosen.
                         progress.sent(last.index, page.bytes)?;
-                        self.record_append(to, &page.entries);
                     }
                     message.entries = page.entries;
                     payload = Some(page.payload);
@@ -1432,7 +1425,6 @@ impl<S: Storage> Outbox<'_, S> {
         if page.entries.is_empty() {
             return Ok(false);
         }
-        self.record_append(to, &page.entries);
         let message = Message {
             to,
             msg_type: MessageType::MsgAppend,
@@ -1468,6 +1460,7 @@ impl<S: Storage> Outbox<'_, S> {
             message.incarnation = progress.asking;
             message.end = self.log.last_index()?;
         }
+        message.lease_ns = self.lease_ask_ns;
         if let Some(context) = context {
             message
                 .context
@@ -1619,7 +1612,12 @@ impl<S: Storage> Raft<S> {
             },
             lease: config
                 .lease_read
-                .map(|lease| Box::new(LeaseState::new(lease.lease_duration_ns))),
+                .map(|lease| {
+                    Box::new(LeaseState::new(
+                        lease.lease_duration_ns,
+                        initial.hard_state.term > 0,
+                    ))
+                }),
             config: Box::new(config.clone()),
         };
         raft.conf_before = conf_before;
@@ -2122,9 +2120,6 @@ impl<S: Storage> Raft<S> {
     /// suspicion it is kept and changes nothing: those take no ticks, and the owner's detectors
     /// depose.
     pub fn set_quorum_patience(&mut self, ticks: usize) -> Result<()> {
-        if self.config.lease_read.is_some() && ticks > 0 {
-            return Err(Error::Settings("lease read needs zero quorum patience"));
-        }
         if self.config.election_tick.checked_add(ticks).is_none() {
             return Err(Error::Settings("a quorum patience past what a tick counts"));
         }
@@ -2262,7 +2257,7 @@ impl<S: Storage> Raft<S> {
             Outbox {
                 log: &self.log,
                 msgs: &mut self.msgs,
-                lease: self.lease.as_deref_mut(),
+                lease_ask_ns: self.lease.as_deref().map_or(0, LeaseState::ask_ns),
                 id: self.id,
                 term: self.term,
                 priority: self.priority_in_force,
@@ -2661,11 +2656,13 @@ impl<S: Storage> Raft<S> {
         self.election_elapsed = self.election_elapsed.saturating_add(1);
         self.silence = self.silence.saturating_add(1);
         self.tick_held()?;
+        // A lease this member granted defers its campaign to the first tick after the grant ends.
         if self.election_elapsed
             < self
                 .randomized_election_timeout
                 .saturating_add(self.patience)
             || !self.promotable()
+            || self.lease_granted()
         {
             return Ok(false);
         }
@@ -3621,6 +3618,9 @@ impl<S: Storage> Raft<S> {
         if let Some(refusal) = self.lead_refusal()? {
             return Err(refusal);
         }
+        if !transfer && self.lease_granted() {
+            return Err(Error::Granted);
+        }
         if !self.may_campaign() {
             // Its leader is gone, or it would not be asked: it holds no
             // lease on one.
@@ -3750,7 +3750,7 @@ impl<S: Storage> Raft<S> {
                 // group needs.
                 self.leader_id = 0;
             }
-            if !force && in_lease {
+            if !force && (in_lease || self.lease_granted()) {
                 // One that heard its leader within an election timeout
                 // neither moves its term nor votes: a member removed
                 // from the group cannot disturb it.
@@ -4147,10 +4147,6 @@ impl<S: Storage> Raft<S> {
         if let Some(progress) = self.tracker.get_mut(message.from) {
             progress.lost(held, message.commit);
         }
-        if let Some(lease) = self.lease.as_deref_mut() {
-            lease.clear_peer_ranges(message.from);
-            self.recompute_lease();
-        }
         self.send_append(message.from)?;
         Ok(true)
     }
@@ -4171,7 +4167,6 @@ impl<S: Storage> Raft<S> {
         let installed =
             progress.state == ProgressState::Snapshot && message.index >= progress.pending_snapshot;
         let updated = progress.maybe_update(message.index) || installed;
-        self.ack_lease_append(message.term, message.from, message.index);
         if !updated {
             return Ok(());
         }
@@ -4305,7 +4300,12 @@ impl<S: Storage> Raft<S> {
         if progress.matched < last || progress.pending_request_snapshot != 0 {
             outbox.append(message.from, progress, true)?;
         }
-        self.ack_lease_heartbeat(message.term, message.from, &message.context);
+        self.ack_lease_heartbeat(
+            message.term,
+            message.from,
+            &message.context,
+            message.lease_ns,
+        );
         // A round's answer names the round and the last read it asked for.
         let Some((context, round)) = ReadOnly::of_round(&message.context) else {
             return Ok(());
@@ -4877,6 +4877,14 @@ impl<S: Storage> Raft<S> {
         }
         let mut answer = proto::message(message.from, MessageType::MsgHeartbeatResponse);
         answer.context = std::mem::take(&mut message.context);
+        // Granted only on a durable term, so a restart reopens with it and its window
+        // ([`LeaseState::grant_holds`]).
+        if message.lease_ns != 0 && self.vote_durable() {
+            answer.lease_ns = self
+                .lease
+                .as_deref_mut()
+                .map_or(0, |lease| lease.grant(message.lease_ns));
+        }
         if self.config.answer_beats_now && self.vote_durable() {
             return self.answer_beat_now(answer);
         }
@@ -5081,7 +5089,6 @@ impl<S: Storage> Raft<S> {
         let (configuration, renewed) = (fold.configuration, fold.renewed);
         if let Some(configuration) = configuration {
             self.tracker.apply(configuration, &renewed, last)?;
-            self.sync_lease_configuration(&renewed);
             changed = true;
         }
         self.sync_self_witness()?;
@@ -5851,7 +5858,7 @@ impl<S: Storage> Raft<S> {
     }
     fn clear_peer_lease_anchors(&mut self) {
         for (_, progress) in self.tracker.iter_mut() {
-            progress.clear_lease_anchor();
+            progress.clear_lease();
         }
     }
     fn reset_lease(&mut self, clear_block: bool) {
@@ -5880,58 +5887,35 @@ impl<S: Storage> Raft<S> {
         let Some(lease) = self.lease.as_deref_mut() else {
             return;
         };
-        let Some(now_ns) = lease.active_clock_ns() else {
+        if lease.active_clock_ns().is_none() {
             lease.until_ns = 0;
             return;
-        };
-        let duration_ns = lease.duration_ns;
+        }
         let id = self.id;
-        let until = self.tracker.quorum_lease_until(id, now_ns, duration_ns);
-        lease.until_ns = until;
+        lease.until_ns = self.tracker.quorum_lease_until(id);
     }
-    fn sync_lease_configuration(&mut self, renewed: &[NodeId]) {
-        let Some(lease) = self.lease.as_deref_mut() else {
-            return;
-        };
-        let cfg = self.tracker.configuration();
-        lease.retain_peers(|id| cfg.contains(id));
-        for &member in renewed {
-            lease.clear_peer_ranges(member);
-        }
-    }
-    fn ack_lease_append(&mut self, term: u64, from: NodeId, index: u64) {
-        if term == 0 || term != self.term {
+    /// A current-term heartbeat's answer granting `granted_ns`: the voter's lease ends 9/11 of the
+    /// grant after the heartbeat it answers was sent ([`LeaseState::served_until`]).
+    fn ack_lease_heartbeat(&mut self, term: u64, from: NodeId, context: &[u8], granted_ns: u64) {
+        if term == 0 || term != self.term || granted_ns == 0 {
             return;
         }
-        let Some(send_ns) = self
-            .lease
-            .as_deref_mut()
-            .and_then(|lease| lease.ack_append(from, index))
-        else {
+        let Some(until_ns) = self.lease.as_deref_mut().and_then(|lease| {
+            let send_ns = lease.ack_heartbeat(from, context)?;
+            lease.served_until(send_ns, granted_ns)
+        }) else {
             return;
         };
         if let Some(progress) = self.tracker.get_mut(from)
-            && progress.promote_lease_anchor(send_ns)
+            && progress.extend_lease(until_ns)
         {
             self.recompute_lease();
         }
     }
-    fn ack_lease_heartbeat(&mut self, term: u64, from: NodeId, context: &[u8]) {
-        if term == 0 || term != self.term {
-            return;
-        }
-        let Some(send_ns) = self
-            .lease
-            .as_deref_mut()
-            .and_then(|lease| lease.ack_heartbeat(from, context))
-        else {
-            return;
-        };
-        if let Some(progress) = self.tracker.get_mut(from)
-            && progress.promote_lease_anchor(send_ns)
-        {
-            self.recompute_lease();
-        }
+    /// Whether a lease this member granted (or its restart window) holds: it neither votes, but
+    /// for a leadership transfer, nor campaigns.
+    fn lease_granted(&self) -> bool {
+        self.lease.as_deref().is_some_and(LeaseState::grant_holds)
     }
 }
 

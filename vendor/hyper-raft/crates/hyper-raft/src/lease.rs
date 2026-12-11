@@ -1,11 +1,14 @@
-//! Opt-in sans-io bounded-clock leader leases (`LeaseRead`, Ongaro's thesis §6.4.1).
+//! Opt-in sans-io read leases a follower grants on a clock of bounded rate (`LeaseRead`,
+//! Ongaro's thesis §6.4.1, each voter's grant in place of a duration the leader assumes).
 //!
 //! Disabled by default (`Config::lease_read == None`), preserving bit-for-bit `raft-rs`
-//! parity and zero clock assumptions. When enabled, the caller feeds monotonic timestamps
-//! (`now_ns: u64`); the leader anchors each voter's lease strictly at the `request_send_ns` of
-//! `MsgHeartbeat` or non-empty `MsgAppend`, advances that anchor only upon receiving a matching
-//! current-term acknowledgment, and serves `MsgReadIndex` at 0-RTT while a classic quorum of
-//! every voting half holds an unexpired lease.
+//! parity and zero clock assumptions. When enabled, the caller feeds a monotonic clock that counts
+//! through suspend (`now_ns: u64`). A leader asks a lease of [`LeaseReadConfig::lease_duration_ns`]
+//! on each heartbeat ([`crate::Message::lease_ns`]); a follower grants at most its own
+//! `lease_duration_ns`, from when it hears the heartbeat, and until the grant ends neither votes
+//! (but for a leadership transfer) nor campaigns. The leader counts 9/11 of each voter's grant from
+//! when it sent the heartbeat, and serves `MsgReadIndex` at 0-RTT while a classic quorum of every
+//! voting half holds one unexpired.
 use std::collections::VecDeque;
 
 use crate::{
@@ -27,10 +30,13 @@ const LEASE_TOKEN_MASK: u64 = (1u64 << (LEASE_TOKEN_BYTES * 8)) - 1;
 /// bounding memory when followers drop or delay heartbeat replies.
 const MAX_PENDING_ROUNDS: usize = 16;
 
-/// Maximum number of unacknowledged append ranges tracked per peer, derived from `raft-rs`'s
-/// default `max_inflight_msgs` window (`256`, `Config::new`) so bounded memory holds even on
-/// deep pipelines.
-const MAX_PENDING_APPENDS_PER_PEER: usize = 256;
+/// The part of a voter's grant a leader serves, as a fraction: Linux's `adjtimex(2)` refuses a
+/// `tick` outside 900000/HZ to 1100000/HZ, so a clock's rate is slewed by at most ±10 %, and 9/11
+/// of a grant on a clock up to 10 % fast is never longer than the grant on one up to 10 % slow.
+const SERVED_NUMERATOR: u64 = 9;
+
+/// The denominator of the served fraction ([`SERVED_NUMERATOR`]).
+const SERVED_DENOMINATOR: u64 = 11;
 
 /// FNV-1a 64-bit offset basis (Fowler, Noll, Vo; non-cryptographic context tag).
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -41,11 +47,10 @@ const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
 /// Configuration for opt-in bounded-clock leader leases ([`crate::Config::lease_read`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeaseReadConfig {
-    /// Duration in nanoseconds that a quorum-acknowledged send keeps the leader's lease valid.
-    ///
-    /// Callers must choose a positive duration strictly below the minimum election timeout
-    /// (accounting for worst-case clock drift and tick scheduling jitter) so followers'
-    /// `check_quorum` election leases cannot expire before the leader's lease does.
+    /// The lease in nanoseconds a leader asks on each heartbeat, and the longest a follower
+    /// grants: at most the election timeout, so a grant never holds an election back longer than
+    /// the timeout would, and the longest a member that opens with a term refuses votes and
+    /// campaigns for (a grant it made before it stopped may still hold).
     pub lease_duration_ns: u64,
 }
 
@@ -86,21 +91,6 @@ struct HbRound {
     acked: Vec<NodeId>,
 }
 
-/// Contiguous range of log entries `[first, last]` sent to a peer in a `MsgAppend` at `send_ns`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AppendRange {
-    first: u64,
-    last: u64,
-    send_ns: u64,
-}
-
-/// Per-peer append tracking for lease anchoring.
-#[derive(Clone, Debug, Default)]
-struct PeerAppends {
-    max_sent: u64,
-    ranges: VecDeque<AppendRange>,
-}
-
 /// Leader lease state behind `Option<Box<LeaseState>>` on [`crate::Raft`].
 #[derive(Clone, Debug)]
 pub(crate) struct LeaseState {
@@ -111,12 +101,17 @@ pub(crate) struct LeaseState {
     pub(crate) until_ns: u64,
     next_token: u64,
     hb_rounds: VecDeque<HbRound>,
-    peer_appends: Vec<(NodeId, PeerAppends)>,
+    /// The end, on this member's clock, of the longest lease it granted.
+    grant_until_ns: u64,
+    /// It opened with a term and has read no clock since: it refuses votes and campaigns, and its
+    /// first reading starts a window of `duration_ns`, for a grant it made before it stopped.
+    restarted: bool,
 }
 
 impl LeaseState {
-    /// Creates a fresh lease tracker with the configured lease duration.
-    pub(crate) fn new(duration_ns: u64) -> Self {
+    /// Creates a lease tracker asking and granting at most `duration_ns`; `restarted` for a member
+    /// that opens with a term.
+    pub(crate) fn new(duration_ns: u64, restarted: bool) -> Self {
         Self {
             duration_ns,
             clock_ns: None,
@@ -125,7 +120,8 @@ impl LeaseState {
             until_ns: 0,
             next_token: 0,
             hb_rounds: VecDeque::new(),
-            peer_appends: Vec::new(),
+            grant_until_ns: 0,
+            restarted,
         }
     }
 
@@ -144,7 +140,62 @@ impl LeaseState {
         }
         self.regressed = false;
         self.clock_ns = Some(now_ns);
+        if self.restarted {
+            self.restarted = false;
+            // Saturating: a window past the clock's end holds for as long as the clock runs.
+            self.grant_until_ns = self
+                .grant_until_ns
+                .max(now_ns.saturating_add(self.duration_ns));
+        }
         false
+    }
+
+    /// The lease a leader asks on a heartbeat: none while blocked or with no clock reading.
+    pub(crate) fn ask_ns(&self) -> u64 {
+        if self.blocked || self.active_clock_ns().is_none() {
+            0
+        } else {
+            self.duration_ns
+        }
+    }
+
+    /// Grants a leader's heartbeat asking `asked_ns` at most `duration_ns` from now, returning
+    /// what was granted: none with no clock reading.
+    pub(crate) fn grant(&mut self, asked_ns: u64) -> u64 {
+        let Some(now_ns) = self.active_clock_ns() else {
+            return 0;
+        };
+        let granted = asked_ns.min(self.duration_ns);
+        if granted != 0 {
+            // Saturating: a grant past the clock's end holds for as long as the clock runs.
+            self.grant_until_ns = self.grant_until_ns.max(now_ns.saturating_add(granted));
+        }
+        granted
+    }
+
+    /// Whether a lease this member granted (or its restart window) holds: it neither votes, but
+    /// for a leadership transfer, nor campaigns. A clock that ran back holds any grant made.
+    pub(crate) fn grant_holds(&self) -> bool {
+        if self.restarted {
+            return true;
+        }
+        match self.active_clock_ns() {
+            Some(now_ns) => now_ns < self.grant_until_ns,
+            None => self.grant_until_ns != 0,
+        }
+    }
+
+    /// The end of the lease a leader serves of a voter's grant of `granted_ns`, for a heartbeat
+    /// it sent at `send_ns` asking `duration_ns`: 9/11 of the smaller ([`SERVED_NUMERATOR`]).
+    pub(crate) fn served_until(&self, send_ns: u64, granted_ns: u64) -> Option<u64> {
+        let served = granted_ns
+            .min(self.duration_ns)
+            .checked_mul(SERVED_NUMERATOR)?
+            .checked_div(SERVED_DENOMINATOR)?;
+        if served == 0 {
+            return None;
+        }
+        send_ns.checked_add(served)
     }
 
     /// Returns the active monotonic clock reading when available and not regressed.
@@ -181,11 +232,10 @@ impl LeaseState {
                 .is_some_and(|now_ns| now_ns < self.until_ns)
     }
 
-    /// Clears `until_ns` and all in-flight heartbeat/append send records.
+    /// Clears `until_ns` and all in-flight heartbeat send records. What this member granted holds.
     pub(crate) fn revoke(&mut self) {
         self.until_ns = 0;
         self.hb_rounds.clear();
-        self.peer_appends.clear();
     }
 
     /// Blocks lease grants for the remainder of the current term (used when leadership transfer
@@ -266,81 +316,6 @@ impl LeaseState {
         Some(round.send_ns)
     }
 
-    /// Records a non-empty `MsgAppend` covering `[first_index, last_index]` sent to `peer`.
-    /// Entries previously transmitted keep their earliest `send_ns`.
-    pub(crate) fn record_append(&mut self, peer: NodeId, first_index: u64, last_index: u64) {
-        if self.blocked {
-            return;
-        }
-        let Some(send_ns) = self.active_clock_ns() else {
-            return;
-        };
-        if first_index > last_index || last_index == 0 {
-            return;
-        }
-        let Some(state) = self.peer_mut(peer) else {
-            return;
-        };
-        if last_index <= state.max_sent {
-            return;
-        }
-        let new_first = first_index.max(state.max_sent.saturating_add(1));
-        state.max_sent = last_index;
-        if let Some(back) = state.ranges.back_mut()
-            && back.send_ns == send_ns
-            && back.last.saturating_add(1) == new_first
-        {
-            back.last = last_index;
-            return;
-        }
-        if state.ranges.len() >= MAX_PENDING_APPENDS_PER_PEER {
-            state.ranges.pop_front();
-        }
-        if state.ranges.try_reserve(1).is_err() {
-            return;
-        }
-        state.ranges.push_back(AppendRange {
-            first: new_first,
-            last: last_index,
-            send_ns,
-        });
-    }
-
-    /// Consumes pending append ranges for `peer` acknowledged through `acked_index` and returns
-    /// the latest `request_send_ns` among the newly acknowledged entries.
-    pub(crate) fn ack_append(&mut self, peer: NodeId, acked_index: u64) -> Option<u64> {
-        if self.blocked {
-            return None;
-        }
-        let state = self.peer_find_mut(peer)?;
-        let mut latest: Option<u64> = None;
-        while let Some(front) = state.ranges.front_mut() {
-            if front.first > acked_index {
-                break;
-            }
-            latest = Some(latest.map_or(front.send_ns, |prev| prev.max(front.send_ns)));
-            if acked_index < front.last {
-                front.first = acked_index.saturating_add(1);
-                break;
-            }
-            state.ranges.pop_front();
-        }
-        latest
-    }
-
-    /// Clears pending append ranges for `peer` (e.g., when the peer lost entries or renewed),
-    /// retaining `max_sent` so stale pre-crash replies cannot match.
-    pub(crate) fn clear_peer_ranges(&mut self, peer: NodeId) {
-        if let Some(state) = self.peer_find_mut(peer) {
-            state.ranges.clear();
-        }
-    }
-
-    /// Removes append tracking for peers no longer present in the active configuration.
-    pub(crate) fn retain_peers(&mut self, mut keep: impl FnMut(NodeId) -> bool) {
-        self.peer_appends.retain(|(id, _)| keep(*id));
-    }
-
     /// Memory held by heap buffers inside [`LeaseState`].
     pub(crate) fn resident_bytes(&self) -> usize {
         let rounds = self
@@ -355,42 +330,9 @@ impl LeaseState {
                         .saturating_mul(std::mem::size_of::<NodeId>()),
                 )
             }));
-        let peers = self
-            .peer_appends
-            .capacity()
-            .saturating_mul(std::mem::size_of::<(NodeId, PeerAppends)>())
-            .saturating_add(self.peer_appends.iter().fold(0usize, |sum, (_, peer)| {
-                sum.saturating_add(
-                    peer.ranges
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<AppendRange>()),
-                )
-            }));
-        std::mem::size_of::<Self>()
-            .saturating_add(rounds)
-            .saturating_add(peers)
+        std::mem::size_of::<Self>().saturating_add(rounds)
     }
 
-    fn peer_find_mut(&mut self, peer: NodeId) -> Option<&mut PeerAppends> {
-        let pos = self
-            .peer_appends
-            .binary_search_by_key(&peer, |(id, _)| *id)
-            .ok()?;
-        self.peer_appends.get_mut(pos).map(|(_, state)| state)
-    }
-
-    fn peer_mut(&mut self, peer: NodeId) -> Option<&mut PeerAppends> {
-        let pos = match self.peer_appends.binary_search_by_key(&peer, |(id, _)| *id) {
-            Ok(pos) => pos,
-            Err(pos) => {
-                self.peer_appends.try_reserve(1).ok()?;
-                self.peer_appends
-                    .insert(pos, (peer, PeerAppends::default()));
-                pos
-            }
-        };
-        self.peer_appends.get_mut(pos).map(|(_, state)| state)
-    }
 }
 
 fn encode_token(token: u64) -> [u8; LEASE_TOKEN_BYTES] {

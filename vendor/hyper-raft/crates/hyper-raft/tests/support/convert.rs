@@ -307,6 +307,8 @@ pub fn message_from(message: old::Message) -> Message {
         held: false,
         incarnation: 0,
         end: 0,
+        // raft-rs's heartbeats ask and grant no lease.
+        lease_ns: 0,
     }
 }
 pub fn message_to(message: &Message) -> old::Message {

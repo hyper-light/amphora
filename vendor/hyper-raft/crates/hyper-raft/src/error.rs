@@ -54,6 +54,11 @@ pub enum Error {
     /// the group has the fast track), so it may not campaign.
     #[error("the log may lack what this member acknowledged")]
     Lost,
+    /// A refusal: a lease this member granted its leader holds, or the window it keeps after
+    /// opening with a term ([`crate::LeaseReadConfig`]), so it may not campaign but by a
+    /// leadership transfer. Its election timer campaigns once the grant ends.
+    #[error("a lease this member granted holds")]
+    Granted,
     /// A refusal: the proposal is dropped, for the cause it names
     /// ([`Dropped`]).
     #[error("the proposal is dropped: {0}")]

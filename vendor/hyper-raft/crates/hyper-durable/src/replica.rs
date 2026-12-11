@@ -1563,6 +1563,14 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             .map_err(ReplicaError::Refused)
     }
 
+    /// Feeds the clock a read lease counts on (`hyper_raft::LeaseReadConfig`): monotonic
+    /// nanoseconds that count through suspend, which the owner reads just before it steps, ticks
+    /// or asks a read of the core, so a grant starts no earlier than the heartbeat it answers
+    /// arrived and a lease is judged when a read is asked.
+    pub fn set_lease_clock(&mut self, now_ns: u64) {
+        self.node.set_lease_clock(now_ns);
+    }
+
     /// What the member does with an append that arrives ahead of a hole
     /// (`hyper_raft::RawNode::set_ahead`): policy its owner sets once every peer can read a kept
     /// refusal, never part of what is durable.

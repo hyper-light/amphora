@@ -181,6 +181,11 @@ pub struct Message {
     /// it. `None` from a sender that does not say, which a member takes as nothing known: never
     /// the commit, which counts what fast quorums committed.
     pub classic: Option<u64>,
+    /// On a leader's heartbeat: the lease in nanoseconds it asks of the member
+    /// ([`crate::LeaseReadConfig`]). On the heartbeat's answer: the lease the member granted, from
+    /// when it heard the heartbeat on its own clock; until it ends the member neither votes (but
+    /// for a leadership transfer) nor campaigns. Zero for none.
+    pub lease_ns: u64,
 }
 
 /// What a member must keep across a restart.

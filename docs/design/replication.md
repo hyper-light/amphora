@@ -2305,11 +2305,10 @@ that has applied up to that command serves MVCC reads at or below it. Its closed
 duration so that transactions whose timestamps were taken earlier aren't pushed. Spanner's safe time is the same idea
 for Paxos groups (Corbett et al., OSDI 2012, §4.1.3). Two of its parts don't carry over, for reasons in Amphora's own
 design:
-- **No leases.** hyper-raft trusts no clock (`read.rs`), so a promise made outside the log (a heartbeat, a side
-  transport) can't bind the next leader: a deposed leader in a minority could keep closing times a new leader writes
-  under. Here a time is known only from committed entries. On 2026-12-11 the person approved leases its followers
-  grant on a clock of bounded rate ("Approved, not built: leases a follower grants", below); until they are built,
-  this holds.
+- **No closed times from leases.** A promise made outside the log (a heartbeat, a side transport) binds the next
+  leader only through a lease its followers grant on a clock of bounded rate ("Decision (W16A-2): leases a follower
+  grants", below), and those answer a leader's own linearizable reads only: a time is still known only from
+  committed entries, so a deposed leader in a minority closes no time a new leader writes under.
 - **No lag needed at the leader.** CockroachDB's target lag exists because a transaction's timestamp is taken before its
   commit. Amphora's leader prepares one transaction at a time and proposes it at once ("Resolved transactions", the
   base fence), so the order of the log is the order of time: an entry can close its own time.
@@ -4458,34 +4457,95 @@ their log (one-sided Fisher exact p = 6.4e-6). The script is `~/.astack/amphora/
 - a refused open of a legacy or ambiguous database that leaves a log (`replication.rs` and `sqlite_wire_versioned.rs`,
   the refusals "without mutation").
 
-## Approved, not built: leases a follower grants (2026-12-11)
+## Decision (W16A-2): leases a follower grants (core built 2026-12-11; Amphora's groups don't enable it yet)
 
-The person approved this on 2026-12-11 ("Option A"); it is not built. A leader may answer a linearizable read with no
-round trip while a quorum's leases hold, and a follower may answer one locally while its own does. The rules a build
-must keep, every one of them:
+The person approved this on 2026-12-11 ("Option A"). hyper-raft's core now grants and honors these leases
+(vendored change `0033`); Amphora's groups don't turn them on (`lease_read` stays `None`), so nothing Amphora sends or
+decides changes yet: a heartbeat without a lease is the record it always was. Turning them on answers a leader's
+linearizable read with no round trip and no hop to its owner; that change is built on a branch of its own and not
+landed, for the reason under "Not landed". Followers answering reads from leases of their own (C3) are not built.
 
-- **The clock counts through suspend:** `hyper_rt::machine::clock::shard_clock_ns` (`CLOCK_BOOTTIME` on Linux,
-  `mach_continuous_time` on macOS, `QueryInterruptTimePrecise` on Windows), never `Instant` or a wall clock. A
-  hypervisor that stops a guest's clocks while it is paused defeats any lease on them, this one included.
-- **The leader asks, the follower grants.** Each `MsgHeartbeat` asks for a lease of at most
-  `min(learned election timeout, election_tick × TICK)` (a field appended to the heartbeat and its answer, wire flag
-  bit 7, absent decoding as no lease). A follower grants it on its own clock from when it hears the heartbeat, says what
-  it granted in its answer, and until the grant ends neither votes (but on `MsgTimeoutNow`) nor campaigns.
-- **A member that opens with a term refuses votes and campaigns** for the longest lease a leader may ask,
-  `election_tick × TICK` (200 ms), so a restart can't break a grant it no longer remembers.
-- **The leader serves 9/11 of what was granted**, counted from when it sent the heartbeat: Linux lets `adjtimex(2)`
-  slew a clock's tick by ±10 % (a `tick` outside 900000/HZ to 1100000/HZ is refused), so 9/11 on a clock up to 10 % fast
-  is never longer than the grant on one up to 10 % slow. A lease ends at once on a step-down or a newer term.
-- **A read checks, on the caller's thread,** the lease, the commit published before any message naming it leaves, and
-  the applied point.
+### The rules, as built
 
-What exists to build on: hyper-raft's `LeaseRead` (`lease.rs`) already anchors each voter's lease at the leader's send
-time and counts a quorum of current-term answers, with a duration the caller configures, and needs elections on ticks,
-which Amphora's groups hold; it refuses a quorum patience above zero (`Raft::set_quorum_patience`), which Amphora sets
-(`database/patience.rs`), and it bounds a lease by no follower's promise. The build
-adds the grant (wire, follower state, vote and campaign refusals, the restart window), scales each grant by 9/11 in
-place of the configured duration, and resolves the quorum patience against the grant (a leader that waits past its
-election timeout for a quorum holds no lease after it).
+- **The clock counts through suspend.** The owner feeds `hyper_rt::machine::clock::shard_clock_ns`
+  (`CLOCK_BOOTTIME` on Linux, `mach_continuous_time` on macOS, `QueryInterruptTimePrecise` on Windows), never
+  `Instant` or a wall clock, through `hyper_durable::Replica::set_lease_clock`, read just before it steps, ticks or
+  asks a read of the core, so a grant starts no earlier than the heartbeat it answers arrived and a lease is judged
+  when a read is asked. A hypervisor
+  that stops a guest's clocks while it is paused defeats any lease on them, this one included.
+- **The leader asks, the follower grants.** Every `MsgHeartbeat` asks `LeaseReadConfig::lease_duration_ns`, the
+  election timeout at the start pace (`election_tick` × `TICK`, 200 ms), in `Message::lease_ns`: wire flag bit 7, a
+  `u64` after the incarnation and end, on a heartbeat and its answer only, absent decoding as none
+  (`wire.rs`, `a_lease_rides_a_heartbeat_and_its_answer_alone`). A follower whose term is durable grants at most its
+  own `lease_duration_ns` from when it hears the heartbeat, says what it granted in its answer, and until the grant
+  ends refuses `MsgRequestVote` and `MsgRequestPreVote` (but a transfer's, `CAMPAIGN_TRANSFER`), holds its election
+  timer, and refuses a campaign asked of it (`Error::Granted`); `MsgTimeoutNow` still campaigns.
+- **A member that opens with a term** refuses votes and campaigns until its first clock reading and for
+  `lease_duration_ns` after it, so a restart can't break a grant it no longer remembers. Only a durable term
+  grants, so a grant is never made on a term a restart forgets.
+- **The leader serves 9/11 of what was granted**, counted from when it sent the heartbeat: Linux's `adjtimex(2)`
+  refuses a `tick` outside 900000/HZ to 1100000/HZ, so a clock's rate is slewed by at most ±10 %. A heartbeat sent at
+  `s` and heard at `r` (real time, `r ≥ s`) with grant `g`: on a leader clock 10 % slow, 9g/11 of its nanoseconds last
+  10g/11 of real time, ending at `s + 10g/11`; on a follower clock 10 % fast, `g` of its nanoseconds last 10g/11,
+  ending at `r + 10g/11 ≥ s + 10g/11`. The lease is valid while `now < until`, a vote is granted once
+  `now ≥ grant end`, so no voter that granted votes while the leader serves. A voter's lease is the latest such end
+  among its current-term answers (`Progress::lease_until_ns`); the quorum's is the quorum-th latest of every voting
+  half, the leader's own never ending while it leads. An append's answer grants nothing and extends nothing.
+- **A lease ends at once** on a step-down or a newer term (`Raft::reset`), and for the rest of the term when a
+  transfer starts (`block_for_term`, before `MsgTimeoutNow` leaves); it serves nothing before an entry of the
+  leader's term commits (Raft §5.4.2, `commit_to_current_term`).
+- **Quorum patience no longer conflicts.** A leader that waits past its election timeout for a quorum
+  (`database/patience.rs`) holds a lease only to what its voters granted, so `Raft::set_quorum_patience` no longer
+  refuses a patience above zero with leases on; past its lease a read takes `ReadIndex`'s round trip.
+- **A read checks, on the caller's thread** (the unlanded branch): lock-free, the owner publishes the lease's end and
+  the commit it covers (commit stored before the end, both `Release`) before any message naming that commit leaves;
+  `ReplicaHandle::read_index` and `read_index_async` answer at the published applied point when
+  `shard_clock_ns() < until` and that point has applied the commit (both loads `Acquire`), and otherwise take the
+  owner's `ReadIndex` path. A write acknowledged anywhere before the read began committed at or below the published
+  commit, and the leader publishes its applied point before it acknowledges a write.
+
+### Evidence
+
+- hyper-raft (`src/tests.rs`): `a_leader_reads_at_once_under_granted_leases_and_round_trips_after` (no message for a
+  leased read; none before the term's commit; the fallback at the lease's end, after a clock that runs back, and when
+  only an append answered; a grant of 500 of 1,100 asked serves 409),
+  `a_cut_off_leader_stops_reading_before_its_voter_elects_another` (the leader's lease ends at 20,900, the voter votes
+  at 21,150 and not before, though its ticks passed an election timeout),
+  `a_fast_follower_grants_its_own_bound_and_campaigns_once_it_ends`,
+  `a_restarted_member_refuses_votes_for_the_longest_lease_then_votes`,
+  `a_transfer_ends_the_lease_at_once_and_passes_every_grant`; hyper-raft's lib suite 191 of 191.
+- Amphora (the unlanded branch): `c2_a_leased_leader_reads_on_the_callers_thread_and_a_follower_does_not` answers
+  `read_index` with its deadline already past, which the owner's path refuses, at a point holding the last write,
+  with no owner step; red with the lease check removed.
+
+### Not landed: Amphora's groups turning leases on
+
+With leases on, 291 of the 301 `database::replicated` and `replication::` tests pass. Of the 10 that fail, five
+reopen a member and campaign at once in the test harness (`Driven::elect`), which the restart window now refuses
+(`Error::Granted`) as it must, so the harness has to wait the window out; one
+(`w3d3a_idle_heartbeats_never_collapse_carried_window_below_entry_size`) is not yet diagnosed (a heartbeat now carries
+eight bytes more). The other four (`w12b1_writes_behind_a_barrier_in_flight_join_its_writes_batch`,
+`c4_a_write_that_came_after_its_batchs_barrier_was_asked_waits_for_its_own`,
+`c4_pipelined_a_next_batch_at_its_barrier_wakes_its_owner_at_its_deadline`,
+`an_owners_session_lasts_its_roles_raft_timing`) show a real interaction: a leader whose lease holds answers its own
+write's read barrier at once, so no write waits at a barrier and the writers W12B-1 batches "within a round trip"
+of each other no longer gather behind one. Whether that costs write throughput, or whether a write's barrier should
+keep its round trip as the batching window while reads take the lease, is a measured choice (an A/B of replicated
+write throughput under concurrency), not made here.
+
+### Not built
+
+- C3, a follower's own read lease, and C4, the prepared `bind_execute` fast path on a replicated leader
+  (`postgres/execute.rs`, `bind_execute` returns `None` on a replica): the replicated PG path takes the leased point
+  already, through a waiter answered before it is first polled.
+- The ask is the start pace's election timeout, not the smaller of it and the learned one: a follower never
+  campaigns inside a grant, so a learned timeout below 200 ms delays a failover to the grant's end, never past it.
+
+### Falsified by
+
+- A schedule in which a voter grants a vote while a leader's lease, judged on its own clock, still holds: the clock
+  rates on some target slew past ±10 %, or a reading is taken before the message it judges arrived.
+- A read on a leased leader that misses a write acknowledged before it began.
 
 Card C1 of the W16 research ("SQLite reads off the session thread") was checked against the code first:
 `Client::submit` already runs every operation that writes nothing, `Database::query` among them, on the caller's thread

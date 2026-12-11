@@ -294,12 +294,10 @@ pub struct Progress {
     /// member holds less, a resend is out, and a beat with no answer for it
     /// probes the member, as a full window does: the resend may be lost.
     pub repaired: u64,
-    /// Caller-supplied monotonic send timestamp (`request_send_ns`) last confirmed by a
-    /// current-term acknowledgment from this member when `lease_read` is enabled, or `0` when
-    /// unset/invalidated.
-    pub lease_anchor_ns: u64,
-    /// Distinguishes an acknowledged anchor at `0` from an unacknowledged/invalidated anchor.
-    pub(crate) has_lease_anchor: bool,
+    /// When `lease_read` is enabled: the end, on the leader's clock, of the lease this member
+    /// last granted in this term, 9/11 of the grant counted from the heartbeat's send; `0` for
+    /// none.
+    pub lease_until_ns: u64,
 }
 impl Progress {
     /// A member probed from `next_index`, with a window of `window`
@@ -319,8 +317,7 @@ impl Progress {
             committed_index: 0,
             stalled: 0,
             repaired: 0,
-            lease_anchor_ns: 0,
-            has_lease_anchor: false,
+            lease_until_ns: 0,
         }
     }
     fn reset_state(&mut self, state: ProgressState) {
@@ -343,20 +340,17 @@ impl Progress {
         self.recent_active = false;
         self.stalled = 0;
         self.repaired = 0;
-        self.lease_anchor_ns = 0;
-        self.has_lease_anchor = false;
+        self.lease_until_ns = 0;
         self.inflights.reset();
     }
-    /// Clears this member's lease anchor.
-    pub(crate) fn clear_lease_anchor(&mut self) {
-        self.lease_anchor_ns = 0;
-        self.has_lease_anchor = false;
+    /// Clears the lease this member granted.
+    pub(crate) fn clear_lease(&mut self) {
+        self.lease_until_ns = 0;
     }
-    /// Advances this member's lease anchor to `send_ns` if unset or strictly newer.
-    pub(crate) fn promote_lease_anchor(&mut self, send_ns: u64) -> bool {
-        if !self.has_lease_anchor || send_ns > self.lease_anchor_ns {
-            self.lease_anchor_ns = send_ns;
-            self.has_lease_anchor = true;
+    /// Extends the lease this member granted to `until_ns` if it ends later: whether it moved.
+    pub(crate) fn extend_lease(&mut self, until_ns: u64) -> bool {
+        if until_ns > self.lease_until_ns {
+            self.lease_until_ns = until_ns;
             return true;
         }
         false
@@ -410,7 +404,7 @@ impl Progress {
         self.matched = held;
         self.committed_index = committed;
         self.pending_request_snapshot = 0;
-        self.clear_lease_anchor();
+        self.clear_lease();
         self.reset_state(ProgressState::Probe);
         self.next_index = held.saturating_add(1);
     }
@@ -635,25 +629,20 @@ impl Tracker {
     pub fn grow_members(&mut self, members: usize) {
         self.members = self.members.max(members);
     }
-    /// Computes the quorum-th earliest expiration timestamp across every voting half (including
-    /// witness voters, excluding learners). Unacknowledged voters contribute `0`.
-    pub(crate) fn quorum_lease_until(
-        &mut self,
-        leader: NodeId,
-        now_ns: u64,
-        duration_ns: u64,
-    ) -> u64 {
+    /// Computes the quorum-th latest lease end across every voting half (including witness
+    /// voters, excluding learners): the leader's own never ends while it leads, and a voter that
+    /// granted none contributes `0`.
+    pub(crate) fn quorum_lease_until(&mut self, leader: NodeId) -> u64 {
         let progress = &self.progress;
         let voter_until = |member: NodeId| {
             if member == leader {
-                return now_ns.saturating_add(duration_ns);
+                return u64::MAX;
             }
             progress
                 .binary_search_by_key(&member, |(id, _)| *id)
                 .ok()
                 .and_then(|pos| progress.get(pos))
-                .filter(|(_, p)| p.has_lease_anchor)
-                .map_or(0, |(_, p)| p.lease_anchor_ns.saturating_add(duration_ns))
+                .map_or(0, |(_, p)| p.lease_until_ns)
         };
         let incoming = quorum::reached(
             self.configuration.voters(),
