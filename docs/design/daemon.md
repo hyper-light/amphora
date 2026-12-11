@@ -143,8 +143,12 @@ and the signal loop, not accept loops.
   (`Daemon::start_versioned`, `state.db` + `state.db-versioned/`), running each native `Q`
   connection directly on its `hyper-rt` shard with no store writer thread or worker hop. On a fresh
   folder, `open_sqlite` creates `state.db-versioned/` and fsyncs the data directory before opening
-  `state.db`, so an interrupted first start always resumes on the versioned engine. Any folder that
-  already holds `state.db-versioned/` stays on the versioned engine; starting `--peers` on an
+  `state.db`, so an interrupted first start always resumes on the versioned engine. A standalone
+  folder that already holds `state.db-versioned/` stays on the versioned engine. A group member's
+  folder holds that directory too, beside its `raft.log`, and a restart serves it as a member's
+  again: `SqliteEngine::for_folder` looks for `raft.log` first and, with `--peers` and no
+  `raft.log`, asks the storage whether a member marked it as its own (`is_replica_unleased`), as a
+  member killed during its first start leaves it. Starting `--peers` on an
   existing standalone versioned folder returns a typed refusal (`DaemonStartError::VersionedRequiresStandalone`:
   `"the versioned SQLite engine serves a standalone node only; a replicated node serves its group's store"`)
   rather than falling back to the store. Replicated Raft nodes (`--peers`) on a fresh or store
@@ -163,8 +167,9 @@ and the signal loop, not accept loops.
   canonical versioned directory), emits deduplicated sibling `postgres.db` notices across both raw
   and resolved parent directories, and fails closed without mutating disk or creating an archive on
   distinct ambiguous `-versioned` directories, metadata errors, or dangling `-versioned` links.
-- **On-demand off-loop worker pool.** `DbExecutorPool` (used for Raft peer record forwarding,
-  store `Q` calls, and control `C` commands) spawns zero OS threads at startup and creates workers
+- **On-demand off-loop worker pool.** `DbExecutorPool` (used for store `Q` calls and control `C`
+  commands; a peer's Raft records are queued on the shard that reads them, since a worker that holds
+  a write waits for those very records: replication.md, "Decision (`W15A`)") spawns zero OS threads at startup and creates workers
   only when a job arrives with no idle worker available, up to `shard_count`. An idle or
   wire-serving standalone versioned daemon therefore allocates zero worker threads or stacks.
   Worker threads wrap each job in `std::panic::catch_unwind` so a panicking job always decrements
@@ -173,7 +178,9 @@ and the signal loop, not accept loops.
   worker-unavailable refusal carrying the `io::ErrorKind`; when live workers already exist, the
   growth failure is logged and the job queues onto them.
 
-Falsified by: `local_owner_sessions_are_served_on_more_than_one_shard` and
+Falsified by: `local_owner_sessions_are_served_on_more_than_one_shard`,
+`members_start_again_on_the_folders_they_left`,
+`writers_past_a_members_workers_hold_back_none_of_the_records_that_commit_them` and
 `fresh_standalone_amphora_start_defaults_to_versioned_engine`
 (`crates/amphora/tests/daemon_lifecycle.rs`),
 `versioned_dir_created_before_state_db_and_interrupted_first_start_resumes_versioned`,
@@ -184,6 +191,7 @@ Falsified by: `local_owner_sessions_are_served_on_more_than_one_shard` and
 and `probe_versioned_paths_refuses_distinct_ambiguous_dirs_and_handles_aliases`
 (`crates/amphora/src/database.rs`), and
 `sqlite_engine_for_folder_and_cli_backup_fail_closed_on_versioned_eacces`,
+`a_members_folder_is_served_as_a_member_again_and_a_standalone_one_never_is`,
 `cli_backup_symlink_alias_routes_to_versioned_and_fails_closed_on_eacces`,
 `cli_backup_refuses_distinct_ambiguous_versioned_dirs_without_mutation`,
 `cli_backup_raw_only_symlink_alias_backs_up_and_restores_payload`,

@@ -6,6 +6,7 @@
 use super::sync::{Arc, AtomicUsize, Instant, Mutex, fence};
 use super::{Bell, Refusal, api, locked, unavailable};
 use std::sync::atomic::Ordering;
+use std::task::{Poll, Waker};
 
 /// The command queue's room: what its inputs hold of it, the bounds they are held to, and the calls
 /// that wait for some.
@@ -158,6 +159,49 @@ impl Room {
         None
     }
 
+    /// A wire record's place, or `Pending` while the queue has no room for its `bytes`: each event
+    /// that may make some then wakes `waker`, its link's, to look again. A link waits outside the
+    /// calls' line, so that no call holds back the record that finds a leader (QB.1). A record that
+    /// would wait is refused with the owner's reason once it ended, and `TooLarge` past the queue's
+    /// whole bound, which no bytes given back make room for.
+    pub(super) fn poll_record(
+        room: &Arc<Self>,
+        bytes: usize,
+        waker: &Waker,
+    ) -> Poll<Result<Reservation, Refusal>> {
+        if let Some(place) = Self::record_place(room, bytes) {
+            return Poll::Ready(Ok(place));
+        }
+        if let Err(refusal) = room.line.listen(waker) {
+            return Poll::Ready(Err(refusal));
+        }
+        if let Some(reason) = room.line.ending.reason() {
+            return Poll::Ready(Err(reason));
+        }
+        let queued = room.queued.load(Ordering::Acquire);
+        if let Err(refusal) = api::bound("replica command queue bytes", bytes, queued) {
+            return Poll::Ready(Err(refusal));
+        }
+        match Self::record_place(room, bytes) {
+            Some(place) => Poll::Ready(Ok(place)),
+            None => Poll::Pending,
+        }
+    }
+
+    /// A wire record's place if there is one now, looked at before it is taken as a call's is
+    /// ([`Room::place_by`]): a place taken in part and given back would wake the links that wait,
+    /// and one that looks again at each wake would look without end.
+    fn record_place(room: &Arc<Self>, bytes: usize) -> Option<Reservation> {
+        let free = room.commands.load(Ordering::Acquire)
+            < room.command_bound.load(Ordering::Acquire)
+            && room.admitted.load(Ordering::Acquire).saturating_add(bytes)
+                <= room.queued.load(Ordering::Acquire);
+        if !free {
+            return None;
+        }
+        Self::place(room, bytes, false).ok()
+    }
+
     /// A place in the command queue for an input of `bytes`, a call's (`call`) or another's, or the
     /// refusal naming the bound it is past. Calls leave room for a wire record, the one that finds
     /// a leader above all: the last place, and the queue's bytes past the calls' bound (QB.1).
@@ -274,6 +318,11 @@ pub(super) struct Line {
     /// waiting takes no lock.
     pub(super) waiting: AtomicUsize,
     turns: Mutex<Turns>,
+    /// The wakers of the peer links that wait with a record ([`Room::poll_record`]), each link's
+    /// once: no more than the links the host keeps.
+    links: Mutex<Vec<Waker>>,
+    /// How many `links` holds: read without the lock by what makes room, as `waiting` is.
+    linked: AtomicUsize,
     /// The owner's end: its reason, which every call in line is refused with, and every call that
     /// waits for the memory budget's room ([`Room::submit_by`], lane perf-A28).
     pub(super) ending: crate::memory::Ending,
@@ -291,13 +340,19 @@ impl Line {
                 line: std::collections::BTreeMap::new(),
                 next: 0,
             }),
+            links: Mutex::new(Vec::new()),
+            linked: AtomicUsize::new(0),
             ending: crate::memory::Ending::new(),
         }
     }
-    /// The queue's room moved, by a sequentially consistent change made before this: the first in
-    /// line looks again. Pairs with [`Line::join`]'s fence (C++ [atomics.order], the single total
-    /// order): either this sees the call that joined, or that call's look sees the room.
+    /// The queue's room moved, by a sequentially consistent change made before this: every link that
+    /// waits and the first call in line look again. Pairs with the fences of [`Line::listen`] and
+    /// [`Line::join`] (C++ [atomics.order], the single total order): either this sees the link or the
+    /// call that came to wait, or its look sees the room.
     pub(super) fn room_came(&self) {
+        if self.linked.load(Ordering::SeqCst) != 0 {
+            self.wake_links();
+        }
         if self.waiting.load(Ordering::SeqCst) == 0 {
             return;
         }
@@ -306,6 +361,29 @@ impl Line {
             && let Some(first) = turns.line.values().next()
         {
             first.ring();
+        }
+    }
+    /// `waker` is woken at the next event that may make room.
+    fn listen(&self, waker: &Waker) -> Result<(), Refusal> {
+        let mut links = locked(&self.links)?;
+        if !links.iter().any(|link| link.will_wake(waker)) {
+            links.push(waker.clone());
+        }
+        self.linked.store(links.len(), Ordering::SeqCst);
+        drop(links);
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+    fn wake_links(&self) {
+        // Poisoned links are heard by the links themselves, each of whose looks fails on the poison.
+        let Ok(mut links) = self.links.lock() else {
+            return;
+        };
+        let woken = std::mem::take(&mut *links);
+        self.linked.store(0, Ordering::SeqCst);
+        drop(links);
+        for link in woken {
+            link.wake();
         }
     }
     /// A call joins the line, last.
@@ -326,10 +404,11 @@ impl Line {
             bell,
         })
     }
-    /// The owner ended: every call in line, each that waits for the memory budget's room, and each
-    /// that comes after, is refused with `reason`.
+    /// The owner ended: every link that waits, every call in line, each that waits for the memory
+    /// budget's room, and each that comes after, is refused with `reason`.
     pub(super) fn end(&self, reason: &Refusal) {
         self.ending.end(reason);
+        self.wake_links();
         if let Ok(turns) = self.turns.lock() {
             for bell in turns.line.values() {
                 bell.ring();

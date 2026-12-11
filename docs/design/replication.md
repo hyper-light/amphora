@@ -4331,3 +4331,62 @@ asked. The rule built, whether one came back behind it, was not run beside them.
 - a backlog (`amphora_replica_flush_backlog_entries`) that stays once writes stop;
 - a checkpoint asked while the entries the last one held are not covered a thousand times;
 - `persisted` at 8 writers no faster than `f5580f74` in paired runs on one drive.
+
+## Decision (`W15A`): a peer's records are queued as they are read (2026-12-11, CP-T1.8; built)
+
+### What was wrong
+
+`run_peer_records_loop` gave each inbound record to the daemon's worker pool and waited for the owner's whole step
+before it read the next one. Two things followed.
+
+1. **A link carried one record a step.** A read asks its leader for a barrier and the answer comes back as a record, so a
+   member served at most one read a step a link, whatever it had waiting.
+2. **The records that commit a write needed a worker that write could hold.** Native `Q` writes wait for their commits on
+   the same workers. Once every worker held a write, none was left to take in the acknowledgements that would commit
+   them, and all of them ran to their deadlines: sixteen writers at a member of two workers did.
+
+### The decision
+
+`ReplicaHandle::queue_record` puts each record in the owner's command queue on the link's own shard, with no worker and no
+wait for the step, and the link then reads its next one. What bounds it is what bounded the queue before: its bytes and its
+inputs, learned from how fast the owner drains it (QB.1).
+
+- **Order.** A link reads a record only once the one before it is queued, so a peer's records reach the owner as sent.
+- **A full queue.** The link waits for the event that makes room (`Room::poll_record`): an input taken, its bytes given
+  back, the bounds learned again, or the owner's end. No timer polls for it. The link reads nothing meanwhile, so the
+  connection holds the peer back. It waits outside the calls' line, so no call holds back the record that finds a leader.
+- **No room by the request deadline, or an owner that ended.** The link ends (event `peer_record_refused`), and its peer
+  sees the connection close. Before, the record was dropped and nobody was told.
+
+What it gives up: a heartbeat may now wait in the owner's queue behind several of the other link's records, where it
+waited behind one. Each is a step of the owner's, and a follower that takes any of them has heard its leader.
+
+### Evidence
+
+Three members on one host and one drive (M5 Max, loopback, `F_FULLFSYNC`), `pgbench -M prepared`, one round of 3 s a
+cell, 2026-12-11, with other checks running beside it (load 8 to 10), so these are checks and not a CLAUDE.md section 7
+record. The raft leader was proved and not guessed: writes at it kept flowing while each other member was paused in turn.
+Records in the `w15a_raft_r1_r2_p0_2026_12_11` metrics (`pg_ab_lane.jsonl`).
+
+| cell | `6adb4410`, TPS | this, TPS | before, p50 / p99 ms | this, p50 / p99 ms |
+|---|---|---|---|---|
+| select_only, 32 clients, leader | 9,892 | 35,743 | 3.24 / 3.67 | 0.89 / 1.23 |
+| select_only, 32, a follower | 5,113 | 24,019 | 3.36 / 7.42 | 1.00 / 1.77 |
+| select_only, 32 at each of the three | 7,394 | 23,522 | 18.1 / 25.2 | 5.2 / 6.1 |
+| simple_update, 1, leader | 38.9 | 36.1 | 25.4 / 40.2 | 27.8 / 37.1 |
+| simple_update, 64, leader | 641 | 729 | 97.6 / 167.2 | 82.3 / 134.2 |
+| tpcb_like, 64, leader | 542 | 613 | 115.6 / 198.1 | 104.2 / 189.2 |
+
+One round does not tell the writes from noise. `pgbench -i -s 1` took 14.6 s for 14.3, and in four pairs run side by side
+14.5 for 14.1.
+
+The wait for room was run under loom on `line.rs` itself: six models of a waiting link beside the 21 there, every
+interleaving or those of at most two preemptions, up to 1.4 million each, with no wake lost.
+
+### Falsified by
+
+- a peer's records taken out of order, or a queue held past its bound
+  (`a_links_records_come_in_order_and_a_full_queue_holds_the_link_back`);
+- a link woken with no room made, or left asleep with some (`a_record_the_queue_has_no_room_for_is_woken_by_the_room_alone`);
+- a write that waits on a worker another write holds
+  (`writers_past_a_members_workers_hold_back_none_of_the_records_that_commit_them`).

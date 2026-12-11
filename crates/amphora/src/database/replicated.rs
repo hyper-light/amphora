@@ -2982,6 +2982,41 @@ impl ReplicaHandle {
         })
     }
 
+    /// Queues the record a peer's link read for the owner, waiting only for the command queue's
+    /// room, never for the owner's step: the link reads its next record once this one is queued, so
+    /// its records come to the owner in the order they were sent, and a full queue holds the peer
+    /// back through the connection (replication.md, "Decision (`W15A`)"). `from` is the identity the
+    /// host's transport authenticated. Refused past a wire record's bound and once the owner ended;
+    /// dropped while it waits, it queued nothing.
+    #[cfg(feature = "server")]
+    pub(crate) async fn queue_record(
+        &self,
+        from: u64,
+        bytes: Vec<u8>,
+        until: Instant,
+    ) -> Result<(), Refusal> {
+        api::bound("replica wire record", bytes.len(), self.wire_bytes())?;
+        let charge = bytes.len().saturating_add(ENVELOPE_BYTES);
+        let reservation =
+            std::future::poll_fn(|cx| Room::poll_record(&self.shared.room, charge, cx.waker()))
+                .await?;
+        // What the step makes of a record is the owner's to hear: a link answers its peer nothing.
+        let (response, _) = mpsc::sync_channel(1);
+        self.sender
+            .send(Envelope {
+                command: Input::Receive {
+                    from,
+                    bytes,
+                    until,
+                    response,
+                },
+                _reservation: reservation,
+            })
+            .map_err(|_| fenced("replica owner ended; reopen from durable state"))?;
+        self.shared.bell.ring();
+        Ok(())
+    }
+
     /// The queue's learned message limit (QB.1). It can fall below the records already
     /// queued. A host draining the entire backlog in one pass uses [`Self::drain_all`].
     pub fn outgoing_bound(&self) -> Result<usize, Refusal> {
@@ -13610,6 +13645,108 @@ mod tests {
         replies.push(fourth.join().unwrap().unwrap());
         assert_eq!(driven.owner(0).waiting.len(), 4);
         assert_eq!(evaluated.load(Ordering::Relaxed), 0);
+    }
+
+    /// QB.1 (replication.md, "Decision (`W15A`)"): a wire record the command queue has no room for
+    /// waits for the event that makes some, and nothing else wakes its link. Do: on a queue of two
+    /// inputs and a hundred bytes, a record while the places are taken, then while a place is free
+    /// and the bytes are not, looked at three times each before the room is given back; one past the
+    /// whole queue; and one as the owner ends. Expect: each waits unwoken until the room comes, and
+    /// then has it; the large one is refused at once; the last with the owner's reason.
+    #[test]
+    fn a_record_the_queue_has_no_room_for_is_woken_by_the_room_alone() {
+        struct Woken(AtomicUsize);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let woken = Arc::new(Woken(AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(Arc::clone(&woken));
+        let room = Room::new(100, 50, 50, 2);
+        let poll = |bytes| Room::poll_record(&room, bytes, &waker);
+        let placed = |bytes| match poll(bytes) {
+            std::task::Poll::Ready(place) => place.unwrap_or_else(|refusal| panic!("{refusal}")),
+            std::task::Poll::Pending => panic!("a record of {bytes} bytes waits"),
+        };
+        for (wakes, held) in [vec![10, 10], vec![95]].into_iter().enumerate() {
+            let places: Vec<_> = held.into_iter().map(placed).collect();
+            for _ in 0..3 {
+                assert!(poll(10).is_pending());
+            }
+            assert_eq!(
+                woken.0.load(Ordering::SeqCst),
+                wakes,
+                "woken with no room made"
+            );
+            drop(places);
+            assert_eq!(woken.0.load(Ordering::SeqCst), wakes + 1);
+            drop(placed(10));
+        }
+        assert!(matches!(
+            poll(101),
+            std::task::Poll::Ready(Err(Refusal::TooLarge { .. }))
+        ));
+        let _places = (placed(10), placed(10));
+        assert!(poll(10).is_pending());
+        room.line.end(&fenced("ended"));
+        assert_eq!(woken.0.load(Ordering::SeqCst), 3);
+        assert!(matches!(
+            poll(10),
+            std::task::Poll::Ready(Err(Refusal::Fenced(_)))
+        ));
+    }
+
+    /// QB.1 (replication.md, "Decision (`W15A`)"): a link's records come to the owner in the order
+    /// they were read, and a full queue holds the link back. Do: on a member whose owner stands
+    /// still, its queue held to three inputs, a link queues six records, each once the one before
+    /// it is queued; then its owner takes one at a time. Expect: three queued and the link waiting;
+    /// one more queued for each taken; the six taken in order; and once the owner ended, refused.
+    #[cfg(feature = "server")]
+    #[test]
+    fn a_links_records_come_in_order_and_a_full_queue_holds_the_link_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let client = driven.open(dir.path(), 1, vec![1, 2, 3], None);
+        let handle = client.handle();
+        handle.shared.room.command_bound.store(3, Ordering::SeqCst);
+        let until = driven.until();
+        let queued = AtomicUsize::new(0);
+        let mut link = std::pin::pin!(async {
+            for record in 0..6u8 {
+                handle.queue_record(2, vec![record], until).await?;
+                queued.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok::<(), Refusal>(())
+        });
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut taken = Vec::new();
+        let mut take = |driven: &mut Driven| {
+            let (_, inputs) = driven.owners.first_mut().unwrap().as_mut().unwrap();
+            match inputs.try_recv().map(|input| input.command) {
+                Ok(Input::Receive { from: 2, bytes, .. }) => taken.extend(bytes),
+                Ok(_) => panic!("an input of no link"),
+                Err(error) => panic!("{error}"),
+            }
+        };
+        for expected in 3..=6 {
+            let done = link.as_mut().poll(&mut context);
+            assert_eq!(queued.load(Ordering::SeqCst), expected);
+            assert_eq!(
+                matches!(done, std::task::Poll::Ready(Ok(()))),
+                expected == 6
+            );
+            take(&mut driven);
+        }
+        take(&mut driven);
+        take(&mut driven);
+        assert_eq!(taken, vec![0, 1, 2, 3, 4, 5]);
+        drop(driven);
+        let mut late = std::pin::pin!(handle.queue_record(2, vec![6], until));
+        assert!(matches!(
+            late.as_mut().poll(&mut context),
+            std::task::Poll::Ready(Err(Refusal::Fenced(_)))
+        ));
     }
 
     /// QB.1 (T-QB.1.18, lane perf-A26): a call in line past its deadline is refused `Full` at the

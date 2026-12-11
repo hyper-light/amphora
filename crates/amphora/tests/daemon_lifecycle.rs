@@ -2715,6 +2715,254 @@ fn replicated_mode_supports_pg_listener_and_cli_peers_defaults_pg_off() {
     let _ = child_off.wait();
 }
 
+/// A member started from the command line, killed as it drops.
+struct Member {
+    child: std::process::Child,
+    stderr: BufReader<std::process::ChildStderr>,
+    pg: SocketAddr,
+}
+
+impl Member {
+    /// `amphora start` with `args`, once it says what it serves; its PostgreSQL address from that.
+    fn start(args: &[String]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_amphora"))
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut banner = String::new();
+        stderr.read_line(&mut banner).unwrap();
+        let pg = banner
+            .split_whitespace()
+            .find_map(|part| part.strip_prefix("pg="));
+        let Some(pg) = pg else {
+            let _ = child.kill();
+            panic!("the member did not serve: {banner:?}, {:?}", child.wait());
+        };
+        Self {
+            pg: pg.parse().unwrap(),
+            child,
+            stderr,
+        }
+    }
+}
+
+impl Drop for Member {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = self.stderr.read_to_end(&mut Vec::new());
+    }
+}
+
+/// A PostgreSQL statement's rows at `addr`, asked again until the member's group answers it: one
+/// just started has no leader yet.
+fn pg_rows_once_led(addr: SocketAddr, sql: &str) -> Vec<Vec<Option<String>>> {
+    let until = until();
+    loop {
+        let mut pg = PgClient::connect_plain(addr);
+        pg.try_log_in("amphora", "amphora").unwrap();
+        let answer = pg.query(sql);
+        match answer.iter().find(|(tag, _)| *tag == b'E') {
+            None => return pg.query_rows("SELECT id FROM kept ORDER BY id").1,
+            Some((_, why)) => assert!(Instant::now() < until, "{:?}", pg_error_fields(why)),
+        }
+    }
+}
+
+/// CP-T1.8 (AC-T1.8.1), docs/design/daemon.md section 2: a member that stopped starts again on the
+/// folder it left. Do: three members from the command line, a table in each group (SQLite's and
+/// PostgreSQL's); then, for each way to stop (SIGTERM on Unix, SIGKILL), a row written to both, every
+/// member stopped that way and started again by the same command. Expect: each serves again, and
+/// reads every row of both groups.
+#[test]
+fn members_start_again_on_the_folders_they_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let ports: Vec<u16> = (0..3)
+        .map(|_| {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        })
+        .collect();
+    let peers: Vec<String> = (1..)
+        .zip(&ports)
+        .map(|(id, port)| format!("{id}@127.0.0.1:{port}"))
+        .collect();
+    let commands: Vec<Vec<String>> = (1..)
+        .zip(&ports)
+        .map(|(id, port)| {
+            let data = dir.path().join(format!("member-{id}"));
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("secret"), secret_bytes()).unwrap();
+            [
+                "start",
+                "--data",
+                data.to_str().unwrap(),
+                "--peers",
+                &peers.join(","),
+                "--node",
+                &id.to_string(),
+                "--listen",
+                &format!("127.0.0.1:{port}"),
+                "--pg",
+                "127.0.0.1:0",
+                "--local",
+                "off",
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        })
+        .collect();
+    let keys = Keys::plain(secret_bytes());
+    let native = |at: usize| {
+        SqlClient::connect(
+            &format!("127.0.0.1:{}", ports[at]),
+            &keys,
+            Duration::from_secs(60),
+        )
+        .unwrap()
+    };
+    let mut members: Vec<Member> = commands.iter().map(|args| Member::start(args)).collect();
+    native(0)
+        .write(vec![st(
+            "CREATE TABLE kept (id INTEGER PRIMARY KEY)",
+            vec![],
+        )])
+        .unwrap();
+    pg_rows_once_led(members[0].pg, "CREATE TABLE kept (id integer NOT NULL)");
+
+    let stops: &[&str] = if cfg!(unix) {
+        &["TERM", "KILL"]
+    } else {
+        &["KILL"]
+    };
+    for (id, stop) in (1..).zip(stops) {
+        native(0)
+            .write(vec![st(
+                "INSERT INTO kept VALUES (?1)",
+                vec![Value::Integer(id)],
+            )])
+            .unwrap();
+        pg_rows_once_led(members[0].pg, &format!("INSERT INTO kept VALUES ({id})"));
+        for member in &mut members {
+            if *stop == "TERM" {
+                let sent = Command::new("kill")
+                    .args(["-TERM", &member.child.id().to_string()])
+                    .status()
+                    .unwrap();
+                assert!(sent.success());
+            } else {
+                member.child.kill().unwrap();
+            }
+        }
+        for member in &mut members {
+            member.child.wait().unwrap();
+        }
+        members = commands.iter().map(|args| Member::start(args)).collect();
+        for (at, member) in members.iter().enumerate() {
+            let table = native(at)
+                .read(st("SELECT id FROM kept ORDER BY id", vec![]))
+                .unwrap();
+            assert_eq!(
+                table.rows,
+                (1..=id)
+                    .map(|id| vec![Value::Integer(id)])
+                    .collect::<Vec<_>>(),
+                "member {at} after SIG{stop}"
+            );
+            assert_eq!(
+                pg_rows_once_led(member.pg, "SELECT 1"),
+                (1..=id)
+                    .map(|id| vec![Some(id.to_string())])
+                    .collect::<Vec<_>>(),
+                "member {at}'s PostgreSQL after SIG{stop}"
+            );
+        }
+    }
+}
+
+/// CP-T1.8, docs/design/daemon.md section 2: the records that commit a member's writes need none of
+/// the workers those writes wait on. Do: three members of two workers each; sixteen connections to
+/// their leader, each writing eight rows one after another. Expect: every write answered, and every
+/// row there.
+#[test]
+fn writers_past_a_members_workers_hold_back_none_of_the_records_that_commit_them() {
+    const WRITERS: i64 = 16;
+    const ROWS: i64 = 8;
+    let dir = tempfile::tempdir().unwrap();
+    let members: Vec<serve::Member> = (1..=3)
+        .map(|node| {
+            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            serve::Member {
+                node,
+                addr: free.local_addr().unwrap().to_string(),
+            }
+        })
+        .collect();
+    let nodes: Vec<Daemon> = members
+        .iter()
+        .map(|member| {
+            let mut spec = base_spec(&dir.path().join(format!("member-{}", member.node)));
+            spec.pg_listen = None;
+            spec.local_owner = None;
+            spec.metrics_listen = None;
+            spec.native_listen = Some(member.addr.parse().unwrap());
+            spec.cluster = ClusterMode::Replicated {
+                node_id: member.node,
+                voters: vec![1, 2, 3],
+                peers: members.clone(),
+                region: None,
+                durability: amphora_api::replication::Durability::Persisted,
+                quorum_guard: false,
+            };
+            Daemon::start(spec).unwrap()
+        })
+        .collect();
+    let leader = nodes[0]
+        .database()
+        .replica()
+        .unwrap()
+        .wait_leader(0, until())
+        .unwrap()
+        .leader;
+    let addr = &members[usize::try_from(leader).unwrap() - 1].addr;
+    let keys = Keys::plain(secret_bytes());
+    let connect = || SqlClient::connect(addr, &keys, Duration::from_secs(60)).unwrap();
+    connect()
+        .write(vec![st(
+            "CREATE TABLE kept (id INTEGER PRIMARY KEY)",
+            vec![],
+        )])
+        .unwrap();
+    std::thread::scope(|scope| {
+        for writer in 0..WRITERS {
+            let mut client = connect();
+            scope.spawn(move || {
+                for row in 0..ROWS {
+                    client
+                        .write(vec![st(
+                            "INSERT INTO kept VALUES (?1)",
+                            vec![Value::Integer(writer * ROWS + row)],
+                        )])
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let table = connect()
+        .read(st("SELECT count(*) FROM kept", vec![]))
+        .unwrap();
+    assert_eq!(table.rows, vec![vec![Value::Integer(WRITERS * ROWS)]]);
+    for node in nodes {
+        node.shutdown().unwrap();
+    }
+}
+
 // =============================================================================
 // Wave-2 P2: Crash-Consistent Checksummed Backup & Restore of Versioned `postgres.db`
 // =============================================================================

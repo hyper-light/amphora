@@ -13,9 +13,9 @@
 //!   opens a standalone node's on the versioned engine ([`SqliteVersionedDb`], `state.db` +
 //!   `state.db-versioned/`), one [`Session`] per `Q` connection on the shard that accepted it.
 //!   `amphora start` defaults fresh standalone folders to the versioned engine (`--sqlite-engine
-//!   versioned`) and reopens any folder already holding `state.db-versioned/` on it; replicated
-//!   Raft clusters (`--peers`) and existing store folders (`raft.log`, or `state.db` without
-//!   `state.db-versioned/`) use the store (`--sqlite-engine store` selects the store explicitly).
+//!   versioned`) and reopens a standalone folder already holding `state.db-versioned/` on it;
+//!   replicated Raft clusters (`--peers`) and existing store folders (`raft.log`, or `state.db`
+//!   without `state.db-versioned/`) use the store (`--sqlite-engine store` selects it explicitly).
 //! - `<data_dir>/postgres.db` (`PostgresDialect` + versioned MVCC storage) backs both single-node
 //!   PostgreSQL 19 wire sessions through [`crate::postgres::runtime::PgRuntime::open`] and
 //!   Raft-replicated PostgreSQL 19 clusters (`--peers` + `--pg`) through
@@ -91,6 +91,8 @@ use crate::postgres::shm::{PgShmServing, serve_pg_shm};
 use crate::postgres::unix::{DEFAULT_PG_PORT, PgUnixServing, serve_pg_unix};
 use crate::postgres::wire::{self, PgError};
 use crate::replication::ReplicaHandle;
+#[cfg(feature = "cli")]
+use crate::replication::bootstrap::is_replica_unleased;
 #[cfg(feature = "cli")]
 use crate::serve;
 use crate::serve::{
@@ -2407,17 +2409,18 @@ async fn run_peer_records_loop(
             Ok(None) => break Ok(()),
             Err(err) => break Err(err),
         };
-        let replica_clone = replica.clone();
-        let deadline = ctx.deadline;
-        let Ok(rx) = ctx.pool.run_async(move || {
-            let until = Instant::now()
-                .checked_add(deadline)
-                .unwrap_or_else(Instant::now);
-            let _ = replica_clone.receive(from, bytes, until);
-        }) else {
-            continue;
-        };
-        let _ = rx.await;
+        let until = Instant::now()
+            .checked_add(ctx.deadline)
+            .unwrap_or_else(Instant::now);
+        // A record that can't be queued ends the link, so that its peer sees the connection close:
+        // dropped here, it would be lost with no one told.
+        let queued = with_deadline(ctx.deadline, replica.queue_record(from, bytes, until))
+            .await
+            .unwrap_or(Err(Refusal::Timeout));
+        if let Err(refusal) = queued {
+            tracing::warn!(target: TARGET, event = "peer_record_refused", from, error = %refusal);
+            break Err(refusal.into());
+        }
     };
     drop(_link_guard);
     res
@@ -3958,10 +3961,11 @@ fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String
 }
 
 /// The engine `amphora start` serves `<data>/state.db` on (`--sqlite-engine versioned|store`,
-/// default `versioned` for fresh standalone folders). A folder whose `state.db` is already on the
-/// versioned storage (`state.db-versioned/`) is served on it whatever is asked; a replicated Raft
-/// node or a folder holding the store's state (a `raft.log`, or a `state.db` with no versioned
-/// storage beside it) uses the store so a file is always read by the engine that wrote it.
+/// default `versioned` for fresh standalone folders). A replicated Raft node or a folder holding the
+/// store's state uses the store, so a file is always read by the engine that wrote it: a group
+/// member's `raft.log`, the storage a member marked as its own before a crash kept its first start
+/// from making that log, or a `state.db` with no versioned storage beside it. A standalone folder
+/// already on the versioned storage (`state.db-versioned/`) is served on it whatever is asked.
 #[cfg(feature = "cli")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SqliteEngine {
@@ -3985,9 +3989,14 @@ impl SqliteEngine {
         let has_state_db = state_db
             .try_exists()
             .with_context(|| format!("checking {}", state_db.display()))?;
-        let store = has_raft_log || (has_state_db && !versioned);
+        let member = has_raft_log
+            || (is_replicated && versioned && {
+                is_replica_unleased(&state_db)
+                    .map_err(|e| anyhow!("checking whose {} is: {e}", state_db.display()))?
+            });
+        let store = member || (has_state_db && !versioned);
         match asked {
-            None | Some("store") if versioned => Ok(Self::Versioned),
+            None | Some("store") if versioned && !store => Ok(Self::Versioned),
             None if is_replicated || store => Ok(Self::Store),
             None => Ok(Self::Versioned),
             Some("store") => Ok(Self::Store),
@@ -6079,6 +6088,62 @@ mod control_tests {
             SqliteEngine::Store
         );
         assert!(SqliteEngine::for_folder(Some("versioned"), &legacy_raft, false).is_err());
+    }
+
+    /// CP-T1.8, docs/design/daemon.md section 2: a group's member keeps `raft.log` and
+    /// `state.db-versioned/` side by side, and a restart serves them as a member again. Do: choose
+    /// the engine of a folder holding both, with `--peers` and without, unasked and by name; of a
+    /// member's whose `raft.log` its first start never made; and of a standalone versioned folder
+    /// started with `--peers`. Expect: a member's folder is the store's each time and `versioned` by
+    /// name is refused on it; the standalone folder stays versioned, whose start refuses `--peers`.
+    #[cfg(feature = "cli")]
+    #[test]
+    fn a_members_folder_is_served_as_a_member_again_and_a_standalone_one_never_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = dir.path().join("member");
+        std::fs::create_dir_all(member.join("state.db-versioned")).unwrap();
+        std::fs::write(member.join("state.db"), b"").unwrap();
+        std::fs::write(member.join("raft.log"), b"").unwrap();
+        for is_replicated in [true, false] {
+            for asked in [None, Some("store")] {
+                assert_eq!(
+                    SqliteEngine::for_folder(asked, &member, is_replicated).unwrap(),
+                    SqliteEngine::Store,
+                    "asked {asked:?}, --peers {is_replicated}"
+                );
+            }
+            assert!(
+                SqliteEngine::for_folder(Some("versioned"), &member, is_replicated).is_err(),
+                "--peers {is_replicated}"
+            );
+        }
+
+        let first_start = dir.path().join("first-start");
+        let config = ReplicaConfig {
+            node_id: 1,
+            voters: vec![1, 2, 3],
+            learners: Vec::new(),
+            bootstrap: None,
+        };
+        let until = Instant::now() + Duration::from_secs(60);
+        let state_db = first_start.join("state.db");
+        let raft_log = first_start.join("raft.log");
+        drop(Database::open_replicated(&state_db, &raft_log, config, until).unwrap());
+        std::fs::remove_file(&raft_log).unwrap();
+        assert_eq!(
+            SqliteEngine::for_folder(None, &first_start, true).unwrap(),
+            SqliteEngine::Store,
+            "a member killed before its first start made raft.log starts again"
+        );
+
+        let standalone = dir.path().join("standalone");
+        std::fs::create_dir_all(&standalone).unwrap();
+        let state_db = standalone.join("state.db");
+        drop(SqliteVersionedDb::open(&state_db, crate::memory::process()).unwrap());
+        assert_eq!(
+            SqliteEngine::for_folder(None, &standalone, true).unwrap(),
+            SqliteEngine::Versioned
+        );
     }
 
     /// PG-BIG-10 (T-PG.2.2; docs/design/daemon.md section 1): how many shards serve sockets is measured, so one
