@@ -5828,33 +5828,43 @@ fn drain_with_reads(node: &mut RawNode<Memory>) -> (Vec<Message>, Vec<crate::Rea
     let mut messages = Vec::new();
     let mut reads = Vec::new();
     while node.has_ready() {
-        let mut ready: Ready = node.ready().unwrap();
-        if let Some(snapshot) = ready.snapshot() {
-            let snapshot = snapshot.clone();
-            node.store_mut().install(snapshot);
-        }
-        let entries = ready.entries().to_vec();
-        node.store_mut().append(&entries);
-        if let Some(hard) = ready.hard_state() {
-            let hard = *hard;
-            node.store_mut().hard_state = hard;
-        }
-        reads.extend(ready.take_read_states());
-        messages.extend(ready.take_messages());
-        messages.extend(ready.take_persisted_messages());
-        let mut applied = ready.committed_entries().last().map(|entry| entry.index);
-        let mut light = node.advance_append(ready).unwrap();
-        messages.extend(light.take_messages());
-        applied = light
-            .committed_entries()
-            .last()
-            .map(|entry| entry.index)
-            .or(applied);
-        if let Some(applied) = applied {
-            node.advance_apply_to(applied).unwrap();
-        }
+        drain_once(node, &mut messages, &mut reads);
     }
     (messages, reads)
+}
+
+/// One `Ready` of `node` handled as its owner would, adding what it sent and the reads it
+/// answered.
+fn drain_once(
+    node: &mut RawNode<Memory>,
+    messages: &mut Vec<Message>,
+    reads: &mut Vec<crate::ReadState>,
+) {
+    let mut ready: Ready = node.ready().unwrap();
+    if let Some(snapshot) = ready.snapshot() {
+        let snapshot = snapshot.clone();
+        node.store_mut().install(snapshot);
+    }
+    let entries = ready.entries().to_vec();
+    node.store_mut().append(&entries);
+    if let Some(hard) = ready.hard_state() {
+        let hard = *hard;
+        node.store_mut().hard_state = hard;
+    }
+    reads.extend(ready.take_read_states());
+    messages.extend(ready.take_messages());
+    messages.extend(ready.take_persisted_messages());
+    let mut applied = ready.committed_entries().last().map(|entry| entry.index);
+    let mut light = node.advance_append(ready).unwrap();
+    messages.extend(light.take_messages());
+    applied = light
+        .committed_entries()
+        .last()
+        .map(|entry| entry.index)
+        .or(applied);
+    if let Some(applied) = applied {
+        node.advance_apply_to(applied).unwrap();
+    }
 }
 
 #[test]
@@ -6205,6 +6215,235 @@ fn a_transfer_ends_the_lease_at_once_and_passes_every_grant() {
         ask_vote(&mut voter, MessageType::MsgRequestVote, 3, 2, true, 50_300),
         Some(true)
     );
+}
+
+/// CP-T1.8 (C2): whether the next tick campaigns, asked of a member, answers as the tick does: no
+/// while a lease it granted holds, though its election timeout has passed, and yes once it ends.
+#[test]
+fn the_next_tick_campaigns_only_once_a_grant_ends() {
+    let mut voter = lease_follower(2, 500, 29_000);
+    assert_eq!(hear_ask(&mut voter, 2, 1_100, 30_000), 500);
+    assert!(!ticks_campaign(&mut voter, 30_499));
+    assert!(!voter.raft.campaigns_on_next_tick());
+    voter.set_lease_clock(30_500);
+    assert!(voter.raft.campaigns_on_next_tick());
+    assert!(ticks_campaign(&mut voter, 30_500));
+}
+
+/// CP-T1.8 (C2, W16A-3): a leader asks the lease its owner sets, at most its configured longest,
+/// and a zero ask is refused. A voter asked less holds its campaign only that long, and the
+/// leader serves 9/11 of what was granted.
+#[test]
+fn a_leader_asks_the_lease_its_owner_sets_at_most_its_longest() {
+    let mut node = lease_leader_of(3, 1_100, 100_000);
+    node.set_lease_ask(500).unwrap();
+    assert!(matches!(node.set_lease_ask(0), Err(Error::Settings(_))));
+    node.ping_at(100_100).unwrap();
+    let (msgs, _) = drain_with_reads(&mut node);
+    let beats: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.msg_type == MessageType::MsgHeartbeat)
+        .collect();
+    assert_eq!(beats.len(), 2);
+    assert!(beats.iter().all(|m| m.lease_ns == 500), "{beats:?}");
+
+    let mut voter = lease_follower(2, 1_100, 100_000);
+    assert_eq!(hear_ask(&mut voter, 2, 500, 100_150), 500);
+    assert!(!ticks_campaign(&mut voter, 100_649));
+    assert!(ticks_campaign(&mut voter, 100_650));
+
+    // 500 x 9/11 = 409 past the heartbeat sent at 100_300.
+    grant_lease(&mut node, 2, 100_300, 500, 100_350);
+    assert_eq!(node.lease_until_ns(), 100_709);
+
+    node.set_lease_ask(5_000).unwrap();
+    node.ping_at(100_800).unwrap();
+    let (msgs, _) = drain_with_reads(&mut node);
+    let beats: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.msg_type == MessageType::MsgHeartbeat)
+        .collect();
+    assert_eq!(beats.len(), 2);
+    assert!(beats.iter().all(|m| m.lease_ns == 1_100), "{beats:?}");
+}
+
+/// CP-T1.8 (C2, W16A-3): while its lease holds, a leader answers a read the lease may answer at
+/// once, with no message, and confirms a barrier read by a round of heartbeats, answering it only
+/// once a quorum answers that round: the round a write barrier's writes batch in.
+#[test]
+fn a_barrier_read_waits_for_its_round_while_a_lease_answers_a_read_at_once() {
+    let mut node = lease_leader_of(3, 1_100, 110_000);
+    grant_lease(&mut node, 2, 110_100, 1_100, 110_150);
+    drain_with_reads(&mut node);
+    assert!(node.lease_valid_at(110_200));
+
+    node.set_lease_clock(110_200);
+    node.read_index_by_round(b"barrier".to_vec()).unwrap();
+    let (msgs, reads) = drain_with_reads(&mut node);
+    assert!(reads.is_empty(), "{reads:?}");
+    let beat = msgs
+        .iter()
+        .find(|m| m.msg_type == MessageType::MsgHeartbeat && m.to == 2)
+        .unwrap()
+        .clone();
+
+    node.read_index_at(b"leased".to_vec(), 110_200).unwrap();
+    let (msgs, reads) = drain_with_reads(&mut node);
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].request_ctx, b"leased");
+    assert!(msgs.is_empty(), "a leased read sends nothing: {msgs:?}");
+
+    let mut answered = answer(MessageType::MsgHeartbeatResponse, 2, 1, node.raft.term());
+    answered.context = beat.context;
+    node.step_at(answered, 110_250).unwrap();
+    let (_, reads) = drain_with_reads(&mut node);
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].request_ctx, b"barrier");
+}
+
+/// Member 1, elected leader of voters 1, 2 and 3 at `t0` with room for `members`, its entry of
+/// term 1 committed by member 2.
+fn lease_leader_of(members: usize, duration_ns: u64, t0: u64) -> RawNode<Memory> {
+    let mut config = lease_config(1, duration_ns);
+    config.limits.members = members;
+    let mut node = RawNode::new(&config, Memory::with_voters(&[1, 2, 3])).unwrap();
+    node.set_lease_clock(t0);
+    node.campaign().unwrap();
+    drain_with_reads(&mut node);
+    node.step_at(answer(MessageType::MsgRequestPreVoteResponse, 2, 1, 1), t0)
+        .unwrap();
+    drain_with_reads(&mut node);
+    node.step_at(answer(MessageType::MsgRequestVoteResponse, 2, 1, 1), t0)
+        .unwrap();
+    assert_eq!(node.raft.state(), StateRole::Leader);
+    drain_with_reads(&mut node);
+    commit_noop(&mut node, 2, t0);
+    node
+}
+
+/// CP-T1.8 (C2): a leader of a joint configuration serves a lease only while a quorum of each half
+/// granted one. The incoming half's grants alone hold none; the outgoing half's completes it, and
+/// the lease ends at the earlier of the two halves' quorum ends.
+#[test]
+fn a_joint_configuration_leases_only_while_both_halves_grant() {
+    use crate::proto::{ConfChangeTransition, ConfChangeType};
+    let mut node = lease_leader_of(5, 1_100, 60_000);
+    let joint = ConfChangeV2 {
+        transition: ConfChangeTransition::Explicit,
+        changes: vec![
+            ConfChangeSingle {
+                change_type: ConfChangeType::AddNode,
+                node_id: 4,
+            },
+            ConfChangeSingle {
+                change_type: ConfChangeType::AddNode,
+                node_id: 5,
+            },
+        ],
+        context: Vec::new(),
+    };
+    node.propose_conf_change(Vec::new(), &joint).unwrap();
+    drain_with_reads(&mut node);
+    assert!(node.raft.configuration().is_joint());
+
+    // With the leader, 4 and 5 are 3 of the 5 incoming voters; of the outgoing 1, 2 and 3, 1 alone.
+    grant_lease(&mut node, 4, 60_100, 1_100, 60_150);
+    grant_lease(&mut node, 5, 60_200, 1_100, 60_250);
+    assert_eq!(node.lease_until_ns(), 0);
+    assert!(!node.lease_valid_at(60_300));
+
+    // Incoming ends: the leader's, 2's 61_300, 5's 61_100 (the third), 4's 61_000; outgoing: the
+    // leader's, 2's 61_300 (the second).
+    grant_lease(&mut node, 2, 60_400, 1_100, 60_450);
+    assert_eq!(node.lease_until_ns(), 61_100);
+    drain_with_reads(&mut node);
+    node.read_index_at(b"joint".to_vec(), 61_099).unwrap();
+    let (msgs, reads) = drain_with_reads(&mut node);
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].request_ctx, b"joint");
+    assert!(msgs.is_empty(), "a leased read sends nothing: {msgs:?}");
+}
+
+/// CP-T1.8 (C2): a learner votes in no election, so its grant holds no lease; a witness votes, so
+/// its grant counts as any voter's.
+#[test]
+fn a_learners_grant_holds_no_lease_and_a_witnesss_counts_as_its_vote_does() {
+    use crate::proto::ConfChangeType;
+    let mut node = lease_leader_of(4, 1_100, 70_000);
+    node.set_witness(3, true).unwrap();
+    node.propose_conf_change(Vec::new(), &single(ConfChangeType::AddLearnerNode, 4))
+        .unwrap();
+    drain_with_reads(&mut node);
+    assert!(!node.raft.configuration().votes(4));
+
+    grant_lease(&mut node, 4, 70_100, 1_100, 70_150);
+    assert_eq!(node.lease_until_ns(), 0);
+    assert!(!node.lease_valid_at(70_200));
+
+    grant_lease(&mut node, 3, 70_200, 1_100, 70_250);
+    assert_eq!(node.lease_until_ns(), 71_100);
+    assert!(node.lease_valid_at(71_099));
+}
+
+/// CP-T1.8 (C2): a leader that removes itself leads by the grants of the voters it leaves until
+/// the change is committed and applied, and holds no lease from the moment it hands the group on.
+#[test]
+fn a_leader_that_removes_itself_ends_its_lease_as_it_hands_the_group_on() {
+    use crate::proto::ConfChangeType;
+    let mut node = lease_leader_of(3, 1_100, 80_000);
+    grant_lease(&mut node, 2, 80_100, 1_100, 80_150);
+    grant_lease(&mut node, 3, 80_200, 1_100, 80_250);
+    node.propose_conf_change(Vec::new(), &single(ConfChangeType::RemoveNode, 1))
+        .unwrap();
+    drain_with_reads(&mut node);
+    assert_eq!(node.raft.configuration().voters(), [2, 3]);
+    // Counted without itself: both voters it leaves, the earlier end 80_100 + 900.
+    assert_eq!(node.lease_until_ns(), 81_000);
+
+    let change = node.raft.log().last_index().unwrap();
+    for peer in [2, 3] {
+        let mut ack = answer(MessageType::MsgAppendResponse, peer, 1, node.raft.term());
+        ack.index = change;
+        node.step_at(ack, 80_300).unwrap();
+    }
+    let (msgs, _) = drain_with_reads(&mut node);
+    assert!(
+        msgs.iter()
+            .any(|m| m.msg_type == MessageType::MsgTimeoutNow),
+        "{msgs:?}"
+    );
+    assert_eq!(node.lease_until_ns(), 0);
+    assert!(!node.lease_valid_at(80_400));
+}
+
+/// CP-T1.8 (C2): a group of one voter needs no grant. Its leader holds no lease before its term's
+/// entry commits, then serves reads at once for as long as it leads (`u64::MAX`), and holds none
+/// once it steps down.
+#[test]
+fn a_single_voter_leases_from_its_terms_commit_until_it_steps_down() {
+    let mut node = RawNode::new(&lease_config(1, 1_100), Memory::with_voters(&[1])).unwrap();
+    node.set_lease_clock(90_000);
+    assert_eq!(node.lease_until_ns(), 0);
+    node.campaign().unwrap();
+    // Its vote counts once durable, and its term's entry commits once durable: one `Ready` each.
+    let (mut messages, mut reads) = (Vec::new(), Vec::new());
+    drain_once(&mut node, &mut messages, &mut reads);
+    assert_eq!(node.raft.state(), StateRole::Leader);
+    assert!(!node.raft.commit_to_current_term());
+    assert_eq!(node.lease_until_ns(), 0);
+
+    drain_with_reads(&mut node);
+    assert!(node.raft.commit_to_current_term());
+    assert_eq!(node.lease_until_ns(), u64::MAX);
+    node.read_index_at(b"alone".to_vec(), 90_100).unwrap();
+    let (msgs, reads) = drain_with_reads(&mut node);
+    assert_eq!(reads.len(), 1);
+    assert!(msgs.is_empty(), "a leased read sends nothing: {msgs:?}");
+
+    node.step_at(answer(MessageType::MsgHeartbeat, 2, 1, 2), 90_200)
+        .unwrap();
+    assert_eq!(node.raft.state(), StateRole::Follower);
+    assert_eq!(node.lease_until_ns(), 0);
 }
 
 #[test]

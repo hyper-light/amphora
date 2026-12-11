@@ -676,6 +676,10 @@ impl<S: Storage> RawNode<S> {
     pub fn set_lease_clock(&mut self, now_ns: u64) {
         self.raft.set_lease_clock(now_ns);
     }
+    /// The lease this leader asks on its heartbeats from now on ([`Raft::set_lease_ask`]).
+    pub fn set_lease_ask(&mut self, ask_ns: u64) -> Result<()> {
+        self.operate(|raft| raft.set_lease_ask(ask_ns))
+    }
     /// Whether this leader holds a valid quorum lease at `now_ns` ([`Raft::lease_valid_at`]).
     pub fn lease_valid_at(&self, now_ns: u64) -> bool {
         self.raft.lease_valid_at(now_ns)
@@ -992,7 +996,13 @@ impl<S: Storage> RawNode<S> {
     pub fn read_index_at(&mut self, context: Vec<u8>, now_ns: u64) -> Result<()> {
         self.read_index_with(context, Some(now_ns))
     }
-    fn read_index_with(&mut self, context: Vec<u8>, now_ns: Option<u64>) -> Result<()> {
+    /// Asks at which index a read may be served, confirmed by a round of heartbeats even while a
+    /// lease holds ([`Raft::read_index_by_round`]): a leader's write barrier.
+    pub fn read_index_by_round(&mut self, context: Vec<u8>) -> Result<()> {
+        let message = Self::read_message(context)?;
+        self.operate(|raft| raft.read_index_by_round(message))
+    }
+    fn read_message(context: Vec<u8>) -> Result<Message> {
         let mut message = proto::message(0, MessageType::MsgReadIndex);
         message
             .entries
@@ -1002,6 +1012,10 @@ impl<S: Storage> RawNode<S> {
             data: context,
             ..Entry::default()
         });
+        Ok(message)
+    }
+    fn read_index_with(&mut self, context: Vec<u8>, now_ns: Option<u64>) -> Result<()> {
+        let message = Self::read_message(context)?;
         // Every refusal reaches the owner: an `Ok` for a read that went
         // nowhere left its owner to wait out a deadline.
         self.operate(|raft| {

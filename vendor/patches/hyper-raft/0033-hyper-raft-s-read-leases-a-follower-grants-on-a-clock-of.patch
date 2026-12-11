@@ -1,11 +1,49 @@
 Subject: hyper-raft's read leases a follower grants on a clock of bounded rate
-Why: Option A (person, 2026-12-11T18:50Z): a leader asks a lease on each heartbeat (wire flag bit 7), a follower with a durable term grants at most its own bound and refuses votes (but a transfer's) and campaigns until it ends, a member that opens with a term keeps a window of the longest lease, and the leader serves 9/11 of each grant from its send (adjtimex ±10 % tick slew); an append's answer grants nothing; quorum patience no longer refuses leases; hyper-durable feeds the clock (Replica::set_lease_clock). Amphora's CP-T1.8 zero-RTT leader reads (W16A-2).
+Why: Option A (person, 2026-12-11T18:50Z): a leader asks a lease on each heartbeat (wire flag bit 7), a follower with a durable term grants at most its own bound and refuses votes (but a transfer's) and campaigns until it ends, a member that opens with a term keeps a window of the longest lease, and the leader serves 9/11 of each grant from its send (adjtimex ±10 % tick slew); an append's answer grants nothing; quorum patience no longer refuses leases; hyper-durable feeds the clock (Replica::set_lease_clock); a leader asks what its owner sets, at most its bound (Raft::set_lease_ask, Replica::set_lease_ask: Amphora's learned election timeout, W16A-3); campaigns_on_next_tick says no while a grant holds. Amphora's CP-T1.8 zero-RTT leader reads (W16A-2). A write barrier keeps its confirming round while reads take the lease (Raft::read_index_by_round, Replica::read vs read_leased), measured: option (a) cost 16 % of tpcb_like c=32 (W16A-3).
 
 diff --git a/crates/hyper-durable/src/replica.rs b/crates/hyper-durable/src/replica.rs
-index da417a66839e1d313f8fe8b55789685bfb74f9a6..04c1735210e0113e8ad39002212dfc6aae7bd535 100644
+index da417a66839e1d313f8fe8b55789685bfb74f9a6..aa0de6d68eba444ec06c911695dcb7c24e4b0588 100644
 --- a/crates/hyper-durable/src/replica.rs
 +++ b/crates/hyper-durable/src/replica.rs
-@@ -1563,6 +1563,14 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
+@@ -1463,10 +1463,22 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
+         })
+     }
+ 
+-    /// Asks for a read confirmed by a quorum; once it is, and the replica has applied through its
+-    /// index, a drive gives it back in [`Output::reads`]. Refused past the core's bound on reads,
+-    /// which counts those the replica holds for its apply too.
++    /// Asks for a read confirmed by a quorum's round, even while a lease holds: a leader's write
++    /// barrier, whose round is the window the writes behind it batch in; once it is confirmed, and
++    /// the replica has applied through its index, a drive gives it back in [`Output::reads`].
++    /// Refused past the core's bound on reads, which counts those the replica holds for its apply
++    /// too.
+     pub fn read(&mut self, context: Vec<u8>) -> Result<(), ReplicaError> {
++        self.ask_read(context, Confirm::Round)
++    }
++
++    /// Asks for a read as [`Replica::read`] does, which a leader answers at once while its read
++    /// lease holds (`hyper_raft::LeaseReadConfig`), else by a quorum's round.
++    pub fn read_leased(&mut self, context: Vec<u8>) -> Result<(), ReplicaError> {
++        self.ask_read(context, Confirm::Lease)
++    }
++
++    fn ask_read(&mut self, context: Vec<u8>, confirm: Confirm) -> Result<(), ReplicaError> {
+         self.guarded(|r| {
+             r.takes()?;
+             let held = r
+@@ -1479,7 +1491,10 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
+                 )));
+             }
+             r.reserve(bytes(context.len()))?;
+-            let asked = r.node.read_index(context);
++            let asked = match confirm {
++                Confirm::Round => r.node.read_index_by_round(context),
++                Confirm::Lease => r.node.read_index(context),
++            };
+             let outcome = r.heard(asked);
+             r.settle();
+             outcome
+@@ -1563,6 +1578,23 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
              .map_err(ReplicaError::Refused)
      }
  
@@ -17,9 +55,31 @@ index da417a66839e1d313f8fe8b55789685bfb74f9a6..04c1735210e0113e8ad39002212dfc6a
 +        self.node.set_lease_clock(now_ns);
 +    }
 +
++    /// The read lease this member asks on its heartbeats while it leads
++    /// (`hyper_raft::Raft::set_lease_ask`): its owner's learned election timeout, at most the
++    /// configured `lease_duration_ns`. Refused, nothing changed, for a zero ask.
++    pub fn set_lease_ask(&mut self, ask_ns: u64) -> Result<(), ReplicaError> {
++        self.node
++            .set_lease_ask(ask_ns)
++            .map_err(ReplicaError::Refused)
++    }
++
      /// What the member does with an append that arrives ahead of a hole
      /// (`hyper_raft::RawNode::set_ahead`): policy its owner sets once every peer can read a kept
      /// refusal, never part of what is durable.
+@@ -3415,3 +3447,12 @@ impl<M: StateMachine> BatchWalk<'_, M> {
+         *self.compactable = self.compactable.saturating_add(bytes);
+     }
+ }
++
++/// How a read this replica asks is confirmed ([`Replica::read`], [`Replica::read_leased`]).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Confirm {
++    /// By a quorum's round always.
++    Round,
++    /// By the leader's lease while it holds, else by a quorum's round.
++    Lease,
++}
 diff --git a/crates/hyper-raft/src/error.rs b/crates/hyper-raft/src/error.rs
 index 41576878041e11853553bac3a5fcaa4e51cc38da..afdaffc5107d8e7711175a4b839cb2115b7257b9 100644
 --- a/crates/hyper-raft/src/error.rs
@@ -37,7 +97,7 @@ index 41576878041e11853553bac3a5fcaa4e51cc38da..afdaffc5107d8e7711175a4b839cb211
      /// ([`Dropped`]).
      #[error("the proposal is dropped: {0}")]
 diff --git a/crates/hyper-raft/src/lease.rs b/crates/hyper-raft/src/lease.rs
-index f99bd79dd043c08f5db3275f363a5390866fd4f3..df949e4fefee9d3ab31c6f7ff93b5ee9bea98f74 100644
+index f99bd79dd043c08f5db3275f363a5390866fd4f3..e96ddad8e18ac2d64308177f06ab7da2c13dd40f 100644
 --- a/crates/hyper-raft/src/lease.rs
 +++ b/crates/hyper-raft/src/lease.rs
 @@ -1,11 +1,14 @@
@@ -95,7 +155,7 @@ index f99bd79dd043c08f5db3275f363a5390866fd4f3..df949e4fefee9d3ab31c6f7ff93b5ee9
      pub lease_duration_ns: u64,
  }
  
-@@ -86,21 +91,6 @@ struct HbRound {
+@@ -86,46 +91,40 @@ struct HbRound {
      acked: Vec<NodeId>,
  }
  
@@ -117,7 +177,12 @@ index f99bd79dd043c08f5db3275f363a5390866fd4f3..df949e4fefee9d3ab31c6f7ff93b5ee9
  /// Leader lease state behind `Option<Box<LeaseState>>` on [`crate::Raft`].
  #[derive(Clone, Debug)]
  pub(crate) struct LeaseState {
-@@ -111,12 +101,17 @@ pub(crate) struct LeaseState {
+     pub(crate) duration_ns: u64,
++    /// The lease a leader asks on each heartbeat, at most `duration_ns` ([`LeaseState::set_ask`]).
++    ask_ns: u64,
+     clock_ns: Option<u64>,
+     regressed: bool,
+     blocked: bool,
      pub(crate) until_ns: u64,
      next_token: u64,
      hb_rounds: VecDeque<HbRound>,
@@ -137,8 +202,10 @@ index f99bd79dd043c08f5db3275f363a5390866fd4f3..df949e4fefee9d3ab31c6f7ff93b5ee9
 +    pub(crate) fn new(duration_ns: u64, restarted: bool) -> Self {
          Self {
              duration_ns,
++            ask_ns: duration_ns,
              clock_ns: None,
-@@ -125,7 +120,8 @@ impl LeaseState {
+             regressed: false,
+             blocked: false,
              until_ns: 0,
              next_token: 0,
              hb_rounds: VecDeque::new(),
@@ -148,7 +215,7 @@ index f99bd79dd043c08f5db3275f363a5390866fd4f3..df949e4fefee9d3ab31c6f7ff93b5ee9
          }
      }
  
-@@ -144,9 +140,64 @@ impl LeaseState {
+@@ -144,9 +143,76 @@ impl LeaseState {
          }
          self.regressed = false;
          self.clock_ns = Some(now_ns);
@@ -167,8 +234,20 @@ index f99bd79dd043c08f5db3275f363a5390866fd4f3..df949e4fefee9d3ab31c6f7ff93b5ee9
 +        if self.blocked || self.active_clock_ns().is_none() {
 +            0
 +        } else {
-+            self.duration_ns
++            self.ask_ns
 +        }
++    }
++
++    /// Asks `ask_ns` on the heartbeats from now on, at most `duration_ns`: a leader whose
++    /// election timeout is shorter than the longest lease asks only that, so a voter it loses
++    /// campaigns as soon as its timeout says it would. What is granted, and a restart's window,
++    /// stay bounded by `duration_ns`.
++    pub(crate) fn set_ask(&mut self, ask_ns: u64) -> Result<()> {
++        if ask_ns == 0 {
++            return Err(Error::Settings("a lease ask needs a positive duration"));
++        }
++        self.ask_ns = ask_ns.min(self.duration_ns);
++        Ok(())
 +    }
 +
 +    /// Grants a leader's heartbeat asking `asked_ns` at most `duration_ns` from now, returning
@@ -213,7 +292,7 @@ index f99bd79dd043c08f5db3275f363a5390866fd4f3..df949e4fefee9d3ab31c6f7ff93b5ee9
      /// Returns the active monotonic clock reading when available and not regressed.
      pub(crate) fn active_clock_ns(&self) -> Option<u64> {
          if self.regressed { None } else { self.clock_ns }
-@@ -181,11 +232,10 @@ impl LeaseState {
+@@ -181,11 +247,10 @@ impl LeaseState {
                  .is_some_and(|now_ns| now_ns < self.until_ns)
      }
  
@@ -226,7 +305,7 @@ index f99bd79dd043c08f5db3275f363a5390866fd4f3..df949e4fefee9d3ab31c6f7ff93b5ee9
      }
  
      /// Blocks lease grants for the remainder of the current term (used when leadership transfer
-@@ -266,81 +316,6 @@ impl LeaseState {
+@@ -266,81 +331,6 @@ impl LeaseState {
          Some(round.send_ns)
      }
  
@@ -308,7 +387,7 @@ index f99bd79dd043c08f5db3275f363a5390866fd4f3..df949e4fefee9d3ab31c6f7ff93b5ee9
      /// Memory held by heap buffers inside [`LeaseState`].
      pub(crate) fn resident_bytes(&self) -> usize {
          let rounds = self
-@@ -355,42 +330,9 @@ impl LeaseState {
+@@ -355,42 +345,9 @@ impl LeaseState {
                          .saturating_mul(std::mem::size_of::<NodeId>()),
                  )
              }));
@@ -352,6 +431,47 @@ index f99bd79dd043c08f5db3275f363a5390866fd4f3..df949e4fefee9d3ab31c6f7ff93b5ee9
  }
  
  fn encode_token(token: u64) -> [u8; LEASE_TOKEN_BYTES] {
+diff --git a/crates/hyper-raft/src/node.rs b/crates/hyper-raft/src/node.rs
+index 9cba031668575d261af9a67e906583ec0f4b0d47..0f14ec41810445e647e7a50c1eda896e160787b8 100644
+--- a/crates/hyper-raft/src/node.rs
++++ b/crates/hyper-raft/src/node.rs
+@@ -676,6 +676,10 @@ impl<S: Storage> RawNode<S> {
+     pub fn set_lease_clock(&mut self, now_ns: u64) {
+         self.raft.set_lease_clock(now_ns);
+     }
++    /// The lease this leader asks on its heartbeats from now on ([`Raft::set_lease_ask`]).
++    pub fn set_lease_ask(&mut self, ask_ns: u64) -> Result<()> {
++        self.operate(|raft| raft.set_lease_ask(ask_ns))
++    }
+     /// Whether this leader holds a valid quorum lease at `now_ns` ([`Raft::lease_valid_at`]).
+     pub fn lease_valid_at(&self, now_ns: u64) -> bool {
+         self.raft.lease_valid_at(now_ns)
+@@ -992,7 +996,13 @@ impl<S: Storage> RawNode<S> {
+     pub fn read_index_at(&mut self, context: Vec<u8>, now_ns: u64) -> Result<()> {
+         self.read_index_with(context, Some(now_ns))
+     }
+-    fn read_index_with(&mut self, context: Vec<u8>, now_ns: Option<u64>) -> Result<()> {
++    /// Asks at which index a read may be served, confirmed by a round of heartbeats even while a
++    /// lease holds ([`Raft::read_index_by_round`]): a leader's write barrier.
++    pub fn read_index_by_round(&mut self, context: Vec<u8>) -> Result<()> {
++        let message = Self::read_message(context)?;
++        self.operate(|raft| raft.read_index_by_round(message))
++    }
++    fn read_message(context: Vec<u8>) -> Result<Message> {
+         let mut message = proto::message(0, MessageType::MsgReadIndex);
+         message
+             .entries
+@@ -1002,6 +1012,10 @@ impl<S: Storage> RawNode<S> {
+             data: context,
+             ..Entry::default()
+         });
++        Ok(message)
++    }
++    fn read_index_with(&mut self, context: Vec<u8>, now_ns: Option<u64>) -> Result<()> {
++        let message = Self::read_message(context)?;
+         // Every refusal reaches the owner: an `Ok` for a read that went
+         // nowhere left its owner to wait out a deadline.
+         self.operate(|raft| {
 diff --git a/crates/hyper-raft/src/progress.rs b/crates/hyper-raft/src/progress.rs
 index d26cf84fb98bf0fe02638635f4331f0f2f30a1ee..f4ab0a446ec702365b4aeb4e96800787de024104 100644
 --- a/crates/hyper-raft/src/progress.rs
@@ -470,9 +590,18 @@ index 924e51ab178a6f410266a4104ff56589c6d49669..3eb4306e6e5ee6b5ab9ffc969ef7b612
  
  /// What a member must keep across a restart.
 diff --git a/crates/hyper-raft/src/raft.rs b/crates/hyper-raft/src/raft.rs
-index 7a30f6f6579e12d702f1705563bef8c81b8df752..de245f27cb862f676752f8967ce3219a24f4df10 100644
+index 7a30f6f6579e12d702f1705563bef8c81b8df752..cb91b76761814576e5f74bd5baa86340b4aee739 100644
 --- a/crates/hyper-raft/src/raft.rs
 +++ b/crates/hyper-raft/src/raft.rs
+@@ -875,7 +875,7 @@ pub struct Raft<S> {
+     /// who asked, and the read's context. They wait for that commit, as the thesis's §6.4 step 1
+     /// has a leader wait and etcd's `pendingReadIndexMessages` hold them; they count against the
+     /// bound of reads with those that wait for their quorum or to be taken, and die with the term.
+-    deferred_reads: Vec<(NodeId, Vec<u8>)>,
++    deferred_reads: Vec<(NodeId, Vec<u8>, Confirm)>,
+     /// Whether a candidate's vote for itself in its term waits to be counted, as it does until the
+     /// hard state naming it is durable ([`Raft::on_vote_durable`]): a vote counted before, by a
+     /// candidate that wins on it and then crashes with it unwritten, is a vote it may cast again in
 @@ -1143,7 +1143,8 @@ impl Outgoing {
  struct Outbox<'a, S> {
      log: &'a Log<S>,
@@ -545,7 +674,25 @@ index 7a30f6f6579e12d702f1705563bef8c81b8df752..de245f27cb862f676752f8967ce3219a
          if self.config.election_tick.checked_add(ticks).is_none() {
              return Err(Error::Settings("a quorum patience past what a tick counts"));
          }
-@@ -2262,7 +2257,7 @@ impl<S: Storage> Raft<S> {
+@@ -2220,13 +2215,14 @@ impl<S: Storage> Raft<S> {
+         self.votes.check()
+     }
+     /// Whether the next tick makes this member campaign: it is no leader,
+-    /// it may campaign, and its election timeout and its patience end
+-    /// with that tick. Asked before the tick, so that its owner knows what
+-    /// the tick may send.
++    /// it may campaign, holds no lease it granted, and its election timeout
++    /// and its patience end with that tick. Asked before the tick, so that
++    /// its owner knows what the tick may send.
+     pub fn campaigns_on_next_tick(&self) -> bool {
+         self.watch.is_none()
+             && self.state != StateRole::Leader
+             && self.promotable()
++            && !self.lease_granted()
+             && self.election_elapsed.saturating_add(1)
+                 >= self
+                     .randomized_election_timeout
+@@ -2262,7 +2258,7 @@ impl<S: Storage> Raft<S> {
              Outbox {
                  log: &self.log,
                  msgs: &mut self.msgs,
@@ -554,7 +701,7 @@ index 7a30f6f6579e12d702f1705563bef8c81b8df752..de245f27cb862f676752f8967ce3219a
                  id: self.id,
                  term: self.term,
                  priority: self.priority_in_force,
-@@ -2661,11 +2656,13 @@ impl<S: Storage> Raft<S> {
+@@ -2661,11 +2657,13 @@ impl<S: Storage> Raft<S> {
          self.election_elapsed = self.election_elapsed.saturating_add(1);
          self.silence = self.silence.saturating_add(1);
          self.tick_held()?;
@@ -568,7 +715,7 @@ index 7a30f6f6579e12d702f1705563bef8c81b8df752..de245f27cb862f676752f8967ce3219a
          {
              return Ok(false);
          }
-@@ -3621,6 +3618,9 @@ impl<S: Storage> Raft<S> {
+@@ -3621,6 +3619,9 @@ impl<S: Storage> Raft<S> {
          if let Some(refusal) = self.lead_refusal()? {
              return Err(refusal);
          }
@@ -578,7 +725,7 @@ index 7a30f6f6579e12d702f1705563bef8c81b8df752..de245f27cb862f676752f8967ce3219a
          if !self.may_campaign() {
              // Its leader is gone, or it would not be asked: it holds no
              // lease on one.
-@@ -3750,7 +3750,7 @@ impl<S: Storage> Raft<S> {
+@@ -3750,7 +3751,7 @@ impl<S: Storage> Raft<S> {
                  // group needs.
                  self.leader_id = 0;
              }
@@ -587,7 +734,80 @@ index 7a30f6f6579e12d702f1705563bef8c81b8df752..de245f27cb862f676752f8967ce3219a
                  // One that heard its leader within an election timeout
                  // neither moves its term nor votes: a member removed
                  // from the group cannot disturb it.
-@@ -4147,10 +4147,6 @@ impl<S: Storage> Raft<S> {
+@@ -3913,7 +3914,7 @@ impl<S: Storage> Raft<S> {
+                 Ok(())
+             }
+             MessageType::MsgPropose => self.propose(&mut message),
+-            MessageType::MsgReadIndex => self.read_index(message),
++            MessageType::MsgReadIndex => self.read_index(message, Confirm::Lease),
+             MessageType::MsgAppendResponse => {
+                 self.hear_asking(&message)?;
+                 self.handle_append_response(&message)
+@@ -3985,7 +3986,22 @@ impl<S: Storage> Raft<S> {
+         self.pending_conf_index = pending;
+         self.bcast_append()
+     }
+-    fn read_index(&mut self, mut message: Message) -> Result<()> {
++    /// Asks, of this member, at which index a read may be served, confirmed by a round of
++    /// heartbeats even while a lease holds: the round a leader's write barrier waits on is the
++    /// window the writes behind it batch in (Amphora's replication.md, "Decision (W16A-3)"). A
++    /// member that does not lead steps it as any read ([`Raft::step`]).
++    pub fn read_index_by_round(&mut self, message: Message) -> Result<()> {
++        if self.state != StateRole::Leader {
++            return self.step(message);
++        }
++        if self.msgs.len().saturating_add(self.beat_answers.len())
++            >= self.config.limits.pending_messages
++        {
++            return Err(Error::Capacity("messages that wait to be taken"));
++        }
++        self.read_index(message, Confirm::Round)
++    }
++    fn read_index(&mut self, mut message: Message, confirm: Confirm) -> Result<()> {
+         let Some(entry) = message.entries.first_mut() else {
+             return Err(Error::Violation("a read without its context"));
+         };
+@@ -4002,10 +4018,10 @@ impl<S: Storage> Raft<S> {
+             self.deferred_reads
+                 .try_reserve(1)
+                 .map_err(|_| Error::Memory)?;
+-            self.deferred_reads.push((message.from, context));
++            self.deferred_reads.push((message.from, context, confirm));
+             return Ok(());
+         }
+-        self.serve_read(message.from, context)
++        self.serve_read(message.from, context, confirm)
+     }
+     /// Every read this leader holds: waiting for its term's first commit, for its quorum, or to
+     /// be taken.
+@@ -4025,13 +4041,13 @@ impl<S: Storage> Raft<S> {
+         let mut deferred = std::mem::take(&mut self.deferred_reads);
+         let served = deferred
+             .drain(..)
+-            .try_for_each(|(from, context)| self.serve_read(from, context));
++            .try_for_each(|(from, context, confirm)| self.serve_read(from, context, confirm));
+         self.deferred_reads = deferred;
+         served
+     }
+-    /// A read asked of a leader that committed in its term: answered at once by a member alone,
+-    /// or confirmed by a round.
+-    fn serve_read(&mut self, from: NodeId, context: Vec<u8>) -> Result<()> {
++    /// A read asked of a leader that committed in its term: answered at once by a member alone or,
++    /// for [`Confirm::Lease`], by a lease that holds; else confirmed by a round.
++    fn serve_read(&mut self, from: NodeId, context: Vec<u8>, confirm: Confirm) -> Result<()> {
+         let committed = self.log.committed();
+         // Alone only where it is the one voter: a leader the newest configuration in its log
+         // leaves out leads until that configuration is committed, and its one voter may have
+@@ -4039,7 +4055,7 @@ impl<S: Storage> Raft<S> {
+         if self.tracker.is_singleton() && self.tracker.configuration().votes(self.id) {
+             return self.answer_read(from, committed, context);
+         }
+-        if self.can_serve_lease_read() {
++        if confirm == Confirm::Lease && self.can_serve_lease_read() {
+             return self.answer_read(from, committed, context);
+         }
+         if self.read_only.len().saturating_add(self.read_states.len())
+@@ -4147,10 +4163,6 @@ impl<S: Storage> Raft<S> {
          if let Some(progress) = self.tracker.get_mut(message.from) {
              progress.lost(held, message.commit);
          }
@@ -598,7 +818,7 @@ index 7a30f6f6579e12d702f1705563bef8c81b8df752..de245f27cb862f676752f8967ce3219a
          self.send_append(message.from)?;
          Ok(true)
      }
-@@ -4171,7 +4167,6 @@ impl<S: Storage> Raft<S> {
+@@ -4171,7 +4183,6 @@ impl<S: Storage> Raft<S> {
          let installed =
              progress.state == ProgressState::Snapshot && message.index >= progress.pending_snapshot;
          let updated = progress.maybe_update(message.index) || installed;
@@ -606,7 +826,7 @@ index 7a30f6f6579e12d702f1705563bef8c81b8df752..de245f27cb862f676752f8967ce3219a
          if !updated {
              return Ok(());
          }
-@@ -4305,7 +4300,12 @@ impl<S: Storage> Raft<S> {
+@@ -4305,7 +4316,12 @@ impl<S: Storage> Raft<S> {
          if progress.matched < last || progress.pending_request_snapshot != 0 {
              outbox.append(message.from, progress, true)?;
          }
@@ -620,7 +840,7 @@ index 7a30f6f6579e12d702f1705563bef8c81b8df752..de245f27cb862f676752f8967ce3219a
          // A round's answer names the round and the last read it asked for.
          let Some((context, round)) = ReadOnly::of_round(&message.context) else {
              return Ok(());
-@@ -4877,6 +4877,14 @@ impl<S: Storage> Raft<S> {
+@@ -4877,6 +4893,14 @@ impl<S: Storage> Raft<S> {
          }
          let mut answer = proto::message(message.from, MessageType::MsgHeartbeatResponse);
          answer.context = std::mem::take(&mut message.context);
@@ -635,7 +855,7 @@ index 7a30f6f6579e12d702f1705563bef8c81b8df752..de245f27cb862f676752f8967ce3219a
          if self.config.answer_beats_now && self.vote_durable() {
              return self.answer_beat_now(answer);
          }
-@@ -5081,7 +5089,6 @@ impl<S: Storage> Raft<S> {
+@@ -5081,7 +5105,6 @@ impl<S: Storage> Raft<S> {
          let (configuration, renewed) = (fold.configuration, fold.renewed);
          if let Some(configuration) = configuration {
              self.tracker.apply(configuration, &renewed, last)?;
@@ -643,7 +863,23 @@ index 7a30f6f6579e12d702f1705563bef8c81b8df752..de245f27cb862f676752f8967ce3219a
              changed = true;
          }
          self.sync_self_witness()?;
-@@ -5851,7 +5858,7 @@ impl<S: Storage> Raft<S> {
+@@ -5795,6 +5818,15 @@ impl<S: Storage> Raft<S> {
+             self.recompute_lease();
+         }
+     }
++    /// The lease this leader asks on its heartbeats from now on, at most
++    /// [`crate::LeaseReadConfig::lease_duration_ns`] ([`LeaseState::set_ask`]): its owner's learned
++    /// election timeout. No-op when `Config::lease_read` is `None`; a zero ask is refused.
++    pub fn set_lease_ask(&mut self, ask_ns: u64) -> Result<()> {
++        match self.lease.as_deref_mut() {
++            Some(lease) => lease.set_ask(ask_ns),
++            None => Ok(()),
++        }
++    }
+     /// Updates the monotonic `LeaseRead` clock to `now_ns` and advances one tick ([`Raft::tick`]).
+     pub fn tick_at(&mut self, now_ns: u64) -> Result<bool> {
+         self.set_lease_clock(now_ns);
+@@ -5851,7 +5883,7 @@ impl<S: Storage> Raft<S> {
      }
      fn clear_peer_lease_anchors(&mut self) {
          for (_, progress) in self.tracker.iter_mut() {
@@ -652,7 +888,7 @@ index 7a30f6f6579e12d702f1705563bef8c81b8df752..de245f27cb862f676752f8967ce3219a
          }
      }
      fn reset_lease(&mut self, clear_block: bool) {
-@@ -5880,58 +5887,35 @@ impl<S: Storage> Raft<S> {
+@@ -5880,61 +5912,47 @@ impl<S: Storage> Raft<S> {
          let Some(lease) = self.lease.as_deref_mut() else {
              return;
          };
@@ -727,11 +963,94 @@ index 7a30f6f6579e12d702f1705563bef8c81b8df752..de245f27cb862f676752f8967ce3219a
      }
  }
  
++/// How a leader confirms a read it serves ([`Raft::read_index_by_round`]).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Confirm {
++    /// By its lease while one holds, else by a round of heartbeats.
++    Lease,
++    /// By a round of heartbeats always.
++    Round,
++}
++
+ fn stated_member_bound(stated: Option<StatedMembers>, entry: &Entry) -> usize {
+     match stated {
+         Some(StatedMembers(reader)) if entry.entry_type == EntryType::EntryNormal => {
 diff --git a/crates/hyper-raft/src/tests.rs b/crates/hyper-raft/src/tests.rs
-index 87b829968f1354cb407d8f829ff7848ef6bd8dc6..2f8ff8e243e67a290435dbf88d1549cc8d892aea 100644
+index 87b829968f1354cb407d8f829ff7848ef6bd8dc6..eaf8cc79cbb75d1bea58f969d10186d1a00de59d 100644
 --- a/crates/hyper-raft/src/tests.rs
 +++ b/crates/hyper-raft/src/tests.rs
-@@ -5879,440 +5879,332 @@ fn lease_read_config_validation_rejects_invalid_combinations() {
+@@ -5828,35 +5828,45 @@ fn drain_with_reads(node: &mut RawNode<Memory>) -> (Vec<Message>, Vec<crate::Rea
+     let mut messages = Vec::new();
+     let mut reads = Vec::new();
+     while node.has_ready() {
+-        let mut ready: Ready = node.ready().unwrap();
+-        if let Some(snapshot) = ready.snapshot() {
+-            let snapshot = snapshot.clone();
+-            node.store_mut().install(snapshot);
+-        }
+-        let entries = ready.entries().to_vec();
+-        node.store_mut().append(&entries);
+-        if let Some(hard) = ready.hard_state() {
+-            let hard = *hard;
+-            node.store_mut().hard_state = hard;
+-        }
+-        reads.extend(ready.take_read_states());
+-        messages.extend(ready.take_messages());
+-        messages.extend(ready.take_persisted_messages());
+-        let mut applied = ready.committed_entries().last().map(|entry| entry.index);
+-        let mut light = node.advance_append(ready).unwrap();
+-        messages.extend(light.take_messages());
+-        applied = light
+-            .committed_entries()
+-            .last()
+-            .map(|entry| entry.index)
+-            .or(applied);
+-        if let Some(applied) = applied {
+-            node.advance_apply_to(applied).unwrap();
+-        }
++        drain_once(node, &mut messages, &mut reads);
+     }
+     (messages, reads)
+ }
+ 
++/// One `Ready` of `node` handled as its owner would, adding what it sent and the reads it
++/// answered.
++fn drain_once(
++    node: &mut RawNode<Memory>,
++    messages: &mut Vec<Message>,
++    reads: &mut Vec<crate::ReadState>,
++) {
++    let mut ready: Ready = node.ready().unwrap();
++    if let Some(snapshot) = ready.snapshot() {
++        let snapshot = snapshot.clone();
++        node.store_mut().install(snapshot);
++    }
++    let entries = ready.entries().to_vec();
++    node.store_mut().append(&entries);
++    if let Some(hard) = ready.hard_state() {
++        let hard = *hard;
++        node.store_mut().hard_state = hard;
++    }
++    reads.extend(ready.take_read_states());
++    messages.extend(ready.take_messages());
++    messages.extend(ready.take_persisted_messages());
++    let mut applied = ready.committed_entries().last().map(|entry| entry.index);
++    let mut light = node.advance_append(ready).unwrap();
++    messages.extend(light.take_messages());
++    applied = light
++        .committed_entries()
++        .last()
++        .map(|entry| entry.index)
++        .or(applied);
++    if let Some(applied) = applied {
++        node.advance_apply_to(applied).unwrap();
++    }
++}
++
+ #[test]
+ fn lease_read_config_validation_rejects_invalid_combinations() {
+     let bad_dur = lease_config(1, 0);
+@@ -5879,440 +5889,561 @@ fn lease_read_config_validation_rejects_invalid_combinations() {
          Err(Error::Settings(_))
      ));
  
@@ -975,8 +1294,24 @@ index 87b829968f1354cb407d8f829ff7848ef6bd8dc6..2f8ff8e243e67a290435dbf88d1549cc
 +    node.read_index_at(b"before-commit".to_vec(), 10_300)
          .unwrap();
 -    assert_eq!(node.raft.pending_read_count(), 1);
--    let (msgs, reads) = drain_with_reads(&mut node);
--    assert!(reads.is_empty());
++    let (_, reads) = drain_with_reads(&mut node);
++    assert!(reads.is_empty());
++
++    // 1_100 x 9/11 = 900 past the heartbeat sent at 10_200; the held read is answered then.
++    let released = commit_noop(&mut node, 2, 10_400);
++    assert_eq!(node.lease_until_ns(), 11_100);
++    assert_eq!(released.len(), 1);
++    assert_eq!(released[0].request_ctx, b"before-commit");
++
++    node.read_index_at(b"leased".to_vec(), 11_099).unwrap();
++    let (msgs, reads) = drain_with_reads(&mut node);
++    assert_eq!(reads.len(), 1);
++    assert_eq!(reads[0].request_ctx, b"leased");
++    assert!(msgs.is_empty(), "a leased read sends nothing: {msgs:?}");
++
++    node.read_index_at(b"ended".to_vec(), 11_100).unwrap();
+     let (msgs, reads) = drain_with_reads(&mut node);
+     assert!(reads.is_empty());
 -    let ro_hb = msgs
 -        .iter()
 -        .find(|m| m.msg_type == MessageType::MsgHeartbeat && m.to == 2)
@@ -985,7 +1320,7 @@ index 87b829968f1354cb407d8f829ff7848ef6bd8dc6..2f8ff8e243e67a290435dbf88d1549cc
 -    let mut ro_resp = answer(MessageType::MsgHeartbeatResponse, 2, 1, 1);
 -    ro_resp.context = ro_hb.context;
 -    node.step_at(ro_resp, 1_700).unwrap();
-     let (_, reads) = drain_with_reads(&mut node);
+-    let (_, reads) = drain_with_reads(&mut node);
 -    assert_eq!(
 -        reads,
 -        vec![crate::ReadState {
@@ -998,46 +1333,84 @@ index 87b829968f1354cb407d8f829ff7848ef6bd8dc6..2f8ff8e243e67a290435dbf88d1549cc
 -    assert!(node.lease_valid_at(2_159));
 -    assert!(!node.lease_valid_at(2_160));
 -}
-+    assert!(reads.is_empty());
++    assert!(msgs.iter().any(|m| m.msg_type == MessageType::MsgHeartbeat));
  
 -#[test]
 -fn lease_read_revoked_immediately_on_campaign_transfer_step_down_and_handoff() {
 -    // 1) CAMPAIGN_TRANSFER (`transfer_leader`): immediate revocation + fallback to ReadIndex,
 -    //    even after transfer timeout!
 -    let mut node = lease_leader(500_000, 1_000_000);
--    drain_with_reads(&mut node);
++    // A follower that grants less than asked bounds the lease by its grant: 500 x 9/11 = 409.
++    grant_lease(&mut node, 3, 12_000, 500, 12_100);
++    assert_eq!(node.lease_until_ns(), 12_409);
++    assert!(node.lease_valid_at(12_408));
++    assert!(!node.lease_valid_at(12_409));
++
++    node.propose(Vec::new(), b"after".to_vec()).unwrap();
+     drain_with_reads(&mut node);
 -    let mut ack2 = answer(MessageType::MsgAppendResponse, 2, 1, 1);
 -    ack2.index = 1;
 -    node.step_at(ack2, 1_050_000).unwrap();
--    drain_with_reads(&mut node);
++    let mut appended = answer(MessageType::MsgAppendResponse, 2, 1, 1);
++    appended.index = node.raft.log().last_index().unwrap();
++    node.step_at(appended, 12_500).unwrap();
+     drain_with_reads(&mut node);
 -    assert!(node.lease_valid_at(1_100_000));
-+    // 1_100 x 9/11 = 900 past the heartbeat sent at 10_200; the held read is answered then.
-+    let released = commit_noop(&mut node, 2, 10_400);
-+    assert_eq!(node.lease_until_ns(), 11_100);
-+    assert_eq!(released.len(), 1);
-+    assert_eq!(released[0].request_ctx, b"before-commit");
++    assert!(!node.lease_valid_at(12_500));
  
 -    node.transfer_leader(2).unwrap();
 -    assert_eq!(node.raft.lead_transferee(), Some(2));
--    assert_eq!(node.lease_until_ns(), 0);
++    grant_lease(&mut node, 2, 13_000, 1_100, 13_010);
++    assert!(node.lease_valid_at(13_020));
++    node.set_lease_clock(12_000);
+     assert_eq!(node.lease_until_ns(), 0);
 -    assert!(!node.lease_valid_at(1_100_000));
 -    assert_eq!(node.raft.tracker().get(2).unwrap().lease_anchor_ns, 0);
--
++    assert!(!node.lease_valid_at(13_020));
++}
++
++/// CP-T1.8 (C2): a leader cut off from its group stops answering from its lease, at 9/11 of the
++/// grant counted from its send, before the voter that granted it votes for anyone else; until then
++/// the voter refuses votes and pre-votes and holds its own campaign, though its ticks pass an
++/// election timeout. No read the old leader answers alone is stale.
++#[test]
++fn a_cut_off_leader_stops_reading_before_its_voter_elects_another() {
++    let mut leader = lease_leader(1_100, 19_000);
++    drain_with_reads(&mut leader);
++    // Member 3 commits it: member 2 holds none of it, and is told no commit past its log.
++    commit_noop(&mut leader, 3, 19_500);
++    let mut voter = lease_follower(2, 1_100, 19_900);
+ 
 -    // Even if peer 2 answers an append while transfer is in progress, lease stays 0!
 -    node.step_at(answer(MessageType::MsgAppendResponse, 2, 1, 1), 1_100_100)
--        .unwrap();
++    leader.ping_at(20_000).unwrap();
++    let (msgs, _) = drain_with_reads(&mut leader);
++    let beat = msgs
++        .into_iter()
++        .find(|m| m.msg_type == MessageType::MsgHeartbeat && m.to == 2)
+         .unwrap();
 -    assert_eq!(node.lease_until_ns(), 0);
-+    node.read_index_at(b"leased".to_vec(), 11_099).unwrap();
-+    let (msgs, reads) = drain_with_reads(&mut node);
-+    assert_eq!(reads.len(), 1);
-+    assert_eq!(reads[0].request_ctx, b"leased");
-+    assert!(msgs.is_empty(), "a leased read sends nothing: {msgs:?}");
++    voter.step_at(beat, 20_050).unwrap();
++    let (msgs, _) = drain_with_reads(&mut voter);
++    let granted = msgs
++        .into_iter()
++        .find(|m| m.msg_type == MessageType::MsgHeartbeatResponse)
++        .unwrap();
++    assert_eq!(granted.lease_ns, 1_100);
++    leader.step_at(granted, 20_060).unwrap();
++    drain_with_reads(&mut leader);
++    let served_until = leader.lease_until_ns();
++    let voter_free_at = 20_050 + 1_100;
++    assert_eq!(served_until, 20_900);
++    assert!(served_until < voter_free_at);
  
 -    // Read during transfer falls back to ReadIndex.
 -    node.read_index_at(b"during-transfer".to_vec(), 1_100_200)
--        .unwrap();
-+    node.read_index_at(b"ended".to_vec(), 11_100).unwrap();
-     let (msgs, reads) = drain_with_reads(&mut node);
++    leader
++        .read_index_at(b"cut-off".to_vec(), served_until)
+         .unwrap();
+-    let (msgs, reads) = drain_with_reads(&mut node);
++    let (msgs, reads) = drain_with_reads(&mut leader);
      assert!(reads.is_empty());
      assert!(msgs.iter().any(|m| m.msg_type == MessageType::MsgHeartbeat));
  
@@ -1064,36 +1437,49 @@ index 87b829968f1354cb407d8f829ff7848ef6bd8dc6..2f8ff8e243e67a290435dbf88d1549cc
 -            resp.context = hb.context.clone();
 -        }
 -        node.step_at(resp, 1_100_400).unwrap();
--    }
++    assert!(!ticks_campaign(&mut voter, voter_free_at - 1));
++    for kind in [MessageType::MsgRequestPreVote, MessageType::MsgRequestVote] {
++        assert_ne!(
++            ask_vote(&mut voter, kind, 2, 2, false, voter_free_at - 1),
++            Some(true)
++        );
+     }
 -    assert_eq!(node.lease_until_ns(), 0);
 -    assert!(!node.lease_valid_at(1_100_400));
-+    // A follower that grants less than asked bounds the lease by its grant: 500 x 9/11 = 409.
-+    grant_lease(&mut node, 3, 12_000, 500, 12_100);
-+    assert_eq!(node.lease_until_ns(), 12_409);
-+    assert!(node.lease_valid_at(12_408));
-+    assert!(!node.lease_valid_at(12_409));
++    assert_eq!(voter.raft.term(), 1);
++    assert_eq!(
++        ask_vote(
++            &mut voter,
++            MessageType::MsgRequestVote,
++            2,
++            2,
++            false,
++            voter_free_at
++        ),
++        Some(true)
++    );
++    assert_eq!(voter.raft.term(), 2);
++}
  
 -    // Same-term append acknowledgment MUST NOT re-establish lease either; reads still fall back to ReadIndex.
 -    node.propose(Vec::new(), b"same-term-post-transfer".to_vec())
 -        .unwrap();
-+    node.propose(Vec::new(), b"after".to_vec()).unwrap();
-     drain_with_reads(&mut node);
+-    drain_with_reads(&mut node);
 -    let mut ack2_post = answer(MessageType::MsgAppendResponse, 2, 1, 1);
 -    ack2_post.index = node.raft.log().last_index().unwrap();
 -    node.step_at(ack2_post, 1_100_500).unwrap();
-+    let mut appended = answer(MessageType::MsgAppendResponse, 2, 1, 1);
-+    appended.index = node.raft.log().last_index().unwrap();
-+    node.step_at(appended, 12_500).unwrap();
-     drain_with_reads(&mut node);
-+    assert!(!node.lease_valid_at(12_500));
-+
-+    grant_lease(&mut node, 2, 13_000, 1_100, 13_010);
-+    assert!(node.lease_valid_at(13_020));
-+    node.set_lease_clock(12_000);
-     assert_eq!(node.lease_until_ns(), 0);
+-    drain_with_reads(&mut node);
+-    assert_eq!(node.lease_until_ns(), 0);
 -    assert!(!node.lease_valid_at(1_100_600));
-+    assert!(!node.lease_valid_at(13_020));
-+}
++/// CP-T1.8 (C2): a follower grants at most its own lease, and nothing on a term it doesn't yet hold
++/// durably; its campaign is refused (`Granted`) and its election ticks hold while the grant does,
++/// and once it ends its ticks campaign and a new leader is elected.
++#[test]
++fn a_fast_follower_grants_its_own_bound_and_campaigns_once_it_ends() {
++    let mut fresh = RawNode::new(&lease_config(2, 500), Memory::with_voters(&[1, 2, 3])).unwrap();
++    fresh.set_lease_clock(29_000);
++    assert_eq!(hear_ask(&mut fresh, 2, 1_100, 29_000), 0);
++    assert_eq!(hear_ask(&mut fresh, 2, 1_100, 30_000), 500);
  
 -    node.read_index_at(b"after-transfer-timeout".to_vec(), 1_100_600)
 -        .unwrap();
@@ -1103,27 +1489,22 @@ index 87b829968f1354cb407d8f829ff7848ef6bd8dc6..2f8ff8e243e67a290435dbf88d1549cc
 -        post_msgs
 -            .iter()
 -            .any(|m| m.msg_type == MessageType::MsgHeartbeat)
--    );
-+/// CP-T1.8 (C2): a leader cut off from its group stops answering from its lease, at 9/11 of the
-+/// grant counted from its send, before the voter that granted it votes for anyone else; until then
-+/// the voter refuses votes and pre-votes and holds its own campaign, though its ticks pass an
-+/// election timeout. No read the old leader answers alone is stale.
-+#[test]
-+fn a_cut_off_leader_stops_reading_before_its_voter_elects_another() {
-+    let mut leader = lease_leader(1_100, 19_000);
-+    drain_with_reads(&mut leader);
-+    // Member 3 commits it: member 2 holds none of it, and is told no commit past its log.
-+    commit_noop(&mut leader, 3, 19_500);
-+    let mut voter = lease_follower(2, 1_100, 19_900);
++    assert!(matches!(fresh.campaign(), Err(Error::Granted)));
++    assert!(!ticks_campaign(&mut fresh, 30_499));
++    assert!(ticks_campaign(&mut fresh, 30_500));
++
++    let mut voter = lease_follower(3, 500, 29_000);
++    assert_eq!(hear_ask(&mut voter, 3, 1_100, 30_000), 500);
++    assert!(!ticks_campaign(&mut voter, 30_499));
++    assert_eq!(
++        ask_vote(&mut voter, MessageType::MsgRequestVote, 3, 2, false, 30_500),
++        Some(true)
+     );
++}
  
 -    // Stepping down to a newer term clears the term block on election into term 3.
 -    node.step_at(answer(MessageType::MsgHeartbeat, 2, 1, 2), 1_200_000)
-+    leader.ping_at(20_000).unwrap();
-+    let (msgs, _) = drain_with_reads(&mut leader);
-+    let beat = msgs
-+        .into_iter()
-+        .find(|m| m.msg_type == MessageType::MsgHeartbeat && m.to == 2)
-         .unwrap();
+-        .unwrap();
 -    drain_with_reads(&mut node);
 -    node.set_lease_clock(1_210_000);
 -    node.campaign().unwrap();
@@ -1149,12 +1530,7 @@ index 87b829968f1354cb407d8f829ff7848ef6bd8dc6..2f8ff8e243e67a290435dbf88d1549cc
 -    assert_eq!(node.lease_until_ns(), 1_710_000);
 -    assert!(node.lease_valid_at(1_230_000));
 -    node.read_index_at(b"term3-0rtt".to_vec(), 1_230_000)
-+    voter.step_at(beat, 20_050).unwrap();
-+    let (msgs, _) = drain_with_reads(&mut voter);
-+    let granted = msgs
-+        .into_iter()
-+        .find(|m| m.msg_type == MessageType::MsgHeartbeatResponse)
-         .unwrap();
+-        .unwrap();
 -    let (_, t3_reads) = drain_with_reads(&mut node);
 -    assert_eq!(t3_reads.len(), 1);
 -    assert_eq!(t3_reads[0].request_ctx, b"term3-0rtt");
@@ -1169,17 +1545,7 @@ index 87b829968f1354cb407d8f829ff7848ef6bd8dc6..2f8ff8e243e67a290435dbf88d1549cc
 -    assert!(node2.lease_valid_at(1_100_000));
 -    node2
 -        .step_at(answer(MessageType::MsgHeartbeat, 2, 1, 2), 1_100_100)
-+    assert_eq!(granted.lease_ns, 1_100);
-+    leader.step_at(granted, 20_060).unwrap();
-+    drain_with_reads(&mut leader);
-+    let served_until = leader.lease_until_ns();
-+    let voter_free_at = 20_050 + 1_100;
-+    assert_eq!(served_until, 20_900);
-+    assert!(served_until < voter_free_at);
-+
-+    leader
-+        .read_index_at(b"cut-off".to_vec(), served_until)
-         .unwrap();
+-        .unwrap();
 -    assert_eq!(node2.raft.state(), StateRole::Follower);
 -    assert_eq!(node2.lease_until_ns(), 0);
 -    assert_eq!(node2.raft.tracker().get(2).unwrap().lease_anchor_ns, 0);
@@ -1198,7 +1564,15 @@ index 87b829968f1354cb407d8f829ff7848ef6bd8dc6..2f8ff8e243e67a290435dbf88d1549cc
 -            node_id: 1,
 -        }],
 -        context: Vec::new(),
--    };
++/// CP-T1.8 (C2): a member that opens with a term refuses votes and campaigns for the longest lease
++/// a leader may ask, from its first clock reading (and before it), then votes.
++#[test]
++fn a_restarted_member_refuses_votes_for_the_longest_lease_then_votes() {
++    let mut store = Memory::with_voters(&[1, 2, 3]);
++    store.hard_state = HardState {
++        term: 5,
++        ..HardState::default()
+     };
 -    node3.propose_conf_change(Vec::new(), &remove1).unwrap();
 -    drain_with_reads(&mut node3);
 -    let conf_idx = node3.raft.log().last_index().unwrap();
@@ -1211,35 +1585,30 @@ index 87b829968f1354cb407d8f829ff7848ef6bd8dc6..2f8ff8e243e67a290435dbf88d1549cc
 -    drain_with_reads(&mut node3);
 -    assert_eq!(node3.raft.state(), StateRole::Follower);
 -    assert_eq!(node3.lease_until_ns(), 0);
-+    let (msgs, reads) = drain_with_reads(&mut leader);
-+    assert!(reads.is_empty());
-+    assert!(msgs.iter().any(|m| m.msg_type == MessageType::MsgHeartbeat));
++    let mut node = RawNode::new(&lease_config(2, 1_100), store).unwrap();
++    let mut ask = answer(MessageType::MsgRequestVote, 3, 2, 6);
++    ask.index = node.raft.log().last_index().unwrap();
++    ask.log_term = node.raft.log().last_term().unwrap();
++    node.step(ask).unwrap();
++    assert_eq!(node.raft.term(), 5);
 +
-+    assert!(!ticks_campaign(&mut voter, voter_free_at - 1));
-+    for kind in [MessageType::MsgRequestPreVote, MessageType::MsgRequestVote] {
-+        assert_ne!(
-+            ask_vote(&mut voter, kind, 2, 2, false, voter_free_at - 1),
-+            Some(true)
-+        );
-+    }
-+    assert_eq!(voter.raft.term(), 1);
-+    assert_eq!(
-+        ask_vote(
-+            &mut voter,
-+            MessageType::MsgRequestVote,
-+            2,
-+            2,
-+            false,
-+            voter_free_at
-+        ),
++    node.set_lease_clock(40_000);
++    assert!(matches!(node.campaign(), Err(Error::Granted)));
++    assert_ne!(
++        ask_vote(&mut node, MessageType::MsgRequestVote, 2, 6, false, 41_099),
 +        Some(true)
 +    );
-+    assert_eq!(voter.raft.term(), 2);
++    assert_eq!(node.raft.term(), 5);
++    assert_eq!(
++        ask_vote(&mut node, MessageType::MsgRequestVote, 2, 6, false, 41_100),
++        Some(true)
++    );
++    assert_eq!(node.raft.term(), 6);
  }
  
-+/// CP-T1.8 (C2): a follower grants at most its own lease, and nothing on a term it doesn't yet hold
-+/// durably; its campaign is refused (`Granted`) and its election ticks hold while the grant does,
-+/// and once it ends its ticks campaign and a new leader is elected.
++/// CP-T1.8 (C2): a leader that starts a transfer or steps down holds no lease from that moment;
++/// the transferee campaigns on `MsgTimeoutNow` and a voter grants a transfer's vote while its
++/// grants hold.
  #[test]
 -fn lease_read_conf_change_joint_learners_witnesses_and_non_monotonic_clock() {
 -    let mut cfg = lease_config(1, 500_000);
@@ -1259,12 +1628,23 @@ index 87b829968f1354cb407d8f829ff7848ef6bd8dc6..2f8ff8e243e67a290435dbf88d1549cc
 -        1_000_000,
 -    )
 -    .unwrap();
--    drain_with_reads(&mut node);
-+fn a_fast_follower_grants_its_own_bound_and_campaigns_once_it_ends() {
-+    let mut fresh = RawNode::new(&lease_config(2, 500), Memory::with_voters(&[1, 2, 3])).unwrap();
-+    fresh.set_lease_clock(29_000);
-+    assert_eq!(hear_ask(&mut fresh, 2, 1_100, 29_000), 0);
-+    assert_eq!(hear_ask(&mut fresh, 2, 1_100, 30_000), 500);
++fn a_transfer_ends_the_lease_at_once_and_passes_every_grant() {
++    let mut node = lease_leader(1_100, 50_000);
+     drain_with_reads(&mut node);
++    commit_noop(&mut node, 2, 50_100);
++    grant_lease(&mut node, 2, 50_200, 1_100, 50_250);
++    assert!(node.lease_valid_at(50_300));
++    node.set_lease_clock(50_300);
++    node.transfer_leader(2).unwrap();
++    assert_eq!(node.lease_until_ns(), 0);
++    node.read_index_at(b"transferring".to_vec(), 50_310)
++        .unwrap();
++    let (_, reads) = drain_with_reads(&mut node);
++    assert!(reads.is_empty());
++    node.step_at(answer(MessageType::MsgHeartbeat, 2, 1, 2), 50_320)
++        .unwrap();
++    assert_eq!(node.raft.state(), StateRole::Follower);
++    assert_eq!(node.lease_until_ns(), 0);
  
 -    // Witness voter 3 counts toward voting quorum lease when anchored!
 -    node.set_witness(3, true).unwrap();
@@ -1274,9 +1654,17 @@ index 87b829968f1354cb407d8f829ff7848ef6bd8dc6..2f8ff8e243e67a290435dbf88d1549cc
 -    drain_with_reads(&mut node);
 -    assert_eq!(node.lease_until_ns(), 1_500_000);
 -    assert!(node.lease_valid_at(1_100_000));
-+    assert!(matches!(fresh.campaign(), Err(Error::Granted)));
-+    assert!(!ticks_campaign(&mut fresh, 30_499));
-+    assert!(ticks_campaign(&mut fresh, 30_500));
++    let mut transferee = lease_follower(2, 1_100, 50_000);
++    assert_eq!(hear_ask(&mut transferee, 2, 1_100, 50_200), 1_100);
++    transferee
++        .step_at(answer(MessageType::MsgTimeoutNow, 1, 2, 1), 50_300)
++        .unwrap();
++    let (msgs, _) = drain_with_reads(&mut transferee);
++    assert!(msgs.iter().any(|m| {
++        m.msg_type == MessageType::MsgRequestVote
++            && m.term == 2
++            && m.context == crate::proto::CAMPAIGN_TRANSFER
++    }));
  
 -    // Learners MUST NOT count toward voting quorum lease: reset anchors via non-monotonic clock
 -    // regression + advance in the same term -> learner 6 alone + leader 1 cannot satisfy quorum 2 of {1, 2, 3}.
@@ -1290,24 +1678,7 @@ index 87b829968f1354cb407d8f829ff7848ef6bd8dc6..2f8ff8e243e67a290435dbf88d1549cc
 -            node_id: 6,
 -        }],
 -        context: Vec::new(),
-+    let mut voter = lease_follower(3, 500, 29_000);
-+    assert_eq!(hear_ask(&mut voter, 3, 1_100, 30_000), 500);
-+    assert!(!ticks_campaign(&mut voter, 30_499));
-+    assert_eq!(
-+        ask_vote(&mut voter, MessageType::MsgRequestVote, 3, 2, false, 30_500),
-+        Some(true)
-+    );
-+}
-+
-+/// CP-T1.8 (C2): a member that opens with a term refuses votes and campaigns for the longest lease
-+/// a leader may ask, from its first clock reading (and before it), then votes.
-+#[test]
-+fn a_restarted_member_refuses_votes_for_the_longest_lease_then_votes() {
-+    let mut store = Memory::with_voters(&[1, 2, 3]);
-+    store.hard_state = HardState {
-+        term: 5,
-+        ..HardState::default()
-     };
+-    };
 -    node.propose_conf_change(Vec::new(), &add_learner).unwrap();
 -    drain_with_reads(&mut node);
 -    let learner_idx = node.raft.log().last_index().unwrap();
@@ -1315,103 +1686,276 @@ index 87b829968f1354cb407d8f829ff7848ef6bd8dc6..2f8ff8e243e67a290435dbf88d1549cc
 -    ack6.index = learner_idx;
 -    node.step_at(ack6, 1_055_000).unwrap();
 -    drain_with_reads(&mut node);
-+    let mut node = RawNode::new(&lease_config(2, 1_100), store).unwrap();
-+    let mut ask = answer(MessageType::MsgRequestVote, 3, 2, 6);
-+    ask.index = node.raft.log().last_index().unwrap();
-+    ask.log_term = node.raft.log().last_term().unwrap();
-+    node.step(ask).unwrap();
-+    assert_eq!(node.raft.term(), 5);
-+
-+    node.set_lease_clock(40_000);
-+    assert!(matches!(node.campaign(), Err(Error::Granted)));
++    let mut voter = lease_follower(3, 1_100, 50_000);
++    assert_eq!(hear_ask(&mut voter, 3, 1_100, 50_200), 1_100);
 +    assert_ne!(
-+        ask_vote(&mut node, MessageType::MsgRequestVote, 2, 6, false, 41_099),
++        ask_vote(&mut voter, MessageType::MsgRequestVote, 3, 2, false, 50_300),
 +        Some(true)
 +    );
-+    assert_eq!(node.raft.term(), 5);
      assert_eq!(
 -        node.lease_until_ns(),
 -        0,
 -        "learner 6 ack must not establish voting lease"
-+        ask_vote(&mut node, MessageType::MsgRequestVote, 2, 6, false, 41_100),
++        ask_vote(&mut voter, MessageType::MsgRequestVote, 3, 2, true, 50_300),
 +        Some(true)
      );
-+    assert_eq!(node.raft.term(), 6);
++}
++
++/// CP-T1.8 (C2): whether the next tick campaigns, asked of a member, answers as the tick does: no
++/// while a lease it granted holds, though its election timeout has passed, and yes once it ends.
++#[test]
++fn the_next_tick_campaigns_only_once_a_grant_ends() {
++    let mut voter = lease_follower(2, 500, 29_000);
++    assert_eq!(hear_ask(&mut voter, 2, 1_100, 30_000), 500);
++    assert!(!ticks_campaign(&mut voter, 30_499));
++    assert!(!voter.raft.campaigns_on_next_tick());
++    voter.set_lease_clock(30_500);
++    assert!(voter.raft.campaigns_on_next_tick());
++    assert!(ticks_campaign(&mut voter, 30_500));
 +}
  
 -    // Re-anchor witness voter 3 and commit learner 6 conf change before entering joint config.
 -    let mut ack3_commit = answer(MessageType::MsgAppendResponse, 3, 1, 1);
 -    ack3_commit.index = learner_idx;
 -    node.step_at(ack3_commit, 1_055_200).unwrap();
--    drain_with_reads(&mut node);
++/// CP-T1.8 (C2, W16A-3): a leader asks the lease its owner sets, at most its configured longest,
++/// and a zero ask is refused. A voter asked less holds its campaign only that long, and the
++/// leader serves 9/11 of what was granted.
++#[test]
++fn a_leader_asks_the_lease_its_owner_sets_at_most_its_longest() {
++    let mut node = lease_leader_of(3, 1_100, 100_000);
++    node.set_lease_ask(500).unwrap();
++    assert!(matches!(node.set_lease_ask(0), Err(Error::Settings(_))));
++    node.ping_at(100_100).unwrap();
++    let (msgs, _) = drain_with_reads(&mut node);
++    let beats: Vec<_> = msgs
++        .iter()
++        .filter(|m| m.msg_type == MessageType::MsgHeartbeat)
++        .collect();
++    assert_eq!(beats.len(), 2);
++    assert!(beats.iter().all(|m| m.lease_ns == 500), "{beats:?}");
++
++    let mut voter = lease_follower(2, 1_100, 100_000);
++    assert_eq!(hear_ask(&mut voter, 2, 500, 100_150), 500);
++    assert!(!ticks_campaign(&mut voter, 100_649));
++    assert!(ticks_campaign(&mut voter, 100_650));
++
++    // 500 x 9/11 = 409 past the heartbeat sent at 100_300.
++    grant_lease(&mut node, 2, 100_300, 500, 100_350);
++    assert_eq!(node.lease_until_ns(), 100_709);
++
++    node.set_lease_ask(5_000).unwrap();
++    node.ping_at(100_800).unwrap();
++    let (msgs, _) = drain_with_reads(&mut node);
++    let beats: Vec<_> = msgs
++        .iter()
++        .filter(|m| m.msg_type == MessageType::MsgHeartbeat)
++        .collect();
++    assert_eq!(beats.len(), 2);
++    assert!(beats.iter().all(|m| m.lease_ns == 1_100), "{beats:?}");
++}
++
++/// CP-T1.8 (C2, W16A-3): while its lease holds, a leader answers a read the lease may answer at
++/// once, with no message, and confirms a barrier read by a round of heartbeats, answering it only
++/// once a quorum answers that round: the round a write barrier's writes batch in.
++#[test]
++fn a_barrier_read_waits_for_its_round_while_a_lease_answers_a_read_at_once() {
++    let mut node = lease_leader_of(3, 1_100, 110_000);
++    grant_lease(&mut node, 2, 110_100, 1_100, 110_150);
+     drain_with_reads(&mut node);
 -    node.ping_at(1_055_500).unwrap();
 -    let (re_hbs, _) = drain_with_reads(&mut node);
 -    let hb3 = re_hbs
--        .iter()
++    assert!(node.lease_valid_at(110_200));
++
++    node.set_lease_clock(110_200);
++    node.read_index_by_round(b"barrier".to_vec()).unwrap();
++    let (msgs, reads) = drain_with_reads(&mut node);
++    assert!(reads.is_empty(), "{reads:?}");
++    let beat = msgs
+         .iter()
 -        .find(|m| m.msg_type == MessageType::MsgHeartbeat && m.to == 3)
--        .unwrap();
++        .find(|m| m.msg_type == MessageType::MsgHeartbeat && m.to == 2)
++        .unwrap()
++        .clone();
++
++    node.read_index_at(b"leased".to_vec(), 110_200).unwrap();
++    let (msgs, reads) = drain_with_reads(&mut node);
++    assert_eq!(reads.len(), 1);
++    assert_eq!(reads[0].request_ctx, b"leased");
++    assert!(msgs.is_empty(), "a leased read sends nothing: {msgs:?}");
++
++    let mut answered = answer(MessageType::MsgHeartbeatResponse, 2, 1, node.raft.term());
++    answered.context = beat.context;
++    node.step_at(answered, 110_250).unwrap();
++    let (_, reads) = drain_with_reads(&mut node);
++    assert_eq!(reads.len(), 1);
++    assert_eq!(reads[0].request_ctx, b"barrier");
++}
++
++/// Member 1, elected leader of voters 1, 2 and 3 at `t0` with room for `members`, its entry of
++/// term 1 committed by member 2.
++fn lease_leader_of(members: usize, duration_ns: u64, t0: u64) -> RawNode<Memory> {
++    let mut config = lease_config(1, duration_ns);
++    config.limits.members = members;
++    let mut node = RawNode::new(&config, Memory::with_voters(&[1, 2, 3])).unwrap();
++    node.set_lease_clock(t0);
++    node.campaign().unwrap();
++    drain_with_reads(&mut node);
++    node.step_at(answer(MessageType::MsgRequestPreVoteResponse, 2, 1, 1), t0)
+         .unwrap();
 -    let mut hb3_resp = answer(MessageType::MsgHeartbeatResponse, 3, 1, 1);
 -    hb3_resp.context = hb3.context.clone();
 -    node.step_at(hb3_resp, 1_056_000).unwrap();
-+/// CP-T1.8 (C2): a leader that starts a transfer or steps down holds no lease from that moment;
-+/// the transferee campaigns on `MsgTimeoutNow` and a voter grants a transfer's vote while its
-+/// grants hold.
-+#[test]
-+fn a_transfer_ends_the_lease_at_once_and_passes_every_grant() {
-+    let mut node = lease_leader(1_100, 50_000);
      drain_with_reads(&mut node);
 -    assert!(node.lease_valid_at(1_060_000));
--
++    node.step_at(answer(MessageType::MsgRequestVoteResponse, 2, 1, 1), t0)
++        .unwrap();
++    assert_eq!(node.raft.state(), StateRole::Leader);
++    drain_with_reads(&mut node);
++    commit_noop(&mut node, 2, t0);
++    node
++}
+ 
 -    // Joint conf change adding voters 4 and 5: incoming quorum becomes 3 of 5 -> immediate revocation!
--    let joint = ConfChangeV2 {
++/// CP-T1.8 (C2): a leader of a joint configuration serves a lease only while a quorum of each half
++/// granted one. The incoming half's grants alone hold none; the outgoing half's completes it, and
++/// the lease ends at the earlier of the two halves' quorum ends.
++#[test]
++fn a_joint_configuration_leases_only_while_both_halves_grant() {
++    use crate::proto::{ConfChangeTransition, ConfChangeType};
++    let mut node = lease_leader_of(5, 1_100, 60_000);
+     let joint = ConfChangeV2 {
 -        transition: proto::ConfChangeTransition::Explicit,
--        changes: vec![
--            ConfChangeSingle {
++        transition: ConfChangeTransition::Explicit,
+         changes: vec![
+             ConfChangeSingle {
 -                change_type: proto::ConfChangeType::AddNode,
--                node_id: 4,
--            },
--            ConfChangeSingle {
++                change_type: ConfChangeType::AddNode,
+                 node_id: 4,
+             },
+             ConfChangeSingle {
 -                change_type: proto::ConfChangeType::AddNode,
--                node_id: 5,
--            },
--        ],
--        context: Vec::new(),
--    };
--    node.propose_conf_change(Vec::new(), &joint).unwrap();
-+    commit_noop(&mut node, 2, 50_100);
-+    grant_lease(&mut node, 2, 50_200, 1_100, 50_250);
-+    assert!(node.lease_valid_at(50_300));
-+    node.set_lease_clock(50_300);
-+    node.transfer_leader(2).unwrap();
++                change_type: ConfChangeType::AddNode,
+                 node_id: 5,
+             },
+         ],
+         context: Vec::new(),
+     };
+     node.propose_conf_change(Vec::new(), &joint).unwrap();
++    drain_with_reads(&mut node);
++    assert!(node.raft.configuration().is_joint());
++
++    // With the leader, 4 and 5 are 3 of the 5 incoming voters; of the outgoing 1, 2 and 3, 1 alone.
++    grant_lease(&mut node, 4, 60_100, 1_100, 60_150);
++    grant_lease(&mut node, 5, 60_200, 1_100, 60_250);
      assert_eq!(node.lease_until_ns(), 0);
 -    assert!(!node.lease_valid_at(1_100_000));
 -    node.read_index_at(b"joint-fallback".to_vec(), 1_100_000)
-+    node.read_index_at(b"transferring".to_vec(), 50_310)
-         .unwrap();
--    let (msgs, reads) = drain_with_reads(&mut node);
-+    let (_, reads) = drain_with_reads(&mut node);
-     assert!(reads.is_empty());
+-        .unwrap();
++    assert!(!node.lease_valid_at(60_300));
++
++    // Incoming ends: the leader's, 2's 61_300, 5's 61_100 (the third), 4's 61_000; outgoing: the
++    // leader's, 2's 61_300 (the second).
++    grant_lease(&mut node, 2, 60_400, 1_100, 60_450);
++    assert_eq!(node.lease_until_ns(), 61_100);
++    drain_with_reads(&mut node);
++    node.read_index_at(b"joint".to_vec(), 61_099).unwrap();
+     let (msgs, reads) = drain_with_reads(&mut node);
+-    assert!(reads.is_empty());
 -    assert!(msgs.iter().any(|m| m.msg_type == MessageType::MsgHeartbeat));
--
++    assert_eq!(reads.len(), 1);
++    assert_eq!(reads[0].request_ctx, b"joint");
++    assert!(msgs.is_empty(), "a leased read sends nothing: {msgs:?}");
++}
+ 
 -    // Anchor voter 4 so incoming {1, 3, 4} (3 of 5) & outgoing {1, 3} (2 of 3) both hold lease.
 -    let conf_idx = node.raft.log().last_index().unwrap();
 -    let mut ack4 = answer(MessageType::MsgAppendResponse, 4, 1, 1);
 -    ack4.index = conf_idx;
 -    node.step_at(ack4, 1_110_000).unwrap();
--    drain_with_reads(&mut node);
++/// CP-T1.8 (C2): a learner votes in no election, so its grant holds no lease; a witness votes, so
++/// its grant counts as any voter's.
++#[test]
++fn a_learners_grant_holds_no_lease_and_a_witnesss_counts_as_its_vote_does() {
++    use crate::proto::ConfChangeType;
++    let mut node = lease_leader_of(4, 1_100, 70_000);
++    node.set_witness(3, true).unwrap();
++    node.propose_conf_change(Vec::new(), &single(ConfChangeType::AddLearnerNode, 4))
++        .unwrap();
+     drain_with_reads(&mut node);
 -    assert!(node.lease_valid_at(1_120_000));
--
++    assert!(!node.raft.configuration().votes(4));
+ 
 -    // Non-monotonic clock (`now_ns < last_clock_ns`) revokes lease & falls back cleanly to ReadIndex!
 -    node.read_index_at(b"clock-regressed".to_vec(), 900_000)
-+    node.step_at(answer(MessageType::MsgHeartbeat, 2, 1, 2), 50_320)
++    grant_lease(&mut node, 4, 70_100, 1_100, 70_150);
++    assert_eq!(node.lease_until_ns(), 0);
++    assert!(!node.lease_valid_at(70_200));
++
++    grant_lease(&mut node, 3, 70_200, 1_100, 70_250);
++    assert_eq!(node.lease_until_ns(), 71_100);
++    assert!(node.lease_valid_at(71_099));
++}
++
++/// CP-T1.8 (C2): a leader that removes itself leads by the grants of the voters it leaves until
++/// the change is committed and applied, and holds no lease from the moment it hands the group on.
++#[test]
++fn a_leader_that_removes_itself_ends_its_lease_as_it_hands_the_group_on() {
++    use crate::proto::ConfChangeType;
++    let mut node = lease_leader_of(3, 1_100, 80_000);
++    grant_lease(&mut node, 2, 80_100, 1_100, 80_150);
++    grant_lease(&mut node, 3, 80_200, 1_100, 80_250);
++    node.propose_conf_change(Vec::new(), &single(ConfChangeType::RemoveNode, 1))
          .unwrap();
-+    assert_eq!(node.raft.state(), StateRole::Follower);
++    drain_with_reads(&mut node);
++    assert_eq!(node.raft.configuration().voters(), [2, 3]);
++    // Counted without itself: both voters it leaves, the earlier end 80_100 + 900.
++    assert_eq!(node.lease_until_ns(), 81_000);
++
++    let change = node.raft.log().last_index().unwrap();
++    for peer in [2, 3] {
++        let mut ack = answer(MessageType::MsgAppendResponse, peer, 1, node.raft.term());
++        ack.index = change;
++        node.step_at(ack, 80_300).unwrap();
++    }
++    let (msgs, _) = drain_with_reads(&mut node);
++    assert!(
++        msgs.iter()
++            .any(|m| m.msg_type == MessageType::MsgTimeoutNow),
++        "{msgs:?}"
++    );
++    assert_eq!(node.lease_until_ns(), 0);
++    assert!(!node.lease_valid_at(80_400));
++}
++
++/// CP-T1.8 (C2): a group of one voter needs no grant. Its leader holds no lease before its term's
++/// entry commits, then serves reads at once for as long as it leads (`u64::MAX`), and holds none
++/// once it steps down.
++#[test]
++fn a_single_voter_leases_from_its_terms_commit_until_it_steps_down() {
++    let mut node = RawNode::new(&lease_config(1, 1_100), Memory::with_voters(&[1])).unwrap();
++    node.set_lease_clock(90_000);
      assert_eq!(node.lease_until_ns(), 0);
 -    assert!(!node.lease_valid_at(900_000));
 -    assert!(!node.lease_valid_at(1_120_000));
--    let (msgs, reads) = drain_with_reads(&mut node);
++    node.campaign().unwrap();
++    // Its vote counts once durable, and its term's entry commits once durable: one `Ready` each.
++    let (mut messages, mut reads) = (Vec::new(), Vec::new());
++    drain_once(&mut node, &mut messages, &mut reads);
++    assert_eq!(node.raft.state(), StateRole::Leader);
++    assert!(!node.raft.commit_to_current_term());
++    assert_eq!(node.lease_until_ns(), 0);
++
++    drain_with_reads(&mut node);
++    assert!(node.raft.commit_to_current_term());
++    assert_eq!(node.lease_until_ns(), u64::MAX);
++    node.read_index_at(b"alone".to_vec(), 90_100).unwrap();
+     let (msgs, reads) = drain_with_reads(&mut node);
 -    assert!(reads.is_empty());
 -    assert!(msgs.iter().any(|m| m.msg_type == MessageType::MsgHeartbeat));
++    assert_eq!(reads.len(), 1);
++    assert!(msgs.is_empty(), "a leased read sends nothing: {msgs:?}");
  
 -    // Once monotonic clock advances past watermark (1_120_000), a new heartbeat re-establishes lease.
 -    node.ping_at(1_200_000).unwrap();
@@ -1427,32 +1971,14 @@ index 87b829968f1354cb407d8f829ff7848ef6bd8dc6..2f8ff8e243e67a290435dbf88d1549cc
 -    }
 -    assert_eq!(node.lease_until_ns(), 1_700_000);
 -    assert!(node.lease_valid_at(1_250_000));
-+    let mut transferee = lease_follower(2, 1_100, 50_000);
-+    assert_eq!(hear_ask(&mut transferee, 2, 1_100, 50_200), 1_100);
-+    transferee
-+        .step_at(answer(MessageType::MsgTimeoutNow, 1, 2, 1), 50_300)
++    node.step_at(answer(MessageType::MsgHeartbeat, 2, 1, 2), 90_200)
 +        .unwrap();
-+    let (msgs, _) = drain_with_reads(&mut transferee);
-+    assert!(msgs.iter().any(|m| {
-+        m.msg_type == MessageType::MsgRequestVote
-+            && m.term == 2
-+            && m.context == crate::proto::CAMPAIGN_TRANSFER
-+    }));
-+
-+    let mut voter = lease_follower(3, 1_100, 50_000);
-+    assert_eq!(hear_ask(&mut voter, 3, 1_100, 50_200), 1_100);
-+    assert_ne!(
-+        ask_vote(&mut voter, MessageType::MsgRequestVote, 3, 2, false, 50_300),
-+        Some(true)
-+    );
-+    assert_eq!(
-+        ask_vote(&mut voter, MessageType::MsgRequestVote, 3, 2, true, 50_300),
-+        Some(true)
-+    );
++    assert_eq!(node.raft.state(), StateRole::Follower);
++    assert_eq!(node.lease_until_ns(), 0);
  }
  
  #[test]
-@@ -6360,108 +6252,6 @@ fn stated_members_and_set_max_size_per_msg_raise_and_bound_cleanly() {
+@@ -6360,108 +6491,6 @@ fn stated_members_and_set_max_size_per_msg_raise_and_bound_cleanly() {
      assert!(node.raft.configuration().contains(4));
  }
  

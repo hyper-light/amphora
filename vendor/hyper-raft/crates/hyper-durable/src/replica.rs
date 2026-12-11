@@ -1463,10 +1463,22 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         })
     }
 
-    /// Asks for a read confirmed by a quorum; once it is, and the replica has applied through its
-    /// index, a drive gives it back in [`Output::reads`]. Refused past the core's bound on reads,
-    /// which counts those the replica holds for its apply too.
+    /// Asks for a read confirmed by a quorum's round, even while a lease holds: a leader's write
+    /// barrier, whose round is the window the writes behind it batch in; once it is confirmed, and
+    /// the replica has applied through its index, a drive gives it back in [`Output::reads`].
+    /// Refused past the core's bound on reads, which counts those the replica holds for its apply
+    /// too.
     pub fn read(&mut self, context: Vec<u8>) -> Result<(), ReplicaError> {
+        self.ask_read(context, Confirm::Round)
+    }
+
+    /// Asks for a read as [`Replica::read`] does, which a leader answers at once while its read
+    /// lease holds (`hyper_raft::LeaseReadConfig`), else by a quorum's round.
+    pub fn read_leased(&mut self, context: Vec<u8>) -> Result<(), ReplicaError> {
+        self.ask_read(context, Confirm::Lease)
+    }
+
+    fn ask_read(&mut self, context: Vec<u8>, confirm: Confirm) -> Result<(), ReplicaError> {
         self.guarded(|r| {
             r.takes()?;
             let held = r
@@ -1479,7 +1491,10 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
                 )));
             }
             r.reserve(bytes(context.len()))?;
-            let asked = r.node.read_index(context);
+            let asked = match confirm {
+                Confirm::Round => r.node.read_index_by_round(context),
+                Confirm::Lease => r.node.read_index(context),
+            };
             let outcome = r.heard(asked);
             r.settle();
             outcome
@@ -1569,6 +1584,15 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     /// arrived and a lease is judged when a read is asked.
     pub fn set_lease_clock(&mut self, now_ns: u64) {
         self.node.set_lease_clock(now_ns);
+    }
+
+    /// The read lease this member asks on its heartbeats while it leads
+    /// (`hyper_raft::Raft::set_lease_ask`): its owner's learned election timeout, at most the
+    /// configured `lease_duration_ns`. Refused, nothing changed, for a zero ask.
+    pub fn set_lease_ask(&mut self, ask_ns: u64) -> Result<(), ReplicaError> {
+        self.node
+            .set_lease_ask(ask_ns)
+            .map_err(ReplicaError::Refused)
     }
 
     /// What the member does with an append that arrives ahead of a hole
@@ -3422,4 +3446,13 @@ impl<M: StateMachine> BatchWalk<'_, M> {
         self.sizes.push_back(size);
         *self.compactable = self.compactable.saturating_add(bytes);
     }
+}
+
+/// How a read this replica asks is confirmed ([`Replica::read`], [`Replica::read_leased`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Confirm {
+    /// By a quorum's round always.
+    Round,
+    /// By the leader's lease while it holds, else by a quorum's round.
+    Lease,
 }

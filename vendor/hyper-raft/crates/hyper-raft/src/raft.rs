@@ -875,7 +875,7 @@ pub struct Raft<S> {
     /// who asked, and the read's context. They wait for that commit, as the thesis's §6.4 step 1
     /// has a leader wait and etcd's `pendingReadIndexMessages` hold them; they count against the
     /// bound of reads with those that wait for their quorum or to be taken, and die with the term.
-    deferred_reads: Vec<(NodeId, Vec<u8>)>,
+    deferred_reads: Vec<(NodeId, Vec<u8>, Confirm)>,
     /// Whether a candidate's vote for itself in its term waits to be counted, as it does until the
     /// hard state naming it is durable ([`Raft::on_vote_durable`]): a vote counted before, by a
     /// candidate that wins on it and then crashes with it unwritten, is a vote it may cast again in
@@ -2215,13 +2215,14 @@ impl<S: Storage> Raft<S> {
         self.votes.check()
     }
     /// Whether the next tick makes this member campaign: it is no leader,
-    /// it may campaign, and its election timeout and its patience end
-    /// with that tick. Asked before the tick, so that its owner knows what
-    /// the tick may send.
+    /// it may campaign, holds no lease it granted, and its election timeout
+    /// and its patience end with that tick. Asked before the tick, so that
+    /// its owner knows what the tick may send.
     pub fn campaigns_on_next_tick(&self) -> bool {
         self.watch.is_none()
             && self.state != StateRole::Leader
             && self.promotable()
+            && !self.lease_granted()
             && self.election_elapsed.saturating_add(1)
                 >= self
                     .randomized_election_timeout
@@ -3913,7 +3914,7 @@ impl<S: Storage> Raft<S> {
                 Ok(())
             }
             MessageType::MsgPropose => self.propose(&mut message),
-            MessageType::MsgReadIndex => self.read_index(message),
+            MessageType::MsgReadIndex => self.read_index(message, Confirm::Lease),
             MessageType::MsgAppendResponse => {
                 self.hear_asking(&message)?;
                 self.handle_append_response(&message)
@@ -3985,7 +3986,22 @@ impl<S: Storage> Raft<S> {
         self.pending_conf_index = pending;
         self.bcast_append()
     }
-    fn read_index(&mut self, mut message: Message) -> Result<()> {
+    /// Asks, of this member, at which index a read may be served, confirmed by a round of
+    /// heartbeats even while a lease holds: the round a leader's write barrier waits on is the
+    /// window the writes behind it batch in (Amphora's replication.md, "Decision (W16A-3)"). A
+    /// member that does not lead steps it as any read ([`Raft::step`]).
+    pub fn read_index_by_round(&mut self, message: Message) -> Result<()> {
+        if self.state != StateRole::Leader {
+            return self.step(message);
+        }
+        if self.msgs.len().saturating_add(self.beat_answers.len())
+            >= self.config.limits.pending_messages
+        {
+            return Err(Error::Capacity("messages that wait to be taken"));
+        }
+        self.read_index(message, Confirm::Round)
+    }
+    fn read_index(&mut self, mut message: Message, confirm: Confirm) -> Result<()> {
         let Some(entry) = message.entries.first_mut() else {
             return Err(Error::Violation("a read without its context"));
         };
@@ -4002,10 +4018,10 @@ impl<S: Storage> Raft<S> {
             self.deferred_reads
                 .try_reserve(1)
                 .map_err(|_| Error::Memory)?;
-            self.deferred_reads.push((message.from, context));
+            self.deferred_reads.push((message.from, context, confirm));
             return Ok(());
         }
-        self.serve_read(message.from, context)
+        self.serve_read(message.from, context, confirm)
     }
     /// Every read this leader holds: waiting for its term's first commit, for its quorum, or to
     /// be taken.
@@ -4025,13 +4041,13 @@ impl<S: Storage> Raft<S> {
         let mut deferred = std::mem::take(&mut self.deferred_reads);
         let served = deferred
             .drain(..)
-            .try_for_each(|(from, context)| self.serve_read(from, context));
+            .try_for_each(|(from, context, confirm)| self.serve_read(from, context, confirm));
         self.deferred_reads = deferred;
         served
     }
-    /// A read asked of a leader that committed in its term: answered at once by a member alone,
-    /// or confirmed by a round.
-    fn serve_read(&mut self, from: NodeId, context: Vec<u8>) -> Result<()> {
+    /// A read asked of a leader that committed in its term: answered at once by a member alone or,
+    /// for [`Confirm::Lease`], by a lease that holds; else confirmed by a round.
+    fn serve_read(&mut self, from: NodeId, context: Vec<u8>, confirm: Confirm) -> Result<()> {
         let committed = self.log.committed();
         // Alone only where it is the one voter: a leader the newest configuration in its log
         // leaves out leads until that configuration is committed, and its one voter may have
@@ -4039,7 +4055,7 @@ impl<S: Storage> Raft<S> {
         if self.tracker.is_singleton() && self.tracker.configuration().votes(self.id) {
             return self.answer_read(from, committed, context);
         }
-        if self.can_serve_lease_read() {
+        if confirm == Confirm::Lease && self.can_serve_lease_read() {
             return self.answer_read(from, committed, context);
         }
         if self.read_only.len().saturating_add(self.read_states.len())
@@ -5802,6 +5818,15 @@ impl<S: Storage> Raft<S> {
             self.recompute_lease();
         }
     }
+    /// The lease this leader asks on its heartbeats from now on, at most
+    /// [`crate::LeaseReadConfig::lease_duration_ns`] ([`LeaseState::set_ask`]): its owner's learned
+    /// election timeout. No-op when `Config::lease_read` is `None`; a zero ask is refused.
+    pub fn set_lease_ask(&mut self, ask_ns: u64) -> Result<()> {
+        match self.lease.as_deref_mut() {
+            Some(lease) => lease.set_ask(ask_ns),
+            None => Ok(()),
+        }
+    }
     /// Updates the monotonic `LeaseRead` clock to `now_ns` and advances one tick ([`Raft::tick`]).
     pub fn tick_at(&mut self, now_ns: u64) -> Result<bool> {
         self.set_lease_clock(now_ns);
@@ -5917,6 +5942,15 @@ impl<S: Storage> Raft<S> {
     fn lease_granted(&self) -> bool {
         self.lease.as_deref().is_some_and(LeaseState::grant_holds)
     }
+}
+
+/// How a leader confirms a read it serves ([`Raft::read_index_by_round`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Confirm {
+    /// By its lease while one holds, else by a round of heartbeats.
+    Lease,
+    /// By a round of heartbeats always.
+    Round,
 }
 
 fn stated_member_bound(stated: Option<StatedMembers>, entry: &Entry) -> usize {

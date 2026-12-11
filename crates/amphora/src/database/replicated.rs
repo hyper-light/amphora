@@ -5157,6 +5157,12 @@ impl<F: BlockFile + 'static> Actor<F> {
         let quiet = quiet_period(election, pace.period);
         self.slots.bound(slot_bounds(election, pace.period)?);
         self.replica.set_quiet(quiet);
+        // A leader asks the learned election timeout of its voters' leases, at most the start
+        // pace's (`lease_duration_ns`), so a voter it loses waits no longer than its timeout says
+        // (replication.md, "Decision (W16A-3)").
+        self.replica
+            .set_lease_ask(u64::try_from(quiet.as_nanos()).unwrap_or(u64::MAX))
+            .map_err(|_| fenced("the learned election timeout is no lease to ask"))?;
         // Derived from learned election timeout: EvictionBudget::from_span(..., 6, ...) and
         // FlappingConfig::from_election_span(..., 4, 4), floored at TICK so zero never freezes.
         let base_span = quiet.max(TICK);
@@ -7479,7 +7485,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                         }
                         return Err(refusal);
                     }
-                    match self.clocked().read(context.clone()) {
+                    match self.clocked().read_leased(context.clone()) {
                         Ok(()) => {
                             self.read_index_waiters.insert(context, waiters);
                             self.driving = true;

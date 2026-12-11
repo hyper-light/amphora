@@ -95,6 +95,8 @@ struct HbRound {
 #[derive(Clone, Debug)]
 pub(crate) struct LeaseState {
     pub(crate) duration_ns: u64,
+    /// The lease a leader asks on each heartbeat, at most `duration_ns` ([`LeaseState::set_ask`]).
+    ask_ns: u64,
     clock_ns: Option<u64>,
     regressed: bool,
     blocked: bool,
@@ -114,6 +116,7 @@ impl LeaseState {
     pub(crate) fn new(duration_ns: u64, restarted: bool) -> Self {
         Self {
             duration_ns,
+            ask_ns: duration_ns,
             clock_ns: None,
             regressed: false,
             blocked: false,
@@ -155,8 +158,20 @@ impl LeaseState {
         if self.blocked || self.active_clock_ns().is_none() {
             0
         } else {
-            self.duration_ns
+            self.ask_ns
         }
+    }
+
+    /// Asks `ask_ns` on the heartbeats from now on, at most `duration_ns`: a leader whose
+    /// election timeout is shorter than the longest lease asks only that, so a voter it loses
+    /// campaigns as soon as its timeout says it would. What is granted, and a restart's window,
+    /// stay bounded by `duration_ns`.
+    pub(crate) fn set_ask(&mut self, ask_ns: u64) -> Result<()> {
+        if ask_ns == 0 {
+            return Err(Error::Settings("a lease ask needs a positive duration"));
+        }
+        self.ask_ns = ask_ns.min(self.duration_ns);
+        Ok(())
     }
 
     /// Grants a leader's heartbeat asking `asked_ns` at most `duration_ns` from now, returning
