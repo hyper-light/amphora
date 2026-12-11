@@ -14274,12 +14274,7 @@ mod tests {
                 began.elapsed() < crate::transport::HANG,
                 "the write was never answered"
             );
-            driven.round(&mut pump);
-            if !driven.session_out() {
-                for owner in 0..3 {
-                    driven.advance_tick(owner);
-                }
-            }
+            driven.moving_round(&mut pump, false);
         }
         // The clocks that went on may move the term once more under it once it is proposed: its
         // outcome is unknown then, an answer all the same, as A26's writes in line take it.
@@ -14697,6 +14692,15 @@ mod tests {
                 losing: None,
                 delay: None,
             }
+        }
+        /// The records a round may still move: all but those the test keeps back until it lets them
+        /// go, the proposals it captured and the durable answers it holds.
+        fn moving(&self) -> usize {
+            let captured = match &self.phase {
+                PumpPhase::Relay => 0,
+                PumpPhase::Captures { held, .. } => held.iter().flatten().count(),
+            };
+            self.records - captured - self.durable.as_ref().map_or(0, Vec::len)
         }
         /// Admits every record the delay holds, and holds no more.
         fn undelay(&mut self) {
@@ -15455,11 +15459,12 @@ mod tests {
             }
             false
         }
-        /// After a round that relayed nothing and left nothing in transit, the driver waits for
-        /// work out off its thread to end or come to a held gate ([`Driven::movers`]); with none
-        /// out it waits for nothing, as only its own steps can move the group.
+        /// After a round that relayed nothing and left nothing in transit that a round could move
+        /// ([`Pump::moving`]), the driver waits for work out off its thread to end or come to a
+        /// held gate ([`Driven::movers`]); with none out it waits for nothing, as only its own
+        /// steps can move the group.
         fn wait_if_moving(&self, relayed: usize, pump: &Pump<'_>) {
-            if relayed == 0 && pump.records == 0 {
+            if relayed == 0 && pump.moving() == 0 {
                 let out = self.movers();
                 if !out.is_empty() {
                     self.moved.wait_past(self.looked, &out);
@@ -15774,8 +15779,8 @@ mod tests {
                 pump.held,
             );
         }
-        /// Time moves for a write slot alone. Once the group is quiet (nothing relayed or held in
-        /// transit, no write out on any disk, and no member but a slot's leader with work in
+        /// Time moves for a write slot alone. Once the group is quiet (nothing held in transit or
+        /// left to relay, no write out on any disk, and no member but a slot's leader with work in
         /// hand), the only thing that happens next in time is that slot's end by its length: its
         /// holder's work forwarded nothing (a read, or a write refused before it proposed). So the
         /// leader's clock moves just past the slot's end, the one wait the design states for it
@@ -15792,7 +15797,14 @@ mod tests {
             let quiet = self.owners.iter().flatten().all(|(owner, _)| {
                 owner.replica.in_flight() == 0 && (owner.slots.holds() || owner.pending.is_none())
             });
-            if !quiet {
+            // A close on its way ends its slot: one its owner has yet to hand the relay too.
+            let unsent = self.owners.iter().enumerate().any(|(at, owner)| {
+                !pump.held.contains(&at)
+                    && owner.as_ref().is_some_and(|(owner, _)| {
+                        !locked(&owner.control.outgoing).unwrap().messages.is_empty()
+                    })
+            });
+            if !quiet || unsent {
                 return;
             }
             let held: Vec<(usize, Instant)> = self
@@ -20082,7 +20094,8 @@ mod tests {
     /// (twice what the path carries in a round trip). It forces each one's failure mode at once:
     /// a slow member flooded with sends, and a fast member starved of them. Do: five voters; cut
     /// members 2 and 3 off while the leader commits `WINDOW_WRITES` writes (8 when unset) of
-    /// 16 KiB with 4 and 5, each owner's clock a tick on each round; then reconnect both, member 3
+    /// 16 KiB with 4 and 5, each owner's clock a tick on each round, but one that only waits on a
+    /// disk (`Driven::moving_round`); then reconnect both, member 3
     /// slow (its answers held for `WINDOW_SLOW` rounds of each `WINDOW_SLOW` + 1, 4 when unset),
     /// member 2 fast. Expect: under each window both catch up to the leader, and each prints the
     /// most bytes the leader had in flight to the slow member (its flood), and the rounds the
@@ -20515,8 +20528,7 @@ mod tests {
             } else {
                 vec![2]
             };
-            tick(&mut driven);
-            driven.round(&mut pump);
+            driven.moving_round(&mut pump, false);
             if let Some(progress) = driven.owner(leader).replica.core().raft.tracker().get(3) {
                 report.flood_bytes = report.flood_bytes.max(progress.inflights.bytes());
                 report.flood_messages = report.flood_messages.max(progress.inflights.count());

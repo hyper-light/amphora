@@ -415,6 +415,9 @@ fn one_append_to_each_follower(class: &str, durability: Durability) {
     for values in everywhere(&mut driven, &mut pump, &clients, leader, values) {
         assert_eq!(values, vec![1, 2, 3, 4, 5, 6, 7, 7, 8], "{class}");
     }
+    // A replicated member applies a write before its own log holds it: its durable acknowledgment
+    // comes with that log write's end.
+    driven.quiet(&mut pump);
     let id = u64::try_from(leader + 1).unwrap();
     let seen = seen.lock().unwrap();
     for follower in (1..=3u64).filter(|&member| member != id) {
