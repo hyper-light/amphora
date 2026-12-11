@@ -4457,13 +4457,13 @@ their log (one-sided Fisher exact p = 6.4e-6). The script is `~/.astack/amphora/
 - a refused open of a legacy or ambiguous database that leaves a log (`replication.rs` and `sqlite_wire_versioned.rs`,
   the refusals "without mutation").
 
-## Decision (W16A-2): leases a follower grants (core built 2026-12-11; Amphora's groups don't enable it yet)
+## Decision (W16A-2): leases a follower grants (built 2026-12-11; on in Amphora's groups on the W16A-3 branch, not merged)
 
-The person approved this on 2026-12-11 ("Option A"). hyper-raft's core now grants and honors these leases
-(vendored change `0033`); Amphora's groups don't turn them on (`lease_read` stays `None`), so nothing Amphora sends or
-decides changes yet: a heartbeat without a lease is the record it always was. Turning them on answers a leader's
-linearizable read with no round trip and no hop to its owner; that change is built on a branch of its own and not
-landed, for the reason under "Not landed". Followers answering reads from leases of their own (C3) are not built.
+The person approved this on 2026-12-11 ("Option A"). hyper-raft's core grants and honors these leases (vendored
+change `0033`), and Amphora's groups turn them on (`lease_read`, the start pace's election timeout): a leader's
+linearizable read is answered with no round trip and no hop to its owner, while a write's barrier keeps its round
+("Decision (W16A-3)", below). Built on the W16A-3 branch, not merged. Followers answering reads from leases of their
+own (C3) are not built.
 
 ### The rules, as built
 
@@ -4473,15 +4473,17 @@ landed, for the reason under "Not landed". Followers answering reads from leases
   asks a read of the core, so a grant starts no earlier than the heartbeat it answers arrived and a lease is judged
   when a read is asked. A hypervisor
   that stops a guest's clocks while it is paused defeats any lease on them, this one included.
-- **The leader asks, the follower grants.** Every `MsgHeartbeat` asks `LeaseReadConfig::lease_duration_ns`, the
-  election timeout at the start pace (`election_tick` × `TICK`, 200 ms), in `Message::lease_ns`: wire flag bit 7, a
+- **The leader asks, the follower grants.** Every `MsgHeartbeat` asks the owner's learned election timeout, at most
+  `LeaseReadConfig::lease_duration_ns`, the election timeout at the start pace (`election_tick` × `TICK`, 200 ms):
+  the owner sets it at each pace it derives (`repace`, `Raft::set_lease_ask`, a zero ask refused), so a voter a lost
+  leader leaves campaigns when its timeout says, not at the start pace's 200 ms. It rides in `Message::lease_ns`: wire flag bit 7, a
   `u64` after the incarnation and end, on a heartbeat and its answer only, absent decoding as none
   (`wire.rs`, `a_lease_rides_a_heartbeat_and_its_answer_alone`). A follower whose term is durable grants at most its
   own `lease_duration_ns` from when it hears the heartbeat, says what it granted in its answer, and until the grant
   ends refuses `MsgRequestVote` and `MsgRequestPreVote` (but a transfer's, `CAMPAIGN_TRANSFER`), holds its election
   timer, and refuses a campaign asked of it (`Error::Granted`); `MsgTimeoutNow` still campaigns.
 - **A member that opens with a term** refuses votes and campaigns until its first clock reading and for
-  `lease_duration_ns` after it, so a restart can't break a grant it no longer remembers. Only a durable term
+  `lease_duration_ns` after it (the longest ask, whatever the ask was when it stopped), so a restart can't break a grant it no longer remembers. Only a durable term
   grants, so a grant is never made on a term a restart forgets.
 - **The leader serves 9/11 of what was granted**, counted from when it sent the heartbeat: Linux's `adjtimex(2)`
   refuses a `tick` outside 900000/HZ to 1100000/HZ, so a clock's rate is slewed by at most ±10 %. A heartbeat sent at
@@ -4497,7 +4499,9 @@ landed, for the reason under "Not landed". Followers answering reads from leases
 - **Quorum patience no longer conflicts.** A leader that waits past its election timeout for a quorum
   (`database/patience.rs`) holds a lease only to what its voters granted, so `Raft::set_quorum_patience` no longer
   refuses a patience above zero with leases on; past its lease a read takes `ReadIndex`'s round trip.
-- **A read checks, on the caller's thread** (the unlanded branch): lock-free, the owner publishes the lease's end and
+- **Whether the next tick campaigns** (`Raft::campaigns_on_next_tick`, asked by an owner before it ticks) answers no
+  while a grant holds, as the tick does.
+- **A read checks, on the caller's thread**: lock-free, the owner publishes the lease's end and
   the commit it covers (commit stored before the end, both `Release`) before any message naming that commit leaves;
   `ReplicaHandle::read_index` and `read_index_async` answer at the published applied point when
   `shard_clock_ns() < until` and that point has applied the commit (both loads `Acquire`), and otherwise take the
@@ -4506,6 +4510,18 @@ landed, for the reason under "Not landed". Followers answering reads from leases
 
 ### Evidence
 
+- hyper-raft, added in W16A-3: `a_joint_configuration_leases_only_while_both_halves_grant` (grants of 4 and 5, with
+  the leader 3 of the 5 incoming voters, hold no lease while the outgoing half has 1 of 3; 2's grant completes it at
+  61,100, the earlier half's end), `a_learners_grant_holds_no_lease_and_a_witnesss_counts_as_its_vote_does` (a witness
+  votes, so its grant counts as a voter's; a learner's counts for nothing),
+  `a_leader_that_removes_itself_ends_its_lease_as_it_hands_the_group_on` (it leads by the grants of the voters it
+  leaves, 81,000, until the change applies, then holds none), `a_single_voter_leases_from_its_terms_commit_until_it_steps_down`
+  (0 before its term's entry commits, `u64::MAX` while it leads, 0 once a newer term deposes it),
+  `the_next_tick_campaigns_only_once_a_grant_ends` (red before the fix),
+  `a_leader_asks_the_lease_its_owner_sets_at_most_its_longest` (an ask of 500 is asked and granted, the voter
+  campaigns at 100,650 and not before, an ask of 5,000 asks 1,100, a zero ask is refused), and
+  `a_barrier_read_waits_for_its_round_while_a_lease_answers_a_read_at_once`. Scratch
+  `cargo test -p hyper-raft -p hyper-durable`: 448 passed, 0 failed, 44 ignored.
 - hyper-raft (`src/tests.rs`): `a_leader_reads_at_once_under_granted_leases_and_round_trips_after` (no message for a
   leased read; none before the term's commit; the fallback at the lease's end, after a clock that runs back, and when
   only an append answered; a grant of 500 of 1,100 asked serves 409),
@@ -4518,33 +4534,66 @@ landed, for the reason under "Not landed". Followers answering reads from leases
   `read_index` with its deadline already past, which the owner's path refuses, at a point holding the last write,
   with no owner step; red with the lease check removed.
 
-### Not landed: Amphora's groups turning leases on
-
-With leases on, 297 of the 301 `database::replicated` and `replication::` tests pass. A member that opens with a
-term now refuses a campaign inside its restart window (`Error::Granted`), as it must, so the test harness's
-`Driven::elect` starts every reopened member's window and waits it out once before it campaigns (on that branch).
-The four that fail (`w12b1_writes_behind_a_barrier_in_flight_join_its_writes_batch`,
-`c4_a_write_that_came_after_its_batchs_barrier_was_asked_waits_for_its_own`,
-`c4_pipelined_a_next_batch_at_its_barrier_wakes_its_owner_at_its_deadline`,
-`an_owners_session_lasts_its_roles_raft_timing`) show a real interaction: a leader whose lease holds answers its own
-write's read barrier at once, so no write waits at a barrier and the writers W12B-1 batches "within a round trip"
-of each other no longer gather behind one. Whether that costs write throughput, or whether a write's barrier should
-keep its round trip as the batching window while reads take the lease, is a measured choice (an A/B of replicated
-write throughput under concurrency), not made here.
-
 ### Not built
 
-- C3, a follower's own read lease, and C4, the prepared `bind_execute` fast path on a replicated leader
-  (`postgres/execute.rs`, `bind_execute` returns `None` on a replica): the replicated PG path takes the leased point
-  already, through a waiter answered before it is first polled.
-- The ask is the start pace's election timeout, not the smaller of it and the learned one: a follower never
-  campaigns inside a grant, so a learned timeout below 200 ms delays a failover to the grant's end, never past it.
+- C3, a follower's own read lease.
+- C4 reaches `bind_execute`'s paired path on a replica, not its single-statement fast path:
+  `try_bind_paired_select_single_fast` (`postgres/portal.rs`) still refuses a replicated session.
 
 ### Falsified by
 
 - A schedule in which a voter grants a vote while a leader's lease, judged on its own clock, still holds: the clock
   rates on some target slew past ±10 %, or a reading is taken before the message it judges arrived.
 - A read on a leased leader that misses a write acknowledged before it began.
+
+## Decision (W16A-3): a write's barrier keeps its round; a leased replica's prepared SELECT runs on the paired path (2026-12-11, CP-T1.8; built, not merged)
+
+With leases on, a leader whose lease holds would answer its own write's read barrier at once (option (a)), and the
+writers W12B-1 batches "within a round trip" of each other would no longer gather behind a barrier. Measured, paired
+and alternating, 3 nodes on one host (M5 Max, PG `tpcb_like` and `select_only` by pgbench `-M prepared`, 5 s a cell,
+4 rounds a side, a fresh cluster a round, leader found by write latency; base `d81d0851` against
+`5b864351` + hyper-raft's `campaigns_on_next_tick` fix, which no Amphora code calls; host load average 7.0 to 15.5,
+other lanes building, so the ratios, not the absolute numbers, are the evidence; raw rows in
+`~/.astack/amphora/logging/metrics/w16a3_enable_leases_c4_2026_12_11/ab-pg-optA.out`):
+
+| cell | base, median TPS | option (a), median TPS | ratio |
+|---|---|---|---|
+| `tpcb_like` c=1 | 38.1 | 38.4 | 1.01 |
+| `tpcb_like` c=32 | 141.5 | 119.0 | 0.84 |
+| `tpcb_like` c=64 | 241.6 | 214.4 | 0.89 |
+| `select_only` c=1 | 1,456 | 3,388 | 2.33 |
+| `select_only` c=32 | 16,114 | 38,623 | 2.40 |
+
+At c=32 and c=64 every option (a) run was below every base run. So a write's barrier keeps its round (option (b)):
+`hyper_durable::Replica::read` is a read a quorum's round confirms even while a lease holds
+(`Raft::read_index_by_round`), the read every write and session barrier asks, and `Replica::read_leased` is the read
+a lease may answer, asked only for a caller's `ReadIndex` the caller's thread could not answer from the published
+lease. Writes wait at their barrier as they did before leases; reads take the lease. With option (b) the four W12B-1
+batching tests pass unchanged.
+
+Not yet shown, so the branch is not merged:
+- That option (b) matches base for writes. Its paired A/B against base did not complete: at host load 17 to 22 the
+  base binary's `pgbench -i` failed in every round with `08007` (a leadership change during `ALTER TABLE
+  pgbench_accounts ADD PRIMARY KEY`), while the leases-on binary loaded every time (raw rows:
+  `~/.astack/amphora/logging/metrics/w16a3_enable_leases_c4_2026_12_11/ab-pg-optB*.out`).
+- `every_falsifier_of_the_floor_holds_under_a_nemesis` fails with option (b): "a driven operation was unanswered after
+  60000 rounds", the leader holding entry 40 of a member change that no follower received and nothing in flight;
+  3 of 3 alone, and still with the learned-timeout ask removed. It passed with option (a). Not root-caused.
+
+The ask: a leader asks its voters for its learned election timeout, at most the start pace's 200 ms
+(`Actor::repace`, `Replica::set_lease_ask`), so a voter whose leader is lost campaigns when the learned timeout says
+rather than when a 200 ms grant ends; the restart window stays the longest ask, `lease_duration_ns`.
+
+C4: a replica's PG session runs a prepared autocommit `SELECT` (no block begun, no replicated change pending) on
+`bind_execute`'s paired path when the lease the owner published serves now (`ReplicaHandle::leased_read_ready`, the
+check `read_index` answers by at once), rather than through the `ReadIndex` waiter and its state machine. DML,
+transaction control and every statement in a block take the replicated path. Evidence:
+`replicated_pg_c4_a_leased_leaders_prepared_select_reads_every_acknowledged_write` (32 prepared writes, each read on
+all three members at once with the value written; a block's write unseen by followers until `COMMIT`, then seen by
+all; the last value read after the leader is killed).
+
+Falsified by: a replicated `tpcb_like` at c=32 or c=64 below base with option (b) on a quiet host; a prepared SELECT
+on a leased leader that misses a write acknowledged before it began.
 
 Card C1 of the W16 research ("SQLite reads off the session thread") was checked against the code first:
 `Client::submit` already runs every operation that writes nothing, `Database::query` among them, on the caller's thread
