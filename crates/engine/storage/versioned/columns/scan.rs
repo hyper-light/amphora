@@ -3586,6 +3586,7 @@ impl IntIndex {
 enum AccCol {
     Count(Vec<u64>),
     Sum(Vec<SumState>),
+    Avg(Vec<(SumState, u128)>),
     SumInOrder(Vec<KbnSum>),
     AvgInOrder(Vec<KbnAvg>),
     /// `MIN`/`MAX` specialized for `i64` values (tracks earliest row `pos` for tie-breaking and
@@ -3602,6 +3603,7 @@ impl AccCol {
         match a {
             Agg::Count | Agg::CountOf(_) => AccCol::Count(Vec::new()),
             Agg::Sum(_) | Agg::SumCase(_) => AccCol::Sum(Vec::new()),
+            Agg::Avg(_) => AccCol::Avg(Vec::new()),
             Agg::SumInOrder(_) | Agg::SumCaseInOrder(_) => AccCol::SumInOrder(Vec::new()),
             Agg::AvgInOrder(_) => AccCol::AvgInOrder(Vec::new()),
             Agg::Min(_) => AccCol::IntExtreme {
@@ -3612,7 +3614,6 @@ impl AccCol {
                 want_min: false,
                 best: Vec::new(),
             },
-            Agg::Avg(_) => AccCol::Generic(Vec::new()),
         }
     }
 
@@ -3620,6 +3621,7 @@ impl AccCol {
         match self {
             AccCol::Count(v) => v.push(0),
             AccCol::Sum(v) => v.push(SumState::new()),
+            AccCol::Avg(v) => v.push((SumState::new(), 0)),
             AccCol::SumInOrder(v) => v.push(KbnSum::new()),
             AccCol::AvgInOrder(v) => v.push(KbnAvg::new()),
             AccCol::IntExtreme { best, .. } => best.push(None),
@@ -3632,6 +3634,13 @@ impl AccCol {
         let accs = match prev {
             AccCol::Count(v) => v.into_iter().map(Acc::Count).collect(),
             AccCol::Sum(v) => v.into_iter().map(Acc::Sum).collect(),
+            AccCol::Avg(v) => v
+                .into_iter()
+                .map(|(sum, magnitude)| Acc::Avg {
+                    sum: Box::new(sum),
+                    magnitude,
+                })
+                .collect(),
             AccCol::SumInOrder(v) => v.into_iter().map(Acc::SumInOrder).collect(),
             AccCol::AvgInOrder(v) => v.into_iter().map(Acc::AvgInOrder).collect(),
             AccCol::IntExtreme { want_min, best } => best
@@ -3654,6 +3663,10 @@ impl AccCol {
         match self {
             AccCol::Count(v) => v.get(slot).copied().map(Acc::Count),
             AccCol::Sum(v) => v.get(slot).cloned().map(Acc::Sum),
+            AccCol::Avg(v) => v.get(slot).cloned().map(|(sum, magnitude)| Acc::Avg {
+                sum: Box::new(sum),
+                magnitude,
+            }),
             AccCol::SumInOrder(v) => v.get(slot).copied().map(Acc::SumInOrder),
             AccCol::AvgInOrder(v) => v.get(slot).copied().map(Acc::AvgInOrder),
             AccCol::IntExtreme { want_min, best } => best.get(slot).copied().map(|b| {
@@ -3676,6 +3689,10 @@ impl AccCol {
             }
             AccCol::Sum(v) => match v.get(slot) {
                 Some(s) => s.finish_sum(),
+                None => Ok(Cell::Null),
+            },
+            AccCol::Avg(v) => match v.get(slot) {
+                Some((s, _)) => s.finish_avg(),
                 None => Ok(Cell::Null),
             },
             AccCol::SumInOrder(v) => match v.get(slot) {
@@ -3708,6 +3725,13 @@ impl AccCol {
             (AccCol::Sum(a), AccCol::Sum(b)) => {
                 if let (Some(x), Some(y)) = (a.get_mut(dst), b.get(src)) {
                     x.merge(y)?;
+                }
+                Ok(())
+            }
+            (AccCol::Avg(a), AccCol::Avg(b)) => {
+                if let (Some((x, ma)), Some((y, mb))) = (a.get_mut(dst), b.get(src)) {
+                    x.merge(y)?;
+                    *ma = ma.checked_add(*mb).ok_or_else(overflow)?;
                 }
                 Ok(())
             }
@@ -3761,7 +3785,17 @@ impl AccCol {
     }
 
     fn has_past_exact(&self) -> bool {
-        matches!(self, AccCol::Generic(v) if v.iter().any(Acc::past_exact))
+        match self {
+            AccCol::Avg(v) => v
+                .iter()
+                .any(|(_, m)| *m >= crate::vdbe::morsel::DOUBLE_EXACT),
+            AccCol::Generic(v) => v.iter().any(Acc::past_exact),
+            AccCol::Count(_)
+            | AccCol::Sum(_)
+            | AccCol::SumInOrder(_)
+            | AccCol::AvgInOrder(_)
+            | AccCol::IntExtreme { .. } => false,
+        }
     }
 
     fn has_midway_overflow(&self) -> bool {
@@ -3769,6 +3803,7 @@ impl AccCol {
             AccCol::Sum(v) => v.iter().any(SumState::may_overflow_midway),
             AccCol::Generic(v) => v.iter().any(Acc::may_overflow_midway),
             AccCol::Count(_)
+            | AccCol::Avg(_)
             | AccCol::SumInOrder(_)
             | AccCol::AvgInOrder(_)
             | AccCol::IntExtreme { .. } => false,
@@ -3779,6 +3814,11 @@ impl AccCol {
         match self {
             AccCol::Sum(v) => {
                 for sum in v {
+                    sum.clear_in_order();
+                }
+            }
+            AccCol::Avg(v) => {
+                for (sum, _) in v {
                     sum.clear_in_order();
                 }
             }
@@ -7091,6 +7131,69 @@ fn fold_acc_col_direct(col: &mut AccCol, a: Agg, g: &Granule, view: &DirectView<
             }
         }
         (AccCol::Sum(_), Data::Text { .. }) => {}
+        (AccCol::Avg(avgs), Data::Int(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match &v.valid {
+                    None => {
+                        for (&k, &x) in gs.iter().zip(xs) {
+                            if let Some(s) = slot_of(k) {
+                                if let Some((sum, magnitude)) = avgs.get_mut(s) {
+                                    *magnitude = magnitude
+                                        .checked_add(u128::from(x.unsigned_abs()))
+                                        .ok_or_else(overflow)?;
+                                    sum.fold_int(x)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(valid) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&k, &x), &ok) in gs.iter().zip(xs).zip(vs) {
+                                if ok {
+                                    if let Some(s) = slot_of(k) {
+                                        if let Some((sum, magnitude)) = avgs.get_mut(s) {
+                                            *magnitude = magnitude
+                                                .checked_add(u128::from(x.unsigned_abs()))
+                                                .ok_or_else(overflow)?;
+                                            sum.fold_int(x)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (AccCol::Avg(avgs), Data::Real(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match &v.valid {
+                    None => {
+                        for (&k, &r) in gs.iter().zip(xs) {
+                            if let Some(s) = slot_of(k) {
+                                if let Some((sum, _)) = avgs.get_mut(s) {
+                                    sum.fold_real(r)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(valid) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&k, &r), &ok) in gs.iter().zip(xs).zip(vs) {
+                                if ok {
+                                    if let Some(s) = slot_of(k) {
+                                        if let Some((sum, _)) = avgs.get_mut(s) {
+                                            sum.fold_real(r)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (AccCol::Avg(_), Data::Text { .. }) => {}
         (AccCol::IntExtreme { want_min, best }, Data::Int(xs)) => {
             if let Some(xs) = xs.get(range.clone()) {
                 let want_min = *want_min;
@@ -7434,6 +7537,73 @@ fn fold_acc_col_by_row_slots(
             }
         }
         (AccCol::Sum(_), Data::Text { .. }) => {}
+        (AccCol::Avg(avgs), Data::Int(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match &v.valid {
+                    None => {
+                        for (&s, &x) in row_slots.iter().zip(xs) {
+                            if dense_all || s != EMPTY_SLOT {
+                                if let Some((sum, magnitude)) =
+                                    usize::try_from(s).ok().and_then(|i| avgs.get_mut(i))
+                                {
+                                    *magnitude = magnitude
+                                        .checked_add(u128::from(x.unsigned_abs()))
+                                        .ok_or_else(overflow)?;
+                                    sum.fold_int(x)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(valid) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&s, &x), &ok) in row_slots.iter().zip(xs).zip(vs) {
+                                if ok && (dense_all || s != EMPTY_SLOT) {
+                                    if let Some((sum, magnitude)) =
+                                        usize::try_from(s).ok().and_then(|i| avgs.get_mut(i))
+                                    {
+                                        *magnitude = magnitude
+                                            .checked_add(u128::from(x.unsigned_abs()))
+                                            .ok_or_else(overflow)?;
+                                        sum.fold_int(x)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (AccCol::Avg(avgs), Data::Real(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match &v.valid {
+                    None => {
+                        for (&s, &r) in row_slots.iter().zip(xs) {
+                            if dense_all || s != EMPTY_SLOT {
+                                if let Some((sum, _)) =
+                                    usize::try_from(s).ok().and_then(|i| avgs.get_mut(i))
+                                {
+                                    sum.fold_real(r)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(valid) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&s, &r), &ok) in row_slots.iter().zip(xs).zip(vs) {
+                                if ok && (dense_all || s != EMPTY_SLOT) {
+                                    if let Some((sum, _)) =
+                                        usize::try_from(s).ok().and_then(|i| avgs.get_mut(i))
+                                    {
+                                        sum.fold_real(r)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (AccCol::Avg(_), Data::Text { .. }) => {}
         (AccCol::IntExtreme { want_min, best }, Data::Int(xs)) => {
             if let Some(xs) = xs.get(range.clone()) {
                 let want_min = *want_min;
@@ -7538,6 +7708,20 @@ fn fold_acc_col_cell(col: &mut AccCol, slot: usize, cell: &Cell, pos: u64) -> Re
             if let Some(sum) = v.get_mut(slot) {
                 match cell {
                     Cell::Int(x) => sum.fold_int(*x)?,
+                    Cell::Real(r) => sum.fold_real(*r)?,
+                    _ => {}
+                }
+            }
+        }
+        AccCol::Avg(v) => {
+            if let Some((sum, magnitude)) = v.get_mut(slot) {
+                match cell {
+                    Cell::Int(x) => {
+                        *magnitude = magnitude
+                            .checked_add(u128::from(x.unsigned_abs()))
+                            .ok_or_else(overflow)?;
+                        sum.fold_int(*x)?;
+                    }
                     Cell::Real(r) => sum.fold_real(*r)?,
                     _ => {}
                 }

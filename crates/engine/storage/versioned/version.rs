@@ -9069,6 +9069,16 @@ impl Drop for VTreeWritePin<'_> {
     }
 }
 
+/// Lock-free clean-tree exact row count cached alongside the [`LiveTreeEpoch`] that proved
+/// zero version heads, zero open/aborted inline writes, zero newer commits, and zero graveyard
+/// visibility gaps. Invalidated automatically whenever any inline write epoch or head generation
+/// advances, preserving exact MVCC snapshot isolation with zero write-hot-path overhead.
+struct CachedCleanCount {
+    head_state: u64,
+    shard_epochs: SmallVec<[u64; 32]>,
+    count: usize,
+}
+
 /// A B-link tree whose rows have versions backed by immutable segmented [`UndoSlabBank`] slabs
 /// and a LeanStore-style [`GraveyardIndex`].
 pub struct VTree {
@@ -9092,6 +9102,8 @@ pub struct VTree {
     /// clean trees verify zero heads existed before, during, and after the leaf probe and skip
     /// `pool.version(leaf)` completely without adding any shared write on the write hot path.
     head_state: CachePadded<AtomicU64>,
+    /// Lock-free exact row count for clean trees (revalidated against [`LiveTreeEpoch`] on read).
+    clean_count_cache: arc_swap::ArcSwapOption<CachedCleanCount>,
     /// Highest `visible` timestamp at which Steam undo compaction pruned intermediate versions on
     /// this tree (enables sound SSI `out_first` lower-bounding against parallel commits).
     last_compacted_ts: AtomicU64,
@@ -9147,6 +9159,7 @@ impl VTree {
             undo: OnceLock::new(),
             graveyard: OnceLock::new(),
             head_state: CachePadded(AtomicU64::new(0)),
+            clean_count_cache: arc_swap::ArcSwapOption::empty(),
             last_compacted_ts: AtomicU64::new(0),
             budget: OnceLock::new(),
             fresh_builder: AtomicU64::new(0),
@@ -9508,6 +9521,7 @@ impl VTree {
 
     #[inline]
     fn clear_any_heads(&self) {
+        self.clean_count_cache.store(None);
         self.head_state.fetch_and(!HEAD_ANY_BIT, Ordering::Release);
     }
 
@@ -12132,6 +12146,7 @@ impl VTree {
 
     /// `op` made directly, with no versions: recovery's corrections and replay (decision 8).
     pub fn apply_plain(&self, pool: &Pool, d: &mut Descender, op: &Op) -> Result<()> {
+        self.clean_count_cache.store(None);
         match op {
             Op::Put { key, value, .. } => {
                 Tree::check_row(key, value)?;
@@ -12897,6 +12912,37 @@ impl VTree {
     /// (`choose_degree`) on multi-leaf trees while preserving exact MVCC visibility and
     /// concurrent-split safety.
     pub(super) fn count_all(
+        vt: &Arc<VTree>,
+        db: &Arc<super::durable::Database>,
+        snap: Snapshot,
+        conn: &crate::sync::Weak<crate::Connection>,
+    ) -> Result<usize> {
+        let entry_epoch = vt.capture_live_tree_epoch(&snap);
+        if let Some(ref epoch) = entry_epoch {
+            let guard = vt.clean_count_cache.load();
+            if let Some(cached) = guard.as_deref() {
+                if cached.head_state == epoch.head_state
+                    && cached.shard_epochs.as_slice() == epoch.shard_epochs.as_slice()
+                    && vt.verify_live_tree_epoch(&snap, epoch)
+                {
+                    return Ok(cached.count);
+                }
+            }
+        }
+        let total = Self::count_all_uncached(vt, db, snap, conn)?;
+        if let Some(ref epoch) = entry_epoch {
+            if vt.verify_live_tree_epoch(&snap, epoch) {
+                vt.clean_count_cache.store(Some(Arc::new(CachedCleanCount {
+                    head_state: epoch.head_state,
+                    shard_epochs: epoch.shard_epochs.clone(),
+                    count: total,
+                })));
+            }
+        }
+        Ok(total)
+    }
+
+    fn count_all_uncached(
         vt: &Arc<VTree>,
         db: &Arc<super::durable::Database>,
         snap: Snapshot,
@@ -23501,6 +23547,259 @@ pub(crate) fn scan_versioned_rowid_range_raw(
         };
         leaf = next;
         first_leaf = false;
+    }
+    Ok(())
+}
+
+/// Compares the first `eq_values.len()` columns of a serialized SQLite index key record against
+/// `eq_values` under `key_info` (respecting `SortOrder::Desc` and `CollationSeq`).
+#[inline]
+fn compare_index_prefix(
+    key: &[u8],
+    eq_values: &[crate::types::Value],
+    key_info: &[crate::types::KeyInfo],
+) -> Option<std::cmp::Ordering> {
+    let rec = crate::types::ImmutableRecordRef::from_bin_record(key);
+    for (idx, target) in eq_values.iter().enumerate() {
+        let col_val = rec.get_value_opt(idx)?;
+        let ki = key_info.get(idx).copied().unwrap_or(crate::types::KeyInfo {
+            sort_order: amphora_engine_parser::ast::SortOrder::Asc,
+            collation: crate::translate::collate::CollationSeq::Binary,
+            nulls_order: None,
+        });
+        let mut ord =
+            crate::types::compare_immutable_single(col_val, target.as_ref(), ki.collation);
+        if ki.sort_order == amphora_engine_parser::ast::SortOrder::Desc {
+            ord = ord.reverse();
+        }
+        if ord != std::cmp::Ordering::Equal {
+            return Some(ord);
+        }
+    }
+    Some(std::cmp::Ordering::Equal)
+}
+
+/// Extracts the trailing SQLite rowid (`i64`) from a secondary-index key record.
+#[inline]
+fn index_record_trailing_rowid(key: &[u8]) -> Option<i64> {
+    let rec = crate::types::ImmutableRecordRef::from_bin_record(key);
+    let last = rec.column_count().checked_sub(1)?;
+    match rec.get_value_opt(last)? {
+        crate::types::ValueRef::Numeric(crate::numeric::Numeric::Integer(rowid)) => Some(rowid),
+        _ => None,
+    }
+}
+
+/// Scans a single clean secondary-index `VTree` for all rowids matching the equality prefix
+/// `eq_values` under `key_info`, using lock-free optimistic leaf reads. Returns `Ok(None)` if the
+/// index tree has active MVCC deltas/heads/graveyard entries or concurrent mutations so the caller
+/// falls back cleanly to exact MVCC serial execution.
+fn scan_clean_index_prefix_into(
+    vt: &VTree,
+    pool: &Pool,
+    snap: &Snapshot,
+    eq_values: &[crate::types::Value],
+    key_info: &[crate::types::KeyInfo],
+    descender: &mut Descender,
+    page_buf: &mut [u8; page::PAGE_SIZE],
+    out: &mut Vec<i64>,
+) -> Result<bool> {
+    if eq_values.is_empty()
+        || eq_values
+            .iter()
+            .any(|v| matches!(v, crate::types::Value::Null))
+    {
+        return Ok(true);
+    }
+    if vt.needs_graveyard(snap.start) || vt.has_any_heads() {
+        return Ok(false);
+    }
+    for shard in &vt.open_inline {
+        if shard.count.load(Ordering::Acquire) != 0
+            || shard.in_flight.load(Ordering::SeqCst) != 0
+            || shard.dropped_aborted.load(Ordering::Acquire)
+            || shard.max_committed_ts.load(Ordering::Acquire) > snap.start
+        {
+            return Ok(false);
+        }
+    }
+    let h0 = vt.head_state.load(Ordering::Acquire);
+    if (h0 & HEAD_ANY_BIT) != 0 {
+        return Ok(false);
+    }
+    // `leaf_for` finds the first leaf whose keys are not strictly less than `eq_values`.
+    let (mut leaf, _) = vt.tree.leaf_for(pool, descender, &mut |k: &[u8]| {
+        Ok(matches!(
+            compare_index_prefix(k, eq_values, key_info),
+            Some(std::cmp::Ordering::Less)
+        ))
+    })?;
+    let mut steps = 0u64;
+    let max_pages = pool.allocated().saturating_add(1);
+    loop {
+        steps = steps.saturating_add(1);
+        if steps > max_pages {
+            return Err(LimboError::Corrupt(
+                "versioned b-link index prefix walk exceeded allocated pages".into(),
+            ));
+        }
+        let clean_opt = pool.try_read_page_optimistic(leaf, page_buf)?.is_some()
+            && vt.head_state.load(Ordering::Acquire) == h0
+            && !vt.needs_graveyard(snap.start)
+            && page::kind(page_buf)? == page::Kind::Leaf;
+        if !clean_opt {
+            return Ok(false);
+        }
+        let count = page::count(page_buf)?;
+        let right = page::right(page_buf)?;
+        let mut past_match = false;
+        for i in 0..count {
+            let key = page::key(page_buf, i)?;
+            let Some(ord) = compare_index_prefix(key, eq_values, key_info) else {
+                return Ok(false);
+            };
+            match ord {
+                std::cmp::Ordering::Less => continue,
+                std::cmp::Ordering::Greater => {
+                    past_match = true;
+                    break;
+                }
+                std::cmp::Ordering::Equal => {
+                    let (flags, inline_writer, _) = page::leaf_cell(page_buf, i)?;
+                    if flags.removed || inline_writer.is_some() {
+                        return Ok(false);
+                    }
+                    let Some(rowid) = index_record_trailing_rowid(key) else {
+                        return Ok(false);
+                    };
+                    out.try_reserve(1).map_err(|_| LimboError::OutOfMemory)?;
+                    out.push(rowid);
+                }
+            }
+        }
+        if past_match {
+            break;
+        }
+        let Some(next) = right else {
+            break;
+        };
+        leaf = next;
+    }
+    if vt.head_state.load(Ordering::Acquire) != h0 || vt.needs_graveyard(snap.start) {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Collects sorted, deduplicated table rowids matching `eq_values` on secondary index `index_tree`
+/// at `snap`. Returns `Ok(None)` when the index is not clean so callers fall back to serial MVCC.
+pub(crate) fn scan_versioned_index_eq_rowids(
+    db: &super::durable::Database,
+    snap: &Snapshot,
+    index_tree: u64,
+    eq_values: &[crate::types::Value],
+    key_info: &[crate::types::KeyInfo],
+) -> Result<Option<Vec<i64>>> {
+    let held = db.v.tree_arc(index_tree, snap)?;
+    let vt = held.arc();
+    let mut descender = Descender::new();
+    let mut page_buf = [0u8; page::PAGE_SIZE];
+    let mut rowids = Vec::new();
+    if !scan_clean_index_prefix_into(
+        vt,
+        &db.v.pool,
+        snap,
+        eq_values,
+        key_info,
+        &mut descender,
+        &mut page_buf,
+        &mut rowids,
+    )? {
+        return Ok(None);
+    }
+    rowids.sort_unstable();
+    rowids.dedup();
+    Ok(Some(rowids))
+}
+
+/// Collects sorted, deduplicated table rowids matching any integer key in `keys` on single-column
+/// leading secondary index `index_tree` at `snap`, parallelized across `MorselWorkerPool` when
+/// beneficial. Returns `Ok(None)` when the index is not clean.
+pub(crate) fn scan_versioned_index_int_keys_rowids(
+    db: &Arc<super::durable::Database>,
+    snap: &Snapshot,
+    index_tree: u64,
+    keys: &[i64],
+    key_info: crate::types::KeyInfo,
+) -> Result<Option<Vec<i64>>> {
+    if keys.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let held = db.v.tree_arc(index_tree, snap)?;
+    let vt = held.arc();
+    if vt.needs_graveyard(snap.start) || vt.has_any_heads() {
+        return Ok(None);
+    }
+    let mut descender = Descender::new();
+    let mut page_buf = [0u8; page::PAGE_SIZE];
+    let mut rowids = Vec::new();
+    let ki = [key_info];
+    for &k in keys {
+        let eq = [crate::types::Value::from_i64(k)];
+        if !scan_clean_index_prefix_into(
+            vt,
+            &db.v.pool,
+            snap,
+            &eq,
+            &ki,
+            &mut descender,
+            &mut page_buf,
+            &mut rowids,
+        )? {
+            return Ok(None);
+        }
+    }
+    rowids.sort_unstable();
+    rowids.dedup();
+    Ok(Some(rowids))
+}
+
+/// Fetches a sorted slice of `rowids` from versioned table `tree` at `snap`, invoking `each` with
+/// each visible row's `(rowid, record_payload)` using lock-free optimistic B-link point reads and
+/// exact MVCC/overflow reassembly.
+pub(crate) fn scan_versioned_rowid_list_raw(
+    db: &super::durable::Database,
+    snap: &Snapshot,
+    tree: u64,
+    rowids: &[i64],
+    mut each: impl FnMut(i64, &[u8]) -> Result<bool>,
+) -> Result<()> {
+    if rowids.is_empty() {
+        return Ok(());
+    }
+    let held = db.v.tree_arc(tree, snap)?;
+    let vt = held.arc();
+    let mut descender = Descender::new();
+    let mut payload_buf: Vec<u8> = Vec::new();
+    for &rowid in rowids {
+        let key = super::cursor::rowid_key(rowid);
+        payload_buf.clear();
+        if !vt.get_into(
+            &db.v.pool,
+            &mut descender,
+            &db.v.clock,
+            snap,
+            &key,
+            &mut payload_buf,
+        )? {
+            continue;
+        }
+        if overflow::continues(&key, &payload_buf) {
+            db.join(&mut descender, snap, tree, &key, &mut payload_buf)?;
+        }
+        if !each(rowid, &payload_buf)? {
+            break;
+        }
     }
     Ok(())
 }

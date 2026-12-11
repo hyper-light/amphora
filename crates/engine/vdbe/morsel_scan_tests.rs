@@ -208,6 +208,7 @@ fn to_sql(
         select.push(match aggregate {
             Aggregate::CountStar => "count(*)".to_string(),
             Aggregate::Count(c) => format!("count({})", COLUMNS[*c]),
+            Aggregate::CountDistinct(c) => format!("count(DISTINCT {})", COLUMNS[*c]),
             Aggregate::Sum(c) => format!("sum({})", COLUMNS[*c]),
             Aggregate::Min(c) => format!("min({})", COLUMNS[*c]),
             Aggregate::Max(c) => format!("max({})", COLUMNS[*c]),

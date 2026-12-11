@@ -657,6 +657,10 @@ pub struct WindowMetadata<'a> {
     /// leaving row deletes exactly its own entry. `None` for any function
     /// that isn't a min/max needing this index.
     pub minmax: Vec<Option<WindowMinMax>>,
+    /// True when every window function in this window is a filterless `ROW_NUMBER()` with no
+    /// `EXCLUDE` clause, allowing direct streaming emission from the sorted source subquery
+    /// without opening or populating an ephemeral frame-buffer B-tree.
+    pub streaming_row_number: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1198,96 +1202,129 @@ impl EmitWindow {
             crate::alloc::vec![],
             None,
         ));
-        // `csr_current` is the primary cursor on the ephemeral buffer;
-        // the others are OpenDup'd duplicates that share the same B-tree
-        // with independent positions.
-        let cursor_csr_current =
-            program.alloc_cursor_id(CursorType::BTreeTable(buffer_table.clone()));
-        let cursor_csr_write =
-            program.alloc_cursor_id(CursorType::BTreeTable(buffer_table.clone()));
-        let cursor_csr_end = program.alloc_cursor_id(CursorType::BTreeTable(buffer_table.clone()));
-        // `csr_start` follows the start of the frame. Only needed when the
-        // frame start can move off the first row of the partition (ntile,
-        // percent_rank, cume_dist); AggInverse reads from this cursor as
-        // rows drop off the start of the frame.
-        let has_moving_start = !matches!(window.frame.start, FrameBound::UnboundedPreceding);
-        let cursor_csr_start = if has_moving_start {
-            Some(program.alloc_cursor_id(CursorType::BTreeTable(buffer_table.clone())))
+        let streaming_row_number = !window.functions.is_empty()
+            && window
+                .functions
+                .iter()
+                .all(|f| matches!(f.func, AccumulatorFunc::Window(WindowFunc::RowNumber)))
+            && window.frame.exclude.is_none();
+
+        let (
+            cursor_csr_current,
+            cursor_csr_write,
+            cursor_csr_end,
+            cursor_csr_start,
+            cursor_csr_app,
+            frame_counters,
+            frame_start_rowid,
+            frame_end_rowid,
+            minmax,
+        ) = if streaming_row_number {
+            (0, 0, 0, None, None, None, None, None, Vec::new())
         } else {
-            None
-        };
-        // `csr_app` either seeks positional values or scans the inclusive
-        // frame bounds for an explicit EXCLUDE clause.
-        let needs_csr_app = window.frame.exclude.is_some()
-            || window.functions.iter().any(|f| {
-                matches!(
-                    &f.func,
-                    AccumulatorFunc::Window(
-                        WindowFunc::FirstValue
-                            | WindowFunc::NthValue
-                            | WindowFunc::Lag
-                            | WindowFunc::Lead
-                    ),
-                )
+            // `csr_current` is the primary cursor on the ephemeral buffer;
+            // the others are OpenDup'd duplicates that share the same B-tree
+            // with independent positions.
+            let cursor_csr_current =
+                program.alloc_cursor_id(CursorType::BTreeTable(buffer_table.clone()));
+            let cursor_csr_write =
+                program.alloc_cursor_id(CursorType::BTreeTable(buffer_table.clone()));
+            let cursor_csr_end =
+                program.alloc_cursor_id(CursorType::BTreeTable(buffer_table.clone()));
+            // `csr_start` follows the start of the frame. Only needed when the
+            // frame start can move off the first row of the partition (ntile,
+            // percent_rank, cume_dist); AggInverse reads from this cursor as
+            // rows drop off the start of the frame.
+            let has_moving_start = !matches!(window.frame.start, FrameBound::UnboundedPreceding);
+            let cursor_csr_start = if has_moving_start {
+                Some(program.alloc_cursor_id(CursorType::BTreeTable(buffer_table.clone())))
+            } else {
+                None
+            };
+            // `csr_app` either seeks positional values or scans the inclusive
+            // frame bounds for an explicit EXCLUDE clause.
+            let needs_csr_app = window.frame.exclude.is_some()
+                || window.functions.iter().any(|f| {
+                    matches!(
+                        &f.func,
+                        AccumulatorFunc::Window(
+                            WindowFunc::FirstValue
+                                | WindowFunc::NthValue
+                                | WindowFunc::Lag
+                                | WindowFunc::Lead
+                        ),
+                    )
+                });
+            let cursor_csr_app = if needs_csr_app {
+                Some(program.alloc_cursor_id(CursorType::BTreeTable(buffer_table.clone())))
+            } else {
+                None
+            };
+            // Frame-index counters for the positional lookups; see
+            // `WindowRegisters::frame_counters`. Only first_value / nth_value
+            // consult them — lag / lead seek relative to the emitted row's own
+            // rowid, not the frame bounds. Zeroed per partition alongside the
+            // accumulator reset, so no init is needed here.
+            let frame_counters = (window.frame.exclude.is_none()
+                && window.functions.iter().any(|f| {
+                    matches!(
+                        &f.func,
+                        AccumulatorFunc::Window(WindowFunc::FirstValue | WindowFunc::NthValue),
+                    )
+                }))
+            .then(|| program.alloc_registers(2));
+            let (frame_start_rowid, frame_end_rowid) = if window.frame.exclude.is_some() {
+                let start = program.alloc_register();
+                let end = program.alloc_register();
+                program.emit_insn(Insn::Integer {
+                    value: 1,
+                    dest: start,
+                });
+                program.emit_insn(Insn::Integer {
+                    value: 0,
+                    dest: end,
+                });
+                (Some(start), Some(end))
+            } else {
+                (None, None)
+            };
+            program.emit_insn(Insn::OpenEphemeral {
+                cursor_id: cursor_csr_current,
+                is_table: true,
             });
-        let cursor_csr_app = if needs_csr_app {
-            Some(program.alloc_cursor_id(CursorType::BTreeTable(buffer_table.clone())))
-        } else {
-            None
-        };
-        // Frame-index counters for the positional lookups; see
-        // `WindowRegisters::frame_counters`. Only first_value / nth_value
-        // consult them — lag / lead seek relative to the emitted row's own
-        // rowid, not the frame bounds. Zeroed per partition alongside the
-        // accumulator reset, so no init is needed here.
-        let frame_counters = (window.frame.exclude.is_none()
-            && window.functions.iter().any(|f| {
-                matches!(
-                    &f.func,
-                    AccumulatorFunc::Window(WindowFunc::FirstValue | WindowFunc::NthValue),
-                )
-            }))
-        .then(|| program.alloc_registers(2));
-        let (frame_start_rowid, frame_end_rowid) = if window.frame.exclude.is_some() {
-            let start = program.alloc_register();
-            let end = program.alloc_register();
-            program.emit_insn(Insn::Integer {
-                value: 1,
-                dest: start,
-            });
-            program.emit_insn(Insn::Integer {
-                value: 0,
-                dest: end,
-            });
-            (Some(start), Some(end))
-        } else {
-            (None, None)
-        };
-        program.emit_insn(Insn::OpenEphemeral {
-            cursor_id: cursor_csr_current,
-            is_table: true,
-        });
-        program.emit_insn(Insn::OpenDup {
-            original_cursor_id: cursor_csr_current,
-            new_cursor_id: cursor_csr_write,
-        });
-        program.emit_insn(Insn::OpenDup {
-            original_cursor_id: cursor_csr_current,
-            new_cursor_id: cursor_csr_end,
-        });
-        if let Some(csr_start) = cursor_csr_start {
             program.emit_insn(Insn::OpenDup {
                 original_cursor_id: cursor_csr_current,
-                new_cursor_id: csr_start,
+                new_cursor_id: cursor_csr_write,
             });
-        }
-        if let Some(csr_app) = cursor_csr_app {
             program.emit_insn(Insn::OpenDup {
                 original_cursor_id: cursor_csr_current,
-                new_cursor_id: csr_app,
+                new_cursor_id: cursor_csr_end,
             });
-        }
-        let minmax = allocate_window_minmax(program, window, &plan.table_references)?;
+            if let Some(csr_start) = cursor_csr_start {
+                program.emit_insn(Insn::OpenDup {
+                    original_cursor_id: cursor_csr_current,
+                    new_cursor_id: csr_start,
+                });
+            }
+            if let Some(csr_app) = cursor_csr_app {
+                program.emit_insn(Insn::OpenDup {
+                    original_cursor_id: cursor_csr_current,
+                    new_cursor_id: csr_app,
+                });
+            }
+            let minmax = allocate_window_minmax(program, window, &plan.table_references)?;
+            (
+                cursor_csr_current,
+                cursor_csr_write,
+                cursor_csr_end,
+                cursor_csr_start,
+                cursor_csr_app,
+                frame_counters,
+                frame_start_rowid,
+                frame_end_rowid,
+                minmax,
+            )
+        };
 
         // Window function processing is similar to aggregation processing in how results are mapped
         // to registers. Each function expression is stored in `expr_to_reg_cache` along with its
@@ -1365,7 +1402,7 @@ impl EmitWindow {
                     CursorPeerValues([
                         // Start: only when the frame start can move — that
                         // is the only case with a `csr_start` to track.
-                        (is_peer_tracked && has_moving_start)
+                        (is_peer_tracked && cursor_csr_start.is_some())
                             .then(|| alloc_optional_registers(program, order_by_len))
                             .flatten(),
                         is_peer_tracked
@@ -1404,6 +1441,7 @@ impl EmitWindow {
             expressions_referencing_subquery,
             buffer_table_name: buffer_table.name.clone(),
             minmax,
+            streaming_row_number,
         });
 
         Ok(())
@@ -1462,6 +1500,94 @@ impl EmitWindow {
 
         let labels = meta.labels;
         let registers = meta.registers;
+        if meta.streaming_row_number {
+            if let Some(reg_partition_start) = registers.partition_start {
+                let partition_by_len = window
+                    .deduplicated_partition_by_len
+                    .unwrap_or(window.partition_by.len());
+                let new_partition_label = program.allocate_label();
+                let same_partition_label = program.allocate_label();
+                program.emit_insn(Insn::IsNull {
+                    reg: registers.rowid,
+                    target_pc: new_partition_label,
+                });
+                let mut compare_key_info = Vec::with_capacity(partition_by_len);
+                for i in 0..partition_by_len {
+                    let expr = window
+                        .partition_by
+                        .iter()
+                        .find(|e| matches!(e, Expr::Column { column, .. } if *column == i))
+                        .or_else(|| window.partition_by.get(i));
+                    let collation = match expr {
+                        Some(expr) => {
+                            get_collseq_from_expr(expr, &plan.table_references)?.unwrap_or_default()
+                        }
+                        None => CollationSeq::default(),
+                    };
+                    compare_key_info.push(KeyInfo {
+                        sort_order: SortOrder::Asc,
+                        collation,
+                        nulls_order: None,
+                    });
+                }
+                program.emit_insn(Insn::Compare {
+                    start_reg_a: registers.src_columns_start,
+                    start_reg_b: reg_partition_start,
+                    count: partition_by_len,
+                    key_info: compare_key_info,
+                });
+                program.emit_insn(Insn::Jump {
+                    target_pc_lt: new_partition_label,
+                    target_pc_eq: same_partition_label,
+                    target_pc_gt: new_partition_label,
+                });
+                program.preassign_label_to_next_insn(new_partition_label);
+                program.emit_insn(Insn::Copy {
+                    src_reg: registers.src_columns_start,
+                    dst_reg: reg_partition_start,
+                    extra_amount: partition_by_len.saturating_sub(1),
+                });
+                program.emit_insn(Insn::Integer {
+                    value: 0,
+                    dest: registers.rowid,
+                });
+                program.preassign_label_to_next_insn(same_partition_label);
+            } else {
+                let initialized_label = program.allocate_label();
+                program.emit_insn(Insn::NotNull {
+                    reg: registers.rowid,
+                    target_pc: initialized_label,
+                });
+                program.emit_insn(Insn::Integer {
+                    value: 0,
+                    dest: registers.rowid,
+                });
+                program.preassign_label_to_next_insn(initialized_label);
+            }
+            program.emit_insn(Insn::AddImm {
+                register: registers.rowid,
+                value: 1,
+            });
+            for i in 0..window.functions.len() {
+                program.emit_insn(Insn::Copy {
+                    src_reg: registers.rowid,
+                    dst_reg: registers.acc_result_start.saturating_add(i),
+                    extra_amount: 0,
+                });
+            }
+            for (i, (_, src_col)) in meta.expressions_referencing_subquery.iter().enumerate() {
+                program.emit_insn(Insn::Copy {
+                    src_reg: registers.src_columns_start.saturating_add(*src_col),
+                    dst_reg: registers.result_columns_start.saturating_add(i),
+                    extra_amount: 0,
+                });
+            }
+            program.emit_insn(Insn::Gosub {
+                target_pc: labels.row_output,
+                return_reg: registers.row_output_return,
+            });
+            return Ok(());
+        }
         let cursors = meta.cursors;
         let src_column_count = meta.src_column_count;
         let buffer_table_name = meta.buffer_table_name.clone();
@@ -3885,6 +4011,15 @@ pub fn emit_window_flush(
     let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
     let labels = meta.labels;
     let registers = meta.registers;
+    if meta.streaming_row_number {
+        program.preassign_label_to_next_insn(labels.flush_buffer);
+        program.emit_insn(Insn::Goto {
+            target_pc: labels.window_processing_end,
+        });
+        emit_row_output_subroutine(program, t_ctx, plan)?;
+        program.preassign_label_to_next_insn(labels.window_processing_end);
+        return Ok(());
+    }
     let cursors = meta.cursors;
 
     let label_empty = program.allocate_label();

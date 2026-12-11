@@ -1012,6 +1012,11 @@ pub struct ProgramState {
     /// Lane T18 (PL.13): with `amphora::seek_time` on at DEBUG, each cursor's seeks and their
     /// nanoseconds this run, by cursor id (`execute::seek_trace_end`); empty otherwise.
     pub(crate) seek_times: Vec<(u64, u64)>,
+    /// Batch timer for runtime `Work::Row` sampling across `PAGE_KEYS` contiguous `op_next` steps
+    /// (`(cursor_id, start_btree_next, reads_before, misses_before, started)`), avoiding timer
+    /// tick quantization on 24 MHz clocks while keeping `Work::Row` on the same VDBE scale as
+    /// `Work::Seek`.
+    pub(crate) row_batch_timer: Option<(usize, u64, u64, u64, std::time::Instant)>,
     /// Lane T19: the statement's star-filter probes and rejects when `execute::star_trace_write`
     /// last wrote them, so it writes each run's alone.
     pub(crate) star_trace_base: (u64, u64),
@@ -1057,6 +1062,9 @@ pub struct ProgramState {
     group_tables: id_map::IdMap<group_table::GroupTable>,
     /// Amphora (QT.6): the rows [Insn::MorselAggregate] answered, read out by [Insn::MorselNext].
     morsel_rows: Option<std::vec::IntoIter<Vec<Value>>>,
+    /// Amphora (QT.6): per-coroutine [Insn::MorselAggregate] rows keyed by `yield_reg` so
+    /// interleaved subquery coroutines never clobber one another's row iterators.
+    morsel_coroutine_rows: HashMap<usize, std::vec::IntoIter<Vec<Value>>>,
     /// Amphora (CS.5, lane R6): the serial loop a column copy handed its statement to, timed while
     /// the statement steps and charged to its table's row path when it ends.
     pub(crate) rows_timed: Option<crate::storage::versioned::columns_sql::RowsTiming>,
@@ -1608,6 +1616,7 @@ impl ProgramState {
             metrics: StatementMetrics::new(),
             row_counts: Vec::new(),
             seek_times: Vec::new(),
+            row_batch_timer: None,
             star_trace_base: (0, 0),
             leaf_batches: leaf_batch::LeafBatches::default(),
             skip_walks: crate::skipping::SkipWalks::default(),
@@ -1630,6 +1639,7 @@ impl ProgramState {
             handoff_asked: false,
             group_tables: id_map::IdMap::default(),
             morsel_rows: None,
+            morsel_coroutine_rows: HashMap::default(),
             rows_timed: None,
             ephemeral_temp_files: HashMap::default(),
             ephemeral_kept: HashMap::default(),
@@ -1828,6 +1838,7 @@ impl ProgramState {
         if !self.seek_times.is_empty() {
             self.seek_times.clear();
         }
+        self.row_batch_timer = None;
         if !matches!(
             self.extension_state,
             crate::native_ext::ExtensionState::None
@@ -2024,6 +2035,9 @@ impl ProgramState {
         }
         if self.morsel_rows.is_some() {
             self.morsel_rows = None;
+        }
+        if !self.morsel_coroutine_rows.is_empty() {
+            self.morsel_coroutine_rows.clear();
         }
         if self.rows_timed.is_some() {
             self.rows_timed = None;

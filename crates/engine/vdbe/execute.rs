@@ -5084,6 +5084,59 @@ pub fn op_next(
         // Added as 0 or 1 so neither counter costs a branch per row.
         state.metrics.fullscan_steps = state.metrics.fullscan_steps.wrapping_add(*fullscan as u64);
         state.metrics.index_steps = state.metrics.index_steps.wrapping_add(*is_index as u64);
+        if let Some((cid, start_next, reads_before, misses_before, started)) = state.row_batch_timer
+        {
+            if cid == *cursor_id {
+                let delta = state.metrics.btree_next.wrapping_sub(start_next);
+                if delta >= crate::translate::optimizer::learned_costs::PAGE_KEYS as u64 {
+                    state.row_batch_timer = None;
+                    let elapsed = started.elapsed().as_nanos() as f64;
+                    if elapsed > 0.0 {
+                        if let Some((cursor_pager, costs)) =
+                            cursor_pager_and_costs(program, state, *cursor_id)
+                        {
+                            if cursor_pager.page_file_reads() == reads_before
+                                && cursor_pager.page_cache_misses() == misses_before
+                            {
+                                costs.observe_sampled_row_batch(delta as f64, elapsed);
+                            }
+                        } else if pager.page_file_reads() == reads_before
+                            && pager.page_cache_misses() == misses_before
+                        {
+                            program
+                                .connection
+                                .db
+                                .learned_costs
+                                .observe_sampled_row_batch(delta as f64, elapsed);
+                        }
+                    }
+                }
+            }
+        } else if let Some((cursor_pager, costs)) =
+            cursor_pager_and_costs(program, state, *cursor_id)
+        {
+            if costs.sampled_row() {
+                state.row_batch_timer = Some((
+                    *cursor_id,
+                    state.metrics.btree_next,
+                    cursor_pager.page_file_reads(),
+                    cursor_pager.page_cache_misses(),
+                    std::time::Instant::now(),
+                ));
+            }
+        } else if matches!(
+            state.cursors.get(*cursor_id).and_then(Option::as_ref),
+            Some(Cursor::Dyn(..))
+        ) && program.connection.db.learned_costs.sampled_row()
+        {
+            state.row_batch_timer = Some((
+                *cursor_id,
+                state.metrics.btree_next,
+                pager.page_file_reads(),
+                pager.page_cache_misses(),
+                std::time::Instant::now(),
+            ));
+        }
         let next_pc = state.pc;
         state.pc = pc_if_next.as_offset_int();
         // Amphora (QT.7): a fused scan loop runs its body over the rest of the leaf's batch at
@@ -8528,6 +8581,11 @@ fn timed_seek(
     work: crate::translate::optimizer::learned_costs::Work,
     run: impl FnOnce(&mut ProgramState) -> InsnResult,
 ) -> InsnResult {
+    if let Some((cid, ..)) = state.row_batch_timer {
+        if cid == cursor_id {
+            state.row_batch_timer = None;
+        }
+    }
     let Some((reads_before, misses_before)) = cursor_pager_and_costs(program, state, cursor_id)
         .and_then(|(cursor_pager, costs)| {
             let sampled = if work == crate::translate::optimizer::learned_costs::Work::RowidSeek {
@@ -25184,6 +25242,7 @@ pub fn op_morsel_aggregate(
         });
         let handed = if data.raw_rows.is_none()
             && data.date_buckets.is_empty()
+            && data.index_seek.is_none()
             && (is_columnar || data.joins.is_empty())
         {
             crate::storage::versioned::columns_sql::aggregate(
@@ -25204,16 +25263,18 @@ pub fn op_morsel_aggregate(
             }
             Handed::CopyDirect(rows, scanned) => {
                 state.record_rows_read(scanned);
-                state.morsel_rows = Some(rows.into_iter());
+                store_morsel_rows(state, data.coroutine_slot, rows.into_iter());
                 state.pc = next_pc(state)?;
                 return Ok(InsnFunctionStepResult::Step);
             }
             Handed::Rows(timed) => versioned_timed = timed,
         }
         // Whole-table SimpleAggregate::Count (body is None) keeps fast key-only Insn::Count
-        // when the copy declines; serial mode and disabled parallel LIMIT always fall back to the
-        // serial loop before opening a snapshot.
-        if connection.parallel_mode() != ParallelMode::On
+        // when the copy declines; columnar_only skip-scans fall back to the serial index scan
+        // when the copy declines; serial mode and disabled parallel LIMIT fall back before
+        // opening a snapshot.
+        if data.columnar_only
+            || connection.parallel_mode() != ParallelMode::On
             || (is_columnar && data.body.is_none())
             || limit_declined
         {
@@ -25247,9 +25308,9 @@ pub fn op_morsel_aggregate(
         }
         versioned_reading = Some((switch, reading, snap));
     }
-    // A scan's rows under a LIMIT with no ORDER BY run on morsels only behind their switch; off,
-    // the control, the serial loop answers (lane qs6-8).
-    if limit_declined {
+    // Columnar-only queries on non-versioned storage (or declined parallel LIMIT) jump straight to
+    // the serial index loop.
+    if data.columnar_only || limit_declined {
         state.pc = data.target_pc_serial.as_offset_int();
         return Ok(InsnFunctionStepResult::Step);
     }
@@ -25318,15 +25379,93 @@ pub fn op_morsel_aggregate(
         }
     };
     let answered = (|| {
-        let mut table = open_table(
-            data.root_page,
-            data.columns,
-            data.rowid_alias,
-            data.defaults.clone(),
-        )?;
+        let mut table = if let Some(index_seek) = &data.index_seek {
+            let Some((db, snap)) = &versioned_source else {
+                return Err(MorselError::Unsupported {
+                    kind: "secondary-index morsel seek requires versioned storage",
+                });
+            };
+            let index_tree = crate::storage::versioned::switch::tree_of(index_seek.index_root_page)
+                .map_err(|e| MorselError::Storage(Box::new(e)))?;
+            let mut eq_values = Vec::new();
+            eq_values.try_reserve_exact(index_seek.eq_terms.len())?;
+            let mut has_null = false;
+            for (term, affinity) in index_seek
+                .eq_terms
+                .iter()
+                .zip(index_seek.col_affinities.iter())
+            {
+                let val = match term {
+                    crate::vdbe::insn::MorselIndexKeyTerm::Literal(v) => v.clone(),
+                    crate::vdbe::insn::MorselIndexKeyTerm::Parameter(idx) => state
+                        .parameters
+                        .get(idx.get().saturating_sub(1))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                };
+                if matches!(val, Value::Null) {
+                    has_null = true;
+                    break;
+                }
+                let matches_affinity = match (&val, affinity) {
+                    (
+                        Value::Numeric(crate::Numeric::Integer(_)),
+                        crate::vdbe::affinity::Affinity::Integer,
+                    )
+                    | (
+                        Value::Numeric(crate::Numeric::Float(_)),
+                        crate::vdbe::affinity::Affinity::Real,
+                    )
+                    | (Value::Text(_), crate::vdbe::affinity::Affinity::Text) => true,
+                    _ => false,
+                };
+                if !matches_affinity {
+                    return Err(MorselError::Unsupported {
+                        kind: "secondary-index seek parameter requires affinity coercion",
+                    });
+                }
+                eq_values.push(val);
+            }
+            let rowids: Arc<[i64]> = if has_null {
+                Arc::from(&[][..])
+            } else {
+                let Some(ids) = crate::storage::versioned::version::scan_versioned_index_eq_rowids(
+                    db,
+                    snap,
+                    index_tree,
+                    &eq_values,
+                    &index_seek.key_info,
+                )
+                .map_err(|e| MorselError::Storage(Box::new(e)))?
+                else {
+                    return Err(MorselError::Unsupported {
+                        kind: "dirty secondary index requires serial MVCC seek",
+                    });
+                };
+                Arc::from(ids)
+            };
+            TableSource::open_versioned_rowid_list(
+                db.clone(),
+                *snap,
+                data.root_page,
+                data.columns,
+                data.rowid_alias,
+                data.defaults.clone(),
+                rowids,
+            )?
+        } else {
+            open_table(
+                data.root_page,
+                data.columns,
+                data.rowid_alias,
+                data.defaults.clone(),
+            )?
+        };
         // A search by a rowid range reads the leaves that hold it (lane qs6-17).
         let (lower, upper) = data.rowid_range;
-        table.restrict(lower, upper);
+        if lower.is_some() || upper.is_some() {
+            table.restrict(lower, upper);
+        }
         let budget = MemoryBudget::new(pager.statement_memory_budget());
         if data.joins.is_empty() {
             if let Some(raw_rows) = &data.raw_rows {
@@ -25594,7 +25733,7 @@ pub fn op_morsel_aggregate(
                                         None => None,
                                     }
                                 }
-                                Aggregate::SumCase(_) => None,
+                                Aggregate::SumCase(_) | Aggregate::CountDistinct(_) => None,
                             };
                             match mapped {
                                 Some(src) => agg_sources.push(src),
@@ -25675,6 +25814,101 @@ pub fn op_morsel_aggregate(
             });
             if no_real_ok {
                 if let Some(build_index) = try_build_direct_key_index(&rows, build_key_col)? {
+                    if data.rowid_range == (None, None) && rows.len() <= table.leaves() {
+                        if let Some((db, snap)) = &versioned_source {
+                            let fk_index = program
+                                .table_references
+                                .joined_tables()
+                                .iter()
+                                .find_map(|jt| {
+                                    let crate::schema::Table::BTree(bt) = &jt.table else {
+                                        return None;
+                                    };
+                                    if bt.root_page != data.root_page {
+                                        return None;
+                                    }
+                                    let probe_col = bt.columns().get(probe_key_col)?;
+                                    if probe_col.affinity()
+                                        != crate::vdbe::affinity::Affinity::Integer
+                                    {
+                                        return None;
+                                    }
+                                    let crate::translate::plan::Operation::Search(
+                                        crate::translate::plan::Search::Seek {
+                                            index: Some(idx),
+                                            ..
+                                        },
+                                    ) = &jt.op
+                                    else {
+                                        return None;
+                                    };
+                                    if idx.ephemeral
+                                        || idx.where_clause.is_some()
+                                        || idx.index_method.is_some()
+                                        || idx.columns.iter().any(|c| c.expr.is_some())
+                                    {
+                                        return None;
+                                    }
+                                    let first = idx.columns.first()?;
+                                    if first.pos_in_table != probe_key_col {
+                                        return None;
+                                    }
+                                    let coll =
+                                        first.collation.unwrap_or_else(|| probe_col.collation());
+                                    if !matches!(
+                                        coll,
+                                        crate::translate::collate::CollationSeq::Binary
+                                            | crate::translate::collate::CollationSeq::Unset
+                                    ) {
+                                        return None;
+                                    }
+                                    Some((
+                                        idx.root_page,
+                                        crate::types::KeyInfo {
+                                            sort_order: first.order,
+                                            collation:
+                                                crate::translate::collate::CollationSeq::Binary,
+                                            nulls_order: None,
+                                        },
+                                    ))
+                                });
+                            if let Some((idx_root, ki)) = fk_index {
+                                let mut keys = Vec::new();
+                                let mut all_int_or_null = keys.try_reserve(rows.len()).is_ok();
+                                if all_int_or_null {
+                                    for row in &rows {
+                                        match row.get(build_key_col) {
+                                            Some(Value::Numeric(crate::Numeric::Integer(k))) => {
+                                                keys.push(*k);
+                                            }
+                                            Some(Value::Null) | None => {}
+                                            _ => {
+                                                all_int_or_null = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if all_int_or_null {
+                                    keys.sort_unstable();
+                                    keys.dedup();
+                                    if let Ok(index_tree) =
+                                        crate::storage::versioned::switch::tree_of(idx_root)
+                                    {
+                                        if let Ok(Some(rowids)) =
+                                            crate::storage::versioned::version::scan_versioned_index_int_keys_rowids(
+                                                db, snap, index_tree, &keys, ki,
+                                            )
+                                        {
+                                            if rowids.len() < table.leaves() {
+                                                table.with_rowid_list(Arc::from(rowids));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let gb_slots: Vec<usize> = (0..group_by_build_cols.len()).collect();
                     let direct_shape = OwnedScanAggregate {
                         filter: Vec::new(),
@@ -26064,7 +26298,7 @@ pub fn op_morsel_aggregate(
                     .rows_measured_elapsed(timed, scanned, cpu_nanos);
             }
             if direct_rows {
-                state.morsel_rows = Some(rows.into_iter());
+                store_morsel_rows(state, data.coroutine_slot, rows.into_iter());
                 state.pc = next_pc(state)?;
                 return Ok(InsnFunctionStepResult::Step);
             }
@@ -26176,9 +26410,25 @@ fn morsel_rows(
         }
         out.push(mapped);
     }
-    state.morsel_rows = Some(out.into_iter());
+    store_morsel_rows(state, data.coroutine_slot, out.into_iter());
     state.pc = next_pc(state)?;
     Ok(InsnFunctionStepResult::Step)
+}
+
+#[inline]
+fn store_morsel_rows(
+    state: &mut ProgramState,
+    coroutine_slot: Option<usize>,
+    iter: std::vec::IntoIter<Vec<Value>>,
+) {
+    match coroutine_slot {
+        Some(slot) => {
+            state.morsel_coroutine_rows.insert(slot, iter);
+        }
+        None => {
+            state.morsel_rows = Some(iter);
+        }
+    }
 }
 
 /// Amphora (QT.6): [Insn::MorselNext].
@@ -26192,13 +26442,27 @@ pub fn op_morsel_next(
         MorselNext {
             dest_start,
             count,
+            coroutine_slot,
             target_pc_done
         },
         insn
     );
-    let next = state.morsel_rows.as_mut().and_then(Iterator::next);
+    let next = match coroutine_slot {
+        Some(slot) => state
+            .morsel_coroutine_rows
+            .get_mut(slot)
+            .and_then(Iterator::next),
+        None => state.morsel_rows.as_mut().and_then(Iterator::next),
+    };
     let Some(row) = next else {
-        state.morsel_rows = None;
+        match coroutine_slot {
+            Some(slot) => {
+                state.morsel_coroutine_rows.remove(slot);
+            }
+            None => {
+                state.morsel_rows = None;
+            }
+        }
         state.pc = target_pc_done.as_offset_int();
         return Ok(InsnFunctionStepResult::Step);
     };

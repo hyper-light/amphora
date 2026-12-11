@@ -32,7 +32,9 @@ use crate::storage::versioned::columns_path::versioned_rowid_dividers;
 use crate::storage::versioned::cursor::rowid_key;
 use crate::storage::versioned::durable::Database as VDatabase;
 use crate::storage::versioned::switch::tree_of;
-use crate::storage::versioned::version::{scan_versioned_rowid_range_raw, Snapshot};
+use crate::storage::versioned::version::{
+    scan_versioned_rowid_list_raw, scan_versioned_rowid_range_raw, Snapshot,
+};
 use crate::sync::Arc;
 use crate::types::{
     AsValueRef, IOResult, ImmutableRecordRef, KeyInfo, SeekKey, SeekOp, SeekResult, Value,
@@ -480,6 +482,9 @@ pub struct TableSource {
     /// The greatest rowid before the first leaf `upper` holds; `None` when that is the table's
     /// first (lane qs6-17: [`TableSource::restrict`]).
     floor: Option<i64>,
+    /// Optional sorted rowid slice from a secondary-index seek: when set, morsel ranges slice
+    /// directly into `rowid_list` instead of scanning whole table leaves.
+    rowid_list: Option<Arc<[i64]>>,
 }
 
 /// One page entry of a level of the walk: its number, the greatest rowid under it, and whether it
@@ -508,6 +513,7 @@ impl TableSource {
                 reals: Vec::new(),
                 upper: Vec::new(),
                 floor: None,
+                rowid_list: None,
             });
         }
         // The bound is the format's: no b-tree has more pages than the database may hold.
@@ -594,6 +600,7 @@ impl TableSource {
             reals: Vec::new(),
             upper,
             floor: None,
+            rowid_list: None,
         })
     }
 
@@ -623,7 +630,42 @@ impl TableSource {
             reals: Vec::new(),
             upper,
             floor: None,
+            rowid_list: None,
         })
+    }
+
+    /// Opens a versioned MVCC table source backed directly by a sorted rowid slice from a
+    /// secondary-index equality seek (skipping full-table interior-page divider walks).
+    pub(crate) fn open_versioned_rowid_list(
+        db: Arc<VDatabase>,
+        snap: Snapshot,
+        root: i64,
+        columns: usize,
+        rowid_alias: Option<usize>,
+        defaults: Vec<Value>,
+        rowids: Arc<[i64]>,
+    ) -> Result<Self, MorselError> {
+        let tree = tree_of(root).map_err(storage)?;
+        if db.v.has_escrow() && db.v.tree_has_escrow(tree) {
+            return Err(MorselError::Unsupported {
+                kind: "a table with active transactional escrow",
+            });
+        }
+        Ok(TableSource {
+            backing: TableBacking::Versioned { db, snap, tree },
+            columns,
+            rowid_alias,
+            defaults,
+            reals: Vec::new(),
+            upper: Vec::new(),
+            floor: None,
+            rowid_list: Some(rowids),
+        })
+    }
+
+    /// Replaces leaf-range scanning with a sorted slice of matching rowids from a secondary index.
+    pub fn with_rowid_list(&mut self, rowids: Arc<[i64]>) {
+        self.rowid_list = Some(rowids);
     }
 
     fn populate_row(
@@ -701,9 +743,12 @@ impl TableSource {
         self.upper.drain(..first);
     }
 
-    /// How many leaf pages the table has: the units its morsels are cut in.
+    /// How many work units (leaf pages, or sorted rowids when `rowid_list` is set) the table has.
     pub fn leaves(&self) -> usize {
-        self.upper.len()
+        match &self.rowid_list {
+            Some(ids) => ids.len(),
+            None => self.upper.len(),
+        }
     }
 
     /// Reads the rows of leaves `leaves` in rowid order with a cursor of its own, handing each
@@ -725,6 +770,33 @@ impl TableSource {
     ) -> Result<(), MorselError> {
         if leaves.start >= leaves.end {
             return Ok(());
+        }
+        if let Some(ids) = &self.rowid_list {
+            let slice = ids.get(leaves).ok_or(MorselError::Overflow {
+                what: "a morsel's rowid slice",
+            })?;
+            return match &self.backing {
+                TableBacking::Versioned { db, snap, tree } => {
+                    let mut callback_err: Option<MorselError> = None;
+                    scan_versioned_rowid_list_raw(db, snap, *tree, slice, |rowid, payload| {
+                        match each(rowid, payload) {
+                            Ok(cont) => Ok(cont),
+                            Err(err) => {
+                                callback_err = Some(err);
+                                Ok(false)
+                            }
+                        }
+                    })
+                    .map_err(storage)?;
+                    if let Some(err) = callback_err {
+                        return Err(err);
+                    }
+                    Ok(())
+                }
+                TableBacking::Pager { .. } => Err(MorselError::Unsupported {
+                    kind: "pager rowid-list morsel scan",
+                }),
+            };
         }
         let lower = match leaves.start.checked_sub(1) {
             None => self.floor,

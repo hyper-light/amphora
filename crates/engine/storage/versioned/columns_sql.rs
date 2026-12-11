@@ -1877,9 +1877,9 @@ fn query(data: &MorselAggregateData, budget: usize) -> Result<Query> {
             Aggregate::Avg(c) => Agg::Avg(*c),
             Aggregate::SumCase(k) => Agg::SumCase(*k),
             // Only the loop body's copy takes it, which `aggregate` hands to the rows.
-            Aggregate::Total(_) => {
+            Aggregate::Total(_) | Aggregate::CountDistinct(_) => {
                 return Err(LimboError::InternalError(
-                    "the column copy has no TOTAL".into(),
+                    "the column copy has no TOTAL or COUNT(DISTINCT)".into(),
                 ))
             }
         });
