@@ -3970,14 +3970,13 @@ impl Switch {
         mode.answers_undurable() || self.has_undurable_read_floor_on(db, durable_ts)
     }
 
-    /// Whether a read at `durable_ts` would miss what this connection or the database must show:
+    /// Highest undurable commit timestamp this connection or database must observe before reading:
     /// this connection's owed commits (`<= last_dependency_ts`), a commit an answer of its already
     /// depends on (reads never go back in time), another's at `OFF`, a reparse, catalog or header
-    /// change newer than it.
+    /// change, or a freshly registered escrow column.
     #[inline(always)]
-    fn has_undurable_read_floor_on(&self, db: &VDatabase, durable_ts: Ts) -> bool {
-        let floor = self
-            .last_dependency_ts
+    fn undurable_read_floor_on(&self, db: &VDatabase) -> Ts {
+        self.last_dependency_ts
             .load(Ordering::Acquire)
             .max(self.reparse_at.load(Ordering::Acquire))
             .max(db.unflushed_external_ts())
@@ -3988,8 +3987,13 @@ impl Switch {
                     .read_hot
                     .escrow_registered_at
                     .load(Ordering::Acquire),
-            );
-        floor > durable_ts
+            )
+    }
+
+    /// Whether a read at `durable_ts` would miss what this connection or the database must show.
+    #[inline(always)]
+    fn has_undurable_read_floor_on(&self, db: &VDatabase, durable_ts: Ts) -> bool {
+        self.undurable_read_floor_on(db) > durable_ts
     }
 
     /// Whether an SSI read-only snapshot at `start` on `gen` may serve reads without a transaction
@@ -4442,11 +4446,19 @@ impl Switch {
             if !txn.follows_statements() {
                 return Ok(());
             }
-            let needs_latest = renewal == Renewal::Schema
-                || self.needs_latest_statement_snapshot_on(db, mode, durable_ts)
-                || txn.max_seen_ts() > durable_ts;
+            let floor = self.undurable_read_floor_on(db).max(txn.max_seen_ts());
+            let needs_latest =
+                renewal == Renewal::Schema || mode.answers_undurable() || floor > durable_ts;
             if needs_latest {
-                db.v.clock.renew(txn)?;
+                if renewal == Renewal::Schema
+                    || mode.answers_undurable()
+                    || txn.needs_seal_on_renew()
+                    || floor > db.v.clock.latest_sealed()
+                {
+                    db.v.clock.renew(txn)?;
+                } else {
+                    db.v.clock.renew_at_visible(txn)?;
+                }
             } else {
                 db.v.clock.renew_durable(txn)?;
             }

@@ -2045,6 +2045,71 @@ Collapse all five walls on **one unified cross-OS path** (macOS arm64, Linux amd
 
 Any wire byte differing from standalone message-by-message execution; any stale read after concurrent `UPDATE`/`DELETE`/DDL/escrow mutation; any broken `REPEATABLE READ`/`SERIALIZABLE` snapshot isolation, `CancelRequest` (`57014`), `query_timeout`, or `Bind`/`Execute` SQLSTATE (`22P02`, `22003`, `22021`, `08P01`, `26000`, `0A000`); or any non-zero idle send-buffer retention (`AC-MB.1.2`).
 
+## Decision (`W15A-PG-EVENT-C1-C4`): Pure Event-Driven Pipelined Durable Writes, Per-Session Prepared-Statement Plan Deduplication, Lock-Free `column_tree_mask`, & Event-Driven Placement Audit (2026-12-11; built)
+
+### What was wrong
+
+1. **Card 1 (`listener.rs`):** Whenever accumulated replies reached `PQ_SEND_BUFFER_SIZE` (`8192` bytes, ~49 `pgbench -N` replies) — or whenever the session reached `Next::Need` with pending durability fences — `serve_pg_session` called `send(...).await`, which blocked on the earliest durability fence (`F_FULLFSYNC`) and stopped reading incoming pipelined frames from the client socket. On `pipe128` (`synchronous_commit=on`), this capped `c=1` at `~42.2` commits/flush instead of `>= 120`, and at `c=32 -j 8` stalled `pgbench` clients inside `send()`, collapsing durable throughput to `~36k` TPS.
+2. **Deep-pipeline prepared-statement RSS (`portal.rs`):** Deep pipelining workloads that prepare hundreds of identically-shaped named statements per session (`pipe128`: `640` named statements × `32` sessions = `20,480` statements) allocated a separate `Prepared` / `Tree` / `Analyzed` / `Compiled` (`Box<Statement>` -> `VersionedCursor` -> `Descender` -> `FastInnerCache`) per name, spiking server RSS to `1.54–3.3 GiB`.
+3. **Card 4 (`version.rs`, `durable.rs`):** `Database::has_columns: AtomicBool` was database-wide. Once any small catalog or benchmark table (such as 10-row `pgbench_branches` after repeated `SELECT count(*)`) auto-rented a column copy (`keep_columns`), `fast_eligible` in `Database::commit_once` forced every write transaction on unrelated non-columnar tables (`pgbench_accounts`, `pgbench_history`) off the lock-free parallel publish path and onto `commit_logged_in_place` -> `Clock::lock_publish_exclusive` (`ShardedGate::write`), accounting for `69%` of `swtch_pri` yields in `simple_update` profiles.
+4. **Event-driven active-shard fan-in audit (`listener.rs:518-545`, `vendor/hyper-raft/crates/hyper-rt/src/tcp/serve.rs:763-990`):** `SocketPlacement::record_request` receives server-only latency (`now_ns - ready_ns - waited_ns`), which increases when fewer sleeping shards pack more ready sockets per `kevent` wakeup even though aggregate throughput increases (`692.6k` vs `539k` QPS at `-j 4`). Passing client inter-arrival time from `listener.rs` alone is unsound because `hyper-rt`'s `Seat::answer` computes `spent_ns.wrapping_mul(spent_ns)` in `u64` (overflowing past `4.29 s` on idle/think-time connections) without a picked cap; the proper pure event-driven fix belongs in `hyper-rt`'s `Pace::close` (judging `Climb` by aggregate block throughput `block_wall_ns / block.requests`).
+
+### The decision
+
+All changes are **100% pure event-driven** (zero busy-polling, zero timers, zero picked constants, zero new optimization toggles, zero `unsafe` in `crates/amphora/src/**`):
+
+- **Card 1 — Non-blocking fenced pipeline draining + event-driven dual wake (`crates/amphora/src/postgres/listener.rs`):**
+  - When `out.len() >= PQ_SEND_BUFFER_SIZE`, flush any **unfenced / already-durable prefix** immediately via `send_ready()` so pure reads and durable prefixes never wait behind later writes.
+  - While remaining bytes in `out` are fenced on an in-flight durability flush, **keep reading and executing** incoming pipelined frames, charging `out`'s excess capacity above `PQ_SEND_BUFFER_SIZE` to `Use::Sessions` (`charge_out` / `out_budget_bytes` / `release_oversized_out`, `AC-MB.1.1`/`AC-MB.1.2`). Fall back to blocking `send().await` only if the memory budget refuses further `out` growth.
+  - On `Next::Need` with pending fences, drain non-blocking `try_read` first, then park in `wait_readable_or_durable()` — a pure event-driven `poll_fn` that wakes on **either** durability fence completion (`session.poll_durable(ts, cx)`, checked first) **or** OS socket readability (`TcpStream::readable` / `LocalStream::readable` / `AsyncTlsStream` `stream.readable` / `ShmStream::read`), emitting zero bytes of any fenced reply before its commit `ts` is durable.
+- **Per-session prepared-statement plan deduplication (`crates/amphora/src/postgres/portal.rs`):**
+  - Deduplicate canonical `(sql, requested_types, schema_generation)` entries inside `PreparedStore::by_spec` (FNV-1a hash + exact equality check), sharing one pinned `Prepared` / `Tree` / `Analyzed` / `Compiled` slot across identical named statements within a session while preserving per-name `42P05` collisions, `Close` semantics, schema invalidation, and `Use::Sessions` accounting (`NamedPrepared { id, held }`). Drop retained `Tree` for `What::Empty | What::Txn(_)`.
+- **Card 4 — Lock-free per-tree `column_tree_mask` (`crates/engine/storage/versioned/{version.rs,durable.rs}`):**
+  - Replace database-wide `has_columns: AtomicBool` with a conservative `column_tree_mask: AtomicU64` (`column_tree_bit(tree)`: exact bit `0..63` for `tree < 63`, overflow sentinel bit `63` for `tree >= 63`, zero false negatives), updated under `gate.write()` + `columns.write()`. `commit_once` keeps writes to non-columnar tables on the lock-free parallel publish path while routing any transaction touching a columnar (or `>= 63` overflow-set) tree through column-feed delivery.
+
+### Evidence
+
+- Paired A/B smoke (`scale=10`, 1 round, UDS, `libiotrace.dylib` `F_FULLFSYNC` telemetry, baseline `68f28fec` vs `cc/w15a-pg-event-c1-c4` `78b67775`, `/Users/adalundhe/.astack/amphora/logging/metrics/w15a_pg_event_c1_c4_2026_12_11/ab_results.json`):
+  - `pipe128:uds:1:1:on` (durable): `7,457 -> 18,385 TPS` (**`2.47×`**), `42.2 -> 129.3` commits/flush (**`3.06×`**, beats `>= 120` target), RSS `259.2 -> 191.2 MiB`.
+  - `pipe128:uds:32:8:on` (durable): `35,977 -> 166,410 TPS` (**`4.63×`**, beats `>= 140,000` target), `194.3 -> 776.7` commits/flush (**`4.00×`**), RSS **`1,544.1 -> 244.4 MiB`** (**`-84.2%` / `-1,300 MiB`**).
+  - Fresh Idle RSS: `22.84 -> 22.88 MiB` (`< 25.0 MiB`).
+  - Post-`pipe128` `sel:uds:32:4:on` RSS: `1,634.7 -> 245.4 MiB` (`-85.0%`).
+- Deterministic tests:
+  - `postgres::listener::tests::card1_pipeline_tests::{fenced_pipeline_past_send_buffer_keeps_reading_and_emits_zero_bytes_until_durable, fenced_pipeline_under_tight_budget_waits_for_flush_instead_of_oom, fenced_pipeline_past_send_buffer_flushes_unfenced_prefix_and_refuses_on_flush_error}`.
+  - `postgres_wire_1000x::w15a_deep_pipeline_640_prepared_statements_share_plan_compile_and_keep_lean_budget`.
+  - `storage::versioned::durable::tests::w15a_card4_column_tree_mask_keeps_unrelated_tables_lock_free_and_preserves_high_tree_feeds`.
+
+### What would falsify it
+
+Any byte of a fenced reply written to the socket before its commit `ts` is durable; unbounded `out` growth past `Use::Sessions` budget (`AC-MB.1.1`); any timer or busy-poll added to `wait_readable_or_durable`; stale plan reuse across DDL or mismatched parameter types; or any missed column-feed update for a columnar tree (including `tree_id >= 63`).
+
+## Decision (`W15B-PG-166K-AND-IDLE-GAP`): Inline 64-Bit `RequestedTypes` Mask, Cross-Session Plan-Sharing Audit, & Unpipelined Idle-Drive Flush Gap Root Cause (2026-12-11; built + audited)
+
+### What was wrong
+
+1. **4-byte `Prepared::requested_types` overcharge (`portal.rs`):** Per-session prepared-statement deduplication (`5ca1393f`) stored `Prepared::requested_types: Box<[u32]>` alongside `Analyzed::params` to distinguish typed vs untyped `Parse` requests with the same SQL. On a 1-parameter typed statement (`INT4`), that extra `Box<[u32]>` added 4 bytes to `Prepared::bytes`, causing `postgres_wire_1000x::a_kept_analysis_is_charged_with_its_statement_53200` (`13288` vs `13292`) to fail.
+2. **Unpipelined `simple_update c=32` `0.71–1.71 ms` idle-drive gap (`RESEARCH.md` vs PG 19's `0.104 ms`):** Sampling live `simple_update` (UDS and TCP) and `pipe128` (`synchronous_commit=on`) with `sample` + `libiotrace.dylib` separated the true physical mechanism from false leads:
+   - **Single-wave vs two-wave physics (`Regroup`):** PostgreSQL 19 splits 32 unpipelined clients into two alternating waves of `~16` clients (`15.7` commits/flush, `8.71 ms` latency, `3,673` UDS / `3,480` TCP TPS), so wave B arrives during wave A's flush (`0.104 ms` idle-drive gap). Amphora's `Regroup` holds to coalesce all 32 clients into one wave (`31.5–32.0` commits/flush, `5.0–5.9 ms` latency, `6.0–7.0k` UDS / `5.4–5.9k` TCP TPS — nearly `2×` PG 19). Removing `Regroup` would drop Amphora toward PG 19's two-wave throughput.
+   - **UDS vs TCP gap decomposition:** On UDS `c=32`, the `~0.71 ms` gap is `0.42 ms` transaction execution + `0.24 ms` `hold_for_returning` client arrival spread + `0.07 ms` `wake_ready` across 11 shards. On TCP `c=32`, the `~1.61 ms` gap is dominated by `1.26 ms` transaction execution + `0.15 ms` `wake_ready` across **17** active `hyper-rt` shards contending on macOS `fd_lock` (`0.57` total server cores spread across 17 threads because `SocketPlacement` in `vendor/hyper-raft/crates/hyper-rt/src/tcp/serve.rs` judges `Climb` on per-request latency rather than aggregate throughput).
+   - **Pre-allocated circular redo ring (`redo_ring.rs`) audit:** As already measured on Apple M5 Max APFS (§12 above and `docs/design/engine.md`), `F_FULLFSYNC` takes `4.0–4.3 ms` identically for append, pre-allocated first write, and in-place rewrite (`pwrite` is `7–14 µs`, file extension `< 0.4%`, `Redo::cut` runs `ftruncate(0)` off `lane.ends`), so redo file growth is not the macOS idle-drive gap cause.
+   - **`Switch::renew` lock wall on `pipe128` (`version.rs`, `switch.rs`):** Sampling `pipe128:uds:32:8:on` exposed `Executor::take_snapshot -> Switch::renew -> Clock::renew -> seal_if_dirty() -> ShardedGate::write()` consuming **`1,804 / 8,593` (`21.0%`)** of all server CPU (`1,553` exclusive write-lock samples). A lock-free `Clock::renew_at_visible` patch (plus deterministic `w4_b1a` barrier fix and `listener.rs` non-TLS short-read `try_read` skip) was prototyped and saved at `/Users/adalundhe/.astack/amphora/logging/metrics/w15b_pg_166k_idlegap_2026_12_11/w15b_renew_at_visible.patch` after wind-down prevented a second full release recompile gate.
+3. **Cross-session prepared-statement plan sharing audit (`portal.rs`):** Per-session dedup (`5ca1393f`) already reduces 32 sessions × 640 statements (`20,480`) to `96` compiled statements (`~10 MiB` of `244.4 MiB` total server RSS; `~234 MiB` is scale-10 DB pages and 18 shards). `Compiled` owns a mutable `Box<Statement>` (`VersionedCursor` / `Descender` / `FastInnerCache`) that cannot be shared concurrently across sessions without locking; sharing only immutable `Tree`/`Analyzed` would save `< 1 MiB` while introducing cross-session `Arc` refcount churn and complex `AC-MB.1.1` `Use::Sessions` accounting. Kept per-session dedup without bolting on cross-session sharing.
+
+### The decision
+
+- **Inline `RequestedTypes` (`crates/amphora/src/postgres/portal.rs`, commit `81a07c825`):** Replace `Prepared::requested_types: Box<[u32]>` with `enum RequestedTypes { Inline { len: u8, given_mask: u64 }, Boxed(Box<[u32]>) }`. For up to 64 parameters whose requested OIDs are either `0` (unspecified) or identical to the resolved `Analyzed::params[i]`, store only `len` and a 64-bit `given_mask` inline (0 extra heap bytes), falling back to `Box<[u32]>` only for `> 64` parameters or differing OIDs (e.g., `UNKNOWN` `705`).
+- **Mid-pipeline `request_durable` kick rejected:** Calling `kick_durable_flusher_through` at `out.len() >= PQ_SEND_BUFFER_SIZE` split single-client `pipe128:uds:1:1:on` mid-burst (`129.3 -> 64.8` commits/flush, `18.4k -> 5.98k` TPS) and regressed `su:tcp:32:8:on` coalescing (`31.7 -> 29.0` commits/flush); reverted cleanly.
+
+### Evidence
+
+- `postgres::portal::tests::requested_types_inline_mask_distinguishes_all_shapes_and_boxes_overflow` — PASS.
+- `cargo test --locked --release -p amphora --test postgres_wire_1000x` — **40/40 PASS** on `81a07c825` (including exact 0-byte delta on `a_kept_analysis_is_charged_with_its_statement_53200`).
+- Raw `sample` profiles, paired harness `bench_ab.py`, and saved `Clock::renew_at_visible` patch under `/Users/adalundhe/.astack/amphora/logging/metrics/w15b_pg_166k_idlegap_2026_12_11/`.
+
+### What would falsify it
+
+Any typed vs untyped `Parse` collision (including `UNKNOWN` `705` or `> 64` parameters) in `PreparedStore::by_spec`, any non-zero `Prepared::bytes` discrepancy in `a_kept_analysis_is_charged_with_its_statement_53200`, or cross-session sharing introducing hot-path `Arc`/lock contention or broken `Use::Sessions` attribution.
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

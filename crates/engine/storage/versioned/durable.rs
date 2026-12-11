@@ -42,10 +42,10 @@ use super::redo::{
 };
 use super::txn_arena::{HeaderDelta, HeaderFormat, HeaderMetadata, HEADER_META_TREE};
 use super::version::{
-    contention_shard_count, thread_stripe_index, BatchInsertOutcome, Budget, Clock, DropReady,
-    ExistingEscrow, FastCommitOpts, FastRedoPayload, FreshTreeSummary, HeldTree, Locked,
-    PendingDdl, RedoBuf, Savepoint, ScratchRecycle, ShardedGate, Snapshot, StagedOverflowChunks,
-    Ts, Txn, TxnScratch, VFreshTreeSession, VTree, Versioned,
+    column_tree_bit, contention_shard_count, thread_stripe_index, BatchInsertOutcome, Budget,
+    Clock, DropReady, ExistingEscrow, FastCommitOpts, FastRedoPayload, FreshTreeSummary, HeldTree,
+    Locked, PendingDdl, RedoBuf, Savepoint, ScratchRecycle, ShardedGate, Snapshot,
+    StagedOverflowChunks, Ts, Txn, TxnScratch, VFreshTreeSession, VTree, Versioned,
 };
 use crate::error::LimboError;
 use crate::sync::atomic::{
@@ -1771,7 +1771,9 @@ impl DurableFlusher {
     /// holding for them (using exact commit counts rather than strided parallel-epoch timestamps).
     #[inline]
     fn request(&self, db: &Database, ts: Ts) {
-        self.requested.fetch_max(ts, Ordering::SeqCst);
+        if self.requested.load(Ordering::Acquire) < ts {
+            self.requested.fetch_max(ts, Ordering::SeqCst);
+        }
         let at = self.regroup_at.load(Ordering::Acquire);
         if at == 0 || self.regrouped_us.load(Ordering::Relaxed) != u64::MAX {
             return;
@@ -1998,7 +2000,10 @@ impl DurableFlusher {
                 // scheduler quantum so the publishing writer can coalesce its next commit; never
                 // yield on back-to-back flush rounds so continuous multi-thread streams keep full
                 // flush throughput and low tail latency.
-                if woke_from_sleep && !self.has_waiters() {
+                if woke_from_sleep
+                    && !self.has_waiters()
+                    && self.regroup_at.load(Ordering::Acquire) == 0
+                {
                     woke_from_sleep = false;
                     std::thread::yield_now();
                 } else {
@@ -2713,9 +2718,11 @@ pub struct Database {
     /// [`Database::drop_columns`] (G11 step 5, CS.5: a SQL table's copy is made while the
     /// database runs).
     columns: RwLock<Vec<Arc<Feed>>>,
-    /// Lock-free mirror of `!columns.is_empty()` avoiding shared `RwLock` atomic bouncing inside
-    /// `Clock::publish` when no column feeds are registered.
-    has_columns: AtomicBool,
+    /// Lock-free conservative bitmask of live column-fed trees (`column_tree_bit`: exact bit
+    /// `0..63` for trees `< 63`, bit `63` overflow sentinel for any tree `>= 63`; `0` iff `columns`
+    /// is empty). Keeps commits on non-columnar tables on the lock-free parallel path even when
+    /// another table keeps a column copy (Card 4).
+    column_tree_mask: AtomicU64,
     /// The tree that holds large values' chunks ([`overflow`], `AC-NS.2.4`): the one after the
     /// `trees` the database was made with, ordered by bytes.
     overflow: u64,
@@ -2782,6 +2789,12 @@ pub struct Database {
     /// `RetiredGenCleanup::drop` executes `remove_dir_all` (prevents Windows
     /// `ERROR_SHARING_VIOLATION` even when a recycled `VersionedCursor` keeps `Arc<Database>`).
     retired_cleanup: Mutex<Option<RetiredGenCleanup>>,
+}
+
+fn column_feeds_mask(feeds: &[Arc<Feed>]) -> u64 {
+    feeds
+        .iter()
+        .fold(0u64, |mask, feed| mask | column_tree_bit(feed.tree()))
 }
 
 impl Database {
@@ -3793,7 +3806,7 @@ impl Database {
             gate: ShardedGate::new(),
             last: Mutex::new(stamp.seq),
             columns: RwLock::new(Vec::new()),
-            has_columns: AtomicBool::new(false),
+            column_tree_mask: AtomicU64::new(0),
             overflow,
             orders: Mutex::new(orders),
             header: HeaderHistory::new(recovered_header),
@@ -4170,7 +4183,7 @@ impl Database {
             gate: ShardedGate::new(),
             last: Mutex::new(0),
             columns: RwLock::new(Vec::new()),
-            has_columns: AtomicBool::new(false),
+            column_tree_mask: AtomicU64::new(0),
             overflow: u64::try_from(trees).map_err(|_| LimboError::IntegerOverflow)?,
             orders: Mutex::new(HashMap::new()),
             header: HeaderHistory::new(initial_header),
@@ -5420,7 +5433,7 @@ impl Database {
     #[inline]
     #[must_use]
     pub fn has_column_feed(&self, tree: u64) -> bool {
-        if !self.has_columns.load(Ordering::Acquire) {
+        if (self.column_tree_mask.load(Ordering::Acquire) & column_tree_bit(tree)) == 0 {
             return false;
         }
         self.has_column_feed_locked(tree)
@@ -5763,13 +5776,17 @@ impl Database {
             let _gate_exclusive = txn_has_ddl.then(|| self.gate.write());
             let _gate_shared = (!txn_has_ddl).then(|| self.gate.read());
             // Escrow deltas settle under the publish lock ([`Versioned::escrow_add`]).
+            // Commits that touch no column-fed tree stay on the lock-free parallel path even while
+            // another table maintains a column copy (`column_tree_mask`, Card 4).
+            let col_mask = self.column_tree_mask.load(Ordering::Acquire);
+            let touches_columns = col_mask != 0 && txn.touches_column_tree_mask(col_mask);
             let fast_eligible = with.is_none()
                 && !txn.holds_escrow()
                 && !txn.has_staged_fresh_trees()
                 && !txn_has_header
                 && !txn_has_ddl
                 && oid_floor <= self.committed_pg_next_oid.load(Ordering::Acquire)
-                && !self.has_columns.load(Ordering::Acquire)
+                && !touches_columns
                 && !txn.has_buffered_writes();
             if fast_eligible {
                 let defer_visible = opts.defer_visible;
@@ -5888,6 +5905,10 @@ impl Database {
                         return Err(err);
                     }
                 }
+                let staged_fresh_rows: usize =
+                    txn.staged_fresh_trees().iter().fold(0usize, |acc, s| {
+                        acc.saturating_add(usize::try_from(s.key_count).unwrap_or(usize::MAX))
+                    });
                 let bulk_redo = if txn.has_staged_fresh_trees() {
                     match self.encode_staged_fresh_redo(txn) {
                         Ok(encoded) => Some(encoded),
@@ -5899,20 +5920,21 @@ impl Database {
                 } else {
                     None
                 };
-                let (fresh_col_ops, fresh_col_oom) =
-                    if txn.has_staged_fresh_trees() && self.has_columns.load(Ordering::Acquire) {
-                        match self.extract_staged_fresh_column_ops(txn) {
-                            Ok(ops) => (Some(ops), false),
-                            Err(LimboError::MemoryBudget(_)) => (None, true),
-                            Err(err) => {
-                                drop(bulk_redo);
-                                let _ = self.v.abort_in_place(txn, d, ScratchRecycle::Drop);
-                                return Err(err);
-                            }
+                let (fresh_col_ops, fresh_col_oom) = if txn.has_staged_fresh_trees()
+                    && self.column_tree_mask.load(Ordering::Acquire) != 0
+                {
+                    match self.extract_staged_fresh_column_ops(txn) {
+                        Ok(ops) => (Some(ops), false),
+                        Err(LimboError::MemoryBudget(_)) => (None, true),
+                        Err(err) => {
+                            drop(bulk_redo);
+                            let _ = self.v.abort_in_place(txn, d, ScratchRecycle::Drop);
+                            return Err(err);
                         }
-                    } else {
-                        (None, false)
-                    };
+                    }
+                } else {
+                    (None, false)
+                };
                 let prepare = |redo: &RedoBuf| {
                     let has_ddl_bytes =
                         !ddl_prefix_bytes.is_empty() || !ddl_suffix_bytes.is_empty();
@@ -5979,7 +6001,7 @@ impl Database {
                             self.v.clock.budget(),
                         )?
                     };
-                    let (whole, whole_oom) = if !self.has_columns.load(Ordering::Acquire) {
+                    let (whole, whole_oom) = if self.column_tree_mask.load(Ordering::Acquire) == 0 {
                         drop(fresh_col_ops);
                         (None, false)
                     } else if fresh_col_oom {
@@ -6151,7 +6173,9 @@ impl Database {
                     });
                     let ready = if let Some(ref suffix) = hdr_op_buf {
                         let op_count = total_op_count.checked_add(1).ok_or(LimboError::TooBig)?;
-                        changes = usize::try_from(op_count).unwrap_or(usize::MAX);
+                        changes = usize::try_from(op_count)
+                            .unwrap_or(usize::MAX)
+                            .saturating_add(staged_fresh_rows);
                         let synth_frame = PreparedFrame::prepare_raw_parts(
                             raw_slice,
                             suffix.as_slice(),
@@ -6166,7 +6190,9 @@ impl Database {
                             explicit_meta,
                         )?
                     } else {
-                        changes = usize::try_from(total_op_count).unwrap_or(usize::MAX);
+                        changes = usize::try_from(total_op_count)
+                            .unwrap_or(usize::MAX)
+                            .saturating_add(staged_fresh_rows);
                         let payload = compressed
                             .as_ref()
                             .map_or(raw_slice, Lz4ScratchGuard::as_slice);
@@ -6179,7 +6205,7 @@ impl Database {
                         )?
                     };
 
-                    let feeds = if self.has_columns.load(Ordering::Acquire) {
+                    let feeds = if self.column_tree_mask.load(Ordering::Acquire) != 0 {
                         Some(self.columns.read())
                     } else {
                         None
@@ -7011,7 +7037,8 @@ impl Database {
         {
             let mut feeds = self.columns.write();
             feeds.retain(|f| !f.is_abandoned());
-            self.has_columns.store(!feeds.is_empty(), Ordering::Release);
+            self.column_tree_mask
+                .store(column_feeds_mask(&feeds), Ordering::Release);
             if feeds.iter().any(|f| f.tree() == tree) {
                 return Err(LimboError::InternalError(format!(
                     "versioned storage: tree {tree} already keeps a column copy"
@@ -7029,7 +7056,8 @@ impl Database {
             )));
         }
         feeds.push(feed);
-        self.has_columns.store(true, Ordering::Release);
+        self.column_tree_mask
+            .store(column_feeds_mask(&feeds), Ordering::Release);
         Ok(())
     }
 
@@ -7039,7 +7067,8 @@ impl Database {
         let mut feeds = self.columns.write();
         let before = feeds.len();
         feeds.retain(|f| !f.is_abandoned() && f.tree() != tree);
-        self.has_columns.store(!feeds.is_empty(), Ordering::Release);
+        self.column_tree_mask
+            .store(column_feeds_mask(&feeds), Ordering::Release);
         feeds.len() != before
     }
 
@@ -7048,7 +7077,8 @@ impl Database {
         let _alone = self.gate.write();
         let mut feeds = self.columns.write();
         feeds.retain(|f| !f.is_abandoned());
-        self.has_columns.store(!feeds.is_empty(), Ordering::Release);
+        self.column_tree_mask
+            .store(column_feeds_mask(&feeds), Ordering::Release);
     }
 
     /// The newest commit published: what a column copy kept as a file must be current as of.
@@ -15110,38 +15140,40 @@ mod seal_settlement_tests {
             db.set_routing_lanes(3).unwrap();
 
             // Round 1 (direct `flush_durable_through`): populate lanes 0, 1, 2 into one parallel
-            // epoch across distinct OS threads so `allocate_parallel_ts` lane indices cover all 3
-            // residues mod 3 deterministically.
+            // epoch across 5 distinct OS threads synchronized at a barrier before committing so
+            // `begin()` cannot seal between commits and `allocate_parallel_ts` lane indices cover
+            // all 3 residues mod 3 deterministically across any power-of-2 stripe wrap.
             let mut hit_lanes = [false; 3];
             let mut max_ts = 0u64;
-            for i in 0..24u8 {
-                let db_t = Arc::clone(&db);
-                let k = format!("r1-{i:02}").into_bytes();
-                let v = format!("v1-{i:02}").into_bytes();
-                let k_t = k.clone();
-                let v_t = v.clone();
-                let (ts, lane) = std::thread::spawn(move || {
-                    let mut d = Descender::new();
-                    let mut p = db_t.begin().unwrap();
-                    db_t.put(&mut d, &mut p, 0, &k_t, &v_t).unwrap();
-                    let (ts, lane, _) = db_t
-                        .commit_opt_with_routed_returning_scratch(
-                            p,
-                            &mut d,
-                            CommitDurability::GroupFlusher,
-                            None::<fn() -> Result<()>>,
-                        )
-                        .unwrap();
-                    (ts, lane)
+            let r1_barrier = Arc::new(std::sync::Barrier::new(5));
+            let r1_handles: Vec<_> = (0..5u8)
+                .map(|i| {
+                    let db_t = Arc::clone(&db);
+                    let barrier = Arc::clone(&r1_barrier);
+                    let k = format!("r1-{i:02}").into_bytes();
+                    let v = format!("v1-{i:02}").into_bytes();
+                    std::thread::spawn(move || {
+                        let mut d = Descender::new();
+                        let mut p = db_t.begin().unwrap();
+                        barrier.wait();
+                        db_t.put(&mut d, &mut p, 0, &k, &v).unwrap();
+                        let (ts, lane, _) = db_t
+                            .commit_opt_with_routed_returning_scratch(
+                                p,
+                                &mut d,
+                                CommitDurability::GroupFlusher,
+                                None::<fn() -> Result<()>>,
+                            )
+                            .unwrap();
+                        (k, v, ts, lane)
+                    })
                 })
-                .join()
-                .unwrap();
+                .collect();
+            for h in r1_handles {
+                let (k, v, ts, lane) = h.join().unwrap();
                 hit_lanes[lane.index()] = true;
                 max_ts = max_ts.max(ts);
                 expected.insert(k, v);
-                if hit_lanes.iter().all(|&h| h) {
-                    break;
-                }
             }
             assert!(
                 hit_lanes.iter().all(|&h| h),
@@ -15189,34 +15221,35 @@ mod seal_settlement_tests {
             }
             let mut hit_r2 = [false; 3];
             let mut max_r2 = 0u64;
-            for i in 0..24u8 {
-                let db_t = Arc::clone(&db);
-                let k = format!("r2-{i:02}").into_bytes();
-                let v = format!("v2-{i:02}").into_bytes();
-                let k_t = k.clone();
-                let v_t = v.clone();
-                let (ts, lane) = std::thread::spawn(move || {
-                    let mut d = Descender::new();
-                    let mut p = db_t.begin().unwrap();
-                    db_t.put(&mut d, &mut p, 0, &k_t, &v_t).unwrap();
-                    let (ts, lane, _) = db_t
-                        .commit_opt_with_routed_returning_scratch(
-                            p,
-                            &mut d,
-                            CommitDurability::GroupFlusher,
-                            None::<fn() -> Result<()>>,
-                        )
-                        .unwrap();
-                    (ts, lane)
+            let r2_barrier = Arc::new(std::sync::Barrier::new(5));
+            let r2_handles: Vec<_> = (0..5u8)
+                .map(|i| {
+                    let db_t = Arc::clone(&db);
+                    let barrier = Arc::clone(&r2_barrier);
+                    let k = format!("r2-{i:02}").into_bytes();
+                    let v = format!("v2-{i:02}").into_bytes();
+                    std::thread::spawn(move || {
+                        let mut d = Descender::new();
+                        let mut p = db_t.begin().unwrap();
+                        barrier.wait();
+                        db_t.put(&mut d, &mut p, 0, &k, &v).unwrap();
+                        let (ts, lane, _) = db_t
+                            .commit_opt_with_routed_returning_scratch(
+                                p,
+                                &mut d,
+                                CommitDurability::GroupFlusher,
+                                None::<fn() -> Result<()>>,
+                            )
+                            .unwrap();
+                        (k, v, ts, lane)
+                    })
                 })
-                .join()
-                .unwrap();
+                .collect();
+            for h in r2_handles {
+                let (k, v, ts, lane) = h.join().unwrap();
                 hit_r2[lane.index()] = true;
                 max_r2 = max_r2.max(ts);
                 expected.insert(k, v);
-                if hit_r2.iter().all(|&h| h) {
-                    break;
-                }
             }
             assert!(hit_r2.iter().all(|&h| h));
             let before_r2: [u64; 4] = std::array::from_fn(|l| wave_disk.lane_syncs(l));
@@ -15633,5 +15666,197 @@ mod seal_settlement_tests {
             total_acked_checked.load(Ordering::Relaxed) > 0,
             "non-vacuity: acknowledged commits must be verified"
         );
+    }
+
+    /// Card 4 regression: keeping a column copy on one table (`tree < 63` or `tree >= 63`) must
+    /// keep deferred writes on unrelated tables 100% on the lock-free parallel path (zero
+    /// `publish_gate.write()` acquisitions) while still delivering every write to the columnar
+    /// table's feed cleanly — including the conservative bit-63 overflow sentinel for `tree >= 63`.
+    #[test]
+    fn w15a_card4_column_tree_mask_keeps_unrelated_tables_lock_free_and_preserves_high_tree_feeds()
+    {
+        let db = Database::open(Arc::new(Simulated::new(64, 1).unwrap()), 4_000, 4, cmp).unwrap();
+        let mut d = Descender::new();
+        // Warm up commit_sec parallel stamp via one initial commit so the clock second is primed.
+        let mut init = db.begin().unwrap();
+        db.put(&mut d, &mut init, 2, b"seed", b"v0").unwrap();
+        db.commit_opt_with_routed_in_place(
+            &mut init,
+            &mut d,
+            CommitDurability::Deferred,
+            None::<fn() -> Result<()>>,
+        )
+        .unwrap();
+
+        // Register a column feed on tree 1 (modeling pgbench_branches auto-rent).
+        let feed_low = Arc::new(Feed::new(
+            1,
+            crate::storage::versioned::memory::capped(u64::MAX),
+            Box::new(|| 0),
+        ));
+        db.keep_columns(feed_low.clone()).unwrap();
+        assert!(db.has_column_feed(1));
+        assert!(!db.has_column_feed(2));
+        assert!(!db.has_column_feed(3));
+
+        // Multi-tree deferred writes on trees 2 & 3 (modeling pgbench_accounts + pgbench_history)
+        // must stay 100% off `publish_gate.write()` during commit.
+        let mut commit_gate_writes = 0u64;
+        for i in 0u64..16 {
+            let mut txn = db.begin().unwrap();
+            let k = i.to_be_bytes();
+            db.put(&mut d, &mut txn, 2, &k, b"acct").unwrap();
+            db.put(&mut d, &mut txn, 3, &k, b"hist").unwrap();
+            let before = db.v.clock.publish_gate_writes();
+            db.commit_opt_with_routed_in_place(
+                &mut txn,
+                &mut d,
+                CommitDurability::Deferred,
+                None::<fn() -> Result<()>>,
+            )
+            .unwrap();
+            commit_gate_writes += db.v.clock.publish_gate_writes().saturating_sub(before);
+        }
+        assert_eq!(
+            commit_gate_writes, 0,
+            "deferred commits to non-columnar trees must not acquire publish_gate.write()"
+        );
+        assert_eq!(
+            feed_low.queued_bytes(),
+            0,
+            "writes to trees 2/3 must not queue bytes onto tree 1's column feed"
+        );
+
+        // Writing to columnar tree 1 must still deliver every row to `feed_low` via the column
+        // feed publish path (non-vacuity: proves `column_tree_mask` routes tree 1 off fast path).
+        let mut col_txn = db.begin().unwrap();
+        db.put(&mut d, &mut col_txn, 1, b"b1", b"branch-row")
+            .unwrap();
+        let before_col = db.v.clock.publish_gate_writes();
+        db.commit_opt_with_routed_in_place(
+            &mut col_txn,
+            &mut d,
+            CommitDurability::Deferred,
+            None::<fn() -> Result<()>>,
+        )
+        .unwrap();
+        assert!(
+            db.v.clock.publish_gate_writes() > before_col,
+            "non-vacuity: columnar tree commit routes through column-feed publish path"
+        );
+        assert_eq!(feed_low.queued_bytes(), b"b1".len() + b"branch-row".len());
+
+        // Exercise conservative overflow sentinel bit 63 for `tree_id >= 63`.
+        let mut high_tree = 0u64;
+        while high_tree < 65 {
+            high_tree = db.make_tree(&mut d, cmp()).unwrap();
+        }
+        assert!(high_tree >= 65);
+        let feed_high = Arc::new(Feed::new(
+            high_tree,
+            crate::storage::versioned::memory::capped(u64::MAX),
+            Box::new(|| 0),
+        ));
+        db.keep_columns(feed_high.clone()).unwrap();
+        assert!(db.has_column_feed(high_tree));
+        assert!(!db.has_column_feed(2));
+
+        // Writes to tree 2 (< 63) STILL take 0 `publish_gate.write()` during commit even with a >= 63 feed!
+        let mut t_low = db.begin().unwrap();
+        db.put(&mut d, &mut t_low, 2, b"low2", b"fast").unwrap();
+        let writes_before_low = db.v.clock.publish_gate_writes();
+        db.commit_opt_with_routed_in_place(
+            &mut t_low,
+            &mut d,
+            CommitDurability::Deferred,
+            None::<fn() -> Result<()>>,
+        )
+        .unwrap();
+        assert_eq!(
+            db.v.clock.publish_gate_writes(),
+            writes_before_low,
+            "tree < 63 must not alias with bit-63 overflow sentinel"
+        );
+
+        // Writes to `high_tree` (>= 63) must deliver every row to `feed_high` with zero loss.
+        let mut t_high = db.begin().unwrap();
+        db.put(&mut d, &mut t_high, high_tree, b"hi", b"payload-65")
+            .unwrap();
+        db.commit_opt_with_routed_in_place(
+            &mut t_high,
+            &mut d,
+            CommitDurability::Deferred,
+            None::<fn() -> Result<()>>,
+        )
+        .unwrap();
+        assert_eq!(feed_high.queued_bytes(), b"hi".len() + b"payload-65".len());
+
+        // Dropping both column feeds clears the mask back to 0 cleanly.
+        assert!(db.drop_columns(1));
+        assert!(db.drop_columns(high_tree));
+        assert_eq!(db.column_tree_mask.load(Ordering::Acquire), 0);
+    }
+
+    /// W15B lock-free renewal regression: `Clock::renew_at_visible` advances a transaction's
+    /// snapshot without taking `publish_gate.write()` while an active parallel epoch is dirty,
+    /// whereas a write conflict sets `Txn::needs_seal_on_renew()` so the subsequent `Clock::renew`
+    /// seals the dirty epoch, sees the conflicting commit, and clears the flag.
+    #[test]
+    fn w15b_renew_at_visible_stays_lock_free_and_conflict_forces_epoch_seal() {
+        let db = Database::open(Arc::new(Simulated::new(65, 1).unwrap()), 4_000, 4, cmp).unwrap();
+        let mut d = Descender::new();
+        // Prime the clock second and create a baseline durable row.
+        let mut init = db.begin().unwrap();
+        db.put(&mut d, &mut init, 0, b"k0", b"v0").unwrap();
+        db.commit_opt_with_routed_in_place(
+            &mut init,
+            &mut d,
+            CommitDurability::Deferred,
+            None::<fn() -> Result<()>>,
+        )
+        .unwrap();
+
+        let mut reader = db.begin().unwrap();
+        // Commit a concurrent deferred row into an unsealed parallel epoch (`epoch_dirty == true`).
+        let mut writer = db.begin().unwrap();
+        db.put(&mut d, &mut writer, 0, b"k1", b"v1").unwrap();
+        let (ts1, _) = db
+            .commit_opt_with_routed_in_place(
+                &mut writer,
+                &mut d,
+                CommitDurability::Deferred,
+                None::<fn() -> Result<()>>,
+            )
+            .unwrap();
+        assert!(ts1 > db.v.clock.latest_sealed());
+
+        // `renew_at_visible` takes 0 `publish_gate.write()` acquisitions even while dirty.
+        let writes_before = db.v.clock.publish_gate_writes();
+        db.v.clock.renew_at_visible(&mut reader).unwrap();
+        assert_eq!(
+            db.v.clock.publish_gate_writes(),
+            writes_before,
+            "renew_at_visible must stay lock-free off publish_gate.write()"
+        );
+        assert!(!reader.needs_seal_on_renew());
+
+        // Attempting to overwrite the unsealed row hits WriteWriteConflict and marks
+        // `needs_seal_on_renew()` so READ COMMITTED retry seals the dirty epoch.
+        let conflict = db.put(&mut d, &mut reader, 0, b"k1", b"v2");
+        assert!(matches!(conflict, Err(LimboError::WriteWriteConflict)));
+        assert!(
+            reader.needs_seal_on_renew(),
+            "conflict must arm force_seal_on_renew for the next renewal"
+        );
+
+        db.v.clock.renew(&mut reader).unwrap();
+        assert!(
+            db.v.clock.publish_gate_writes() > writes_before,
+            "Clock::renew after conflict must seal the dirty epoch"
+        );
+        assert!(!reader.needs_seal_on_renew());
+        assert!(reader.start >= ts1);
+        db.put(&mut d, &mut reader, 0, b"k1", b"v2").unwrap();
+        db.abort(reader, &mut d).unwrap();
     }
 }

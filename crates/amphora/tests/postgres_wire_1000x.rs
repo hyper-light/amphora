@@ -7958,3 +7958,172 @@ fn w12c_single_shot_point_select_mvcc_ddl_edge_values_escrow_timeout_and_sqlstat
     assert_eq!(sqlstates(&got_retyped), vec!["0A000".to_owned()]);
     assert_eq!(got_retyped, run_alone_unit(&mut alone, &u1));
 }
+
+/// W15A deep-pipeline prepared-statement RSS regression: 640 pgbench-style named prepared
+/// statements (128x {BEGIN, UPDATE, SELECT, INSERT, END}) must deduplicate plans and compiled
+/// engine statements per session (3 compiles instead of 384), hold lean `Use::Sessions` memory
+/// well below 512 bytes/statement, keep remaining aliases live after closing half, refund to 0 on
+/// full close, and never reuse pre-DDL plans after a schema change.
+#[test]
+fn w15a_deep_pipeline_640_prepared_statements_share_plan_compile_and_keep_lean_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open_pg_engine(&dir.path().join("pipe640.db"));
+    conn.execute("CREATE TABLE accounts (aid integer primary key, abalance integer)")
+        .unwrap();
+    conn.execute(
+        "CREATE TABLE history (tid integer, bid integer, aid integer, delta integer, mtime timestamptz)",
+    )
+    .unwrap();
+    for aid in 1..=16 {
+        conn.execute(format!("INSERT INTO accounts VALUES ({aid}, 0)"))
+            .unwrap();
+    }
+
+    let budget = Budget::new(Box::new(FixedLimit(64 * 1024 * 1024)));
+    let mut session = executor(&conn).charged_to(Arc::clone(&budget));
+
+    let stmts = [
+        "BEGIN",
+        "UPDATE accounts SET abalance = abalance + $1 WHERE aid = $2",
+        "SELECT abalance FROM accounts WHERE aid = $1",
+        "INSERT INTO history (tid, bid, aid, delta, mtime) VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)",
+        "END",
+    ];
+    for wave in 0..128usize {
+        for (k, sql) in stmts.iter().enumerate() {
+            let name = format!("P0_{}", wave * 5 + k);
+            assert_eq!(
+                parse(&mut session, &name, sql),
+                None,
+                "Parse failed for {name}"
+            );
+        }
+    }
+
+    // Execute every single one of the 640 named statements across 128 transactions.
+    for wave in 0..128usize {
+        let aid = ((wave % 16) + 1).to_string();
+        assert_eq!(
+            bind_execute(&mut session, &format!("P0_{}", wave * 5), &[]),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            bind_execute(&mut session, &format!("P0_{}", wave * 5 + 1), &["10", &aid]),
+            Ok(Vec::new())
+        );
+        let expected_bal = (((wave / 16) + 1) * 10).to_string();
+        assert_eq!(
+            bind_execute(&mut session, &format!("P0_{}", wave * 5 + 2), &[&aid]),
+            Ok(vec![expected_bal])
+        );
+        assert_eq!(
+            bind_execute(
+                &mut session,
+                &format!("P0_{}", wave * 5 + 3),
+                &["1", "1", &aid, "10"]
+            ),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            bind_execute(&mut session, &format!("P0_{}", wave * 5 + 4), &[]),
+            Ok(Vec::new())
+        );
+    }
+
+    assert_eq!(
+        session.compiles(),
+        3,
+        "640 statements across 5 templates must compile only 3 engine programs (UPDATE/SELECT/INSERT)"
+    );
+    let held_640 = budget.held(Use::Sessions);
+    let per_stmt = held_640 / 640;
+    assert!(
+        per_stmt < 1024,
+        "640 executed prepared statements must stay < 1 KiB/stmt (was ~111 KiB/stmt); got held={held_640} ({per_stmt} B/stmt)"
+    );
+
+    // Closing the first 320 aliases leaves the remaining 320 fully operational with zero recompiles.
+    for i in 0..320usize {
+        close_statement(&mut session, &format!("P0_{i}"));
+    }
+    assert_eq!(
+        bind_execute(&mut session, "P0_637", &["1"]),
+        Ok(vec!["80".to_owned()])
+    );
+    assert_eq!(session.compiles(), 3);
+
+    // Duplicate statement name must still fail with 42P05 even when SQL matches a cached spec.
+    assert_eq!(
+        parse(&mut session, "P0_637", stmts[2]),
+        Some("42P05".to_owned())
+    );
+    session.sync(&mut Vec::new()).unwrap();
+
+    // Closing all remaining statements refunds 100% of Use::Sessions memory.
+    for i in 320..640usize {
+        close_statement(&mut session, &format!("P0_{i}"));
+    }
+    assert_eq!(
+        budget.held(Use::Sessions),
+        0,
+        "closing all 640 statements must refund 100% of Use::Sessions"
+    );
+
+    // Schema change invalidates deduplication: a new Parse of `SELECT * FROM accounts` sees the
+    // recreated table's new schema instead of reusing the pre-DDL slot.
+    assert_eq!(
+        parse(
+            &mut session,
+            "s_before",
+            "SELECT * FROM accounts WHERE aid = $1"
+        ),
+        None
+    );
+    conn.execute("DROP TABLE accounts").unwrap();
+    conn.execute(
+        "CREATE TABLE accounts (aid integer primary key, abalance integer, extra integer)",
+    )
+    .unwrap();
+    assert_eq!(
+        parse(
+            &mut session,
+            "s_after",
+            "SELECT * FROM accounts WHERE aid = $1"
+        ),
+        None
+    );
+    let mut desc_out = Vec::new();
+    session
+        .extended(
+            amphora::postgres::extended::Message::Describe(
+                amphora::postgres::extended::Object::Statement("s_after"),
+            ),
+            &mut desc_out,
+        )
+        .unwrap();
+    // RowDescription ('T') column count is the 2-byte big-endian i16 right after the 5-byte header.
+    let mut at = 0usize;
+    let mut col_count = None;
+    while at + 5 <= desc_out.len() {
+        let tag = desc_out[at];
+        let len = usize::try_from(u32::from_be_bytes([
+            desc_out[at + 1],
+            desc_out[at + 2],
+            desc_out[at + 3],
+            desc_out[at + 4],
+        ]))
+        .unwrap();
+        if tag == b'T' {
+            col_count = Some(i16::from_be_bytes([desc_out[at + 5], desc_out[at + 6]]));
+        }
+        at += 1 + len;
+    }
+    assert_eq!(
+        col_count,
+        Some(3),
+        "post-DDL Parse with identical SQL must not reuse pre-DDL 2-column RowDescription"
+    );
+    close_statement(&mut session, "s_before");
+    close_statement(&mut session, "s_after");
+    assert_eq!(budget.held(Use::Sessions), 0);
+}

@@ -2956,6 +2956,10 @@ pub struct Txn {
     /// may move forward before its first read or write ([`Txn::takes_unsealed_renewal`]); any
     /// other is fixed for the transaction's life, as REPEATABLE READ and SERIALIZABLE require.
     seal_deferred: bool,
+    /// Set whenever a write/lock attempt hit a newer committed or active version (`RowTaken` or
+    /// `WriteWriteConflict`) so the next `READ COMMITTED` renewal seals any open parallel epoch
+    /// before re-evaluating the statement.
+    force_seal_on_renew: bool,
     /// The newest commit the schema its statements were checked against can hold (lane
     /// g7s2-19, `AC-NS.2.1`): its start, or earlier, the newest commit published before its
     /// connection's pager began the read whose header its schema checks read
@@ -3421,6 +3425,14 @@ type ReadKey = SmallVec<[u8; 24]>;
 #[inline]
 fn tree_bit(tree: u64) -> u64 {
     1u64 << (tree & 63)
+}
+
+/// Bitmask encoding for per-tree column-feed routing: exact bit `0..63` for trees `< 63`, and
+/// conservative overflow sentinel bit `63` for any tree `>= 63` (zero false negatives).
+#[inline]
+pub(super) fn column_tree_bit(tree: u64) -> u64 {
+    let shift = u32::try_from(tree.min(63)).unwrap_or(63);
+    1u64.wrapping_shl(shift)
 }
 
 /// Exact sorted-set intersection over `(tree, key)` runs belonging to one tree, using O(1)
@@ -4607,6 +4619,14 @@ impl Txn {
         self.arena.as_ref().is_some_and(|a| !a.writes().is_empty())
     }
 
+    /// Returns true if any tree mutated by this transaction intersects `mask` (`column_tree_bit`).
+    #[inline]
+    pub(super) fn touches_column_tree_mask(&self, mask: u64) -> bool {
+        self.changed
+            .iter()
+            .any(|(tree, _)| (mask & column_tree_bit(*tree)) != 0)
+    }
+
     /// Whether it has changed a row or buffered a mutation/header update: a read of a column
     /// copy, fed by commits alone, would miss it (G11 step 5, CS.5).
     pub fn wrote(&self) -> bool {
@@ -4971,9 +4991,17 @@ impl Txn {
         self.rules.follows = false;
     }
 
+    /// Whether a prior write/lock conflict requires sealing the active parallel epoch on the next
+    /// statement renewal.
+    #[inline]
+    pub(crate) fn needs_seal_on_renew(&self) -> bool {
+        self.force_seal_on_renew
+    }
+
     /// Why it can't change a row another's newest version is of: `holder` the open transaction's id,
     /// none for one that committed since its snapshot.
-    fn taken(&self, holder: Option<u64>) -> LimboError {
+    fn taken(&mut self, holder: Option<u64>) -> LimboError {
+        self.force_seal_on_renew = true;
         if self.rules.waits {
             LimboError::RowTaken(holder)
         } else {
@@ -7082,6 +7110,7 @@ impl Clock {
         txn.start = start;
         txn.max_seen = start;
         txn.seal_deferred = !durable_only && skip_seal;
+        txn.force_seal_on_renew = false;
         txn.mutation_seq = 0;
         txn.schema_seen = start;
         txn.snap_slot = snap_slot;
@@ -7342,6 +7371,7 @@ impl Clock {
             start,
             max_seen: start,
             seal_deferred: false,
+            force_seal_on_renew: false,
             mutation_seq: 0,
             schema_seen: start,
             snap_slot,
@@ -7407,10 +7437,20 @@ impl Clock {
     /// transaction's worker slot ensures collection sees the old one or the new, never neither.
     pub fn renew(&self, txn: &mut Txn) -> Result<()> {
         let _ = self.seal_if_dirty();
+        self.renew_at_visible(txn)?;
+        txn.seal_deferred = false;
+        txn.force_seal_on_renew = false;
+        Ok(())
+    }
+
+    /// Lock-free [`Clock::renew`] anchored at the already-sealed `visible` watermark without
+    /// acquiring `publish_gate.write()`: used when `visible` already covers every commit this
+    /// session and database floor must observe (`Switch::renew`), keeping `READ COMMITTED`
+    /// statement renewals off the exclusive publish gate (`no-shared-writes`).
+    pub fn renew_at_visible(&self, txn: &mut Txn) -> Result<()> {
         let start = self
             .snap_workers
             .renew_txn_snapshot(txn.snap_slot, &self.visible)?;
-        txn.seal_deferred = false;
         txn.reading = None;
         txn.start = start;
         txn.max_seen = txn.max_seen.max(start);
