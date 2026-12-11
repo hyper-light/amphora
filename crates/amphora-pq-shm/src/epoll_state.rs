@@ -84,11 +84,12 @@ pub const fn compute_level_mask(interest: u32, snap: RingReadiness) -> u32 {
     out
 }
 
-/// Bounded per-`epfd` SHM interest-list state machine.
+/// Bounded per-`epfd` SHM interest-list state machine with round-robin fairness (`epoll_wait(2)`).
 #[derive(Clone, Debug)]
 pub struct EpollInterestSet {
     max_entries: usize,
     entries: BTreeMap<i32, EpollEntry>,
+    rr_cursor: Option<i32>,
 }
 
 impl EpollInterestSet {
@@ -98,6 +99,7 @@ impl EpollInterestSet {
         Self {
             max_entries,
             entries: BTreeMap::new(),
+            rr_cursor: None,
         }
     }
 
@@ -171,30 +173,34 @@ impl EpollInterestSet {
         self.entries.remove(&fd).is_some()
     }
 
-    /// Evaluates every registered SHM entry against `probe(fd, conn_id)`, pruning stale entries
-    /// whose `probe` returns `None`, and emitting up to `max_events` ready events.
+    /// Evaluates registered SHM entries against `probe(fd, conn_id)` in round-robin order starting
+    /// at `rr_cursor`, pruning stale entries whose `probe` returns `None`, and emitting up to
+    /// `max_events` ready events without starving higher-numbered descriptors.
     pub fn collect_ready(
         &mut self,
         max_events: usize,
         mut probe: impl FnMut(i32, u64) -> Option<RingReadiness>,
         out: &mut Vec<FiredEvent>,
     ) {
-        if max_events == 0 {
+        if max_events == 0 || self.entries.is_empty() {
             return;
         }
         let mut stale = Vec::new();
-        for entry in self.entries.values_mut() {
+        let mut last_emitted_fd: Option<i32> = None;
+        let start = self.rr_cursor.unwrap_or(i32::MIN);
+
+        let mut visit = |entry: &mut EpollEntry| {
             let Some(snap) = probe(entry.fd, entry.conn_id) else {
                 stale.push(entry.fd);
-                continue;
+                return;
             };
             let level = compute_level_mask(entry.events, snap);
             if level == 0 {
                 entry.last_reported = 0;
-                continue;
+                return;
             }
             if entry.disarmed {
-                continue;
+                return;
             }
             let emit_mask = if (entry.events & EPOLLET) != 0 {
                 let newly_set = level & !entry.last_reported;
@@ -220,10 +226,23 @@ impl EpollInterestSet {
                 if (entry.events & EPOLLONESHOT) != 0 {
                     entry.disarmed = true;
                 }
+                last_emitted_fd = Some(entry.fd);
+            }
+        };
+
+        for entry in self.entries.range_mut(start..).map(|(_, e)| e) {
+            visit(entry);
+        }
+        if start > i32::MIN {
+            for entry in self.entries.range_mut(..start).map(|(_, e)| e) {
+                visit(entry);
             }
         }
         for fd in stale {
             self.entries.remove(&fd);
+        }
+        if let Some(fd) = last_emitted_fd {
+            self.rr_cursor = fd.checked_add(1);
         }
     }
 
@@ -243,6 +262,10 @@ impl EpollInterestSet {
     }
 }
 
+/// Reserved negative sentinel packed into [`doorbell_tag`] for an `epfd`'s internal cross-thread
+/// wakeup `eventfd`. Cannot collide with real non-negative file descriptors.
+pub const WAKE_FD_SENTINEL: i32 = -1;
+
 /// Packs a per-process 32-bit nonce and `fd` into an `epoll_event.u64` tag so kernel doorbell
 /// notifications for SHM descriptors are distinguished unambiguously from user-registered non-SHM
 /// descriptors.
@@ -251,6 +274,12 @@ pub const fn doorbell_tag(nonce: u32, fd: i32) -> u64 {
     let [n0, n1, n2, n3] = nonce.to_le_bytes();
     let [f0, f1, f2, f3] = fd.to_le_bytes();
     u64::from_le_bytes([f0, f1, f2, f3, n0, n1, n2, n3])
+}
+
+/// Tag identifying an `epfd`'s internal cross-thread wakeup `eventfd`.
+#[must_use]
+pub const fn wake_tag(nonce: u32) -> u64 {
+    doorbell_tag(nonce, WAKE_FD_SENTINEL)
 }
 
 /// Extracts `Some(fd)` if `tag` carries our process `nonce`.

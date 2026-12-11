@@ -1,12 +1,19 @@
 #ifdef __APPLE__
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libproc.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/event.h>
 #include <sys/ioctl.h>
+#include <sys/proc_info.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -54,6 +61,23 @@ extern int amphora_interpose_pselect(
     fd_set *exceptfds,
     const struct timespec *timeout,
     const sigset_t *sigmask
+);
+extern int amphora_interpose_kevent(
+    int kq,
+    const struct kevent *changelist,
+    int nchanges,
+    struct kevent *eventlist,
+    int nevents,
+    const struct timespec *timeout
+);
+extern int amphora_interpose_kevent64(
+    int kq,
+    const struct kevent64_s *changelist,
+    int nchanges,
+    struct kevent64_s *eventlist,
+    int nevents,
+    unsigned int flags,
+    const struct timespec *timeout
 );
 extern int amphora_interpose_fcntl_getfl(int fd);
 extern int amphora_interpose_fcntl_setfl(int fd, int flags);
@@ -150,6 +174,108 @@ int amphora_real_pselect(
     const sigset_t *sigmask
 ) {
     return pselect(nfds, readfds, writefds, exceptfds, timeout, sigmask);
+}
+int amphora_real_kevent(
+    int kq,
+    const struct kevent *changelist,
+    int nchanges,
+    struct kevent *eventlist,
+    int nevents,
+    const struct timespec *timeout
+) {
+    return kevent(kq, changelist, nchanges, eventlist, nevents, timeout);
+}
+int amphora_real_kevent64(
+    int kq,
+    const struct kevent64_s *changelist,
+    int nchanges,
+    struct kevent64_s *eventlist,
+    int nevents,
+    unsigned int flags,
+    const struct timespec *timeout
+) {
+    return kevent64(kq, changelist, nchanges, eventlist, nevents, flags, timeout);
+}
+
+/* Verifies via XNU libproc whether `pid` (same UID) owns a TCP LISTEN socket on loopback or
+ * wildcard for `port`. Used by ambient loopback auto-discovery so a stale or unrelated
+ * `/tmp/.s.PGSQL.<port>.shm` socket owned by another server never hijacks `127.0.0.1:<port>`.
+ */
+int amphora_macos_pid_listens_tcp_port(pid_t pid, uint16_t port) {
+    if (pid <= 0 || port == 0) {
+        return 0;
+    }
+    int needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+    if (needed <= 0) {
+        return 0;
+    }
+    /* Bound allocation to 65,536 descriptors (kernel per-process open-file ceiling). */
+    size_t max_bytes = (size_t)65536 * sizeof(struct proc_fdinfo);
+    size_t buf_bytes = (size_t)needed + 16 * sizeof(struct proc_fdinfo);
+    if (buf_bytes > max_bytes) {
+        buf_bytes = max_bytes;
+    }
+    struct proc_fdinfo *fds = (struct proc_fdinfo *)malloc(buf_bytes);
+    if (fds == NULL) {
+        return 0;
+    }
+    int actual = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, (int)buf_bytes);
+    if (actual <= 0) {
+        free(fds);
+        return 0;
+    }
+    size_t count = (size_t)actual / sizeof(struct proc_fdinfo);
+    int matched = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (fds[i].proc_fdtype != PROX_FDTYPE_SOCKET) {
+            continue;
+        }
+        struct socket_fdinfo si;
+        memset(&si, 0, sizeof(si));
+        int got = proc_pidfdinfo(
+            pid,
+            fds[i].proc_fd,
+            PROC_PIDFDSOCKETINFO,
+            &si,
+            (int)sizeof(si)
+        );
+        if (got < (int)sizeof(si)) {
+            continue;
+        }
+        if (si.psi.soi_kind != SOCKINFO_TCP) {
+            continue;
+        }
+        if (si.psi.soi_proto.pri_tcp.tcpsi_state != TSI_S_LISTEN) {
+            continue;
+        }
+        uint16_t lport = ntohs((uint16_t)si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport);
+        if (lport != port) {
+            continue;
+        }
+        if (si.psi.soi_family == AF_INET) {
+            uint32_t addr = si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_laddr.ina_46.i46a_addr4.s_addr;
+            if (addr == htonl(INADDR_ANY) || addr == htonl(INADDR_LOOPBACK)) {
+                matched = 1;
+                break;
+            }
+        } else if (si.psi.soi_family == AF_INET6) {
+            const struct in6_addr *a6 = &si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_laddr.ina_6;
+            if (IN6_IS_ADDR_UNSPECIFIED(a6) || IN6_IS_ADDR_LOOPBACK(a6)) {
+                matched = 1;
+                break;
+            }
+            if (IN6_IS_ADDR_V4MAPPED(a6)) {
+                uint32_t v4 = 0;
+                memcpy(&v4, &a6->s6_addr[12], sizeof(v4));
+                if (v4 == htonl(INADDR_ANY) || v4 == htonl(INADDR_LOOPBACK)) {
+                    matched = 1;
+                    break;
+                }
+            }
+        }
+    }
+    free(fds);
+    return matched;
 }
 int amphora_real_fcntl_0(int fd, int cmd) {
     return fcntl(fd, cmd);
@@ -341,6 +467,8 @@ __attribute__((used)) static const amphora_interpose_entry_t amphora_interpose_t
         { (const void *)amphora_interpose_poll,        (const void *)poll        },
         { (const void *)amphora_interpose_select,      (const void *)select      },
         { (const void *)amphora_interpose_pselect,     (const void *)pselect     },
+        { (const void *)amphora_interpose_kevent,      (const void *)kevent      },
+        { (const void *)amphora_interpose_kevent64,    (const void *)kevent64    },
         { (const void *)amphora_shim_fcntl,            (const void *)fcntl       },
         { (const void *)amphora_shim_ioctl,            (const void *)ioctl       },
         { (const void *)amphora_interpose_getsockopt,  (const void *)getsockopt  },

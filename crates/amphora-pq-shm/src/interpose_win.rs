@@ -55,10 +55,11 @@ use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, INFINITE, WaitForSingleObject};
 use windows_sys::core::{BOOL, PCSTR, PCWSTR, PSTR};
 
-use crate::adaptive::{Spending, Wait};
+use crate::adaptive::{Costs, Spending, Wait};
 use crate::clock::{host_clock_ns, thread_cpu_now};
 use crate::discovery::{
-    ConnectTarget, ShmEnvConfig, parse_ipv4_loopback, parse_ipv6_loopback, resolve_candidates,
+    CandidateTrust, ConnectTarget, ShmEnvConfig, parse_ipv4_loopback, parse_ipv6_loopback,
+    resolve_typed_candidates,
 };
 use crate::layout::{RingSide, ShmError};
 use crate::os_win;
@@ -66,7 +67,7 @@ use crate::pe_iat::{
     HookTarget, ImportDllKind, parse_pe64_image_size, resolve_pe64_export_ordinal,
     scan_pe64_imports,
 };
-use crate::stream::{ParkGuard, ShmCore, ShmIoState, verify_shm_header};
+use crate::stream::{ParkGuard, ShmCore, ShmRxState, ShmTxState, verify_shm_header};
 
 /// Number of cache-line-aligned shards in the Windows `SOCKET` directory (`64` power-of-two).
 const SOCKET_SHARDS: usize = 64;
@@ -192,7 +193,9 @@ struct ShmWinConn {
     orig_peer: Option<SavedWinSockAddr>,
     bound_event: AtomicUsize,
     core: ShmCore,
-    io: Mutex<ShmIoState>,
+    tx: Mutex<ShmTxState>,
+    rx: Mutex<ShmRxState>,
+    costs: Mutex<Costs>,
 }
 
 impl ShmWinConn {
@@ -201,12 +204,28 @@ impl ShmWinConn {
             orig_peer,
             bound_event: AtomicUsize::new(0),
             core,
-            io: Mutex::new(ShmIoState::new()),
+            tx: Mutex::new(ShmTxState::new()),
+            rx: Mutex::new(ShmRxState::new()),
+            costs: Mutex::new(Costs::new()),
         }
     }
 
-    fn lock_io(&self) -> std::sync::MutexGuard<'_, ShmIoState> {
-        match self.io.lock() {
+    fn lock_tx(&self) -> std::sync::MutexGuard<'_, ShmTxState> {
+        match self.tx.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    fn lock_rx(&self) -> std::sync::MutexGuard<'_, ShmRxState> {
+        match self.rx.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    fn lock_costs(&self) -> std::sync::MutexGuard<'_, Costs> {
+        match self.costs.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         }
@@ -540,19 +559,24 @@ fn try_connect_upgrade(sock: SOCKET, name: *const SOCKADDR, namelen: i32) -> boo
     if is_loopback && !is_stream_socket(sock) {
         return false;
     }
-    let candidates = resolve_candidates(&target, &ShmEnvConfig::from_env());
+    let candidates = resolve_typed_candidates(&target, &ShmEnvConfig::from_env());
     if candidates.is_empty() {
         return false;
     }
     // SAFETY: caller upholds `connect` `name`/`namelen` readability.
     let saved_peer = unsafe { SavedWinSockAddr::from_raw(name, namelen) };
-    for shm_path in candidates {
-        match try_upgrade_socket(sock, &shm_path, saved_peer) {
+    for cand in candidates {
+        // Without a Win32 TCP-owner PID verification pass, refuse unverified ambient temp-dir
+        // sockets on loopback TCP (fail closed to real TCP; require explicit `--shm` / `--shm-dir`).
+        if is_loopback && cand.trust == CandidateTrust::AmbientDefaultDir {
+            continue;
+        }
+        match try_upgrade_socket(sock, &cand.path, saved_peer) {
             Ok(()) => {
                 if debug_log_enabled() {
                     debug_log(&format!(
                         "[amphora-pq-shm] upgraded sock={sock} ({target:?}) -> {}\n",
-                        shm_path.display()
+                        cand.path.display()
                     ));
                 }
                 return true;
@@ -561,7 +585,7 @@ fn try_connect_upgrade(sock: SOCKET, name: *const SOCKADDR, namelen: i32) -> boo
                 if debug_log_enabled() {
                     debug_log(&format!(
                         "[amphora-pq-shm] fallback sock={sock} ({target:?} -> {}): {err}\n",
-                        shm_path.display()
+                        cand.path.display()
                     ));
                 }
             }
@@ -575,15 +599,16 @@ fn shm_recv_slice(conn: &ShmWinConn, dst: &mut [u8], peek: bool) -> Result<usize
         return Ok(0);
     }
     let nonblock = conn.core.nonblocking.load(Ordering::Acquire);
-    let mut io = conn.lock_io();
+    let mut rx = conn.lock_rx();
+    let mut costs = &conn.costs;
     if nonblock {
-        match io.try_recv_stream(&conn.core, dst, peek) {
+        match rx.try_recv_stream(&conn.core, dst, peek, &mut costs) {
             Ok(Some(n)) => Ok(n),
             Ok(None) => Err(ShmError::WouldBlock),
             Err(e) => Err(e),
         }
     } else {
-        io.recv_blocking(&conn.core, dst, peek, None)
+        rx.recv_blocking(&conn.core, dst, peek, None, &mut costs)
     }
 }
 
@@ -592,11 +617,12 @@ fn shm_send_slice(conn: &ShmWinConn, src: &[u8]) -> Result<usize, ShmError> {
         return Ok(0);
     }
     let nonblock = conn.core.nonblocking.load(Ordering::Acquire);
-    let mut io = conn.lock_io();
+    let mut tx = conn.lock_tx();
+    let mut costs = &conn.costs;
     if nonblock {
-        io.try_send_stream(&conn.core, src)
+        tx.try_send_stream(&conn.core, src, &mut costs)
     } else {
-        io.send_blocking(&conn.core, src, None)
+        tx.send_blocking(&conn.core, src, None, &mut costs)
     }
 }
 
@@ -795,9 +821,9 @@ fn poll_all_shm_win(
                         if out_revents.get(w.idx).copied().unwrap_or(0) != 0
                             && !w.conn.core.cached_at_max_credit.load(Ordering::Relaxed)
                         {
-                            let mut io = w.conn.lock_io();
-                            io.costs.answered(look_window, looked);
-                            w.conn.core.sync_cost_cache(&mut io.costs);
+                            let mut costs = w.conn.lock_costs();
+                            costs.answered(look_window, looked);
+                            w.conn.core.sync_cost_cache(&mut costs);
                         }
                     }
                     return found;
@@ -812,8 +838,9 @@ fn poll_all_shm_win(
             let lasted = now.saturating_sub(began_ns);
             for w in watches.iter() {
                 if w.conn.core.should_look().is_some() {
-                    let mut io = w.conn.lock_io();
-                    io.costs.looking.ran_out(lasted);
+                    let mut costs = w.conn.lock_costs();
+                    costs.looking.ran_out(lasted);
+                    w.conn.core.sync_cost_cache(&mut costs);
                 }
             }
             if deadline.is_some_and(|end| Instant::now() >= end) {
@@ -910,7 +937,7 @@ fn poll_all_shm_win(
         let nfds_u32 = u32::try_from(pfds.len()).unwrap_or(0);
         let measure_sleep = watches
             .first()
-            .is_some_and(|w| w.conn.lock_io().costs.sleep.due());
+            .is_some_and(|w| w.conn.core.cached_sleep_due.load(Ordering::Relaxed));
         let cpu_before = if measure_sleep {
             thread_cpu_now()
         } else {
@@ -945,18 +972,18 @@ fn poll_all_shm_win(
                 }
             }
             if let Some(cost) = measured_sleep {
-                let mut io = w.conn.lock_io();
-                if rev != 0 || io.costs.sleep.mean_ns().is_none() {
-                    io.costs.sleep.record(cost);
+                let mut costs = w.conn.lock_costs();
+                if rev != 0 || costs.sleep.mean_ns().is_none() {
+                    costs.sleep.record(cost);
                 }
                 if rev != 0 {
-                    io.costs.woke(wait_meta, w.conn.core.peer_rang());
+                    costs.woke(wait_meta, w.conn.core.peer_rang());
                 }
-                w.conn.core.sync_cost_cache(&mut io.costs);
+                w.conn.core.sync_cost_cache(&mut costs);
             } else if rev != 0 {
-                let mut io = w.conn.lock_io();
-                io.costs.woke(wait_meta, w.conn.core.peer_rang());
-                w.conn.core.sync_cost_cache(&mut io.costs);
+                let mut costs = w.conn.lock_costs();
+                costs.woke(wait_meta, w.conn.core.peer_rang());
+                w.conn.core.sync_cost_cache(&mut costs);
             }
         }
 
@@ -1344,7 +1371,8 @@ unsafe extern "system" fn hook_wsa_recv(
         };
         let nonblock = conn.core.nonblocking.load(Ordering::Acquire);
         let mut total = 0usize;
-        let mut io = conn.lock_io();
+        let mut rx = conn.lock_rx();
+        let mut costs = &conn.costs;
         for wb in bufs {
             let blen = usize::try_from(wb.len).unwrap_or(0);
             if blen == 0 {
@@ -1354,20 +1382,20 @@ unsafe extern "system" fn hook_wsa_recv(
                 if total > 0 {
                     break;
                 }
-                drop(io);
+                drop(rx);
                 set_wsa_err(WSAEFAULT);
                 return SOCKET_ERROR;
             }
             // SAFETY: `wb.buf` is writable for `blen` bytes.
             let dst = unsafe { std::slice::from_raw_parts_mut(wb.buf, blen) };
             let res = if total > 0 || nonblock {
-                match io.try_recv_stream(&conn.core, dst, peek) {
+                match rx.try_recv_stream(&conn.core, dst, peek, &mut costs) {
                     Ok(Some(n)) => Ok(n),
                     Ok(None) => Err(ShmError::WouldBlock),
                     Err(e) => Err(e),
                 }
             } else {
-                io.recv_blocking(&conn.core, dst, peek, None)
+                rx.recv_blocking(&conn.core, dst, peek, None, &mut costs)
             };
             match res {
                 Ok(0) => break,
@@ -1381,13 +1409,13 @@ unsafe extern "system" fn hook_wsa_recv(
                     if total > 0 {
                         break;
                     }
-                    drop(io);
+                    drop(rx);
                     set_wsa_err(map_shm_wsa_err(&err));
                     return SOCKET_ERROR;
                 }
             }
         }
-        drop(io);
+        drop(rx);
         if !lpnumberofbytesrecvd.is_null() {
             // SAFETY: caller passed writable `lpnumberofbytesrecvd`.
             unsafe { *lpnumberofbytesrecvd = u32::try_from(total).unwrap_or(u32::MAX) };
@@ -1502,7 +1530,8 @@ unsafe extern "system" fn hook_wsa_send(
         };
         let nonblock = conn.core.nonblocking.load(Ordering::Acquire);
         let mut total = 0usize;
-        let mut io = conn.lock_io();
+        let mut tx = conn.lock_tx();
+        let mut costs = &conn.costs;
         for wb in bufs {
             let blen = usize::try_from(wb.len).unwrap_or(0);
             if blen == 0 {
@@ -1512,16 +1541,16 @@ unsafe extern "system" fn hook_wsa_send(
                 if total > 0 {
                     break;
                 }
-                drop(io);
+                drop(tx);
                 set_wsa_err(WSAEFAULT);
                 return SOCKET_ERROR;
             }
             // SAFETY: `wb.buf` is readable for `blen` bytes.
             let src = unsafe { std::slice::from_raw_parts(wb.buf, blen) };
             let res = if nonblock {
-                io.try_send_stream(&conn.core, src)
+                tx.try_send_stream(&conn.core, src, &mut costs)
             } else {
-                io.send_blocking(&conn.core, src, None)
+                tx.send_blocking(&conn.core, src, None, &mut costs)
             };
             match res {
                 Ok(n) => {
@@ -1534,13 +1563,13 @@ unsafe extern "system" fn hook_wsa_send(
                     if total > 0 {
                         break;
                     }
-                    drop(io);
+                    drop(tx);
                     set_wsa_err(map_shm_wsa_err(&err));
                     return SOCKET_ERROR;
                 }
             }
         }
-        drop(io);
+        drop(tx);
         if !lpnumberofbytessent.is_null() {
             // SAFETY: caller passed writable `lpnumberofbytessent`.
             unsafe { *lpnumberofbytessent = u32::try_from(total).unwrap_or(u32::MAX) };
@@ -2052,9 +2081,9 @@ unsafe extern "system" fn hook_wsa_wait_for_multiple_events(
                     for &(idx, h, ref b) in &bound {
                         if event_binding_ready_mask(b) != 0 {
                             if !b.conn.core.cached_at_max_credit.load(Ordering::Relaxed) {
-                                let mut io = b.conn.lock_io();
-                                io.costs.answered(look_window, looked);
-                                b.conn.core.sync_cost_cache(&mut io.costs);
+                                let mut costs = b.conn.lock_costs();
+                                costs.answered(look_window, looked);
+                                b.conn.core.sync_cost_cache(&mut costs);
                             }
                             // SAFETY: signaling ready SHM event handle.
                             let _ = unsafe { WSASetEvent(handle_to_wsa_event(h)) };
@@ -2083,8 +2112,9 @@ unsafe extern "system" fn hook_wsa_wait_for_multiple_events(
                 let lasted = now.saturating_sub(began_ns);
                 for (_, _, b) in &bound {
                     if b.conn.core.should_look().is_some() {
-                        let mut io = b.conn.lock_io();
-                        io.costs.looking.ran_out(lasted);
+                        let mut costs = b.conn.lock_costs();
+                        costs.looking.ran_out(lasted);
+                        b.conn.core.sync_cost_cache(&mut costs);
                     }
                 }
                 if deadline.is_some_and(|end| Instant::now() >= end) {
@@ -2160,7 +2190,7 @@ unsafe extern "system" fn hook_wsa_wait_for_multiple_events(
 
         let measure_sleep = bound
             .first()
-            .is_some_and(|(_, _, b)| b.conn.lock_io().costs.sleep.due());
+            .is_some_and(|(_, _, b)| b.conn.core.cached_sleep_due.load(Ordering::Relaxed));
         let cpu_before = if measure_sleep {
             thread_cpu_now()
         } else {
@@ -2191,14 +2221,14 @@ unsafe extern "system" fn hook_wsa_wait_for_multiple_events(
                 b.conn.core.ctrl_eof.store(true, Ordering::Release);
             }
             if let Some(cost) = measured_sleep {
-                let mut io = b.conn.lock_io();
-                io.costs.sleep.record(cost);
-                io.costs.woke(wait_meta, b.conn.core.peer_rang());
-                b.conn.core.sync_cost_cache(&mut io.costs);
+                let mut costs = b.conn.lock_costs();
+                costs.sleep.record(cost);
+                costs.woke(wait_meta, b.conn.core.peer_rang());
+                b.conn.core.sync_cost_cache(&mut costs);
             } else if wrc != WAIT_TIMEOUT {
-                let mut io = b.conn.lock_io();
-                io.costs.woke(wait_meta, b.conn.core.peer_rang());
-                b.conn.core.sync_cost_cache(&mut io.costs);
+                let mut costs = b.conn.lock_costs();
+                costs.woke(wait_meta, b.conn.core.peer_rang());
+                b.conn.core.sync_cost_cache(&mut costs);
             }
         }
 

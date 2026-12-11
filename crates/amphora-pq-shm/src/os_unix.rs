@@ -27,6 +27,170 @@ fn last_os(call: &'static str) -> ShmError {
     os_err(call, std::io::Error::last_os_error().raw_os_error())
 }
 
+/// Returns `(st_dev, st_ino)` for `fd` via `fstat(2)` so forked children can distinguish an
+/// inherited SHM doorbell descriptor from a freshly opened descriptor that reused the same fd.
+pub fn fd_dev_ino(fd: RawFd) -> Option<(u64, u64)> {
+    // SAFETY: zeroed `libc::stat` filled by `fstat`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is queried without modifying it.
+    if unsafe { libc::fstat(fd, &raw mut st) } != 0 {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    let dev = u64::try_from(st.st_dev).ok()?;
+    #[cfg(not(target_os = "macos"))]
+    let dev = st.st_dev;
+    Some((dev, st.st_ino))
+}
+
+/// Validates that an auto-discovered `.shm` socket path is a real Unix domain socket (never a
+/// symlink) owned by the calling effective user (`geteuid()`).
+pub fn validate_discovered_socket_owner(path: &Path) -> Result<(), ShmError> {
+    let bytes = path.as_os_str().as_bytes();
+    let c_path = std::ffi::CString::new(bytes).map_err(|_| os_err("lstat", Some(libc::EINVAL)))?;
+    // SAFETY: zeroed `libc::stat` filled by `lstat`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is NUL-terminated and `&raw mut st` is live.
+    if unsafe { libc::lstat(c_path.as_ptr(), &raw mut st) } != 0 {
+        return Err(last_os("lstat"));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+        return Err(os_err("socket_type_check", Some(libc::EPERM)));
+    }
+    // SAFETY: `geteuid(2)` is always safe.
+    let euid = unsafe { libc::geteuid() };
+    if st.st_uid != euid {
+        return Err(os_err("socket_owner_mismatch", Some(libc::EACCES)));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pid_listens_tcp_port(pid: libc::pid_t, port: u16) -> bool {
+    use std::collections::HashSet;
+    use std::fs;
+
+    use crate::discovery::{parse_proc_net_tcp_listen_inode, parse_proc_socket_link_inode};
+
+    if pid <= 0 || port == 0 {
+        return false;
+    }
+    let mut inodes = HashSet::new();
+    let fd_dir = format!("/proc/{pid}/fd");
+    let Ok(entries) = fs::read_dir(fd_dir) else {
+        return false;
+    };
+    // Bound fd directory scan to `65536` entries per `CLAUDE.md §2`.
+    for entry in entries.take(65_536).flatten() {
+        if let Ok(target) = fs::read_link(entry.path())
+            && let Some(s) = target.to_str()
+            && let Some(ino) = parse_proc_socket_link_inode(s)
+        {
+            inodes.insert(ino);
+        }
+    }
+    if inodes.is_empty() {
+        return false;
+    }
+    for (table, is_v6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
+        if let Ok(contents) = fs::read_to_string(table) {
+            for line in contents.lines().skip(1) {
+                if let Some(ino) = parse_proc_net_tcp_listen_inode(line, port, is_v6)
+                    && inodes.contains(&ino)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Verifies connected peer effective UID equals `geteuid()` and, when `expected_tcp_port` is
+/// `Some(port)` (ambient loopback discovery), verifies the peer PID owns a TCP LISTEN socket on
+/// `port`. Fails closed if peer credentials or listener ownership cannot be proven.
+pub fn verify_connected_peer_identity(
+    ctrl_fd: RawFd,
+    expected_tcp_port: Option<u16>,
+) -> Result<(), ShmError> {
+    // SAFETY: `geteuid(2)` is always safe.
+    let euid = unsafe { libc::geteuid() };
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut peer_euid: libc::uid_t = 0;
+        let mut peer_egid: libc::gid_t = 0;
+        // SAFETY: `ctrl_fd` is a connected `AF_UNIX` socket; out-params are live.
+        if unsafe { libc::getpeereid(ctrl_fd, &raw mut peer_euid, &raw mut peer_egid) } != 0 {
+            return Err(last_os("getpeereid"));
+        }
+        if peer_euid != euid {
+            return Err(os_err("peer_uid_mismatch", Some(libc::EACCES)));
+        }
+        if let Some(port) = expected_tcp_port {
+            let mut peer_pid: libc::pid_t = 0;
+            let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::pid_t>())
+                .unwrap_or(libc::socklen_t::MAX);
+            // XNU `<sys/un.h>`: `SOL_LOCAL = 0`, `LOCAL_PEERPID = 0x002`.
+            const SOL_LOCAL: libc::c_int = 0;
+            const LOCAL_PEERPID: libc::c_int = 0x002;
+            // SAFETY: querying `LOCAL_PEERPID` into live `peer_pid`.
+            if unsafe {
+                real_unix::getsockopt(
+                    ctrl_fd,
+                    SOL_LOCAL,
+                    LOCAL_PEERPID,
+                    (&raw mut peer_pid).cast::<libc::c_void>(),
+                    &raw mut len,
+                )
+            } != 0
+            {
+                return Err(last_os("getsockopt(LOCAL_PEERPID)"));
+            }
+            if !real_unix::macos_pid_listens_tcp_port(peer_pid, port) {
+                return Err(os_err("peer_tcp_port_mismatch", Some(libc::EACCES)));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: zeroed `libc::ucred` filled by `SO_PEERCRED`.
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::ucred>())
+            .unwrap_or(libc::socklen_t::MAX);
+        // SAFETY: querying `SO_PEERCRED` into live `cred`.
+        if unsafe {
+            real_unix::getsockopt(
+                ctrl_fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut cred).cast::<libc::c_void>(),
+                &raw mut len,
+            )
+        } != 0
+        {
+            return Err(last_os("getsockopt(SO_PEERCRED)"));
+        }
+        if cred.uid != euid {
+            return Err(os_err("peer_uid_mismatch", Some(libc::EACCES)));
+        }
+        if let Some(port) = expected_tcp_port
+            && !linux_pid_listens_tcp_port(cred.pid, port)
+        {
+            return Err(os_err("peer_tcp_port_mismatch", Some(libc::EACCES)));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (ctrl_fd, euid, expected_tcp_port);
+        Err(os_err("verify_peer_identity", Some(libc::EOPNOTSUPP)))
+    }
+}
+
 /// Validates that a received shared-memory fd cannot be shrunk/truncated by an untrusted peer and
 /// has `st_size >= expected_bytes`.
 pub fn validate_sealed_fd(fd: RawFd, expected_bytes: usize) -> Result<(), ShmError> {
@@ -303,18 +467,17 @@ pub fn connect_ctrl_blocking(path: &Path, timeout: Option<Duration>) -> Result<O
     Ok(fd)
 }
 
-/// Receives the 16-byte `HRTSHM01` handshake + 1 `SCM_RIGHTS` sealed SHM descriptor, validates
-/// seal & size BEFORE `mmap`, and returns `(mapping, ctrl, ring_bytes)`.
-pub fn client_handshake(
-    ctrl: OwnedFd,
-    timeout: Option<Duration>,
-) -> Result<(Mapping, OwnedFd, usize), ShmError> {
-    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
-    let mut payload = [0u8; HANDSHAKE_BYTES];
-    let mut read_total = 0usize;
-    let mut received_fd: Option<OwnedFd> = None;
+enum RecvStep {
+    NeedMore,
+    Progressed,
+}
 
-    // CMSG space sized for one `RawFd` using libc's `CMSG_SPACE` (aligned to `c_long`).
+fn recv_handshake_step(
+    ctrl_fd: RawFd,
+    payload: &mut [u8; HANDSHAKE_BYTES],
+    read_total: &mut usize,
+    received_fd: &mut Option<OwnedFd>,
+) -> Result<RecvStep, ShmError> {
     // SAFETY: `CMSG_SPACE` is a pure size calculation.
     let cmsg_space = usize::try_from(unsafe {
         libc::CMSG_SPACE(u32::try_from(std::mem::size_of::<RawFd>()).unwrap_or(4))
@@ -329,27 +492,235 @@ pub fn client_handshake(
     #[cfg(not(target_os = "linux"))]
     let recv_flags = 0;
 
-    while read_total < payload.len() {
-        let Some(rem) = payload.get_mut(read_total..) else {
-            break;
-        };
-        let mut iov = libc::iovec {
-            iov_base: rem.as_mut_ptr().cast::<libc::c_void>(),
-            iov_len: rem.len(),
-        };
-        cmsg_buf.fill(0);
-        // SAFETY: zeroed `msghdr` is valid before populating fields.
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &raw mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
-        msg.msg_controllen = usize_to_cmsg_len(cmsg_byte_len);
+    let Some(rem) = payload.get_mut(*read_total..) else {
+        return Ok(RecvStep::Progressed);
+    };
+    let mut iov = libc::iovec {
+        iov_base: rem.as_mut_ptr().cast::<libc::c_void>(),
+        iov_len: rem.len(),
+    };
+    // SAFETY: zeroed `msghdr` is valid before populating fields.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = usize_to_cmsg_len(cmsg_byte_len);
 
-        // SAFETY: `ctrl` is open, `msg` points to live stack `iov` and aligned `cmsg_buf`.
-        let n = unsafe { real_unix::recvmsg(ctrl.as_raw_fd(), &raw mut msg, recv_flags) };
-        if n < 0 {
+    // SAFETY: `ctrl_fd` is open, `msg` points to live stack `iov` and aligned `cmsg_buf`.
+    let n = unsafe { real_unix::recvmsg(ctrl_fd, &raw mut msg, recv_flags) };
+    if n < 0 {
+        let code = std::io::Error::last_os_error().raw_os_error();
+        if code == Some(libc::EAGAIN) || code == Some(libc::EWOULDBLOCK) {
+            return Ok(RecvStep::NeedMore);
+        }
+        if code == Some(libc::EINTR) {
+            return Ok(RecvStep::Progressed);
+        }
+        if code == Some(libc::ECONNRESET) || code == Some(libc::EPIPE) {
+            return Err(ShmError::PeerDisconnected);
+        }
+        return Err(os_err("recvmsg", code));
+    }
+    if n == 0 {
+        return Err(ShmError::PeerDisconnected);
+    }
+
+    let truncated = (msg.msg_flags & libc::MSG_CTRUNC) != 0;
+    // SAFETY: traversing kernel-populated control messages inside `msg` via POSIX macros.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let hdr_len = usize::try_from(libc::CMSG_LEN(0)).unwrap_or(0);
+                let cmsg_len = cmsg_len_to_usize((*cmsg).cmsg_len);
+                let data_bytes = cmsg_len.saturating_sub(hdr_len);
+                let fd_count = data_bytes
+                    .checked_div(std::mem::size_of::<RawFd>())
+                    .unwrap_or(0);
+                let data_ptr = libc::CMSG_DATA(cmsg);
+                for i in 0..fd_count {
+                    let mut raw_fd: RawFd = -1;
+                    let offset = i.saturating_mul(std::mem::size_of::<RawFd>());
+                    std::ptr::copy_nonoverlapping(
+                        data_ptr.add(offset),
+                        (&raw mut raw_fd).cast::<u8>(),
+                        std::mem::size_of::<RawFd>(),
+                    );
+                    if raw_fd >= 0 {
+                        let owned = OwnedFd::from_raw_fd(raw_fd);
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let _ = real_unix::fcntl_int(
+                                owned.as_raw_fd(),
+                                libc::F_SETFD,
+                                libc::FD_CLOEXEC,
+                            );
+                        }
+                        if !truncated && received_fd.is_none() {
+                            *received_fd = Some(owned);
+                        } else {
+                            drop(owned);
+                            return Err(ShmError::InvalidHeader);
+                        }
+                    }
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
+        }
+    }
+    if truncated {
+        return Err(ShmError::InvalidHeader);
+    }
+    let got = usize::try_from(n).map_err(|_| ShmError::InvalidHeader)?;
+    *read_total = read_total.saturating_add(got);
+    Ok(RecvStep::Progressed)
+}
+
+fn finalize_handshake(
+    payload: &[u8; HANDSHAKE_BYTES],
+    received_fd: Option<OwnedFd>,
+) -> Result<(Mapping, usize), ShmError> {
+    let (ring_bytes, total_bytes) = decode_handshake(payload)?;
+    let Some(shm_fd) = received_fd else {
+        return Err(ShmError::InvalidHeader);
+    };
+    validate_sealed_fd(shm_fd.as_raw_fd(), total_bytes)?;
+    let mapping = mmap_shared(shm_fd.as_raw_fd(), total_bytes)?;
+    drop(shm_fd);
+    Ok((mapping, ring_bytes))
+}
+
+/// Non-blocking incremental `HRTSHM01` client handshake driven by caller's `poll` / `select` /
+/// `kevent` / `epoll` loop so `O_NONBLOCK` `connect()` honors arbitrary `connect_timeout` values.
+pub struct NonBlockingHandshake {
+    ctrl: Option<OwnedFd>,
+    ctrl_connecting: bool,
+    verify_peer_uid: bool,
+    expected_tcp_port: Option<u16>,
+    payload: [u8; HANDSHAKE_BYTES],
+    read_total: usize,
+    received_fd: Option<OwnedFd>,
+}
+
+impl NonBlockingHandshake {
+    /// Initiates a non-blocking `AF_UNIX` control-socket connect to `path`.
+    pub fn start(
+        path: &Path,
+        verify_owner: bool,
+        expected_tcp_port: Option<u16>,
+    ) -> Result<Self, ShmError> {
+        if verify_owner {
+            validate_discovered_socket_owner(path)?;
+        }
+        let (addr, addrlen) = build_sockaddr_un(path)?;
+        // SAFETY: creating a plain `AF_UNIX` `SOCK_STREAM` socket.
+        let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        if raw < 0 {
+            return Err(last_os("socket(AF_UNIX)"));
+        }
+        // SAFETY: `raw` is a fresh open fd owned exclusively here.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        prepare_ctrl_fd(fd.as_raw_fd())?;
+
+        // SAFETY: `&addr` is a valid initialized `sockaddr_un` of `addrlen` bytes.
+        let rc = unsafe {
+            real_unix::connect(
+                fd.as_raw_fd(),
+                (&raw const addr).cast::<libc::sockaddr>(),
+                addrlen,
+            )
+        };
+        let mut ctrl_connecting = false;
+        if rc != 0 {
             let code = std::io::Error::last_os_error().raw_os_error();
-            if code == Some(libc::EAGAIN) || code == Some(libc::EWOULDBLOCK) {
+            if code == Some(libc::EINPROGRESS) || code == Some(libc::EINTR) {
+                ctrl_connecting = true;
+            } else {
+                return Err(os_err("connect(AF_UNIX)", code));
+            }
+        } else if verify_owner || expected_tcp_port.is_some() {
+            verify_connected_peer_identity(fd.as_raw_fd(), expected_tcp_port)?;
+        }
+
+        Ok(Self {
+            ctrl: Some(fd),
+            ctrl_connecting,
+            verify_peer_uid: verify_owner || expected_tcp_port.is_some(),
+            expected_tcp_port,
+            payload: [0u8; HANDSHAKE_BYTES],
+            read_total: 0,
+            received_fd: None,
+        })
+    }
+
+    #[inline]
+    pub fn ctrl_fd(&self) -> Option<RawFd> {
+        self.ctrl.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    #[inline]
+    pub const fn is_ctrl_connecting(&self) -> bool {
+        self.ctrl_connecting
+    }
+
+    /// Advances the handshake without blocking. Returns:
+    /// - `Ok(Some((mapping, ctrl, ring_bytes)))` once the sealed SHM mapping is ready
+    /// - `Ok(None)` when waiting for the server to finish accepting/sending the handshake
+    /// - `Err(e)` if the peer closed or failed validation
+    pub fn poll_step(&mut self) -> Result<Option<(Mapping, OwnedFd, usize)>, ShmError> {
+        let Some(ctrl_fd) = self.ctrl_fd() else {
+            return Err(ShmError::PeerDisconnected);
+        };
+        if self.ctrl_connecting {
+            let rev = poll_one_fd(ctrl_fd, libc::POLLOUT, Some(Duration::ZERO))?;
+            if rev == 0 {
+                return Ok(None);
+            }
+            check_socket_error(ctrl_fd, "connect(AF_UNIX)")?;
+            if self.verify_peer_uid {
+                verify_connected_peer_identity(ctrl_fd, self.expected_tcp_port)?;
+            }
+            self.ctrl_connecting = false;
+        }
+        while self.read_total < HANDSHAKE_BYTES {
+            match recv_handshake_step(
+                ctrl_fd,
+                &mut self.payload,
+                &mut self.read_total,
+                &mut self.received_fd,
+            )? {
+                RecvStep::NeedMore => return Ok(None),
+                RecvStep::Progressed => {}
+            }
+        }
+        let (mapping, ring_bytes) = finalize_handshake(&self.payload, self.received_fd.take())?;
+        let Some(ctrl) = self.ctrl.take() else {
+            return Err(ShmError::PeerDisconnected);
+        };
+        Ok(Some((mapping, ctrl, ring_bytes)))
+    }
+}
+
+/// Receives the 16-byte `HRTSHM01` handshake + 1 `SCM_RIGHTS` sealed SHM descriptor, validates
+/// seal & size BEFORE `mmap`, and returns `(mapping, ctrl, ring_bytes)`.
+pub fn client_handshake(
+    ctrl: OwnedFd,
+    timeout: Option<Duration>,
+) -> Result<(Mapping, OwnedFd, usize), ShmError> {
+    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+    let mut payload = [0u8; HANDSHAKE_BYTES];
+    let mut read_total = 0usize;
+    let mut received_fd: Option<OwnedFd> = None;
+
+    while read_total < payload.len() {
+        match recv_handshake_step(
+            ctrl.as_raw_fd(),
+            &mut payload,
+            &mut read_total,
+            &mut received_fd,
+        )? {
+            RecvStep::Progressed => {}
+            RecvStep::NeedMore => {
                 let rem_timeout = match deadline {
                     None => None,
                     Some(end) => {
@@ -373,77 +744,11 @@ pub fn client_handshake(
                 {
                     return Err(ShmError::PeerDisconnected);
                 }
-                continue;
-            }
-            if code == Some(libc::EINTR) {
-                continue;
-            }
-            if code == Some(libc::ECONNRESET) || code == Some(libc::EPIPE) {
-                return Err(ShmError::PeerDisconnected);
-            }
-            return Err(os_err("recvmsg", code));
-        }
-        if n == 0 {
-            return Err(ShmError::PeerDisconnected);
-        }
-
-        let truncated = (msg.msg_flags & libc::MSG_CTRUNC) != 0;
-        // SAFETY: traversing kernel-populated control messages inside `msg` via POSIX macros.
-        unsafe {
-            let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-            while !cmsg.is_null() {
-                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                    let hdr_len = usize::try_from(libc::CMSG_LEN(0)).unwrap_or(0);
-                    let cmsg_len = cmsg_len_to_usize((*cmsg).cmsg_len);
-                    let data_bytes = cmsg_len.saturating_sub(hdr_len);
-                    let fd_count = data_bytes
-                        .checked_div(std::mem::size_of::<RawFd>())
-                        .unwrap_or(0);
-                    let data_ptr = libc::CMSG_DATA(cmsg);
-                    for i in 0..fd_count {
-                        let mut raw_fd: RawFd = -1;
-                        let offset = i.saturating_mul(std::mem::size_of::<RawFd>());
-                        std::ptr::copy_nonoverlapping(
-                            data_ptr.add(offset),
-                            (&raw mut raw_fd).cast::<u8>(),
-                            std::mem::size_of::<RawFd>(),
-                        );
-                        if raw_fd >= 0 {
-                            let owned = OwnedFd::from_raw_fd(raw_fd);
-                            #[cfg(not(target_os = "linux"))]
-                            {
-                                let _ = real_unix::fcntl_int(
-                                    owned.as_raw_fd(),
-                                    libc::F_SETFD,
-                                    libc::FD_CLOEXEC,
-                                );
-                            }
-                            if !truncated && received_fd.is_none() {
-                                received_fd = Some(owned);
-                            } else {
-                                drop(owned);
-                                return Err(ShmError::InvalidHeader);
-                            }
-                        }
-                    }
-                }
-                cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
             }
         }
-        if truncated {
-            return Err(ShmError::InvalidHeader);
-        }
-        let got = usize::try_from(n).map_err(|_| ShmError::InvalidHeader)?;
-        read_total = read_total.saturating_add(got);
     }
 
-    let (ring_bytes, total_bytes) = decode_handshake(&payload)?;
-    let Some(shm_fd) = received_fd else {
-        return Err(ShmError::InvalidHeader);
-    };
-    validate_sealed_fd(shm_fd.as_raw_fd(), total_bytes)?;
-    let mapping = mmap_shared(shm_fd.as_raw_fd(), total_bytes)?;
-    drop(shm_fd);
+    let (mapping, ring_bytes) = finalize_handshake(&payload, received_fd)?;
     Ok((mapping, ctrl, ring_bytes))
 }
 

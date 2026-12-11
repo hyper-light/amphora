@@ -65,6 +65,24 @@ mod imp {
             timeout: *const timespec,
             sigmask: *const sigset_t,
         ) -> c_int;
+        fn amphora_real_kevent(
+            kq: c_int,
+            changelist: *const libc::kevent,
+            nchanges: c_int,
+            eventlist: *mut libc::kevent,
+            nevents: c_int,
+            timeout: *const timespec,
+        ) -> c_int;
+        fn amphora_real_kevent64(
+            kq: c_int,
+            changelist: *const libc::kevent64_s,
+            nchanges: c_int,
+            eventlist: *mut libc::kevent64_s,
+            nevents: c_int,
+            flags: libc::c_uint,
+            timeout: *const timespec,
+        ) -> c_int;
+        fn amphora_macos_pid_listens_tcp_port(pid: libc::pid_t, port: u16) -> c_int;
         fn amphora_real_fcntl_0(fd: c_int, cmd: c_int) -> c_int;
         fn amphora_real_fcntl_int(fd: c_int, cmd: c_int, arg: c_int) -> c_int;
         fn amphora_real_ioctl_ptr(fd: c_int, req: IoctlReq, arg: *mut c_void) -> c_int;
@@ -180,6 +198,35 @@ mod imp {
     ) -> c_int {
         // SAFETY: caller upholds `pselect(2)` invariants.
         unsafe { amphora_real_pselect(nfds, readfds, writefds, exceptfds, timeout, sigmask) }
+    }
+    pub unsafe fn kevent(
+        kq: c_int,
+        changelist: *const libc::kevent,
+        nchanges: c_int,
+        eventlist: *mut libc::kevent,
+        nevents: c_int,
+        timeout: *const timespec,
+    ) -> c_int {
+        // SAFETY: caller upholds `kevent(2)` invariants.
+        unsafe { amphora_real_kevent(kq, changelist, nchanges, eventlist, nevents, timeout) }
+    }
+    pub unsafe fn kevent64(
+        kq: c_int,
+        changelist: *const libc::kevent64_s,
+        nchanges: c_int,
+        eventlist: *mut libc::kevent64_s,
+        nevents: c_int,
+        flags: libc::c_uint,
+        timeout: *const timespec,
+    ) -> c_int {
+        // SAFETY: caller upholds `kevent64(2)` invariants.
+        unsafe {
+            amphora_real_kevent64(kq, changelist, nchanges, eventlist, nevents, flags, timeout)
+        }
+    }
+    pub fn macos_pid_listens_tcp_port(pid: libc::pid_t, port: u16) -> bool {
+        // SAFETY: pure read-only `libproc` inspection of `pid`'s open TCP listen sockets.
+        unsafe { amphora_macos_pid_listens_tcp_port(pid, port) != 0 }
     }
     pub unsafe fn fcntl_0(fd: c_int, cmd: c_int) -> c_int {
         // SAFETY: caller upholds `fcntl(2)` command invariants.

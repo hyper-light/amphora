@@ -30,6 +30,7 @@ pub mod epoll_state;
 pub mod interpose;
 #[cfg(windows)]
 pub mod interpose_win;
+pub mod kqueue_state;
 pub mod launcher;
 pub mod layout;
 mod mapping;
@@ -64,6 +65,11 @@ mod tests {
     };
     #[cfg(unix)]
     use crate::stream::ShmClient;
+
+    /// Serializes Unix interposer tests that inspect process-global counters (`upgrade_count`),
+    /// environment variables (`AMPHORA_PG_SHM_DIR`), or spawn `fork()` children (`SIGCHLD`).
+    #[cfg(unix)]
+    static INTERPOSE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn ring_geometry_and_handshake_round_trip() {
@@ -421,6 +427,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn interposer_auto_upgrade_fallback_and_dup_close_lifecycle() {
+        let _lock = INTERPOSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use std::os::fd::AsRawFd;
 
         use crate::interpose::{
@@ -604,6 +613,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn interposer_mixed_poll_writev_peek_fcntl_and_abrupt_ctrl_close_eof() {
+        let _lock = INTERPOSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use crate::interpose::{
             amphora_interpose_close, amphora_interpose_connect, amphora_interpose_fcntl_getfl,
             amphora_interpose_fcntl_setfl, amphora_interpose_ioctl_fionbio, amphora_interpose_poll,
@@ -1358,6 +1370,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn interposer_loopback_tcp_upgrade_fallback_and_posix_socket_surface() {
+        let _lock = INTERPOSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use crate::interpose::{
             amphora_interpose_close, amphora_interpose_connect, amphora_interpose_getpeername,
             amphora_interpose_pselect, amphora_interpose_readv, amphora_interpose_recvmsg,
@@ -1611,5 +1626,1077 @@ mod tests {
 
         assert_eq!(unsafe { amphora_interpose_close(fd_lo) }, 0);
         shm_srv.join().unwrap();
+    }
+
+    #[test]
+    fn discovery_port_scoping_tls_bypass_and_launcher_arg_inference() {
+        use std::ffi::OsString;
+
+        use crate::discovery::{
+            CandidateTrust, ConnectTarget, DEFAULT_PG_PORT, ShmCandidate, ShmEnvConfig,
+            parse_pg_port_from_socket_name, parse_proc_net_tcp_listen_inode,
+            parse_proc_socket_link_inode, resolve_typed_candidates, sslmode_requires_tls,
+        };
+        use crate::launcher::{
+            InferredPgArgs, LaunchError, LauncherAction, infer_pg_args, parse_launcher_args,
+        };
+
+        assert_eq!(DEFAULT_PG_PORT, 5432);
+        assert_eq!(
+            parse_pg_port_from_socket_name(Path::new("/tmp/.s.PGSQL.15432.shm")),
+            Some(15432)
+        );
+        assert_eq!(
+            parse_pg_port_from_socket_name(Path::new("/tmp/.s.PGSQL.0.shm")),
+            None
+        );
+        assert_eq!(
+            parse_pg_port_from_socket_name(Path::new("/tmp/custom.shm")),
+            None
+        );
+
+        assert!(sslmode_requires_tls(Some(OsStr::new("require"))));
+        assert!(sslmode_requires_tls(Some(OsStr::new("VERIFY-CA"))));
+        assert!(sslmode_requires_tls(Some(OsStr::new("verify-full"))));
+        assert!(!sslmode_requires_tls(Some(OsStr::new("prefer"))));
+        assert!(!sslmode_requires_tls(Some(OsStr::new("disable"))));
+        assert!(!sslmode_requires_tls(None));
+
+        // Explicit `--shm /tmp/.s.PGSQL.15432.shm` upgrades ONLY port 15432, never 8080 or 5432.
+        let scoped_by_name = ShmEnvConfig::from_values_scoped(
+            Some(OsStr::new("/tmp/.s.PGSQL.15432.shm")),
+            None,
+            None,
+            None,
+            None,
+            false,
+            vec![PathBuf::from("/tmp")],
+        );
+        assert_eq!(
+            resolve_typed_candidates(&ConnectTarget::LoopbackTcp { port: 15432 }, &scoped_by_name),
+            vec![ShmCandidate {
+                path: PathBuf::from("/tmp/.s.PGSQL.15432.shm"),
+                trust: CandidateTrust::ExplicitPath,
+            }]
+        );
+        assert!(
+            resolve_typed_candidates(&ConnectTarget::LoopbackTcp { port: 8080 }, &scoped_by_name)
+                .is_empty()
+        );
+        assert!(
+            resolve_typed_candidates(&ConnectTarget::LoopbackTcp { port: 5432 }, &scoped_by_name)
+                .is_empty()
+        );
+
+        // Precedence: explicit AMPHORA_PG_PORT > filename > PGPORT > 5432.
+        let explicit_port_wins = ShmEnvConfig::from_values_scoped(
+            Some(OsStr::new("/tmp/.s.PGSQL.15432.shm")),
+            None,
+            Some(OsStr::new("25432")),
+            Some(OsStr::new("35432")),
+            None,
+            false,
+            vec![],
+        );
+        assert_eq!(
+            resolve_typed_candidates(
+                &ConnectTarget::LoopbackTcp { port: 25432 },
+                &explicit_port_wins
+            )
+            .len(),
+            1
+        );
+        assert!(
+            resolve_typed_candidates(
+                &ConnectTarget::LoopbackTcp { port: 15432 },
+                &explicit_port_wins
+            )
+            .is_empty()
+        );
+
+        // Custom filename without `.s.PGSQL.<port>` falls back to PGPORT then 5432.
+        let scoped_by_pgport = ShmEnvConfig::from_values_scoped(
+            Some(OsStr::new("/srv/custom.shm")),
+            None,
+            None,
+            Some(OsStr::new("6432")),
+            None,
+            false,
+            vec![],
+        );
+        assert_eq!(
+            resolve_typed_candidates(
+                &ConnectTarget::LoopbackTcp { port: 6432 },
+                &scoped_by_pgport
+            )
+            .len(),
+            1
+        );
+        assert!(
+            resolve_typed_candidates(
+                &ConnectTarget::LoopbackTcp { port: 5432 },
+                &scoped_by_pgport
+            )
+            .is_empty()
+        );
+
+        // PGSSLMODE=require or AMPHORA_PG_SHM_TLS_REQUIRED=1 bypasses loopback SHM cleanly.
+        let tls_env = ShmEnvConfig::from_values_scoped(
+            Some(OsStr::new("/tmp/.s.PGSQL.5432.shm")),
+            None,
+            None,
+            None,
+            Some(OsStr::new("require")),
+            false,
+            vec![],
+        );
+        assert!(
+            resolve_typed_candidates(&ConnectTarget::LoopbackTcp { port: 5432 }, &tls_env)
+                .is_empty()
+        );
+        let tls_flag = ShmEnvConfig::from_values_scoped(
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            vec![PathBuf::from("/tmp")],
+        );
+        assert!(
+            resolve_typed_candidates(&ConnectTarget::LoopbackTcp { port: 5432 }, &tls_flag)
+                .is_empty()
+        );
+
+        // Auto-discovery marks default dirs as AmbientDefaultDir vs explicit dir as ExplicitDir.
+        let auto = ShmEnvConfig::from_values_scoped(
+            None,
+            Some(OsStr::new("/srv/pg")),
+            None,
+            None,
+            None,
+            false,
+            vec![PathBuf::from("/tmp")],
+        );
+        assert_eq!(
+            resolve_typed_candidates(&ConnectTarget::LoopbackTcp { port: 5432 }, &auto),
+            vec![
+                ShmCandidate {
+                    path: PathBuf::from("/srv/pg/.s.PGSQL.5432.shm"),
+                    trust: CandidateTrust::ExplicitDir,
+                },
+                ShmCandidate {
+                    path: PathBuf::from("/tmp/.s.PGSQL.5432.shm"),
+                    trust: CandidateTrust::AmbientDefaultDir,
+                },
+            ]
+        );
+
+        // Launcher `--pg-port` / `--port` parsing & argument inference.
+        let argv = |items: &[&str]| -> Vec<OsString> { items.iter().map(OsString::from).collect() };
+        assert_eq!(
+            parse_launcher_args(&argv(&["--pg-port", "0", "--", "psql"])),
+            Err(LaunchError::InvalidPort {
+                value: "0".to_owned()
+            })
+        );
+        assert_eq!(
+            parse_launcher_args(&argv(&["--pg-port", "notaport", "--", "psql"])),
+            Err(LaunchError::InvalidPort {
+                value: "notaport".to_owned()
+            })
+        );
+        let LauncherAction::Run(cfg) = parse_launcher_args(&argv(&[
+            "--pg-port",
+            "16432",
+            "--shm",
+            "/tmp/a.shm",
+            "--",
+            "psql",
+        ]))
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.pg_port, Some(16432));
+
+        assert_eq!(
+            infer_pg_args(
+                OsStr::new("/opt/homebrew/bin/pgbench"),
+                &argv(&["-h", "127.0.0.1", "-p", "16432", "-c", "32"])
+            ),
+            InferredPgArgs {
+                port: Some(16432),
+                require_tls: false,
+            }
+        );
+        assert_eq!(
+            infer_pg_args(
+                OsStr::new("psql"),
+                &argv(&["postgresql://postgres@127.0.0.1:18432/postgres?sslmode=require"])
+            ),
+            InferredPgArgs {
+                port: Some(18432),
+                require_tls: true,
+            }
+        );
+        assert_eq!(
+            infer_pg_args(
+                OsStr::new("python3"),
+                &argv(&["app.py", "host=127.0.0.1 port=19432 sslmode=verify-full"])
+            ),
+            InferredPgArgs {
+                port: Some(19432),
+                require_tls: true,
+            }
+        );
+        // Non-PG binary `-p` must NOT be misinterpreted as a PostgreSQL port.
+        assert_eq!(
+            infer_pg_args(OsStr::new("python3"), &argv(&["-p", "9999", "script.py"])),
+            InferredPgArgs {
+                port: None,
+                require_tls: false,
+            }
+        );
+
+        // Linux `/proc/net/tcp{,6}` LISTEN and `/proc/<pid>/fd` socket link parsers.
+        let v4_listen_lo = "   0: 0100007F:1538 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 123456 1 0 100 0 0 10 0";
+        let v4_listen_any = "   1: 00000000:1538 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 789012 1 0 100 0 0 10 0";
+        let v4_estab = "   2: 0100007F:1538 0100007F:C001 01 00000000:00000000 00:00000000 00000000  1000        0 555555 1 0 100 0 0 10 0";
+        let v4_non_lo = "   3: 0100A8C0:1538 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 666666 1 0 100 0 0 10 0";
+        assert_eq!(
+            parse_proc_net_tcp_listen_inode(v4_listen_lo, 5432, false),
+            Some(123_456)
+        );
+        assert_eq!(
+            parse_proc_net_tcp_listen_inode(v4_listen_any, 5432, false),
+            Some(789_012)
+        );
+        assert_eq!(
+            parse_proc_net_tcp_listen_inode(v4_listen_lo, 5433, false),
+            None
+        );
+        assert_eq!(parse_proc_net_tcp_listen_inode(v4_estab, 5432, false), None);
+        assert_eq!(
+            parse_proc_net_tcp_listen_inode(v4_non_lo, 5432, false),
+            None
+        );
+
+        let v6_listen_lo = "   0: 00000000000000000000000001000000:1538 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 999888 1 0";
+        assert_eq!(
+            parse_proc_net_tcp_listen_inode(v6_listen_lo, 5432, true),
+            Some(999_888)
+        );
+        assert_eq!(
+            parse_proc_socket_link_inode("socket:[123456]"),
+            Some(123_456)
+        );
+        assert_eq!(parse_proc_socket_link_inode("pipe:[123456]"), None);
+        assert_eq!(parse_proc_socket_link_inode("anon_inode:[eventfd]"), None);
+    }
+
+    #[test]
+    fn epoll_round_robin_fairness_and_wake_tag_separation() {
+        use crate::epoll_state::{
+            EPOLL_CTL_ADD, EPOLLIN, EpollInterestSet, RingReadiness, WAKE_FD_SENTINEL,
+            decode_doorbell_tag, doorbell_tag, wake_tag,
+        };
+
+        let nonce = 0x55AA_1235u32;
+        let wtag = wake_tag(nonce);
+        assert_eq!(decode_doorbell_tag(nonce, wtag), Some(WAKE_FD_SENTINEL));
+        for fd in 0..1024 {
+            assert_ne!(doorbell_tag(nonce, fd), wtag);
+        }
+
+        let mut set = EpollInterestSet::new(8);
+        set.ctl(EPOLL_CTL_ADD, 10, 1, EPOLLIN, 10).unwrap();
+        set.ctl(EPOLL_CTL_ADD, 11, 2, EPOLLIN, 11).unwrap();
+        set.ctl(EPOLL_CTL_ADD, 12, 3, EPOLLIN, 12).unwrap();
+
+        let ready = RingReadiness {
+            has_readable: true,
+            has_unread_bytes: true,
+            has_writable: true,
+            peer_closed: false,
+            rx_tail: 8,
+            tx_head: 0,
+        };
+        let mut fired = Vec::new();
+        set.collect_ready(2, |_, _| Some(ready), &mut fired);
+        assert_eq!(fired.iter().map(|e| e.fd).collect::<Vec<_>>(), vec![10, 11]);
+        fired.clear();
+        set.collect_ready(2, |_, _| Some(ready), &mut fired);
+        assert_eq!(fired.iter().map(|e| e.fd).collect::<Vec<_>>(), vec![12, 10]);
+        fired.clear();
+        set.collect_ready(2, |_, _| Some(ready), &mut fired);
+        assert_eq!(fired.iter().map(|e| e.fd).collect::<Vec<_>>(), vec![11, 12]);
+    }
+
+    #[test]
+    fn kqueue_state_machine_flags_eof_and_round_robin() {
+        use crate::kqueue_state::{
+            DoorbellAction, EV_ADD, EV_CLEAR, EV_DELETE, EV_DISABLE, EV_DISPATCH, EV_ENABLE,
+            EV_EOF, EV_ERROR, EV_ONESHOT, EV_RECEIPT, EVFILT_READ, EVFILT_WRITE, KQ_ENOENT,
+            KQ_ENOMEM, KqueueChange, KqueueInterestSet, KqueueReadiness, kqueue_wake_ident,
+        };
+
+        assert_ne!(kqueue_wake_ident(0x1234_5679), 0);
+
+        let mut set = KqueueInterestSet::new(3);
+        // Add READ on fd=10 with EV_RECEIPT -> adds doorbell and emits 0-error receipt.
+        let r1 = set.apply_change(KqueueChange {
+            fd: 10,
+            filter: EVFILT_READ,
+            conn_id: 1,
+            flags: EV_ADD | EV_RECEIPT,
+            fflags: 0,
+            udata: 0x100,
+            ext: [1, 2],
+        });
+        assert_eq!(r1.doorbell, DoorbellAction::Add(10));
+        assert!(r1.woke_interest);
+        assert_eq!(r1.receipt.unwrap().flags & EV_ERROR, EV_ERROR);
+        assert_eq!(r1.receipt.unwrap().data, 0);
+
+        // Adding WRITE on same fd=10 must NOT re-add doorbell.
+        let r2 = set.apply_change(KqueueChange {
+            fd: 10,
+            filter: EVFILT_WRITE,
+            conn_id: 1,
+            flags: EV_ADD | EV_ONESHOT,
+            fflags: 0,
+            udata: 0x200,
+            ext: [0, 0],
+        });
+        assert_eq!(r2.doorbell, DoorbellAction::None);
+
+        // Deleting missing entry reports ENOENT receipt.
+        let missing = set.apply_change(KqueueChange {
+            fd: 99,
+            filter: EVFILT_READ,
+            conn_id: 9,
+            flags: EV_DELETE,
+            fflags: 0,
+            udata: 0,
+            ext: [0, 0],
+        });
+        assert_eq!(missing.receipt.unwrap().data, KQ_ENOENT);
+
+        // EV_CLEAR edge-triggered entry on fd=11.
+        let r3 = set.apply_change(KqueueChange {
+            fd: 11,
+            filter: EVFILT_READ,
+            conn_id: 2,
+            flags: EV_ADD | EV_CLEAR,
+            fflags: 0,
+            udata: 0x300,
+            ext: [0, 0],
+        });
+        assert_eq!(r3.doorbell, DoorbellAction::Add(11));
+
+        // Exceeding capacity reports ENOMEM receipt.
+        let full = set.apply_change(KqueueChange {
+            fd: 12,
+            filter: EVFILT_READ,
+            conn_id: 3,
+            flags: EV_ADD,
+            fflags: 0,
+            udata: 0,
+            ext: [0, 0],
+        });
+        assert_eq!(full.receipt.unwrap().data, KQ_ENOMEM);
+
+        let snap = KqueueReadiness {
+            has_readable: true,
+            has_unread_bytes: true,
+            readable_bytes: 32,
+            has_writable: true,
+            writable_bytes: 4096,
+            peer_closed: false,
+            rx_tail: 32,
+            tx_head: 0,
+        };
+        let mut out = Vec::new();
+        // Round-robin: 3 entries ready, cap at 2 -> first 2 fire, then remaining 1 + wrap.
+        set.collect_ready(2, |_, _| Some(snap), &mut out);
+        assert_eq!(out.len(), 2);
+        // EV_ONESHOT entry (10, WRITE) fired and was automatically removed.
+        assert_eq!(out[0].ident, 10);
+        assert_eq!(out[0].filter, EVFILT_WRITE);
+        assert_eq!(out[1].ident, 10);
+        assert_eq!(out[1].filter, EVFILT_READ);
+
+        out.clear();
+        set.collect_ready(2, |_, _| Some(snap), &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].ident, 11); // EV_CLEAR fires first time
+        assert_eq!(out[1].ident, 10); // level-triggered fires again
+
+        // Unchanged rx_tail: EV_CLEAR fd=11 does NOT re-fire; level-triggered fd=10 DOES.
+        out.clear();
+        set.collect_ready(4, |_, _| Some(snap), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].ident, 10);
+
+        // Disable fd=10 via EV_DISABLE, then re-enable with EV_DISPATCH + EV_ENABLE.
+        let _ = set.apply_change(KqueueChange {
+            fd: 10,
+            filter: EVFILT_READ,
+            conn_id: 1,
+            flags: EV_DISABLE,
+            fflags: 0,
+            udata: 0x100,
+            ext: [0, 0],
+        });
+        out.clear();
+        set.collect_ready(4, |_, _| Some(snap), &mut out);
+        assert!(out.is_empty());
+
+        let _ = set.apply_change(KqueueChange {
+            fd: 10,
+            filter: EVFILT_READ,
+            conn_id: 1,
+            flags: EV_ADD | EV_DISPATCH | EV_ENABLE,
+            fflags: 0,
+            udata: 0x100,
+            ext: [0, 0],
+        });
+        out.clear();
+        set.collect_ready(4, |_, _| Some(snap), &mut out);
+        assert_eq!(out.len(), 1);
+        // EV_DISPATCH disarmed fd=10 after delivery.
+        out.clear();
+        set.collect_ready(4, |_, _| Some(snap), &mut out);
+        assert!(out.is_empty());
+
+        // Peer EOF wakes EV_CLEAR fd=11 with EV_EOF set.
+        let eof_snap = KqueueReadiness {
+            has_readable: true,
+            has_unread_bytes: false,
+            readable_bytes: 0,
+            has_writable: true,
+            writable_bytes: 4096,
+            peer_closed: true,
+            rx_tail: 32,
+            tx_head: 0,
+        };
+        out.clear();
+        set.collect_ready(4, |_, _| Some(eof_snap), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].ident, 11);
+        assert_ne!(out[0].flags & EV_EOF, 0);
+
+        let del11 = set.apply_change(KqueueChange {
+            fd: 11,
+            filter: EVFILT_READ,
+            conn_id: 2,
+            flags: EV_DELETE,
+            fflags: 0,
+            udata: 0,
+            ext: [0, 0],
+        });
+        assert_eq!(del11.doorbell, DoorbellAction::Delete(11));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_discovery_rejects_symlinks_and_non_sockets() {
+        use std::os::unix::fs::symlink;
+
+        use crate::os_unix::test_support::bind_listener;
+        use crate::os_unix::validate_discovered_socket_owner;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_sock = dir.path().join(".s.PGSQL.15440.shm");
+        let _listener = bind_listener(&real_sock).unwrap();
+
+        assert!(validate_discovered_socket_owner(&real_sock).is_ok());
+
+        let sym_sock = dir.path().join(".s.PGSQL.15441.shm");
+        symlink(&real_sock, &sym_sock).unwrap();
+        assert_eq!(
+            validate_discovered_socket_owner(&sym_sock),
+            Err(ShmError::Os {
+                call: "socket_type_check",
+                code: Some(libc::EPERM),
+            })
+        );
+
+        let reg_file = dir.path().join(".s.PGSQL.15442.shm");
+        std::fs::write(&reg_file, b"not a socket").unwrap();
+        assert_eq!(
+            validate_discovered_socket_owner(&reg_file),
+            Err(ShmError::Os {
+                call: "socket_type_check",
+                code: Some(libc::EPERM),
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fork_child_close_and_shutdown_preserves_parent_shm_connection() {
+        let _lock = INTERPOSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::interpose::{
+            amphora_interpose_close, amphora_interpose_connect, amphora_interpose_recv,
+            amphora_interpose_send, amphora_interpose_shutdown, amphora_is_shm_fd,
+        };
+        use crate::os_unix::test_support::{accept_one, bind_listener, send_server_handshake};
+        use crate::stream::{ShmCore, ShmIoState, init_shm_header};
+
+        let dir = tempfile::tempdir().unwrap();
+        let uds_path = dir.path().join(".s.PGSQL.15443");
+        let shm_path = dir.path().join(".s.PGSQL.15443.shm");
+        let shm_listener = bind_listener(&shm_path).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            let ctrl = accept_one(&shm_listener).unwrap();
+            let mapping =
+                send_server_handshake(&ctrl, 32768, |m| init_shm_header(m, 32768)).unwrap();
+            let core = ShmCore::new(
+                mapping,
+                crate::os_unix::WakeChannel::from_owned(ctrl),
+                RingSide::Creator,
+                32768,
+                false,
+            );
+            let mut io = ShmIoState::new();
+            let mut buf = [0u8; 64];
+            let n1 = io
+                .recv_blocking(
+                    &core,
+                    &mut buf,
+                    false,
+                    Some(Duration::from_secs(5)),
+                    core.wake.raw_fd(),
+                )
+                .unwrap();
+            assert_eq!(&buf[..n1], b"before-fork");
+            io.send_blocking(
+                &core,
+                b"ok-before",
+                Some(Duration::from_secs(5)),
+                core.wake.raw_fd(),
+            )
+            .unwrap();
+
+            let n2 = io
+                .recv_blocking(
+                    &core,
+                    &mut buf,
+                    false,
+                    Some(Duration::from_secs(5)),
+                    core.wake.raw_fd(),
+                )
+                .unwrap();
+            assert_eq!(&buf[..n2], b"after-fork");
+            io.send_blocking(
+                &core,
+                b"ok-after",
+                Some(Duration::from_secs(5)),
+                core.wake.raw_fd(),
+            )
+            .unwrap();
+        });
+
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let uds_bytes = uds_path.to_str().unwrap().as_bytes();
+        for (dst, &b) in addr.sun_path.iter_mut().zip(uds_bytes.iter()) {
+            *dst = b as libc::c_char;
+        }
+        let addrlen = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + uds_bytes.len() + 1)
+            as libc::socklen_t;
+
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(fd >= 0);
+        assert_eq!(
+            unsafe { amphora_interpose_connect(fd, (&raw const addr).cast(), addrlen) },
+            0
+        );
+        assert_eq!(amphora_is_shm_fd(fd), 1);
+
+        assert_eq!(
+            unsafe { amphora_interpose_send(fd, b"before-fork".as_ptr().cast(), 11, 0) },
+            11
+        );
+        let mut rbuf = [0u8; 32];
+        let n1 = unsafe { amphora_interpose_recv(fd, rbuf.as_mut_ptr().cast(), rbuf.len(), 0) };
+        assert_eq!(&rbuf[..usize::try_from(n1).unwrap()], b"ok-before");
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let shut_rc = unsafe { amphora_interpose_shutdown(fd, libc::SHUT_RDWR) };
+            let shut_err = std::io::Error::last_os_error().raw_os_error();
+            let close_rc = unsafe { amphora_interpose_close(fd) };
+            let exit_code = if shut_rc == -1 && shut_err == Some(libc::EPERM) && close_rc == 0 {
+                0
+            } else {
+                42
+            };
+            unsafe { libc::_exit(exit_code) };
+        }
+        let mut status: libc::c_int = 0;
+        let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        assert_eq!(waited, pid);
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+
+        // Parent connection must remain healthy after child's shutdown + close.
+        assert_eq!(amphora_is_shm_fd(fd), 1);
+        assert_eq!(
+            unsafe { amphora_interpose_send(fd, b"after-fork".as_ptr().cast(), 10, 0) },
+            10
+        );
+        let n2 = unsafe { amphora_interpose_recv(fd, rbuf.as_mut_ptr().cast(), rbuf.len(), 0) };
+        assert_eq!(&rbuf[..usize::try_from(n2).unwrap()], b"ok-after");
+
+        assert_eq!(unsafe { amphora_interpose_close(fd) }, 0);
+        srv.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_duplex_concurrent_blocking_recv_and_send() {
+        let _lock = INTERPOSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        use crate::interpose::{
+            amphora_interpose_close, amphora_interpose_connect, amphora_interpose_recv,
+            amphora_interpose_send, amphora_is_shm_fd,
+        };
+        use crate::os_unix::test_support::{accept_one, bind_listener, send_server_handshake};
+        use crate::stream::{ShmCore, ShmIoState, init_shm_header};
+
+        let dir = tempfile::tempdir().unwrap();
+        let uds_path = dir.path().join(".s.PGSQL.15444");
+        let shm_path = dir.path().join(".s.PGSQL.15444.shm");
+        let shm_listener = bind_listener(&shm_path).unwrap();
+        let reader_parked = Arc::new(AtomicBool::new(false));
+        let reader_parked_srv = Arc::clone(&reader_parked);
+
+        let srv = std::thread::spawn(move || {
+            let ctrl = accept_one(&shm_listener).unwrap();
+            let mapping =
+                send_server_handshake(&ctrl, 32768, |m| init_shm_header(m, 32768)).unwrap();
+            let core = ShmCore::new(
+                mapping,
+                crate::os_unix::WakeChannel::from_owned(ctrl),
+                RingSide::Creator,
+                32768,
+                false,
+            );
+            // Wait deterministically until the client's reader thread is blocked inside recv.
+            let start = std::time::Instant::now();
+            while core
+                .mapping
+                .atomic_u32(core.tx.cons_parked)
+                .unwrap()
+                .load(Ordering::Acquire)
+                == 0
+            {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "reader thread never parked inside blocking recv"
+                );
+                std::thread::yield_now();
+            }
+            reader_parked_srv.store(true, Ordering::Release);
+
+            let mut io = ShmIoState::new();
+            let mut buf = [0u8; 64];
+            let n = io
+                .recv_blocking(
+                    &core,
+                    &mut buf,
+                    false,
+                    Some(Duration::from_secs(5)),
+                    core.wake.raw_fd(),
+                )
+                .unwrap();
+            assert_eq!(&buf[..n], b"ping-duplex");
+            io.send_blocking(
+                &core,
+                b"pong-duplex",
+                Some(Duration::from_secs(5)),
+                core.wake.raw_fd(),
+            )
+            .unwrap();
+        });
+
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let uds_bytes = uds_path.to_str().unwrap().as_bytes();
+        for (dst, &b) in addr.sun_path.iter_mut().zip(uds_bytes.iter()) {
+            *dst = b as libc::c_char;
+        }
+        let addrlen = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + uds_bytes.len() + 1)
+            as libc::socklen_t;
+
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(fd >= 0);
+        assert_eq!(
+            unsafe { amphora_interpose_connect(fd, (&raw const addr).cast(), addrlen) },
+            0
+        );
+        assert_eq!(amphora_is_shm_fd(fd), 1);
+
+        let reader = std::thread::spawn(move || {
+            let mut rbuf = [0u8; 32];
+            let n = unsafe { amphora_interpose_recv(fd, rbuf.as_mut_ptr().cast(), rbuf.len(), 0) };
+            assert_eq!(n, 11);
+            assert_eq!(&rbuf[..11], b"pong-duplex");
+        });
+
+        let wait_start = std::time::Instant::now();
+        while !reader_parked.load(Ordering::Acquire) {
+            assert!(wait_start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        // Send while reader is provably parked in blocking `recv` — must complete immediately.
+        let sent = unsafe { amphora_interpose_send(fd, b"ping-duplex".as_ptr().cast(), 11, 0) };
+        assert_eq!(sent, 11);
+
+        reader.join().unwrap();
+        assert_eq!(unsafe { amphora_interpose_close(fd) }, 0);
+        srv.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonblocking_connect_einprogress_honors_timeout_and_completes_on_accept() {
+        let _lock = INTERPOSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        use crate::interpose::{
+            amphora_interpose_close, amphora_interpose_connect, amphora_interpose_getsockopt,
+            amphora_interpose_poll, amphora_interpose_recv, amphora_interpose_send,
+            amphora_is_shm_fd,
+        };
+        use crate::os_unix::test_support::{accept_one, bind_listener, send_server_handshake};
+        use crate::stream::{ShmCore, ShmIoState, init_shm_header};
+
+        let dir = tempfile::tempdir().unwrap();
+        let uds_path = dir.path().join(".s.PGSQL.15445");
+        let shm_path = dir.path().join(".s.PGSQL.15445.shm");
+        let shm_listener = bind_listener(&shm_path).unwrap();
+        let release_accept = Arc::new(AtomicBool::new(false));
+        let release_srv = Arc::clone(&release_accept);
+
+        let srv = std::thread::spawn(move || {
+            let wait_start = std::time::Instant::now();
+            while !release_srv.load(Ordering::Acquire) {
+                assert!(wait_start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            let ctrl = accept_one(&shm_listener).unwrap();
+            let mapping =
+                send_server_handshake(&ctrl, 32768, |m| init_shm_header(m, 32768)).unwrap();
+            let core = ShmCore::new(
+                mapping,
+                crate::os_unix::WakeChannel::from_owned(ctrl),
+                RingSide::Creator,
+                32768,
+                false,
+            );
+            let mut io = ShmIoState::new();
+            let mut buf = [0u8; 32];
+            let n = io
+                .recv_blocking(
+                    &core,
+                    &mut buf,
+                    false,
+                    Some(Duration::from_secs(5)),
+                    core.wake.raw_fd(),
+                )
+                .unwrap();
+            assert_eq!(&buf[..n], b"nb-hi");
+            io.send_blocking(
+                &core,
+                b"nb-ok",
+                Some(Duration::from_secs(5)),
+                core.wake.raw_fd(),
+            )
+            .unwrap();
+        });
+
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let uds_bytes = uds_path.to_str().unwrap().as_bytes();
+        for (dst, &b) in addr.sun_path.iter_mut().zip(uds_bytes.iter()) {
+            *dst = b as libc::c_char;
+        }
+        let addrlen = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + uds_bytes.len() + 1)
+            as libc::socklen_t;
+
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(fd >= 0);
+        let cur_fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, cur_fl | libc::O_NONBLOCK) },
+            0
+        );
+
+        // Server has not accepted yet -> non-blocking connect returns -1 / EINPROGRESS immediately.
+        let rc = unsafe { amphora_interpose_connect(fd, (&raw const addr).cast(), addrlen) };
+        assert_eq!(rc, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINPROGRESS)
+        );
+
+        // Short poll timeout MUST expire cleanly (0) without blocking indefinitely.
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        assert_eq!(unsafe { amphora_interpose_poll(&raw mut pfd, 1, 50) }, 0);
+
+        // Now release server accept -> poll completes handshake and promotes fd to SHM.
+        release_accept.store(true, Ordering::Release);
+        assert_eq!(unsafe { amphora_interpose_poll(&raw mut pfd, 1, 5000) }, 1);
+        assert_ne!(pfd.revents & libc::POLLOUT, 0);
+
+        let mut so_err: libc::c_int = -1;
+        let mut optlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        assert_eq!(
+            unsafe {
+                amphora_interpose_getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&raw mut so_err).cast(),
+                    &raw mut optlen,
+                )
+            },
+            0
+        );
+        assert_eq!(so_err, 0);
+        assert_eq!(amphora_is_shm_fd(fd), 1);
+
+        assert_eq!(
+            unsafe { amphora_interpose_send(fd, b"nb-hi".as_ptr().cast(), 5, 0) },
+            5
+        );
+        let mut rpoll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(
+            unsafe { amphora_interpose_poll(&raw mut rpoll, 1, 5000) },
+            1
+        );
+        let mut rbuf = [0u8; 16];
+        let got = unsafe { amphora_interpose_recv(fd, rbuf.as_mut_ptr().cast(), rbuf.len(), 0) };
+        assert_eq!(&rbuf[..usize::try_from(got).unwrap()], b"nb-ok");
+
+        assert_eq!(unsafe { amphora_interpose_close(fd) }, 0);
+        srv.join().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_kevent_and_kevent64_readiness_wakeup_and_eof() {
+        let _lock = INTERPOSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        use crate::interpose::{
+            amphora_interpose_close, amphora_interpose_connect, amphora_interpose_kevent,
+            amphora_interpose_kevent64, amphora_interpose_recv, amphora_is_shm_fd,
+        };
+        use crate::os_unix::test_support::{accept_one, bind_listener, send_server_handshake};
+        use crate::stream::{ShmCore, ShmIoState, init_shm_header};
+
+        let dir = tempfile::tempdir().unwrap();
+        let uds_path = dir.path().join(".s.PGSQL.15446");
+        let shm_path = dir.path().join(".s.PGSQL.15446.shm");
+        let shm_listener = bind_listener(&shm_path).unwrap();
+        let ready_for_second = Arc::new(AtomicBool::new(false));
+        let ready_srv = Arc::clone(&ready_for_second);
+
+        let srv = std::thread::spawn(move || {
+            let ctrl = accept_one(&shm_listener).unwrap();
+            let mapping =
+                send_server_handshake(&ctrl, 32768, |m| init_shm_header(m, 32768)).unwrap();
+            let core = ShmCore::new(
+                mapping,
+                crate::os_unix::WakeChannel::from_owned(ctrl),
+                RingSide::Creator,
+                32768,
+                false,
+            );
+            let mut io = ShmIoState::new();
+            // 1. Pre-populate SHM ring before client even registers in kqueue.
+            io.send_blocking(
+                &core,
+                b"kq-pre",
+                Some(Duration::from_secs(5)),
+                core.wake.raw_fd(),
+            )
+            .unwrap();
+
+            let start = std::time::Instant::now();
+            while !ready_srv.load(Ordering::Acquire) {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            // 2. Wait until client parks inside kevent64, then write second message.
+            let park_start = std::time::Instant::now();
+            while core
+                .mapping
+                .atomic_u32(core.tx.cons_parked)
+                .unwrap()
+                .load(Ordering::Acquire)
+                == 0
+            {
+                assert!(park_start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            io.send_blocking(
+                &core,
+                b"kq-64",
+                Some(Duration::from_secs(5)),
+                core.wake.raw_fd(),
+            )
+            .unwrap();
+
+            // 3. Wait until client drains `kq-64`, then close SHM cleanly -> EV_EOF.
+            let drain_start = std::time::Instant::now();
+            while core
+                .mapping
+                .atomic_u64(core.tx.head)
+                .unwrap()
+                .load(Ordering::Acquire)
+                < core
+                    .mapping
+                    .atomic_u64(core.tx.tail)
+                    .unwrap()
+                    .load(Ordering::Acquire)
+            {
+                assert!(drain_start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            core.close();
+        });
+
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let uds_bytes = uds_path.to_str().unwrap().as_bytes();
+        for (dst, &b) in addr.sun_path.iter_mut().zip(uds_bytes.iter()) {
+            *dst = b as libc::c_char;
+        }
+        let addrlen = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + uds_bytes.len() + 1)
+            as libc::socklen_t;
+
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(fd >= 0);
+        assert_eq!(
+            unsafe { amphora_interpose_connect(fd, (&raw const addr).cast(), addrlen) },
+            0
+        );
+        assert_eq!(amphora_is_shm_fd(fd), 1);
+
+        let kq = unsafe { libc::kqueue() };
+        assert!(kq >= 0);
+
+        let add_ev = libc::kevent {
+            ident: usize::try_from(fd).unwrap(),
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_ADD | libc::EV_ENABLE,
+            fflags: 0,
+            data: 0,
+            udata: 0xDEADusize as *mut libc::c_void,
+        };
+        let mut out_ev: libc::kevent = unsafe { std::mem::zeroed() };
+        let ts5 = libc::timespec {
+            tv_sec: 5,
+            tv_nsec: 0,
+        };
+        let n1 = unsafe {
+            amphora_interpose_kevent(kq, &raw const add_ev, 1, &raw mut out_ev, 1, &raw const ts5)
+        };
+        assert_eq!(n1, 1);
+        let (ev1_ident, ev1_filter, ev1_data, ev1_udata) = (
+            out_ev.ident,
+            out_ev.filter,
+            out_ev.data,
+            out_ev.udata as usize,
+        );
+        assert_eq!(ev1_ident, usize::try_from(fd).unwrap());
+        assert_eq!(ev1_filter, libc::EVFILT_READ);
+        assert!(ev1_data >= 6);
+        assert_eq!(ev1_udata, 0xDEAD);
+
+        let mut buf = [0u8; 16];
+        let got1 = unsafe { amphora_interpose_recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        assert_eq!(&buf[..usize::try_from(got1).unwrap()], b"kq-pre");
+
+        // Now register on a dedicated `kevent64` kqueue (XNU binds each kq to kevent vs kevent64)
+        // and park waiting for the second message.
+        let kq64 = unsafe { libc::kqueue() };
+        assert!(kq64 >= 0);
+        let add64 = libc::kevent64_s {
+            ident: u64::try_from(fd).unwrap(),
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_ADD | libc::EV_ENABLE,
+            fflags: 0,
+            data: 0,
+            udata: 0xBEEF,
+            ext: [11, 22],
+        };
+        ready_for_second.store(true, Ordering::Release);
+        let mut out64: libc::kevent64_s = unsafe { std::mem::zeroed() };
+        let n2 = unsafe {
+            amphora_interpose_kevent64(
+                kq64,
+                &raw const add64,
+                1,
+                &raw mut out64,
+                1,
+                0,
+                &raw const ts5,
+            )
+        };
+        assert_eq!(
+            n2,
+            1,
+            "kevent64 failed: {:?}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(out64.ident, u64::try_from(fd).unwrap());
+        assert_eq!(out64.filter, libc::EVFILT_READ);
+        assert_eq!(out64.udata, 0xBEEF);
+        assert!(out64.data >= 5);
+
+        let got2 = unsafe { amphora_interpose_recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        assert_eq!(&buf[..usize::try_from(got2).unwrap()], b"kq-64");
+
+        // Server closes -> kevent reports EV_EOF.
+        let mut eof_ev: libc::kevent = unsafe { std::mem::zeroed() };
+        let n3 = unsafe {
+            amphora_interpose_kevent(kq, std::ptr::null(), 0, &raw mut eof_ev, 1, &raw const ts5)
+        };
+        assert_eq!(n3, 1);
+        let eof_flags = eof_ev.flags;
+        assert_ne!(eof_flags & libc::EV_EOF, 0);
+
+        assert_eq!(unsafe { amphora_interpose_close(kq64) }, 0);
+        assert_eq!(unsafe { amphora_interpose_close(kq) }, 0);
+        assert_eq!(unsafe { amphora_interpose_close(fd) }, 0);
+        srv.join().unwrap();
     }
 }
