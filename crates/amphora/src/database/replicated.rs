@@ -25001,6 +25001,17 @@ mod tests {
                     api::REQUEST_MAX,
                 );
                 let (response, written) = mpsc::sync_channel(1);
+                let tail = |driven: &Driven| {
+                    let replica = &driven.owner(leader).replica;
+                    (
+                        replica.applied().index,
+                        replica.core().raft.log().last_index().unwrap(),
+                    )
+                };
+                // The write's own entry, past the log's end as it was asked: an entry before it,
+                // committed and not yet applied, is a tail that applies while the promotion's
+                // barrier takes its round.
+                let (_, asked_at) = tail(&driven);
                 clients[leader]
                     .handle
                     .enqueue(
@@ -25014,16 +25025,9 @@ mod tests {
                         api::REQUEST_MAX,
                     )
                     .unwrap();
-                let tail = |driven: &Driven| {
-                    let replica = &driven.owner(leader).replica;
-                    (
-                        replica.applied().index,
-                        replica.core().raft.log().last_index().unwrap(),
-                    )
-                };
                 reach(&mut driven, &mut pump, "the write appended", |driven| {
                     let (applied, last) = tail(driven);
-                    last > applied
+                    last > asked_at && last > applied
                 });
                 let (applied, last) = tail(&driven);
                 // At once, Unavailable, naming both indexes as the guard read them: the log past
@@ -31825,6 +31829,18 @@ mod tests {
             .unwrap();
         driven.quiet(&mut pump);
         let committed = driven.owner(leader).replica.applied().index;
+        // Reads that need a round: a lease that holds answers them on the caller's thread with
+        // none (replication.md, "Decision (W16A-2)"), so the leader's clock first moves through
+        // the longest lease it may hold.
+        let lease = driven
+            .owner(leader)
+            .replica
+            .core()
+            .raft
+            .config()
+            .lease_read
+            .map_or(0, |lease| lease.lease_duration_ns);
+        driven.advance(leader, Duration::from_nanos(lease));
 
         // Enqueue 8 concurrent ReadIndex requests before the leader Actor drains them.
         let until = driven.until();
