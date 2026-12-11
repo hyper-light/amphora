@@ -4122,7 +4122,7 @@ Live 3-node loopback `sample` profiles on `52f453d9` showed four avoidable walls
   - `amphora.replica` active `Actor::flush` (`storage_redo_bytes`) samples dropped from `591/1,407` (`42.0%`) to `0/1,423` (`0.0%`; Actor thread `95.6%–97.8%` idle in `Bell::wait`).
   - `amphora-procs-replicated leader w=1`: `32.50 -> 51.75 w/s` (`+59.2%`, p50 `29.18 -> 21.25 ms`); `w=8`: `169.50 -> 224.25 w/s` (`+32.3%`).
   - 3-node PG `point_upsert` (`ins_bench`) `c=32`: `103.24 -> 175.53 TPS` (`+70.0%`, latency `310.0 -> 182.3 ms`); `c=1`: `26.37 -> 30.69 TPS` (`+16.4%`).
-- Remaining cross-lane ceiling (out-of-scope `crates/engine` & `crates/amphora/src/memory.rs`): `sample` confirms `72.5%` of `amphora.replica.session` and `~99%` of PG `simple_update` time now sits in `VersionedCursor::refresh_speculative_rows()` (O(N) full B-tree scan on every `op_new_rowid` / `op_no_conflict`) and per-row `StorageMemory::take()` (`task_info` + `__getrlimit` syscalls).
+- What was left after this (the speculative cursor's copy of the whole table, and a reading of the system at each storage charge) is the next decision's.
 
 ### Falsified by
 
@@ -4130,3 +4130,52 @@ Live 3-node loopback `sample` profiles on `52f453d9` showed four avoidable walls
 - `storage_redo_bytes` diverging from `inspect_redo_segments()` total byte length;
 - any coalesced `ReadIndex` waiter observing a pre-arrival snapshot or missing timeout/fencing/shutdown replies;
 - any batched `ProposePgPrepared` committing a conflicting write, dropping a `spent_pg_next_oid` floor, or stalling an idle leader (`c=1`).
+
+## Decision (`W12B-1-UNLOCK`): a speculative statement costs the rows it reads (2026-12-11; built)
+
+### What was wrong
+
+A write on a replicated node runs speculatively: over a snapshot of the committed rows and its batch's chained `VersionedOverlay`s, publishing nothing. Two costs of that grew with the table, not the statement:
+1. **A cursor gathered its whole table.** After every change to the overlay, the next seek, step or rowid read copied every committed row of the tree into memory, merged the overlay over it and sorted the result. On 100,000 accounts one point update took 198 ms.
+2. **Each row copied was charged on its own, and each charge read the system.** `StorageMemory::take` asked `task_info` and `getrlimit` (macOS; `/proc/self/statm` and the cgroup files on Linux, `GetProcessMemoryInfo` on Windows) however few bytes it was asked for.
+
+### The decision
+
+- **A speculative cursor walks the committed leaves as every other cursor does, the chain's rows laid over each leaf's copy** (`crates/engine/storage/versioned/cursor.rs`, `SpeculativeCursor::lay_over`). It keeps only the rows the chain stages on its tree. Going on from a point, the nearest of the leaf's rows and the chain's is taken in turn; a committed row the chain put again or removed is passed over, as `VersionedOverlay::lookup` says. A tree the chain made or dropped has no committed leaves to walk. A copy takes one row where a walk starts and twice the last copy's as it goes on, up to a page's bytes.
+- **What a statement keeps as read is unchanged:** a seek's key or the nearest key before it to the row found, a step's two rows, and the last row to the tree's end for a new rowid. The tests that pin those spans pass on the code before this decision too.
+- **The storage draws on its thread's credit** (`crates/amphora/src/memory.rs`, `Budget::storage_take`): the per-shard slots the sessions already use, with one reading when the credit runs out, which grants up to twice the slot's last grant while the storage's idle credit stays within what it holds. The storage frees on one thread what it took on another, so each slot counts its takes and its gives apart and `Budget::held` subtracts the sums. A holder short of room takes the shards' idle credit back before any lease's spare.
+- **Adds in a transaction of several snapshots fold** (`crates/amphora/src/replication.rs`, `Folded`): one into another to the same column, or into the record the transaction wrote of the row. An add that stays its row's one write is proposed as the first step's, where its bounds are checked past another transaction's add.
+
+### What this does not do
+
+**No statement proposes an add yet.** `Db::record_speculative_escrow` is compiled for tests alone, so a replicated `UPDATE t SET c = c + $1` is a write of the whole row, and two blocks that change one row since the same snapshot still conflict (`40001`). Folding is what such a statement needs of this layer once `postgres/execute.rs` stages one; a step before the last also needs its bounds carried in `Written`, and `readsets::Write::decode` gives every bound to the first step.
+
+After another cursor changes the overlay, a cursor reads the chain's rows of its tree again, so a transaction that puts `k` rows in a table with an index costs `O(k^2)` of its own rows. A range read and a count per tree on `VersionedOverlay` would end that.
+
+### Evidence
+
+Three nodes on one host and one NVMe drive (M5 Max, loopback, `F_FULLFSYNC` 4.2 ms p50 alone), `pgbench -M prepared` at scale 1 (100,000 accounts) and `amphora-bench --repl commit --system amphora-procs --route leader`, 3 s a cell, arms in turn. Other work ran on the host (load 7 to 20), so read the ratios past 2x, not the last digits; raw records and the driver are in the `w12b1_unlock_2026_12_11` metrics. `7e0312ca` is the commit before this one.
+
+| 3-node cell | `52f453d9` | `7e0312ca` | this (each run) |
+|---|---|---|---|
+| PG `simple_update`, 1 / 8 clients, TPS | 2.9 / 5.9 | 5.1 / 7.7 | 27, 17 / 50, 33 |
+| PG `simple_update`, 32 / 64 clients, TPS | 6.4 / 6.4 | 6.2 / 4.1 | 107, 88 / 230, 134 |
+| PG `tpcb_like`, 1 / 8 clients, TPS | 2.9 / 1.0 | 4.4 / 1.1 | 28, 23 / 9.4, 7.8 |
+| PG `tpcb_like`, 8 / 32 / 64 clients, blocks refused `40001` | 78% / - / - | 73% / - / - | 79% / 94% / 96% |
+| PG `point_upsert`, 1 / 32 clients, TPS | 11 / 58 | 19 / 113 | 22, 22 / 150, 136 |
+| SQLite `replicated`, 32 / 128 writers, writes/s | 347 / 286 | 331 / 304 | 977 / 2,781 |
+| SQLite `persisted`, 32 / 128 writers, writes/s | 311 / 348 | 250 / 327 | 309 / 1,189 |
+
+(A dash is a cell with fewer than ten blocks finished.)
+
+- The speculative cursors of one set of statements charged 600,221 B over 500 rows and 59,842,811 B over 50,000 before, and the same bytes over both now.
+- A `sample` of the live leader under `simple_update` finds no copy of a table and no `task_info`; the leader's CPU is idle. The next wall is the Raft log: `hyper-log-io` is busy 98% of the time in a barrier and two flushes a round, about 35 ms with three nodes on one drive.
+- `tpcb_like` at scale 1 is bound by its one branch row: blocks that were too slow to meet now meet there and are refused.
+- At 8 `persisted` writers `7e0312ca` and this run at about half `52f453d9`'s rate (88 to 115 against 162 to 185 writes/s over three rounds, p50 near 80 ms against 42): the earlier decision's doing, not this one's, and open.
+
+### Falsified by
+
+- a speculative statement's charged cursor bytes differing between a table of 500 rows and one of 50,000 (`w12b1_a_speculative_statement_costs_its_own_rows_not_the_tables`);
+- a speculative walk, either way, answering other than a map of the same rows (`a_speculative_cursor_walks_its_chain_over_the_committed_rows_as_one_table`), or keeping a span other than the one it read (`a_speculative_cursor_keeps_exactly_the_spans_it_reads`);
+- `Budget::held` off by a byte with the storage quiet, or more reserved than the limit while threads free what others took (`mb1_storage_charges_freed_on_other_threads_stay_within_the_limit_and_all_come_back`);
+- a folded delta leaving rows its steps applied in turn do not (`w12b1_a_transactions_folded_steps_apply_as_its_steps_one_after_another`).

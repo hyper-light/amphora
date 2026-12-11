@@ -27,7 +27,8 @@ use amphora_engine::storage::versioned::durable::{
     CommitDurability, DurableAdvanceSubscription, RestoredSnapshotMeta, SNAPSHOT_V2_MAGIC,
     SnapshotWriter,
 };
-use amphora_engine::storage::versioned::escrow_bamboo::EscrowSpec;
+use amphora_engine::storage::versioned::escrow_bamboo::{EscrowSpec, patch_record_int_column};
+use amphora_engine::storage::versioned::overflow;
 use amphora_engine::storage::versioned::redo::Op;
 pub(crate) use amphora_engine::storage::versioned::switch::AppliedReadPoint;
 use amphora_engine::storage::versioned::switch::{
@@ -1007,12 +1008,135 @@ pub(crate) fn prepare_at<R>(
     Ok((prepared, answer))
 }
 
+/// What the steps of a transaction of several snapshots wrote, folded into one delta that applies as
+/// the steps one after another do ([`Prepared::from_resolved_pg`]). A row has one whole write at most,
+/// or an add to each of some columns.
+#[derive(Default)]
+struct Folded {
+    /// The first step's operations, then every later step's adds to rows the transaction wrote no
+    /// other way: an add reads no snapshot, so it is checked as the first step's. None where a later
+    /// write of the whole row took an add's place.
+    first: Vec<Option<Op>>,
+    /// The later steps' other operations, one step after another.
+    later: Vec<Option<Op>>,
+    /// Where each row is written.
+    written: std::collections::HashMap<(u64, Vec<u8>), Vec<Place>>,
+}
+
+#[derive(Clone, Copy)]
+enum Place {
+    First(usize),
+    Later(usize),
+}
+
+impl Folded {
+    /// Folds in one operation of the `first` step or of a later one. A row written again keeps its
+    /// first writer's place, so no commit since that writer's snapshot may have changed it, and
+    /// takes its last value.
+    fn push(&mut self, op: Op, first: bool) -> Result<(), Refusal> {
+        let row = match &op {
+            Op::Put { tree, key, .. }
+            | Op::Remove { tree, key }
+            | Op::EscrowAdd { tree, key, .. } => (*tree, key.clone()),
+            _ => {
+                let place = self.room(first);
+                self.set(place, Some(op));
+                return Ok(());
+            }
+        };
+        let mut places = self.written.remove(&row).unwrap_or_default();
+        if let Op::EscrowAdd { col_idx, delta, .. } = op {
+            for place in &places {
+                let held = match place {
+                    Place::First(i) => self.first.get_mut(*i),
+                    Place::Later(i) => self.later.get_mut(*i),
+                };
+                if let Some(held) = held.and_then(Option::as_mut)
+                    && add(held, col_idx, delta)?
+                {
+                    self.written.insert(row, places);
+                    return Ok(());
+                }
+            }
+            let place = self.room(true);
+            self.set(place, Some(op));
+            places.push(place);
+        } else {
+            for spent in places.drain(1.min(places.len())..) {
+                self.set(spent, None);
+            }
+            if places.is_empty() {
+                places.push(self.room(first));
+            }
+            for place in &places {
+                self.set(*place, Some(op.clone()));
+            }
+        }
+        self.written.insert(row, places);
+        Ok(())
+    }
+
+    fn room(&mut self, first: bool) -> Place {
+        let (ops, place): (_, fn(usize) -> Place) = if first {
+            (&mut self.first, Place::First)
+        } else {
+            (&mut self.later, Place::Later)
+        };
+        ops.push(None);
+        place(ops.len().saturating_sub(1))
+    }
+
+    fn set(&mut self, place: Place, op: Option<Op>) {
+        let held = match place {
+            Place::First(i) => self.first.get_mut(i),
+            Place::Later(i) => self.later.get_mut(i),
+        };
+        if let Some(held) = held {
+            *held = op;
+        }
+    }
+}
+
+/// Adds `delta` to column `col_idx` in what the transaction already wrote of the row: its record, or
+/// its add to the same column. False where that is an add to another column, which stands beside it.
+fn add(held: &mut Op, col_idx: u16, delta: i64) -> Result<bool, Refusal> {
+    let past = || {
+        api::invalid(
+            "replicated transaction",
+            "a commutative update the row the transaction wrote has no room for",
+        )
+    };
+    match held {
+        Op::Put { key, value, .. } if !overflow::continues(key, value) => {
+            *value = patch_record_int_column(value, col_idx, |v| {
+                v.checked_add(delta)
+                    .ok_or(amphora_engine::LimboError::IntegerOverflow)
+            })
+            .map_err(|_| past())?;
+            Ok(true)
+        }
+        Op::EscrowAdd {
+            col_idx: col,
+            delta: sum,
+            ..
+        } => {
+            if *col != col_idx {
+                return Ok(false);
+            }
+            *sum = sum.checked_add(delta).ok_or_else(past)?;
+            Ok(true)
+        }
+        _ => Err(past()),
+    }
+}
+
 impl Prepared {
     /// Constructs a proposable [`Prepared`] delta from the last speculative capture of a PostgreSQL
     /// 19 transaction (`Connection::finish_speculative`), its commit checked for `read_set`, and
     /// what its statements wrote under the snapshots before that one, `earlier`, the first of them
-    /// taken at committed Raft `base`. A key written again keeps its first writer's snapshot, since
-    /// which no other commit may have changed it, and its last value.
+    /// taken at committed Raft `base` ([`Folded`]). An add keeps its bounds to be checked past
+    /// another's add only where it is its row's one write: one folded into another or into a record
+    /// is refused past any write of the row, as a plain write is.
     pub(crate) fn from_resolved_pg(
         base: Point,
         orig_schema_cookie: u32,
@@ -1020,58 +1144,43 @@ impl Prepared {
         last: (u64, ResolvedCommit, readsets::LogicalReadSet),
     ) -> Result<Self, Refusal> {
         let (last_index, resolved, last_reads) = last;
+        let mut escrow_specs = resolved.escrow_specs;
         let mut steps = earlier;
         steps.push(Written {
             base_index: last_index,
             ops: resolved.ops,
             read_set: last_reads,
         });
-        let mut ops: Vec<Op> = Vec::new();
-        let mut written: std::collections::HashMap<(u64, Vec<u8>), usize> =
-            std::collections::HashMap::new();
-        let mut read_set = None;
         let mut later = Vec::new();
-        let alone = steps.len() == 1;
-        for step in steps {
-            let before = ops.len();
-            if alone {
-                ops = step.ops;
-            } else {
-                for op in step.ops {
-                    let key = match &op {
-                        Op::Put { tree, key, .. } | Op::Remove { tree, key } => {
-                            Some((*tree, key.clone()))
-                        }
-                        Op::EscrowAdd { .. } => {
-                            return Err(api::invalid(
-                                "replicated transaction",
-                                "a commutative update in a transaction of several snapshots",
-                            ));
-                        }
-                        _ => None,
-                    };
-                    let first = key.as_ref().and_then(|key| written.get(key)).copied();
-                    if let Some(slot) = first.and_then(|at| ops.get_mut(at)) {
-                        *slot = op;
-                        continue;
-                    }
-                    if let Some(key) = key {
-                        written.insert(key, ops.len());
-                    }
-                    ops.push(op);
-                }
+        let mut steps = steps.into_iter();
+        let first = steps.next().ok_or_else(|| {
+            api::invalid("replicated transaction", "a transaction with no snapshot")
+        })?;
+        let read_set = Some(first.read_set);
+        let ops = if steps.len() == 0 {
+            first.ops
+        } else {
+            let mut folded = Folded::default();
+            for op in first.ops {
+                folded.push(op, true)?;
             }
-            if read_set.is_none() {
-                read_set = Some(step.read_set);
-            } else {
-                let added = ops.len().saturating_sub(before);
+            for step in steps {
+                let before = folded.later.len();
+                for op in step.ops {
+                    folded.push(op, false)?;
+                }
                 later.push(readsets::Step {
                     base_index: step.base_index,
-                    ops: u64::try_from(added).map_err(unavailable)?,
+                    ops: u64::try_from(folded.later.len().saturating_sub(before))
+                        .map_err(unavailable)?,
                     read_set: step.read_set,
                 });
             }
-        }
+            let mut ops: Vec<Op> = folded.first.into_iter().flatten().collect();
+            escrow_specs.retain(|spec| ops.contains(&spec.into_redo_op()));
+            ops.extend(folded.later.into_iter().flatten());
+            ops
+        };
         Ok(Self {
             base_index: base.index,
             base_term: base.term,
@@ -1080,7 +1189,7 @@ impl Prepared {
             orig_schema_cookie,
             ops,
             header_delta: resolved.header_delta,
-            escrow_specs: resolved.escrow_specs,
+            escrow_specs,
             read_set,
             later,
             overlay: Some(resolved.overlay),
@@ -6191,5 +6300,249 @@ mod batch_tests {
             vec![(1, "a".into()), (2, "b".into())],
             "apply_batch must preserve exact per-entry raft_index for middle-of-batch PITR cuts"
         );
+    }
+
+    /// A `[NULL, a, b]` record, as a table with a rowid alias and two integers keeps it.
+    fn two_ints(a: i64, b: i64) -> Vec<u8> {
+        let mut out = vec![4u8, 0, 6, 6];
+        out.extend_from_slice(&a.to_be_bytes());
+        out.extend_from_slice(&b.to_be_bytes());
+        out
+    }
+
+    /// Applies `ops` to `rows` as a follower does: a put and a removal of the row, an add to the
+    /// column's value as it stands.
+    fn applied(rows: &mut std::collections::BTreeMap<Vec<u8>, (i64, i64)>, ops: &[Op]) {
+        use amphora_engine::storage::versioned::escrow_bamboo::read_record_int_column;
+        for op in ops {
+            match op {
+                Op::Put { key, value, .. } => {
+                    let int = |col| read_record_int_column(value, col).unwrap().unwrap();
+                    rows.insert(key.clone(), (int(1), int(2)));
+                }
+                Op::Remove { key, .. } => {
+                    rows.remove(key);
+                }
+                Op::EscrowAdd {
+                    key,
+                    col_idx,
+                    delta,
+                    ..
+                } => {
+                    let row = rows.get_mut(key).expect("an add to no row");
+                    *(if *col_idx == 1 {
+                        &mut row.0
+                    } else {
+                        &mut row.1
+                    }) += delta;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// Do: capture transactions of one to four snapshots, seeded, over eight rows of two integers,
+    /// each step over the ones before it, its statements putting rows, removing them and adding to
+    /// either column; fold each into a delta. Expect: the delta, applied, leaves the rows the steps
+    /// leave applied one after another; each add still carrying its bounds is the one write of its
+    /// column, and the steps count the operations they hold (W12B-1, `AC-T1.9.1`).
+    #[test]
+    fn w12b1_a_transactions_folded_steps_apply_as_its_steps_one_after_another() {
+        use amphora_engine::storage::versioned::escrow_bamboo::{EscrowEligibility, IntDomain};
+        use amphora_engine::storage::versioned::memory::Capped;
+        const TREE: u64 = 5;
+        let wide = |a: i64| 1_000_000_000_000 + a;
+        let eligible = EscrowEligibility {
+            has_returning: false,
+            read_col_before: false,
+            read_col_after: false,
+            has_triggers: false,
+            has_secondary_index_on_col: false,
+            has_foreign_key: false,
+            is_generated_col: false,
+            has_multi_col_check: false,
+            is_non_null_int_cell: true,
+            affected_rows: 1,
+        };
+        let mut rng = 0x5EED_u64;
+        let mut under = |bound: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % bound
+        };
+        let (mut kept, mut spent) = (0, 0);
+        for round in 0..400 {
+            let before: std::collections::BTreeMap<Vec<u8>, (i64, i64)> = (0..8i64)
+                .map(|r| (rowid_key(r).to_vec(), (wide(r), wide(-r))))
+                .collect();
+            let mut rows = before.clone();
+            let (mut earlier, mut last, mut parent) = (Vec::new(), None, None);
+            let steps = 1 + under(4);
+            for step in 0..steps {
+                let source = Arc::new(Capped::new(1 << 24));
+                let header = Default::default();
+                let mut ov = VersionedOverlay::new(source, parent.take(), 1, 0, header, 8);
+                for _ in 0..=under(4) {
+                    let key = rowid_key(i64::try_from(under(8)).unwrap()).to_vec();
+                    let by = i64::try_from(under(1_000)).unwrap() - 500;
+                    match (under(5), rows.get(&key).copied()) {
+                        (0, _) => {
+                            ov.put(TREE, key.clone(), two_ints(wide(by), wide(round)))
+                                .unwrap();
+                            rows.insert(key, (wide(by), wide(round)));
+                        }
+                        (1, _) => {
+                            ov.remove(TREE, key.clone()).unwrap();
+                            rows.remove(&key);
+                        }
+                        (_, None) => {}
+                        (_, Some((mut a, mut b))) => {
+                            let col_idx = 1 + u16::try_from(under(2)).unwrap();
+                            *(if col_idx == 1 { &mut a } else { &mut b }) += by;
+                            let spec = EscrowSpec {
+                                tree: TREE,
+                                key: key.clone(),
+                                col_idx,
+                                delta: by,
+                                domain: IntDomain::Int8,
+                                min_bound: None,
+                                max_bound: None,
+                                where_min: None,
+                                where_max: None,
+                                max_inline_bytes: 256,
+                            };
+                            ov.put_escrow_or_demote(spec, two_ints(a, b), eligible)
+                                .unwrap();
+                            rows.insert(key, (a, b));
+                        }
+                    }
+                }
+                let resolved = ov.into_resolved_commit();
+                parent = Some(Arc::clone(&resolved.overlay));
+                let reads = readsets::LogicalReadSet::default();
+                if step + 1 == steps {
+                    last = Some((10 + step, resolved, reads));
+                } else {
+                    earlier.push(Written {
+                        base_index: 10 + step,
+                        ops: resolved.ops,
+                        read_set: reads,
+                    });
+                }
+            }
+            let last = last.unwrap();
+            let offered = last.1.escrow_specs.len();
+            let base = Point { index: 10, term: 2 };
+            let prepared = Prepared::from_resolved_pg(base, 1, earlier, last).unwrap();
+            let mut folded = before.clone();
+            applied(&mut folded, &prepared.ops);
+            assert_eq!(folded, rows, "round {round}: {:?}", prepared.ops);
+            for spec in &prepared.escrow_specs {
+                let writes = prepared.ops.iter().filter(|op| match op {
+                    Op::Put { key, .. } | Op::Remove { key, .. } => *key == spec.key,
+                    Op::EscrowAdd { key, col_idx, .. } => {
+                        *key == spec.key && *col_idx == spec.col_idx
+                    }
+                    _ => false,
+                });
+                if steps > 1 {
+                    assert_eq!(writes.count(), 1, "round {round}: {spec:?}");
+                }
+                kept += 1;
+            }
+            spent += offered - prepared.escrow_specs.len();
+            let counted: u64 = prepared.later.iter().map(|step| step.ops).sum();
+            assert!(counted <= prepared.ops.len() as u64);
+            let read = Prepared::decode(&prepared.encode().unwrap()).unwrap();
+            assert_eq!((read.ops, read.later), (prepared.ops, prepared.later));
+        }
+        assert!(
+            kept > 0 && spent > 0,
+            "{kept} adds kept their bounds, {spent} lost them"
+        );
+    }
+
+    /// Do: end a transaction of two snapshots with an add of 5 to a row, beside its own insert, and
+    /// rebase it past another's add of 7 to the same column committed since both snapshots; then past
+    /// another's write of the whole row. Expect: the first allowed and the second refused, as one
+    /// snapshot's add is (W12B-1, `AC-T1.9.1`).
+    #[test]
+    fn w12b1_an_add_in_a_transactions_last_step_rebases_past_anothers_add() {
+        use amphora_engine::storage::versioned::escrow_bamboo::IntDomain;
+        use amphora_engine::storage::versioned::memory::Capped;
+        let (tree, key) = (5u64, rowid_key(1).to_vec());
+        let spec = EscrowSpec {
+            tree,
+            key: key.clone(),
+            col_idx: 1,
+            delta: 5,
+            domain: IntDomain::Int8,
+            min_bound: None,
+            max_bound: None,
+            where_min: None,
+            where_max: None,
+            max_inline_bytes: 256,
+        };
+        let overlay = VersionedOverlay::new(
+            Arc::new(Capped::new(1 << 20)),
+            None,
+            1,
+            0,
+            Default::default(),
+            8,
+        );
+        let mut resolved = overlay.into_resolved_commit();
+        resolved.ops = vec![spec.into_redo_op()];
+        resolved.escrow_specs = vec![spec];
+        let insert = Op::Put {
+            tree: 6,
+            key: rowid_key(9).to_vec(),
+            value: two_ints(1, 1),
+        };
+        let reads = readsets::LogicalReadSet::default;
+        let earlier = vec![Written {
+            base_index: 10,
+            ops: vec![insert.clone()],
+            read_set: reads(),
+        }];
+        let base = Point { index: 10, term: 2 };
+        let prepared =
+            Prepared::from_resolved_pg(base, 1, earlier, (11, resolved, reads())).unwrap();
+        let write = readsets::Write::decode(&prepared.encode().unwrap()).unwrap();
+        let rebased_past = |op: Op| {
+            let intervening = [(
+                12,
+                readsets::Wrote::Delta {
+                    ops: vec![op],
+                    header_delta: None,
+                },
+            )];
+            readsets::validate_rebase(
+                std::slice::from_ref(&write),
+                &readsets::RebaseContext {
+                    orig_base_index: 10,
+                    applied_index: 11,
+                    intervening: &intervening,
+                    prior_unapplied: &[],
+                    internal_trees: &[],
+                    is_byte_order: |_: u64| true,
+                    unique: &Default::default(),
+                    read_applied_row: |_: u64, _: &[u8]| Some(two_ints(100, 100)),
+                },
+            )
+        };
+        assert!(rebased_past(Op::EscrowAdd {
+            tree,
+            key: key.clone(),
+            col_idx: 1,
+            delta: 7,
+        }));
+        assert!(!rebased_past(Op::Put {
+            tree,
+            key,
+            value: two_ints(3, 3),
+        }));
+        assert!(!rebased_past(insert));
     }
 }

@@ -2263,6 +2263,98 @@ fn replicated_pg_read_committed_block_reads_later_commits_after_its_own_write() 
     cluster.shutdown_all();
 }
 
+/// Do: on a table of 20,000 rows, from two sessions on each node at once, run READ COMMITTED blocks
+/// as pgbench's tpcb-like does: one account's balance up by a delta, read back, its teller's, the one
+/// branch's, and a row of history; a block refused 40001 is counted and left. Expect: no other refusal;
+/// each node then holds the sums of the blocks that committed and of no other, in the accounts, the
+/// tellers, the branch and the history alike (W12B-1, `AC-T1.9.1`).
+#[test]
+fn replicated_pg_blocks_of_several_statements_leave_the_balances_of_those_that_committed() {
+    const WRITERS: usize = 6;
+    const BLOCKS: usize = 12;
+    let cluster = PgCluster::start();
+    let mut setup = PgClient::log_in_alice(cluster.pg_addr(0));
+    for (table, balance, rows) in [
+        ("accounts", "ab", 20_000),
+        ("tellers", "tb", 3),
+        ("branches", "bb", 1),
+    ] {
+        setup
+            .simple(&format!(
+                "CREATE TABLE {table} (id int NOT NULL, {balance} int NOT NULL)"
+            ))
+            .assert_ok(table);
+        let rows: String = (1..=rows).map(|id| format!("{id}\t0\n")).collect();
+        setup
+            .copy_from_stdin(&format!("COPY {table} FROM STDIN"), &[rows.as_bytes()])
+            .assert_ok(table);
+        setup
+            .simple(&format!("ALTER TABLE {table} ADD PRIMARY KEY (id)"))
+            .assert_ok(table);
+    }
+    setup
+        .simple("CREATE TABLE history (tid int, aid int, delta int)")
+        .assert_ok("history");
+
+    let sessions: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let addr = cluster.pg_addr(writer % 3);
+            std::thread::spawn(move || {
+                let mut session = PgClient::log_in_alice(addr);
+                let (mut sum, mut committed, mut refused) = (0i64, 0usize, 0usize);
+                for block in 0..BLOCKS {
+                    let delta = i64::try_from(writer * 1_000 + block).unwrap() - 2_500;
+                    let aid = 1 + (writer * 7_919 + block * 104_729) % 20_000;
+                    let tid = 1 + (writer + block) % 3;
+                    let mut answers = vec![session.simple("BEGIN")];
+                    for statement in [
+                        format!("UPDATE accounts SET ab = ab + {delta} WHERE id = {aid}"),
+                        format!("SELECT ab FROM accounts WHERE id = {aid}"),
+                        format!("UPDATE tellers SET tb = tb + {delta} WHERE id = {tid}"),
+                        format!("UPDATE branches SET bb = bb + {delta} WHERE id = 1"),
+                        format!("INSERT INTO history VALUES ({tid}, {aid}, {delta})"),
+                        "COMMIT".to_owned(),
+                    ] {
+                        answers.push(session.simple(&statement));
+                    }
+                    match answers.iter().find_map(QueryResult::first_sqlstate) {
+                        None => {
+                            sum += delta;
+                            committed += 1;
+                        }
+                        Some("40001") => refused += 1,
+                        Some(other) => panic!("writer {writer} block {block} refused {other}"),
+                    }
+                }
+                (sum, committed, refused)
+            })
+        })
+        .collect();
+    let (mut sum, mut committed, mut refused) = (0, 0, 0);
+    for session in sessions {
+        let (each, done, lost) = session.join().unwrap();
+        (sum, committed, refused) = (sum + each, committed + done, refused + lost);
+    }
+    assert!(committed > 0, "no block committed, {refused} refused");
+    assert_eq!(committed + refused, WRITERS * BLOCKS);
+    for node in 0..3 {
+        let mut session = PgClient::log_in_alice(cluster.pg_addr(node));
+        for total in [
+            "SELECT sum(ab) FROM accounts",
+            "SELECT sum(tb) FROM tellers",
+            "SELECT bb FROM branches",
+            "SELECT sum(delta) FROM history",
+        ] {
+            assert_eq!(one_value(&mut session, total), sum.to_string(), "{total}");
+        }
+        assert_eq!(
+            one_value(&mut session, "SELECT count(*) FROM history"),
+            committed.to_string()
+        );
+    }
+    cluster.shutdown_all();
+}
+
 /// Do: pipeline INSERT, SELECT and SELECT before one Sync, then three INSERTs whose second is a
 /// duplicate, on every node. Expect: each request's replies in its turn, the RowDescription before
 /// its rows, and the ErrorResponse after the replies of the statement before it, with nothing of the

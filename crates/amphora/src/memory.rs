@@ -13,7 +13,7 @@
 
 use amphora_api::Refusal;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -474,12 +474,25 @@ struct UseSlot {
     credit: AtomicU64,
 }
 
+/// What the versioned storage charged through one slot ([`Budget::storage_take`]). It frees on one
+/// thread what it took on another, so a slot counts both apart, each a running total that wraps, and
+/// the bytes the storage holds are the slots' takes less the slots' gives.
+#[derive(Default)]
+struct StorageSlot {
+    taken: AtomicU64,
+    given: AtomicU64,
+    /// The bytes the slot's last reading of the system granted: its next grants up to twice them,
+    /// and a give leaves no more than them here as credit.
+    grant: AtomicU64,
+}
+
 /// 128-byte cache-line-aligned per-shard memory credit bank eliminating cross-core false sharing
 /// across Apple Silicon (128 B lines) and x86_64/arm64 (64 B adjacent-line prefetcher pairs).
 #[repr(align(128))]
 #[derive(Default)]
 struct ShardSlot {
     uses: [UseSlot; 5],
+    storage: StorageSlot,
 }
 
 impl ShardSlot {
@@ -523,7 +536,8 @@ fn shard_slot_count() -> usize {
 pub struct Budget {
     readings: Box<dyn Readings>,
     /// Total bytes reserved against the OS limit per [`Use`]:
-    /// `direct_held[u] + sum_s (shards[s].uses[u].live + shards[s].uses[u].credit)`.
+    /// `direct_held[u] + sum_s (shards[s].uses[u].live + shards[s].uses[u].credit)`, and for
+    /// [`Use::Caches`] what the versioned storage holds ([`StorageSlot`]) besides.
     reserved: [AtomicU64; 5],
     /// Live bytes held outside per-shard credit slots (`Budget::take`, `Budget::hold`, and
     /// off-shard `Lease`s).
@@ -921,14 +935,7 @@ pub struct StorageMemory(pub Arc<Budget>);
 
 impl amphora_engine::storage::versioned::memory::Source for StorageMemory {
     fn take(&self, what: &'static str, bytes: u64) -> amphora_engine::Result<()> {
-        let held = match self.0.hold_direct_between(Use::Caches, bytes, bytes) {
-            (Ok(_), _) => Ok(()),
-            (Err(Refusal::TooLarge { .. }), Some(limit)) if bytes <= limit => {
-                self.0.reclaim();
-                self.0.hold(Use::Caches, bytes)
-            }
-            (Err(other), _) => Err(other),
-        };
+        let held = self.0.storage_take(bytes);
         held.map_err(|refusal| match refusal {
             Refusal::TooLarge { limit, .. } => {
                 amphora_engine::LimboError::MemoryBudget(Box::new(amphora_engine::BudgetFull {
@@ -945,7 +952,7 @@ impl amphora_engine::storage::versioned::memory::Source for StorageMemory {
     }
 
     fn give(&self, bytes: u64) {
-        self.0.give(Use::Caches, bytes);
+        self.0.storage_give(bytes);
     }
 
     fn room(&self) -> amphora_engine::Result<u64> {
@@ -988,6 +995,127 @@ impl Budget {
     fn current_shard_slot(&self) -> Option<usize> {
         let shard = hyper_rt::registry::current_shard()?;
         usize::from(shard).checked_rem(self.shards.len())
+    }
+
+    /// The slot the calling thread charges the versioned storage through: its shard's, or off a shard
+    /// the one its place among the process's threads gives it, so threads share one only past the
+    /// slots there are.
+    fn storage_slot(&self) -> usize {
+        static THREADS: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static PLACE: usize = THREADS.fetch_add(1, Ordering::Relaxed);
+        }
+        self.current_shard_slot().unwrap_or_else(|| {
+            PLACE
+                .with(|place| *place)
+                .checked_rem(self.shards.len())
+                .unwrap_or(0)
+        })
+    }
+
+    /// `bytes` more held by the versioned storage ([`StorageMemory`]), from its thread's slot of
+    /// [`Use::Caches`] credit, with no reading of the system while the credit lasts. Once it runs
+    /// out one reading grants them, and up to twice the slot's last grant while the storage's idle
+    /// credit stays within the bytes it holds: a [`Lease`]'s rule (docs/design/memory.md, decision
+    /// 2), so `n` equal takes read the system `O(log n)` times. The credit is any holder's who is
+    /// short of room ([`Budget::reclaim`]).
+    fn storage_take(&self, bytes: u64) -> Result<(), Refusal> {
+        let at = self.storage_slot();
+        let Some(slot) = self.shards.get(at) else {
+            return self
+                .take_direct_between(Use::Caches, bytes, bytes)
+                .map(|_| ());
+        };
+        let credit = &slot.of(Use::Caches).credit;
+        let spent = credit.try_update(Ordering::SeqCst, Ordering::SeqCst, |credit| {
+            credit.checked_sub(bytes).filter(|_| credit > 0)
+        });
+        if spent.is_err() {
+            let twice = slot.storage.grant.load(Ordering::SeqCst).saturating_mul(2);
+            let ahead = if self.waited_on() {
+                0
+            } else {
+                let held = self.held(Use::Caches);
+                twice
+                    .saturating_sub(bytes)
+                    .min(held.saturating_sub(self.idle_credit(Use::Caches)))
+            };
+            let granted = self.storage_reserve(bytes, bytes.saturating_add(ahead))?;
+            slot.storage.grant.store(granted, Ordering::SeqCst);
+            let excess = granted.saturating_sub(bytes);
+            if excess > 0 {
+                credit.fetch_add(excess, Ordering::SeqCst);
+                if self.waited_on() {
+                    self.reclaim_one_shard_and_wake(at, Use::Caches);
+                }
+            }
+        }
+        slot.storage.taken.fetch_add(bytes, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Between `least` and `most` more of [`Use::Caches`] reserved for the versioned storage, from
+    /// one reading of the system. Refused for room the limit could hold, every holder's idle credit
+    /// is taken back and `least` asked again.
+    fn storage_reserve(&self, least: u64, most: u64) -> Result<u64, Refusal> {
+        match self.hold_between(Use::Caches, least, most) {
+            (Err(Refusal::TooLarge { .. }), Some(limit)) if least <= limit => {}
+            (held, _) => return held,
+        }
+        self.reclaim();
+        match self.hold_between(Use::Caches, least, least) {
+            (Err(Refusal::TooLarge { .. }), _) if self.try_reclaim_all_shards() => {
+                self.hold_between(Use::Caches, least, least).0
+            }
+            (held, _) => held,
+        }
+    }
+
+    /// `bytes` the versioned storage held given back, whatever thread took them: its thread's slot's
+    /// credit up to what the slot's last reading granted, the rest the budget's at once, and all of
+    /// them while a holder waits for room. Reads no system limit.
+    fn storage_give(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let at = self.storage_slot();
+        let Some(slot) = self.shards.get(at) else {
+            self.give(Use::Caches, bytes);
+            return;
+        };
+        let credit = &slot.of(Use::Caches).credit;
+        let kept = slot
+            .storage
+            .grant
+            .load(Ordering::SeqCst)
+            .saturating_sub(credit.load(Ordering::SeqCst))
+            .min(bytes);
+        // They leave what the storage holds first, so it never counts as holding bytes another
+        // holder may already have.
+        slot.storage.given.fetch_add(bytes, Ordering::SeqCst);
+        if kept > 0 {
+            credit.fetch_add(kept, Ordering::SeqCst);
+        }
+        let back = bytes.saturating_sub(kept);
+        if back > 0 {
+            self.sub_reserved(Use::Caches, back);
+            self.waiters.given();
+        }
+        if self.waited_on() {
+            self.reclaim_one_shard_and_wake(at, Use::Caches);
+        }
+    }
+
+    /// The bytes the versioned storage holds: every slot's gives are read before any slot's takes,
+    /// so a byte's give is never counted without its take.
+    fn storage_held(&self) -> u64 {
+        let given = self.shards.iter().fold(0u64, |sum, shard| {
+            sum.wrapping_add(shard.storage.given.load(Ordering::SeqCst))
+        });
+        let taken = self.shards.iter().fold(0u64, |sum, shard| {
+            sum.wrapping_add(shard.storage.taken.load(Ordering::SeqCst))
+        });
+        taken.wrapping_sub(given)
     }
 
     /// Transfers `bytes` of live balance between shard slots when a shard-backed `Lease`
@@ -1300,8 +1428,14 @@ impl Budget {
         let sharded = self.shards.iter().fold(0u64, |sum, shard| {
             sum.saturating_add(shard.of(used).live.load(Ordering::Acquire))
         });
+        let storage = if used == Use::Caches {
+            self.storage_held()
+        } else {
+            0
+        };
         direct
             .saturating_add(sharded)
+            .saturating_add(storage)
             .min(self.reserved_bytes(used))
     }
 
@@ -1392,9 +1526,9 @@ impl Budget {
         (held, limit)
     }
 
-    /// As [`Budget::hold_between`]; refused for room the limit could hold, the idle credit of
-    /// other holders reclaimed and asked once more, and the queues told of the pressure if it is
-    /// refused again. Updates `reserved` only.
+    /// As [`Budget::hold_between`]; refused for room the limit could hold, the shards' idle credit
+    /// then every other holder's reclaimed and the bytes asked again after each, and the queues told
+    /// of the pressure if they are refused still. Updates `reserved` only.
     fn take_between(&self, used: Use, least: u64, most: u64) -> Result<u64, Refusal> {
         let could_fit = |refusal: &Refusal, limit: Option<u64>| {
             matches!(refusal, Refusal::TooLarge { .. }) && limit.is_some_and(|limit| least <= limit)
@@ -1402,6 +1536,13 @@ impl Budget {
         match self.hold_between(used, least, most) {
             (Err(refusal), limit) if could_fit(&refusal, limit) => {}
             (held, _) => return held,
+        }
+        // The shards' idle credit is no holder's own, so it goes before any lease's spare does.
+        if self.reclaim_all_shards() {
+            self.waiters.given();
+            if let (Ok(granted), _) = self.hold_between(used, least, most) {
+                return Ok(granted);
+            }
         }
         self.reclaim();
         let (held, limit) = self.hold_between(used, least, most);
@@ -3097,5 +3238,134 @@ pub(crate) mod tests {
             assert_eq!(Use::ALL.map(|used| budget.held(used)), [0; 5]);
             assert_eq!(Use::ALL.map(|used| budget.reserved_bytes(used)), [0; 5]);
         }
+    }
+
+    /// W12B-1 (`AC-MB.1.1`, `AC-MB.1.2`): the versioned storage reads the system as its credit runs
+    /// out, not at each charge. Do: take 10,000 charges of 100 B through the storage's source, give
+    /// them all back, then take and give 100 B 10,000 times; on another thread give back 500 charges
+    /// this one took. Expect: at most `1 + ceil(log2 10,000)` readings for the run and one more for all
+    /// the rest; what the storage holds exact after each part, and nothing at the end.
+    #[test]
+    fn mb1_the_storage_reads_the_system_as_its_credit_runs_out_not_at_each_charge() {
+        use amphora_engine::storage::versioned::memory::Source;
+        const CHARGES: u64 = 10_000;
+        let (budget, reads) = counted(&Fed::new(Some(1 << 30), Some(0)));
+        let storage = StorageMemory(Arc::clone(&budget));
+        for _ in 0..CHARGES {
+            storage.take("a row", 100).unwrap();
+        }
+        assert_eq!(budget.held(Use::Caches), CHARGES * 100);
+        let run = reads.load(Ordering::SeqCst);
+        assert!(run <= 1 + 14, "{run} readings for {CHARGES} charges");
+        for _ in 0..CHARGES {
+            storage.give(100);
+        }
+        assert_eq!(budget.held(Use::Caches), 0);
+        for _ in 0..CHARGES {
+            storage.take("a row", 100).unwrap();
+            storage.give(100);
+        }
+        for _ in 0..500 {
+            storage.take("a row", 100).unwrap();
+        }
+        assert_eq!(budget.held(Use::Caches), 50_000);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..500 {
+                    storage.give(100);
+                }
+            });
+        });
+        let rest = reads.load(Ordering::SeqCst) - run;
+        assert!(rest <= 1, "{rest} readings past the run");
+        assert_eq!(Use::ALL.map(|used| budget.held(used)), [0; 5]);
+    }
+
+    /// W12B-1 (`AC-MB.1.1`): the storage's credit is any other holder's who is short of room, and
+    /// takes nothing from the refusals. Do: under a 10,000 B limit take 3,000 B and 3,000 B more for
+    /// the storage, which leaves it credit; take the 4,000 B left for images; then ask the storage for
+    /// one byte more; give a 3,000 B charge back and ask 3,001 B, then 3,000 B. Expect: the images
+    /// granted; the byte and the 3,001 B refused `MemoryBudget` naming what was asked, the bytes held
+    /// and the room; the 3,000 B granted.
+    #[test]
+    fn mb1_the_storages_credit_is_room_to_every_other_use_and_refuses_as_before() {
+        use amphora_engine::storage::versioned::memory::Source;
+        let budget = Budget::new(Box::new(Fed::new(Some(10_000), Some(0))));
+        let storage = StorageMemory(Arc::clone(&budget));
+        storage.take("rows", 3_000).unwrap();
+        storage.take("rows", 3_000).unwrap();
+        assert!(
+            budget.idle_credit(Use::Caches) > 0,
+            "no credit to take back"
+        );
+        let images = budget.take(Use::Images, 4_000).unwrap();
+        let refused = |asked: u64, held: u64| match storage.take("rows", asked) {
+            Err(amphora_engine::LimboError::MemoryBudget(full)) => {
+                assert_eq!(
+                    (full.what, full.asked, full.held, full.limit),
+                    ("rows", asked, held, 6_000)
+                );
+            }
+            other => panic!("{asked} B past the room answered {other:?}"),
+        };
+        refused(1, 6_000);
+        storage.give(3_000);
+        refused(3_001, 3_000);
+        storage.take("rows", 3_000).unwrap();
+        storage.give(6_000);
+        drop(images);
+        assert_eq!(Use::ALL.map(|used| budget.held(used)), [0; 5]);
+    }
+
+    /// W12B-1 (`AC-MB.1.1`, `AC-MB.1.2`): storages charged and freed on many threads, each freeing
+    /// what another took, never pass the limit between them and leave nothing held. Do: eight
+    /// threads pass 2,000 charges each round a ring while two more take and drop images under a
+    /// limit they can't all fit. Expect: never more held than the limit, and nothing at the end with
+    /// the idle credit taken back.
+    #[test]
+    fn mb1_storage_charges_freed_on_other_threads_stay_within_the_limit_and_all_come_back() {
+        use amphora_engine::storage::versioned::memory::Source;
+        const LIMIT: u64 = 200_000;
+        const RING: usize = 8;
+        let budget = Budget::new(Box::new(Fed::new(Some(LIMIT), Some(0))));
+        let (senders, receivers): (Vec<_>, Vec<_>) =
+            (0..RING).map(|_| std::sync::mpsc::channel::<u64>()).unzip();
+        std::thread::scope(|scope| {
+            let mut senders = senders.into_iter().cycle().skip(1);
+            for receiver in receivers {
+                let (budget, next) = (&budget, senders.next().unwrap());
+                scope.spawn(move || {
+                    let storage = StorageMemory(Arc::clone(budget));
+                    for i in 0..2_000u64 {
+                        let bytes = 64 + i % 700;
+                        if storage.take("a row", bytes).is_ok() {
+                            next.send(bytes).unwrap();
+                        }
+                        if let Ok(bytes) = receiver.try_recv() {
+                            storage.give(bytes);
+                        }
+                    }
+                    drop(next);
+                    for bytes in receiver {
+                        storage.give(bytes);
+                    }
+                });
+            }
+            drop(senders);
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    for _ in 0..2_000 {
+                        drop(budget.take(Use::Images, 40_000));
+                        let reserved = Use::ALL
+                            .iter()
+                            .fold(0, |sum, used| sum + budget.reserved_bytes(*used));
+                        assert!(reserved <= LIMIT, "{reserved} B reserved of {LIMIT}");
+                    }
+                });
+            }
+        });
+        assert_eq!(Use::ALL.map(|used| budget.held(used)), [0; 5]);
+        budget.reclaim();
+        assert_eq!(Use::ALL.map(|used| budget.reserved_bytes(used)), [0; 5]);
     }
 }

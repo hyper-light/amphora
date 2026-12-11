@@ -5031,3 +5031,220 @@ fn install_snapshot_validated_deferred_unlink_advances_attempted_gen() {
         );
     }
 }
+
+/// A source of memory that counts the bytes speculative cursors ask it for.
+struct Metered {
+    room: Capped,
+    cursors: std::sync::atomic::AtomicU64,
+}
+
+impl amphora_engine::storage::versioned::memory::Source for Metered {
+    fn take(&self, what: &'static str, bytes: u64) -> amphora_engine::Result<()> {
+        if what == "speculative_cursor_rows" {
+            self.cursors
+                .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.room.take(what, bytes)
+    }
+
+    fn give(&self, bytes: u64) {
+        self.room.give(bytes);
+    }
+
+    fn room(&self) -> amphora_engine::Result<u64> {
+        self.room.room()
+    }
+}
+
+/// Do: capture the same statements speculatively over a table of 500 rows and one of 50,000: a row
+/// changed by its rowid and by a unique key, a row put with no rowid, both ends read, a few rows read
+/// each way from a key, and the last row removed before another is put. Expect: the answers SQLite
+/// gives, and the cursors' rows charged the same bytes over both tables: a statement costs the rows
+/// it reads and the transaction's own, never the table's (W12B-1, `AC-NS.2.1`, `AC-MB.1.1`).
+#[test]
+fn w12b1_a_speculative_statement_costs_its_own_rows_not_the_tables() {
+    // Rowids of one width in a record over both tables, so their rows are the same bytes.
+    const BASE: i64 = 1 << 20;
+    let mut charged = Vec::new();
+    for rows in [500i64, 50_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(Metered {
+            room: Capped::new(1 << 30),
+            cursors: std::sync::atomic::AtomicU64::new(0),
+        });
+        let (db, conn) =
+            open_versioned_sqlite(&dir.path().join("rows.db"), Some(source.clone()), None);
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT UNIQUE, v INTEGER)")
+            .unwrap();
+        conn.execute(format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) \
+             INSERT INTO t SELECT {BASE} + i, printf('k%08d', i), i % 100 FROM n"
+        ))
+        .unwrap();
+        let values = |sql: String| -> Vec<i64> {
+            query_rows(&conn, &sql)
+                .iter()
+                .map(|row| match row[0] {
+                    Value::Numeric(amphora_engine::Numeric::Integer(n)) => n,
+                    ref other => panic!("expected integer for `{sql}`, got {other:?}"),
+                })
+                .collect()
+        };
+        let last = BASE + rows;
+        let seventh = BASE + 7;
+        let _shared = conn.begin_speculative(None).unwrap();
+        conn.execute(format!("UPDATE t SET v = -7 WHERE id = {seventh}"))
+            .unwrap();
+        conn.execute("UPDATE t SET v = -9 WHERE k = 'k00000009'")
+            .unwrap();
+        conn.execute("INSERT INTO t(k, v) VALUES ('new', 1)")
+            .unwrap();
+        assert_eq!(query_i64(&conn, "SELECT min(id) FROM t"), BASE + 1);
+        assert_eq!(query_i64(&conn, "SELECT max(id) FROM t"), last + 1);
+        for (walk, want) in [
+            (
+                format!("id > {} ORDER BY id LIMIT 3", BASE + 6),
+                vec![-7, 8, -9],
+            ),
+            (format!("id >= {seventh} ORDER BY id LIMIT 1"), vec![-7]),
+            (
+                format!("id < {} ORDER BY id DESC LIMIT 3", BASE + 10),
+                vec![-9, 8, -7],
+            ),
+            (
+                format!("id <= {seventh} ORDER BY id DESC LIMIT 2"),
+                vec![-7, 6],
+            ),
+        ] {
+            assert_eq!(
+                values(format!("SELECT v FROM t WHERE {walk}")),
+                want,
+                "{walk}"
+            );
+        }
+        conn.execute("DELETE FROM t WHERE k = 'new'").unwrap();
+        conn.execute(format!("DELETE FROM t WHERE id = {last}"))
+            .unwrap();
+        conn.execute("INSERT INTO t(k, v) VALUES ('again', 2)")
+            .unwrap();
+        assert_eq!(query_i64(&conn, "SELECT id FROM t WHERE k = 'again'"), last);
+        charged.push(source.cursors.load(std::sync::atomic::Ordering::Relaxed));
+        let commit = conn.finish_speculative().unwrap();
+        // The last row kept, read to the table's end: a row another transaction puts there refuses
+        // this one's rowid.
+        let mut tail = (last - 1).to_be_bytes();
+        tail[0] ^= 0x80;
+        assert!(commit
+            .read_set
+            .read_ranges
+            .iter()
+            .any(|range| range.start.as_deref() == Some(&tail[..]) && range.end.is_none()));
+        drop((commit, conn, db));
+        assert_eq!(source.room.held(), 0, "{rows} rows: bytes still charged");
+    }
+    assert!(charged[0] > 0, "the transaction's own rows went uncharged");
+    assert_eq!(
+        charged[0], charged[1],
+        "the cursors' bytes grew with the table"
+    );
+}
+
+/// Do: over an index on a NOCASE column kept descending, stage in two chained captures names in both
+/// cases put, changed and removed beside 3,000 committed ones, then read the index's order each way
+/// and from names in it and between. Expect: the rows a sort of the same names by the index's own
+/// rule gives, worked out beside the engine (W12B-1, `AC-NS.2.1`).
+#[test]
+fn w12b1_speculative_index_walks_keep_the_indexs_order_over_a_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open_versioned_sqlite(&dir.path().join("index.db"), None, None);
+    conn.execute("CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE)")
+        .unwrap();
+    conn.execute("CREATE INDEX p_name ON p (name COLLATE NOCASE DESC)")
+        .unwrap();
+    conn.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) \
+         INSERT INTO p SELECT i, printf(CASE WHEN i % 2 THEN 'Name%05d' ELSE 'nAME%05d' END, \
+         (i * 7919) % 3001) FROM n",
+    )
+    .unwrap();
+    let mut names: std::collections::BTreeMap<i64, String> = (1..=3000i64)
+        .map(|i| {
+            let head = if i % 2 == 1 { "Name" } else { "nAME" };
+            (i, format!("{head}{:05}", (i * 7919) % 3001))
+        })
+        .collect();
+
+    let _first = conn.begin_speculative(None).unwrap();
+    conn.execute("DELETE FROM p WHERE id BETWEEN 400 AND 900")
+        .unwrap();
+    names.retain(|id, _| !(400..=900).contains(id));
+    conn.execute("UPDATE p SET name = 'NAME01500x' WHERE id IN (5, 6)")
+        .unwrap();
+    for id in [5, 6] {
+        names.insert(id, "NAME01500x".into());
+    }
+    let first = conn.finish_speculative().unwrap();
+    let _second = conn.begin_speculative(Some(first.overlay)).unwrap();
+    conn.execute("INSERT INTO p VALUES (500, 'zeta'), (4000, 'Alpha'), (4001, 'name01500X')")
+        .unwrap();
+    names.insert(500, "zeta".into());
+    names.insert(4000, "Alpha".into());
+    names.insert(4001, "name01500X".into());
+    conn.execute("DELETE FROM p WHERE id = 6").unwrap();
+    names.remove(&6);
+
+    let mut order: Vec<(String, i64)> = names
+        .iter()
+        .map(|(id, name)| (name.to_ascii_lowercase(), *id))
+        .collect();
+    // Names descending, and the rowid ending each entry ascending.
+    order.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let ids = |sql: String| -> Vec<i64> {
+        query_rows(&conn, &sql)
+            .iter()
+            .map(|row| match row[0] {
+                Value::Numeric(amphora_engine::Numeric::Integer(n)) => n,
+                ref other => panic!("expected integer for `{sql}`, got {other:?}"),
+            })
+            .collect()
+    };
+    let walked = |keep: &dyn Fn(&str) -> bool| -> Vec<i64> {
+        order
+            .iter()
+            .filter(|(name, _)| keep(name))
+            .map(|(_, id)| *id)
+            .collect()
+    };
+    let on = "SELECT id FROM p INDEXED BY p_name";
+    assert_eq!(
+        ids(format!("{on} ORDER BY name DESC, id")),
+        walked(&|_| true)
+    );
+    let mut back = walked(&|_| true);
+    back.reverse();
+    assert_eq!(ids(format!("{on} ORDER BY name, id DESC")), back);
+    for probe in ["name01500x", "Name01500", "nobody", "ALPHA", "zzz", "a"] {
+        let low = probe.to_ascii_lowercase();
+        let low = low.as_str();
+        for (op, keep) in [
+            (">", &(|n: &str| n > low) as &dyn Fn(&str) -> bool),
+            (">=", &|n: &str| n >= low),
+            ("<", &|n: &str| n < low),
+            ("<=", &|n: &str| n <= low),
+            ("=", &|n: &str| n == low),
+        ] {
+            assert_eq!(
+                ids(format!(
+                    "{on} WHERE name {op} '{probe}' ORDER BY name DESC, id"
+                )),
+                walked(keep),
+                "name {op} {probe}"
+            );
+        }
+    }
+    assert_eq!(
+        query_i64(&conn, "SELECT count(*) FROM p"),
+        i64::try_from(names.len()).unwrap()
+    );
+    conn.abort_speculative().unwrap();
+}
