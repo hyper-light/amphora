@@ -25130,11 +25130,12 @@ pub fn op_morsel_aggregate(
         Predicate, ScanAggregate,
     };
     use crate::vdbe::morsel_scan::{
-        bind_like_filter, no_real_outputs, try_build_direct_key_index, DirectAggSource,
-        JitTableAggregate, JoinStage, OwnedScanAggregate, OwnedTableAggregate, OwnedTableBodyRows,
-        OwnedTableBuild, OwnedTableRows, SeekLink, TableBodyAggregate, TableChain,
-        TableDateBucketAggregate, TableJoinAggregate, TableJoinDirectAggregate, TableJoinRows,
-        TableOuterJoin, TableRawRows, TableSource,
+        bind_json_int_filter, bind_like_filter, no_real_outputs, try_build_direct_key_index,
+        DirectAggSource, DirectKeyIndex, JitTableAggregate, JoinStage, OwnedScanAggregate,
+        OwnedTableAggregate, OwnedTableBodyRows, OwnedTableBuild, OwnedTableRows, SeekLink,
+        TableBodyAggregate, TableChain, TableDateBucketAggregate, TableJoinAggregate,
+        TableJoinDirectAggregate, TableJoinRows, TableOuterJoin, TableRawRows, TableSemiProbe,
+        TableSource,
     };
     load_insn!(MorselAggregate { data }, insn);
     let refused = |error: MorselError| -> Box<LimboError> {
@@ -25148,7 +25149,7 @@ pub fn op_morsel_aggregate(
     // range among them, narrow the rowids it reads to those they admit (lane R11).
     let on_rowid = |p: &Predicate| match (p, data.rowid_alias) {
         (Predicate::Compare { column, .. } | Predicate::Parameter { column, .. }, Some(alias)) => {
-            *column == alias && data.joins.is_empty()
+            *column == alias && data.outer.is_none()
         }
         _ => false,
     };
@@ -25194,7 +25195,7 @@ pub fn op_morsel_aggregate(
             });
         }
         let rowid_range = match data.rowid_alias {
-            Some(alias) if data.joins.is_empty() => {
+            Some(alias) if data.outer.is_none() => {
                 crate::vdbe::morsel::rowid_range(&filter, alias, data.rowid_range)
             }
             _ => data.rowid_range,
@@ -25216,7 +25217,8 @@ pub fn op_morsel_aggregate(
         .body
         .as_ref()
         .is_some_and(|body| body.rows && body.want.is_some())
-        || data.raw_rows.as_ref().is_some_and(|raw| raw.want.is_some()))
+        || data.raw_rows.as_ref().is_some_and(|raw| raw.want.is_some())
+        || data.semi_anti.as_ref().is_some_and(|sa| sa.want.is_some()))
         && !connection.parallel_limit();
     let mut versioned_timed: Option<crate::storage::versioned::columns_sql::RowsTimed> = None;
     let mut versioned_run_start: Option<std::time::Instant> = None;
@@ -25242,9 +25244,10 @@ pub fn op_morsel_aggregate(
         });
         let handed = if data.raw_rows.is_none()
             && data.date_buckets.is_empty()
-            && data.index_seek.is_none()
+            && data.semi_anti.is_none()
             && (is_columnar || data.joins.is_empty())
         {
+            let resident_only = data.index_seek.is_some();
             crate::storage::versioned::columns_sql::aggregate(
                 switch,
                 data,
@@ -25252,6 +25255,7 @@ pub fn op_morsel_aggregate(
                 state,
                 pager,
                 is_columnar,
+                resident_only,
             )?
         } else {
             Handed::Rows(None)
@@ -25378,70 +25382,498 @@ pub fn op_morsel_aggregate(
             None => TableSource::open(pager.clone(), root_page, columns, rowid_alias, defaults),
         }
     };
+    let eval_index_seek_rowids = |db: &Arc<crate::storage::versioned::durable::Database>,
+                                  snap: &crate::storage::versioned::version::Snapshot,
+                                  index_seek: &crate::vdbe::insn::MorselIndexSeek|
+     -> Result<Vec<i64>, MorselError> {
+        let index_tree = crate::storage::versioned::switch::tree_of(index_seek.index_root_page)
+            .map_err(|e| MorselError::Storage(Box::new(e)))?;
+        let mut eq_values = Vec::new();
+        eq_values.try_reserve_exact(index_seek.eq_terms.len())?;
+        let mut has_null = false;
+        for (term, affinity) in index_seek
+            .eq_terms
+            .iter()
+            .zip(index_seek.col_affinities.iter())
+        {
+            let val = match term {
+                crate::vdbe::insn::MorselIndexKeyTerm::Literal(v) => v.clone(),
+                crate::vdbe::insn::MorselIndexKeyTerm::Parameter(idx) => state
+                    .parameters
+                    .get(idx.get().saturating_sub(1))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            };
+            if matches!(val, Value::Null) {
+                has_null = true;
+                break;
+            }
+            let matches_affinity = matches!(
+                (&val, affinity),
+                (
+                    Value::Numeric(crate::Numeric::Integer(_)),
+                    crate::vdbe::affinity::Affinity::Integer,
+                ) | (
+                    Value::Numeric(crate::Numeric::Float(_)),
+                    crate::vdbe::affinity::Affinity::Real,
+                ) | (Value::Text(_), crate::vdbe::affinity::Affinity::Text)
+            );
+            if !matches_affinity {
+                return Err(MorselError::Unsupported {
+                    kind: "secondary-index seek parameter requires affinity coercion",
+                });
+            }
+            eq_values.push(val);
+        }
+        if has_null {
+            return Ok(Vec::new());
+        }
+        let Some(ids) = crate::storage::versioned::version::scan_versioned_index_eq_rowids(
+            db,
+            snap,
+            index_tree,
+            &eq_values,
+            &index_seek.key_info,
+        )
+        .map_err(|e| MorselError::Storage(Box::new(e)))?
+        else {
+            return Err(MorselError::Unsupported {
+                kind: "dirty secondary index requires serial MVCC seek",
+            });
+        };
+        Ok(ids)
+    };
     let answered = (|| {
+        // Unified 2-table indexed semi-join (`EXISTS`) / anti-join (`LEFT JOIN ... IS NULL`).
+        if let Some(sa) = &data.semi_anti {
+            let budget = MemoryBudget::new(pager.statement_memory_budget());
+            let mut bound_inner_filter = Vec::new();
+            bound_inner_filter.try_reserve_exact(sa.inner_filter.len())?;
+            for p in &sa.inner_filter {
+                bound_inner_filter.push(p.bind(&state.parameters, connection.fp_digits())?);
+            }
+            // Collect matching outer rows and their integer join keys.
+            let (outer_keys, outer_rows): (Vec<i64>, Vec<Vec<Value>>) = if sa.outer_index_covering {
+                let (Some((db, snap)), Some(index_seek)) =
+                    (&versioned_source, data.index_seek.as_ref())
+                else {
+                    return Err(MorselError::Unsupported {
+                        kind: "covering semi/anti outer seek requires versioned storage",
+                    });
+                };
+                let ids = eval_index_seek_rowids(db, snap, index_seek)?;
+                let mut rows = Vec::new();
+                rows.try_reserve_exact(ids.len())?;
+                for &id in &ids {
+                    rows.push(vec![Value::from_i64(id)]);
+                }
+                (ids, rows)
+            } else {
+                let mut outer_table = if let Some(index_seek) = &data.index_seek {
+                    let Some((db, snap)) = &versioned_source else {
+                        return Err(MorselError::Unsupported {
+                            kind: "semi/anti outer index seek requires versioned storage",
+                        });
+                    };
+                    let ids = eval_index_seek_rowids(db, snap, index_seek)?;
+                    TableSource::open_versioned_rowid_list(
+                        db.clone(),
+                        *snap,
+                        data.root_page,
+                        data.columns,
+                        data.rowid_alias,
+                        data.defaults.clone(),
+                        Arc::from(ids),
+                    )?
+                } else {
+                    open_table(
+                        data.root_page,
+                        data.columns,
+                        data.rowid_alias,
+                        data.defaults.clone(),
+                    )?
+                };
+                outer_table.read_reals(&data.reals)?;
+                let mut fetch_cols = sa.columns.clone();
+                let key_slot = match fetch_cols.iter().position(|&c| c == sa.outer_key_col) {
+                    Some(pos) => pos,
+                    None => {
+                        let pos = fetch_cols.len();
+                        fetch_cols.push(sa.outer_key_col);
+                        pos
+                    }
+                };
+                let outer_pipe = TableRawRows {
+                    table: Arc::new(outer_table),
+                    filter: data.filter.clone(),
+                    like_filters: Vec::new(),
+                    json_int_filters: Vec::new(),
+                    int_in_filters: Vec::new(),
+                    columns: fetch_cols,
+                    want: None,
+                    order: Vec::new(),
+                    order_key_info: Vec::new(),
+                    width: sa.columns.len().max(key_slot.saturating_add(1)),
+                    kept: std::sync::atomic::AtomicUsize::new(0),
+                    ran: std::sync::atomic::AtomicU64::new(0),
+                    fp_digits: connection.fp_digits(),
+                };
+                let (mut raw_outer, _, _) =
+                    outer_pipe.run_mode(connection.parallel_mode(), &mut costs, &budget)?;
+                let mut keys = Vec::new();
+                keys.try_reserve_exact(raw_outer.len())?;
+                for row in &mut raw_outer {
+                    let key_val = row.get(key_slot).ok_or(MorselError::NoColumn {
+                        column: key_slot,
+                        width: row.len(),
+                    })?;
+                    let crate::vdbe::morsel::KeyPart::Int(k) =
+                        crate::vdbe::morsel::key_part(key_val)
+                    else {
+                        return Err(MorselError::Unsupported {
+                            kind: "non-integer or NULL semi/anti outer key",
+                        });
+                    };
+                    keys.push(k);
+                    row.truncate(sa.columns.len());
+                }
+                (keys, raw_outer)
+            };
+            if outer_rows.is_empty() {
+                return Ok((Vec::new(), true));
+            }
+            // Deduplicate unique outer keys while mapping each outer row to its key slot.
+            let outer_index = DirectKeyIndex::from_i64_keys(&outer_keys)?;
+            let want_usize = sa.want.map(|w| usize::try_from(w).unwrap_or(usize::MAX));
+            // For semi-join with LIMIT, we can stop once every unique key up to `want` matched
+            // when all outer keys are distinct (checked by `all_distinct`).
+            let all_distinct = outer_keys
+                .iter()
+                .enumerate()
+                .all(|(i, &k)| outer_index.get(k) == Some(i));
+            let stop_at = if !sa.is_anti && all_distinct {
+                want_usize
+            } else {
+                None
+            };
+            let matched_opt = if let Some((switch, _, _)) = &versioned_reading {
+                let req = crate::storage::versioned::columns_sql::SemiAntiResidentReq {
+                    inner_root_page: sa.inner_root_page,
+                    inner_columns: sa.inner_columns,
+                    inner_rowid_alias: sa.inner_rowid_alias,
+                    inner_reals: &sa.inner_reals,
+                    inner_defaults: &sa.inner_defaults,
+                    inner_key_col: sa.inner_key_col,
+                    inner_filter: &bound_inner_filter,
+                    outer_index: &outer_index,
+                    outer_len: outer_keys.len(),
+                    stop_at,
+                    program,
+                    pager,
+                };
+                crate::storage::versioned::columns_sql::probe_semi_anti_resident(switch, &req)
+                    .map_err(|e| MorselError::Storage(Box::new(e)))?
+            } else {
+                None
+            };
+            let matched = if let Some((flags, scanned)) = matched_opt {
+                if scanned > 0 {
+                    connection
+                        .morsel_body_rows
+                        .fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
+                }
+                flags
+            } else {
+                // Row-store fallback: discover selective inner filter index or FK index.
+                let mut inner_table: Option<TableSource> = None;
+                if let Some((db, snap)) = &versioned_source {
+                    // Check equality filter index first (e.g., `items_grp_created` for `i.grp = ?`),
+                    // then FK index on `inner_key_col` (e.g., `items_owner` for `i.owner = o.id`).
+                    let eq_filter = bound_inner_filter.iter().find_map(|p| match p {
+                        Predicate::Compare {
+                            column,
+                            op: crate::vdbe::morsel::CmpOp::Eq,
+                            value,
+                        } if !matches!(value, Value::Null) => Some((*column, value.clone())),
+                        _ => None,
+                    });
+                    let discovered = {
+                        let schema = connection.schema.read();
+                        schema
+                            .tables
+                            .values()
+                            .filter_map(|t| t.btree())
+                            .find(|bt| bt.root_page == sa.inner_root_page)
+                            .map(|bt| {
+                                let find_idx =
+                                    |target_col: usize| -> Option<(i64, crate::types::KeyInfo)> {
+                                        let col_meta = bt.columns().get(target_col)?;
+                                        schema.get_indices(&bt.name).find_map(|idx| {
+                                            if idx.ephemeral
+                                                || idx.where_clause.is_some()
+                                                || idx.index_method.is_some()
+                                                || idx.columns.iter().any(|c| c.expr.is_some())
+                                            {
+                                                return None;
+                                            }
+                                            let first = idx.columns.first()?;
+                                            if first.pos_in_table != target_col {
+                                                return None;
+                                            }
+                                            let coll = first
+                                                .collation
+                                                .unwrap_or_else(|| col_meta.collation());
+                                            if !matches!(
+                                            coll,
+                                            crate::translate::collate::CollationSeq::Binary
+                                                | crate::translate::collate::CollationSeq::Unset
+                                        ) {
+                                                return None;
+                                            }
+                                            Some((
+                                            idx.root_page,
+                                            crate::types::KeyInfo {
+                                                sort_order: first.order,
+                                                collation:
+                                                    crate::translate::collate::CollationSeq::Binary,
+                                                nulls_order: None,
+                                            },
+                                        ))
+                                        })
+                                    };
+                                let eq_idx = eq_filter
+                                    .as_ref()
+                                    .and_then(|(c, v)| find_idx(*c).map(|info| (info, v.clone())));
+                                let fk_idx = find_idx(sa.inner_key_col);
+                                (eq_idx, fk_idx)
+                            })
+                    };
+                    if let Some((eq_idx, fk_idx)) = discovered {
+                        if let Some(((idx_root, ki), val)) = eq_idx {
+                            if let Ok(index_tree) =
+                                crate::storage::versioned::switch::tree_of(idx_root)
+                            {
+                                if let Ok(Some(ids)) =
+                                    crate::storage::versioned::version::scan_versioned_index_eq_rowids(
+                                        db,
+                                        snap,
+                                        index_tree,
+                                        &[val],
+                                        &[ki],
+                                    )
+                                {
+                                    inner_table = Some(TableSource::open_versioned_rowid_list(
+                                        db.clone(),
+                                        *snap,
+                                        sa.inner_root_page,
+                                        sa.inner_columns,
+                                        sa.inner_rowid_alias,
+                                        sa.inner_defaults.clone(),
+                                        Arc::from(ids),
+                                    )?);
+                                }
+                            }
+                        } else if let Some((idx_root, ki)) = fk_idx {
+                            let mut sorted_keys = outer_keys.clone();
+                            sorted_keys.sort_unstable();
+                            sorted_keys.dedup();
+                            if let Ok(index_tree) =
+                                crate::storage::versioned::switch::tree_of(idx_root)
+                            {
+                                if let Ok(Some(ids)) =
+                                    crate::storage::versioned::version::scan_versioned_index_int_keys_rowids(
+                                        db,
+                                        snap,
+                                        index_tree,
+                                        &sorted_keys,
+                                        ki,
+                                    )
+                                {
+                                    inner_table = Some(TableSource::open_versioned_rowid_list(
+                                        db.clone(),
+                                        *snap,
+                                        sa.inner_root_page,
+                                        sa.inner_columns,
+                                        sa.inner_rowid_alias,
+                                        sa.inner_defaults.clone(),
+                                        Arc::from(ids),
+                                    )?);
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut tbl = match inner_table {
+                    Some(t) => t,
+                    None => open_table(
+                        sa.inner_root_page,
+                        sa.inner_columns,
+                        sa.inner_rowid_alias,
+                        sa.inner_defaults.clone(),
+                    )?,
+                };
+                tbl.read_reals(&sa.inner_reals)?;
+                let matched_atomics: Vec<std::sync::atomic::AtomicBool> = (0..outer_keys.len())
+                    .map(|_| std::sync::atomic::AtomicBool::new(false))
+                    .collect();
+                let probe_pipe = TableSemiProbe {
+                    table: Arc::new(tbl),
+                    inner_key_col: sa.inner_key_col,
+                    inner_filter: bound_inner_filter,
+                    outer_index,
+                    matched: matched_atomics,
+                    matched_count: std::sync::atomic::AtomicUsize::new(0),
+                    stop_at,
+                    ran: std::sync::atomic::AtomicU64::new(0),
+                };
+                let (flags, scanned, stats) =
+                    probe_pipe.run_mode(connection.parallel_mode(), &mut costs, &budget)?;
+                morsel_workers = stats.workers.max(1);
+                if scanned > 0 {
+                    connection
+                        .morsel_body_rows
+                        .fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
+                }
+                flags
+            };
+            let lookup_index = DirectKeyIndex::from_i64_keys(&outer_keys)?;
+            let mut out = Vec::new();
+            let cap = want_usize.map_or(outer_rows.len(), |w| w.min(outer_rows.len()));
+            out.try_reserve(cap)?;
+            for (k, row) in outer_keys.into_iter().zip(outer_rows) {
+                let is_matched = lookup_index
+                    .get(k)
+                    .and_then(|slot| matched.get(slot).copied())
+                    .unwrap_or(false);
+                if is_matched ^ sa.is_anti {
+                    out.push(row);
+                    if want_usize.is_some_and(|w| out.len() >= w) {
+                        break;
+                    }
+                }
+            }
+            return Ok((out, true));
+        }
+
+        // For `MorselRawRows` without LIKE filters, try the ALREADY-RESIDENT built column copy
+        // before scanning row-store index rowids (zero cold rebuilds, zero extra RSS).
+        if let Some(raw_rows) = &data.raw_rows {
+            if raw_rows.like_filters.is_empty() {
+                if let Some((switch, _, _)) = &versioned_reading {
+                    let mut bound_json = Vec::new();
+                    bound_json.try_reserve_exact(raw_rows.json_int_filters.len())?;
+                    for jf in &raw_rows.json_int_filters {
+                        bound_json.push(bind_json_int_filter(jf, &state.parameters)?);
+                    }
+                    let mut bound_in: Vec<(usize, DirectKeyIndex)> = Vec::new();
+                    bound_in.try_reserve_exact(raw_rows.in_subqueries.len())?;
+                    let sub_budget = MemoryBudget::new(pager.statement_memory_budget());
+                    for sub in &raw_rows.in_subqueries {
+                        let keys: Vec<i64> = if sub.index_covers_filter {
+                            let (Some((db, snap)), Some(seek)) =
+                                (&versioned_source, sub.index_seek.as_ref())
+                            else {
+                                return Err(MorselError::Unsupported {
+                                    kind: "covering IN subquery requires versioned storage",
+                                });
+                            };
+                            eval_index_seek_rowids(db, snap, seek)?
+                        } else {
+                            let mut sub_filter = Vec::new();
+                            sub_filter.try_reserve_exact(sub.filter.len())?;
+                            for p in &sub.filter {
+                                sub_filter.push(p.bind(&state.parameters, connection.fp_digits())?);
+                            }
+                            let sub_table = if let Some(seek) = &sub.index_seek {
+                                let Some((db, snap)) = &versioned_source else {
+                                    return Err(MorselError::Unsupported {
+                                        kind: "indexed IN subquery requires versioned storage",
+                                    });
+                                };
+                                let ids = eval_index_seek_rowids(db, snap, seek)?;
+                                TableSource::open_versioned_rowid_list(
+                                    db.clone(),
+                                    *snap,
+                                    sub.root_page,
+                                    sub.columns,
+                                    sub.rowid_alias,
+                                    sub.defaults.clone(),
+                                    Arc::from(ids),
+                                )?
+                            } else {
+                                open_table(
+                                    sub.root_page,
+                                    sub.columns,
+                                    sub.rowid_alias,
+                                    sub.defaults.clone(),
+                                )?
+                            };
+                            let rows = OwnedTableRows {
+                                table: Arc::new(sub_table),
+                                filter: sub_filter,
+                                key: vec![sub.key_col],
+                                keep_unkeyed: false,
+                            }
+                            .run_mode(
+                                connection.parallel_mode(),
+                                &mut costs,
+                                &sub_budget,
+                            )?;
+                            let mut ks = Vec::new();
+                            ks.try_reserve_exact(rows.len())?;
+                            for r in &rows {
+                                let Some(v) = r.get(sub.key_col) else {
+                                    continue;
+                                };
+                                if matches!(v, Value::Null) {
+                                    continue;
+                                }
+                                let crate::vdbe::morsel::KeyPart::Int(k) =
+                                    crate::vdbe::morsel::key_part(v)
+                                else {
+                                    return Err(MorselError::Unsupported {
+                                        kind: "non-integer IN subquery value",
+                                    });
+                                };
+                                ks.push(k);
+                            }
+                            ks
+                        };
+                        bound_in.push((sub.probe_col, DirectKeyIndex::from_i64_keys(&keys)?));
+                    }
+                    let req = crate::storage::versioned::columns_sql::RawRowsResidentReq {
+                        data,
+                        raw_rows,
+                        json_int_filters: &bound_json,
+                        int_in_filters: &bound_in,
+                        program,
+                        pager,
+                    };
+                    if let Some((rows, scanned)) =
+                        crate::storage::versioned::columns_sql::aggregate_raw_rows_resident(
+                            switch, &req,
+                        )
+                        .map_err(|e| MorselError::Storage(Box::new(e)))?
+                    {
+                        if scanned > 0 {
+                            connection
+                                .morsel_body_rows
+                                .fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        return Ok((rows, true));
+                    }
+                }
+            }
+        }
+
         let mut table = if let Some(index_seek) = &data.index_seek {
             let Some((db, snap)) = &versioned_source else {
                 return Err(MorselError::Unsupported {
                     kind: "secondary-index morsel seek requires versioned storage",
                 });
             };
-            let index_tree = crate::storage::versioned::switch::tree_of(index_seek.index_root_page)
-                .map_err(|e| MorselError::Storage(Box::new(e)))?;
-            let mut eq_values = Vec::new();
-            eq_values.try_reserve_exact(index_seek.eq_terms.len())?;
-            let mut has_null = false;
-            for (term, affinity) in index_seek
-                .eq_terms
-                .iter()
-                .zip(index_seek.col_affinities.iter())
-            {
-                let val = match term {
-                    crate::vdbe::insn::MorselIndexKeyTerm::Literal(v) => v.clone(),
-                    crate::vdbe::insn::MorselIndexKeyTerm::Parameter(idx) => state
-                        .parameters
-                        .get(idx.get().saturating_sub(1))
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                };
-                if matches!(val, Value::Null) {
-                    has_null = true;
-                    break;
-                }
-                let matches_affinity = matches!(
-                    (&val, affinity),
-                    (
-                        Value::Numeric(crate::Numeric::Integer(_)),
-                        crate::vdbe::affinity::Affinity::Integer,
-                    ) | (
-                        Value::Numeric(crate::Numeric::Float(_)),
-                        crate::vdbe::affinity::Affinity::Real,
-                    ) | (Value::Text(_), crate::vdbe::affinity::Affinity::Text)
-                );
-                if !matches_affinity {
-                    return Err(MorselError::Unsupported {
-                        kind: "secondary-index seek parameter requires affinity coercion",
-                    });
-                }
-                eq_values.push(val);
-            }
-            let rowids: Arc<[i64]> = if has_null {
-                Arc::from(&[][..])
-            } else {
-                let Some(ids) = crate::storage::versioned::version::scan_versioned_index_eq_rowids(
-                    db,
-                    snap,
-                    index_tree,
-                    &eq_values,
-                    &index_seek.key_info,
-                )
-                .map_err(|e| MorselError::Storage(Box::new(e)))?
-                else {
-                    return Err(MorselError::Unsupported {
-                        kind: "dirty secondary index requires serial MVCC seek",
-                    });
-                };
-                Arc::from(ids)
-            };
+            let ids = eval_index_seek_rowids(db, snap, index_seek)?;
+            let rowids: Arc<[i64]> = Arc::from(ids);
             TableSource::open_versioned_rowid_list(
                 db.clone(),
                 *snap,
@@ -25477,10 +25909,92 @@ pub fn op_morsel_aggregate(
                         connection.fp_digits(),
                     )?);
                 }
+                let mut bound_json = Vec::new();
+                bound_json.try_reserve_exact(raw_rows.json_int_filters.len())?;
+                for jf in &raw_rows.json_int_filters {
+                    bound_json.push(bind_json_int_filter(jf, &state.parameters)?);
+                }
+                let mut bound_in: Vec<(usize, DirectKeyIndex)> = Vec::new();
+                bound_in.try_reserve_exact(raw_rows.in_subqueries.len())?;
+                for sub in &raw_rows.in_subqueries {
+                    let keys: Vec<i64> = if sub.index_covers_filter {
+                        let (Some((db, snap)), Some(seek)) =
+                            (&versioned_source, sub.index_seek.as_ref())
+                        else {
+                            return Err(MorselError::Unsupported {
+                                kind: "covering IN subquery requires versioned storage",
+                            });
+                        };
+                        eval_index_seek_rowids(db, snap, seek)?
+                    } else {
+                        let mut sub_filter = Vec::new();
+                        sub_filter.try_reserve_exact(sub.filter.len())?;
+                        for p in &sub.filter {
+                            sub_filter.push(p.bind(&state.parameters, connection.fp_digits())?);
+                        }
+                        let sub_table = if let Some(seek) = &sub.index_seek {
+                            let Some((db, snap)) = &versioned_source else {
+                                return Err(MorselError::Unsupported {
+                                    kind: "indexed IN subquery requires versioned storage",
+                                });
+                            };
+                            let ids = eval_index_seek_rowids(db, snap, seek)?;
+                            TableSource::open_versioned_rowid_list(
+                                db.clone(),
+                                *snap,
+                                sub.root_page,
+                                sub.columns,
+                                sub.rowid_alias,
+                                sub.defaults.clone(),
+                                Arc::from(ids),
+                            )?
+                        } else {
+                            open_table(
+                                sub.root_page,
+                                sub.columns,
+                                sub.rowid_alias,
+                                sub.defaults.clone(),
+                            )?
+                        };
+                        let rows = OwnedTableRows {
+                            table: Arc::new(sub_table),
+                            filter: sub_filter,
+                            key: vec![sub.key_col],
+                            keep_unkeyed: false,
+                        }
+                        .run_mode(
+                            connection.parallel_mode(),
+                            &mut costs,
+                            &budget,
+                        )?;
+                        let mut ks = Vec::new();
+                        ks.try_reserve_exact(rows.len())?;
+                        for r in &rows {
+                            let Some(v) = r.get(sub.key_col) else {
+                                continue;
+                            };
+                            if matches!(v, Value::Null) {
+                                continue;
+                            }
+                            let crate::vdbe::morsel::KeyPart::Int(k) =
+                                crate::vdbe::morsel::key_part(v)
+                            else {
+                                return Err(MorselError::Unsupported {
+                                    kind: "non-integer IN subquery value",
+                                });
+                            };
+                            ks.push(k);
+                        }
+                        ks
+                    };
+                    bound_in.push((sub.probe_col, DirectKeyIndex::from_i64_keys(&keys)?));
+                }
                 let pipeline = TableRawRows {
                     table: Arc::new(table),
                     filter: data.filter.clone(),
                     like_filters: bound_likes,
+                    json_int_filters: bound_json,
+                    int_in_filters: bound_in,
                     columns: raw_rows.columns.clone(),
                     want: raw_rows
                         .want
@@ -25503,6 +26017,19 @@ pub fn op_morsel_aggregate(
                 return Ok((rows, true));
             }
             if !data.date_buckets.is_empty() {
+                if let Some((switch, _, _)) = &versioned_reading {
+                    if let Some((rows, scanned)) =
+                        crate::storage::versioned::columns_sql::aggregate_date_bucket_resident(
+                            switch, data, program, pager,
+                        )
+                        .map_err(|e| MorselError::Storage(Box::new(e)))?
+                    {
+                        if scanned > 0 {
+                            simple_scanned.fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        return Ok((rows, false));
+                    }
+                }
                 table.read_reals(&data.reals)?;
                 let shape = OwnedScanAggregate {
                     filter: data.filter.clone(),
@@ -25668,39 +26195,54 @@ pub fn op_morsel_aggregate(
         // together (a partition per core the switch lets run), charged to the statement's one
         // budget, a chain's links in turn (lane qs6-10); the joined rows' filter is the probe's.
         let mode = connection.parallel_mode();
-        // Fast path check before building `PartitionedTable` for 2-table inner equi-join + GROUP BY:
-        // collect filtered build rows via `OwnedTableRows` (skipping `Partitioner`/`HashTable` work
-        // that `TableJoinDirectAggregate` would otherwise discard) and fall back cleanly to
-        // `HashProbe::build` from the already-collected rows if keys aren't unique integers.
+        // Fast path check before building `PartitionedTable` for inner equi-join chains + GROUP BY:
+        // collect filtered build rows via `OwnedTableRows` (composing N-link dimension chains into
+        // a single flat `DirectKeyIndex` over the first link's unique integer key when all links
+        // after the first join to earlier build links) and fall back cleanly to `HashProbe::build`
+        // if keys aren't unique integers.
         let direct_candidate = if data.outer.is_none() && data.joined_rows.is_none() {
-            if let (Some(body), [join_data]) = (data.body.as_ref(), data.joins.as_slice()) {
+            if let (Some(body), Some((first_join, rest_joins))) =
+                (data.body.as_ref(), data.joins.split_first())
+            {
                 let direct_map = if connection.parallel_join_direct() {
                     body.direct.as_deref()
                 } else {
                     None
                 };
-                let seek_pair = join_data.searched
+                // Single-link SearchedLinks::Seek keeps direct seeks unless multi-link dimension
+                // composition pre-joins small build tables (bounded below by `build_leaves <= probe_leaves`).
+                let seek_pair = rest_joins.is_empty()
+                    && first_join.searched
                     && connection.parallel_searched_links() == crate::SearchedLinks::Seek
-                    && join_data
+                    && first_join
                         .rowid_alias
-                        .is_some_and(|alias| join_data.build_key.contains(&alias));
-                if let (Some(direct_map), false, [probe_key_col], [build_key_col]) = (
+                        .is_some_and(|alias| first_join.build_key.contains(&alias));
+                let probe_cols = data.columns;
+                let rest_chain_ok = rest_joins.iter().all(|j| {
+                    matches!(
+                        (j.probe_key.as_slice(), j.build_key.as_slice()),
+                        ([p], [_]) if *p >= probe_cols
+                    )
+                });
+                if let (Some(direct_map), false, true, [probe_key_col], [build_key_col]) = (
                     direct_map,
                     seek_pair,
-                    join_data.probe_key.as_slice(),
-                    join_data.build_key.as_slice(),
+                    rest_chain_ok,
+                    first_join.probe_key.as_slice(),
+                    first_join.build_key.as_slice(),
                 ) {
-                    let probe_cols = data.columns;
                     let mut group_by_build_cols = Vec::new();
-                    let mut ok = true;
-                    for &gb_out_idx in &body.group_by {
-                        match direct_map.get(gb_out_idx).copied().flatten() {
-                            Some(joined_col) if joined_col >= probe_cols => {
-                                group_by_build_cols.push(joined_col.saturating_sub(probe_cols));
-                            }
-                            _ => {
-                                ok = false;
-                                break;
+                    let mut ok = *probe_key_col < probe_cols;
+                    if ok {
+                        for &gb_out_idx in &body.group_by {
+                            match direct_map.get(gb_out_idx).copied().flatten() {
+                                Some(joined_col) if joined_col >= probe_cols => {
+                                    group_by_build_cols.push(joined_col.saturating_sub(probe_cols));
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -25780,215 +26322,318 @@ pub fn op_morsel_aggregate(
         if let (
             Some((probe_key_col, build_key_col, group_by_build_cols, agg_sources)),
             Some(body),
-            [join],
-        ) = (direct_candidate, data.body.as_ref(), data.joins.as_slice())
-        {
-            let mut build_table = open_table(
-                join.root_page,
-                join.columns,
-                join.rowid_alias,
-                join.defaults.clone(),
-            )?;
-            let (lower, upper) = join.rowid_range;
-            build_table.restrict(lower, upper);
-            let rows = OwnedTableRows {
-                table: Arc::new(build_table),
-                filter: join.filter.clone(),
-                key: join.build_key.clone(),
-                keep_unkeyed: false,
-            }
-            .run_mode(mode, &mut costs, &budget)?;
-            morsel_build_rows =
-                morsel_build_rows.saturating_add(u64::try_from(rows.len()).unwrap_or(u64::MAX));
-            connection
-                .morsel_join_links
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if join.searched {
-                connection
-                    .morsel_searched_links
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            let no_real = no_real_outputs(body, connection.real_sums())?;
-            let probe_cols = data.columns;
-            let direct_map = body.direct.as_deref().unwrap_or(&[]);
-            let no_real_ok = no_real.iter().all(|&out_idx| {
-                let Some(Some(joined_col)) = direct_map.get(out_idx).copied() else {
-                    return false;
-                };
-                if joined_col < probe_cols {
-                    return false;
+            Some((first_join, rest_joins)),
+        ) = (
+            direct_candidate,
+            data.body.as_ref(),
+            data.joins.split_first(),
+        ) {
+            let mut build_tables = Vec::new();
+            build_tables.try_reserve_exact(data.joins.len())?;
+            let mut chain_fits_probe = true;
+            for join in &data.joins {
+                let mut bt = open_table(
+                    join.root_page,
+                    join.columns,
+                    join.rowid_alias,
+                    join.defaults.clone(),
+                )?;
+                let (lower, upper) = join.rowid_range;
+                bt.restrict(lower, upper);
+                if !rest_joins.is_empty() && join.searched && bt.leaves() > table.leaves() {
+                    chain_fits_probe = false;
                 }
-                let build_col = joined_col.saturating_sub(probe_cols);
-                rows.iter().all(|row| {
-                    !matches!(
-                        row.get(build_col),
-                        Some(Value::Numeric(crate::Numeric::Float(_)))
-                    )
-                })
-            });
-            if no_real_ok {
-                if let Some(build_index) = try_build_direct_key_index(&rows, build_key_col)? {
-                    if data.rowid_range == (None, None) && rows.len() <= table.leaves() {
-                        if let Some((db, snap)) = &versioned_source {
-                            let fk_index = {
-                                let schema = connection.schema.read();
-                                schema
-                                    .tables
-                                    .values()
-                                    .filter_map(|t| t.btree())
-                                    .find(|bt| bt.root_page == data.root_page)
-                                    .and_then(|bt| {
-                                        let probe_col = bt.columns().get(probe_key_col)?;
-                                        if probe_col.affinity()
-                                            != crate::vdbe::affinity::Affinity::Integer
-                                        {
-                                            return None;
-                                        }
-                                        schema.get_indices(&bt.name).find_map(|idx| {
-                                            if idx.ephemeral
-                                                || idx.where_clause.is_some()
-                                                || idx.index_method.is_some()
-                                                || idx.columns.iter().any(|c| c.expr.is_some())
-                                            {
-                                                return None;
-                                            }
-                                            let first = idx.columns.first()?;
-                                            if first.pos_in_table != probe_key_col {
-                                                return None;
-                                            }
-                                            let coll = first
-                                                .collation
-                                                .unwrap_or_else(|| probe_col.collation());
-                                            if !matches!(
-                                                coll,
-                                                crate::translate::collate::CollationSeq::Binary
-                                                    | crate::translate::collate::CollationSeq::Unset
-                                            ) {
-                                                return None;
-                                            }
-                                            Some((
-                                                idx.root_page,
-                                                crate::types::KeyInfo {
-                                                    sort_order: first.order,
-                                                    collation:
-                                                        crate::translate::collate::CollationSeq::Binary,
-                                                    nulls_order: None,
-                                                },
-                                            ))
-                                        })
-                                    })
+                build_tables.push(bt);
+            }
+            if chain_fits_probe {
+                let mut tables_iter = build_tables.into_iter();
+                if let Some(first_table) = tables_iter.next() {
+                    let mut rows = OwnedTableRows {
+                        table: Arc::new(first_table),
+                        filter: first_join.filter.clone(),
+                        key: first_join.build_key.clone(),
+                        keep_unkeyed: false,
+                    }
+                    .run_mode(mode, &mut costs, &budget)?;
+                    let mut composed_ok = true;
+                    let mut pre_rows_total = rows.len();
+                    let probe_cols = data.columns;
+                    for (link, link_table) in rest_joins.iter().zip(tables_iter) {
+                        let link_rows = OwnedTableRows {
+                            table: Arc::new(link_table),
+                            filter: link.filter.clone(),
+                            key: link.build_key.clone(),
+                            keep_unkeyed: false,
+                        }
+                        .run_mode(mode, &mut costs, &budget)?;
+                        pre_rows_total = pre_rows_total.saturating_add(link_rows.len());
+                        let (Some(&link_probe_col), Some(&link_build_col)) =
+                            (link.probe_key.first(), link.build_key.first())
+                        else {
+                            composed_ok = false;
+                            break;
+                        };
+                        let Some(link_idx) =
+                            try_build_direct_key_index(&link_rows, link_build_col)?
+                        else {
+                            composed_ok = false;
+                            break;
+                        };
+                        let parent_col = link_probe_col.saturating_sub(probe_cols);
+                        let mut joined_rows = Vec::new();
+                        joined_rows.try_reserve(rows.len())?;
+                        for mut parent in rows {
+                            let key_int = match parent.get(parent_col) {
+                                Some(v) => match crate::vdbe::morsel::key_part(v) {
+                                    crate::vdbe::morsel::KeyPart::Int(k) => Some(k),
+                                    _ => None,
+                                },
+                                None => None,
                             };
-                            if let Some((idx_root, ki)) = fk_index {
-                                let mut keys = Vec::new();
-                                let mut all_int_or_null = keys.try_reserve(rows.len()).is_ok();
-                                if all_int_or_null {
-                                    for row in &rows {
-                                        match row.get(build_key_col) {
-                                            Some(Value::Numeric(crate::Numeric::Integer(k))) => {
-                                                keys.push(*k);
-                                            }
-                                            Some(Value::Null) | None => {}
-                                            _ => {
-                                                all_int_or_null = false;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                if all_int_or_null {
-                                    keys.sort_unstable();
-                                    keys.dedup();
-                                    if let Ok(index_tree) =
-                                        crate::storage::versioned::switch::tree_of(idx_root)
-                                    {
-                                        if let Ok(Some(rowids)) =
-                                            crate::storage::versioned::version::scan_versioned_index_int_keys_rowids(
-                                                db, snap, index_tree, &keys, ki,
-                                            )
-                                        {
-                                            if rowids.len() < table.leaves() {
-                                                table.with_rowid_list(Arc::from(rowids));
-                                            }
-                                        }
+                            if let Some(k) = key_int {
+                                if let Some(match_idx) = link_idx.get(k) {
+                                    if let Some(child) = link_rows.get(match_idx) {
+                                        parent.try_reserve(child.len())?;
+                                        parent.extend(child.iter().cloned());
+                                        joined_rows.push(parent);
                                     }
                                 }
                             }
                         }
+                        rows = joined_rows;
                     }
-                    let gb_slots: Vec<usize> = (0..group_by_build_cols.len()).collect();
-                    let direct_shape = OwnedScanAggregate {
-                        filter: Vec::new(),
-                        group_by: gb_slots,
-                        aggregates: body.aggregates.clone(),
-                        sums: connection.real_sums(),
-                    };
-                    let pipeline = TableJoinDirectAggregate {
-                        table: Arc::new(table),
-                        probe_filter: data.filter.clone(),
-                        probe_key_col,
-                        build_rows: rows,
-                        build_index,
-                        group_by_build_cols,
-                        agg_sources,
-                        shape: direct_shape,
-                        ran: std::sync::atomic::AtomicU64::new(0),
-                    };
-                    let (out_rows, matched, stats) =
-                        pipeline.run_mode(mode, &mut costs, &budget)?;
-                    morsel_workers = stats.workers.max(1);
-                    if matched > 0 {
-                        connection
-                            .morsel_join_direct_rows
-                            .fetch_add(matched, std::sync::atomic::Ordering::Relaxed);
+                    if composed_ok {
+                        let no_real = no_real_outputs(body, connection.real_sums())?;
+                        let direct_map = body.direct.as_deref().unwrap_or(&[]);
+                        let no_real_ok = no_real.iter().all(|&out_idx| {
+                            let Some(Some(joined_col)) = direct_map.get(out_idx).copied() else {
+                                return false;
+                            };
+                            if joined_col < probe_cols {
+                                return false;
+                            }
+                            let build_col = joined_col.saturating_sub(probe_cols);
+                            rows.iter().all(|row| {
+                                !matches!(
+                                    row.get(build_col),
+                                    Some(Value::Numeric(crate::Numeric::Float(_)))
+                                )
+                            })
+                        });
+                        if no_real_ok {
+                            if let Some(build_index) =
+                                try_build_direct_key_index(&rows, build_key_col)?
+                            {
+                                morsel_build_rows = morsel_build_rows.saturating_add(
+                                    u64::try_from(pre_rows_total).unwrap_or(u64::MAX),
+                                );
+                                for join in &data.joins {
+                                    connection
+                                        .morsel_join_links
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if join.searched {
+                                        connection
+                                            .morsel_searched_links
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                }
+                                if rest_joins.is_empty()
+                                    && data.rowid_range == (None, None)
+                                    && rows.len() <= table.leaves()
+                                {
+                                    if let Some((db, snap)) = &versioned_source {
+                                        let fk_index = {
+                                            let schema = connection.schema.read();
+                                            schema
+                                                .tables
+                                                .values()
+                                                .filter_map(|t| t.btree())
+                                                .find(|bt| bt.root_page == data.root_page)
+                                                .and_then(|bt| {
+                                                    let probe_col =
+                                                        bt.columns().get(probe_key_col)?;
+                                                    if probe_col.affinity()
+                                                        != crate::vdbe::affinity::Affinity::Integer
+                                                    {
+                                                        return None;
+                                                    }
+                                                    schema.get_indices(&bt.name).find_map(|idx| {
+                                                        if idx.ephemeral
+                                                            || idx.where_clause.is_some()
+                                                            || idx.index_method.is_some()
+                                                            || idx
+                                                                .columns
+                                                                .iter()
+                                                                .any(|c| c.expr.is_some())
+                                                        {
+                                                            return None;
+                                                        }
+                                                        let first = idx.columns.first()?;
+                                                        if first.pos_in_table != probe_key_col {
+                                                            return None;
+                                                        }
+                                                        let coll = first
+                                                            .collation
+                                                            .unwrap_or_else(|| {
+                                                                probe_col.collation()
+                                                            });
+                                                        if !matches!(
+                                                            coll,
+                                                            crate::translate::collate::CollationSeq::Binary
+                                                                | crate::translate::collate::CollationSeq::Unset
+                                                        ) {
+                                                            return None;
+                                                        }
+                                                        Some((
+                                                            idx.root_page,
+                                                            crate::types::KeyInfo {
+                                                                sort_order: first.order,
+                                                                collation:
+                                                                    crate::translate::collate::CollationSeq::Binary,
+                                                                nulls_order: None,
+                                                            },
+                                                        ))
+                                                    })
+                                                })
+                                        };
+                                        if let Some((idx_root, ki)) = fk_index {
+                                            let mut keys = Vec::new();
+                                            let mut all_int_or_null =
+                                                keys.try_reserve(rows.len()).is_ok();
+                                            if all_int_or_null {
+                                                for row in &rows {
+                                                    match row.get(build_key_col) {
+                                                        Some(Value::Numeric(
+                                                            crate::Numeric::Integer(k),
+                                                        )) => {
+                                                            keys.push(*k);
+                                                        }
+                                                        Some(Value::Null) | None => {}
+                                                        _ => {
+                                                            all_int_or_null = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if all_int_or_null {
+                                                keys.sort_unstable();
+                                                keys.dedup();
+                                                if let Ok(index_tree) =
+                                                    crate::storage::versioned::switch::tree_of(
+                                                        idx_root,
+                                                    )
+                                                {
+                                                    if let Ok(Some(rowids)) =
+                                                        crate::storage::versioned::version::scan_versioned_index_int_keys_rowids(
+                                                            db, snap, index_tree, &keys, ki,
+                                                        )
+                                                    {
+                                                        if rowids.len() < table.leaves() {
+                                                            table.with_rowid_list(Arc::from(
+                                                                rowids,
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let gb_slots: Vec<usize> = (0..group_by_build_cols.len()).collect();
+                                let direct_shape = OwnedScanAggregate {
+                                    filter: Vec::new(),
+                                    group_by: gb_slots,
+                                    aggregates: body.aggregates.clone(),
+                                    sums: connection.real_sums(),
+                                };
+                                let pipeline = TableJoinDirectAggregate {
+                                    table: Arc::new(table),
+                                    probe_filter: data.filter.clone(),
+                                    probe_key_col,
+                                    build_rows: rows,
+                                    build_index,
+                                    group_by_build_cols,
+                                    agg_sources,
+                                    shape: direct_shape,
+                                    ran: std::sync::atomic::AtomicU64::new(0),
+                                };
+                                let (out_rows, matched, stats) =
+                                    pipeline.run_mode(mode, &mut costs, &budget)?;
+                                morsel_workers = stats.workers.max(1);
+                                if matched > 0 {
+                                    connection
+                                        .morsel_join_direct_rows
+                                        .fetch_add(matched, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                return Ok((out_rows, false));
+                            }
+                        }
+                        if rest_joins.is_empty() {
+                            morsel_build_rows = morsel_build_rows
+                                .saturating_add(u64::try_from(rows.len()).unwrap_or(u64::MAX));
+                            connection
+                                .morsel_join_links
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if first_join.searched {
+                                connection
+                                    .morsel_searched_links
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            let probe = HashProbe::build(
+                                &rows,
+                                &first_join.build_key,
+                                &[],
+                                &first_join.probe_key,
+                                &budget,
+                            )?;
+                            let stages = vec![JoinStage {
+                                probe,
+                                rows,
+                                seek: None,
+                            }];
+                            let shape = ScanAggregate {
+                                rows: &[],
+                                filter: &[],
+                                group_by: &body.group_by,
+                                aggregates: &body.aggregates,
+                                sums: connection.real_sums(),
+                            };
+                            let direct = if connection.parallel_join_direct() {
+                                body.direct.as_deref()
+                            } else {
+                                None
+                            };
+                            let looped = TableBodyAggregate {
+                                table: &table,
+                                body,
+                                program,
+                                pager,
+                                registers: &registers,
+                                parameters: &parameters,
+                                shape: &shape,
+                                ran: if direct.is_some() {
+                                    &connection.morsel_join_direct_rows
+                                } else {
+                                    &connection.morsel_body_rows
+                                },
+                                direct,
+                                no_real: &no_real,
+                            };
+                            let pipeline = TableJoinAggregate {
+                                table: &table,
+                                probe_filter: &data.filter,
+                                stages: &stages,
+                                body: &looped,
+                                pad_last: None,
+                            };
+                            return pipeline
+                                .run_mode(mode, &mut costs, &budget)
+                                .map(|(out_rows, _)| (out_rows, false));
+                        }
                     }
-                    return Ok((out_rows, false));
                 }
             }
-            // Fallback without rescanning build table: build `HashProbe` over collected `rows`.
-            let probe = HashProbe::build(&rows, &join.build_key, &[], &join.probe_key, &budget)?;
-            let stages = vec![JoinStage {
-                probe,
-                rows,
-                seek: None,
-            }];
-            let shape = ScanAggregate {
-                rows: &[],
-                filter: &[],
-                group_by: &body.group_by,
-                aggregates: &body.aggregates,
-                sums: connection.real_sums(),
-            };
-            let direct = if connection.parallel_join_direct() {
-                body.direct.as_deref()
-            } else {
-                None
-            };
-            let looped = TableBodyAggregate {
-                table: &table,
-                body,
-                program,
-                pager,
-                registers: &registers,
-                parameters: &parameters,
-                shape: &shape,
-                ran: if direct.is_some() {
-                    &connection.morsel_join_direct_rows
-                } else {
-                    &connection.morsel_body_rows
-                },
-                direct,
-                no_real: &no_real,
-            };
-            let pipeline = TableJoinAggregate {
-                table: &table,
-                probe_filter: &data.filter,
-                stages: &stages,
-                body: &looped,
-                pad_last: None,
-            };
-            return pipeline
-                .run_mode(mode, &mut costs, &budget)
-                .map(|(out_rows, _)| (out_rows, false));
         }
         let partitioner = Partitioner::new(match mode {
             ParallelMode::On => costs.cores(),

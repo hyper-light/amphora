@@ -11,8 +11,8 @@
 //! collation, no generated column, a short row padded with its defaults); terms comparing a
 //! column with an integer or text literal of its own kind, or testing it for NULL; plain-column
 //! GROUP BY keys; COUNT, SUM and AVG over INTEGER or REAL columns (lane R11), MIN and MAX (and in
-//! the loop body's copy, AVG and TOTAL over integers); no HAVING, ORDER BY, LIMIT, DISTINCT,
-//! window or subquery.
+//! the loop body's copy, AVG and TOTAL over integers), HAVING over aggregates, ORDER BY + LIMIT/
+//! OFFSET, DISTINCT, and selective uncorrelated IN / semi-anti joins; no window functions.
 //!
 //! A join's probe with its aggregates qualifies too (`shape_join`): two or more rowid tables the
 //! planner joins inner, by hash joins and scans, keyed by equalities of columns of one affinity;
@@ -42,12 +42,12 @@ use crate::types::{KeyInfo, SeekOp, Value};
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::{
-    Insn, MorselAggregateData, MorselBody, MorselIndexKeyTerm, MorselIndexSeek, MorselJoinData,
-    MorselKeeps, MorselOuter, MorselRawRows, MorselRows,
+    Insn, MorselAggregateData, MorselBody, MorselInSubquery, MorselIndexKeyTerm, MorselIndexSeek,
+    MorselJoinData, MorselKeeps, MorselOuter, MorselRawRows, MorselRows, MorselSemiAnti,
 };
 use crate::vdbe::morsel::{
-    Aggregate, Arm, Case, CmpOp, DateBucketFormat, DateBucketSpec, LikeFilter, LikeOperand,
-    Predicate, When,
+    Aggregate, Arm, Case, CmpOp, DateBucketFormat, DateBucketSpec, JsonIntFilter, JsonIntTarget,
+    LikeFilter, LikeOperand, Predicate, When,
 };
 use amphora_engine_parser::ast::{
     Expr, LikeOperator, Literal, Operator, SortOrder, TableInternalId, UnaryOperator,
@@ -162,6 +162,7 @@ pub(crate) fn emit_morsel_hook_with_dest(
                     result_order: looped.result_order.clone(),
                     result_top_n: looped.result_top_n,
                     raw_rows: None,
+                    semi_anti: None,
                     index_seek: looped.index_seek.clone(),
                     columnar_only: false,
                     coroutine_slot: None,
@@ -174,11 +175,15 @@ pub(crate) fn emit_morsel_hook_with_dest(
             // A table the planner reads by a seek is a hash link when the switch says so (lane
             // qs6-16).
             (None, None, None) => {
-                match shape_join(plan, resolver.outer_probe(), searched_links, &window)
-                    .or_else(|| shape_chain(plan, resolver.outer_probe(), searched_links))
-                {
-                    Some((data, looped)) => (data, Some(looped)),
-                    None => return Ok(None),
+                if let Some(data) = shape_semi_anti(plan, &window) {
+                    (data, None)
+                } else {
+                    match shape_join(plan, resolver.outer_probe(), searched_links, &window)
+                        .or_else(|| shape_chain(plan, resolver.outer_probe(), searched_links))
+                    {
+                        Some((data, looped)) => (data, Some(looped)),
+                        None => return Ok(None),
+                    }
                 }
             }
         }
@@ -311,14 +316,7 @@ pub(crate) fn emit_morsel_hook_with_dest(
         coroutine_slot,
         target_pc_done: end,
     });
-    if let Some(reg) = offset {
-        program.emit_insn(Insn::IfPos {
-            reg,
-            target_pc: next,
-            decrement_by: 1,
-        });
-    }
-    // A group that fails a HAVING term is skipped, as the serial loop skips it.
+    // A group that fails a HAVING term is skipped before OFFSET/LIMIT count down.
     for term in &having_terms {
         let passed = program.allocate_label();
         translate_condition_expr(
@@ -334,6 +332,13 @@ pub(crate) fn emit_morsel_hook_with_dest(
             resolver,
         )?;
         program.preassign_label_to_next_insn(passed);
+    }
+    if let Some(reg) = offset {
+        program.emit_insn(Insn::IfPos {
+            reg,
+            target_pc: next,
+            decrement_by: 1,
+        });
     }
     let emit_start = if let (true, Some(target)) = (having, fixed_dest_start) {
         if let Some(extra) = shown.checked_sub(1) {
@@ -1544,7 +1549,7 @@ pub(crate) fn columnar_zone_filters(
             }
             Predicate::IsNull { column } => out.push(Filter::IsNull(column)),
             Predicate::NotNull { column } => out.push(Filter::NotNull(column)),
-            Predicate::Parameter { .. } => {}
+            Predicate::Truthy { .. } | Predicate::Parameter { .. } => {}
         }
     }
     out
@@ -1729,18 +1734,286 @@ fn like_filter_expr(
     })
 }
 
-/// Zero-copy raw projected row scan (`SELECT <plain cols/rowid> FROM t WHERE <predicates + LIKE>
+/// Extracts a simple top-level JSON field integer equality filter:
+/// - SQLite: `json_extract(col, '$.key') = <int_lit_or_param>`
+/// - PostgreSQL: `CAST(col->>'key' AS BIGINT/INT/INTEGER/INT8) = <int_lit_or_param>`
+fn json_int_filter_expr(
+    expr: &Expr,
+    table_id: TableInternalId,
+    table: &BTreeTable,
+) -> Option<JsonIntFilter> {
+    let Expr::Binary(left, Operator::Equals, right) = expr else {
+        return None;
+    };
+    let simple_key = |k: &str| -> bool {
+        !k.is_empty()
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    let extract_lhs = |e: &Expr| -> Option<(usize, String)> {
+        match e {
+            Expr::FunctionCall {
+                name,
+                args,
+                filter_over,
+                distinctness: None,
+                order_by,
+                within_group,
+            } if name.as_str().eq_ignore_ascii_case("json_extract")
+                && filter_over.filter_clause.is_none()
+                && filter_over.over_clause.is_none()
+                && order_by.is_empty()
+                && within_group.is_empty() =>
+            {
+                let [col_e, path_e] = args.as_slice() else {
+                    return None;
+                };
+                let Expr::Column {
+                    table: t, column, ..
+                } = col_e.as_ref()
+                else {
+                    return None;
+                };
+                if *t != table_id || *column >= table.columns().len() {
+                    return None;
+                }
+                let Value::Text(path) = literal(path_e)? else {
+                    return None;
+                };
+                let key = path.as_str().strip_prefix("$.")?;
+                simple_key(key).then(|| (*column, key.to_owned()))
+            }
+            Expr::Cast {
+                expr: inner,
+                type_name: Some(ty),
+            } => {
+                let ty_upper = ty.name.trim().to_ascii_uppercase();
+                if !matches!(
+                    ty_upper.as_str(),
+                    "BIGINT" | "INT" | "INTEGER" | "INT8" | "INT4"
+                ) {
+                    return None;
+                }
+                let Expr::Binary(col_e, Operator::ArrowRightShift, key_e) = inner.as_ref() else {
+                    return None;
+                };
+                let Expr::Column {
+                    table: t, column, ..
+                } = col_e.as_ref()
+                else {
+                    return None;
+                };
+                if *t != table_id || *column >= table.columns().len() {
+                    return None;
+                }
+                let Value::Text(key) = literal(key_e)? else {
+                    return None;
+                };
+                simple_key(key.as_str()).then(|| (*column, key.as_str().to_owned()))
+            }
+            _ => None,
+        }
+    };
+    let extract_target = |e: &Expr| -> Option<JsonIntTarget> {
+        match e {
+            Expr::Variable(v) => {
+                let idx = std::num::NonZeroUsize::new(usize::try_from(v.index.get()).ok()?)?;
+                Some(JsonIntTarget::Parameter(idx))
+            }
+            other => integer(other).map(JsonIntTarget::Literal),
+        }
+    };
+    let ((column, key), target) = match (extract_lhs(left), extract_lhs(right)) {
+        (Some(l), None) => (l, extract_target(right)?),
+        (None, Some(r)) => (r, extract_target(left)?),
+        _ => return None,
+    };
+    Some(JsonIntFilter {
+        column,
+        key,
+        target,
+    })
+}
+
+/// Extracts an uncorrelated `col IN (SELECT key_col FROM sub_table WHERE ...)` filter backed by a
+/// single-table integer subquery into a [`MorselInSubquery`].
+fn extract_in_subquery(
+    expr: &Expr,
+    plan: &SelectPlan,
+    table_id: TableInternalId,
+    table: &BTreeTable,
+) -> Option<(MorselInSubquery, TableInternalId)> {
+    let Expr::SubqueryResult {
+        subquery_id,
+        lhs: Some(lhs),
+        not_in: false,
+        query_type: amphora_engine_parser::ast::SubqueryType::In { .. },
+    } = expr
+    else {
+        return None;
+    };
+    let Expr::Column {
+        table: t,
+        column: probe_col,
+        ..
+    } = lhs.as_ref()
+    else {
+        return None;
+    };
+    if *t != table_id {
+        return None;
+    }
+    let probe_meta = table.columns().get(*probe_col)?;
+    if probe_meta.affinity() != Affinity::Integer
+        || !matches!(
+            probe_meta.collation(),
+            CollationSeq::Binary | CollationSeq::Unset
+        )
+    {
+        return None;
+    }
+    let subq = plan
+        .non_from_clause_subqueries
+        .iter()
+        .find(|s| s.internal_id == *subquery_id)?;
+    if subq.correlated {
+        return None;
+    }
+    let crate::translate::plan::SubqueryState::Unevaluated {
+        plan: Some(sub_plan_box),
+    } = &subq.state
+    else {
+        return None;
+    };
+    let crate::translate::plan::Plan::Select(sub_plan) = sub_plan_box.as_ref() else {
+        return None;
+    };
+    if !sub_plan.aggregates.is_empty()
+        || sub_plan.group_by.is_some()
+        || sub_plan.window.is_some()
+        || !sub_plan.non_from_clause_subqueries.is_empty()
+        || sub_plan.limit.is_some()
+        || sub_plan.offset.is_some()
+        || sub_plan.contains_constant_false_condition
+        || !sub_plan.values.is_empty()
+    {
+        return None;
+    }
+    let [sub_joined] = sub_plan.table_references.joined_tables() else {
+        return None;
+    };
+    let sub_table = stored(sub_joined)?;
+    let [rc] = sub_plan.result_columns.as_slice() else {
+        return None;
+    };
+    let sub_id = sub_joined.internal_id;
+    let sub_rowid = rowid_alias(sub_table);
+    let key_col = match &rc.expr {
+        Expr::Column {
+            table: st, column, ..
+        } if *st == sub_id => *column,
+        Expr::RowId { table: st, .. } if *st == sub_id => sub_rowid?,
+        _ => return None,
+    };
+    let sub_key_meta = sub_table.columns().get(key_col)?;
+    if sub_key_meta.affinity() != Affinity::Integer
+        || !matches!(
+            sub_key_meta.collation(),
+            CollationSeq::Binary | CollationSeq::Unset
+        )
+    {
+        return None;
+    }
+    let sub_index_seek = match &sub_joined.op {
+        Operation::Scan(Scan::BTreeTable {
+            index: None,
+            iter_dir: IterationDirection::Forwards,
+        }) => None,
+        other => Some(extract_index_seek(other, sub_table, true)?),
+    };
+    let sub_col = |e: &Expr| -> Option<usize> {
+        let c = match e {
+            Expr::Column {
+                table: st, column, ..
+            } if *st == sub_id => *column,
+            Expr::RowId { table: st, .. } if *st == sub_id => sub_rowid?,
+            _ => return None,
+        };
+        let meta = sub_table.columns().get(c)?;
+        (matches!(
+            meta.affinity(),
+            Affinity::Integer | Affinity::Real | Affinity::Text
+        ) && matches!(meta.collation(), CollationSeq::Binary | CollationSeq::Unset))
+        .then_some(c)
+    };
+    let mut sub_filter = Vec::new();
+    let mut all_consumed = sub_index_seek.is_some();
+    for term in &sub_plan.where_clause {
+        if !term.consumed {
+            all_consumed = false;
+        }
+        if !push_where_predicates(
+            &term.expr,
+            &sub_col,
+            &sub_col,
+            sub_table,
+            &sub_plan.table_references,
+            &mut sub_filter,
+        ) {
+            return None;
+        }
+    }
+    let index_covers_filter = sub_index_seek.is_some()
+        && all_consumed
+        && sub_rowid == Some(key_col)
+        && sub_filter.len() == sub_index_seek.as_ref().map_or(0, |s| s.eq_terms.len());
+    Some((
+        MorselInSubquery {
+            probe_col: *probe_col,
+            root_page: sub_table.root_page,
+            columns: sub_table.columns().len(),
+            rowid_alias: sub_rowid,
+            defaults: defaults(sub_table),
+            key_col,
+            filter: sub_filter,
+            index_seek: sub_index_seek,
+            index_covers_filter,
+        },
+        *subquery_id,
+    ))
+}
+
 /// Zero-copy raw-payload row scan shape (`TableRawRows`): handles plain column projections with
-/// simple predicates, `LIKE` filters, secondary-index equality seeks, and plain-column `ORDER BY`
-/// (`[LIMIT N [OFFSET M]]`), decoding only referenced columns without running VDBE opcodes.
+/// simple predicates, `LIKE`, top-level JSON integer equality, uncorrelated integer `IN`
+/// subqueries, secondary-index equality seeks, and plain-column `ORDER BY` (`[LIMIT N [OFFSET M]]`),
+/// decoding only referenced columns without running VDBE opcodes.
 fn shape_raw_rows(plan: &SelectPlan, window: &Window) -> Option<MorselAggregateData> {
-    if !plain_rows(plan) {
+    let basic_rows = plan.aggregates.is_empty()
+        && plan.group_by.is_none()
+        && plan.result_columns.iter().all(|r| !r.contains_aggregates)
+        && matches!(plan.distinctness, Distinctness::NonDistinct)
+        && !plan.contains_constant_false_condition
+        && matches!(
+            plan.query_destination,
+            QueryDestination::ResultRows
+                | QueryDestination::CoroutineYield { .. }
+                | QueryDestination::EphemeralTable {
+                    rowid_mode: EphemeralRowidMode::Auto,
+                    ..
+                }
+        )
+        && plan.values.is_empty()
+        && plan.window.is_none()
+        && plan.simple_aggregate.is_none()
+        && plan.table_references.outer_query_refs().is_empty();
+    if !basic_rows {
         return None;
     }
     let [joined] = plan.table_references.joined_tables() else {
         return None;
     };
     let table = stored(joined)?;
+    let allow_search_seek = !plan.order_by.is_empty() || plan.loop_order.is_empty();
     let (mut filter, index_seek) = match &joined.op {
         Operation::Scan(Scan::BTreeTable {
             index: None,
@@ -1752,7 +2025,7 @@ fn shape_raw_rows(plan: &SelectPlan, window: &Window) -> Option<MorselAggregateD
         }) => (rowid_bounds(seek_def, rowid_alias(table)?)?, None),
         other => (
             Vec::new(),
-            Some(extract_index_seek(other, table, !plan.order_by.is_empty())?),
+            Some(extract_index_seek(other, table, allow_search_seek)?),
         ),
     };
     let columns = table.columns();
@@ -1798,12 +2071,24 @@ fn shape_raw_rows(plan: &SelectPlan, window: &Window) -> Option<MorselAggregateD
     };
     let indexed = index_seek.is_some();
     let mut like_filters = Vec::new();
+    let mut json_int_filters = Vec::new();
+    let mut in_subqueries = Vec::new();
+    let mut matched_subq_ids = Vec::new();
     for term in &plan.where_clause {
         if term.consumed && !indexed {
             continue;
         }
         if let Some(lf) = like_filter_expr(&term.expr, id, table) {
             like_filters.push(lf);
+            continue;
+        }
+        if let Some(jf) = json_int_filter_expr(&term.expr, id, table) {
+            json_int_filters.push(jf);
+            continue;
+        }
+        if let Some((in_sub, sid)) = extract_in_subquery(&term.expr, plan, id, table) {
+            in_subqueries.push(in_sub);
+            matched_subq_ids.push(sid);
             continue;
         }
         if !push_where_predicates(
@@ -1817,7 +2102,32 @@ fn shape_raw_rows(plan: &SelectPlan, window: &Window) -> Option<MorselAggregateD
             return None;
         }
     }
-    if like_filters.is_empty() && !indexed && plan.order_by.is_empty() {
+    // Every non-FROM subquery on the plan must be accounted for by `in_subqueries`.
+    if plan
+        .non_from_clause_subqueries
+        .iter()
+        .any(|s| !matched_subq_ids.contains(&s.internal_id))
+    {
+        return None;
+    }
+    // Never intercept bare single-table point lookups (`WHERE indexed_col = ?`) with no residual
+    // filter or ORDER BY: serial B-tree point seeks run in ~2 us.
+    if let Some(seek) = &index_seek {
+        if plan.order_by.is_empty()
+            && like_filters.is_empty()
+            && json_int_filters.is_empty()
+            && in_subqueries.is_empty()
+            && filter.len() <= seek.eq_terms.len()
+        {
+            return None;
+        }
+    }
+    if like_filters.is_empty()
+        && json_int_filters.is_empty()
+        && in_subqueries.is_empty()
+        && !indexed
+        && plan.order_by.is_empty()
+    {
         return None;
     }
     let mut proj_cols = Vec::new();
@@ -1870,12 +2180,495 @@ fn shape_raw_rows(plan: &SelectPlan, window: &Window) -> Option<MorselAggregateD
         raw_rows: Some(MorselRawRows {
             columns: proj_cols,
             like_filters,
+            json_int_filters,
+            in_subqueries,
             want,
             order,
             order_key_info,
             width,
         }),
+        semi_anti: None,
         index_seek,
+        columnar_only: false,
+        coroutine_slot: None,
+        target_pc_serial: crate::vdbe::BranchOffset::Placeholder,
+    })
+}
+
+/// Unified 2-table integer equi-key semi-join (`EXISTS` / `JoinType::Semi`) or anti-join
+/// (`LEFT JOIN ... WHERE inner_not_null_col IS NULL` / `JoinType::Anti` / `NOT EXISTS`) shape.
+fn shape_semi_anti(plan: &SelectPlan, window: &Window) -> Option<MorselAggregateData> {
+    if !plan.aggregates.is_empty()
+        || plan.group_by.is_some()
+        || !plan.result_columns.iter().all(|r| !r.contains_aggregates)
+        || !matches!(plan.distinctness, Distinctness::NonDistinct)
+        || plan.contains_constant_false_condition
+        || !matches!(plan.query_destination, QueryDestination::ResultRows)
+        || !plan.values.is_empty()
+        || plan.window.is_some()
+        || plan.simple_aggregate.is_some()
+        || !plan.table_references.outer_query_refs().is_empty()
+        || !plan.order_by.is_empty()
+        || !plan.loop_order.is_empty()
+    {
+        return None;
+    }
+    // Path 1: single outer table + one correlated `EXISTS` / `NOT EXISTS` non-FROM subquery.
+    if let ([outer_j], [subq]) = (
+        plan.table_references.joined_tables(),
+        plan.non_from_clause_subqueries.as_slice(),
+    ) {
+        if !subq.correlated
+            || !matches!(
+                subq.query_type,
+                amphora_engine_parser::ast::SubqueryType::Exists { .. }
+            )
+        {
+            return None;
+        }
+        let crate::translate::plan::SubqueryState::Unevaluated {
+            plan: Some(sub_plan_box),
+        } = &subq.state
+        else {
+            return None;
+        };
+        let crate::translate::plan::Plan::Select(sub_plan) = sub_plan_box.as_ref() else {
+            return None;
+        };
+        if !sub_plan.aggregates.is_empty()
+            || sub_plan.group_by.is_some()
+            || sub_plan.window.is_some()
+            || !sub_plan.non_from_clause_subqueries.is_empty()
+            || sub_plan.contains_constant_false_condition
+            || !sub_plan.values.is_empty()
+            || sub_plan.offset.is_some()
+        {
+            return None;
+        }
+        let [inner_j] = sub_plan.table_references.joined_tables() else {
+            return None;
+        };
+        let outer_table = stored(outer_j)?;
+        let inner_table = stored(inner_j)?;
+        let outer_id = outer_j.internal_id;
+        let inner_id = inner_j.internal_id;
+        let outer_rowid = rowid_alias(outer_table);
+        let inner_rowid = rowid_alias(inner_table);
+        let outer_col = |expr: &Expr| -> Option<usize> {
+            let col_idx = match expr {
+                Expr::Column {
+                    table: t, column, ..
+                } if *t == outer_id => *column,
+                Expr::RowId { table: t, .. } if *t == outer_id => outer_rowid?,
+                _ => return None,
+            };
+            let col = outer_table.columns().get(col_idx)?;
+            (matches!(
+                col.affinity(),
+                Affinity::Integer
+                    | Affinity::Real
+                    | Affinity::Text
+                    | Affinity::Blob
+                    | Affinity::None
+            ) && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset))
+            .then_some(col_idx)
+        };
+        let outer_cmp = |expr: &Expr| -> Option<usize> {
+            let col_idx = outer_col(expr)?;
+            let col = outer_table.columns().get(col_idx)?;
+            matches!(
+                col.affinity(),
+                Affinity::Integer | Affinity::Real | Affinity::Text
+            )
+            .then_some(col_idx)
+        };
+        let inner_col = |expr: &Expr| -> Option<usize> {
+            let col_idx = match expr {
+                Expr::Column {
+                    table: t, column, ..
+                } if *t == inner_id => *column,
+                Expr::RowId { table: t, .. } if *t == inner_id => inner_rowid?,
+                _ => return None,
+            };
+            let col = inner_table.columns().get(col_idx)?;
+            (matches!(
+                col.affinity(),
+                Affinity::Integer | Affinity::Real | Affinity::Text
+            ) && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset))
+            .then_some(col_idx)
+        };
+        let mut proj_cols = Vec::with_capacity(plan.result_columns.len());
+        for rc in &plan.result_columns {
+            proj_cols.push(outer_col(&rc.expr)?);
+        }
+        let outer_index_seek = match &outer_j.op {
+            Operation::Scan(Scan::BTreeTable {
+                index: None,
+                iter_dir: IterationDirection::Forwards,
+            }) => None,
+            other => Some(extract_index_seek(other, outer_table, true)?),
+        };
+        let mut is_anti_opt: Option<bool> = None;
+        let mut outer_filter = Vec::new();
+        let mut outer_all_consumed = outer_index_seek.is_some();
+        for term in &plan.where_clause {
+            match &term.expr {
+                Expr::SubqueryResult {
+                    subquery_id,
+                    lhs: None,
+                    not_in: false,
+                    query_type: amphora_engine_parser::ast::SubqueryType::Exists { .. },
+                } if *subquery_id == subq.internal_id => {
+                    if is_anti_opt.is_some() {
+                        return None;
+                    }
+                    is_anti_opt = Some(false);
+                    continue;
+                }
+                Expr::Unary(UnaryOperator::Not, inner_e) => {
+                    if let Expr::SubqueryResult {
+                        subquery_id,
+                        lhs: None,
+                        not_in: false,
+                        query_type: amphora_engine_parser::ast::SubqueryType::Exists { .. },
+                    } = inner_e.as_ref()
+                    {
+                        if *subquery_id == subq.internal_id {
+                            if is_anti_opt.is_some() {
+                                return None;
+                            }
+                            is_anti_opt = Some(true);
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut tmp = Vec::new();
+            if push_where_predicates(
+                &term.expr,
+                &outer_col,
+                &outer_cmp,
+                outer_table,
+                &plan.table_references,
+                &mut tmp,
+            ) {
+                if !term.consumed {
+                    outer_all_consumed = false;
+                }
+                outer_filter.extend(tmp);
+            } else {
+                return None;
+            }
+        }
+        let is_anti = is_anti_opt?;
+        let mut equi_pair: Option<(usize, usize)> = None;
+        let mut inner_filter = Vec::new();
+        for term in &sub_plan.where_clause {
+            if let Expr::Binary(left, Operator::Equals, right) = &term.expr {
+                let pair = match (
+                    outer_col(left),
+                    inner_col(right),
+                    inner_col(left),
+                    outer_col(right),
+                ) {
+                    (Some(oc), Some(ic), _, _) => Some((oc, ic)),
+                    (_, _, Some(ic), Some(oc)) => Some((oc, ic)),
+                    _ => None,
+                };
+                if let Some((oc, ic)) = pair {
+                    let oa = outer_table.columns().get(oc)?.affinity();
+                    let ia = inner_table.columns().get(ic)?.affinity();
+                    if oa != Affinity::Integer || ia != Affinity::Integer || equi_pair.is_some() {
+                        return None;
+                    }
+                    equi_pair = Some((oc, ic));
+                    continue;
+                }
+            }
+            let mut tmp = Vec::new();
+            if push_where_predicates(
+                &term.expr,
+                &inner_col,
+                &inner_col,
+                inner_table,
+                &sub_plan.table_references,
+                &mut tmp,
+            ) {
+                inner_filter.extend(tmp);
+            } else {
+                return None;
+            }
+        }
+        let (outer_key_col, inner_key_col) = equi_pair?;
+        let outer_index_covering = outer_index_seek.is_some()
+            && outer_all_consumed
+            && outer_rowid == Some(outer_key_col)
+            && proj_cols.as_slice() == [outer_key_col]
+            && outer_filter.len() == outer_index_seek.as_ref().map_or(0, |s| s.eq_terms.len());
+        let want = window
+            .limit
+            .map(|limit| limit.saturating_add(window.offset))
+            .and_then(|w| u64::try_from(w).ok());
+        return Some(MorselAggregateData {
+            root_page: outer_table.root_page,
+            columns: outer_table.columns().len(),
+            rowid_alias: outer_rowid,
+            reals: reals(outer_table),
+            defaults: defaults(outer_table),
+            rowid_range: (None, None),
+            filter: outer_filter,
+            group_by: Vec::new(),
+            group_order: Vec::new(),
+            aggregates: Vec::new(),
+            result_map: Vec::new(),
+            joins: Vec::new(),
+            joined_rows: None,
+            body: None,
+            outer: None,
+            date_buckets: Vec::new(),
+            result_order: Vec::new(),
+            result_top_n: None,
+            raw_rows: None,
+            semi_anti: Some(Box::new(MorselSemiAnti {
+                is_anti,
+                outer_key_col,
+                columns: proj_cols,
+                want,
+                outer_index_covering,
+                inner_root_page: inner_table.root_page,
+                inner_columns: inner_table.columns().len(),
+                inner_rowid_alias: inner_rowid,
+                inner_reals: reals(inner_table),
+                inner_defaults: defaults(inner_table),
+                inner_key_col,
+                inner_filter,
+                inner_filter_seek: None,
+                inner_fk_index: None,
+            })),
+            index_seek: outer_index_seek,
+            columnar_only: false,
+            coroutine_slot: None,
+            target_pc_serial: crate::vdbe::BranchOffset::Placeholder,
+        });
+    }
+    if !plan.non_from_clause_subqueries.is_empty() {
+        return None;
+    }
+    let [outer_j, inner_j] = plan.table_references.joined_tables() else {
+        return None;
+    };
+    let join_type = inner_j.join_info.as_ref().map(|j| &j.join_type)?;
+    let (is_anti, need_null_witness) = match join_type {
+        JoinType::Semi => (false, false),
+        JoinType::Anti => (true, false),
+        JoinType::LeftOuter => (true, true),
+        _ => return None,
+    };
+    let outer_table = stored(outer_j)?;
+    let inner_table = stored(inner_j)?;
+    let outer_id = outer_j.internal_id;
+    let inner_id = inner_j.internal_id;
+    let outer_rowid = rowid_alias(outer_table);
+    let inner_rowid = rowid_alias(inner_table);
+
+    let outer_col = |expr: &Expr| -> Option<usize> {
+        let col_idx = match expr {
+            Expr::Column {
+                table: t, column, ..
+            } if *t == outer_id => *column,
+            Expr::RowId { table: t, .. } if *t == outer_id => outer_rowid?,
+            _ => return None,
+        };
+        let col = outer_table.columns().get(col_idx)?;
+        (matches!(
+            col.affinity(),
+            Affinity::Integer | Affinity::Real | Affinity::Text | Affinity::Blob | Affinity::None
+        ) && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset))
+        .then_some(col_idx)
+    };
+    let outer_cmp = |expr: &Expr| -> Option<usize> {
+        let col_idx = outer_col(expr)?;
+        let col = outer_table.columns().get(col_idx)?;
+        matches!(
+            col.affinity(),
+            Affinity::Integer | Affinity::Real | Affinity::Text
+        )
+        .then_some(col_idx)
+    };
+    let inner_col = |expr: &Expr| -> Option<usize> {
+        let col_idx = match expr {
+            Expr::Column {
+                table: t, column, ..
+            } if *t == inner_id => *column,
+            Expr::RowId { table: t, .. } if *t == inner_id => inner_rowid?,
+            _ => return None,
+        };
+        let col = inner_table.columns().get(col_idx)?;
+        (matches!(
+            col.affinity(),
+            Affinity::Integer | Affinity::Real | Affinity::Text
+        ) && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset))
+        .then_some(col_idx)
+    };
+
+    // All projected columns must come strictly from `outer`.
+    let mut proj_cols = Vec::with_capacity(plan.result_columns.len());
+    for rc in &plan.result_columns {
+        proj_cols.push(outer_col(&rc.expr)?);
+    }
+
+    let outer_index_seek = match &outer_j.op {
+        Operation::Scan(Scan::BTreeTable {
+            index: None,
+            iter_dir: IterationDirection::Forwards,
+        }) => None,
+        other => Some(extract_index_seek(other, outer_table, true)?),
+    };
+
+    let mut outer_filter = Vec::new();
+    let mut inner_filter = Vec::new();
+    let mut equi_pair: Option<(usize, usize)> = None;
+    let mut saw_null_witness = !need_null_witness;
+    let mut outer_all_consumed = outer_index_seek.is_some();
+
+    for term in &plan.where_clause {
+        if matches!(term.origin, WhereTermOrigin::TableFunction(_)) {
+            return None;
+        }
+        let is_on = term.origin.is_outer_join();
+        // Check `inner_not_null_col IS NULL` in WHERE for LEFT JOIN anti-join.
+        if need_null_witness && !is_on {
+            let null_col = match &term.expr {
+                Expr::IsNull(inner_e) => inner_col(inner_e),
+                Expr::Binary(inner_e, Operator::Is, null_e)
+                    if matches!(null_e.as_ref(), Expr::Literal(Literal::Null)) =>
+                {
+                    inner_col(inner_e)
+                }
+                _ => None,
+            };
+            if let Some(c) = null_col {
+                let col_meta = inner_table.columns().get(c)?;
+                if col_meta.notnull() || inner_rowid == Some(c) {
+                    saw_null_witness = true;
+                    continue;
+                }
+                return None;
+            }
+        }
+        // Check integer equi-join edge between outer and inner (must be ON term for LEFT JOIN).
+        if let Expr::Binary(left, Operator::Equals, right) = &term.expr {
+            let pair = match (
+                outer_col(left),
+                inner_col(right),
+                inner_col(left),
+                outer_col(right),
+            ) {
+                (Some(oc), Some(ic), _, _) => Some((oc, ic)),
+                (_, _, Some(ic), Some(oc)) => Some((oc, ic)),
+                _ => None,
+            };
+            if let Some((oc, ic)) = pair {
+                if need_null_witness && !is_on {
+                    return None;
+                }
+                let oa = outer_table.columns().get(oc)?.affinity();
+                let ia = inner_table.columns().get(ic)?.affinity();
+                if oa != Affinity::Integer || ia != Affinity::Integer || equi_pair.is_some() {
+                    return None;
+                }
+                equi_pair = Some((oc, ic));
+                continue;
+            }
+        }
+        // Single-table predicate on outer (must NOT be ON term for LEFT JOIN).
+        if !(need_null_witness && is_on) {
+            let mut tmp = Vec::new();
+            if push_where_predicates(
+                &term.expr,
+                &outer_col,
+                &outer_cmp,
+                outer_table,
+                &plan.table_references,
+                &mut tmp,
+            ) {
+                if !term.consumed {
+                    outer_all_consumed = false;
+                }
+                outer_filter.extend(tmp);
+                continue;
+            }
+        }
+        // Single-table predicate on inner (must be ON term for LEFT JOIN, any term for Semi/Anti).
+        if !need_null_witness || is_on {
+            let mut tmp = Vec::new();
+            if push_where_predicates(
+                &term.expr,
+                &inner_col,
+                &inner_col,
+                inner_table,
+                &plan.table_references,
+                &mut tmp,
+            ) {
+                inner_filter.extend(tmp);
+                continue;
+            }
+        }
+        return None;
+    }
+
+    let (outer_key_col, inner_key_col) = equi_pair?;
+    if !saw_null_witness {
+        return None;
+    }
+    let outer_index_covering = outer_index_seek.is_some()
+        && outer_all_consumed
+        && outer_rowid == Some(outer_key_col)
+        && proj_cols.as_slice() == [outer_key_col]
+        && outer_filter.len() == outer_index_seek.as_ref().map_or(0, |s| s.eq_terms.len());
+    let want = window
+        .limit
+        .map(|limit| limit.saturating_add(window.offset))
+        .and_then(|w| u64::try_from(w).ok());
+
+    Some(MorselAggregateData {
+        root_page: outer_table.root_page,
+        columns: outer_table.columns().len(),
+        rowid_alias: outer_rowid,
+        reals: reals(outer_table),
+        defaults: defaults(outer_table),
+        rowid_range: (None, None),
+        filter: outer_filter,
+        group_by: Vec::new(),
+        group_order: Vec::new(),
+        aggregates: Vec::new(),
+        result_map: Vec::new(),
+        joins: Vec::new(),
+        joined_rows: None,
+        body: None,
+        outer: None,
+        date_buckets: Vec::new(),
+        result_order: Vec::new(),
+        result_top_n: None,
+        raw_rows: None,
+        semi_anti: Some(Box::new(MorselSemiAnti {
+            is_anti,
+            outer_key_col,
+            columns: proj_cols,
+            want,
+            outer_index_covering,
+            inner_root_page: inner_table.root_page,
+            inner_columns: inner_table.columns().len(),
+            inner_rowid_alias: inner_rowid,
+            inner_reals: reals(inner_table),
+            inner_defaults: defaults(inner_table),
+            inner_key_col,
+            inner_filter,
+            inner_filter_seek: None,
+            inner_fk_index: None,
+        })),
+        index_seek: outer_index_seek,
         columnar_only: false,
         coroutine_slot: None,
         target_pc_serial: crate::vdbe::BranchOffset::Placeholder,
@@ -1903,12 +2696,12 @@ fn shape(plan: &SelectPlan, count: bool, window: &Window) -> Option<MorselAggreg
         Operation::Scan(Scan::BTreeTable { index: None, .. }) => (Vec::new(), None, false),
         Operation::Scan(Scan::BTreeTable {
             index: Some(idx), ..
-        }) if count
-            && !is_distinct
-            && matches!(plan.simple_aggregate, Some(SimpleAggregate::Count))
-            && idx.where_clause.is_none()
+        }) if idx.where_clause.is_none()
             && idx.index_method.is_none()
-            && plan.where_clause.is_empty() =>
+            && (plan.where_clause.is_empty()
+                || (count
+                    && !is_distinct
+                    && matches!(plan.simple_aggregate, Some(SimpleAggregate::Count)))) =>
         {
             (Vec::new(), None, false)
         }
@@ -2106,6 +2899,7 @@ fn shape(plan: &SelectPlan, count: bool, window: &Window) -> Option<MorselAggreg
         result_order,
         result_top_n,
         raw_rows: None,
+        semi_anti: None,
         index_seek,
         columnar_only,
         coroutine_slot: None,
@@ -2190,7 +2984,15 @@ fn predicate(
                 None
             }
         }
-        _ => None,
+        other => {
+            let at = column(other)?;
+            let affinity = table.columns().get(at)?.affinity();
+            if matches!(affinity, Affinity::Integer | Affinity::Real) {
+                Some(Predicate::Truthy { column: at })
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -3000,7 +3802,7 @@ fn shape_join<'p>(
     // under RealSums::Exact, while RealSums::Serial falls back via `no_real`), keeping strict
     // `body_reads` for GROUP BY keys, MIN, MAX, and non-aggregate outputs.
     for (at, expr) in outs.iter().enumerate() {
-        if tables.len() == 2 && sums.contains(&at) {
+        if sums.contains(&at) {
             body_reads_numeric(&[*expr], &places, true)?;
         } else {
             body_reads(&[*expr], &places)?;
@@ -3027,6 +3829,7 @@ fn shape_join<'p>(
         result_order,
         result_top_n,
         raw_rows: None,
+        semi_anti: None,
         index_seek: None,
         columnar_only: false,
         coroutine_slot: None,
@@ -3452,6 +4255,7 @@ fn shape_chain(
         result_order: Vec::new(),
         result_top_n: None,
         raw_rows: None,
+        semi_anti: None,
         index_seek: None,
         columnar_only: false,
         coroutine_slot: None,

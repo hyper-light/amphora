@@ -247,6 +247,7 @@ fn to_sql(
                     literal(value)
                 )
             }
+            Predicate::Truthy { column } => format!("{} != 0", COLUMNS[*column]),
             Predicate::Parameter { .. } => panic!("the fuzz shapes bind no parameter"),
         })
         .collect();

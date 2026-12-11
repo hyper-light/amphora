@@ -537,6 +537,19 @@ impl Vector {
         self.valid.as_ref().is_none_or(|v| v.bit(i))
     }
 
+    /// Borrowed UTF-8 bytes for row `i` when this vector stores homogeneous text (None if null or
+    /// non-text).
+    #[inline]
+    pub fn text_bytes(&self, i: usize) -> Option<&[u8]> {
+        if !self.is_valid(i) {
+            return None;
+        }
+        match &self.data {
+            Data::Text { bytes, offsets } => offsets.text(bytes, i),
+            _ => None,
+        }
+    }
+
     /// Value `i` as a cell (NULL past the end).
     pub fn cell(&self, i: usize) -> Cell {
         if !self.is_valid(i) {
@@ -1653,7 +1666,7 @@ impl Filter {
     }
 
     /// Whether the granule's summaries show no row of it can match: the granule is skipped.
-    fn excludes(&self, g: &Granule) -> bool {
+    pub fn excludes(&self, g: &Granule) -> bool {
         let summary = |c: usize| g.summary(c);
         match self {
             Filter::Cmp { col, op, lit } => {

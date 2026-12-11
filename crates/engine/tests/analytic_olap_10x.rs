@@ -918,3 +918,332 @@ fn w14_table_raw_rows_limit_offset_is_prefix_deterministic() {
         );
     }
 }
+
+/// Wave 14 Phase 3 (F1): `GROUP BY ... HAVING ... LIMIT n OFFSET m` skips groups failing HAVING
+/// strictly BEFORE counting down OFFSET/LIMIT across single tables, joins, and CTEs.
+#[test]
+fn w14_p3_having_offset_single_table_join_and_cte() {
+    let (_db, conn) = open_versioned_sqlite("w14-p3-having-offset");
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, n INTEGER)")
+        .unwrap();
+    conn.execute("CREATE TABLE u (k INTEGER PRIMARY KEY, m INTEGER)")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    for i in 0..40i64 {
+        conn.execute(format!("INSERT INTO u VALUES ({i}, {})", i % 20))
+            .unwrap();
+    }
+    for i in 0..4000i64 {
+        let g = i % 40;
+        let n = (i % 40) - 20;
+        conn.execute(format!("INSERT INTO t VALUES ({i}, {g}, {n})"))
+            .unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+
+    let queries = [
+        "SELECT g, SUM(n) FROM t GROUP BY g HAVING SUM(n) > 0 ORDER BY g LIMIT 3 OFFSET 2",
+        "SELECT g, COUNT(*) FROM t GROUP BY g HAVING g >= 20 ORDER BY g LIMIT 3 OFFSET 2",
+        "SELECT g, AVG(n) FROM t GROUP BY g HAVING SUM(n) > 0 ORDER BY AVG(n) DESC, g LIMIT 3 OFFSET 2",
+        "SELECT u.m, SUM(t.n) FROM t JOIN u ON t.g = u.k GROUP BY u.m HAVING SUM(t.n) > 0 ORDER BY u.m LIMIT 3 OFFSET 2",
+        "WITH c AS (SELECT g, SUM(n) AS a FROM t GROUP BY g HAVING SUM(n) > 0 ORDER BY g LIMIT 3 OFFSET 2) SELECT * FROM c",
+        "SELECT g, SUM(n) FROM t GROUP BY g HAVING SUM(n) > 1000000 ORDER BY g LIMIT 3 OFFSET 2",
+    ];
+    for sql in queries {
+        conn.set_parallel_mode(ParallelMode::Off);
+        let serial = query_rows(&conn, sql, &[]);
+        conn.set_parallel_mode(ParallelMode::On);
+        let parallel = query_rows(&conn, sql, &[]);
+        assert_eq!(parallel, serial, "HAVING+OFFSET mismatch for {sql}");
+    }
+}
+
+/// Wave 14 Phase 3 (F3): ungrouped and grouped `COUNT(DISTINCT col)` and `TOTAL(col)` across
+/// empty tables, 1 row, NULLs, negative keys, `WHERE`, mixed `COUNT(*)`, columnar auto-rent, MVCC
+/// uncommitted overlays, and both SQLite & PostgreSQL dialects (zero internal errors).
+#[test]
+fn w14_p3_count_distinct_and_total_columnar_sqlite_pg_and_mvcc() {
+    let (db, w) = open_versioned_sqlite("w14-p3-cd-sqlite");
+    let reader = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    w.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, x REAL)")
+        .unwrap();
+
+    let checks = [
+        "SELECT COUNT(DISTINCT g) FROM t",
+        "SELECT COUNT(DISTINCT g), COUNT(*) FROM t",
+        "SELECT COUNT(DISTINCT g) FROM t WHERE id >= 0",
+        "SELECT TOTAL(x), COUNT(*) FROM t",
+        "SELECT g, COUNT(DISTINCT id), COUNT(*) FROM t GROUP BY g ORDER BY g",
+    ];
+    // Empty table (0 rows) — run multiple times to exercise auto-rent path.
+    for _ in 0..3 {
+        for sql in checks {
+            w.set_parallel_mode(ParallelMode::Off);
+            let serial = query_rows(&w, sql, &[]);
+            w.set_parallel_mode(ParallelMode::On);
+            let parallel = query_rows(&w, sql, &[]);
+            assert_eq!(parallel, serial, "empty table mismatch for {sql}");
+        }
+    }
+
+    // Populate with NULLs, negative keys, and repeats.
+    w.execute("BEGIN").unwrap();
+    for id in 1..=2500i64 {
+        let g = if id % 13 == 0 {
+            "NULL".to_string()
+        } else {
+            ((id % 40) - 20).to_string()
+        };
+        let x = if id % 17 == 0 {
+            "NULL".to_string()
+        } else {
+            format!("{:.2}", (id % 50) as f64 * 0.5)
+        };
+        w.execute(format!("INSERT INTO t VALUES ({id}, {g}, {x})"))
+            .unwrap();
+    }
+    w.execute("COMMIT").unwrap();
+
+    // Run 4 iterations so columnar auto-rent builds and serves subsequent queries.
+    for iter in 0..4 {
+        for sql in checks {
+            w.set_parallel_mode(ParallelMode::Off);
+            let serial = query_rows(&w, sql, &[]);
+            w.set_parallel_mode(ParallelMode::On);
+            let parallel = query_rows(&w, sql, &[]);
+            assert_eq!(parallel, serial, "iter {iter} mismatch for {sql}");
+        }
+    }
+
+    // Uncommitted overlay isolation on writer vs reader.
+    w.execute("BEGIN").unwrap();
+    w.execute("INSERT INTO t VALUES (9001, 999, 10.5)").unwrap();
+    w.execute("DELETE FROM t WHERE id = 1").unwrap();
+    for sql in checks {
+        w.set_parallel_mode(ParallelMode::Off);
+        let ws = query_rows(&w, sql, &[]);
+        w.set_parallel_mode(ParallelMode::On);
+        let wp = query_rows(&w, sql, &[]);
+        assert_eq!(wp, ws, "writer overlay mismatch for {sql}");
+
+        reader.set_parallel_mode(ParallelMode::Off);
+        let rs = query_rows(&reader, sql, &[]);
+        reader.set_parallel_mode(ParallelMode::On);
+        let rp = query_rows(&reader, sql, &[]);
+        assert_eq!(rp, rs, "reader isolation mismatch for {sql}");
+    }
+    w.execute("ROLLBACK").unwrap();
+
+    // PostgreSQL dialect parity (0, 1, and 1500 rows).
+    let (_pg_db, pg) = open_versioned_pg("w14-p3-cd-pg");
+    pg.execute("CREATE TABLE p (id BIGINT PRIMARY KEY, g BIGINT)")
+        .unwrap();
+    for sql in [
+        "SELECT count(DISTINCT g) FROM p",
+        "SELECT count(DISTINCT g), count(*) FROM p",
+        "SELECT count(DISTINCT g) FROM p WHERE id >= 0",
+    ] {
+        assert_eq!(query_rows(&pg, sql, &[])[0][0], Value::from_i64(0));
+    }
+    pg.execute("INSERT INTO p VALUES (1, -5)").unwrap();
+    assert_eq!(
+        query_rows(&pg, "SELECT count(DISTINCT g) FROM p", &[]),
+        vec![vec![Value::from_i64(1)]]
+    );
+    pg.execute("INSERT INTO p SELECT value, value % 25 FROM generate_series(2, 1500)")
+        .unwrap();
+    for _ in 0..3 {
+        pg.set_parallel_mode(ParallelMode::Off);
+        let s = query_rows(
+            &pg,
+            "SELECT count(DISTINCT g), count(*) FROM p WHERE id >= 0",
+            &[],
+        );
+        pg.set_parallel_mode(ParallelMode::On);
+        let p = query_rows(
+            &pg,
+            "SELECT count(DISTINCT g), count(*) FROM p WHERE id >= 0",
+            &[],
+        );
+        assert_eq!(p, s);
+    }
+}
+
+/// Wave 14 Phase 3: unified parity for `Predicate::Truthy`, top-level `JsonIntFilter` (including
+/// malformed JSON error preservation, escaped keys, NULL, floats, and negative values),
+/// `MorselInSubquery`, `MorselSemiAnti` (`LEFT JOIN ... IS NULL`, `EXISTS`, `NOT EXISTS`,
+/// all-miss zone-map case), 3-table parameterized `BETWEEN` join, and columnar `date_bucket` +
+/// MVCC isolation.
+#[test]
+fn w14_p3_raw_json_in_semi_anti_three_join_and_date_bucket_parity() {
+    let (db, w) = open_versioned_sqlite("w14-p3-unified");
+    let reader = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    w.execute("CREATE TABLE regions (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        .unwrap();
+    w.execute(
+        "CREATE TABLE owners (id INTEGER PRIMARY KEY, name TEXT NOT NULL, region INTEGER NOT NULL)",
+    )
+    .unwrap();
+    w.execute(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, owner INTEGER NOT NULL, \
+         price REAL NOT NULL, qty INTEGER NOT NULL, flag INTEGER NOT NULL, created INTEGER NOT NULL, \
+         doc TEXT)",
+    )
+    .unwrap();
+    w.execute("CREATE INDEX items_grp ON items(grp)").unwrap();
+    w.execute("CREATE INDEX items_owner ON items(owner)")
+        .unwrap();
+    w.execute("CREATE INDEX owners_region ON owners(region)")
+        .unwrap();
+
+    w.execute("BEGIN").unwrap();
+    for r in 1..=5i64 {
+        w.execute(format!("INSERT INTO regions VALUES ({r}, 'reg-{r}')"))
+            .unwrap();
+    }
+    for o in 1..=60i64 {
+        w.execute(format!(
+            "INSERT INTO owners VALUES ({o}, 'own-{o}', {})",
+            (o % 5) + 1
+        ))
+        .unwrap();
+    }
+    for id in 1..=3000i64 {
+        let grp = id % 20;
+        let owner = ((id * 7) % 50) + 1; // owners 51..=60 have zero items -> anti-join hits!
+        let price = ((id * 37) % 1000) as f64 / 10.0;
+        let qty = id % 100; // max qty = 99 -> qty > 99 is all-miss!
+        let flag = if id % 3 == 0 { 1 } else { 0 };
+        let created = 1_700_000_000_000_000i64 + id * 86_400_000_000;
+        let doc = if id % 41 == 0 {
+            "NULL".to_string()
+        } else if id % 43 == 0 {
+            "'{\"a\":-7,\"b\":\"x\",\"c\":[1,2]}'".to_string()
+        } else {
+            format!("'{{\"a\":{},\"b\":\"ok\",\"c\":[1,2,3]}}'", id % 15)
+        };
+        w.execute(format!(
+            "INSERT INTO items VALUES ({id}, {grp}, {owner}, {price}, {qty}, {flag}, {created}, {doc})"
+        ))
+        .unwrap();
+    }
+    w.execute("COMMIT").unwrap();
+    w.execute("ANALYZE").unwrap();
+
+    // Trigger resident columnar copy on `items` via 3 full-table count scans so BOTH row-store and
+    // resident columnar paths are exercised.
+    for _ in 0..3 {
+        let _ = query_rows(
+            &w,
+            "SELECT COUNT(*) FROM items WHERE qty = 5 AND price < 50.0",
+            &[],
+        );
+    }
+
+    let queries: Vec<(&str, Vec<Value>)> = vec![
+        (
+            "SELECT id, price FROM items WHERE grp = ? AND price > ? AND flag LIMIT 25",
+            vec![Value::from_i64(3), Value::from_f64(25.0)],
+        ),
+        (
+            "SELECT id FROM items WHERE grp = ? AND json_extract(doc, '$.a') = ? LIMIT 20",
+            vec![Value::from_i64(3), Value::from_i64(3)],
+        ),
+        (
+            "SELECT id FROM items WHERE grp = ? AND json_extract(doc, '$.a') = ? LIMIT 20",
+            vec![Value::from_i64(3), Value::from_i64(-7)],
+        ),
+        (
+            "SELECT id, price FROM items WHERE grp = ? AND owner IN (SELECT id FROM owners WHERE region = ?) LIMIT 25",
+            vec![Value::from_i64(3), Value::from_i64(2)],
+        ),
+        (
+            "SELECT id, price FROM items WHERE grp = ? AND owner IN (SELECT id FROM owners WHERE region = ?) LIMIT 25",
+            vec![Value::from_i64(3), Value::from_i64(999)], // empty IN set
+        ),
+        (
+            "SELECT o.id FROM owners o LEFT JOIN items i ON i.owner = o.id AND i.grp = ? WHERE o.region = ? AND i.id IS NULL LIMIT 20",
+            vec![Value::from_i64(3), Value::from_i64(2)],
+        ),
+        (
+            "SELECT o.id, o.name FROM owners o WHERE o.region = ? AND EXISTS (SELECT 1 FROM items i WHERE i.owner = o.id AND i.qty > ?) LIMIT 20",
+            vec![Value::from_i64(2), Value::from_i64(90)],
+        ),
+        (
+            "SELECT o.id, o.name FROM owners o WHERE o.region = ? AND EXISTS (SELECT 1 FROM items i WHERE i.owner = o.id AND i.qty > ?) LIMIT 20",
+            vec![Value::from_i64(2), Value::from_i64(99)], // all-miss zone-map path
+        ),
+        (
+            "SELECT o.id, o.name FROM owners o WHERE o.region = ? AND NOT EXISTS (SELECT 1 FROM items i WHERE i.owner = o.id AND i.qty > ?) LIMIT 20",
+            vec![Value::from_i64(2), Value::from_i64(99)],
+        ),
+        (
+            "SELECT r.name, COUNT(*), AVG(i.price) FROM items i JOIN owners o ON o.id = i.owner JOIN regions r ON r.id = o.region WHERE i.id BETWEEN ? AND ? GROUP BY r.name ORDER BY r.name",
+            vec![Value::from_i64(100), Value::from_i64(1099)],
+        ),
+        (
+            "SELECT strftime('%Y-%m', created / 1000000, 'unixepoch') AS m, COUNT(*) FROM items WHERE id BETWEEN ? AND ? GROUP BY m ORDER BY m",
+            vec![Value::from_i64(1), Value::from_i64(1500)],
+        ),
+        (
+            "SELECT grp, COUNT(*), AVG(price), MAX(qty) FROM items GROUP BY grp ORDER BY grp",
+            vec![],
+        ),
+        (
+            "SELECT o.name, COUNT(*), SUM(i.price) FROM owners o JOIN items i ON i.owner = o.id WHERE o.region = ? GROUP BY o.name ORDER BY COUNT(*) DESC, o.name ASC LIMIT 10",
+            vec![Value::from_i64(2)],
+        ),
+    ];
+
+    for (sql, params) in &queries {
+        w.set_parallel_mode(ParallelMode::Off);
+        let serial = query_rows(&w, sql, params);
+        w.set_parallel_mode(ParallelMode::On);
+        let parallel = query_rows(&w, sql, params);
+        assert_eq!(parallel, serial, "parity failed for {sql}");
+    }
+
+    // MVCC uncommitted writes & savepoint rollback isolation.
+    w.execute("BEGIN").unwrap();
+    w.execute("SAVEPOINT sp1").unwrap();
+    w.execute(
+        "INSERT INTO items VALUES (9999, 3, 55, 99.5, 150, 1, 1750000000000000, '{\"a\":3}')",
+    )
+    .unwrap();
+    for (sql, params) in &queries {
+        w.set_parallel_mode(ParallelMode::Off);
+        let ws = query_rows(&w, sql, params);
+        w.set_parallel_mode(ParallelMode::On);
+        let wp = query_rows(&w, sql, params);
+        assert_eq!(wp, ws, "MVCC writer parity failed for {sql}");
+
+        reader.set_parallel_mode(ParallelMode::Off);
+        let rs = query_rows(&reader, sql, params);
+        reader.set_parallel_mode(ParallelMode::On);
+        let rp = query_rows(&reader, sql, params);
+        assert_eq!(rp, rs, "MVCC reader parity failed for {sql}");
+    }
+    w.execute("ROLLBACK TO sp1").unwrap();
+    w.execute("COMMIT").unwrap();
+
+    // Malformed JSON must fail closed (never silently skipped).
+    w.execute("INSERT INTO items VALUES (9998, 19, 1, 1.0, 1, 1, 1700000000000000, '{bad json')")
+        .unwrap();
+    w.set_parallel_mode(ParallelMode::On);
+    let mut stmt = w
+        .prepare("SELECT id FROM items WHERE grp = ? AND json_extract(doc, '$.a') = ? LIMIT 20")
+        .unwrap();
+    stmt.bind_at(std::num::NonZero::new(1).unwrap(), Value::from_i64(19))
+        .unwrap();
+    stmt.bind_at(std::num::NonZero::new(2).unwrap(), Value::from_i64(1))
+        .unwrap();
+    let res = stmt.run_with_row_callback(|_| Ok(()));
+    assert!(
+        res.is_err(),
+        "malformed JSON must surface error rather than silently skip"
+    );
+}

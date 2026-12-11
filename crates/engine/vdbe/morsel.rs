@@ -127,10 +127,20 @@ pub struct MachineCosts {
     dispatch: MeanNanos,
 }
 
+fn cached_available_parallelism() -> Result<NonZeroUsize, std::io::Error> {
+    static CORES: std::sync::OnceLock<NonZeroUsize> = std::sync::OnceLock::new();
+    if let Some(&cores) = CORES.get() {
+        return Ok(cores);
+    }
+    let cores = std::thread::available_parallelism()?;
+    let _ = CORES.set(cores);
+    Ok(cores)
+}
+
 impl MachineCosts {
     /// Measures this machine: its cores from the OS, one worker started and joined, one dispatch.
     pub fn measure() -> Result<Self, MorselError> {
-        let cores = std::thread::available_parallelism().map_err(MorselError::Cores)?;
+        let cores = cached_available_parallelism().map_err(MorselError::Cores)?;
         let mut costs = MachineCosts {
             cores,
             machine: cores,
@@ -779,13 +789,26 @@ pub(crate) trait PoolTask: Send + Sync + 'static {
 
 const WAVE_CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
 
+#[repr(align(128))]
+struct PaddedAtomicUsize(AtomicUsize);
+
+struct NoopPoolTask {
+    entered: AtomicUsize,
+}
+
+impl PoolTask for NoopPoolTask {
+    fn run_worker(&self, _helper_slot: usize) {
+        self.entered.fetch_add(1, Ordering::Release);
+    }
+}
+
 struct PoolWave {
     epoch: u64,
     task: std::sync::Arc<dyn PoolTask>,
     max_helpers: usize,
     /// High bit = `closed`; low bits = number of helpers that entered this wave.
-    entered_and_closed: AtomicUsize,
-    finished: AtomicUsize,
+    entered_and_closed: PaddedAtomicUsize,
+    finished: PaddedAtomicUsize,
     panicked: AtomicBool,
     caller_parked: AtomicBool,
     caller: std::thread::Thread,
@@ -802,8 +825,8 @@ impl PoolWave {
             epoch,
             task,
             max_helpers,
-            entered_and_closed: AtomicUsize::new(0),
-            finished: AtomicUsize::new(0),
+            entered_and_closed: PaddedAtomicUsize(AtomicUsize::new(0)),
+            finished: PaddedAtomicUsize(AtomicUsize::new(0)),
             panicked: AtomicBool::new(false),
             caller_parked: AtomicBool::new(false),
             caller,
@@ -812,12 +835,12 @@ impl PoolWave {
 
     /// Lock-free entry returning a unique helper slot index `0..max_helpers` for this wave.
     fn try_enter(&self) -> Option<usize> {
-        let mut cur = self.entered_and_closed.load(Ordering::Acquire);
+        let mut cur = self.entered_and_closed.0.load(Ordering::Acquire);
         loop {
             if (cur & WAVE_CLOSED_BIT) != 0 || cur >= self.max_helpers {
                 return None;
             }
-            match self.entered_and_closed.compare_exchange_weak(
+            match self.entered_and_closed.0.compare_exchange_weak(
                 cur,
                 cur.saturating_add(1),
                 Ordering::AcqRel,
@@ -834,17 +857,18 @@ impl PoolWave {
         // so neither side can miss the other's write and lose the final wakeup.
         let prev = self
             .entered_and_closed
+            .0
             .fetch_or(WAVE_CLOSED_BIT, Ordering::SeqCst);
         let entered = prev & !WAVE_CLOSED_BIT;
         let mut spun = 0usize;
-        while self.finished.load(Ordering::Acquire) < entered {
+        while self.finished.0.load(Ordering::Acquire) < entered {
             if spun < spin_budget_iters {
                 std::hint::spin_loop();
                 spun = spun.saturating_add(1);
                 continue;
             }
             self.caller_parked.store(true, Ordering::SeqCst);
-            if self.finished.load(Ordering::SeqCst) >= entered {
+            if self.finished.0.load(Ordering::SeqCst) >= entered {
                 self.caller_parked.store(false, Ordering::Relaxed);
                 break;
             }
@@ -873,9 +897,10 @@ impl Drop for WaveExitGuard<'_> {
         let done = self
             .wave
             .finished
+            .0
             .fetch_add(1, Ordering::SeqCst)
             .saturating_add(1);
-        let state = self.wave.entered_and_closed.load(Ordering::SeqCst);
+        let state = self.wave.entered_and_closed.0.load(Ordering::SeqCst);
         if (state & WAVE_CLOSED_BIT) != 0
             && done >= (state & !WAVE_CLOSED_BIT)
             && self.wave.caller_parked.load(Ordering::SeqCst)
@@ -924,12 +949,13 @@ pub(crate) struct MorselWorkerPool {
     cores: NonZeroUsize,
     helpers: usize,
     wakeup_nanos: f64,
+    warm_worker_nanos: f64,
     dispatch_nanos: f64,
 }
 
 impl MorselWorkerPool {
     fn new() -> Option<Self> {
-        let cores = std::thread::available_parallelism().ok()?;
+        let cores = cached_available_parallelism().ok()?;
         let helpers = cores.get().saturating_sub(1);
         let mut slots = Vec::new();
         slots.try_reserve_exact(helpers).ok()?;
@@ -1085,27 +1111,64 @@ impl MorselWorkerPool {
             dispatch_counter.fetch_add(1, Ordering::Relaxed);
         }
         let dispatch_nanos = (nanos(d0.elapsed()) / samples as f64).max(1.0);
-        Some(Self {
+        let mut pool = Self {
             shared,
             dispatch_busy: AtomicBool::new(false),
             epoch: AtomicU64::new(1),
             cores,
             helpers: spawned,
             wakeup_nanos,
+            warm_worker_nanos: wakeup_nanos,
             dispatch_nanos,
-        })
+        };
+        // Measure one real warm no-op wave round-trip waiting for every helper to enter and exit
+        // so `choose_degree` prices actual pool dispatch + barrier teardown per helper (never a
+        // caller-only early close or raw L1 `fetch_add`).
+        if spawned > 0 {
+            let noop = std::sync::Arc::new(NoopPoolTask {
+                entered: AtomicUsize::new(0),
+            });
+            let noop_wait = std::sync::Arc::clone(&noop);
+            let wait_budget = spin_budget_iters.max(spawned);
+            let w0 = Instant::now();
+            if let Ok(Some(((), participated))) =
+                pool.try_dispatch_wave(noop, spawned.saturating_add(1), || {
+                    let mut spun = 0usize;
+                    while noop_wait.entered.load(Ordering::Acquire) < spawned && spun < wait_budget
+                    {
+                        std::hint::spin_loop();
+                        spun = spun.saturating_add(1);
+                    }
+                })
+            {
+                let active_helpers = participated.saturating_sub(1).max(1);
+                let measured = (nanos(w0.elapsed()) / active_helpers as f64).max(dispatch_nanos);
+                pool.warm_worker_nanos = measured.min(wakeup_nanos);
+            }
+        }
+        Some(pool)
     }
 
     pub(crate) fn costs(&self, cap: Option<NonZeroUsize>) -> MachineCosts {
-        let warm = self
-            .shared
-            .slots
-            .first()
-            .is_some_and(|s| !s.parked.load(Ordering::Relaxed));
-        let start = if warm {
+        let start = if self.helpers == 0 {
             self.dispatch_nanos
         } else {
-            self.wakeup_nanos
+            let parked = self
+                .shared
+                .slots
+                .iter()
+                .take(self.helpers)
+                .filter(|s| s.parked.load(Ordering::Relaxed))
+                .count();
+            if parked == 0 {
+                self.warm_worker_nanos
+            } else if parked >= self.helpers {
+                self.wakeup_nanos
+            } else {
+                let warm = self.helpers.saturating_sub(parked);
+                (warm as f64 * self.warm_worker_nanos + parked as f64 * self.wakeup_nanos)
+                    / self.helpers as f64
+            }
         };
         let mut costs = MachineCosts::stated(self.cores, start, self.dispatch_nanos);
         costs.cap(cap);
@@ -1357,8 +1420,14 @@ where
         stats.morsels = stats.morsels.saturating_add(1);
         done = end;
         // Run at least a second pilot call (`size = 2`) when total >= 3 so fixed per-morsel setup
-        // cost (e.g., B-tree root-to-leaf descent) can be separated from marginal per-unit work.
-        let need_setup_sample = !using_stated && stats.morsels == 1 && total >= 3;
+        // cost (e.g., B-tree root-to-leaf descent) can be separated from marginal per-unit work;
+        // if that call's marginal estimate is non-positive due to clock jitter, take one more
+        // doubling so marginal work isn't overstated by setup cost.
+        let need_setup_sample = !using_stated
+            && ((stats.morsels == 1 && total >= 3)
+                || (stats.morsels == 2
+                    && rest_nanos <= (rest_calls as f64) * first_nanos
+                    && done < total));
         if !need_setup_sample && nanos(began.elapsed()) >= start_nanos {
             break;
         }
@@ -2020,6 +2089,263 @@ pub struct LikeFilter {
     pub negated: bool,
 }
 
+/// Target integer operand for [`JsonIntFilter`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonIntTarget {
+    Literal(i64),
+    Parameter(NonZeroUsize),
+}
+
+/// Top-level JSON integer field equality (`json_extract(col, '$.key') = target` or
+/// `CAST(col->>'key' AS BIGINT) = target`) evaluated directly on borrowed UTF-8 JSON bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JsonIntFilter {
+    pub column: usize,
+    pub key: String,
+    pub target: JsonIntTarget,
+}
+
+/// Result of zero-allocation RFC 8259 top-level JSON integer field scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonIntMatch {
+    /// Document is a valid top-level JSON object whose unique `key` holds integer `v`.
+    Int(i64),
+    /// Document is a valid top-level JSON object where `key` is absent or JSON `null`.
+    AbsentOrNull,
+    /// Document is malformed, JSONB binary, non-object, uses escapes/duplicate keys, or holds a
+    /// non-integer value requiring full SQLite/PG JSON evaluation.
+    Fallback,
+}
+
+/// Validates a top-level RFC 8259 JSON object without heap allocation or recursion and extracts
+/// an exact `i64` for `key`. Any non-trivial construct returns [`JsonIntMatch::Fallback`].
+pub fn eval_json_top_level_int(bytes: &[u8], key: &str) -> JsonIntMatch {
+    let key_bytes = key.as_bytes();
+    let skip_ws = |mut p: usize| -> usize {
+        while let Some(&b) = bytes.get(p) {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                p = p.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        p
+    };
+    let mut pos = skip_ws(0);
+    if bytes.get(pos) != Some(&b'{') {
+        return JsonIntMatch::Fallback;
+    }
+    pos = skip_ws(pos.saturating_add(1));
+    if bytes.get(pos) == Some(&b'}') {
+        pos = skip_ws(pos.saturating_add(1));
+        return if pos == bytes.len() {
+            JsonIntMatch::AbsentOrNull
+        } else {
+            JsonIntMatch::Fallback
+        };
+    }
+
+    let mut matched: Option<Option<i64>> = None;
+    loop {
+        if bytes.get(pos) != Some(&b'"') {
+            return JsonIntMatch::Fallback;
+        }
+        pos = pos.saturating_add(1);
+        let key_start = pos;
+        let mut closed = false;
+        while let Some(&b) = bytes.get(pos) {
+            if b == b'"' {
+                closed = true;
+                break;
+            }
+            if b == b'\\' || b < 0x20 {
+                return JsonIntMatch::Fallback;
+            }
+            pos = pos.saturating_add(1);
+        }
+        if !closed {
+            return JsonIntMatch::Fallback;
+        }
+        let Some(field) = bytes.get(key_start..pos) else {
+            return JsonIntMatch::Fallback;
+        };
+        let is_target = field == key_bytes;
+        pos = skip_ws(pos.saturating_add(1));
+        if bytes.get(pos) != Some(&b':') {
+            return JsonIntMatch::Fallback;
+        }
+        pos = skip_ws(pos.saturating_add(1));
+
+        if is_target {
+            if matched.is_some() {
+                return JsonIntMatch::Fallback;
+            }
+            let Some(&first) = bytes.get(pos) else {
+                return JsonIntMatch::Fallback;
+            };
+            if bytes.get(pos..pos.saturating_add(4)) == Some(b"null") {
+                pos = pos.saturating_add(4);
+                matched = Some(None);
+            } else if first == b'-' || first.is_ascii_digit() {
+                let val_start = pos;
+                if first == b'-' {
+                    pos = pos.saturating_add(1);
+                }
+                let digits_start = pos;
+                while let Some(&d) = bytes.get(pos) {
+                    if d.is_ascii_digit() {
+                        pos = pos.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                if pos == digits_start {
+                    return JsonIntMatch::Fallback;
+                }
+                if digits_start.saturating_add(1) < pos && bytes.get(digits_start) == Some(&b'0') {
+                    return JsonIntMatch::Fallback;
+                }
+                if matches!(bytes.get(pos), Some(b'.' | b'e' | b'E')) {
+                    return JsonIntMatch::Fallback;
+                }
+                let Some(num_bytes) = bytes.get(val_start..pos) else {
+                    return JsonIntMatch::Fallback;
+                };
+                let Ok(num_str) = std::str::from_utf8(num_bytes) else {
+                    return JsonIntMatch::Fallback;
+                };
+                let Ok(parsed) = num_str.parse::<i64>() else {
+                    return JsonIntMatch::Fallback;
+                };
+                matched = Some(Some(parsed));
+            } else {
+                return JsonIntMatch::Fallback;
+            }
+        } else {
+            // Skip non-target JSON value flatly (zero recursion, strict RFC 8259 check).
+            let Some(next_pos) = skip_simple_json_value(bytes, pos) else {
+                return JsonIntMatch::Fallback;
+            };
+            pos = next_pos;
+        }
+
+        pos = skip_ws(pos);
+        match bytes.get(pos) {
+            Some(&b',') => {
+                pos = skip_ws(pos.saturating_add(1));
+            }
+            Some(&b'}') => {
+                pos = skip_ws(pos.saturating_add(1));
+                if pos != bytes.len() {
+                    return JsonIntMatch::Fallback;
+                }
+                return match matched {
+                    Some(Some(v)) => JsonIntMatch::Int(v),
+                    Some(None) | None => JsonIntMatch::AbsentOrNull,
+                };
+            }
+            _ => return JsonIntMatch::Fallback,
+        }
+    }
+}
+
+fn skip_scalar_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    let first = *bytes.get(pos)?;
+    match first {
+        b'"' => {
+            pos = pos.saturating_add(1);
+            while let Some(&b) = bytes.get(pos) {
+                if b == b'"' {
+                    return Some(pos.saturating_add(1));
+                }
+                if b == b'\\' || b < 0x20 {
+                    return None;
+                }
+                pos = pos.saturating_add(1);
+            }
+            None
+        }
+        b't' => (bytes.get(pos..pos.saturating_add(4)) == Some(b"true"))
+            .then_some(pos.saturating_add(4)),
+        b'f' => (bytes.get(pos..pos.saturating_add(5)) == Some(b"false"))
+            .then_some(pos.saturating_add(5)),
+        b'n' => (bytes.get(pos..pos.saturating_add(4)) == Some(b"null"))
+            .then_some(pos.saturating_add(4)),
+        b'-' | b'0'..=b'9' => {
+            if first == b'-' {
+                pos = pos.saturating_add(1);
+            }
+            let d0 = pos;
+            while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
+                pos = pos.saturating_add(1);
+            }
+            if pos == d0 || (d0.saturating_add(1) < pos && bytes.get(d0) == Some(&b'0')) {
+                return None;
+            }
+            if bytes.get(pos) == Some(&b'.') {
+                pos = pos.saturating_add(1);
+                let f0 = pos;
+                while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
+                    pos = pos.saturating_add(1);
+                }
+                if pos == f0 {
+                    return None;
+                }
+            }
+            if matches!(bytes.get(pos), Some(b'e' | b'E')) {
+                pos = pos.saturating_add(1);
+                if matches!(bytes.get(pos), Some(b'+' | b'-')) {
+                    pos = pos.saturating_add(1);
+                }
+                let e0 = pos;
+                while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
+                    pos = pos.saturating_add(1);
+                }
+                if pos == e0 {
+                    return None;
+                }
+            }
+            Some(pos)
+        }
+        _ => None,
+    }
+}
+
+/// Flat non-recursive scanner validating and skipping one JSON value (scalar or flat scalar array).
+/// Returns `None` on anything malformed, nested, or escaped so the caller falls back to full JSON.
+fn skip_simple_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'[') {
+        return skip_scalar_json_value(bytes, start);
+    }
+    let mut pos = start.saturating_add(1);
+    loop {
+        while matches!(bytes.get(pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            pos = pos.saturating_add(1);
+        }
+        if bytes.get(pos) == Some(&b']') {
+            return Some(pos.saturating_add(1));
+        }
+        pos = skip_scalar_json_value(bytes, pos)?;
+        while matches!(bytes.get(pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            pos = pos.saturating_add(1);
+        }
+        match bytes.get(pos) {
+            Some(&b',') => {
+                pos = pos.saturating_add(1);
+                while matches!(bytes.get(pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+                    pos = pos.saturating_add(1);
+                }
+                if bytes.get(pos) == Some(&b']') {
+                    return None;
+                }
+            }
+            Some(&b']') => return Some(pos.saturating_add(1)),
+            _ => return None,
+        }
+    }
+}
+
 /// A comparison of a column with a constant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CmpOp {
@@ -2044,6 +2370,10 @@ pub enum Predicate {
         column: usize,
     },
     NotNull {
+        column: usize,
+    },
+    /// `column` in boolean context: non-null non-zero numeric value (falls back on text/blob).
+    Truthy {
         column: usize,
     },
     /// `column op ?` (lane R9): a bound parameter, which only [`Predicate::bind`] turns into the
@@ -2123,6 +2453,19 @@ impl Predicate {
             }
             Predicate::IsNull { column: at } => matches!(column(row, *at)?, Value::Null),
             Predicate::NotNull { column: at } => !matches!(column(row, *at)?, Value::Null),
+            Predicate::Truthy { column: at } => match column(row, *at)? {
+                Value::Null => false,
+                Value::Numeric(Numeric::Integer(i)) => *i != 0,
+                Value::Numeric(Numeric::Float(f)) => {
+                    let v = f64::from(*f);
+                    v != 0.0 && !v.is_nan()
+                }
+                Value::Text(_) | Value::Blob(_) => {
+                    return Err(MorselError::Unsupported {
+                        kind: "non-numeric truthy predicate",
+                    });
+                }
+            },
         })
     }
 }
@@ -3875,6 +4218,7 @@ impl ScanAggregate<'_> {
                 Predicate::Compare { column, .. }
                 | Predicate::IsNull { column }
                 | Predicate::NotNull { column }
+                | Predicate::Truthy { column }
                 | Predicate::Parameter { column, .. } => *column,
             };
             if col < width {
@@ -5244,9 +5588,10 @@ pub fn lower_scan_aggregate(
                     RawMorselOp::IntCmp(super::copy_patch::CmpOp::Eq, c, c),
                 )
             }
-            Predicate::NotNull { .. } | Predicate::IsNull { .. } | Predicate::Parameter { .. } => {
-                return None
-            }
+            Predicate::NotNull { .. }
+            | Predicate::IsNull { .. }
+            | Predicate::Truthy { .. }
+            | Predicate::Parameter { .. } => return None,
         };
         pred_slot = Some(match pred_slot {
             None => term_slot,

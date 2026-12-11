@@ -2759,6 +2759,7 @@ impl Pipeline for OwnedTableRows {
                 Predicate::Compare { column, .. }
                 | Predicate::IsNull { column }
                 | Predicate::NotNull { column }
+                | Predicate::Truthy { column }
                 | Predicate::Parameter { column, .. } => *column,
             };
             if col < self.table.columns {
@@ -4708,10 +4709,52 @@ pub fn bind_like_filter(
 /// so the returned prefix in leaf order matches the serial loop deterministically
 /// (`docs/design/executor.md:684-692`). Under `ORDER BY ... LIMIT N`, workers maintain bounded
 /// per-worker Top-N heaps merged across morsels.
+/// Bound top-level JSON integer field equality filter for [`TableRawRows`].
+#[derive(Clone, Debug)]
+pub struct BoundJsonIntFilter {
+    pub column: usize,
+    pub key: String,
+    /// `None` when bound to SQL NULL (always false for `=`).
+    pub target: Option<i64>,
+}
+
+/// Resolves a [`crate::vdbe::morsel::JsonIntFilter`] against statement parameters.
+/// Returns `MorselError::Unsupported` for non-integer non-null parameters so execution falls back
+/// to the serial VDBE JSON evaluation.
+pub fn bind_json_int_filter(
+    filter: &super::morsel::JsonIntFilter,
+    parameters: &[Value],
+) -> Result<BoundJsonIntFilter, MorselError> {
+    let target = match filter.target {
+        super::morsel::JsonIntTarget::Literal(v) => Some(v),
+        super::morsel::JsonIntTarget::Parameter(idx) => {
+            let val = parameters
+                .get(idx.get().saturating_sub(1))
+                .unwrap_or(&Value::Null);
+            match val {
+                Value::Null => None,
+                Value::Numeric(crate::numeric::Numeric::Integer(v)) => Some(*v),
+                _ => {
+                    return Err(MorselError::Unsupported {
+                        kind: "non-integer JSON filter parameter",
+                    });
+                }
+            }
+        }
+    };
+    Ok(BoundJsonIntFilter {
+        column: filter.column,
+        key: filter.key.clone(),
+        target,
+    })
+}
+
 pub struct TableRawRows {
     pub table: Arc<TableSource>,
     pub filter: Vec<Predicate>,
     pub like_filters: Vec<BoundLikeFilter>,
+    pub json_int_filters: Vec<BoundJsonIntFilter>,
+    pub int_in_filters: Vec<(usize, DirectKeyIndex)>,
     pub columns: Vec<usize>,
     pub want: Option<usize>,
     pub order: Vec<(usize, bool)>,
@@ -4762,6 +4805,8 @@ impl TableRawRows {
             .like_filters
             .iter()
             .any(|f| matches!(f, BoundLikeFilter::AlwaysFalse))
+            || self.json_int_filters.iter().any(|f| f.target.is_none())
+            || self.int_in_filters.iter().any(|(_, set)| set.is_empty())
         {
             return Ok((Vec::new(), 0, RunStats::default()));
         }
@@ -4906,6 +4951,7 @@ impl Pipeline for TableRawRows {
                 Predicate::Compare { column, .. }
                 | Predicate::IsNull { column }
                 | Predicate::NotNull { column }
+                | Predicate::Truthy { column }
                 | Predicate::Parameter { column, .. } => *column,
             };
             if col < self.table.columns {
@@ -4962,8 +5008,56 @@ impl Pipeline for TableRawRows {
                     return Ok(true);
                 }
             }
+            for (in_col, set) in &self.int_in_filters {
+                if filter_cols.is_empty() {
+                    header.forget();
+                }
+                let Some(key) =
+                    decode_raw_join_i64(&self.table, &mut header, payload, rowid, *in_col)?
+                else {
+                    // Check for NULL vs non-integer: NULL never matches IN, non-integer falls back.
+                    let raw = header.raw_column(payload, *in_col).map_err(storage)?;
+                    if matches!(raw, RawColumn::Null | RawColumn::PastEnd) {
+                        return Ok(true);
+                    }
+                    return Err(MorselError::Unsupported {
+                        kind: "non-integer IN probe value",
+                    });
+                };
+                if set.get(key).is_none() {
+                    return Ok(true);
+                }
+            }
+            for jf in &self.json_int_filters {
+                let Some(target) = jf.target else {
+                    return Ok(true);
+                };
+                match locate_raw_column(payload, jf.column).map_err(storage)? {
+                    RawColumn::Null => return Ok(true),
+                    RawColumn::Text(bytes) => {
+                        match super::morsel::eval_json_top_level_int(bytes, &jf.key) {
+                            super::morsel::JsonIntMatch::Int(v) => {
+                                if v != target {
+                                    return Ok(true);
+                                }
+                            }
+                            super::morsel::JsonIntMatch::AbsentOrNull => return Ok(true),
+                            super::morsel::JsonIntMatch::Fallback => {
+                                return Err(MorselError::Unsupported {
+                                    kind: "JSON filter requires full parser",
+                                });
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(MorselError::Unsupported {
+                            kind: "non-text JSON column requires full parser",
+                        });
+                    }
+                }
+            }
             out_row.clear();
-            if filter_cols.is_empty() {
+            if filter_cols.is_empty() && self.int_in_filters.is_empty() {
                 header.forget();
             }
             for &col in &self.columns {
@@ -5086,6 +5180,14 @@ pub enum DirectKeyIndex {
 
 impl DirectKeyIndex {
     #[inline]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            DirectKeyIndex::Dense { slots, .. } => slots.is_empty(),
+            DirectKeyIndex::Hash(map) => map.is_empty(),
+        }
+    }
+
+    #[inline]
     pub fn get(&self, key: i64) -> Option<usize> {
         match self {
             DirectKeyIndex::Dense { min_key, slots } => {
@@ -5099,6 +5201,67 @@ impl DirectKeyIndex {
             }
             DirectKeyIndex::Hash(map) => map.get(&key).and_then(|&s| usize::try_from(s).ok()),
         }
+    }
+
+    /// Builds a compact integer membership/slot index `key -> first_idx` from a slice of `i64`
+    /// keys (deduplicating duplicates via first-slot-wins; L1-sized dense array or `FxHashMap`).
+    pub fn from_i64_keys(keys: &[i64]) -> Result<Self, MorselError> {
+        if keys.is_empty() {
+            return Ok(DirectKeyIndex::Dense {
+                min_key: 0,
+                slots: Vec::new(),
+            });
+        }
+        let mut min_key = i64::MAX;
+        let mut max_key = i64::MIN;
+        for &k in keys {
+            if k < min_key {
+                min_key = k;
+            }
+            if k > max_key {
+                max_key = k;
+            }
+        }
+        let l1_slots = crate::storage::machine_profile::MachineProfile::current()
+            .ok()
+            .and_then(|p| p.l1d_bytes)
+            .map_or(0, std::num::NonZeroUsize::get)
+            .checked_div(std::mem::size_of::<u32>())
+            .unwrap_or(0);
+        if let Some(span_u64) = max_key.abs_diff(min_key).checked_add(1) {
+            if let Ok(span) = usize::try_from(span_u64) {
+                if span <= l1_slots {
+                    let mut slots = Vec::new();
+                    slots.try_reserve_exact(span)?;
+                    slots.resize(span, u32::MAX);
+                    for (idx, &k) in keys.iter().enumerate() {
+                        let off = usize::try_from(k.abs_diff(min_key)).map_err(|_| {
+                            MorselError::Overflow {
+                                what: "direct key set offset",
+                            }
+                        })?;
+                        let slot = slots.get_mut(off).ok_or(MorselError::Overflow {
+                            what: "direct key set dense slot",
+                        })?;
+                        if *slot == u32::MAX {
+                            *slot = u32::try_from(idx).map_err(|_| MorselError::Overflow {
+                                what: "direct key set slot index",
+                            })?;
+                        }
+                    }
+                    return Ok(DirectKeyIndex::Dense { min_key, slots });
+                }
+            }
+        }
+        let mut map: rustc_hash::FxHashMap<i64, u32> = rustc_hash::FxHashMap::default();
+        map.try_reserve(keys.len())?;
+        for (idx, &k) in keys.iter().enumerate() {
+            let idx_u32 = u32::try_from(idx).map_err(|_| MorselError::Overflow {
+                what: "direct key set slot index",
+            })?;
+            map.entry(k).or_insert(idx_u32);
+        }
+        Ok(DirectKeyIndex::Hash(map))
     }
 }
 
@@ -5284,6 +5447,7 @@ impl Pipeline for TableJoinDirectAggregate {
                 Predicate::Compare { column, .. }
                 | Predicate::IsNull { column }
                 | Predicate::NotNull { column }
+                | Predicate::Truthy { column }
                 | Predicate::Parameter { column, .. } => *column,
             };
             if col < self.table.columns {
@@ -5625,6 +5789,148 @@ pub fn try_build_direct_key_index(
         }
     }
     Ok(Some(DirectKeyIndex::Hash(map)))
+}
+
+/// Parallel row-store semi-/anti-join inner-table prober marking each matched outer key slot in a
+/// lock-free `AtomicBool` slice (`TableSource` leaf or sorted rowid-list morsels).
+pub struct TableSemiProbe {
+    pub table: Arc<TableSource>,
+    pub inner_key_col: usize,
+    pub inner_filter: Vec<Predicate>,
+    pub outer_index: DirectKeyIndex,
+    pub matched: Vec<std::sync::atomic::AtomicBool>,
+    pub matched_count: std::sync::atomic::AtomicUsize,
+    /// Optional target count of distinct matched outer keys (`Some(n)` stops early once every
+    /// target outer key has matched).
+    pub stop_at: Option<usize>,
+    pub ran: std::sync::atomic::AtomicU64,
+}
+
+impl TableSemiProbe {
+    pub fn run_mode(
+        self,
+        mode: ParallelMode,
+        costs: &mut MachineCosts,
+        budget: &MemoryBudget,
+    ) -> Result<(Vec<bool>, u64, RunStats), MorselError> {
+        if self.outer_index.is_empty() || self.matched.is_empty() {
+            return Ok((vec![false; self.matched.len()], 0, RunStats::default()));
+        }
+        let pipe = Arc::new(self);
+        let (_, stats) = execute_owned(Arc::clone(&pipe), mode, costs, budget)?;
+        let scanned = pipe.ran.load(std::sync::atomic::Ordering::Relaxed);
+        let flags: Vec<bool> = pipe
+            .matched
+            .iter()
+            .map(|b| b.load(std::sync::atomic::Ordering::Acquire))
+            .collect();
+        Ok((flags, scanned, stats))
+    }
+}
+
+impl Pipeline for TableSemiProbe {
+    type Partial = ();
+
+    fn rows(&self) -> usize {
+        self.table.leaves()
+    }
+
+    fn empty(&self) {}
+
+    fn done(&self) -> bool {
+        self.stop_at.is_some_and(|w| {
+            self.matched_count
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= w
+        })
+    }
+
+    fn run(
+        &self,
+        leaves: Range<usize>,
+        _partial: &mut Self::Partial,
+        _budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        let mut filter_cols: Vec<usize> = Vec::new();
+        for pred in &self.inner_filter {
+            let col = match pred {
+                Predicate::Compare { column, .. }
+                | Predicate::IsNull { column }
+                | Predicate::NotNull { column }
+                | Predicate::Truthy { column }
+                | Predicate::Parameter { column, .. } => *column,
+            };
+            if col < self.table.columns {
+                filter_cols.push(col);
+            }
+        }
+        filter_cols.sort_unstable();
+        filter_cols.dedup();
+        let mut filter_row: Vec<Value> = Vec::new();
+        if !filter_cols.is_empty() {
+            filter_row.try_reserve_exact(self.table.columns)?;
+            filter_row.resize(self.table.columns, Value::Null);
+        }
+        let mut header = RowHeader::new(self.table.columns);
+        let mut reg = crate::vdbe::Register::Value(Value::Null);
+        let mut scanned = 0u64;
+        self.table.scan_raw_while(leaves, |rowid, payload| {
+            if self.done() {
+                return Ok(false);
+            }
+            scanned = scanned.saturating_add(1);
+            header.forget();
+            let Some(key) =
+                decode_raw_join_i64(&self.table, &mut header, payload, rowid, self.inner_key_col)?
+            else {
+                return Ok(true);
+            };
+            let Some(slot) = self.outer_index.get(key) else {
+                return Ok(true);
+            };
+            let Some(flag) = self.matched.get(slot) else {
+                return Ok(true);
+            };
+            if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(true);
+            }
+            if !filter_cols.is_empty() {
+                for &col in &filter_cols {
+                    let val = self.table.decode_col_from_header(
+                        &mut header,
+                        payload,
+                        rowid,
+                        col,
+                        &mut reg,
+                    )?;
+                    let rslot = filter_row.get_mut(col).ok_or(MorselError::NoColumn {
+                        column: col,
+                        width: self.table.columns,
+                    })?;
+                    *rslot = val;
+                }
+                for term in &self.inner_filter {
+                    if !term.holds(&filter_row)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            if !flag.swap(true, std::sync::atomic::Ordering::Release) {
+                self.matched_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(!self.done())
+        })?;
+        if scanned > 0 {
+            self.ran
+                .fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn merge(&self, _into: &mut (), _from: (), _budget: &MemoryBudget) -> Result<(), MorselError> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

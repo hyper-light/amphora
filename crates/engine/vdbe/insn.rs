@@ -722,6 +722,8 @@ pub struct MorselAggregateData {
     pub result_top_n: Option<usize>,
     /// Optional zero-copy raw projected row scan (`SELECT <cols> FROM t WHERE <filter + LIKE> [LIMIT N]`).
     pub raw_rows: Option<MorselRawRows>,
+    /// Optional unified 2-table indexed semi-join (`EXISTS`) / anti-join (`LEFT JOIN ... IS NULL`).
+    pub semi_anti: Option<Box<MorselSemiAnti>>,
     /// Optional single-branch secondary-index equality seek driving parallel sorted rowid-list
     /// fetches across `MorselWorkerPool`.
     pub index_seek: Option<MorselIndexSeek>,
@@ -734,6 +736,41 @@ pub struct MorselAggregateData {
     pub target_pc_serial: BranchOffset,
 }
 
+/// Uncorrelated `probe_col IN (SELECT key_col FROM sub_table WHERE ...)` specification evaluated
+/// into a compact `DirectKeyIndex` set for [`MorselRawRows`].
+#[derive(Debug, Clone)]
+pub struct MorselInSubquery {
+    pub probe_col: usize,
+    pub root_page: i64,
+    pub columns: usize,
+    pub rowid_alias: Option<usize>,
+    pub defaults: Vec<Value>,
+    pub key_col: usize,
+    pub filter: Vec<crate::vdbe::morsel::Predicate>,
+    pub index_seek: Option<MorselIndexSeek>,
+    pub index_covers_filter: bool,
+}
+
+/// Unified 2-table integer equi-key semi-join (`EXISTS` / `JoinType::Semi`) or anti-join
+/// (`LEFT JOIN ... WHERE right_pk IS NULL` / `JoinType::Anti`).
+#[derive(Debug, Clone)]
+pub struct MorselSemiAnti {
+    pub is_anti: bool,
+    pub outer_key_col: usize,
+    pub columns: Vec<usize>,
+    pub want: Option<u64>,
+    pub outer_index_covering: bool,
+    pub inner_root_page: i64,
+    pub inner_columns: usize,
+    pub inner_rowid_alias: Option<usize>,
+    pub inner_reals: Vec<usize>,
+    pub inner_defaults: Vec<Value>,
+    pub inner_key_col: usize,
+    pub inner_filter: Vec<crate::vdbe::morsel::Predicate>,
+    pub inner_filter_seek: Option<MorselIndexSeek>,
+    pub inner_fk_index: Option<(i64, crate::types::KeyInfo)>,
+}
+
 /// Zero-copy raw projected row scan specification for [`MorselAggregateData::raw_rows`].
 #[derive(Debug, Clone)]
 pub struct MorselRawRows {
@@ -741,6 +778,10 @@ pub struct MorselRawRows {
     pub columns: Vec<usize>,
     /// Raw-slice `LIKE` filters evaluated via `CompiledLike::matches_raw_text` without allocating text.
     pub like_filters: Vec<crate::vdbe::morsel::LikeFilter>,
+    /// Zero-allocation top-level JSON integer field equality filters.
+    pub json_int_filters: Vec<crate::vdbe::morsel::JsonIntFilter>,
+    /// Uncorrelated integer `IN (SELECT ...)` filters materialized as `DirectKeyIndex` sets.
+    pub in_subqueries: Vec<MorselInSubquery>,
     /// Optional `limit + offset` cap for prefix-deterministic early exit or bounded Top-N heap.
     pub want: Option<u64>,
     /// Optional ORDER BY key positions in the projected row (index, desc) and exact `KeyInfo`.

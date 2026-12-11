@@ -44,9 +44,9 @@
 
 use super::blink::Descender;
 use super::columns::scan::{
-    cell_to_value, order, scan_matching_rows, select_granule_rows, Agg, BloomPushdown, Cache, Cell,
-    Counts, Data, Decode, Filter, Granule, KeyRange, Op, OverlayScope, Placed, Plan, Query,
-    RecordTransform, Records, Sources, Summary, Wanted,
+    cell_to_value, eval_filter_mask_u64, order, scan_matching_rows, select_granule_rows, Agg,
+    BloomPushdown, Cache, Cell, Counts, Data, Decode, Filter, Granule, KeyRange, Op, OverlayScope,
+    Placed, Plan, Query, RecordTransform, Records, Sources, Summary, Wanted,
 };
 use super::columns::{
     as_u64, sized_for_retry, Block, Columns, Feed, Packed, RowSink, Rows, Rowset,
@@ -929,6 +929,10 @@ impl Copies {
         self.inner.for_statement(db, tree, auto_rent)
     }
 
+    fn resident_ready(&self, tree: u64) -> Option<Arc<TableCopy>> {
+        self.inner.resident_ready(tree)
+    }
+
     pub(crate) fn record_full_scan_rent(
         &self,
         db: &VDatabase,
@@ -1320,6 +1324,17 @@ impl CopiesInner {
     #[cfg(test)]
     pub(crate) fn kept(&self, tree: u64) -> Option<Arc<TableCopy>> {
         self.tables.lock().get(&tree).cloned()
+    }
+
+    /// Returns `tree`'s column copy only when it is already resident, built, and active (never
+    /// records rent or triggers a cold rebuild).
+    fn resident_ready(&self, tree: u64) -> Option<Arc<TableCopy>> {
+        let tables = self.tables.lock();
+        let copy = tables.get(&tree)?;
+        if copy.columns.feed().is_abandoned() || copy.columns.wants_rebuild() {
+            return None;
+        }
+        Some(Arc::clone(copy))
     }
 
     /// The copy of `tree` an analytic statement reads: kept, made now (the rent paid), or None
@@ -1858,6 +1873,11 @@ fn query(data: &MorselAggregateData, budget: usize) -> Result<Query> {
             },
             Predicate::IsNull { column } => Filter::IsNull(*column),
             Predicate::NotNull { column } => Filter::NotNull(*column),
+            Predicate::Truthy { .. } => {
+                return Err(LimboError::InternalError(
+                    "the column copy has no truthy predicate".into(),
+                ))
+            }
             // `op_morsel_aggregate` binds every parameter before the copy reads the filter.
             Predicate::Parameter { .. } => {
                 return Err(LimboError::InternalError(
@@ -1997,6 +2017,11 @@ fn predicates_to_filters(preds: &[Predicate]) -> Result<Vec<Filter>> {
             },
             Predicate::IsNull { column } => Filter::IsNull(*column),
             Predicate::NotNull { column } => Filter::NotNull(*column),
+            Predicate::Truthy { .. } => {
+                return Err(LimboError::InternalError(
+                    "the column copy has no truthy predicate".into(),
+                ));
+            }
             Predicate::Parameter { .. } => {
                 return Err(LimboError::InternalError(
                     "the column copy's filter holds an unbound parameter".into(),
@@ -2424,12 +2449,15 @@ struct ReadCtx<'a> {
     statement_memory: usize,
     overlay_keys: &'a [Vec<u8>],
     join_overlays: &'a [(u64, Vec<Vec<u8>>)],
+    resident_only: bool,
 }
 
 /// Answers the scan hook's statement `data` from its table's column copy when the planner chooses
 /// the copy (auto-renting plain tables without `COLUMNAR` DDL via 2-competitive rent-or-buy,
 /// overlaying uncommitted transaction writes, lifting `Skip::{Rows,Body,Join,Transaction}`, and
-/// pushing RPT+ semi-join Bloom filters directly into `columns/scan.rs`).
+/// pushing RPT+ semi-join Bloom filters directly into `columns/scan.rs`). When `resident_only` is
+/// true, uses the copy strictly if it is already built and resident without recording rent or
+/// triggering a cold rebuild.
 pub(crate) fn aggregate(
     switch: &Switch,
     data: &MorselAggregateData,
@@ -2437,6 +2465,7 @@ pub(crate) fn aggregate(
     caller_state: &crate::vdbe::ProgramState,
     pager: &Arc<crate::Pager>,
     is_declared_columnar: bool,
+    resident_only: bool,
 ) -> Result<Handed> {
     let connection = &program.connection;
     // Internal catalog table `sqlite_schema` (root page 1) never auto-rents a columnar copy.
@@ -2451,19 +2480,44 @@ pub(crate) fn aggregate(
 
     let has_defaults =
         !data.defaults.is_empty() || data.joins.iter().any(|j| !j.defaults.is_empty());
+    let has_truthy = data
+        .filter
+        .iter()
+        .any(|p| matches!(p, Predicate::Truthy { .. }))
+        || data.joins.iter().any(|j| {
+            j.filter
+                .iter()
+                .any(|p| matches!(p, Predicate::Truthy { .. }))
+        });
+    let has_total = data
+        .aggregates
+        .iter()
+        .any(|a| matches!(a, Aggregate::Total(_)));
     let skip_static = if has_defaults {
         Some(Skip::Defaults)
+    } else if has_truthy || has_total {
+        Some(Skip::Body)
     } else if !data.joins.is_empty() && data.outer.is_some() {
         Some(Skip::Join)
     } else {
         None
     };
     if let Some(reason) = skip_static {
-        copies.handed(Some(reason));
+        if !resident_only {
+            copies.handed(Some(reason));
+        }
         return Ok(Handed::Rows(None));
     }
 
     let tree = tree_of(data.root_page)?;
+    let pre_copy = if resident_only {
+        let Some(copy) = copies.resident_ready(tree) else {
+            return Ok(Handed::Rows(None));
+        };
+        Some(copy)
+    } else {
+        None
+    };
     let join_trees: Vec<u64> = data
         .joins
         .iter()
@@ -2479,14 +2533,18 @@ pub(crate) fn aggregate(
             let snap = txn.snapshot();
             let Some(probe_ov) = extract_txn_overlay(txn, tree, &overlay_budget) else {
                 drop(guard);
-                copies.handed(Some(Skip::Transaction));
+                if !resident_only {
+                    copies.handed(Some(Skip::Transaction));
+                }
                 return Ok(Handed::Rows(None));
             };
             let mut j_ovs = Vec::with_capacity(join_trees.len());
             for &jt in &join_trees {
                 let Some(ov) = extract_txn_overlay(txn, jt, &overlay_budget) else {
                     drop(guard);
-                    copies.handed(Some(Skip::Transaction));
+                    if !resident_only {
+                        copies.handed(Some(Skip::Transaction));
+                    }
                     return Ok(Handed::Rows(None));
                 };
                 j_ovs.push((jt, ov));
@@ -2507,17 +2565,25 @@ pub(crate) fn aggregate(
         }
     };
 
-    copies.handed(None);
+    if !resident_only {
+        copies.handed(None);
+    }
     let kind = rows_kind(data);
     let auto_rent = !is_declared_columnar;
-    let Some(copy) = copies.for_statement(db, tree, auto_rent)? else {
-        drop(own_snap);
-        copies.by_rows(tree, true);
-        return Ok(Handed::Rows(Some(RowsTimed {
-            tree,
-            table_rows: None,
-            kind,
-        })));
+    let copy = match pre_copy {
+        Some(c) => c,
+        None => match copies.for_statement(db, tree, auto_rent)? {
+            Some(c) => c,
+            None => {
+                drop(own_snap);
+                copies.by_rows(tree, true);
+                return Ok(Handed::Rows(Some(RowsTimed {
+                    tree,
+                    table_rows: None,
+                    kind,
+                })));
+            }
+        },
     };
 
     let ctx = ReadCtx {
@@ -2533,13 +2599,20 @@ pub(crate) fn aggregate(
         statement_memory: statement_memory.saturating_sub(overlay_budget.used()),
         overlay_keys: &probe_overlay,
         join_overlays: &join_overlays,
+        resident_only,
     };
 
     let is_simple_single = data.joins.is_empty()
         && (data.body.is_none() || data.body.as_deref().is_some_and(|b| b.simple && !b.rows));
+    let has_count_distinct = data
+        .aggregates
+        .iter()
+        .any(|a| matches!(a, Aggregate::CountDistinct(_)));
 
     let mut build_upkeeps: Vec<(u64, Arc<TableCopy>)> = Vec::new();
-    let outcome = if is_simple_single {
+    let outcome = if is_simple_single && has_count_distinct {
+        read_count_distinct(&ctx)
+    } else if is_simple_single {
         let q = query(data, ctx.statement_memory)?;
         read(&ctx, &q)
     } else if data.joins.is_empty() {
@@ -2583,7 +2656,7 @@ pub(crate) fn aggregate(
         _ => outcome.map(|(h, _)| h),
     };
 
-    if answered.is_ok() {
+    if answered.is_ok() && !resident_only {
         if copies.keeps(tree, &copy) {
             upkeep(copies, db, &copy, tree, refine_sizer)?;
         }
@@ -2593,10 +2666,1098 @@ pub(crate) fn aggregate(
             }
         }
     }
-    if matches!(answered, Ok(Handed::Rows(_))) {
+    if !resident_only && matches!(answered, Ok(Handed::Rows(_))) {
         copies.by_rows(tree, !copies.has(tree));
     }
     answered
+}
+
+/// Evaluates single-table queries containing `COUNT(DISTINCT col)` (optionally mixed with other
+/// aggregates, `WHERE`, and `GROUP BY`) over the table's columnar granules + uncommitted MVCC
+/// overlay using `ScanAggregate` (`Accumulator::CountDistinct` + `MemoryBudget`).
+fn read_count_distinct(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
+    let copies = ctx.copies;
+    let db = ctx.db;
+    let copy = ctx.copy;
+    let snap = ctx.snap;
+    let tree = ctx.tree;
+    let data = ctx.data;
+    let base = copies.base;
+    let kind = rows_kind(data);
+    let timed = |table_rows: Option<u64>| {
+        if ctx.resident_only {
+            Handed::Rows(None)
+        } else {
+            Handed::Rows(Some(RowsTimed {
+                tree,
+                table_rows,
+                kind,
+            }))
+        }
+    };
+    if let Err(refused) = copy.columns.catch_up(tick(base)) {
+        let expected = as_u64(copy.columns.granted()).saturating_add(asked(&refused));
+        copies.let_go(db, tree, refused, expected)?;
+        return Ok((timed(None), false));
+    }
+    let view = copy.columns.plan_view(snap.start);
+    if !view.exact {
+        return Ok((
+            timed(Some(as_u64(view.rows.saturating_add(view.queued)))),
+            false,
+        ));
+    }
+    let filters = predicates_to_filters(&data.filter)?;
+    let key_range = rowid_key_range(data.rowid_range);
+    let budget = MemoryBudget::new(ctx.statement_memory);
+    let shape = ScanAggregate {
+        rows: &[],
+        filter: &[],
+        group_by: &data.group_by,
+        aggregates: &data.aggregates,
+        sums: ctx.program.connection.real_sums(),
+    };
+    let mut wanted_cols = shape.needed_columns(data.columns);
+    for p in &data.filter {
+        let col = match p {
+            Predicate::Compare { column, .. }
+            | Predicate::IsNull { column }
+            | Predicate::NotNull { column }
+            | Predicate::Truthy { column }
+            | Predicate::Parameter { column, .. } => *column,
+        };
+        if col < data.columns && !wanted_cols.contains(&col) {
+            wanted_cols.push(col);
+        }
+    }
+    wanted_cols.sort_unstable();
+    let wanted = Wanted::of(wanted_cols.iter().copied());
+    let at = At { db, snap, tree };
+    let dec = SqlRows {
+        rowid_alias: data.rowid_alias,
+        reals: &data.reals,
+    };
+    let (granules, sources) = match copy.columns.granules_with_overlay(
+        snap.start,
+        &at,
+        &dec,
+        &copy.cache,
+        OverlayScope {
+            keys: &key_range,
+            wanted: &wanted,
+            overlay_keys: ctx.overlay_keys,
+            budget: Some(&budget),
+        },
+    ) {
+        Ok(res) => res,
+        Err(LimboError::MemoryBudget(_)) => {
+            return Ok((
+                timed(Some(as_u64(view.rows.saturating_add(view.queued)))),
+                false,
+            ));
+        }
+        Err(err) => return Err(err),
+    };
+    let mut partial = shape.empty_for_workers(1, &budget);
+    let mut row_buf: Vec<Value> = Vec::new();
+    row_buf
+        .try_reserve_exact(data.columns)
+        .map_err(|_| LimboError::OutOfMemory)?;
+    row_buf.resize(data.columns, Value::Null);
+    let mut mask_words: Vec<u64> = Vec::new();
+    let mut scan_counts = Counts::default();
+    let mut pos = 0usize;
+    for placed in &granules {
+        let g = &placed.granule;
+        if filters.iter().any(|f| f.excludes(g)) {
+            scan_counts.skipped = scan_counts.skipped.saturating_add(as_u64(g.rows));
+            continue;
+        }
+        let n = g.rows;
+        scan_counts.rows = scan_counts.rows.saturating_add(as_u64(n));
+        if n == 0 {
+            continue;
+        }
+        let (selected, _) = eval_filter_mask_u64(&filters, g, 0..n, &mut mask_words);
+        if selected == 0 {
+            continue;
+        }
+        for (word_idx, &word_init) in mask_words.iter().enumerate() {
+            let mut word = word_init;
+            let base_row = word_idx.saturating_mul(64);
+            while word != 0 {
+                let bit = usize::try_from(word.trailing_zeros()).unwrap_or(0);
+                word &= word.wrapping_sub(1);
+                let row_idx = base_row.saturating_add(bit);
+                if row_idx >= n {
+                    break;
+                }
+                for &col in &wanted_cols {
+                    let v = cell_to_value(g.cell_at(col, row_idx))?;
+                    if let Some(slot) = row_buf.get_mut(col) {
+                        *slot = v;
+                    }
+                }
+                pos = pos.saturating_add(1);
+                if let Err(err) = shape.fold_filtered(&row_buf, pos, &mut partial, &budget) {
+                    partial.refund(&budget);
+                    return match err {
+                        MorselError::Unsupported { .. } | MorselError::MemoryBudget { .. } => Ok((
+                            timed(Some(as_u64(view.rows.saturating_add(view.queued)))),
+                            false,
+                        )),
+                        other => Err(morsel(other)),
+                    };
+                }
+            }
+        }
+    }
+    let out = match shape.finish_unordered(partial) {
+        Ok(rows) => rows,
+        Err(MorselError::Unsupported { .. } | MorselError::MemoryBudget { .. }) => {
+            return Ok((
+                timed(Some(as_u64(view.rows.saturating_add(view.queued)))),
+                false,
+            ));
+        }
+        Err(other) => return Err(morsel(other)),
+    };
+    count_copy(copies, &scan_counts, &sources);
+    Ok((Handed::Copy(out, scan_counts.rows), false))
+}
+
+/// Evaluates `Predicate::Truthy` directly against a columnar granule cell, returning `None` for
+/// text/blob values so the caller falls back to exact SQLite/PG row evaluation.
+#[inline]
+fn granule_col_truthy(g: &Granule, col: usize, row_idx: usize) -> Option<bool> {
+    let vec = g.column(col)?;
+    if let Some(is) = vec.as_i64_slice() {
+        if vec.all_valid() {
+            return Some(is.get(row_idx).copied().unwrap_or(0) != 0);
+        }
+    }
+    if let Some(fs) = vec.as_f64_slice() {
+        if vec.all_valid() {
+            let v = fs.get(row_idx).copied().unwrap_or(0.0);
+            return Some(v != 0.0 && !v.is_nan());
+        }
+    }
+    match g.cell_at(col, row_idx) {
+        Cell::Null => Some(false),
+        Cell::Int(i) => Some(i != 0),
+        Cell::Real(f) => Some(f != 0.0 && !f.is_nan()),
+        Cell::Text(_) | Cell::Blob(_) => None,
+    }
+}
+
+/// Extracts an integer join/IN key from a columnar granule cell (`Ok(Some(i))` for integer or
+/// integral float, `Ok(None)` for SQL NULL, `Err(())` for non-integer requiring fallback).
+#[inline]
+fn granule_col_i64_key(
+    g: &Granule,
+    col: usize,
+    row_idx: usize,
+) -> std::result::Result<Option<i64>, ()> {
+    if let Some(vec) = g.column(col) {
+        if vec.all_valid() {
+            if let Some(is) = vec.as_i64_slice() {
+                return Ok(is.get(row_idx).copied());
+            }
+        }
+    }
+    match g.cell_at(col, row_idx) {
+        Cell::Null => Ok(None),
+        Cell::Int(i) => Ok(Some(i)),
+        Cell::Real(f) => match crate::vdbe::morsel::key_part(&Value::from_f64(f)) {
+            crate::vdbe::morsel::KeyPart::Int(i) => Ok(Some(i)),
+            _ => Err(()),
+        },
+        Cell::Text(_) | Cell::Blob(_) => Err(()),
+    }
+}
+
+/// Inputs for [`aggregate_raw_rows_resident`].
+pub(crate) struct RawRowsResidentReq<'a> {
+    pub data: &'a MorselAggregateData,
+    pub raw_rows: &'a crate::vdbe::insn::MorselRawRows,
+    pub json_int_filters: &'a [crate::vdbe::morsel_scan::BoundJsonIntFilter],
+    pub int_in_filters: &'a [(usize, crate::vdbe::morsel_scan::DirectKeyIndex)],
+    pub program: &'a crate::vdbe::Program,
+    pub pager: &'a Arc<crate::Pager>,
+}
+
+/// Evaluates `MorselRawRows` (`filter`, `Truthy`, `int_in_filters`, `json_int_filters`, optional
+/// `ORDER BY` Top-N / `LIMIT`) directly on an ALREADY-RESIDENT built column copy (never triggers
+/// rent or cold rebuilds). Returns `Ok(None)` when no copy is resident or fallback is needed.
+pub(crate) fn aggregate_raw_rows_resident(
+    switch: &Switch,
+    req: &RawRowsResidentReq<'_>,
+) -> Result<Option<(Vec<Vec<Value>>, u64)>> {
+    let RawRowsResidentReq {
+        data,
+        raw_rows,
+        json_int_filters,
+        int_in_filters,
+        program,
+        pager,
+    } = *req;
+    if !raw_rows.like_filters.is_empty() || !data.defaults.is_empty() || data.root_page <= 1 {
+        return Ok(None);
+    }
+    if json_int_filters.iter().any(|f| f.target.is_none())
+        || int_in_filters.iter().any(|(_, set)| set.is_empty())
+    {
+        return Ok(Some((Vec::new(), 0)));
+    }
+    switch.refresh_if_needed();
+    let gen = switch.pinned_generation();
+    let copies = &gen.copies;
+    let db: &VDatabase = &gen.db;
+    let tree = tree_of(data.root_page)?;
+    let Some(copy) = copies.resident_ready(tree) else {
+        return Ok(None);
+    };
+
+    let statement_memory = pager.statement_memory_budget();
+    let overlay_budget = MemoryBudget::new(statement_memory);
+    let reading = switch.reading_on(&gen, program.connection.get_auto_commit())?;
+    let (snap, probe_overlay, shared_txn, own_snap) = match reading {
+        Reading::Txn(shared) => {
+            let guard = shared.lock();
+            let txn = guard.as_ref().ok_or_else(ended)?;
+            let snap = txn.snapshot();
+            let Some(ov) = extract_txn_overlay(txn, tree, &overlay_budget) else {
+                return Ok(None);
+            };
+            drop(guard);
+            (snap, ov, Some(shared), None)
+        }
+        Reading::Own(own) => (
+            own.snap,
+            Vec::new(),
+            None,
+            Some(OwnSnapGuard::new(switch, own)),
+        ),
+    };
+
+    let base = copies.base;
+    if let Err(refused) = copy.columns.catch_up(tick(base)) {
+        let expected = as_u64(copy.columns.granted()).saturating_add(asked(&refused));
+        copies.let_go(db, tree, refused, expected)?;
+        return Ok(None);
+    }
+    let view = copy.columns.plan_view(snap.start);
+    if !view.exact {
+        return Ok(None);
+    }
+
+    let mut base_filters = Vec::new();
+    let mut truthy_cols = Vec::new();
+    let mut wanted_cols = Vec::new();
+    for p in &data.filter {
+        match p {
+            Predicate::Compare { column, op, value } => {
+                base_filters.push(Filter::Cmp {
+                    col: *column,
+                    op: match op {
+                        CmpOp::Lt => Op::Lt,
+                        CmpOp::Le => Op::Le,
+                        CmpOp::Eq => Op::Eq,
+                        CmpOp::Ne => Op::Ne,
+                        CmpOp::Gt => Op::Gt,
+                        CmpOp::Ge => Op::Ge,
+                    },
+                    lit: cell(value)?,
+                });
+                if *column < data.columns && !wanted_cols.contains(column) {
+                    wanted_cols.push(*column);
+                }
+            }
+            Predicate::IsNull { column } => {
+                base_filters.push(Filter::IsNull(*column));
+                if *column < data.columns && !wanted_cols.contains(column) {
+                    wanted_cols.push(*column);
+                }
+            }
+            Predicate::NotNull { column } => {
+                base_filters.push(Filter::NotNull(*column));
+                if *column < data.columns && !wanted_cols.contains(column) {
+                    wanted_cols.push(*column);
+                }
+            }
+            Predicate::Truthy { column } => {
+                truthy_cols.push(*column);
+                if *column < data.columns && !wanted_cols.contains(column) {
+                    wanted_cols.push(*column);
+                }
+            }
+            Predicate::Parameter { .. } => return Ok(None),
+        }
+    }
+    for (col, _) in int_in_filters {
+        if *col < data.columns && !wanted_cols.contains(col) {
+            wanted_cols.push(*col);
+        }
+    }
+    for jf in json_int_filters {
+        if jf.column < data.columns && !wanted_cols.contains(&jf.column) {
+            wanted_cols.push(jf.column);
+        }
+    }
+    for &col in &raw_rows.columns {
+        if col < data.columns && !wanted_cols.contains(&col) {
+            wanted_cols.push(col);
+        }
+    }
+    wanted_cols.sort_unstable();
+
+    let budget = MemoryBudget::new(statement_memory.saturating_sub(overlay_budget.used()));
+    let key_range = rowid_key_range(data.rowid_range);
+    let wanted = Wanted::of(wanted_cols.iter().copied());
+    let at = At {
+        db,
+        snap: &snap,
+        tree,
+    };
+    let dec = SqlRows {
+        rowid_alias: data.rowid_alias,
+        reals: &data.reals,
+    };
+    let (granules, sources) = match copy.columns.granules_with_overlay(
+        snap.start,
+        &at,
+        &dec,
+        &copy.cache,
+        OverlayScope {
+            keys: &key_range,
+            wanted: &wanted,
+            overlay_keys: &probe_overlay,
+            budget: Some(&budget),
+        },
+    ) {
+        Ok(res) => res,
+        Err(LimboError::MemoryBudget(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+
+    let want = raw_rows
+        .want
+        .map(|w| usize::try_from(w).unwrap_or(usize::MAX));
+    let mut keys = Vec::with_capacity(raw_rows.order.len());
+    for (idx, &(col, desc)) in raw_rows.order.iter().enumerate() {
+        let ki = raw_rows
+            .order_key_info
+            .get(idx)
+            .copied()
+            .unwrap_or(crate::types::KeyInfo {
+                sort_order: if desc {
+                    amphora_engine_parser::ast::SortOrder::Desc
+                } else {
+                    amphora_engine_parser::ast::SortOrder::Asc
+                },
+                collation: crate::translate::collate::CollationSeq::Binary,
+                nulls_order: None,
+            });
+        keys.push((col, ki));
+    }
+    let mut top_n = if !keys.is_empty() {
+        want.map(crate::vdbe::morsel_scan::TopNHeap::new)
+    } else {
+        None
+    };
+    let mut out_rows: Vec<Vec<Value>> = Vec::new();
+    let mut row_buf: Vec<Value> = Vec::with_capacity(raw_rows.columns.len());
+    let mut mask_words: Vec<u64> = Vec::new();
+    let mut scan_counts = Counts::default();
+    let mut fallback = false;
+    let mut row_seq = 0usize;
+
+    'granules: for placed in &granules {
+        let g = &placed.granule;
+        if base_filters.iter().any(|f| f.excludes(g)) {
+            scan_counts.skipped = scan_counts.skipped.saturating_add(as_u64(g.rows));
+            continue;
+        }
+        let n = g.rows;
+        scan_counts.rows = scan_counts.rows.saturating_add(as_u64(n));
+        if n == 0 {
+            continue;
+        }
+        let (selected, _) = eval_filter_mask_u64(&base_filters, g, 0..n, &mut mask_words);
+        if selected == 0 {
+            continue;
+        }
+        for (word_idx, &word_init) in mask_words.iter().enumerate() {
+            let mut word = word_init;
+            let base_row = word_idx.saturating_mul(64);
+            while word != 0 {
+                let bit = usize::try_from(word.trailing_zeros()).unwrap_or(0);
+                word &= word.wrapping_sub(1);
+                let row_idx = base_row.saturating_add(bit);
+                if row_idx >= n {
+                    break;
+                }
+                let mut keep = true;
+                for &tc in &truthy_cols {
+                    match granule_col_truthy(g, tc, row_idx) {
+                        Some(true) => {}
+                        Some(false) => {
+                            keep = false;
+                            break;
+                        }
+                        None => {
+                            fallback = true;
+                            break 'granules;
+                        }
+                    }
+                }
+                if !keep {
+                    continue;
+                }
+                for (in_col, set) in int_in_filters {
+                    match granule_col_i64_key(g, *in_col, row_idx) {
+                        Ok(Some(k)) => {
+                            if set.get(k).is_none() {
+                                keep = false;
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            keep = false;
+                            break;
+                        }
+                        Err(()) => {
+                            fallback = true;
+                            break 'granules;
+                        }
+                    }
+                }
+                if !keep {
+                    continue;
+                }
+                for jf in json_int_filters {
+                    let Some(target) = jf.target else {
+                        keep = false;
+                        break;
+                    };
+                    if let Some(vec) = g.column(jf.column) {
+                        if let Some(bytes) = vec.text_bytes(row_idx) {
+                            match crate::vdbe::morsel::eval_json_top_level_int(bytes, &jf.key) {
+                                crate::vdbe::morsel::JsonIntMatch::Int(v) => {
+                                    if v != target {
+                                        keep = false;
+                                        break;
+                                    }
+                                }
+                                crate::vdbe::morsel::JsonIntMatch::AbsentOrNull => {
+                                    keep = false;
+                                    break;
+                                }
+                                crate::vdbe::morsel::JsonIntMatch::Fallback => {
+                                    fallback = true;
+                                    break 'granules;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    match g.cell_at(jf.column, row_idx) {
+                        Cell::Null => {
+                            keep = false;
+                            break;
+                        }
+                        Cell::Text(bytes) => {
+                            match crate::vdbe::morsel::eval_json_top_level_int(&bytes, &jf.key) {
+                                crate::vdbe::morsel::JsonIntMatch::Int(v) => {
+                                    if v != target {
+                                        keep = false;
+                                        break;
+                                    }
+                                }
+                                crate::vdbe::morsel::JsonIntMatch::AbsentOrNull => {
+                                    keep = false;
+                                    break;
+                                }
+                                crate::vdbe::morsel::JsonIntMatch::Fallback => {
+                                    fallback = true;
+                                    break 'granules;
+                                }
+                            }
+                        }
+                        _ => {
+                            fallback = true;
+                            break 'granules;
+                        }
+                    }
+                }
+                if !keep {
+                    continue;
+                }
+                row_buf.clear();
+                for &col in &raw_rows.columns {
+                    let v = if data.rowid_alias == Some(col) {
+                        Value::from_i64(g.rowid_at(row_idx)?)
+                    } else {
+                        cell_to_value(g.cell_at(col, row_idx))?
+                    };
+                    row_buf.push(v);
+                }
+                row_seq = row_seq.saturating_add(1);
+                if let Some(heap) = top_n.as_mut() {
+                    if heap
+                        .offer(&keys, &row_buf, (0, row_seq, 0), &budget)
+                        .is_err()
+                    {
+                        fallback = true;
+                        break 'granules;
+                    }
+                } else {
+                    out_rows.push(row_buf.clone());
+                    if keys.is_empty() && want.is_some_and(|w| out_rows.len() >= w) {
+                        break 'granules;
+                    }
+                }
+            }
+        }
+    }
+
+    if fallback {
+        if let Some(heap) = top_n {
+            heap.refund(&budget);
+        }
+        return Ok(None);
+    }
+
+    let mut result = if let Some(heap) = top_n {
+        match heap.into_sorted_rows(&keys) {
+            Ok(r) => r,
+            Err(_) => return Ok(None),
+        }
+    } else {
+        if !keys.is_empty() {
+            out_rows.sort_by(|a, b| {
+                for &(col, ki) in &keys {
+                    let av = a.get(col).unwrap_or(&Value::Null);
+                    let bv = b.get(col).unwrap_or(&Value::Null);
+                    let ord = match (matches!(av, Value::Null), matches!(bv, Value::Null)) {
+                        (true, true) => std::cmp::Ordering::Equal,
+                        (true, false) => match ki.nulls_order {
+                            Some(amphora_engine_parser::ast::NullsOrder::Last) => {
+                                std::cmp::Ordering::Greater
+                            }
+                            Some(amphora_engine_parser::ast::NullsOrder::First) => {
+                                std::cmp::Ordering::Less
+                            }
+                            None => match ki.sort_order {
+                                amphora_engine_parser::ast::SortOrder::Asc => {
+                                    std::cmp::Ordering::Less
+                                }
+                                amphora_engine_parser::ast::SortOrder::Desc => {
+                                    std::cmp::Ordering::Greater
+                                }
+                            },
+                        },
+                        (false, true) => match ki.nulls_order {
+                            Some(amphora_engine_parser::ast::NullsOrder::Last) => {
+                                std::cmp::Ordering::Less
+                            }
+                            Some(amphora_engine_parser::ast::NullsOrder::First) => {
+                                std::cmp::Ordering::Greater
+                            }
+                            None => match ki.sort_order {
+                                amphora_engine_parser::ast::SortOrder::Asc => {
+                                    std::cmp::Ordering::Greater
+                                }
+                                amphora_engine_parser::ast::SortOrder::Desc => {
+                                    std::cmp::Ordering::Less
+                                }
+                            },
+                        },
+                        (false, false) => match ki.sort_order {
+                            amphora_engine_parser::ast::SortOrder::Asc => av.cmp(bv),
+                            amphora_engine_parser::ast::SortOrder::Desc => bv.cmp(av),
+                        },
+                    };
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+        }
+        out_rows
+    };
+    if raw_rows.width < raw_rows.columns.len() {
+        for r in &mut result {
+            r.truncate(raw_rows.width);
+        }
+    }
+
+    if let Some(shared) = shared_txn {
+        let mut guard = shared.lock();
+        let txn = guard.as_mut().ok_or_else(ended)?;
+        db.v.keep_read(txn, tree, None, None)?;
+    } else if let Some(own) = own_snap {
+        own.close()?;
+    }
+    count_copy(copies, &scan_counts, &sources);
+    Ok(Some((result, scan_counts.rows)))
+}
+
+/// Inputs for [`probe_semi_anti_resident`].
+pub(crate) struct SemiAntiResidentReq<'a> {
+    pub inner_root_page: i64,
+    pub inner_columns: usize,
+    pub inner_rowid_alias: Option<usize>,
+    pub inner_reals: &'a [usize],
+    pub inner_defaults: &'a [Value],
+    pub inner_key_col: usize,
+    pub inner_filter: &'a [Predicate],
+    pub outer_index: &'a crate::vdbe::morsel_scan::DirectKeyIndex,
+    pub outer_len: usize,
+    pub stop_at: Option<usize>,
+    pub program: &'a crate::vdbe::Program,
+    pub pager: &'a Arc<crate::Pager>,
+}
+
+/// Probes an ALREADY-RESIDENT built column copy of the inner table for a 2-table integer semi-join
+/// (`EXISTS`) or anti-join (`LEFT JOIN ... IS NULL`), exploiting columnar zone maps and contiguous
+/// integer slices. Returns `Ok(None)` when no copy is resident or fallback is needed.
+pub(crate) fn probe_semi_anti_resident(
+    switch: &Switch,
+    req: &SemiAntiResidentReq<'_>,
+) -> Result<Option<(Vec<bool>, u64)>> {
+    let SemiAntiResidentReq {
+        inner_root_page,
+        inner_columns,
+        inner_rowid_alias,
+        inner_reals,
+        inner_defaults,
+        inner_key_col,
+        inner_filter,
+        outer_index,
+        outer_len,
+        stop_at,
+        program,
+        pager,
+    } = *req;
+    if !inner_defaults.is_empty() || inner_root_page <= 1 {
+        return Ok(None);
+    }
+    if outer_len == 0 || outer_index.is_empty() {
+        return Ok(Some((vec![false; outer_len], 0)));
+    }
+    switch.refresh_if_needed();
+    let gen = switch.pinned_generation();
+    let copies = &gen.copies;
+    let db: &VDatabase = &gen.db;
+    let tree = tree_of(inner_root_page)?;
+    let Some(copy) = copies.resident_ready(tree) else {
+        return Ok(None);
+    };
+
+    let statement_memory = pager.statement_memory_budget();
+    let overlay_budget = MemoryBudget::new(statement_memory);
+    let reading = switch.reading_on(&gen, program.connection.get_auto_commit())?;
+    let (snap, probe_overlay, shared_txn, own_snap) = match reading {
+        Reading::Txn(shared) => {
+            let guard = shared.lock();
+            let txn = guard.as_ref().ok_or_else(ended)?;
+            let snap = txn.snapshot();
+            let Some(ov) = extract_txn_overlay(txn, tree, &overlay_budget) else {
+                return Ok(None);
+            };
+            drop(guard);
+            (snap, ov, Some(shared), None)
+        }
+        Reading::Own(own) => (
+            own.snap,
+            Vec::new(),
+            None,
+            Some(OwnSnapGuard::new(switch, own)),
+        ),
+    };
+
+    let base = copies.base;
+    if let Err(refused) = copy.columns.catch_up(tick(base)) {
+        let expected = as_u64(copy.columns.granted()).saturating_add(asked(&refused));
+        copies.let_go(db, tree, refused, expected)?;
+        return Ok(None);
+    }
+    let view = copy.columns.plan_view(snap.start);
+    if !view.exact {
+        return Ok(None);
+    }
+
+    let mut base_filters = Vec::new();
+    let mut truthy_cols = Vec::new();
+    let mut wanted_cols = vec![inner_key_col];
+    for p in inner_filter {
+        match p {
+            Predicate::Compare { column, op, value } => {
+                base_filters.push(Filter::Cmp {
+                    col: *column,
+                    op: match op {
+                        CmpOp::Lt => Op::Lt,
+                        CmpOp::Le => Op::Le,
+                        CmpOp::Eq => Op::Eq,
+                        CmpOp::Ne => Op::Ne,
+                        CmpOp::Gt => Op::Gt,
+                        CmpOp::Ge => Op::Ge,
+                    },
+                    lit: cell(value)?,
+                });
+                if *column < inner_columns && !wanted_cols.contains(column) {
+                    wanted_cols.push(*column);
+                }
+            }
+            Predicate::IsNull { column } => {
+                base_filters.push(Filter::IsNull(*column));
+                if *column < inner_columns && !wanted_cols.contains(column) {
+                    wanted_cols.push(*column);
+                }
+            }
+            Predicate::NotNull { column } => {
+                base_filters.push(Filter::NotNull(*column));
+                if *column < inner_columns && !wanted_cols.contains(column) {
+                    wanted_cols.push(*column);
+                }
+            }
+            Predicate::Truthy { column } => {
+                truthy_cols.push(*column);
+                if *column < inner_columns && !wanted_cols.contains(column) {
+                    wanted_cols.push(*column);
+                }
+            }
+            Predicate::Parameter { .. } => return Ok(None),
+        }
+    }
+    wanted_cols.sort_unstable();
+
+    let budget = MemoryBudget::new(statement_memory.saturating_sub(overlay_budget.used()));
+    let key_range = rowid_key_range((None, None));
+    let wanted = Wanted::of(wanted_cols.iter().copied());
+    let at = At {
+        db,
+        snap: &snap,
+        tree,
+    };
+    let dec = SqlRows {
+        rowid_alias: inner_rowid_alias,
+        reals: inner_reals,
+    };
+    let (granules, sources) = match copy.columns.granules_with_overlay(
+        snap.start,
+        &at,
+        &dec,
+        &copy.cache,
+        OverlayScope {
+            keys: &key_range,
+            wanted: &wanted,
+            overlay_keys: &probe_overlay,
+            budget: Some(&budget),
+        },
+    ) {
+        Ok(res) => res,
+        Err(LimboError::MemoryBudget(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+
+    let mut matched = vec![false; outer_len];
+    let mut matched_count = 0usize;
+    let mut mask_words: Vec<u64> = Vec::new();
+    let mut scan_counts = Counts::default();
+
+    'granules: for placed in &granules {
+        let g = &placed.granule;
+        if base_filters.iter().any(|f| f.excludes(g)) {
+            scan_counts.skipped = scan_counts.skipped.saturating_add(as_u64(g.rows));
+            continue;
+        }
+        let n = g.rows;
+        scan_counts.rows = scan_counts.rows.saturating_add(as_u64(n));
+        if n == 0 {
+            continue;
+        }
+        let (selected, _) = eval_filter_mask_u64(&base_filters, g, 0..n, &mut mask_words);
+        if selected == 0 {
+            continue;
+        }
+        let fast_keys = g
+            .column(inner_key_col)
+            .filter(|v| v.all_valid())
+            .and_then(|v| v.as_i64_slice());
+        for (word_idx, &word_init) in mask_words.iter().enumerate() {
+            let mut word = word_init;
+            let base_row = word_idx.saturating_mul(64);
+            while word != 0 {
+                let bit = usize::try_from(word.trailing_zeros()).unwrap_or(0);
+                word &= word.wrapping_sub(1);
+                let row_idx = base_row.saturating_add(bit);
+                if row_idx >= n {
+                    break;
+                }
+                if !truthy_cols.is_empty() {
+                    let mut ok = true;
+                    for &tc in &truthy_cols {
+                        match granule_col_truthy(g, tc, row_idx) {
+                            Some(true) => {}
+                            Some(false) => {
+                                ok = false;
+                                break;
+                            }
+                            None => return Ok(None),
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                }
+                let key = match fast_keys {
+                    Some(ks) => ks.get(row_idx).copied(),
+                    None => match granule_col_i64_key(g, inner_key_col, row_idx) {
+                        Ok(k) => k,
+                        Err(()) => return Ok(None),
+                    },
+                };
+                if let Some(k) = key {
+                    if let Some(slot) = outer_index.get(k) {
+                        if let Some(flag) = matched.get_mut(slot) {
+                            if !*flag {
+                                *flag = true;
+                                matched_count = matched_count.saturating_add(1);
+                                if stop_at.is_some_and(|w| matched_count >= w) {
+                                    break 'granules;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(shared) = shared_txn {
+        let mut guard = shared.lock();
+        let txn = guard.as_mut().ok_or_else(ended)?;
+        db.v.keep_read(txn, tree, None, None)?;
+    } else if let Some(own) = own_snap {
+        own.close()?;
+    }
+    count_copy(copies, &scan_counts, &sources);
+    Ok(Some((matched, scan_counts.rows)))
+}
+
+/// Evaluates `TableDateBucketAggregate` directly on an ALREADY-RESIDENT built column copy (never
+/// records rent or triggers a cold rebuild), scanning contiguous timestamp `i64` slices.
+pub(crate) fn aggregate_date_bucket_resident(
+    switch: &Switch,
+    data: &MorselAggregateData,
+    program: &crate::vdbe::Program,
+    pager: &Arc<crate::Pager>,
+) -> Result<Option<(Vec<Vec<Value>>, u64)>> {
+    if data.date_buckets.is_empty()
+        || !data.defaults.is_empty()
+        || data.root_page <= 1
+        || data
+            .filter
+            .iter()
+            .any(|p| matches!(p, Predicate::Truthy { .. }))
+    {
+        return Ok(None);
+    }
+    switch.refresh_if_needed();
+    let gen = switch.pinned_generation();
+    let copies = &gen.copies;
+    let db: &VDatabase = &gen.db;
+    let tree = tree_of(data.root_page)?;
+    let Some(copy) = copies.resident_ready(tree) else {
+        return Ok(None);
+    };
+
+    let statement_memory = pager.statement_memory_budget();
+    let overlay_budget = MemoryBudget::new(statement_memory);
+    let reading = switch.reading_on(&gen, program.connection.get_auto_commit())?;
+    let (snap, probe_overlay, shared_txn, own_snap) = match reading {
+        Reading::Txn(shared) => {
+            let guard = shared.lock();
+            let txn = guard.as_ref().ok_or_else(ended)?;
+            let snap = txn.snapshot();
+            let Some(ov) = extract_txn_overlay(txn, tree, &overlay_budget) else {
+                return Ok(None);
+            };
+            drop(guard);
+            (snap, ov, Some(shared), None)
+        }
+        Reading::Own(own) => (
+            own.snap,
+            Vec::new(),
+            None,
+            Some(OwnSnapGuard::new(switch, own)),
+        ),
+    };
+
+    let base = copies.base;
+    if let Err(refused) = copy.columns.catch_up(tick(base)) {
+        let expected = as_u64(copy.columns.granted()).saturating_add(asked(&refused));
+        copies.let_go(db, tree, refused, expected)?;
+        return Ok(None);
+    }
+    let view = copy.columns.plan_view(snap.start);
+    if !view.exact {
+        return Ok(None);
+    }
+
+    let filters = predicates_to_filters(&data.filter)?;
+    let key_range = rowid_key_range(data.rowid_range);
+    let budget = MemoryBudget::new(statement_memory.saturating_sub(overlay_budget.used()));
+    let shape = ScanAggregate {
+        rows: &[],
+        filter: &[],
+        group_by: &data.group_by,
+        aggregates: &data.aggregates,
+        sums: program.connection.real_sums(),
+    };
+    let mut wanted_cols = shape.needed_columns(data.columns);
+    for p in &data.filter {
+        let col = match p {
+            Predicate::Compare { column, .. }
+            | Predicate::IsNull { column }
+            | Predicate::NotNull { column }
+            | Predicate::Truthy { column }
+            | Predicate::Parameter { column, .. } => *column,
+        };
+        if col < data.columns && !wanted_cols.contains(&col) {
+            wanted_cols.push(col);
+        }
+    }
+    wanted_cols.sort_unstable();
+    let wanted = Wanted::of(wanted_cols.iter().copied());
+    let at = At {
+        db,
+        snap: &snap,
+        tree,
+    };
+    let dec = SqlRows {
+        rowid_alias: data.rowid_alias,
+        reals: &data.reals,
+    };
+    let (granules, sources) = match copy.columns.granules_with_overlay(
+        snap.start,
+        &at,
+        &dec,
+        &copy.cache,
+        OverlayScope {
+            keys: &key_range,
+            wanted: &wanted,
+            overlay_keys: &probe_overlay,
+            budget: Some(&budget),
+        },
+    ) {
+        Ok(res) => res,
+        Err(LimboError::MemoryBudget(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+
+    // Fast path for single date-bucket + COUNT(*) (`SELECT strftime(...) AS m, COUNT(*) ... GROUP BY m`).
+    if data.group_by.len() == 1
+        && data.date_buckets.len() == 1
+        && data.aggregates.as_slice() == [Aggregate::CountStar]
+    {
+        if let (Some(&ts_col), Some(&(0, spec))) =
+            (data.group_by.first(), data.date_buckets.first())
+        {
+            let mut counts: rustc_hash::FxHashMap<Option<i64>, i64> =
+                rustc_hash::FxHashMap::default();
+            let mut mask_words: Vec<u64> = Vec::new();
+            let mut scan_counts = Counts::default();
+            for placed in &granules {
+                let g = &placed.granule;
+                if filters.iter().any(|f| f.excludes(g)) {
+                    scan_counts.skipped = scan_counts.skipped.saturating_add(as_u64(g.rows));
+                    continue;
+                }
+                let n = g.rows;
+                scan_counts.rows = scan_counts.rows.saturating_add(as_u64(n));
+                if n == 0 {
+                    continue;
+                }
+                let (selected, _) = eval_filter_mask_u64(&filters, g, 0..n, &mut mask_words);
+                if selected == 0 {
+                    continue;
+                }
+                let fast_ts = g
+                    .column(ts_col)
+                    .filter(|v| v.all_valid())
+                    .and_then(|v| v.as_i64_slice());
+                for (word_idx, &word_init) in mask_words.iter().enumerate() {
+                    let mut word = word_init;
+                    let base_row = word_idx.saturating_mul(64);
+                    while word != 0 {
+                        let bit = usize::try_from(word.trailing_zeros()).unwrap_or(0);
+                        word &= word.wrapping_sub(1);
+                        let row_idx = base_row.saturating_add(bit);
+                        if row_idx >= n {
+                            break;
+                        }
+                        let key = match fast_ts {
+                            Some(ts) => {
+                                let Some(&v) = ts.get(row_idx) else {
+                                    return Ok(None);
+                                };
+                                let Some(secs) = v.checked_div(spec.divisor) else {
+                                    return Ok(None);
+                                };
+                                let Some(b) =
+                                    crate::vdbe::morsel::civil_bucket_key(secs, spec.format)
+                                else {
+                                    return Ok(None);
+                                };
+                                Some(b)
+                            }
+                            None => match g.cell_at(ts_col, row_idx) {
+                                Cell::Null => None,
+                                Cell::Int(v) => {
+                                    let Some(secs) = v.checked_div(spec.divisor) else {
+                                        return Ok(None);
+                                    };
+                                    let Some(b) =
+                                        crate::vdbe::morsel::civil_bucket_key(secs, spec.format)
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    Some(b)
+                                }
+                                _ => return Ok(None),
+                            },
+                        };
+                        let entry = counts.entry(key).or_insert(0);
+                        *entry = entry.saturating_add(1);
+                    }
+                }
+            }
+            let mut out = Vec::with_capacity(counts.len());
+            for (k, c) in counts {
+                let kv = match k {
+                    Some(b) => {
+                        crate::vdbe::morsel::format_date_bucket(b, spec.format).map_err(morsel)?
+                    }
+                    None => Value::Null,
+                };
+                out.push(vec![kv, Value::from_i64(c)]);
+            }
+            if let Some(shared) = shared_txn {
+                let mut guard = shared.lock();
+                let txn = guard.as_mut().ok_or_else(ended)?;
+                db.v.keep_read(txn, tree, None, None)?;
+            } else if let Some(own) = own_snap {
+                own.close()?;
+            }
+            count_copy(copies, &scan_counts, &sources);
+            return Ok(Some((out, scan_counts.rows)));
+        }
+    }
+    Ok(None)
 }
 
 fn ended() -> LimboError {
@@ -2661,7 +3822,21 @@ fn read(ctx: &ReadCtx<'_>, q: &Query) -> Result<(Handed, bool)> {
         copies.let_go(db, tree, refused, expected)?;
         return Ok((timed(None), false));
     }
-    let chosen = if ctx.overlay_keys.is_empty() {
+    let chosen = if ctx.resident_only {
+        let view = copy.columns.plan_view(snap.start);
+        if view.exact {
+            Some((
+                column_path::Choice {
+                    path: Path::Copy,
+                    rows_cost: 0.0,
+                    copy_cost: Some(0.0),
+                },
+                view,
+            ))
+        } else {
+            None
+        }
+    } else if ctx.overlay_keys.is_empty() {
         RowRates::learned(&connection.db.learned_costs)
             .and_then(|learned| {
                 copies.rows_rate(tree, kind).map(|row| RowRates {
@@ -3109,8 +4284,14 @@ fn load_join_build_rows(
     let mut row_buf = Vec::new();
     let mut budget_exceeded = false;
 
-    // Auto-rent / reuse the build table's columnar copy when available and exact.
-    if let Some(build_copy) = ctx.copies.for_statement(ctx.db, build_tree, true)? {
+    // Reuse the build table's columnar copy when available and exact; under `resident_only`,
+    // never auto-rent small dimension tables on plain row-table joins.
+    let build_copy_opt = if ctx.resident_only {
+        ctx.copies.resident_ready(build_tree)
+    } else {
+        ctx.copies.for_statement(ctx.db, build_tree, true)?
+    };
+    if let Some(build_copy) = build_copy_opt {
         if let Err(refused) = build_copy.columns.catch_up(tick(ctx.copies.base)) {
             let expected = as_u64(build_copy.columns.granted()).saturating_add(asked(&refused));
             ctx.copies.let_go(ctx.db, build_tree, refused, expected)?;
@@ -3500,6 +4681,7 @@ fn read_join(
                     Predicate::Compare { column, .. }
                     | Predicate::IsNull { column }
                     | Predicate::NotNull { column }
+                    | Predicate::Truthy { column }
                     | Predicate::Parameter { column, .. } => *column,
                 };
                 if col < data.columns && !cols.contains(&col) {
@@ -3585,6 +4767,303 @@ fn read_join(
         aggregates: &body.aggregates,
         sums: ctx.program.connection.real_sums(),
     };
+    // Direct-index zero-alloc columnar slice fast path for 2-table unique-int-key direct joins
+    // (e.g. star/FK `owners JOIN items GROUP BY o.name`): skips HashProbe & Value materialization.
+    if use_direct
+        && !want_direct_rows
+        && data.joins.len() == 1
+        && data.filter.is_empty()
+        && matches!(
+            (&key_range.lo, &key_range.hi),
+            (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
+        )
+    {
+        if let (Some(direct_map), Some(join), Some(build_rows)) = (
+            body.direct.as_deref(),
+            data.joins.first(),
+            build_rows_per_link.first(),
+        ) {
+            if let ([probe_key_col], [build_key_col]) =
+                (join.probe_key.as_slice(), join.build_key.as_slice())
+            {
+                if *probe_key_col < data.columns {
+                    let probe_cols = data.columns;
+                    let mut group_by_build_cols = Vec::new();
+                    let mut direct_ok = true;
+                    for &gb_out_idx in &body.group_by {
+                        match direct_map.get(gb_out_idx).copied().flatten() {
+                            Some(jc) if jc >= probe_cols => {
+                                group_by_build_cols.push(jc.saturating_sub(probe_cols));
+                            }
+                            _ => {
+                                direct_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    let mut agg_cols: Vec<Option<usize>> = Vec::new();
+                    if direct_ok {
+                        for &agg in &body.aggregates {
+                            match agg {
+                                Aggregate::CountStar => agg_cols.push(None),
+                                Aggregate::Count(out_idx)
+                                | Aggregate::Sum(out_idx)
+                                | Aggregate::Avg(out_idx)
+                                | Aggregate::Min(out_idx)
+                                | Aggregate::Max(out_idx) => {
+                                    match direct_map.get(out_idx).copied().flatten() {
+                                        Some(jc) if jc < probe_cols => agg_cols.push(Some(jc)),
+                                        _ => {
+                                            direct_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    direct_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if direct_ok && ctx.program.connection.real_sums() == crate::RealSums::Exact {
+                        if let Ok(Some(direct_idx)) =
+                            crate::vdbe::morsel_scan::try_build_direct_key_index(
+                                build_rows,
+                                *build_key_col,
+                            )
+                        {
+                            type FastSlot = Option<(
+                                usize,
+                                smallvec::SmallVec<[crate::vdbe::morsel::Accumulator; 4]>,
+                            )>;
+                            let mut slots: Vec<FastSlot> = Vec::new();
+                            if slots.try_reserve_exact(build_rows.len()).is_ok() {
+                                slots.resize_with(build_rows.len(), || None);
+                                let zero_aggs: Vec<Aggregate> = body
+                                    .aggregates
+                                    .iter()
+                                    .map(|&a| match a {
+                                        Aggregate::CountStar => Aggregate::CountStar,
+                                        Aggregate::Count(_) => Aggregate::Count(0),
+                                        Aggregate::Sum(_) => Aggregate::Sum(0),
+                                        Aggregate::Avg(_) => Aggregate::Avg(0),
+                                        Aggregate::Min(_) => Aggregate::Min(0),
+                                        Aggregate::Max(_) => Aggregate::Max(0),
+                                        other => other,
+                                    })
+                                    .collect();
+                                let mut fast_ok = true;
+                                let mut row_ord = 0usize;
+                                let mut one_val = [Value::Null];
+                                'granules: for placed in &granules {
+                                    let g = &placed.granule;
+                                    let n = g.rows;
+                                    scan_counts.rows = scan_counts.rows.saturating_add(as_u64(n));
+                                    if n == 0 {
+                                        continue;
+                                    }
+                                    let Some(kvec) = g.column(*probe_key_col) else {
+                                        fast_ok = false;
+                                        break;
+                                    };
+                                    let Some(kslice) = kvec.as_i64_slice() else {
+                                        fast_ok = false;
+                                        break;
+                                    };
+                                    if !kvec.all_valid() {
+                                        fast_ok = false;
+                                        break;
+                                    }
+                                    // Special tight loop for (CountStar, Sum(f64)) / CountStar-only joins.
+                                    let two_count_sum_f64 =
+                                        match (zero_aggs.as_slice(), agg_cols.as_slice()) {
+                                            (
+                                                [Aggregate::CountStar, Aggregate::Sum(0)],
+                                                [None, Some(scol)],
+                                            ) => g
+                                                .column(*scol)
+                                                .filter(|v| v.all_valid())
+                                                .and_then(|v| v.as_f64_slice()),
+                                            _ => None,
+                                        };
+                                    if let Some(fslice) = two_count_sum_f64 {
+                                        for (i, &k) in kslice.iter().enumerate() {
+                                            let Some(b_idx) = direct_idx.get(k) else {
+                                                continue;
+                                            };
+                                            let Some(&fv) = fslice.get(i) else {
+                                                fast_ok = false;
+                                                break 'granules;
+                                            };
+                                            row_ord = row_ord.saturating_add(1);
+                                            let Some(slot) = slots.get_mut(b_idx) else {
+                                                fast_ok = false;
+                                                break 'granules;
+                                            };
+                                            let (_, accs) = match slot {
+                                                Some(entry) => entry,
+                                                None => {
+                                                    let mut created = smallvec::SmallVec::new();
+                                                    created.push(
+                                                        crate::vdbe::morsel::Accumulator::new(
+                                                            Aggregate::CountStar,
+                                                            crate::RealSums::Exact,
+                                                        ),
+                                                    );
+                                                    created.push(
+                                                        crate::vdbe::morsel::Accumulator::new(
+                                                            Aggregate::Sum(0),
+                                                            crate::RealSums::Exact,
+                                                        ),
+                                                    );
+                                                    slot.insert((row_ord, created))
+                                                }
+                                            };
+                                            if let [c_acc, s_acc] = accs.as_mut_slice() {
+                                                if c_acc
+                                                    .step(
+                                                        Aggregate::CountStar,
+                                                        &[],
+                                                        row_ord,
+                                                        &budget,
+                                                    )
+                                                    .is_err()
+                                                {
+                                                    fast_ok = false;
+                                                    break 'granules;
+                                                }
+                                                one_val[0] = Value::from_f64(fv);
+                                                if s_acc
+                                                    .step(
+                                                        Aggregate::Sum(0),
+                                                        &one_val,
+                                                        row_ord,
+                                                        &budget,
+                                                    )
+                                                    .is_err()
+                                                {
+                                                    fast_ok = false;
+                                                    break 'granules;
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    for (i, &k) in kslice.iter().enumerate() {
+                                        let Some(b_idx) = direct_idx.get(k) else {
+                                            continue;
+                                        };
+                                        row_ord = row_ord.saturating_add(1);
+                                        let Some(slot) = slots.get_mut(b_idx) else {
+                                            fast_ok = false;
+                                            break 'granules;
+                                        };
+                                        let (_, accs) = match slot {
+                                            Some(entry) => entry,
+                                            None => {
+                                                let mut created = smallvec::SmallVec::new();
+                                                for &za in &zero_aggs {
+                                                    created.push(
+                                                        crate::vdbe::morsel::Accumulator::new(
+                                                            za,
+                                                            crate::RealSums::Exact,
+                                                        ),
+                                                    );
+                                                }
+                                                slot.insert((row_ord, created))
+                                            }
+                                        };
+                                        for ((acc, &za), &ac) in accs
+                                            .iter_mut()
+                                            .zip(zero_aggs.iter())
+                                            .zip(agg_cols.iter())
+                                        {
+                                            if let Some(col_idx) = ac {
+                                                one_val[0] = cell_to_value(g.cell_at(col_idx, i))?;
+                                                if acc.step(za, &one_val, row_ord, &budget).is_err()
+                                                {
+                                                    fast_ok = false;
+                                                    break 'granules;
+                                                }
+                                            } else if acc.step(za, &[], row_ord, &budget).is_err() {
+                                                fast_ok = false;
+                                                break 'granules;
+                                            }
+                                        }
+                                    }
+                                }
+                                if fast_ok {
+                                    let gb_slots: Vec<usize> =
+                                        (0..group_by_build_cols.len()).collect();
+                                    let direct_shape = ScanAggregate {
+                                        rows: &[],
+                                        filter: &[],
+                                        group_by: &gb_slots,
+                                        aggregates: &body.aggregates,
+                                        sums: crate::RealSums::Exact,
+                                    };
+                                    let mut agg_partial =
+                                        direct_shape.empty_for_workers(1, &budget);
+                                    let mut key_vals =
+                                        Vec::with_capacity(group_by_build_cols.len());
+                                    let mut merge_ok = true;
+                                    for (b_idx, slot) in slots.into_iter().enumerate() {
+                                        let Some((first_row, accs)) = slot else {
+                                            continue;
+                                        };
+                                        let Some(b_row) = build_rows.get(b_idx) else {
+                                            merge_ok = false;
+                                            break;
+                                        };
+                                        key_vals.clear();
+                                        for &bc in &group_by_build_cols {
+                                            let Some(v) = b_row.get(bc) else {
+                                                merge_ok = false;
+                                                break;
+                                            };
+                                            key_vals.push(v.clone());
+                                        }
+                                        if !merge_ok {
+                                            break;
+                                        }
+                                        if direct_shape
+                                            .merge_group_accs(
+                                                &key_vals,
+                                                first_row,
+                                                accs.into_vec(),
+                                                &mut agg_partial,
+                                                &budget,
+                                            )
+                                            .is_err()
+                                        {
+                                            merge_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if merge_ok {
+                                        if let Ok(out) = direct_shape.finish_unordered(agg_partial)
+                                        {
+                                            count_copy(copies, &scan_counts, &sources);
+                                            let mut c = copies.counts.lock();
+                                            c.joins_served = c.joins_served.saturating_add(1);
+                                            return Ok((
+                                                Handed::Copy(out, scan_counts.rows),
+                                                false,
+                                            ));
+                                        }
+                                    } else {
+                                        agg_partial.refund(&budget);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut partial = if want_direct_rows {
         None
     } else {
