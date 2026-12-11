@@ -1771,7 +1771,9 @@ impl DurableFlusher {
     /// holding for them (using exact commit counts rather than strided parallel-epoch timestamps).
     #[inline]
     fn request(&self, db: &Database, ts: Ts) {
-        self.requested.fetch_max(ts, Ordering::SeqCst);
+        if self.requested.load(Ordering::Acquire) < ts {
+            self.requested.fetch_max(ts, Ordering::SeqCst);
+        }
         let at = self.regroup_at.load(Ordering::Acquire);
         if at == 0 || self.regrouped_us.load(Ordering::Relaxed) != u64::MAX {
             return;
@@ -1998,7 +2000,10 @@ impl DurableFlusher {
                 // scheduler quantum so the publishing writer can coalesce its next commit; never
                 // yield on back-to-back flush rounds so continuous multi-thread streams keep full
                 // flush throughput and low tail latency.
-                if woke_from_sleep && !self.has_waiters() {
+                if woke_from_sleep
+                    && !self.has_waiters()
+                    && self.regroup_at.load(Ordering::Acquire) == 0
+                {
                     woke_from_sleep = false;
                     std::thread::yield_now();
                 } else {
@@ -5900,6 +5905,10 @@ impl Database {
                         return Err(err);
                     }
                 }
+                let staged_fresh_rows: usize =
+                    txn.staged_fresh_trees().iter().fold(0usize, |acc, s| {
+                        acc.saturating_add(usize::try_from(s.key_count).unwrap_or(usize::MAX))
+                    });
                 let bulk_redo = if txn.has_staged_fresh_trees() {
                     match self.encode_staged_fresh_redo(txn) {
                         Ok(encoded) => Some(encoded),
@@ -6164,7 +6173,9 @@ impl Database {
                     });
                     let ready = if let Some(ref suffix) = hdr_op_buf {
                         let op_count = total_op_count.checked_add(1).ok_or(LimboError::TooBig)?;
-                        changes = usize::try_from(op_count).unwrap_or(usize::MAX);
+                        changes = usize::try_from(op_count)
+                            .unwrap_or(usize::MAX)
+                            .saturating_add(staged_fresh_rows);
                         let synth_frame = PreparedFrame::prepare_raw_parts(
                             raw_slice,
                             suffix.as_slice(),
@@ -6179,7 +6190,9 @@ impl Database {
                             explicit_meta,
                         )?
                     } else {
-                        changes = usize::try_from(total_op_count).unwrap_or(usize::MAX);
+                        changes = usize::try_from(total_op_count)
+                            .unwrap_or(usize::MAX)
+                            .saturating_add(staged_fresh_rows);
                         let payload = compressed
                             .as_ref()
                             .map_or(raw_slice, Lz4ScratchGuard::as_slice);
@@ -15127,38 +15140,40 @@ mod seal_settlement_tests {
             db.set_routing_lanes(3).unwrap();
 
             // Round 1 (direct `flush_durable_through`): populate lanes 0, 1, 2 into one parallel
-            // epoch across distinct OS threads so `allocate_parallel_ts` lane indices cover all 3
-            // residues mod 3 deterministically.
+            // epoch across 5 distinct OS threads synchronized at a barrier before committing so
+            // `begin()` cannot seal between commits and `allocate_parallel_ts` lane indices cover
+            // all 3 residues mod 3 deterministically across any power-of-2 stripe wrap.
             let mut hit_lanes = [false; 3];
             let mut max_ts = 0u64;
-            for i in 0..24u8 {
-                let db_t = Arc::clone(&db);
-                let k = format!("r1-{i:02}").into_bytes();
-                let v = format!("v1-{i:02}").into_bytes();
-                let k_t = k.clone();
-                let v_t = v.clone();
-                let (ts, lane) = std::thread::spawn(move || {
-                    let mut d = Descender::new();
-                    let mut p = db_t.begin().unwrap();
-                    db_t.put(&mut d, &mut p, 0, &k_t, &v_t).unwrap();
-                    let (ts, lane, _) = db_t
-                        .commit_opt_with_routed_returning_scratch(
-                            p,
-                            &mut d,
-                            CommitDurability::GroupFlusher,
-                            None::<fn() -> Result<()>>,
-                        )
-                        .unwrap();
-                    (ts, lane)
+            let r1_barrier = Arc::new(std::sync::Barrier::new(5));
+            let r1_handles: Vec<_> = (0..5u8)
+                .map(|i| {
+                    let db_t = Arc::clone(&db);
+                    let barrier = Arc::clone(&r1_barrier);
+                    let k = format!("r1-{i:02}").into_bytes();
+                    let v = format!("v1-{i:02}").into_bytes();
+                    std::thread::spawn(move || {
+                        let mut d = Descender::new();
+                        let mut p = db_t.begin().unwrap();
+                        barrier.wait();
+                        db_t.put(&mut d, &mut p, 0, &k, &v).unwrap();
+                        let (ts, lane, _) = db_t
+                            .commit_opt_with_routed_returning_scratch(
+                                p,
+                                &mut d,
+                                CommitDurability::GroupFlusher,
+                                None::<fn() -> Result<()>>,
+                            )
+                            .unwrap();
+                        (k, v, ts, lane)
+                    })
                 })
-                .join()
-                .unwrap();
+                .collect();
+            for h in r1_handles {
+                let (k, v, ts, lane) = h.join().unwrap();
                 hit_lanes[lane.index()] = true;
                 max_ts = max_ts.max(ts);
                 expected.insert(k, v);
-                if hit_lanes.iter().all(|&h| h) {
-                    break;
-                }
             }
             assert!(
                 hit_lanes.iter().all(|&h| h),
@@ -15206,34 +15221,35 @@ mod seal_settlement_tests {
             }
             let mut hit_r2 = [false; 3];
             let mut max_r2 = 0u64;
-            for i in 0..24u8 {
-                let db_t = Arc::clone(&db);
-                let k = format!("r2-{i:02}").into_bytes();
-                let v = format!("v2-{i:02}").into_bytes();
-                let k_t = k.clone();
-                let v_t = v.clone();
-                let (ts, lane) = std::thread::spawn(move || {
-                    let mut d = Descender::new();
-                    let mut p = db_t.begin().unwrap();
-                    db_t.put(&mut d, &mut p, 0, &k_t, &v_t).unwrap();
-                    let (ts, lane, _) = db_t
-                        .commit_opt_with_routed_returning_scratch(
-                            p,
-                            &mut d,
-                            CommitDurability::GroupFlusher,
-                            None::<fn() -> Result<()>>,
-                        )
-                        .unwrap();
-                    (ts, lane)
+            let r2_barrier = Arc::new(std::sync::Barrier::new(5));
+            let r2_handles: Vec<_> = (0..5u8)
+                .map(|i| {
+                    let db_t = Arc::clone(&db);
+                    let barrier = Arc::clone(&r2_barrier);
+                    let k = format!("r2-{i:02}").into_bytes();
+                    let v = format!("v2-{i:02}").into_bytes();
+                    std::thread::spawn(move || {
+                        let mut d = Descender::new();
+                        let mut p = db_t.begin().unwrap();
+                        barrier.wait();
+                        db_t.put(&mut d, &mut p, 0, &k, &v).unwrap();
+                        let (ts, lane, _) = db_t
+                            .commit_opt_with_routed_returning_scratch(
+                                p,
+                                &mut d,
+                                CommitDurability::GroupFlusher,
+                                None::<fn() -> Result<()>>,
+                            )
+                            .unwrap();
+                        (k, v, ts, lane)
+                    })
                 })
-                .join()
-                .unwrap();
+                .collect();
+            for h in r2_handles {
+                let (k, v, ts, lane) = h.join().unwrap();
                 hit_r2[lane.index()] = true;
                 max_r2 = max_r2.max(ts);
                 expected.insert(k, v);
-                if hit_r2.iter().all(|&h| h) {
-                    break;
-                }
             }
             assert!(hit_r2.iter().all(|&h| h));
             let before_r2: [u64; 4] = std::array::from_fn(|l| wave_disk.lane_syncs(l));
@@ -15779,5 +15795,68 @@ mod seal_settlement_tests {
         assert!(db.drop_columns(1));
         assert!(db.drop_columns(high_tree));
         assert_eq!(db.column_tree_mask.load(Ordering::Acquire), 0);
+    }
+
+    /// W15B lock-free renewal regression: `Clock::renew_at_visible` advances a transaction's
+    /// snapshot without taking `publish_gate.write()` while an active parallel epoch is dirty,
+    /// whereas a write conflict sets `Txn::needs_seal_on_renew()` so the subsequent `Clock::renew`
+    /// seals the dirty epoch, sees the conflicting commit, and clears the flag.
+    #[test]
+    fn w15b_renew_at_visible_stays_lock_free_and_conflict_forces_epoch_seal() {
+        let db = Database::open(Arc::new(Simulated::new(65, 1).unwrap()), 4_000, 4, cmp).unwrap();
+        let mut d = Descender::new();
+        // Prime the clock second and create a baseline durable row.
+        let mut init = db.begin().unwrap();
+        db.put(&mut d, &mut init, 0, b"k0", b"v0").unwrap();
+        db.commit_opt_with_routed_in_place(
+            &mut init,
+            &mut d,
+            CommitDurability::Deferred,
+            None::<fn() -> Result<()>>,
+        )
+        .unwrap();
+
+        let mut reader = db.begin().unwrap();
+        // Commit a concurrent deferred row into an unsealed parallel epoch (`epoch_dirty == true`).
+        let mut writer = db.begin().unwrap();
+        db.put(&mut d, &mut writer, 0, b"k1", b"v1").unwrap();
+        let (ts1, _) = db
+            .commit_opt_with_routed_in_place(
+                &mut writer,
+                &mut d,
+                CommitDurability::Deferred,
+                None::<fn() -> Result<()>>,
+            )
+            .unwrap();
+        assert!(ts1 > db.v.clock.latest_sealed());
+
+        // `renew_at_visible` takes 0 `publish_gate.write()` acquisitions even while dirty.
+        let writes_before = db.v.clock.publish_gate_writes();
+        db.v.clock.renew_at_visible(&mut reader).unwrap();
+        assert_eq!(
+            db.v.clock.publish_gate_writes(),
+            writes_before,
+            "renew_at_visible must stay lock-free off publish_gate.write()"
+        );
+        assert!(!reader.needs_seal_on_renew());
+
+        // Attempting to overwrite the unsealed row hits WriteWriteConflict and marks
+        // `needs_seal_on_renew()` so READ COMMITTED retry seals the dirty epoch.
+        let conflict = db.put(&mut d, &mut reader, 0, b"k1", b"v2");
+        assert!(matches!(conflict, Err(LimboError::WriteWriteConflict)));
+        assert!(
+            reader.needs_seal_on_renew(),
+            "conflict must arm force_seal_on_renew for the next renewal"
+        );
+
+        db.v.clock.renew(&mut reader).unwrap();
+        assert!(
+            db.v.clock.publish_gate_writes() > writes_before,
+            "Clock::renew after conflict must seal the dirty epoch"
+        );
+        assert!(!reader.needs_seal_on_renew());
+        assert!(reader.start >= ts1);
+        db.put(&mut d, &mut reader, 0, b"k1", b"v2").unwrap();
+        db.abort(reader, &mut d).unwrap();
     }
 }

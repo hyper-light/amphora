@@ -1766,14 +1766,13 @@ async fn drive_pg_session(
                     return Err(Ended::Tls("missing transport".to_owned()));
                 };
                 // A read shorter than the room it had took all the client had sent: once that is
-                // answered with no fenced commits waiting, the answers leave and the session waits,
-                // where asking again would only find the socket empty. While fenced commits wait on
-                // durability, always drain the socket non-blocking first so TLS/pipelined bytes
-                // arrive into the same flush wave before arming the event-driven wait.
-                let answered = fences.waits.is_empty()
-                    && inbox.is_empty()
+                // answered on a plaintext/Unix/SHM transport, skip a redundant `EAGAIN` `try_read`
+                // and go straight to sending or racing durability against OS readability. TLS keeps
+                // draining because rustls may still hold buffered plaintext past a short read.
+                let answered = inbox.is_empty()
                     && !out.is_empty()
-                    && last_read_short;
+                    && last_read_short
+                    && (fences.waits.is_empty() || !matches!(conn, PgTransport::Tls(_)));
                 if !answered {
                     // Each read takes at least what PostgreSQL's one read takes
                     // (`PQ_RECV_BUFFER_SIZE`), so the frames a client sent together are stepped from
