@@ -904,8 +904,9 @@ fn replicated_pg_wait_free_read_index_linearizability() {
     cluster.shutdown_all();
 }
 
-/// CP-T1.8 (C4, W16A-3): a prepared autocommit SELECT on a 3-node leader reads, through the
-/// leased paired path, the value of every write acknowledged before it, as each follower's
+/// CP-T1.8 (C4, W16A-3, W16A-4): a prepared autocommit SELECT on a 3-node leader, sent as
+/// Bind/Describe/Execute/Sync with one integer key (the single-statement fast path's shape), reads
+/// under its lease the value of every write acknowledged before it, as each follower's
 /// round-tripped read does (zero stale reads); a prepared UPDATE and an explicit block's statements
 /// go through Raft, so followers read each write once it is acknowledged and a block's write only
 /// once COMMIT is; after the leader is killed, the new leader and the follower left read the last

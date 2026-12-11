@@ -3673,7 +3673,9 @@ impl Executor {
     /// pre-analyzed, pre-compiled single-integer-parameter point `SELECT` (`docs/design/postgres.md`
     /// §13–§14): borrows the cached `Compiled` statement in-place, skips `clock_gettime`,
     /// `stored_scratch`, `Statement::reset`, and the trailing `Sync` round-trip while preserving
-    /// exact MVCC, schema-generation, escrow, NULL, overflow, interrupt, and error semantics.
+    /// exact MVCC, schema-generation, escrow, NULL, overflow, interrupt, and error semantics. On a
+    /// replica its one caller, `bind_execute`, lets in only a SELECT the lease answers now
+    /// (`Executor::reads_under_lease`, C4 in replication.md "Decision (W16A-3)").
     pub(super) fn try_bind_paired_select_single_fast(
         &mut self,
         prepared_id: PreparedId,
@@ -3681,7 +3683,6 @@ impl Executor {
         out: &mut Vec<u8>,
     ) -> Result<Option<Flow>, PgError> {
         if self.block != Block::None
-            || self.is_replicated()
             || self.has_fused()
             || !self.portals.is_empty()
             || unit.sync_len == 0
