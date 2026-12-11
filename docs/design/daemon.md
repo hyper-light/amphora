@@ -31,14 +31,56 @@ where its sessions run:
   session waited for a commit or a lock is left out: no shard hastens those.
 - **Why sockets are served in this process and not by helper processes.** The descriptor-table lock is
   one a process, so processes that only read and write sockets and pass the bytes to the shards over
-  shared-memory rings would not share it. Measured with a prototype against this server (32 clients of
-  16 `pgbench` processes, M5 Max, 2026-12-11, three alternating rounds on a host other builds kept
-  busy): 646k point SELECTs a second served here, 353k to 423k through 4 to 16 helpers, and at most
-  592k with the whole server held to two shards. A request then crosses two more threads, and a ring
-  whose shard sleeps between requests costs a doorbell each way, in this process's own descriptor
-  table. The most a front end could have reached there is 1.35M, what eight processes that did no work
-  for a query answered on the same host. What would show this wrong is a front end that keeps its
-  shards awake, with one ring a helper and not one a client, and beats the direct path on a quiet host.
+  shared-memory rings would not share it. Two prototypes were measured against this server with point
+  SELECTs of 32 clients over a Unix socket (M5 Max, 2026-12-11, alternating rounds on a host other
+  builds kept busy). With a ring a client, 16 `pgbench` processes were served 353k to 423k a second
+  through 4 to 16 helpers, where this process served 646k: a request crosses two more threads, and a
+  ring whose shard sleeps between requests costs a doorbell each way, in this process's own descriptor
+  table. With one ring a helper, its clients' bytes batched in it and its shard kept awake (medians of
+  five rounds, and of three for the rows of one process):
+
+  | `pgbench` | served here | through helpers |
+  |---|---|---|
+  | 16 processes | 803k, 4.0 cores | 941k with 4 (x1.16), 7.9 cores; 713k with 2, 723k with 8 |
+  | 1 process, 4 threads | 641k, 1.7 cores | 496k with 2 (x0.77), 4.0 cores; 489k with 4 |
+  | 1 process, 16 threads | 353k, 3.0 cores | 599k with 4 (x1.69), 5.6 cores; 524k with 2 |
+
+  It is not built. The bar was a quarter more, for processes to start, watch and end: it gives less than
+  that where it was meant to help, takes nearly a quarter away from a client of few threads, and keeps
+  shards awake for it. What would show this wrong is a front end that serves each client process the way
+  that answers it sooner, and costs nothing while it serves none.
+- **Linux shards wait in epoll, not in io_uring.** A driver over io_uring was built behind the same
+  seam (polls that stay armed, `IORING_SETUP_SINGLE_ISSUER` and `IORING_SETUP_DEFER_TASKRUN`, epoll
+  where the kernel gives no ring) and run on Linux 6.12 (arm64, 4 cores of a virtual machine on the M5
+  Max, 2026-12-11) in one binary with epoll's, ten runs each in alternation. Over the twelve rows of
+  `vendor/hyper-raft/crates/hyper-rt/benches/socket_pingpong.rs` it made 0.96 to 1.08 times epoll's
+  round trips, which is within what one driver's own runs varied by. There is nothing for it to save: a
+  socket is registered with epoll once, so the wait is the one call epoll adds to a request's read and
+  write, and it came to 0.35 of a call a round trip, and to 0.43 with the ring. And it changes when a
+  connection ends. A poll holds its socket's file open, so the peer of a stream dropped while its
+  runtime was not running waited 2 s for the end in vain and read it once the runtime ran, where with
+  epoll it read it at once; and hyper-rt's `tests/socket_placement.rs`, which waits for servers to see
+  their clients go, hung in 3 of 13 runs with the ring and in none of 13 with epoll. A ring pays only where the reads and the writes go through it too, a wave of requests in one
+  call: a probe whose server only echoed 8 bytes answered 32 TCP clients 1.25 times as often as with
+  epoll (1.07 times for 8, 1.01 for one), and the clients of a Unix socket 0.69 to 0.80 times (the same
+  machine, seven alternating pairs a row). That is what to build for TCP shards with many clients at
+  once, and it leaves Unix sockets where they are.
+- **A request that comes in parts is not held up** on Linux. A client that never set `TCP_NODELAY` sends
+  the rest of a request once its first part is acknowledged (RFC 896), and the kernel puts that off to
+  send it with an answer, which a server still waiting for the rest has none of. So a TCP stream that
+  waits for more after bytes it has answered nothing to acknowledges them first
+  (`hyper_rt::tcp::TcpStream::readable`, `TCP_QUICKACK`). An echo of requests sent in two writes took
+  48 ms at the median without it and 43 us with it (Linux 6.12, six alternating runs of 60 an arm).
+  Requests sent whole cost no call more, and took 1.01 times as long (0.99 to 1.02 at 95%, 24
+  alternating runs of 15,000 an arm). The server sets no `SO_BUSY_POLL`: it polls a network card's
+  queue, which neither the loopback nor a Unix socket has, for microseconds someone has to pick, and
+  raising them takes `CAP_NET_ADMIN` (socket(7)). A shard already looks for its next request before it
+  sleeps, for as long as a sleep costs it.
+- **Windows loopback does not set `SIO_LOOPBACK_FAST_PATH`.** Microsoft Learn marks
+  `SIO_LOOPBACK_FAST_PATH` as deprecated and not recommended on Windows 10/11+: the standard Windows
+  TCP/IP loopback stack is already natively optimized, and Windows Filtering Platform (WFP) callouts
+  override the IOCTL. Local Windows bypass is delivered via `amphora-pq-shm` over `--pg-shm`
+  shared-memory rings (`hyper_rt::shm`).
 - **A wake is not part of a request's time.** Counting it (the shard's estimate, for requests it slept
   through the arrival of) took the count past the best, to one shard, and 16 processes' point SELECTs
   over a Unix socket from 718k to 465k a second in one run of 8 s each. Left out, both TCP and Unix

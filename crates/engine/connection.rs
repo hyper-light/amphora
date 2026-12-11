@@ -4120,7 +4120,7 @@ impl Connection {
             && !cdc_commit_record
             && !self.tx_is_poisoned()
             && !pager.holds_write_lock()
-            && (!pager.holds_read_lock() || tx_state == TransactionState::Read)
+            && (!pager.holds_read_lock() || tx_state != TransactionState::None)
             && self.vtab_txn_states.read().is_empty()
             && matches!(
                 tx_state,
@@ -4178,11 +4178,20 @@ impl Connection {
         let ended = if tx_state == TransactionState::None {
             Ok(())
         } else {
-            self.set_tx_state(TransactionState::None);
-            if pager.holds_read_lock() {
-                pager.end_read_tx();
-            }
-            let res = main.finish(false);
+            // A writer that read through the pager ends there as the `COMMIT` program ends it.
+            let read_ended =
+                if matches!(tx_state, TransactionState::Write { .. }) && pager.holds_read_lock() {
+                    pager
+                        .io
+                        .block(|| pager.commit_tx(self, self.get_sync_mode(), true))
+                } else {
+                    self.set_tx_state(TransactionState::None);
+                    if pager.holds_read_lock() {
+                        pager.end_read_tx();
+                    }
+                    Ok(())
+                };
+            let res = read_ended.and_then(|()| main.finish(false));
             if res.is_ok()
                 && matches!(tx_state, TransactionState::Write { .. })
                 && self.db.skipping.installs() != 0

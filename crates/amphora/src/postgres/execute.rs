@@ -2305,6 +2305,12 @@ pub struct Executor {
     process_id: i32,
     superuser: bool,
     settings: Transactional<Settings>,
+    /// Whether the connection's commits are acknowledged before they are durable, as
+    /// `synchronous_commit` has it now ([`Self::change_settings`]).
+    async_commits: bool,
+    /// Whether the commits that wait do so at the storage's group-commit flusher
+    /// ([`Self::with_committer`]) rather than in the commit itself.
+    flusher_commits: bool,
     /// The prepared statements (named, unnamed, and portal-pinned).
     pub(super) prepared: PreparedStore,
     /// The transaction's portals.
@@ -2445,7 +2451,7 @@ pub(super) enum ChangeSource {
 
 /// A statement that changes rows, under way.
 pub(super) struct Running {
-    statement: Statement,
+    statement: Box<Statement>,
     command: Command,
     source: ChangeSource,
     /// Whether it has a savepoint of its own in the block's transaction, to be undone to.
@@ -2554,6 +2560,8 @@ impl Executor {
             process_id: 0,
             superuser: false,
             settings: Transactional::default(),
+            async_commits: false,
+            flusher_commits: false,
             prepared: PreparedStore::default(),
             portals: Portals::default(),
             pipelining: false,
@@ -2628,7 +2636,7 @@ impl Executor {
         self.queried = false;
         self.clear_portals();
         self.fresh.clear();
-        self.settings.rollback();
+        self.change_settings(Transactional::rollback);
         if let Some(stopped) = self.stopped.take() {
             self.drop_stopped(stopped);
         }
@@ -2774,7 +2782,10 @@ impl Executor {
     pub fn with_committer(mut self, committer: Committer) -> Self {
         match (&self.conn, &self.storage) {
             (Some(conn), Some(_)) if committer.runs_engine_commit() => {
-                conn.set_versioned_deferred_sync(true);
+                self.flusher_commits = true;
+                if !self.async_commits {
+                    conn.set_versioned_deferred_sync(true);
+                }
             }
             _ => self.committer = Some(committer),
         }
@@ -2786,6 +2797,44 @@ impl Executor {
     pub fn with_coalescer(mut self, coalescer: Coalescer) -> Self {
         self.coalescer = Some(coalescer);
         self
+    }
+
+    /// Starts this session with the settings its startup packet gives ([`Settings::at_startup`]), a
+    /// refused one ending the connection as 19's does.
+    pub fn with_startup_settings(
+        mut self,
+        parameters: &[(String, String)],
+    ) -> Result<Self, PgError> {
+        let settings =
+            Settings::at_startup(parameters, self.superuser).map_err(|error| PgError {
+                severity: Severity::Fatal,
+                ..error
+            })?;
+        self.change_settings(|held| held.set(settings));
+        self.set_level(settings.default_isolation());
+        Ok(self)
+    }
+
+    /// Changes the session's settings as `change` does, and has the connection's commits wait or
+    /// not as `synchronous_commit` has it from then on: a commit waits by the value in force as it
+    /// runs, `SET LOCAL`'s among them, whatever its transaction's end goes back to
+    /// (`RecordTransactionCommit`, REL_19_0 src/backend/access/transam/xact.c). A replicated
+    /// cluster's commits are their quorum's, which no value skips.
+    fn change_settings(&mut self, change: impl FnOnce(&mut Transactional<Settings>)) {
+        change(&mut self.settings);
+        let asynchronous =
+            self.replica.is_none() && self.settings.current().commits_asynchronously();
+        if asynchronous == self.async_commits {
+            return;
+        }
+        self.async_commits = asynchronous;
+        if let Some(conn) = &self.conn {
+            if asynchronous {
+                conn.set_versioned_async_commit();
+            } else {
+                conn.set_versioned_deferred_sync(self.flusher_commits);
+            }
+        }
     }
 
     /// Marks this session as carrying non-default GUC-sensitive settings so the autocommit
@@ -4332,7 +4381,7 @@ impl Executor {
     /// Wraps an already-active `Statement` that paused mid-execution (`Ran::Waits`) inside a
     /// `Running` handle so `Session::resume` finishes it seamlessly.
     pub(super) fn suspended_template_change(
-        statement: Statement,
+        statement: Box<Statement>,
         command: Command,
         source: StmtSource,
         values: Vec<Value>,
@@ -4374,18 +4423,18 @@ impl Executor {
                 .map(|(statement, keep)| (statement, Some(keep))),
             (ChangeSource::Lowered(lowered), None) => self
                 .prepared(lowered)
-                .map(|statement| (statement, None))
+                .map(|statement| (Box::new(statement), None))
                 .map_err(engine),
             (ChangeSource::Template { source, values }, Some(home)) => self
                 .compiled_template_values(home, source, values)
                 .map(|(statement, keep)| (statement, Some(keep))),
             (ChangeSource::Template { source, values }, None) => self
                 .prepared_values(source, values)
-                .map(|statement| (statement, None))
+                .map(|statement| (Box::new(statement), None))
                 .map_err(engine),
             (ChangeSource::Fused { plan, values }, _) => self
                 .prepared_values(&plan.insert_source, values)
-                .map(|statement| (statement, None))
+                .map(|statement| (Box::new(statement), None))
                 .map_err(engine),
         };
         match prepared {
@@ -4486,7 +4535,7 @@ impl Executor {
                 }
                 Err(error) => error,
             };
-            let undone = self.undo(running)?;
+            let undone = self.undo(*running)?;
             match error {
                 LimboError::RowTaken(Some(holder)) => {
                     return Err(Stop::Wait {
@@ -4511,14 +4560,14 @@ impl Executor {
 
     /// Ends a statement partway, what it changed undone, and lets go of its program: what it ran
     /// from, and the prepared statement its run is to keep its program in, if any.
-    fn undo(&self, running: Box<Running>) -> Result<Undone, PgError> {
+    fn undo(&self, running: Running) -> Result<Undone, PgError> {
         let Running {
             statement,
             command,
             source,
             in_block,
             keep,
-        } = *running;
+        } = running;
         drop(statement);
         if in_block {
             self.conn()?.close_statement(true).map_err(engine)?;
@@ -4700,17 +4749,17 @@ impl Executor {
         }
         if self.block == Block::None {
             if !local {
-                self.settings.set(changed);
+                self.change_settings(|held| held.set(changed));
                 self.set_level(changed.default_isolation());
             }
         } else if local {
-            self.settings.set_local(changed);
+            self.change_settings(|held| held.set_local(changed));
         } else {
             let session = self
                 .settings
                 .session()
                 .with(name, value.as_deref(), self.superuser)?;
-            self.settings.set_in_block(changed, session);
+            self.change_settings(|held| held.set_in_block(changed, session));
         }
         complete(out, if kind == 4 { "RESET" } else { "SET" })
     }
@@ -4850,7 +4899,7 @@ impl Executor {
             self.run_txn_control(TxnOp::Commit).map_err(engine)
         };
         if result.is_ok() {
-            self.settings.commit();
+            self.change_settings(Transactional::commit);
         }
         self.end();
         result
@@ -4967,7 +5016,7 @@ impl Executor {
     }
 
     fn abandon_returning_oid(&mut self) -> Option<u32> {
-        self.settings.rollback();
+        self.change_settings(Transactional::rollback);
         if self.replica.is_some() {
             return self.abort_replicated_speculative();
         }
@@ -5001,7 +5050,7 @@ impl Executor {
                 .as_ref()
                 .and_then(|r| r.keep.as_ref().map(|k| k.home));
             if let Some(running) = running {
-                let undone_res = self.undo(running);
+                let undone_res = self.undo(*running);
                 if let Work::FusedReplay(replay) = work {
                     self.drop_fused_replay(replay);
                 }
@@ -5546,7 +5595,7 @@ impl Executor {
         };
         match then {
             AfterCommit::QueryStatement { mut query, tag, .. } => {
-                self.settings.commit();
+                self.change_settings(Transactional::commit);
                 self.end();
                 out.extend_from_slice(&staged);
                 complete(out, &tag)?;
@@ -5554,7 +5603,7 @@ impl Executor {
                 self.run_query(query, None, out)
             }
             AfterCommit::QueryEnd { deferred, held, .. } => {
-                self.settings.commit();
+                self.change_settings(Transactional::commit);
                 self.end();
                 out.extend_from_slice(&staged);
                 out.extend_from_slice(&deferred);
@@ -5563,13 +5612,13 @@ impl Executor {
                 Ok(Flow::Done)
             }
             AfterCommit::Sync => {
-                self.settings.commit();
+                self.change_settings(Transactional::commit);
                 self.end();
                 out.extend_from_slice(&staged);
                 Ok(Flow::Done)
             }
             AfterCommit::Execute { tag, .. } => {
-                self.settings.commit();
+                self.change_settings(Transactional::commit);
                 self.end();
                 out.extend_from_slice(&staged);
                 complete(out, &tag)?;
@@ -5577,7 +5626,7 @@ impl Executor {
                 Ok(Flow::Done)
             }
             AfterCommit::CoalesceQuery { .. } => {
-                self.settings.commit();
+                self.change_settings(Transactional::commit);
                 self.end();
                 complete(out, "INSERT 0 1")?;
                 Ok(Flow::Done)
@@ -5588,7 +5637,7 @@ impl Executor {
                     self.refund(charge);
                 }
                 self.drop_fused(*batch);
-                self.settings.commit();
+                self.change_settings(Transactional::commit);
                 self.end();
                 wire::message(out, b'2', |_| {})?;
                 complete(out, "INSERT 0 1")?;
@@ -6080,7 +6129,7 @@ impl Executor {
             }
             Err(error) => {
                 if let Some(running) = running {
-                    let undone_res = self.undo(running);
+                    let undone_res = self.undo(*running);
                     self.drop_fused_replay(replay);
                     undone_res?;
                 } else {
@@ -6249,6 +6298,7 @@ impl Executor {
         out: &mut Vec<u8>,
     ) -> Result<Result<Flow, Query>, PgError> {
         if self.coalescer.is_none()
+            || self.async_commits
             || !self.default_gucs
             || self.block != Block::None
             || self.level != Level::ReadCommitted
@@ -6361,6 +6411,7 @@ impl Executor {
     /// autocommit `INSERT` (`[Parse] + Bind + Execute + Sync`).
     fn try_coalesce_extended_sync(&mut self, out: &mut Vec<u8>) -> Result<Option<Flow>, PgError> {
         if self.coalescer.is_none()
+            || self.async_commits
             || !self.default_gucs
             || self.block != Block::Started
             || self.level != Level::ReadCommitted
@@ -6512,7 +6563,7 @@ impl Executor {
                 }
                 match then {
                     AfterCommit::CoalesceQuery { .. } => {
-                        self.settings.commit();
+                        self.change_settings(Transactional::commit);
                         self.end();
                         complete(out, &format!("INSERT 0 {rows}"))?;
                         Ok(Flow::Done)
@@ -6523,7 +6574,7 @@ impl Executor {
                             self.refund(charge);
                         }
                         self.drop_fused(*batch);
-                        self.settings.commit();
+                        self.change_settings(Transactional::commit);
                         self.end();
                         wire::message(out, b'2', |_| {})?;
                         complete(out, &format!("INSERT 0 {rows}"))?;
@@ -7340,7 +7391,7 @@ impl Drop for Executor {
                     self.queried = false;
                     self.clear_portals();
                     self.fresh.clear();
-                    self.settings.rollback();
+                    self.change_settings(Transactional::rollback);
                     return;
                 }
                 CommitState::Coalesced(ticket) => {
@@ -7656,31 +7707,26 @@ impl Statements for Executor {
         if self.replica.is_some() {
             return DurableFence::ZERO;
         }
-        self.conn.as_ref().map_or(DurableFence::ZERO, |conn| {
-            conn.last_versioned_commit_fence()
-        })
+        self.conn
+            .as_ref()
+            .map_or(DurableFence::ZERO, |conn| conn.last_dependency_fence())
     }
 
-    /// The engine's own record of what this connection's answers depend on: the commit it made
-    /// (`last_versioned_commit_fence`), and the commits it read, was refused by or had the coalescer
-    /// make (`last_dependency_fence`, `last_read_snapshot_fence`), as the SQLite wire fences its
-    /// answers.
+    /// The engine's own record of the newest commit this connection's answers depend on: one it
+    /// made, read, was refused by or had the coalescer make. What it did at
+    /// `synchronous_commit = off` is none of them.
     fn fence(&self, mark: DurableFence) -> Option<DurableFence> {
         if self.replica.is_some() {
             // Replicated PG commits are already Raft-quorum durable before CommandComplete/RFQ.
             return None;
         }
         let (conn, storage) = (self.conn.as_ref()?, self.storage.as_ref()?);
-        let committed = conn.last_versioned_commit_fence();
-        let needed = committed
-            .max(conn.last_dependency_fence())
-            .max(conn.last_read_snapshot_fence());
-        let committed_in_req = committed.ts > 0 && committed > mark;
-        if committed_in_req {
-            return Some(needed);
-        }
+        let needed = conn.last_dependency_fence();
         if needed.ts == 0 {
             return None;
+        }
+        if needed > mark {
+            return Some(needed);
         }
         let known = self.durable_known.get();
         if needed.gen_id == known.gen_id && needed.ts <= known.ts {
@@ -8113,7 +8159,7 @@ impl Statements for Executor {
             let unpin = running
                 .as_ref()
                 .and_then(|r| r.keep.as_ref().map(|k| k.home));
-            let undo_res = running.map_or(Ok(()), |r| self.undo(r).map(|_| ()));
+            let undo_res = running.map_or(Ok(()), |r| self.undo(*r).map(|_| ()));
             let flow = match work {
                 Work::Query(_) => Flow::Done,
                 Work::Execute(_) => Flow::Refused,

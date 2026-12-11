@@ -359,7 +359,6 @@ pub(crate) fn plan_transfer_graph(input: &TransferPlanInput<'_>) -> PredicateTra
                 Operation::HashJoin(ref hj) if hj.join_type == HashJoinType::Inner
             );
         let hash_build_mat = hash_build_for_inner.get(table_idx).copied().flatten();
-        let is_inner_hash_build = hash_build_mat.is_some();
 
         if is_plain_scan || is_inner_hash_probe {
             targets.push(TargetInfo {
@@ -368,9 +367,11 @@ pub(crate) fn plan_transfer_graph(input: &TransferPlanInput<'_>) -> PredicateTra
                 is_plain_scan,
                 needs_build_materialization: false,
             });
-        } else if is_inner_hash_build {
-            let already_materialized = hash_build_mat.unwrap_or(false);
-            if already_materialized || allow_build_materialization {
+        } else if let Some(already_materialized) = hash_build_mat {
+            let build_is_plain_scan = matches!(table.op, Operation::Scan(Scan::BTreeTable { .. }));
+            if (build_is_plain_scan || rule == StarFilters::Always)
+                && (already_materialized || allow_build_materialization)
+            {
                 targets.push(TargetInfo {
                     table_idx,
                     plan_pos: pos,

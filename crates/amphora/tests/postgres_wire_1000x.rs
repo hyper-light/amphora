@@ -4792,6 +4792,69 @@ fn w4_b2a_r3_commit_txn_refusal_fence_changes_and_read_lock_parity() {
     }
 }
 
+/// AC-T1.1.1, T-T1.3.1, `docs/design/postgres.md §14`. Do: in a transaction, insert into a table with
+/// no primary key (`pgbench_history`'s shape: the insert runs as a program and holds the pager's
+/// read lock) and commit directly, beside a twin that runs `COMMIT`. Expect: the direct commit runs
+/// no instruction; both leave the same `changes()`, autocommit on and the read lock let go; another
+/// connection reads both rows, and so does the database reopened.
+#[test]
+fn a_direct_commit_of_a_program_written_row_runs_no_program() {
+    use amphora_engine::storage::versioned::memory::machine;
+    use amphora_engine::{Database, IO, OpenOptions, SqliteDialect};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("direct_commit.db");
+    let open = || {
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let opts = OpenOptions::new(Arc::new(SqliteDialect))
+            .with_versioned_storage()
+            .with_memory(machine());
+        Database::open(io, path.to_str().unwrap(), opts).unwrap()
+    };
+    let connect = |db: &Arc<Database>| {
+        let opts = ConnectOpts::new()
+            .with_versioned_storage()
+            .with_memory(machine());
+        db.connect(opts).unwrap()
+    };
+    let rows = |conn: &Arc<Connection>| {
+        conn.prepare("SELECT bid, delta FROM history ORDER BY bid")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()
+    };
+    let want = [[1, 10], [2, 20]].map(|row| row.map(Value::from_i64).to_vec());
+    {
+        let db = open();
+        connect(&db)
+            .execute("CREATE TABLE history (bid INTEGER, delta INTEGER)")
+            .unwrap();
+        let committed = |bid: i64, commit: fn(&Arc<Connection>) -> amphora_engine::Result<()>| {
+            let conn = connect(&db);
+            conn.begin_deferred_txn().unwrap();
+            conn.execute(format!("INSERT INTO history VALUES ({bid}, {bid}0)"))
+                .unwrap();
+            assert!(
+                conn.get_pager().holds_read_lock(),
+                "non-vacuity: a program wrote"
+            );
+            let before = conn.metrics.read().aggregate.insn_executed;
+            commit(&conn).unwrap();
+            assert!(conn.get_auto_commit());
+            assert!(!conn.get_pager().holds_read_lock());
+            let ran = conn.metrics.read().aggregate.insn_executed - before;
+            (ran, conn.changes())
+        };
+        let (direct, changes) = committed(1, Connection::commit_txn);
+        let (program, changes_by_program) = committed(2, |conn| conn.execute("COMMIT"));
+        assert_eq!(direct, 0);
+        assert!(program > 0, "non-vacuity: `COMMIT` runs a program");
+        assert_eq!(changes, changes_by_program);
+        assert_eq!(rows(&connect(&db)), want);
+    }
+    assert_eq!(rows(&connect(&open())), want);
+}
+
 // ============================================================================
 // W4-B2b: Per-Session PG AMAC Pipeline Batching + Complete-Buffered TxnPlan
 // Fusion + WHERE pk = ANY($1) AMAC Point-Batch Execution

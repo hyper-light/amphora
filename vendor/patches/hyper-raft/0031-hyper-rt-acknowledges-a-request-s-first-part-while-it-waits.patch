@@ -1,0 +1,359 @@
+Subject: hyper-rt acknowledges a request's first part while it waits for the rest
+Why: A client that keeps Nagle's rule (RFC 896) sends the rest of a request once its first part is acknowledged, and Linux puts that acknowledgement off by up to 40 ms to send it with an answer, which a server still waiting for the rest has none of: an echo of requests sent in two writes took 48 ms at the median, and takes 43 us now, where requests sent whole cost no call more. And the test of the driver's zero-timeout wait failed on Linux since 0020, whose epoll driver tells a handle's news from a socket's by the word it is armed with: the test armed a pipe with a word no handle has.
+
+diff --git a/crates/hyper-rt/src/driver.rs b/crates/hyper-rt/src/driver.rs
+index 6a2006cf755f2dc04ddd86b8ba5d2a00a2453cbe..0936e4df9839bbd71db7054d6d188ff38fd4c753 100644
+--- a/crates/hyper-rt/src/driver.rs
++++ b/crates/hyper-rt/src/driver.rs
+@@ -496,10 +496,6 @@ mod tests {
+     #[cfg(unix)]
+     const IDLE_HARVESTS: u64 = 256;
+ 
+-    /// Format: the user word the test's readiness registration carries.
+-    #[cfg(unix)]
+-    const PIPE_TAG: u64 = 0x5EAD;
+-
+     /// §4.3 (a spinning shard polls the driver without blocking): a zero-timeout wait — the harvest a
+     /// spinning or busy shard makes between tasks — delivers a readiness that is already there on its
+     /// first call and never puts the thread to sleep. io_uring asked for one completion with a zero
+@@ -548,19 +544,17 @@ mod tests {
+         let kick = crate::registry::with_entry(shard, |entry| entry.kick).unwrap();
+         let mut driver = (prepared.seed)(kick).unwrap();
+         let (reader, writer) = rustix::pipe::pipe().unwrap();
++        let raw = std::os::fd::AsRawFd::as_raw_fd(&reader);
++        // The word the loop arms a handle with: the epoll driver tells a handle's news from a socket's by it.
++        let pipe = crate::interests::tag_of(raw);
+         driver
+-            .arm(
+-                std::os::fd::AsRawFd::as_raw_fd(&reader),
+-                crate::interests::Readiness::READ,
+-                PIPE_TAG,
+-            )
++            .arm(raw, crate::interests::Readiness::READ, pipe)
+             .unwrap();
+         rustix::io::write(&writer, &[1]).unwrap();
+         let mut out = Vec::new();
+         driver.wait(Some(0), &mut out).unwrap();
+         assert!(
+-            out.iter()
+-                .any(|completion| completion.user_data == PIPE_TAG),
++            out.iter().any(|completion| completion.user_data == pipe),
+             "{}: a readiness already there was not delivered by one zero-timeout wait: {out:?}",
+             driver.kind().name()
+         );
+diff --git a/crates/hyper-rt/src/tcp/mod.rs b/crates/hyper-rt/src/tcp/mod.rs
+index 4b270b2439e22c277af8dce4d000a25173cd3c56..e5911c9ea90fcdcd3a00271ef730048c82b05f22 100644
+--- a/crates/hyper-rt/src/tcp/mod.rs
++++ b/crates/hyper-rt/src/tcp/mod.rs
+@@ -14,6 +14,12 @@
+ //! otherwise waits for the client's delayed ACK, 40 ms on Linux (`TCP_DELACK_MIN`; slates measured 42 ms,
+ //! docs/bugs/2026-10-05-nagle-delayed-ack.md). A write to a peer that closed is `EPIPE`, never a `SIGPIPE`.
+ //!
++//! **A request that comes in parts is not held up.** A peer whose own socket keeps Nagle's rule sends the rest
++//! of a request only once its first part is acknowledged, and Linux puts the acknowledgement off, by the same
++//! 40 ms, to send it with an answer. A stream that waits for more ([`TcpStream::readable`]) when it has
++//! written nothing since it last read has no answer to send it with, so it asks for the acknowledgement first
++//! (`TCP_QUICKACK`). Where an answer went out, nothing is asked.
++//!
+ //! **Where offered**, [`TcpStream::set_notsent_lowat`] makes writability mean "the unsent queue is low"
+ //! (Linux, macOS), keeping a slow peer's backlog in the application's hands where a budget sees it, and
+ //! [`TcpStream::set_user_timeout`] bounds how long sent data may stay unacknowledged (Linux
+@@ -37,7 +43,7 @@ pub(crate) use serve::{Acceptor, Count, Handed, Seat};
+ pub use serve::{MovableStream, Serving, SocketPlacement, serve};
+ 
+ use std::io::{IoSlice, IoSliceMut};
+-use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ 
+ use crate::error::RtError;
+ use crate::interests::Readiness;
+@@ -286,6 +292,7 @@ impl TcpListener {
+                 return Ok(TcpStream {
+                     stream: accepted,
+                     slot,
++                    unanswered: Some(AtomicBool::new(false)),
+                 });
+             }
+             if blocked {
+@@ -305,6 +312,9 @@ pub struct TcpStream {
+     stream: Stream,
+     /// Its place in the listener's budget, if it was accepted under one.
+     slot: Option<ConnectionSlot>,
++    /// Whether bytes were read since the last were written; `None` for a local stream, whose peer waits for
++    /// no acknowledgement.
++    unanswered: Option<AtomicBool>,
+ }
+ 
+ impl TcpStream {
+@@ -324,7 +334,11 @@ impl TcpStream {
+             }
+         }
+         tcpsys::set_options(&stream)?;
+-        Ok(TcpStream { stream, slot: None })
++        Ok(TcpStream {
++            stream,
++            slot: None,
++            unanswered: Some(AtomicBool::new(false)),
++        })
+     }
+ 
+     /// Gives up the stream's socket, to move the connection to another shard. No readiness is armed
+@@ -353,7 +367,11 @@ impl TcpStream {
+         slot: Option<ConnectionSlot>,
+     ) -> Result<TcpStream, RtError> {
+         tcpsys::set_no_sigpipe(&stream)?;
+-        Ok(TcpStream { stream, slot })
++        Ok(TcpStream {
++            stream,
++            slot,
++            unanswered: None,
++        })
+     }
+ 
+     /// Adopts a local stream's socket and the budget slot it moved with on the current shard.
+@@ -406,7 +424,11 @@ impl TcpStream {
+     ) -> Result<TcpStream, RtError> {
+         let stream = tcpsys::adopt(owned)?;
+         tcpsys::set_options(&stream)?;
+-        Ok(TcpStream { stream, slot })
++        Ok(TcpStream {
++            stream,
++            slot,
++            unanswered: Some(AtomicBool::new(false)),
++        })
+     }
+ 
+     /// The local address.
+@@ -446,11 +468,34 @@ impl TcpStream {
+         tcpsys::user_timeout_ms(&self.stream)
+     }
+ 
+-    /// Awaits read readiness once (or a spurious wake).
++    /// Awaits read readiness once (or a spurious wake), the peer's bytes acknowledged first where no answer
++    /// to them went out.
+     pub fn readable(&self) -> crate::readiness::Ready {
++        if self.set_unanswered(false) {
++            tcpsys::acknowledge(&self.stream);
++        }
+         ready(self.stream.target(Readiness::READ), false)
+     }
+ 
++    /// Notes whether bytes wait for an answer, and tells whether any did before.
++    fn set_unanswered(&self, now: bool) -> bool {
++        self.unanswered.as_ref().is_some_and(|unanswered| {
++            let before = unanswered.load(Ordering::Relaxed);
++            if before != now {
++                unanswered.store(now, Ordering::Relaxed);
++            }
++            before
++        })
++    }
++
++    /// Notes a write the kernel took `n` bytes of: any carry the acknowledgement of what was read before.
++    fn note_written(&self, n: usize) {
++        self.stream.note_ready(Readiness::WRITE);
++        if n > 0 {
++            self.set_unanswered(false);
++        }
++    }
++
+     /// Awaits write readiness once (or a spurious wake).
+     pub fn writable(&self) -> crate::readiness::Ready {
+         ready(self.stream.target(Readiness::WRITE), true)
+@@ -576,6 +621,7 @@ impl TcpStream {
+         if n > 0 {
+             let socket = self.stream.tag();
+             let _ = crate::registry::with_current(|shard| shard.note_served(socket));
++            self.set_unanswered(true);
+         }
+         if n > 0 && n < room {
+             self.stream.note_eagain(Readiness::READ);
+@@ -588,7 +634,7 @@ impl TcpStream {
+     pub fn try_write(&self, buf: &[u8]) -> Result<Option<usize>, RtError> {
+         Ok(match tcpsys::write(&self.stream, buf)? {
+             Io::Ready(n) => {
+-                self.stream.note_ready(Readiness::WRITE);
++                self.note_written(n);
+                 Some(n)
+             }
+             Io::WouldBlock => {
+@@ -604,7 +650,7 @@ impl TcpStream {
+         loop {
+             match tcpsys::write(&self.stream, buf)? {
+                 Io::Ready(n) => {
+-                    self.stream.note_ready(Readiness::WRITE);
++                    self.note_written(n);
+                     return Ok(n);
+                 }
+                 Io::WouldBlock => {
+@@ -622,7 +668,7 @@ impl TcpStream {
+     pub fn try_write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<Option<usize>, RtError> {
+         Ok(match tcpsys::write_vectored(&self.stream, bufs)? {
+             Io::Ready(n) => {
+-                self.stream.note_ready(Readiness::WRITE);
++                self.note_written(n);
+                 Some(n)
+             }
+             Io::WouldBlock => {
+@@ -638,7 +684,7 @@ impl TcpStream {
+         loop {
+             match tcpsys::write_vectored(&self.stream, bufs)? {
+                 Io::Ready(n) => {
+-                    self.stream.note_ready(Readiness::WRITE);
++                    self.note_written(n);
+                     return Ok(n);
+                 }
+                 Io::WouldBlock => {
+diff --git a/crates/hyper-rt/src/tcpsys.rs b/crates/hyper-rt/src/tcpsys.rs
+index 7e5b9e9ada947d9b3eb98ee71f8cc33f00f5c640..63d104318eea8cfee1e46b9536bdf850b916836f 100644
+--- a/crates/hyper-rt/src/tcpsys.rs
++++ b/crates/hyper-rt/src/tcpsys.rs
+@@ -307,6 +307,15 @@ mod imp {
+         Ok(())
+     }
+ 
++    /// Acknowledges now what was read, which Linux may be putting off to send with an answer (`TCP_QUICKACK`,
++    /// tcp(7): for this once, not for good). Where it is refused, and on macOS, which has no such call, the
++    /// acknowledgement goes when the kernel sends it.
++    pub(crate) fn acknowledge(stream: &Stream) {
++        #[cfg(target_os = "linux")]
++        let _ = rustix::net::sockopt::set_tcp_quickack(&stream.fd, true);
++        let _ = stream;
++    }
++
+     /// Whether `TCP_NODELAY` is set, read back.
+     pub(crate) fn nodelay(stream: &Stream) -> Result<bool, RtError> {
+         rustix::net::sockopt::tcp_nodelay(&stream.fd)
+@@ -843,6 +852,9 @@ mod imp {
+         )
+     }
+ 
++    /// Windows has no call that acknowledges what was read: it goes when the system sends it.
++    pub(crate) fn acknowledge(_stream: &Stream) {}
++
+     /// Windows raises no `SIGPIPE`.
+     pub(crate) fn set_no_sigpipe(_stream: &Stream) -> Result<(), RtError> {
+         Ok(())
+@@ -924,9 +936,10 @@ mod imp {
+ #[cfg(unix)]
+ pub(crate) use imp::{set_reuseaddr, set_reuseport};
+ pub(crate) use imp::{
+-    OwnedStream, Stream, accept, adopt, bind, connect, into_owned, listen, local_addr, nodelay,
+-    notsent_lowat, peer_addr, read, read_vectored, set_no_sigpipe, set_notsent_lowat, set_options,
+-    set_user_timeout, shutdown, stream_socket, take_error, user_timeout_ms, write, write_vectored,
++    OwnedStream, Stream, accept, acknowledge, adopt, bind, connect, into_owned, listen, local_addr,
++    nodelay, notsent_lowat, peer_addr, read, read_vectored, set_no_sigpipe, set_notsent_lowat,
++    set_options, set_user_timeout, shutdown, stream_socket, take_error, user_timeout_ms, write,
++    write_vectored,
+ };
+ 
+ /// A stream socket of `addr`'s family, bound to it.
+diff --git a/crates/hyper-rt/tests/split_request.rs b/crates/hyper-rt/tests/split_request.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..10519c5c849557020ee5d6b0a63bfc8b523d7bb4
+--- /dev/null
++++ b/crates/hyper-rt/tests/split_request.rs
+@@ -0,0 +1,103 @@
++//! A request whose rest the peer sends only once its first part is acknowledged (RFC 896, Nagle's rule, kept
++//! by every client that does not turn it off) is not held up by Linux's delayed acknowledgement: a stream
++//! that waits for the rest acknowledges the part first (`TcpStream::readable`).
++#![cfg(target_os = "linux")]
++// Test harness code: a panic here is a failed test (CLAUDE.md §1).
++#![allow(
++    unsafe_code,
++    clippy::unwrap_used,
++    clippy::expect_used,
++    clippy::panic,
++    clippy::indexing_slicing,
++    clippy::disallowed_macros,
++    clippy::disallowed_methods
++)]
++
++use std::io::{Read, Write};
++use std::os::fd::BorrowedFd;
++
++use hyper_rt::combine::{Either, race2};
++use hyper_rt::futures::sleep;
++use hyper_rt::runtime::{LocalRuntime, RuntimeConfig};
++use hyper_rt::tcp::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
++
++/// Shape: how long a wait goes on before it is a lost wake, nanoseconds.
++const HANG_NS: u64 = 10_000_000_000;
++
++fn config() -> RuntimeConfig {
++    RuntimeConfig {
++        shards: 1,
++        tasks_per_shard: 64,
++        timers_per_shard: 64,
++        interests_per_shard: 64,
++        ring_entries: 64,
++        step_budget_ns: 1_000_000_000,
++        timer_tick_ns: 100_000,
++        batch: 64,
++        pin: false,
++        cores: Vec::new(),
++        page_bytes: 4096,
++        spin_ns: 0,
++        wake_tracking: None,
++        latency_objective_ns: None,
++    }
++}
++
++/// Whether the kernel acknowledges what `ours` receives at once (`TCP_QUICKACK`), or waits for an answer to
++/// send the acknowledgement with.
++fn acknowledges_at_once(ours: &TcpStream) -> bool {
++    // SAFETY: `ours` holds its descriptor open past this call.
++    let fd = unsafe { BorrowedFd::borrow_raw(ours.readiness_handle()) };
++    rustix::net::sockopt::tcp_quickack(fd).unwrap()
++}
++
++async fn read_one(ours: &TcpStream) {
++    match race2(ours.read(&mut [0u8; 64]), sleep(HANG_NS)).await {
++        Either::First(read) => assert_eq!(read.unwrap(), 1),
++        Either::Second(_) => panic!("the peer's byte never came"),
++    }
++}
++
++/// T-T1-RT-ACK-1. Do: exchange requests and answers until the kernel puts its acknowledgements off to send
++/// with the answers, then take the first part of a request and wait for the rest, which its client, with
++/// Nagle's rule on, sends only once the part is acknowledged. Expect: an answered request leaves the kernel's
++/// way alone; the wait for the rest has the part acknowledged at once; and the rest comes.
++#[test]
++fn the_first_part_of_a_request_is_acknowledged_as_the_stream_waits_for_the_rest() {
++    LocalRuntime::new(&config())
++        .unwrap()
++        .block_on(async {
++            let listener =
++                TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 1).unwrap();
++            let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
++            assert!(!client.nodelay().unwrap(), "the client keeps Nagle's rule");
++            let ours = listener.accept().await.unwrap();
++            let mut exchanges = 0u32;
++            while exchanges == 0 || acknowledges_at_once(&ours) {
++                client.write_all(&[1]).unwrap();
++                read_one(&ours).await;
++                ours.write_all(&[2]).await.unwrap();
++                client.read_exact(&mut [0u8; 1]).unwrap();
++                exchanges += 1;
++                assert!(exchanges < 10_000, "the kernel never put one off");
++            }
++            client.write_all(&[3]).unwrap();
++            read_one(&ours).await;
++            assert!(
++                !acknowledges_at_once(&ours),
++                "reading alone asks nothing of the kernel: an answer may follow"
++            );
++            // Held by the client's kernel until the part is acknowledged.
++            client.write_all(&[4]).unwrap();
++            let rest = ours.readable();
++            assert!(
++                acknowledges_at_once(&ours),
++                "nothing was sent that could carry the acknowledgement"
++            );
++            drop(rest);
++            read_one(&ours).await;
++            ours.write_all(&[5]).await.unwrap();
++            client.read_exact(&mut [0u8; 1]).unwrap();
++        })
++        .unwrap();
++}

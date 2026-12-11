@@ -1,0 +1,640 @@
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use amphora_engine::morsel::ParallelMode;
+use amphora_engine::{
+    ConnectOpts, Connection, Database, DatabaseOpts, LimboError, MemoryIO, Numeric, OpenOptions,
+    PostgresDialect, SqliteDialect, Value, IO,
+};
+
+fn open_versioned_sqlite(label: &str) -> (Arc<Database>, Arc<Connection>) {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let path = format!(":memory:{label}");
+    let db = Database::open(
+        io,
+        &path,
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(DatabaseOpts::new().with_without_rowid(true)),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    (db, conn)
+}
+
+fn open_versioned_pg(label: &str) -> (Arc<Database>, Arc<Connection>) {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let path = format!(":memory:{label}");
+    let db = Database::open_file(io, &path, Arc::new(PostgresDialect::new())).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    (db, conn)
+}
+
+fn query_rows(conn: &Arc<Connection>, sql: &str, params: &[Value]) -> Vec<Vec<Value>> {
+    let mut stmt = conn.prepare(sql).unwrap();
+    for (i, p) in params.iter().enumerate() {
+        stmt.bind_at(std::num::NonZero::new(i + 1).unwrap(), p.clone())
+            .unwrap();
+    }
+    let mut out = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        out.push(row.get_values().cloned().collect());
+        Ok(())
+    })
+    .unwrap();
+    out
+}
+
+fn query_i64(conn: &Arc<Connection>, sql: &str) -> i64 {
+    let rows = query_rows(conn, sql, &[]);
+    assert_eq!(rows.len(), 1, "{sql}: expected 1 row, got {rows:?}");
+    match &rows[0][0] {
+        Value::Numeric(Numeric::Integer(v)) => *v,
+        other => panic!("{sql}: expected integer, got {other:?}"),
+    }
+}
+
+/// Exact MVCC snapshot isolation, uncommitted insert/delete, rollback, secondary covering index,
+/// overflow rows, WITHOUT ROWID, and PostgreSQL dialect parity for parallel leaf `SELECT COUNT(*)`.
+#[test]
+fn table_count_mvcc_snapshots_indexes_without_rowid_and_pg() {
+    let (db, w) = open_versioned_sqlite("w11-count-mvcc");
+    let r1 = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let r2 = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+
+    // Empty table -> 0.
+    w.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, pad TEXT)")
+        .unwrap();
+    assert_eq!(query_i64(&w, "SELECT COUNT(*) FROM items"), 0);
+
+    // Multi-leaf table (10,000 rows) without index, then with covering secondary index.
+    w.execute("INSERT INTO items SELECT value, value % 50, printf('row-%06d', value) FROM generate_series(1, 10000)").unwrap();
+    assert_eq!(query_i64(&w, "SELECT COUNT(*) FROM items"), 10_000);
+    w.execute("CREATE INDEX items_owner ON items(owner)")
+        .unwrap();
+    w.execute("ANALYZE").unwrap();
+    assert_eq!(query_i64(&w, "SELECT COUNT(*) FROM items"), 10_000);
+
+    // Pin an older read snapshot before concurrent mutations.
+    r1.execute("BEGIN").unwrap();
+    assert_eq!(query_i64(&r1, "SELECT COUNT(*) FROM items"), 10_000);
+
+    // Uncommitted inserts + deletes visible ONLY to writer, invisible to r1 and r2.
+    w.execute("BEGIN").unwrap();
+    w.execute(
+        "INSERT INTO items SELECT value, value % 50, 'new' FROM generate_series(10001, 10250)",
+    )
+    .unwrap();
+    w.execute("DELETE FROM items WHERE id BETWEEN 100 AND 199")
+        .unwrap();
+    assert_eq!(query_i64(&w, "SELECT COUNT(*) FROM items"), 10_150);
+    assert_eq!(query_i64(&r1, "SELECT COUNT(*) FROM items"), 10_000);
+    assert_eq!(query_i64(&r2, "SELECT COUNT(*) FROM items"), 10_000);
+
+    // Rollback restores exact count everywhere.
+    w.execute("ROLLBACK").unwrap();
+    assert_eq!(query_i64(&w, "SELECT COUNT(*) FROM items"), 10_000);
+    assert_eq!(query_i64(&r2, "SELECT COUNT(*) FROM items"), 10_000);
+
+    // Commit mutations + overflow rows (> 4 KiB payload); r1 stays pinned at 10,000 while new
+    // snapshot r2 observes exact 10,105.
+    w.execute("BEGIN").unwrap();
+    w.execute("INSERT INTO items SELECT value, value % 50, zeroblob(5000) FROM generate_series(10001, 10005)").unwrap();
+    w.execute("INSERT INTO items SELECT value, value % 50, 'c' FROM generate_series(10006, 10205)")
+        .unwrap();
+    w.execute("DELETE FROM items WHERE id BETWEEN 500 AND 599")
+        .unwrap();
+    w.execute("COMMIT").unwrap();
+    assert_eq!(query_i64(&r1, "SELECT COUNT(*) FROM items"), 10_000);
+    assert_eq!(query_i64(&r2, "SELECT COUNT(*) FROM items"), 10_105);
+    r1.execute("COMMIT").unwrap();
+    assert_eq!(query_i64(&r1, "SELECT COUNT(*) FROM items"), 10_105);
+
+    // WITHOUT ROWID table.
+    w.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID")
+        .unwrap();
+    assert_eq!(query_i64(&w, "SELECT COUNT(*) FROM kv"), 0);
+    w.execute(
+        "INSERT INTO kv SELECT printf('key-%06d', value), value FROM generate_series(1, 2500)",
+    )
+    .unwrap();
+    assert_eq!(query_i64(&w, "SELECT COUNT(*) FROM kv"), 2_500);
+    w.execute("DELETE FROM kv WHERE v <= 300").unwrap();
+    assert_eq!(query_i64(&w, "SELECT COUNT(*) FROM kv"), 2_200);
+
+    // PostgreSQL dialect parity.
+    let (_pg_db, pg) = open_versioned_pg("w11-count-pg");
+    pg.execute("CREATE TABLE items (id BIGINT PRIMARY KEY, owner BIGINT NOT NULL)")
+        .unwrap();
+    pg.execute("CREATE INDEX items_owner ON items(owner)")
+        .unwrap();
+    pg.execute("INSERT INTO items SELECT value, value % 25 FROM generate_series(1, 5000)")
+        .unwrap();
+    assert_eq!(query_i64(&pg, "SELECT COUNT(*) FROM items"), 5_000);
+}
+
+/// Raw zero-copy parallel LIKE (`TableRawRows`) matches serial VDBE across wildcards, bound
+/// parameters, ESCAPE, NOT LIKE, NULL, Unicode UTF-8, BLOB, ADD COLUMN defaults, overflow text,
+/// and LIMIT/OFFSET + MVCC isolation.
+#[test]
+fn like_substring_raw_parallel_parity_and_edge_cases() {
+    let (db, conn) = open_versioned_sqlite("w11-like-raw");
+    let reader = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+
+    conn.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, body TEXT)")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    let long_pad = "alpha beta gamma delta ".repeat(18);
+    let overflow_pad = "omega ".repeat(900);
+    for id in 1..=2500i64 {
+        let body = if id == 17 {
+            "NULL".to_string()
+        } else if id == 42 {
+            "x'7a6570687972'".to_string() // BLOB containing ASCII "zephyr": LIKE must return 0.
+        } else if id % 100 == 0 {
+            format!("'{long_pad}ZePhYr-{id} café 日本語'")
+        } else if id == 777 {
+            format!("'{overflow_pad}zephyr_overflow'")
+        } else if id == 888 {
+            "'100%_literal'".to_string()
+        } else {
+            format!("'{long_pad}row-{id}'")
+        };
+        conn.execute(format!(
+            "INSERT INTO docs VALUES ({id}, {}, {body})",
+            id % 10
+        ))
+        .unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+    // Test ALTER TABLE ADD COLUMN default (`PastEnd` raw column handling).
+    conn.execute("ALTER TABLE docs ADD COLUMN tag TEXT DEFAULT 'zephyr_tag'")
+        .unwrap();
+
+    let cases: Vec<(&str, Vec<Value>)> = vec![
+        (
+            "SELECT id FROM docs WHERE body LIKE ? LIMIT 20",
+            vec![Value::build_text("%zephyr%")],
+        ),
+        (
+            "SELECT id FROM docs WHERE body LIKE ? LIMIT 10 OFFSET 5",
+            vec![Value::build_text("%ZEPHYR%")],
+        ),
+        (
+            "SELECT id FROM docs WHERE body LIKE ? LIMIT 5",
+            vec![Value::build_text("%café%")],
+        ),
+        (
+            "SELECT id FROM docs WHERE body LIKE ? LIMIT 5",
+            vec![Value::build_text("%日本語%")],
+        ),
+        (
+            "SELECT id FROM docs WHERE body LIKE ? ESCAPE ? LIMIT 10",
+            vec![
+                Value::build_text("100\\%\\_literal"),
+                Value::build_text("\\"),
+            ],
+        ),
+        (
+            "SELECT id FROM docs WHERE body LIKE ? LIMIT 5",
+            vec![Value::Null],
+        ),
+        (
+            "SELECT id FROM docs WHERE body NOT LIKE ? LIMIT 15",
+            vec![Value::build_text("%alpha%")],
+        ),
+        (
+            "SELECT id FROM docs WHERE grp = ? AND body LIKE ? LIMIT 10",
+            vec![Value::from_i64(0), Value::build_text("%zephyr%")],
+        ),
+        (
+            "SELECT id FROM docs WHERE tag LIKE ? LIMIT 5",
+            vec![Value::build_text("%zephyr%")],
+        ),
+    ];
+
+    for (sql, params) in &cases {
+        conn.set_parallel_mode(ParallelMode::Off);
+        let serial = query_rows(&conn, sql, params);
+        conn.set_parallel_mode(ParallelMode::On);
+        let parallel = query_rows(&conn, sql, params);
+        assert_eq!(parallel.len(), serial.len(), "{sql} params={params:?}: len");
+        // Verify every parallel returned row is a valid matching row (and for full-table
+        // unsorted LIMIT, check exact multiset containment against unbounded serial query).
+        let unbounded_sql = sql.split(" LIMIT ").next().unwrap();
+        conn.set_parallel_mode(ParallelMode::Off);
+        let all_valid = query_rows(&conn, unbounded_sql, params);
+        for row in &parallel {
+            assert!(
+                all_valid.contains(row),
+                "{sql}: parallel returned non-matching row {row:?}"
+            );
+        }
+        // BLOB row 42 must NEVER match positive LIKE '%zephyr%'.
+        if sql.contains("WHERE body LIKE") {
+            assert!(
+                !parallel.contains(&vec![Value::from_i64(42)]),
+                "{sql}: BLOB row 42 must not match LIKE"
+            );
+            assert!(
+                !parallel.contains(&vec![Value::from_i64(17)]),
+                "{sql}: NULL row 17 must not match LIKE"
+            );
+        }
+    }
+
+    // Invalid multi-character ESCAPE must raise LimboError::Constraint identically to serial.
+    conn.set_parallel_mode(ParallelMode::On);
+    let mut bad = conn
+        .prepare("SELECT id FROM docs WHERE body LIKE ? ESCAPE ? LIMIT 5")
+        .unwrap();
+    bad.bind_at(std::num::NonZero::new(1).unwrap(), Value::build_text("%a%"))
+        .unwrap();
+    bad.bind_at(std::num::NonZero::new(2).unwrap(), Value::build_text("ab"))
+        .unwrap();
+    let err = bad.run_with_row_callback(|_| Ok(())).unwrap_err();
+    assert!(
+        matches!(err, LimboError::Constraint(_)),
+        "expected Constraint error for multi-char ESCAPE, got {err:?}"
+    );
+
+    // MVCC snapshot isolation: uncommitted matching insert not visible to concurrent reader.
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO docs(id, grp, body) VALUES (9999, 1, 'unique_uncommitted_token')")
+        .unwrap();
+    reader.set_parallel_mode(ParallelMode::On);
+    let seen_by_reader = query_rows(
+        &reader,
+        "SELECT id FROM docs WHERE body LIKE ? LIMIT 5",
+        &[Value::build_text("%unique_uncommitted_token%")],
+    );
+    assert!(seen_by_reader.is_empty());
+    conn.execute("ROLLBACK").unwrap();
+}
+
+/// Zero-alloc integer `strftime(..., 'unixepoch')` date bucketing matches serial `exec_strftime`
+/// across boundary years (0000..9999), leap days, pre-1970 negative epochs, NULLs, dynamic types,
+/// and bound-parameter rowid ranges.
+#[test]
+fn date_bucket_and_distinct_range_exact_parity() {
+    let (_db, conn) = open_versioned_sqlite("w11-date-distinct");
+    conn.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, grp INTEGER, created INTEGER)")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    // Spread across multiple months/years, including pre-1970 negative timestamps, leap days, and NULLs.
+    let edge_secs: [Option<i64>; 10] = [
+        Some(-62_167_219_200), // 0000-01-01 00:00:00
+        Some(-2_208_988_800),  // 1900-01-01 00:00:00
+        Some(-1),              // 1969-12-31 23:59:59
+        Some(0),               // 1970-01-01 00:00:00
+        Some(951_782_400),     // 2000-02-29 00:00:00 (leap year)
+        Some(1_700_000_000),   // 2023-11-14
+        Some(1_709_164_800),   // 2024-02-29 (leap year)
+        Some(1_709_251_200),   // 2024-03-01
+        Some(253_402_300_799), // 9999-12-31 23:59:59
+        None,
+    ];
+    for id in 1..=3000i64 {
+        let grp = if id % 97 == 0 {
+            "NULL".to_string()
+        } else {
+            (id % 37).to_string()
+        };
+        let created = if id <= 10 {
+            match edge_secs[(id - 1) as usize] {
+                Some(s) => (s * 1_000_000).to_string(),
+                None => "NULL".to_string(),
+            }
+        } else {
+            (1_700_000_000_000_000i64 + id * 86_400_000_000i64).to_string()
+        };
+        conn.execute(format!(
+            "INSERT INTO events VALUES ({id}, {grp}, {created})"
+        ))
+        .unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+
+    let queries: Vec<(&str, Vec<Value>)> = vec![
+        (
+            "SELECT strftime('%Y-%m', created / 1000000, 'unixepoch') AS m, COUNT(*) FROM events WHERE id BETWEEN ? AND ? GROUP BY m ORDER BY m",
+            vec![Value::from_i64(1), Value::from_i64(3000)],
+        ),
+        (
+            "SELECT strftime('%Y', created / 1000000, 'unixepoch') AS y, COUNT(*) FROM events WHERE id BETWEEN ? AND ? GROUP BY y ORDER BY y DESC",
+            vec![Value::from_i64(1), Value::from_i64(500)],
+        ),
+        (
+            "SELECT strftime('%Y-%m-%d', created / 1000000, 'unixepoch') AS d, COUNT(*) FROM events WHERE id BETWEEN ? AND ? GROUP BY d ORDER BY d LIMIT 25",
+            vec![Value::from_i64(1), Value::from_i64(200)],
+        ),
+        (
+            "SELECT DISTINCT grp FROM events WHERE id BETWEEN ? AND ? ORDER BY grp",
+            vec![Value::from_i64(100), Value::from_i64(2500)],
+        ),
+        (
+            "SELECT DISTINCT grp FROM events WHERE id BETWEEN ? AND ? ORDER BY grp DESC NULLS LAST LIMIT 15 OFFSET 3",
+            vec![Value::from_i64(1), Value::from_i64(3000)],
+        ),
+        (
+            "SELECT DISTINCT grp FROM events WHERE id BETWEEN ? AND ? ORDER BY grp",
+            vec![Value::from_i64(2000), Value::from_i64(1000)], // empty range
+        ),
+    ];
+
+    for (sql, params) in &queries {
+        conn.set_parallel_mode(ParallelMode::Off);
+        let serial = query_rows(&conn, sql, params);
+        conn.set_parallel_mode(ParallelMode::On);
+        let parallel = query_rows(&conn, sql, params);
+        assert_eq!(parallel, serial, "{sql} params={params:?}");
+    }
+
+    // Dynamic-typed non-integer value in created column falls back cleanly to serial exec_strftime.
+    conn.execute("INSERT INTO events VALUES (3001, 5, '2024-06-15')")
+        .unwrap();
+    conn.set_parallel_mode(ParallelMode::Off);
+    let serial = query_rows(
+        &conn,
+        "SELECT strftime('%Y-%m', created / 1000000, 'unixepoch') AS m, COUNT(*) FROM events WHERE id BETWEEN ? AND ? GROUP BY m ORDER BY m",
+        &[Value::from_i64(2990), Value::from_i64(3001)],
+    );
+    conn.set_parallel_mode(ParallelMode::On);
+    let parallel = query_rows(
+        &conn,
+        "SELECT strftime('%Y-%m', created / 1000000, 'unixepoch') AS m, COUNT(*) FROM events WHERE id BETWEEN ? AND ? GROUP BY m ORDER BY m",
+        &[Value::from_i64(2990), Value::from_i64(3001)],
+    );
+    assert_eq!(parallel, serial);
+}
+
+/// Parallel direct hash-join + eager build-indexed aggregation (`join_group`) matches an
+/// independent Rust oracle and serial VDBE, including duplicate `o.name`, NULL prices, empty
+/// regions, and `ORDER BY COUNT(*) DESC LIMIT 10`.
+#[test]
+fn join_group_direct_parallel_exact_parity_and_duplicate_names() {
+    let (_db, conn) = open_versioned_sqlite("w11-join-group");
+    conn.execute(
+        "CREATE TABLE owners (id INTEGER PRIMARY KEY, name TEXT NOT NULL, region INTEGER NOT NULL)",
+    )
+    .unwrap();
+    conn.execute(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, price REAL, body TEXT NOT NULL)",
+    )
+    .unwrap();
+
+    // Independent Rust oracle state.
+    let mut owners: HashMap<i64, (String, i64)> = HashMap::new();
+    let mut items_data: Vec<(i64, Option<f64>)> = Vec::new();
+
+    conn.execute("BEGIN").unwrap();
+    for oid in 1..=200i64 {
+        // Deliberately introduce duplicate owner names across distinct owner IDs (oid 1..=10 share "shared-owner").
+        let name = if oid <= 10 {
+            "shared-owner".to_string()
+        } else {
+            format!("owner-{oid:03}")
+        };
+        let region = (oid % 5) + 1;
+        owners.insert(oid, (name.clone(), region));
+        conn.execute(format!(
+            "INSERT INTO owners VALUES ({oid}, '{name}', {region})"
+        ))
+        .unwrap();
+    }
+    let pad = "payload ".repeat(40);
+    for id in 1..=5000i64 {
+        let owner = ((id * 37) % 200) + 1;
+        let price = if id % 50 == 0 {
+            None
+        } else if id % 7 == 0 {
+            // Integer stored in REAL column -> must widen to REAL identically.
+            Some(((id % 100) * 10) as f64)
+        } else {
+            Some(((id * 17) % 10_000) as f64 / 100.0)
+        };
+        items_data.push((owner, price));
+        let price_sql = match price {
+            None => "NULL".to_string(),
+            Some(p) if id % 7 == 0 => format!("{}", p as i64),
+            Some(p) => format!("{p}"),
+        };
+        conn.execute(format!(
+            "INSERT INTO items VALUES ({id}, {owner}, {price_sql}, '{pad}')"
+        ))
+        .unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+    conn.execute("CREATE INDEX owners_region ON owners(region)")
+        .unwrap();
+    conn.execute("CREATE INDEX items_owner ON items(owner)")
+        .unwrap();
+    conn.execute("ANALYZE").unwrap();
+
+    let sql = "SELECT o.name, COUNT(*), SUM(i.price) FROM owners o JOIN items i ON i.owner = o.id WHERE o.region = ? GROUP BY o.name ORDER BY COUNT(*) DESC, o.name ASC LIMIT 10";
+    for region in [1i64, 2, 5, 999] {
+        // Compute independent Rust oracle.
+        let mut by_name: BTreeMap<String, (i64, Option<f64>)> = BTreeMap::new();
+        for &(owner, price) in &items_data {
+            if let Some((name, r)) = owners.get(&owner) {
+                if *r == region {
+                    let entry = by_name.entry(name.clone()).or_insert((0, None));
+                    entry.0 += 1;
+                    if let Some(p) = price {
+                        entry.1 = Some(entry.1.unwrap_or(0.0) + p);
+                    }
+                }
+            }
+        }
+        let mut expected: Vec<(String, i64, Option<f64>)> =
+            by_name.into_iter().map(|(n, (c, s))| (n, c, s)).collect();
+        expected.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        expected.truncate(10);
+
+        conn.set_parallel_mode(ParallelMode::On);
+        let parallel = query_rows(&conn, sql, &[Value::from_i64(region)]);
+        assert_eq!(parallel.len(), expected.len(), "region={region}");
+        for (got, (exp_name, exp_cnt, exp_sum)) in parallel.iter().zip(&expected) {
+            assert_eq!(got[0], Value::build_text(exp_name.clone()));
+            assert_eq!(got[1], Value::from_i64(*exp_cnt));
+            match (&got[2], exp_sum) {
+                (Value::Numeric(Numeric::Float(f)), Some(es)) => {
+                    let diff = (f64::from(*f) - *es).abs();
+                    assert!(diff < 1e-6, "region={region} {exp_name}: got {f} vs {es}");
+                }
+                (Value::Null, None) => {}
+                (other, exp) => panic!("region={region} {exp_name}: got {other:?} vs {exp:?}"),
+            }
+        }
+
+        // Also test ORDER BY COUNT(*) DESC LIMIT 10 (without tie-break column, matching suite.rs).
+        let sql_suite = "SELECT o.name, COUNT(*), SUM(i.price) FROM owners o JOIN items i ON i.owner = o.id WHERE o.region = ? GROUP BY o.name ORDER BY COUNT(*) DESC LIMIT 10";
+        conn.set_parallel_mode(ParallelMode::On);
+        let got_suite = query_rows(&conn, sql_suite, &[Value::from_i64(region)]);
+        assert_eq!(got_suite.len(), expected.len(), "suite region={region}");
+        // Verify counts are strictly non-increasing and match the top-10 count multiset.
+        let got_counts: Vec<i64> = got_suite
+            .iter()
+            .map(|r| match r[1] {
+                Value::Numeric(Numeric::Integer(c)) => c,
+                _ => panic!("expected integer count"),
+            })
+            .collect();
+        let exp_counts: Vec<i64> = expected.iter().map(|e| e.1).collect();
+        assert_eq!(got_counts, exp_counts, "suite counts region={region}");
+    }
+}
+
+/// Stress-tests clean-leaf `n_cells` `SELECT COUNT(*)` under concurrent inserts/deletes/rollbacks
+/// and pinned snapshots, plus concurrent multi-connection persistent morsel worker pool execution.
+#[test]
+fn persistent_morsel_pool_and_clean_leaf_count_concurrent_mvcc() {
+    let (db, w) = open_versioned_sqlite("w11-concurrent-pool-count");
+    w.execute(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, price REAL NOT NULL, created INTEGER NOT NULL, body TEXT NOT NULL)",
+    )
+    .unwrap();
+    w.execute(
+        "INSERT INTO items SELECT value, value % 50, (value % 100) * 1.25, 1700000000000000 + value * 86400000000, CASE WHEN value % 120 = 0 THEN 'hello zephyr world' ELSE 'plain payload text' END FROM generate_series(1, 8000)",
+    )
+    .unwrap();
+    w.execute("CREATE INDEX items_grp ON items(grp)").unwrap();
+    w.execute("ANALYZE").unwrap();
+
+    // Pin a reader at exactly 8,000 rows BEFORE any concurrent mutations start.
+    let pinned = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    pinned.execute("BEGIN").unwrap();
+    assert_eq!(query_i64(&pinned, "SELECT COUNT(*) FROM items"), 8_000);
+
+    // Compute exact serial oracles on the 8,000-row baseline before concurrent reads.
+    let oracle_conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    oracle_conn.set_parallel_mode(ParallelMode::Off);
+    let q_group = "SELECT grp, COUNT(*), SUM(price) FROM items WHERE id BETWEEN ? AND ? GROUP BY grp ORDER BY grp";
+    let q_distinct = "SELECT DISTINCT grp FROM items WHERE id BETWEEN ? AND ? ORDER BY grp";
+    let q_date = "SELECT strftime('%Y-%m', created / 1000000, 'unixepoch') AS m, COUNT(*) FROM items WHERE id BETWEEN ? AND ? GROUP BY m ORDER BY m";
+    let q_like = "SELECT id FROM items WHERE body LIKE ? LIMIT 10";
+    let exp_group = query_rows(
+        &oracle_conn,
+        q_group,
+        &[Value::from_i64(1001), Value::from_i64(6000)],
+    );
+    let exp_distinct = query_rows(
+        &oracle_conn,
+        q_distinct,
+        &[Value::from_i64(1001), Value::from_i64(6000)],
+    );
+    let exp_date = query_rows(
+        &oracle_conn,
+        q_date,
+        &[Value::from_i64(1001), Value::from_i64(6000)],
+    );
+    let exp_like = query_rows(&oracle_conn, q_like, &[Value::build_text("%zephyr%")]);
+
+    // Run 4 concurrent connections hitting the persistent morsel worker pool simultaneously
+    // (exercising both pool acquisition and pool-busy fallback cleanly).
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            let db_c = Arc::clone(&db);
+            let eg = &exp_group;
+            let ed = &exp_distinct;
+            let edt = &exp_date;
+            let el = &exp_like;
+            s.spawn(move || {
+                let c = db_c
+                    .connect(ConnectOpts::new().with_versioned_storage())
+                    .unwrap();
+                c.set_parallel_mode(ParallelMode::On);
+                for _ in 0..4 {
+                    assert_eq!(query_i64(&c, "SELECT COUNT(*) FROM items"), 8_000);
+                    assert_eq!(
+                        query_rows(&c, q_group, &[Value::from_i64(1001), Value::from_i64(6000)]),
+                        *eg
+                    );
+                    assert_eq!(
+                        query_rows(
+                            &c,
+                            q_distinct,
+                            &[Value::from_i64(1001), Value::from_i64(6000)]
+                        ),
+                        *ed
+                    );
+                    assert_eq!(
+                        query_rows(&c, q_date, &[Value::from_i64(1001), Value::from_i64(6000)]),
+                        *edt
+                    );
+                    let got_like = query_rows(&c, q_like, &[Value::build_text("%zephyr%")]);
+                    assert_eq!(got_like.len(), el.len());
+                }
+            });
+        }
+    });
+
+    // Now hammer `COUNT(*)` from a concurrent reader while the writer alternates committed inserts,
+    // rolled-back inserts, and committed deletes: reader must NEVER observe a rolled-back count or
+    // lose snapshot monotonicity, and `pinned` must stay at exactly 8,000 throughout.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_r = Arc::clone(&stop);
+    let db_r = Arc::clone(&db);
+    let reader_handle = std::thread::spawn(move || {
+        let r = db_r
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let mut prev = 8_000i64;
+        while !stop_r.load(std::sync::atomic::Ordering::Relaxed) {
+            let n = query_i64(&r, "SELECT COUNT(*) FROM items");
+            assert!(
+                (8_000..=8_200).contains(&n) && n >= prev,
+                "invalid concurrent COUNT(*) observed: {n} (prev={prev})"
+            );
+            prev = n;
+        }
+    });
+
+    for batch in 0..20i64 {
+        let base = 10_000 + batch * 100;
+        // Rolled-back insert batch (50 rows) — must NEVER become visible to reader.
+        w.execute("BEGIN").unwrap();
+        w.execute(format!(
+            "INSERT INTO items SELECT value, value % 50, 1.0, 1700000000000000, 'rb' FROM generate_series({}, {})",
+            base + 50,
+            base + 99
+        ))
+        .unwrap();
+        assert_eq!(
+            query_i64(&w, "SELECT COUNT(*) FROM items"),
+            8_000 + batch * 10 + 50
+        );
+        w.execute("ROLLBACK").unwrap();
+
+        // Committed insert batch (10 rows) — monotonic growth 8000 -> 8200.
+        w.execute("BEGIN").unwrap();
+        w.execute(format!(
+            "INSERT INTO items SELECT value, value % 50, 1.0, 1700000000000000, 'ok' FROM generate_series({}, {})",
+            base,
+            base + 9
+        ))
+        .unwrap();
+        w.execute("COMMIT").unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    reader_handle.join().unwrap();
+
+    // Pinned snapshot still sees exact 8,000; fresh snapshot sees exact 8,200.
+    assert_eq!(query_i64(&pinned, "SELECT COUNT(*) FROM items"), 8_000);
+    pinned.execute("COMMIT").unwrap();
+    assert_eq!(query_i64(&pinned, "SELECT COUNT(*) FROM items"), 8_200);
+    assert_eq!(query_i64(&w, "SELECT COUNT(*) FROM items"), 8_200);
+}

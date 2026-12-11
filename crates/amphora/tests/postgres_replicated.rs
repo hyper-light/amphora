@@ -1816,6 +1816,43 @@ fn replicated_pg_parse_error_oid_durability_and_unknown_outcome_08007() {
     cluster.shutdown_all();
 }
 
+/// AC-T1.1.1. Do: from a follower's session at `synchronous_commit = off`, commit once with the
+/// cluster whole and read the row on the leader, then commit with the follower cut off from it.
+/// Expect: the setting shown; the first commit there once acknowledged; the second never
+/// acknowledged but refused `08007`, as at `on`: no value skips the quorum that decides a commit.
+#[test]
+fn replicated_pg_a_commit_at_synchronous_commit_off_waits_for_its_quorum() {
+    let (cluster, relays) = start_relayed_cluster();
+    let (leader, _) = cluster.wait_pg_leader(Duration::from_secs(15));
+    let follower = cluster.followers_of(leader)[0];
+    let mut l = PgClient::log_in_alice(cluster.pg_addr(leader));
+    l.simple("CREATE TABLE acct (k integer NOT NULL, v integer NOT NULL); ALTER TABLE acct ADD PRIMARY KEY (k)")
+        .assert_ok("ddl");
+    l.simple("INSERT INTO acct VALUES (1, 100)")
+        .assert_ok("seed");
+
+    let mut f = PgClient::log_in_alice(cluster.pg_addr(follower));
+    f.simple("SET synchronous_commit = off").assert_ok("set");
+    assert_eq!(one_value(&mut f, "SHOW synchronous_commit"), "off");
+    f.simple("UPDATE acct SET v = v + 1 WHERE k = 1")
+        .assert_ok("commit with a quorum");
+    assert_eq!(one_value(&mut l, "SELECT v FROM acct WHERE k = 1"), "101");
+
+    f.simple("BEGIN").assert_ok("begin");
+    f.simple("UPDATE acct SET v = v + 1 WHERE k = 1")
+        .assert_ok("update");
+    relays[follower].set_held(true);
+    let cut_off = f.simple("COMMIT");
+    relays[follower].set_held(false);
+    assert_eq!(
+        cut_off.first_sqlstate(),
+        Some("08007"),
+        "{:?}",
+        cut_off.errors
+    );
+    cluster.shutdown_all();
+}
+
 #[test]
 fn replicated_pg_snapshot_install_refreshes_schema_and_prunes_rowids() {
     let mut cluster = PgCluster::start();

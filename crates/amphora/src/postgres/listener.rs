@@ -1058,7 +1058,7 @@ pub(crate) fn open_pg_executor(
     if has_non_default_startup_gucs(startup.client_encoding, &startup.options) {
         executor = executor.with_non_default_gucs();
     }
-    Ok(executor)
+    executor.with_startup_settings(&startup.options)
 }
 
 /// A live session's place among `max_connections`, given back when the session ends.
