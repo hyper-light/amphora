@@ -4,9 +4,9 @@
 //! locally validated monotonic ring cursors.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering, fence};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Waker};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use super::layout::{
@@ -19,10 +19,12 @@ use super::os::{
     connect_ctrl_blocking, create_pair, server_handshake, server_handshake_async,
 };
 use crate::attribution::thread_cpu_now;
+use crate::error::RtError;
 use crate::local::PeerIdentity;
 use crate::machine::clock::shard_clock_ns;
 use crate::park_cost::{Looking, ParkCost, Spending};
 use crate::sync::cell::{CellRef, claim};
+use crate::waker::polling_task;
 
 /// A side's announcement that it is about to sleep on one ring's cursor, withdrawn when dropped, however
 /// the wait ends (a cancelled future included). The store and the `SeqCst` fence come before the side looks
@@ -123,81 +125,153 @@ fn verify_shm_header(mapping: &Mapping, expected_ring_bytes: usize) -> Result<()
 pub struct ShmListener {
     inner: OsListener,
     ring_bytes: usize,
-    turns: Mutex<Turns>,
+    turns: Turns,
 }
 
 /// Whose turn it is to accept. The shards that share a listener take its connections one at a time, each
 /// going to the shard with the fewest of its channels open, as [`crate::tcp::serve`]'s acceptor deals a
 /// socket's. With every shard waiting on the one socket the kernel woke them all and the same few won: 11
 /// of 18 shards held 32 channels, and the other seven slept (M5 Max, 2026-12-10).
-#[derive(Debug, Default)]
+///
+/// **No lock.** An accept takes a seat and then looks whether the turn is held; one that gives the turn up, or
+/// its seat, does so and then looks who is seated. Each fences between its write and its look, so whichever
+/// fence comes first the later one sees the other's write ([`crate::handoff`]): no accept sleeps beside a turn
+/// nobody holds. Whoever finds the turn another's wakes that one, which takes it by a compare-and-swap. A shard
+/// adds its seats itself, each where no other shard writes, so none waits for another's to go in: in one chain for
+/// all, a shard the scheduler stopped as it added its seat would hold up every shard behind it.
+#[derive(Debug)]
 struct Turns {
-    seats: Vec<Seat>,
-    waiting: Vec<Waiting>,
-    /// Whether an accept holds the turn, and watches the socket.
-    held: bool,
-    tickets: u64,
+    /// Each shard's first seat, by its id; each seat names the shard's next.
+    rows: Box<[OnceLock<Box<Seat>>]>,
+    /// One past the highest shard seated yet.
+    seated: AtomicUsize,
+    /// The ticket of the accept that holds the turn, and watches the socket; 0 while none does.
+    held: AtomicU64,
+    /// Tickets given out, from 1.
+    tickets: AtomicU64,
 }
 
-/// A shard's channels open of one listener.
+/// Where an accept waits for the turn: one shard's for good, and one accept's at a time. So a listener keeps as
+/// many as ever waited at once, one a shard where each shard runs one accept.
 #[derive(Debug)]
 struct Seat {
-    shard: u16,
+    /// The shard's channels open of this listener (`state`), one cell for all its seats.
     open: CellRef,
+    /// The ticket of the accept waiting here; 0 while none does.
+    ticket: AtomicU64,
+    /// The waiting accept's task.
+    waiter: AtomicU64,
+    next: OnceLock<Box<Seat>>,
 }
 
-/// An accept waiting for the turn.
-#[derive(Debug)]
-struct Waiting {
-    shard: u16,
-    ticket: u64,
-    waker: Waker,
-}
-
-impl Turns {
-    fn open(&self, shard: u16) -> u64 {
-        self.seats
-            .iter()
-            .find(|seat| seat.shard == shard)
-            .and_then(|seat| seat.open.cell())
+impl Seat {
+    fn channels(&self) -> u64 {
+        self.open
+            .cell()
             .map_or(0, |cell| cell.state.load(Ordering::Acquire))
     }
 
-    /// The accept whose turn is next: its shard holds the fewest channels, and it waited longest of those.
-    fn next(&self) -> Option<&Waiting> {
-        self.waiting
-            .iter()
-            .min_by_key(|waiting| (self.open(waiting.shard), waiting.ticket))
+    /// Frees the seat for the shard's next accept.
+    fn leave(&self) {
+        crate::handoff::clear_waiter(&self.waiter);
+        self.ticket.store(0, Ordering::Release);
     }
+}
 
-    /// Whether an accept waits on a shard with fewer channels open than `shard`.
-    fn another_holds_fewer(&self, shard: u16) -> bool {
-        self.next()
-            .is_some_and(|next| self.open(next.shard) < self.open(shard))
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.open.release();
     }
+}
 
-    /// Takes a place among `shard`'s open channels.
-    fn take_place(&mut self, shard: u16) -> Result<Place, ShmError> {
-        let open = match self.seats.iter().find(|seat| seat.shard == shard) {
-            Some(seat) => seat.open,
-            None => {
-                let open = claim(1)?;
-                self.seats.push(Seat { shard, open });
-                open
-            }
-        };
-        open.retain();
-        if let Some(cell) = open.cell() {
-            cell.state.fetch_add(1, Ordering::AcqRel);
+impl Default for Turns {
+    fn default() -> Self {
+        Self {
+            rows: (0..crate::registry::MAX_SHARDS)
+                .map(|_| OnceLock::new())
+                .collect(),
+            seated: AtomicUsize::new(0),
+            held: AtomicU64::new(0),
+            tickets: AtomicU64::new(0),
         }
-        Ok(Place(open))
+    }
+}
+
+impl Turns {
+    fn seats(&self) -> impl Iterator<Item = &Seat> {
+        self.rows
+            .iter()
+            .take(self.seated.load(Ordering::Acquire))
+            .filter_map(OnceLock::get)
+            .flat_map(|first| std::iter::successors(Some(first), |seat| seat.next.get()))
+            .map(Box::as_ref)
+    }
+
+    /// The accept whose turn is next: its shard holds the fewest channels, and it waited longest of those.
+    fn next(&self) -> Option<(&Seat, u64)> {
+        self.seats()
+            .map(|seat| (seat, seat.ticket.load(Ordering::Acquire)))
+            .filter(|(_, ticket)| *ticket != 0)
+            .min_by_key(|(seat, ticket)| (seat.channels(), *ticket))
+    }
+
+    /// Wakes the accept whose turn is next, where nobody holds the turn. The caller gave something up before.
+    fn hand_on(&self) {
+        fence(Ordering::SeqCst);
+        if self.held.load(Ordering::Acquire) == 0
+            && let Some((next, _)) = self.next()
+        {
+            crate::handoff::wake_waiter(&next.waiter);
+        }
+    }
+
+    /// Seats an accept of `shard`'s with `ticket`, on that shard's thread: where none waits, or in a seat added
+    /// behind the shard's others.
+    fn sit(&self, shard: u16, ticket: u64) -> Result<&Seat, ShmError> {
+        let shard = usize::from(shard);
+        let Some(mut end) = self.rows.get(shard) else {
+            return Err(RtError::NotOnShardThread.into());
+        };
+        let mut open = None;
+        loop {
+            while let Some(seat) = end.get() {
+                let free = &seat.ticket;
+                if free
+                    .compare_exchange(0, ticket, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return Ok(seat);
+                }
+                open = Some(seat.open);
+                end = &seat.next;
+            }
+            let open = match open {
+                Some(open) => {
+                    open.retain();
+                    open
+                }
+                None => claim(1)?,
+            };
+            let _ = end.set(Box::new(Seat {
+                open,
+                ticket: AtomicU64::new(0),
+                waiter: AtomicU64::new(crate::handoff::NO_WAITER),
+                next: OnceLock::new(),
+            }));
+            self.seated
+                .fetch_max(shard.saturating_add(1), Ordering::AcqRel);
+        }
     }
 }
 
 impl Drop for Turns {
     fn drop(&mut self) {
-        for seat in &self.seats {
-            seat.open.release();
+        // A seat at a time: a row's first would drop the next inside its own drop, and so on down the row.
+        for row in &mut self.rows {
+            let mut next = row.take();
+            while let Some(mut seat) = next {
+                next = seat.next.take();
+            }
         }
     }
 }
@@ -205,6 +279,16 @@ impl Drop for Turns {
 /// A channel's place among its shard's open ones, given back when it drops.
 #[derive(Debug)]
 struct Place(CellRef);
+
+impl Place {
+    fn taken(open: CellRef) -> Self {
+        open.retain();
+        if let Some(cell) = open.cell() {
+            cell.state.fetch_add(1, Ordering::AcqRel);
+        }
+        Self(open)
+    }
+}
 
 impl Drop for Place {
     fn drop(&mut self) {
@@ -215,76 +299,72 @@ impl Drop for Place {
     }
 }
 
-/// An accept's turn: waited for, then held until it drops, which hands it on.
+/// An accept's turn: waited for in its seat, then held until it drops, which hands it on.
 struct Turn<'a> {
-    turns: &'a Mutex<Turns>,
-    ticket: Option<u64>,
+    turns: &'a Turns,
+    seat: &'a Seat,
+    ticket: u64,
     held: bool,
 }
 
 impl<'a> Turn<'a> {
-    async fn taken(turns: &'a Mutex<Turns>, shard: u16) -> Self {
+    async fn taken(turns: &'a Turns, shard: u16) -> Result<Self, ShmError> {
+        let ticket = turns
+            .tickets
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
         let mut turn = Self {
             turns,
-            ticket: None,
+            seat: turns.sit(shard, ticket)?,
+            ticket,
             held: false,
         };
-        std::future::poll_fn(|cx| turn.poll(shard, cx)).await;
-        turn
+        std::future::poll_fn(|cx| turn.poll(cx)).await?;
+        Ok(turn)
     }
 
-    fn poll(&mut self, shard: u16, cx: &Context<'_>) -> Poll<()> {
-        let mut turns = locked(self.turns);
-        let ticket = *self.ticket.get_or_insert_with(|| {
-            turns.tickets = turns.tickets.wrapping_add(1);
-            turns.tickets
-        });
-        match turns.waiting.iter_mut().find(|own| own.ticket == ticket) {
-            Some(own) => own.waker.clone_from(cx.waker()),
-            None => turns.waiting.push(Waiting {
-                shard,
-                ticket,
-                waker: cx.waker().clone(),
-            }),
-        }
-        if turns.held {
+    fn poll(&mut self, cx: &Context<'_>) -> Poll<Result<(), ShmError>> {
+        let Some(task) = polling_task(cx.waker()) else {
+            return Poll::Ready(Err(RtError::NotOnShardThread.into()));
+        };
+        crate::handoff::register_task(&self.seat.waiter, task.word());
+        if self.turns.held.load(Ordering::Acquire) != 0 {
             return Poll::Pending;
         }
         // A channel that closed since this accept was woken may have made it another's turn.
-        if let Some(next) = turns.next().filter(|next| next.ticket != ticket) {
-            let waker = next.waker.clone();
-            drop(turns);
-            waker.wake();
+        if let Some((next, _)) = self.turns.next().filter(|(_, next)| *next != self.ticket) {
+            crate::handoff::wake_waiter(&next.waiter);
             return Poll::Pending;
         }
-        turns.waiting.retain(|own| own.ticket != ticket);
-        turns.held = true;
+        let held = &self.turns.held;
+        if held
+            .compare_exchange(0, self.ticket, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return Poll::Pending;
+        }
         self.held = true;
-        Poll::Ready(())
+        self.seat.leave();
+        Poll::Ready(Ok(()))
+    }
+
+    /// Whether an accept waits on a shard with fewer channels open than this one's.
+    fn another_holds_fewer(&self) -> bool {
+        self.turns
+            .next()
+            .is_some_and(|(next, _)| next.channels() < self.seat.channels())
     }
 }
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        let mut turns = locked(self.turns);
-        turns.waiting.retain(|own| Some(own.ticket) != self.ticket);
         if self.held {
-            turns.held = false;
+            self.turns.held.store(0, Ordering::Release);
+        } else {
+            self.seat.leave();
         }
-        let next = turns
-            .next()
-            .filter(|_| !turns.held)
-            .map(|next| next.waker.clone());
-        drop(turns);
-        if let Some(waker) = next {
-            waker.wake();
-        }
+        self.turns.hand_on();
     }
-}
-
-/// The turns, whatever a thread that panicked holding them left: every change to them is whole.
-fn locked(turns: &Mutex<Turns>) -> MutexGuard<'_, Turns> {
-    turns.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl ShmListener {
@@ -296,7 +376,7 @@ impl ShmListener {
         Ok(Self {
             inner,
             ring_bytes,
-            turns: Mutex::default(),
+            turns: Turns::default(),
         })
     }
 
@@ -319,17 +399,17 @@ impl ShmListener {
     pub async fn accept(&self) -> Result<ShmChannel, ShmError> {
         let shard = crate::registry::with_current(|ctx| ctx.id).unwrap_or(u16::MAX);
         let (ctrl, place) = 'turns: loop {
-            let _turn = Turn::taken(&self.turns, shard).await;
+            let turn = Turn::taken(&self.turns, shard).await?;
             loop {
-                if let Some(ctrl) = self.inner.accept_nonblock()? {
-                    break 'turns (ctrl, locked(&self.turns).take_place(shard)?);
-                }
-                crate::readiness::readable(self.inner.raw_fd()).await?;
-                // A channel that closed during the wait leaves another shard with fewer: the connection
-                // stays pending for it.
-                if locked(&self.turns).another_holds_fewer(shard) {
+                // An accept seated as this one took the turn, or a channel that closed since, leaves another
+                // shard with fewer: the connection stays pending for it.
+                if turn.another_holds_fewer() {
                     break;
                 }
+                if let Some(ctrl) = self.inner.accept_nonblock()? {
+                    break 'turns (ctrl, Place::taken(turn.seat.open));
+                }
+                crate::readiness::readable(self.inner.raw_fd()).await?;
             }
         };
         let ring_bytes = self.ring_bytes;
@@ -1231,6 +1311,122 @@ mod tests {
             .unwrap()
             .store(16, Ordering::Release);
         assert_eq!(b3.try_recv_into(&mut buf), Err(ShmError::CorruptFrame));
+    }
+
+    fn shards(shards: u16) -> crate::runtime::RuntimeConfig {
+        crate::runtime::RuntimeConfig {
+            shards,
+            tasks_per_shard: 32,
+            timers_per_shard: 32,
+            interests_per_shard: 32,
+            ring_entries: 64,
+            step_budget_ns: 1_000_000_000,
+            timer_tick_ns: 1_000_000,
+            batch: 32,
+            pin: false,
+            cores: Vec::new(),
+            page_bytes: 4096,
+            spin_ns: 0,
+            wake_tracking: None,
+            latency_objective_ns: None,
+        }
+    }
+
+    /// Do: while one accept holds the turn, have five wait for it, of shards with one channel open, none, none,
+    /// none and none, the last two on one shard; give the turn up, and cancel the one whose turn it is: before it
+    /// was woken for it, then after. Expect: the turn passed over it to the others, those of shards with no
+    /// channel in the order they came and the one with a channel last.
+    #[test]
+    fn the_turn_goes_to_the_fewest_open_then_the_longest_waiting_and_past_one_cancelled() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        for woken_first in [false, true] {
+            let order = crate::runtime::LocalRuntime::new(&shards(1))
+                .unwrap()
+                .block_on(async move {
+                    let turns = Rc::new(Turns::default());
+                    let order = Rc::new(RefCell::new(Vec::new()));
+                    let first = Turn::taken(&turns, 10).await.unwrap();
+                    let _channel = Place::taken(first.seat.open);
+                    drop(first);
+                    let held = Turn::taken(&turns, 9).await.unwrap();
+                    let mut waiting = Vec::new();
+                    for (name, shard) in [("a", 10), ("b", 11), ("c", 12), ("d", 13), ("e", 13)] {
+                        let (turns, order) = (Rc::clone(&turns), Rc::clone(&order));
+                        let wait = async move {
+                            let turn = Turn::taken(&turns, shard).await.unwrap();
+                            order.borrow_mut().push(name);
+                            crate::futures::yield_now().await;
+                            drop(turn);
+                        };
+                        waiting.push(crate::futures::spawn(wait).unwrap());
+                        crate::futures::yield_now().await;
+                    }
+                    assert_eq!(turns.seats().count(), 6, "one a shard, and one more");
+                    if woken_first {
+                        drop(held);
+                        crate::futures::cancel(waiting[1]).unwrap();
+                    } else {
+                        crate::futures::cancel(waiting[1]).unwrap();
+                        crate::futures::yield_now().await;
+                        drop(held);
+                    }
+                    for task in waiting {
+                        let _ = crate::futures::join(task).await;
+                    }
+                    let order = order.borrow().clone();
+                    drop(Turn::taken(&turns, 11).await.unwrap());
+                    assert_eq!(turns.seats().count(), 6, "its seat is taken again");
+                    order
+                })
+                .unwrap();
+            assert_eq!(order, ["c", "d", "e", "a"], "woken first: {woken_first}");
+        }
+    }
+
+    /// Do: on each of four shards, have two accepts take the turn five hundred times each, giving it up at once or
+    /// a turn of the loop later, and give up waiting for it at seeded moments between. Expect: one holds it at a
+    /// time, and every one gets it: an accept left asleep beside a turn nobody holds would end the test at its
+    /// hang guard.
+    #[test]
+    fn one_accept_holds_the_turn_at_a_time_and_none_is_left_waiting() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        const TIMES: usize = 500;
+        let runtime = crate::runtime::Runtime::start(&shards(4)).unwrap();
+        let turns = Arc::new((Turns::default(), AtomicBool::new(false)));
+        let (done, all_done) = std::sync::mpsc::channel();
+        for (seed, shard) in (1u64..).zip(runtime.shard_ids().iter().cycle().take(8)) {
+            let (turns, done, shard) = (Arc::clone(&turns), done.clone(), *shard);
+            let accepts = async move {
+                let (turns, inside) = &*turns;
+                let mut rng = crate::machine::stats::Xorshift::new(seed);
+                let mut taken = 0;
+                while taken < TIMES {
+                    if rng.below(4) == 0 {
+                        let wait = Turn::taken(turns, shard.0);
+                        let _ = crate::combine::race2(wait, crate::futures::yield_now()).await;
+                        continue;
+                    }
+                    let turn = Turn::taken(turns, shard.0).await.unwrap();
+                    assert!(!inside.swap(true, Ordering::AcqRel), "two hold the turn");
+                    if rng.below(2) == 0 {
+                        crate::futures::yield_now().await;
+                    }
+                    inside.store(false, Ordering::Release);
+                    drop(turn);
+                    taken += 1;
+                }
+                done.send(()).unwrap();
+            };
+            runtime.spawn_on(shard, accepts).unwrap();
+        }
+        for _ in 0..8 {
+            all_done
+                .recv_timeout(Duration::from_secs(60))
+                .expect("an accept slept beside a turn nobody held");
+        }
+        runtime.shutdown().unwrap();
     }
 
     #[test]

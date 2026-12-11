@@ -97,6 +97,8 @@ pub struct Entry {
     pub parking: Parking,
     /// The shard's forward-progress pulse, for an observer on any thread (see [`Pulse`]).
     pub pulse: Pulse,
+    /// What the shard publishes of the socket requests it serves (`crate::tcp::SocketPlacement`).
+    pub(crate) sockets: crate::tcp::Seat,
     /// Set by the shard at its loop's exit ([`note_exited`]): its rings will never be drained again, so
     /// a sender that finds one full stops spinning and counts the wake stale instead of waiting for a
     /// consumer that is gone (the livelock the registry stress test found on 2026-09-14).
@@ -782,6 +784,7 @@ pub(crate) fn register_runtime_slot(
             cpu_clock: AtomicU64::new(0),
             parking: Parking::new(),
             pulse: Pulse::default(),
+            sockets: crate::tcp::Seat::default(),
             exited: AtomicBool::new(false),
             abandoned,
             abandons_marked: AtomicBool::new(false),
@@ -1198,6 +1201,11 @@ impl SlotHolder {
     /// The shard id.
     pub fn shard(&self) -> u16 {
         self.shard
+    }
+
+    /// The registration's generation: which of the slot's holders this one is.
+    pub(crate) fn generation(&self) -> u32 {
+        self.generation
     }
 
     /// Packs `(shard, generation)` into a non-zero `u64` (bit 0 set as occupied marker).

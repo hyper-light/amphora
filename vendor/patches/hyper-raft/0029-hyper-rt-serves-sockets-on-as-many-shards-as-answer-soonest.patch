@@ -1,0 +1,3419 @@
+Subject: hyper-rt serves sockets on as many shards as answer soonest
+Why: On macOS every call that names a descriptor takes one lock a process, so shards that serve sockets slow one another, and the count that answers soonest moves with the work of a request, from a few shards to all of them. A runtime measures it as it serves, a block of requests at a time and with no lock, places new connections on the shards that serve, and lets a server move a waiting session there with its budget slot and state, every refusal handing both back. A shared-memory listener's accept turns are atomics where they were behind a mutex, and shared memory is served on every shard throughout
+
+diff --git a/crates/hyper-rt/src/kqueue.rs b/crates/hyper-rt/src/kqueue.rs
+index 5f388537351f1319c9ffdddaf83c3faf82c069e6..8d68528e782580c5aac6caf16eca3b6cfb9a5178 100644
+--- a/crates/hyper-rt/src/kqueue.rs
++++ b/crates/hyper-rt/src/kqueue.rs
+@@ -1304,10 +1304,8 @@ mod tests {
+         // SAFETY: zeroed rusage is a valid out-parameter, which getrusage fills for this process.
+         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+         // SAFETY: as above.
+-        assert_eq!(
+-            unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) },
+-            0
+-        );
++        let told = unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) };
++        assert_eq!(told, 0);
+         usage.ru_nvcsw + usage.ru_nivcsw
+     }
+ 
+diff --git a/crates/hyper-rt/src/local.rs b/crates/hyper-rt/src/local.rs
+index 924f3f59de47e25acded900c790af95d5d98835e..1d8df40588d0e81265cb31e3305e6c6a0901018c 100644
+--- a/crates/hyper-rt/src/local.rs
++++ b/crates/hyper-rt/src/local.rs
+@@ -9,8 +9,8 @@
+ //! another user cannot connect at all; the identity is the second wall.
+ //!
+ //! **Serving on every shard** is [`serve`]: one acceptor, on the first shard, hands each connection to the
+-//! shard with the fewest open, every connection under a process-wide [`ConnectionBudget`] (as
+-//! [`crate::tcp::serve`] does on macOS and Windows).
++//! shard with the fewest open among those that serve sockets ([`SocketPlacement`]), every connection under a
++//! process-wide [`ConnectionBudget`] (as [`crate::tcp::serve`] does on macOS and Windows).
+ 
+ use std::io::{IoSlice, IoSliceMut};
+ use std::path::{Path, PathBuf};
+@@ -23,10 +23,9 @@ use crate::localsys;
+ use crate::netsys::Io;
+ use crate::readiness::ready;
+ use crate::runtime::Runtime;
+-use crate::sync::cell::CellRef;
+ use crate::tcp::{
+-    Acceptor, Admit, ConnectionBudget, ConnectionSlot, Handed, Intake, OwnedStream, Serving,
+-    Shutdown, TcpStream,
++    Acceptor, Admit, ConnectionBudget, ConnectionSlot, Count, Handed, Intake, OwnedStream, Serving,
++    Shutdown, SocketPlacement, TcpStream,
+ };
+ use crate::tcpsys::{self, Stream};
+ 
+@@ -156,6 +155,23 @@ impl LocalStream {
+         localsys::peer(self.inner.seam().raw_handle())
+     }
+ 
++    /// Where the connections of the path that accepted this one are served; `None` for a stream no [`serve`]
++    /// accepted.
++    pub fn placement(&self) -> Option<SocketPlacement> {
++        self.inner.placement()
++    }
++
++    /// Awaits read readiness once (or a spurious wake).
++    pub async fn readable(&self) -> Result<(), RtError> {
++        self.inner.readable().await
++    }
++
++    /// Reads into `buf` without waiting: the byte count (zero at end of stream), or `None` when nothing is
++    /// ready now.
++    pub fn try_read(&self, buf: &mut [u8]) -> Result<Option<usize>, RtError> {
++        self.inner.try_read(buf)
++    }
++
+     /// Reads into `buf`, awaiting readability: the byte count, zero at end of stream.
+     pub async fn read(&self, buf: &mut [u8]) -> Result<usize, RtError> {
+         self.inner.read(buf).await
+@@ -202,8 +218,12 @@ impl Acceptor for LocalListener {
+ }
+ 
+ impl Handed for LocalStream {
+-    fn count_in(&mut self, local: CellRef) {
+-        self.inner.count_in(local);
++    fn count_in(&mut self, local: Count) {
++        self.inner.count_in(local.0);
++    }
++
++    fn counted_in(&self) -> Option<Count> {
++        self.inner.counted_in().map(Count)
+     }
+ 
+     fn into_parts(self) -> (OwnedStream, Option<ConnectionSlot>) {
+diff --git a/crates/hyper-rt/src/registry.rs b/crates/hyper-rt/src/registry.rs
+index 0d3cd8217d625a710d3bdec127f01ea5920d42ee..6d893b2a3142efc666f6ff3880483df60342759b 100644
+--- a/crates/hyper-rt/src/registry.rs
++++ b/crates/hyper-rt/src/registry.rs
+@@ -97,6 +97,8 @@ pub struct Entry {
+     pub parking: Parking,
+     /// The shard's forward-progress pulse, for an observer on any thread (see [`Pulse`]).
+     pub pulse: Pulse,
++    /// What the shard publishes of the socket requests it serves (`crate::tcp::SocketPlacement`).
++    pub(crate) sockets: crate::tcp::Seat,
+     /// Set by the shard at its loop's exit ([`note_exited`]): its rings will never be drained again, so
+     /// a sender that finds one full stops spinning and counts the wake stale instead of waiting for a
+     /// consumer that is gone (the livelock the registry stress test found on 2026-09-14).
+@@ -782,6 +784,7 @@ pub(crate) fn register_runtime_slot(
+             cpu_clock: AtomicU64::new(0),
+             parking: Parking::new(),
+             pulse: Pulse::default(),
++            sockets: crate::tcp::Seat::default(),
+             exited: AtomicBool::new(false),
+             abandoned,
+             abandons_marked: AtomicBool::new(false),
+@@ -1200,6 +1203,11 @@ impl SlotHolder {
+         self.shard
+     }
+ 
++    /// The registration's generation: which of the slot's holders this one is.
++    pub(crate) fn generation(&self) -> u32 {
++        self.generation
++    }
++
+     /// Packs `(shard, generation)` into a non-zero `u64` (bit 0 set as occupied marker).
+     pub(crate) fn pack(self) -> u64 {
+         u64::from(self.generation).checked_shl(17).unwrap_or(0)
+diff --git a/crates/hyper-rt/src/shm/ring.rs b/crates/hyper-rt/src/shm/ring.rs
+index 4403c13283916082d73b9d6f799c38bd12e7c843..99e4a408744ab0c1a9a8b81399cbc5c1f24f72ef 100644
+--- a/crates/hyper-rt/src/shm/ring.rs
++++ b/crates/hyper-rt/src/shm/ring.rs
+@@ -4,9 +4,9 @@
+ //! locally validated monotonic ring cursors.
+ 
+ use std::path::Path;
+-use std::sync::atomic::{AtomicU32, Ordering, fence};
+-use std::sync::{Mutex, MutexGuard, PoisonError};
+-use std::task::{Context, Poll, Waker};
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
++use std::task::{Context, Poll};
+ use std::time::{Duration, Instant};
+ 
+ use super::layout::{
+@@ -19,10 +19,12 @@ use super::os::{
+     connect_ctrl_blocking, create_pair, server_handshake, server_handshake_async,
+ };
+ use crate::attribution::thread_cpu_now;
++use crate::error::RtError;
+ use crate::local::PeerIdentity;
+ use crate::machine::clock::shard_clock_ns;
+ use crate::park_cost::{Looking, ParkCost, Spending};
+ use crate::sync::cell::{CellRef, claim};
++use crate::waker::polling_task;
+ 
+ /// A side's announcement that it is about to sleep on one ring's cursor, withdrawn when dropped, however
+ /// the wait ends (a cancelled future included). The store and the `SeqCst` fence come before the side looks
+@@ -123,81 +125,153 @@ fn verify_shm_header(mapping: &Mapping, expected_ring_bytes: usize) -> Result<()
+ pub struct ShmListener {
+     inner: OsListener,
+     ring_bytes: usize,
+-    turns: Mutex<Turns>,
++    turns: Turns,
+ }
+ 
+ /// Whose turn it is to accept. The shards that share a listener take its connections one at a time, each
+ /// going to the shard with the fewest of its channels open, as [`crate::tcp::serve`]'s acceptor deals a
+ /// socket's. With every shard waiting on the one socket the kernel woke them all and the same few won: 11
+ /// of 18 shards held 32 channels, and the other seven slept (M5 Max, 2026-12-10).
+-#[derive(Debug, Default)]
++///
++/// **No lock.** An accept takes a seat and then looks whether the turn is held; one that gives the turn up, or
++/// its seat, does so and then looks who is seated. Each fences between its write and its look, so whichever
++/// fence comes first the later one sees the other's write ([`crate::handoff`]): no accept sleeps beside a turn
++/// nobody holds. Whoever finds the turn another's wakes that one, which takes it by a compare-and-swap. A shard
++/// adds its seats itself, each where no other shard writes, so none waits for another's to go in: in one chain for
++/// all, a shard the scheduler stopped as it added its seat would hold up every shard behind it.
++#[derive(Debug)]
+ struct Turns {
+-    seats: Vec<Seat>,
+-    waiting: Vec<Waiting>,
+-    /// Whether an accept holds the turn, and watches the socket.
+-    held: bool,
+-    tickets: u64,
++    /// Each shard's first seat, by its id; each seat names the shard's next.
++    rows: Box<[OnceLock<Box<Seat>>]>,
++    /// One past the highest shard seated yet.
++    seated: AtomicUsize,
++    /// The ticket of the accept that holds the turn, and watches the socket; 0 while none does.
++    held: AtomicU64,
++    /// Tickets given out, from 1.
++    tickets: AtomicU64,
+ }
+ 
+-/// A shard's channels open of one listener.
++/// Where an accept waits for the turn: one shard's for good, and one accept's at a time. So a listener keeps as
++/// many as ever waited at once, one a shard where each shard runs one accept.
+ #[derive(Debug)]
+ struct Seat {
+-    shard: u16,
++    /// The shard's channels open of this listener (`state`), one cell for all its seats.
+     open: CellRef,
++    /// The ticket of the accept waiting here; 0 while none does.
++    ticket: AtomicU64,
++    /// The waiting accept's task.
++    waiter: AtomicU64,
++    next: OnceLock<Box<Seat>>,
+ }
+ 
+-/// An accept waiting for the turn.
+-#[derive(Debug)]
+-struct Waiting {
+-    shard: u16,
+-    ticket: u64,
+-    waker: Waker,
++impl Seat {
++    fn channels(&self) -> u64 {
++        self.open
++            .cell()
++            .map_or(0, |cell| cell.state.load(Ordering::Acquire))
++    }
++
++    /// Frees the seat for the shard's next accept.
++    fn leave(&self) {
++        crate::handoff::clear_waiter(&self.waiter);
++        self.ticket.store(0, Ordering::Release);
++    }
++}
++
++impl Drop for Seat {
++    fn drop(&mut self) {
++        self.open.release();
++    }
++}
++
++impl Default for Turns {
++    fn default() -> Self {
++        Self {
++            rows: (0..crate::registry::MAX_SHARDS)
++                .map(|_| OnceLock::new())
++                .collect(),
++            seated: AtomicUsize::new(0),
++            held: AtomicU64::new(0),
++            tickets: AtomicU64::new(0),
++        }
++    }
+ }
+ 
+ impl Turns {
+-    fn open(&self, shard: u16) -> u64 {
+-        self.seats
++    fn seats(&self) -> impl Iterator<Item = &Seat> {
++        self.rows
+             .iter()
+-            .find(|seat| seat.shard == shard)
+-            .and_then(|seat| seat.open.cell())
+-            .map_or(0, |cell| cell.state.load(Ordering::Acquire))
++            .take(self.seated.load(Ordering::Acquire))
++            .filter_map(OnceLock::get)
++            .flat_map(|first| std::iter::successors(Some(first), |seat| seat.next.get()))
++            .map(Box::as_ref)
+     }
+ 
+     /// The accept whose turn is next: its shard holds the fewest channels, and it waited longest of those.
+-    fn next(&self) -> Option<&Waiting> {
+-        self.waiting
+-            .iter()
+-            .min_by_key(|waiting| (self.open(waiting.shard), waiting.ticket))
++    fn next(&self) -> Option<(&Seat, u64)> {
++        self.seats()
++            .map(|seat| (seat, seat.ticket.load(Ordering::Acquire)))
++            .filter(|(_, ticket)| *ticket != 0)
++            .min_by_key(|(seat, ticket)| (seat.channels(), *ticket))
+     }
+ 
+-    /// Whether an accept waits on a shard with fewer channels open than `shard`.
+-    fn another_holds_fewer(&self, shard: u16) -> bool {
+-        self.next()
+-            .is_some_and(|next| self.open(next.shard) < self.open(shard))
++    /// Wakes the accept whose turn is next, where nobody holds the turn. The caller gave something up before.
++    fn hand_on(&self) {
++        fence(Ordering::SeqCst);
++        if self.held.load(Ordering::Acquire) == 0
++            && let Some((next, _)) = self.next()
++        {
++            crate::handoff::wake_waiter(&next.waiter);
++        }
+     }
+ 
+-    /// Takes a place among `shard`'s open channels.
+-    fn take_place(&mut self, shard: u16) -> Result<Place, ShmError> {
+-        let open = match self.seats.iter().find(|seat| seat.shard == shard) {
+-            Some(seat) => seat.open,
+-            None => {
+-                let open = claim(1)?;
+-                self.seats.push(Seat { shard, open });
+-                open
+-            }
++    /// Seats an accept of `shard`'s with `ticket`, on that shard's thread: where none waits, or in a seat added
++    /// behind the shard's others.
++    fn sit(&self, shard: u16, ticket: u64) -> Result<&Seat, ShmError> {
++        let shard = usize::from(shard);
++        let Some(mut end) = self.rows.get(shard) else {
++            return Err(RtError::NotOnShardThread.into());
+         };
+-        open.retain();
+-        if let Some(cell) = open.cell() {
+-            cell.state.fetch_add(1, Ordering::AcqRel);
++        let mut open = None;
++        loop {
++            while let Some(seat) = end.get() {
++                let free = &seat.ticket;
++                if free
++                    .compare_exchange(0, ticket, Ordering::AcqRel, Ordering::Relaxed)
++                    .is_ok()
++                {
++                    return Ok(seat);
++                }
++                open = Some(seat.open);
++                end = &seat.next;
++            }
++            let open = match open {
++                Some(open) => {
++                    open.retain();
++                    open
++                }
++                None => claim(1)?,
++            };
++            let _ = end.set(Box::new(Seat {
++                open,
++                ticket: AtomicU64::new(0),
++                waiter: AtomicU64::new(crate::handoff::NO_WAITER),
++                next: OnceLock::new(),
++            }));
++            self.seated
++                .fetch_max(shard.saturating_add(1), Ordering::AcqRel);
+         }
+-        Ok(Place(open))
+     }
+ }
+ 
+ impl Drop for Turns {
+     fn drop(&mut self) {
+-        for seat in &self.seats {
+-            seat.open.release();
++        // A seat at a time: a row's first would drop the next inside its own drop, and so on down the row.
++        for row in &mut self.rows {
++            let mut next = row.take();
++            while let Some(mut seat) = next {
++                next = seat.next.take();
++            }
+         }
+     }
+ }
+@@ -206,6 +280,16 @@ impl Drop for Turns {
+ #[derive(Debug)]
+ struct Place(CellRef);
+ 
++impl Place {
++    fn taken(open: CellRef) -> Self {
++        open.retain();
++        if let Some(cell) = open.cell() {
++            cell.state.fetch_add(1, Ordering::AcqRel);
++        }
++        Self(open)
++    }
++}
++
+ impl Drop for Place {
+     fn drop(&mut self) {
+         if let Some(cell) = self.0.cell() {
+@@ -215,78 +299,74 @@ impl Drop for Place {
+     }
+ }
+ 
+-/// An accept's turn: waited for, then held until it drops, which hands it on.
++/// An accept's turn: waited for in its seat, then held until it drops, which hands it on.
+ struct Turn<'a> {
+-    turns: &'a Mutex<Turns>,
+-    ticket: Option<u64>,
++    turns: &'a Turns,
++    seat: &'a Seat,
++    ticket: u64,
+     held: bool,
+ }
+ 
+ impl<'a> Turn<'a> {
+-    async fn taken(turns: &'a Mutex<Turns>, shard: u16) -> Self {
++    async fn taken(turns: &'a Turns, shard: u16) -> Result<Self, ShmError> {
++        let ticket = turns
++            .tickets
++            .fetch_add(1, Ordering::Relaxed)
++            .wrapping_add(1);
+         let mut turn = Self {
+             turns,
+-            ticket: None,
++            seat: turns.sit(shard, ticket)?,
++            ticket,
+             held: false,
+         };
+-        std::future::poll_fn(|cx| turn.poll(shard, cx)).await;
+-        turn
++        std::future::poll_fn(|cx| turn.poll(cx)).await?;
++        Ok(turn)
+     }
+ 
+-    fn poll(&mut self, shard: u16, cx: &Context<'_>) -> Poll<()> {
+-        let mut turns = locked(self.turns);
+-        let ticket = *self.ticket.get_or_insert_with(|| {
+-            turns.tickets = turns.tickets.wrapping_add(1);
+-            turns.tickets
+-        });
+-        match turns.waiting.iter_mut().find(|own| own.ticket == ticket) {
+-            Some(own) => own.waker.clone_from(cx.waker()),
+-            None => turns.waiting.push(Waiting {
+-                shard,
+-                ticket,
+-                waker: cx.waker().clone(),
+-            }),
+-        }
+-        if turns.held {
++    fn poll(&mut self, cx: &Context<'_>) -> Poll<Result<(), ShmError>> {
++        let Some(task) = polling_task(cx.waker()) else {
++            return Poll::Ready(Err(RtError::NotOnShardThread.into()));
++        };
++        crate::handoff::register_task(&self.seat.waiter, task.word());
++        if self.turns.held.load(Ordering::Acquire) != 0 {
+             return Poll::Pending;
+         }
+         // A channel that closed since this accept was woken may have made it another's turn.
+-        if let Some(next) = turns.next().filter(|next| next.ticket != ticket) {
+-            let waker = next.waker.clone();
+-            drop(turns);
+-            waker.wake();
++        if let Some((next, _)) = self.turns.next().filter(|(_, next)| *next != self.ticket) {
++            crate::handoff::wake_waiter(&next.waiter);
++            return Poll::Pending;
++        }
++        let held = &self.turns.held;
++        if held
++            .compare_exchange(0, self.ticket, Ordering::AcqRel, Ordering::Relaxed)
++            .is_err()
++        {
+             return Poll::Pending;
+         }
+-        turns.waiting.retain(|own| own.ticket != ticket);
+-        turns.held = true;
+         self.held = true;
+-        Poll::Ready(())
++        self.seat.leave();
++        Poll::Ready(Ok(()))
++    }
++
++    /// Whether an accept waits on a shard with fewer channels open than this one's.
++    fn another_holds_fewer(&self) -> bool {
++        self.turns
++            .next()
++            .is_some_and(|(next, _)| next.channels() < self.seat.channels())
+     }
+ }
+ 
+ impl Drop for Turn<'_> {
+     fn drop(&mut self) {
+-        let mut turns = locked(self.turns);
+-        turns.waiting.retain(|own| Some(own.ticket) != self.ticket);
+         if self.held {
+-            turns.held = false;
+-        }
+-        let next = turns
+-            .next()
+-            .filter(|_| !turns.held)
+-            .map(|next| next.waker.clone());
+-        drop(turns);
+-        if let Some(waker) = next {
+-            waker.wake();
++            self.turns.held.store(0, Ordering::Release);
++        } else {
++            self.seat.leave();
+         }
++        self.turns.hand_on();
+     }
+ }
+ 
+-/// The turns, whatever a thread that panicked holding them left: every change to them is whole.
+-fn locked(turns: &Mutex<Turns>) -> MutexGuard<'_, Turns> {
+-    turns.lock().unwrap_or_else(PoisonError::into_inner)
+-}
+-
+ impl ShmListener {
+     /// Binds a shared-memory listener at `path` where each accepted channel has `ring_bytes` bytes
+     /// per direction (must be a power of two in [`super::MIN_RING_BYTES`]..=[`super::MAX_RING_BYTES`]).
+@@ -296,7 +376,7 @@ impl ShmListener {
+         Ok(Self {
+             inner,
+             ring_bytes,
+-            turns: Mutex::default(),
++            turns: Turns::default(),
+         })
+     }
+ 
+@@ -319,17 +399,17 @@ impl ShmListener {
+     pub async fn accept(&self) -> Result<ShmChannel, ShmError> {
+         let shard = crate::registry::with_current(|ctx| ctx.id).unwrap_or(u16::MAX);
+         let (ctrl, place) = 'turns: loop {
+-            let _turn = Turn::taken(&self.turns, shard).await;
++            let turn = Turn::taken(&self.turns, shard).await?;
+             loop {
++                // An accept seated as this one took the turn, or a channel that closed since, leaves another
++                // shard with fewer: the connection stays pending for it.
++                if turn.another_holds_fewer() {
++                    break;
++                }
+                 if let Some(ctrl) = self.inner.accept_nonblock()? {
+-                    break 'turns (ctrl, locked(&self.turns).take_place(shard)?);
++                    break 'turns (ctrl, Place::taken(turn.seat.open));
+                 }
+                 crate::readiness::readable(self.inner.raw_fd()).await?;
+-                // A channel that closed during the wait leaves another shard with fewer: the connection
+-                // stays pending for it.
+-                if locked(&self.turns).another_holds_fewer(shard) {
+-                    break;
+-                }
+             }
+         };
+         let ring_bytes = self.ring_bytes;
+@@ -1233,6 +1313,122 @@ mod tests {
+         assert_eq!(b3.try_recv_into(&mut buf), Err(ShmError::CorruptFrame));
+     }
+ 
++    fn shards(shards: u16) -> crate::runtime::RuntimeConfig {
++        crate::runtime::RuntimeConfig {
++            shards,
++            tasks_per_shard: 32,
++            timers_per_shard: 32,
++            interests_per_shard: 32,
++            ring_entries: 64,
++            step_budget_ns: 1_000_000_000,
++            timer_tick_ns: 1_000_000,
++            batch: 32,
++            pin: false,
++            cores: Vec::new(),
++            page_bytes: 4096,
++            spin_ns: 0,
++            wake_tracking: None,
++            latency_objective_ns: None,
++        }
++    }
++
++    /// Do: while one accept holds the turn, have five wait for it, of shards with one channel open, none, none,
++    /// none and none, the last two on one shard; give the turn up, and cancel the one whose turn it is: before it
++    /// was woken for it, then after. Expect: the turn passed over it to the others, those of shards with no
++    /// channel in the order they came and the one with a channel last.
++    #[test]
++    fn the_turn_goes_to_the_fewest_open_then_the_longest_waiting_and_past_one_cancelled() {
++        use std::cell::RefCell;
++        use std::rc::Rc;
++        for woken_first in [false, true] {
++            let order = crate::runtime::LocalRuntime::new(&shards(1))
++                .unwrap()
++                .block_on(async move {
++                    let turns = Rc::new(Turns::default());
++                    let order = Rc::new(RefCell::new(Vec::new()));
++                    let first = Turn::taken(&turns, 10).await.unwrap();
++                    let _channel = Place::taken(first.seat.open);
++                    drop(first);
++                    let held = Turn::taken(&turns, 9).await.unwrap();
++                    let mut waiting = Vec::new();
++                    for (name, shard) in [("a", 10), ("b", 11), ("c", 12), ("d", 13), ("e", 13)] {
++                        let (turns, order) = (Rc::clone(&turns), Rc::clone(&order));
++                        let wait = async move {
++                            let turn = Turn::taken(&turns, shard).await.unwrap();
++                            order.borrow_mut().push(name);
++                            crate::futures::yield_now().await;
++                            drop(turn);
++                        };
++                        waiting.push(crate::futures::spawn(wait).unwrap());
++                        crate::futures::yield_now().await;
++                    }
++                    assert_eq!(turns.seats().count(), 6, "one a shard, and one more");
++                    if woken_first {
++                        drop(held);
++                        crate::futures::cancel(waiting[1]).unwrap();
++                    } else {
++                        crate::futures::cancel(waiting[1]).unwrap();
++                        crate::futures::yield_now().await;
++                        drop(held);
++                    }
++                    for task in waiting {
++                        let _ = crate::futures::join(task).await;
++                    }
++                    let order = order.borrow().clone();
++                    drop(Turn::taken(&turns, 11).await.unwrap());
++                    assert_eq!(turns.seats().count(), 6, "its seat is taken again");
++                    order
++                })
++                .unwrap();
++            assert_eq!(order, ["c", "d", "e", "a"], "woken first: {woken_first}");
++        }
++    }
++
++    /// Do: on each of four shards, have two accepts take the turn five hundred times each, giving it up at once or
++    /// a turn of the loop later, and give up waiting for it at seeded moments between. Expect: one holds it at a
++    /// time, and every one gets it: an accept left asleep beside a turn nobody holds would end the test at its
++    /// hang guard.
++    #[test]
++    fn one_accept_holds_the_turn_at_a_time_and_none_is_left_waiting() {
++        use std::sync::Arc;
++        use std::sync::atomic::AtomicBool;
++        const TIMES: usize = 500;
++        let runtime = crate::runtime::Runtime::start(&shards(4)).unwrap();
++        let turns = Arc::new((Turns::default(), AtomicBool::new(false)));
++        let (done, all_done) = std::sync::mpsc::channel();
++        for (seed, shard) in (1u64..).zip(runtime.shard_ids().iter().cycle().take(8)) {
++            let (turns, done, shard) = (Arc::clone(&turns), done.clone(), *shard);
++            let accepts = async move {
++                let (turns, inside) = &*turns;
++                let mut rng = crate::machine::stats::Xorshift::new(seed);
++                let mut taken = 0;
++                while taken < TIMES {
++                    if rng.below(4) == 0 {
++                        let wait = Turn::taken(turns, shard.0);
++                        let _ = crate::combine::race2(wait, crate::futures::yield_now()).await;
++                        continue;
++                    }
++                    let turn = Turn::taken(turns, shard.0).await.unwrap();
++                    assert!(!inside.swap(true, Ordering::AcqRel), "two hold the turn");
++                    if rng.below(2) == 0 {
++                        crate::futures::yield_now().await;
++                    }
++                    inside.store(false, Ordering::Release);
++                    drop(turn);
++                    taken += 1;
++                }
++                done.send(()).unwrap();
++            };
++            runtime.spawn_on(shard, accepts).unwrap();
++        }
++        for _ in 0..8 {
++            all_done
++                .recv_timeout(Duration::from_secs(60))
++                .expect("an accept slept beside a turn nobody held");
++        }
++        runtime.shutdown().unwrap();
++    }
++
+     #[test]
+     fn bad_capacity_is_rejected() {
+         assert_eq!(
+diff --git a/crates/hyper-rt/src/tcp/mod.rs b/crates/hyper-rt/src/tcp/mod.rs
+index c63b452ba6d3dd0cd2460949e657d2442fde6d65..3fe849554dc9c68f1448866152eb393d163ee16d 100644
+--- a/crates/hyper-rt/src/tcp/mod.rs
++++ b/crates/hyper-rt/src/tcp/mod.rs
+@@ -26,14 +26,15 @@
+ //!
+ //! **Accepting on every shard** is [`serve`]: a listener per shard with `SO_REUSEPORT` on Linux, and on
+ //! macOS and Windows, where it does not balance or does not exist, one acceptor handing each connection to
+-//! the least-loaded shard; [`crate::local::serve`] hands off a local socket's connections the same way.
++//! the least-loaded shard; [`crate::local::serve`] hands off a local socket's connections the same way. How many
++//! of the shards serve sockets is measured as they do, and their sessions move with it ([`SocketPlacement`]).
+ //!
+ //! TCP is host-local here: it has no simulated fabric and runs on a real runtime.
+ 
+ mod serve;
+ 
+-pub(crate) use serve::{Acceptor, Handed};
+-pub use serve::{Serving, serve};
++pub(crate) use serve::{Acceptor, Count, Handed, Seat};
++pub use serve::{MovableStream, Serving, SocketPlacement, serve};
+ 
+ use std::io::{IoSlice, IoSliceMut};
+ use std::sync::atomic::{AtomicU64, Ordering};
+@@ -373,20 +374,30 @@ impl TcpStream {
+         &self.stream
+     }
+ 
+-    /// Counts the stream in its shard's `local` cell ([`serve`]), given back with its slot.
++    /// Counts the stream in its shard's `local` cell ([`serve`]), given back with its slot, and no longer in
++    /// the cell of the shard it left.
+     pub(crate) fn count_in(&mut self, local: CellRef) {
+         serve::counted(local);
+-        match &mut self.slot {
+-            Some(slot) => slot.local = Some(local),
+-            None => {
+-                self.slot = Some(ConnectionSlot {
+-                    global: None,
+-                    local: Some(local),
+-                });
+-            }
++        let slot = self.slot.get_or_insert(ConnectionSlot {
++            global: None,
++            local: None,
++        });
++        if let Some(left) = slot.local.replace(local) {
++            serve::moved_on(left);
+         }
+     }
+ 
++    /// The cell the stream is counted in, if [`serve`] accepted it.
++    pub(crate) fn counted_in(&self) -> Option<CellRef> {
++        self.slot.as_ref()?.local
++    }
++
++    /// Where the connections of the address that accepted this one are served; `None` for a stream no
++    /// [`serve`] accepted.
++    pub fn placement(&self) -> Option<SocketPlacement> {
++        SocketPlacement::of(self.counted_in()?)
++    }
++
+     /// Adopts a socket and the budget slot it moved with.
+     pub fn from_parts(
+         owned: OwnedStream,
+diff --git a/crates/hyper-rt/src/tcp/serve.rs b/crates/hyper-rt/src/tcp/serve.rs
+index 4bf9573174074ad8e85a0c0fb35aada973e05e75..da8d139c4d6a1207ecd3a54edda62ed1d07150a3 100644
+--- a/crates/hyper-rt/src/tcp/serve.rs
++++ b/crates/hyper-rt/src/tcp/serve.rs
+@@ -5,9 +5,9 @@
+ //! - **Linux**: every shard binds its own listener with `SO_REUSEPORT`, and the kernel spreads connections
+ //!   among them by a hash of their addresses (socket(7)); each shard accepts and serves its own.
+ //! - **macOS and Windows**: one acceptor shard accepts and hands each connection to the shard with the
+-//!   fewest open connections (the acceptor's own included), the socket moving as its owned handle in a spawn
+-//!   request; the handler's future is made on the target shard, so it never crosses a thread and need not
+-//!   be `Send`. Windows has no `SO_REUSEPORT`; macOS has it with BSD's meaning, which does not balance: every
++//!   fewest open connections among those that serve sockets (the acceptor's own included), the socket moving
++//!   as its owned handle in a spawn request; the handler's future is made on the target shard, so it never
++//!   crosses a thread and need not be `Send`. Windows has no `SO_REUSEPORT`; macOS has it with BSD's meaning, which does not balance: every
+ //!   connection went to the last listener bound (`tests/tcp_serve.rs` measured 32 of 32 on one of four
+ //!   shards), and XNU has no `SO_REUSEPORT_LB`.
+ //! - **Local sockets, every OS**: one acceptor hands off as on macOS and Windows; no OS spreads an
+@@ -15,36 +15,57 @@
+ //!
+ //! Every connection takes a slot of the process-wide [`ConnectionBudget`] and is counted on its shard;
+ //! both are given back when the stream drops, wherever it went. The shard counts are process-wide cells
+-//! (`crate::sync::cell`), read by the hand-off acceptor (macOS, Windows, local sockets) to choose a shard
+-//! and by [`Serving::open`].
++//! (`crate::sync::cell`), read to choose a shard ([`SocketPlacement`]) and by [`Serving::open`].
++//!
++//! **How many shards serve sockets** is measured, not set ([`SocketPlacement`]), one count for every address
++//! a runtime serves. More shards share the work of a request and, where the system's calls contend for
++//! something the process has one of, make every call dearer: macOS takes one lock a process at each call that
++//! names a descriptor (XNU `kern_descrip.c`, `fp_lookup`), and 32 clients' point SELECTs over local sockets
++//! ran at 440k a second on 18 shards and 876k on four, where batches of 64 ran at 17.2M on 18 and 9.2M on
++//! four (M5 Max, 2026-12-10). Linux looks a descriptor up without a lock (`fs/file.c`, RCU), so more shards
++//! serve there for as long as they answer sooner.
+ //!
+ //! **Descriptors run out** (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`; Winsock's `WSAEMFILE`,
+-//! `WSAENOBUFS`): an accept loop with connections of its own open waits until one of them closes and frees
+-//! its descriptor, then accepts again; it never spins on the error. With none open, its own connections
+-//! cannot be the cause, so the shard stops serving and records the error ([`Serving::ended`]): the
+-//! descriptor limit is below what the process needs, a configuration to fix, not a condition to wait out.
++//! `WSAENOBUFS`): an accept loop of an address with connections open waits until one of them closes and frees
++//! its descriptor, then accepts again; it never spins on the error. With none open, the address's own
++//! connections cannot be the cause, so the shard stops serving and records the error ([`Serving::ended`]):
++//! the descriptor limit is below what the process needs, a configuration to fix, not a condition to wait out.
+ 
+ use std::path::{Path, PathBuf};
+ use std::pin::Pin;
+-use std::sync::atomic::Ordering;
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::task::{Context, Poll};
++use std::time::Duration;
+ 
+ use super::{ConnectionBudget, ConnectionSlot, OwnedStream, SocketAddr, TcpListener, TcpStream};
+ use crate::control::Control;
+ use crate::error::RtError;
+-use crate::registry::{self, SlotHolder};
++use crate::machine::bench::{MIN_SAMPLES, nanos};
++use crate::machine::wake::sample_window;
++use crate::registry::{self, MAX_SHARDS, SlotHolder};
+ use crate::runtime::Runtime;
+-use crate::shard::ShardId;
++use crate::shard::{ShardContext, ShardId};
++use crate::sync::SyncError;
+ use crate::sync::cell::{CellRef, claim};
++use crate::sync::oneshot;
++use crate::sync::ring::Ring;
+ use crate::task::SpawnRequest;
+ use crate::waker::polling_task;
+ 
+-/// Format: a shard count cell's `aux` bit, set when one of its connections closed since its accept loop
+-/// last looked.
+-const RETURNED: u64 = 1;
++/// Format: a shard count cell's `aux` bit, set when a connection closed since its accept loop last looked.
++/// With [`WAITING`], among the bits a cell's word leaves clear (`CellRef::to_word`: an index is below 2²⁴).
++const RETURNED: u64 = 1 << 24;
++/// Format: a shard count cell's `aux` bit, set while an accept loop of the address is to be told of a close.
++const WAITING: u64 = 1 << 25;
++/// Format: where a shard count cell's `state` names its shard, above the connections open there.
++const SHARD_SHIFT: u32 = 48;
++/// Format: the connections open there.
++const OPEN: u64 = (1 << SHARD_SHIFT) - 1;
+ 
+-/// One shard's place in a served address: its open connections (`state`), and its accept loop's end
+-/// (`ended`'s `state` is 1 once it stopped, its `aux` the OS error code plus one, 0 for none).
++/// One shard's place in a served address: its open connections (`state`, under its shard's id; `aux` names the
++/// next shard's cell, [`Counts`]), and its accept loop's end (`ended`'s `state` is 1 once it stopped, its `aux`
++/// the OS error code plus one, 0 for none).
+ #[derive(Debug)]
+ struct ShardCells {
+     shard: ShardId,
+@@ -83,18 +104,38 @@ pub(crate) trait Acceptor {
+     fn accept(&self) -> impl Future<Output = Result<Self::Stream, RtError>> + Send;
+ }
+ 
+-/// A stream counted on the shard that serves it and moved there as its owned socket and budget slot.
+-pub(crate) trait Handed: Sized + Send {
+-    /// Counts the stream in its shard's `local` cell, given back with its slot.
+-    fn count_in(&mut self, local: CellRef);
++mod seam {
++    use super::{CellRef, ConnectionSlot, OwnedStream, RtError};
++
++    /// A shard's count cell, as a trait that others see may name it.
++    #[derive(Clone, Copy, Debug)]
++    pub struct Count(pub(crate) CellRef);
++
++    /// A stream counted on the shard that serves it and moved there as its owned socket and budget slot.
++    pub trait Handed: Sized + Send + 'static {
++        /// Counts the stream in its shard's `local` cell, given back with its slot, and in no other.
++        fn count_in(&mut self, local: Count);
+ 
+-    /// The stream's socket and its budget slot, to move both to another shard.
+-    fn into_parts(self) -> (OwnedStream, Option<ConnectionSlot>);
++        /// The cell it is counted in, if a served address's listener accepted it.
++        fn counted_in(&self) -> Option<Count>;
+ 
+-    /// Adopts a moved socket and its slot on the current shard.
+-    fn from_parts(owned: OwnedStream, slot: Option<ConnectionSlot>) -> Result<Self, RtError>;
++        /// The stream's socket and its budget slot, to move both to another shard.
++        fn into_parts(self) -> (OwnedStream, Option<ConnectionSlot>);
++
++        /// Adopts a moved socket and its slot on the current shard.
++        fn from_parts(owned: OwnedStream, slot: Option<ConnectionSlot>) -> Result<Self, RtError>;
++    }
+ }
+ 
++pub(crate) use seam::{Count, Handed};
++
++/// A stream [`serve`] or [`crate::local::serve`] accepted, which [`SocketPlacement::migrate`] moves between
++/// shards: [`TcpStream`] and [`crate::local::LocalStream`], and no type of another crate's.
++pub trait MovableStream: Handed {}
++
++impl MovableStream for TcpStream {}
++impl MovableStream for crate::local::LocalStream {}
++
+ impl Acceptor for TcpListener {
+     type Stream = TcpStream;
+ 
+@@ -104,8 +145,12 @@ impl Acceptor for TcpListener {
+ }
+ 
+ impl Handed for TcpStream {
+-    fn count_in(&mut self, local: CellRef) {
+-        TcpStream::count_in(self, local);
++    fn count_in(&mut self, local: Count) {
++        TcpStream::count_in(self, local.0);
++    }
++
++    fn counted_in(&self) -> Option<Count> {
++        TcpStream::counted_in(self).map(Count)
+     }
+ 
+     fn into_parts(self) -> (OwnedStream, Option<ConnectionSlot>) {
+@@ -122,7 +167,21 @@ impl Handed for TcpStream {
+ #[derive(Debug)]
+ pub struct Serving<A = SocketAddr> {
+     addr: A,
+-    shards: Vec<ShardCells>,
++    shards: Shards,
++    placement: SocketPlacement,
++}
++
++/// A served address's cells, one shard's after another's in the runtime's order, given back when they drop.
++#[derive(Debug)]
++struct Shards(Vec<ShardCells>);
++
++impl Drop for Shards {
++    fn drop(&mut self) {
++        for cells in &self.0 {
++            cells.count.release();
++            cells.ended.release();
++        }
++    }
+ }
+ 
+ impl Serving {
+@@ -140,45 +199,68 @@ impl Serving<PathBuf> {
+ }
+ 
+ impl<A> Serving<A> {
+-    /// Claims a count and an end cell for each of `rt`'s shards, with the holders their loops are sent to.
+-    /// Refused for a runtime of no shards, before any listener binds or socket file appears.
++    /// Claims a count and an end cell for each of `rt`'s shards, with the holders their loops are sent to, and
++    /// seats the shards for the placement of their sockets. Refused for a runtime of no shards, before any
++    /// listener binds or socket file appears.
+     pub(crate) fn claimed(rt: &Runtime, addr: A) -> Result<(Self, Vec<SlotHolder>), RtError> {
+-        if rt.shard_ids().is_empty() {
+-            return Err(RtError::BadConfig {
+-                what: "serving on a runtime with no shards",
+-            });
+-        }
+-        let mut shards = Vec::new();
+-        shards
+-            .try_reserve_exact(rt.shard_ids().len())
++        let holders = rt
++            .shard_ids()
++            .iter()
++            .map(|shard| {
++                rt.holder_of(*shard)
++                    .ok_or(RtError::ShardGone { shard: shard.0 })
++            })
++            .collect::<Result<Vec<SlotHolder>, RtError>>()?;
++        let mut cells = Vec::new();
++        cells
++            .try_reserve_exact(holders.len())
+             .map_err(|_| RtError::Capacity {
+                 what: "served shards",
+-                bound: rt.shard_ids().len(),
++                bound: holders.len(),
+             })?;
+-        let mut serving = Serving { addr, shards };
++        let mut shards = Shards(cells);
+         for shard in rt.shard_ids() {
+             let count = claim(1)?;
+             let ended = claim(1).inspect_err(|_| count.release())?;
+-            serving.shards.push(ShardCells {
++            shards.0.push(ShardCells {
+                 shard: *shard,
+                 count,
+                 ended,
+             });
+         }
+-        let holders = serving
+-            .shards
+-            .iter()
+-            .map(|cells| {
+-                rt.holder_of(cells.shard).ok_or(RtError::ShardGone {
+-                    shard: cells.shard.0,
+-                })
+-            })
+-            .collect::<Result<Vec<SlotHolder>, RtError>>()?;
++        let (Some(first), Some(counts)) = (
++            holders.first().copied(),
++            shards.0.first().map(|cells| cells.count),
++        ) else {
++            return Err(RtError::BadConfig {
++                what: "serving on a runtime with no shards",
++            });
++        };
++        let following = shards.0.iter().cycle().skip(1);
++        for (cells, after) in shards.0.iter().zip(following) {
++            if let Some(cell) = cells.count.cell() {
++                let named = u64::from(cells.shard.0) << SHARD_SHIFT;
++                cell.state.store(named, Ordering::Release);
++                cell.aux.store(after.count.to_word(), Ordering::Release);
++            }
++        }
++        let placement = SocketPlacement { first, counts };
++        placement.seat(&holders)?;
++        let serving = Serving {
++            addr,
++            shards,
++            placement,
++        };
+         Ok((serving, holders))
+     }
+ 
++    /// Where this address's connections are served, and how many of the runtime's shards serve sockets.
++    pub fn placement(&self) -> SocketPlacement {
++        self.placement
++    }
++
+     /// Starts one acceptor on the first shard, taking `listener`'s connections and handing each to the shard
+-    /// with the fewest open (the acceptor's own included).
++    /// with the fewest open among those that serve sockets (the acceptor's own included).
+     pub(crate) fn hand_off<L, H, F>(
+         &self,
+         holders: &[SlotHolder],
+@@ -190,25 +272,26 @@ impl<A> Serving<A> {
+         H: Fn(L::Stream) -> F + Clone + Send + 'static,
+         F: Future<Output = ()> + 'static,
+     {
+-        let (Some(acceptor), Some(first)) = (holders.first(), self.shards.first()) else {
++        let (Some(acceptor), Some(first)) = (holders.first(), self.shards.0.first()) else {
+             return Err(RtError::BadConfig {
+                 what: "serving on a runtime with no shards",
+             });
+         };
+         let mut targets = Vec::new();
+         targets
+-            .try_reserve_exact(self.shards.len())
++            .try_reserve_exact(self.shards.0.len())
+             .map_err(|_| RtError::Capacity {
+                 what: "served shards",
+-                bound: self.shards.len(),
++                bound: self.shards.0.len(),
+             })?;
+-        for (cells, holder) in self.shards.iter().zip(holders) {
++        for (cells, holder) in self.shards.0.iter().zip(holders) {
+             targets.push((*holder, HeldCell::retained(cells.count)));
+         }
+         let ended = HeldCell::retained(first.ended);
+         let handler = handler.clone();
++        let placement = self.placement;
+         let accept = async move {
+-            accept_and_hand_off(&listener, &targets, ended.get(), handler).await;
++            accept_and_hand_off(&listener, placement, &targets, ended.get(), handler).await;
+         };
+         let request = Box::new(SpawnRequest::new(Box::pin(accept), None));
+         registry::send_control_to_holder(*acceptor, Control::Spawn(request))
+@@ -217,6 +300,7 @@ impl<A> Serving<A> {
+     /// The connections open on each shard now.
+     pub fn open(&self) -> Vec<(ShardId, u64)> {
+         self.shards
++            .0
+             .iter()
+             .map(|cells| (cells.shard, open(cells.count)))
+             .collect()
+@@ -225,6 +309,7 @@ impl<A> Serving<A> {
+     /// The shards whose accept loop stopped, with the OS error that stopped it, if one did.
+     pub fn ended(&self) -> Vec<(ShardId, Option<i32>)> {
+         self.shards
++            .0
+             .iter()
+             .filter_map(|cells| {
+                 let ended = cells.ended.cell()?;
+@@ -241,20 +326,49 @@ impl<A> Serving<A> {
+     }
+ }
+ 
+-impl<A> Drop for Serving<A> {
+-    fn drop(&mut self) {
+-        for cells in &self.shards {
+-            cells.count.release();
+-            cells.ended.release();
+-        }
+-    }
+-}
+-
+ /// The connections open in a shard count cell.
+ fn open(count: CellRef) -> u64 {
+     count
+         .cell()
+-        .map_or(0, |cell| cell.state.load(Ordering::Acquire))
++        .map_or(0, |cell| cell.state.load(Ordering::Acquire) & OPEN)
++}
++
++/// The shard a count cell counts for.
++fn shard_of(count: CellRef) -> Option<ShardId> {
++    let named = count.cell()?.state.load(Ordering::Acquire) >> SHARD_SHIFT;
++    u16::try_from(named).ok().map(ShardId)
++}
++
++/// A served address's count cells in its shards' order, from one of them round to it again: each names the
++/// next. Ends early where one was given back, the address served no more.
++struct Counts {
++    from: CellRef,
++    next: Option<CellRef>,
++}
++
++impl Counts {
++    fn from(count: CellRef) -> Self {
++        Self {
++            from: count,
++            next: Some(count),
++        }
++    }
++}
++
++impl Iterator for Counts {
++    type Item = CellRef;
++
++    fn next(&mut self) -> Option<CellRef> {
++        let here = self.next.take()?;
++        let named = here.cell()?.aux.load(Ordering::Acquire) & !(RETURNED | WAITING);
++        self.next = Some(CellRef::from_word(named)).filter(|next| *next != self.from);
++        Some(here)
++    }
++}
++
++/// Whether any connection of the address `count` is a cell of is open, on whichever shard.
++fn any_open(count: CellRef) -> bool {
++    Counts::from(count).any(|count| open(count) > 0)
+ }
+ 
+ /// Counts a connection in `count`, holding a handle for it.
+@@ -265,16 +379,49 @@ pub(super) fn counted(count: CellRef) {
+     count.retain();
+ }
+ 
+-/// Gives a connection's count back and tells the accept loop waiting on it.
++/// Gives a closed connection's count back, and tells the accept loops that wait for one.
+ pub(super) fn returned(count: CellRef) {
+     if let Some(cell) = count.cell() {
+         cell.state.fetch_sub(1, Ordering::AcqRel);
+-        cell.aux.fetch_or(RETURNED, Ordering::AcqRel);
++        if cell.aux.fetch_or(RETURNED, Ordering::AcqRel) & WAITING != 0 {
++            tell_accept_loops(count);
++        }
++    }
++    count.release();
++}
++
++/// Gives back the count of a connection that another shard counts now. Nothing closed, so no loop is told.
++pub(super) fn moved_on(count: CellRef) {
++    if let Some(cell) = count.cell() {
++        cell.state.fetch_sub(1, Ordering::AcqRel);
+     }
+-    count.wake();
+     count.release();
+ }
+ 
++/// Tells every accept loop of the address that a connection closed, on whichever shard it was served: the
++/// descriptor it freed is the process's.
++#[cold]
++fn tell_accept_loops(count: CellRef) {
++    for count in Counts::from(count) {
++        if let Some(cell) = count.cell() {
++            cell.aux.fetch_or(RETURNED, Ordering::AcqRel);
++            cell.aux.fetch_and(!WAITING, Ordering::AcqRel);
++        }
++        count.wake();
++    }
++}
++
++/// Asks to be told of the address's next close. A loop out of descriptors accepts once more after it asked,
++/// and then waits ([`Returned`]): a close before it asked left its descriptor free for that accept, and every
++/// later one tells it.
++fn ask_for_closes(count: CellRef) {
++    for count in Counts::from(count) {
++        if let Some(cell) = count.cell() {
++            cell.aux.fetch_or(WAITING, Ordering::AcqRel);
++        }
++    }
++}
++
+ /// Records why `ended`'s accept loop stopped.
+ fn record_end(ended: CellRef, error: &RtError) {
+     let Some(cell) = ended.cell() else {
+@@ -312,32 +459,28 @@ fn exhausted(error: &RtError) -> bool {
+     }
+ }
+ 
+-/// Waits until a connection counted in any of `counts` closes.
+-struct Returned<'a> {
+-    counts: &'a [CellRef],
++/// Waits until the accept loop whose cell `count` is has been told of a close ([`ask_for_closes`]).
++struct Returned {
++    count: CellRef,
+ }
+ 
+-impl Future for Returned<'_> {
++impl Future for Returned {
+     type Output = Result<(), RtError>;
+ 
+     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+-        let took = |counts: &[CellRef]| {
+-            counts.iter().any(|count| {
+-                count.cell().is_some_and(|cell| {
+-                    cell.aux.fetch_and(!RETURNED, Ordering::AcqRel) & RETURNED != 0
+-                })
+-            })
++        let told = || {
++            self.count
++                .cell()
++                .is_some_and(|cell| cell.aux.fetch_and(!RETURNED, Ordering::AcqRel) & RETURNED != 0)
+         };
+-        if took(self.counts) {
++        if told() {
+             return Poll::Ready(Ok(()));
+         }
+         let Some(word) = polling_task(cx.waker()) else {
+             return Poll::Ready(Err(RtError::NotOnShardThread));
+         };
+-        for count in self.counts {
+-            count.register(word);
+-        }
+-        if took(self.counts) {
++        self.count.register(word);
++        if told() {
+             return Poll::Ready(Ok(()));
+         }
+         Poll::Pending
+@@ -379,18 +522,18 @@ where
+     let mut bound = serving.addr;
+     let mut listeners = Vec::new();
+     listeners
+-        .try_reserve_exact(serving.shards.len())
++        .try_reserve_exact(serving.shards.0.len())
+         .map_err(|_| RtError::Capacity {
+             what: "served shards",
+-            bound: serving.shards.len(),
++            bound: serving.shards.0.len(),
+         })?;
+     // All bound before any serves, so a refusal leaves nothing running.
+-    for _ in &serving.shards {
++    for _ in &serving.shards.0 {
+         let listener = TcpListener::bind_shared(bound, backlog)?.with_budget(budget.clone());
+         bound = listener.local_addr()?;
+         listeners.push(listener);
+     }
+-    for ((cells, holder), listener) in serving.shards.iter().zip(holders).zip(listeners) {
++    for ((cells, holder), listener) in serving.shards.0.iter().zip(holders).zip(listeners) {
+         let count = HeldCell::retained(cells.count);
+         let ended = HeldCell::retained(cells.ended);
+         let handler = handler.clone();
+@@ -410,15 +553,20 @@ where
+     H: Fn(TcpStream) -> F,
+     F: Future<Output = ()> + 'static,
+ {
++    let mut asked = false;
+     loop {
+         match listener.accept().await {
+             Ok(mut stream) => {
++                asked = false;
+                 stream.count_in(count);
+                 // A shard whose arena is full drops the connection (closed); the slot comes back with it.
+                 let _ = crate::futures::spawn_detached(handler(stream));
+             }
+-            Err(error) if exhausted(&error) && open(count) > 0 => {
+-                if let Err(error) = (Returned { counts: &[count] }).await {
++            Err(error) if exhausted(&error) && any_open(count) => {
++                asked = !asked;
++                if asked {
++                    ask_for_closes(count);
++                } else if let Err(error) = (Returned { count }).await {
+                     record_end(ended, &error);
+                     return;
+                 }
+@@ -453,6 +601,7 @@ where
+ /// The acceptor's loop ([`Serving::hand_off`]).
+ async fn accept_and_hand_off<L, H, F>(
+     listener: &L,
++    placement: SocketPlacement,
+     targets: &[(SlotHolder, HeldCell)],
+     ended: CellRef,
+     handler: H,
+@@ -461,18 +610,18 @@ async fn accept_and_hand_off<L, H, F>(
+     H: Fn(L::Stream) -> F + Clone + Send + 'static,
+     F: Future<Output = ()> + 'static,
+ {
+-    let counts: Vec<CellRef> = targets.iter().map(|(_, count)| count.get()).collect();
+     let here = registry::with_current(|context| context.id);
++    let count = placement.counts;
++    let mut asked = false;
+     loop {
+         match listener.accept().await {
+             Ok(mut stream) => {
+-                let Some((holder, count)) =
+-                    targets.iter().min_by_key(|(_, count)| open(count.get()))
+-                else {
++                asked = false;
++                let Some((holder, count)) = placement.takes(targets) else {
+                     continue;
+                 };
+                 let holder = *holder;
+-                stream.count_in(count.get());
++                stream.count_in(Count(count.get()));
+                 if here == Some(holder.shard()) {
+                     let _ = crate::futures::spawn_detached(handler(stream));
+                     continue;
+@@ -490,8 +639,11 @@ async fn accept_and_hand_off<L, H, F>(
+                 // (closed) and its slot.
+                 let _ = registry::send_control_to_holder(holder, Control::Spawn(request));
+             }
+-            Err(error) if exhausted(&error) && counts.iter().any(|count| open(*count) > 0) => {
+-                if let Err(error) = (Returned { counts: &counts }).await {
++            Err(error) if exhausted(&error) && any_open(count) => {
++                asked = !asked;
++                if asked {
++                    ask_for_closes(count);
++                } else if let Err(error) = (Returned { count }).await {
+                     record_end(ended, &error);
+                     return;
+                 }
+@@ -503,3 +655,1026 @@ async fn accept_and_hand_off<L, H, F>(
+         }
+     }
+ }
++
++// --------------------------------------------------------------------------------------- the placement
++
++/// Shape: the blocks a window is judged by, as many as the wake probe has rounds. Five of one count all faster
++/// than five of another come about by chance once in C(10, 5) = 252 windows.
++const BLOCKS: usize = 5;
++
++/// Two windows of requests at two counts, or at one at two times, differ where every block of the one was
++/// faster than every block of the other: by more, that is, than the blocks of either spread.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Window {
++    /// The fastest block's mean, ready to answered, nanoseconds.
++    fastest: u64,
++    /// The slowest block's.
++    slowest: u64,
++}
++
++impl Window {
++    fn of(means: &[u64; BLOCKS]) -> Self {
++        Self {
++            fastest: means.iter().copied().min().unwrap_or(0),
++            slowest: means.iter().copied().max().unwrap_or(0),
++        }
++    }
++
++    fn faster_than(self, other: Self) -> bool {
++        self.slowest < other.fastest
++    }
++}
++
++/// Which way from the count kept the next one lies.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Toward {
++    Fewer,
++    More,
++}
++
++impl Toward {
++    fn turned(self) -> Self {
++        match self {
++            Self::Fewer => Self::More,
++            Self::More => Self::Fewer,
++        }
++    }
++
++    /// The count one shard on from `count`, of 1 to `shards`.
++    fn next(self, count: usize, shards: usize) -> Option<usize> {
++        match self {
++            Self::Fewer => count.checked_sub(1).filter(|count| *count > 0),
++            Self::More => count.checked_add(1).filter(|count| *count <= shards),
++        }
++    }
++}
++
++/// What the window under way is for.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Stage {
++    /// The count kept, for this window and `rest` more before another count is tried.
++    Keeping { rest: u64 },
++    /// A count tried, against the kept one's window before it.
++    Trying { against: Window },
++}
++
++/// How many shards serve sockets: the count answering soonest, found a shard at a time.
++///
++/// From the count kept it tries the next, and the one after while the windows are too close to tell apart, for
++/// one shard in eighteen changes a request's time by less than a window resolves. A count whose requests took
++/// less is kept, and the search goes on from there; one whose requests took more ends that way, and the other
++/// is tried. Both ways done, the count rests for twice as many windows as it did last time, so a load that
++/// stays keeps its count for all but a vanishing share of its requests. A window of the kept count that differs
++/// from the one the search began with tells that the load changed, however slowly it did, and the search starts
++/// again at once.
++#[derive(Debug)]
++struct Climb {
++    shards: usize,
++    /// The count in force.
++    count: usize,
++    /// The count that answered soonest yet.
++    kept: usize,
++    toward: Toward,
++    /// Whether the other way from the count kept was tried already.
++    turned: bool,
++    /// How many windows the count rests for once both ways were tried.
++    rest: u64,
++    stage: Stage,
++    /// The kept count's window when the search beside it began.
++    began: Option<Window>,
++}
++
++impl Climb {
++    /// Every shard serves until it is measured that fewer answer sooner.
++    fn new(shards: usize) -> Self {
++        Self {
++            shards,
++            count: shards,
++            kept: shards,
++            toward: Toward::Fewer,
++            turned: false,
++            rest: 1,
++            stage: Stage::Keeping { rest: 0 },
++            began: None,
++        }
++    }
++
++    /// Judges the window `seen` at the count in force, and sets the count of the next.
++    fn judge(&mut self, seen: Window) {
++        match self.stage {
++            Stage::Keeping { rest } => {
++                let changed = self
++                    .began
++                    .is_none_or(|began| seen.faster_than(began) || began.faster_than(seen));
++                if changed {
++                    self.start_over(seen);
++                }
++                match rest.checked_sub(1) {
++                    Some(rest) if !changed => self.stage = Stage::Keeping { rest },
++                    _ => self.try_on_from(self.kept, seen),
++                }
++            }
++            Stage::Trying { against } if seen.faster_than(against) => {
++                self.kept = self.count;
++                self.start_over(seen);
++                self.try_on_from(self.kept, seen);
++            }
++            Stage::Trying { against } if against.faster_than(seen) => self.give_up(),
++            Stage::Trying { against } => self.try_on_from(self.count, against),
++        }
++    }
++
++    /// The search begins again with the kept count's window `seen`: what was learned beside it was learned of
++    /// another count, or of another load.
++    fn start_over(&mut self, seen: Window) {
++        self.began = Some(seen);
++        self.turned = false;
++        self.rest = 1;
++    }
++
++    /// Tries the count after `from`; past the last, this way is done.
++    fn try_on_from(&mut self, from: usize, against: Window) {
++        match self.toward.next(from, self.shards) {
++            Some(count) => {
++                self.count = count;
++                self.stage = Stage::Trying { against };
++            }
++            None => self.give_up(),
++        }
++    }
++
++    /// Back to the count kept: to try the other way after its next window, or, with both done, to rest.
++    fn give_up(&mut self) {
++        self.count = self.kept;
++        self.toward = self.toward.turned();
++        let rest = if self.turned { self.rest } else { 0 };
++        if self.turned {
++            self.rest = self.rest.saturating_mul(2);
++        }
++        self.turned = !self.turned;
++        self.stage = Stage::Keeping { rest };
++    }
++}
++
++/// Requests answered, the time they took together and that of each squared: running totals, which wrap.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++struct Served {
++    requests: u64,
++    spent_ns: u64,
++    squares: u64,
++}
++
++impl Served {
++    fn and(self, other: Self) -> Self {
++        Self {
++            requests: self.requests.wrapping_add(other.requests),
++            spent_ns: self.spent_ns.wrapping_add(other.spent_ns),
++            squares: self.squares.wrapping_add(other.squares),
++        }
++    }
++
++    fn since(self, earlier: Self) -> Self {
++        Self {
++            requests: self.requests.wrapping_sub(earlier.requests),
++            spent_ns: self.spent_ns.wrapping_sub(earlier.spent_ns),
++            squares: self.squares.wrapping_sub(earlier.squares),
++        }
++    }
++
++    /// The mean time of a request, where any was answered.
++    fn mean(self) -> Option<u64> {
++        self.spent_ns.checked_div(self.requests)
++    }
++
++    /// How many requests a block takes for its mean to be as precise as the probes ask of theirs, by the spread
++    /// of these ([`sample_window`]).
++    fn asks(self) -> Option<u64> {
++        let mean = self.mean()?;
++        let square = self.squares.checked_div(self.requests)?;
++        let spread = square.saturating_sub(mean.saturating_mul(mean)).isqrt();
++        Some(sample_window(mean, spread))
++    }
++}
++
++/// The requests a [`Climb`] judges, block by block. The shard that closes a block takes this out of its place
++/// ([`Seat::pace`]), changes it and puts it back, so it has one owner at a time and no lock.
++#[derive(Debug)]
++struct Pace {
++    climb: Climb,
++    /// The window's blocks so far.
++    means: [u64; BLOCKS],
++    filled: usize,
++    /// The shards' totals when the window began, and when the block under way did.
++    opened: Served,
++    began: Served,
++    /// How many requests a block takes. By the spread of requests, not of blocks: what holds a whole block up, a
++    /// busy host above all, no longer block averages out, and a length that chased it would grow for good.
++    length: u64,
++    /// The count just changed: its sockets are on their way, and the block under way is let go unjudged.
++    moving: bool,
++    /// The connections open when the block under way began.
++    open: u64,
++}
++
++impl Pace {
++    fn new(shards: usize) -> Self {
++        Self {
++            climb: Climb::new(shards),
++            means: [0; BLOCKS],
++            filled: 0,
++            opened: Served::default(),
++            began: Served::default(),
++            length: shortest_block(),
++            moving: false,
++            open: 0,
++        }
++    }
++
++    /// The requests one shard answers before it closes the block: its share of them, and as many as there are
++    /// connections while they move, each moving once it has answered and waits.
++    fn share(&self) -> u64 {
++        let count = u64::try_from(self.climb.count).unwrap_or(u64::MAX).max(1);
++        let share = self.length.div_ceil(count);
++        if self.moving {
++            share.max(self.open)
++        } else {
++            share
++        }
++    }
++
++    /// Ends the block under way with the shards' totals `now` and `open` connections.
++    fn close(&mut self, now: Served, open: u64) {
++        let block = now.since(self.began);
++        self.began = now;
++        self.open = open;
++        if std::mem::take(&mut self.moving) {
++            self.opened = now;
++            return;
++        }
++        let Some(took) = block.mean() else { return };
++        if let Some(mean) = self.means.get_mut(self.filled) {
++            *mean = took;
++        }
++        self.filled = self.filled.saturating_add(1);
++        if self.filled < BLOCKS {
++            return;
++        }
++        // At most twice the last, so a request held up for long lengthens the next window and not the ones after.
++        let asked = now.since(self.opened).asks().unwrap_or(self.length);
++        self.length = asked.min(self.length.saturating_mul(2));
++        self.opened = now;
++        self.filled = 0;
++        let count = self.climb.count;
++        self.climb.judge(Window::of(&self.means));
++        self.moving = self.climb.count != count;
++    }
++}
++
++/// The fewest requests a mean is taken of.
++fn shortest_block() -> u64 {
++    u64::try_from(MIN_SAMPLES).unwrap_or(u64::MAX)
++}
++
++/// What one shard publishes of the socket requests it serves, kept in its registry entry. Shape: on cache lines
++/// of its own (the largest we target, Apple silicon's 128 bytes): the shard writes here at every request, and
++/// another shard reads it once a block.
++#[repr(align(128))]
++#[derive(Debug, Default)]
++pub(crate) struct Seat {
++    /// [`Served`].
++    requests: AtomicU64,
++    spent_ns: AtomicU64,
++    squares: AtomicU64,
++    /// The block the shard last saw under way, and the requests it had answered by then.
++    block: AtomicU64,
++    answered: AtomicU64,
++    /// The driver's wait that told the shard of the sockets it serves now, and when the first was taken up.
++    told: AtomicU64,
++    told_ns: AtomicU64,
++    /// The count the shard last had no connection to give up for.
++    spread: AtomicU64,
++    /// The first shard of its runtime ([`SlotHolder::pack`]), and how many shards lie before this one.
++    first: AtomicU64,
++    place: AtomicU64,
++    /// The runtime's [`Pace`], in its first shard's seat: a ring of one, empty while a shard closes a block.
++    pace: OnceLock<Box<Ring<Pace>>>,
++}
++
++impl Seat {
++    fn served(&self) -> Served {
++        Served {
++            requests: self.requests.load(Ordering::Relaxed),
++            spent_ns: self.spent_ns.load(Ordering::Relaxed),
++            squares: self.squares.load(Ordering::Relaxed),
++        }
++    }
++
++    /// Counts a request of the shard's own, and says how many it answered since the block `under_way` began.
++    fn answer(&self, spent_ns: u64, under_way: u64) -> u64 {
++        let served = self.served().and(Served {
++            requests: 1,
++            spent_ns,
++            squares: spent_ns.wrapping_mul(spent_ns),
++        });
++        // One shard writes these, so each is a load and a store.
++        self.spent_ns.store(served.spent_ns, Ordering::Relaxed);
++        self.squares.store(served.squares, Ordering::Relaxed);
++        self.requests.store(served.requests, Ordering::Relaxed);
++        let requests = served.requests;
++        if self.block.load(Ordering::Relaxed) != under_way {
++            self.block.store(under_way, Ordering::Relaxed);
++            self.answered
++                .store(requests.wrapping_sub(1), Ordering::Relaxed);
++        }
++        requests.wrapping_sub(self.answered.load(Ordering::Relaxed))
++    }
++}
++
++/// Format: the bits of [`Turn`]'s word its count takes, 1 to [`MAX_SHARDS`] (1,024).
++const COUNT_BITS: u32 = 11;
++const COUNT_MASK: u64 = (1 << COUNT_BITS) - 1;
++/// Format: the bits its block takes, below the generation's 32.
++const BLOCK_BITS: u32 = 21;
++const BLOCK_MASK: u64 = (1 << BLOCK_BITS) - 1;
++
++/// The block under way on a runtime's shards: one word, so a shard reads the count and its block together.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Turn {
++    /// The registration of the runtime's first shard, which no other runtime's is.
++    generation: u32,
++    /// Counts the blocks, wrapping.
++    block: u64,
++    /// How many of the runtime's shards serve sockets, 1 to all of them.
++    count: usize,
++}
++
++impl Turn {
++    fn pack(self) -> u64 {
++        u64::from(self.generation) << (BLOCK_BITS + COUNT_BITS)
++            | (self.block & BLOCK_MASK) << COUNT_BITS
++            | (u64::try_from(self.count).unwrap_or(u64::MAX) & COUNT_MASK)
++    }
++
++    fn unpack(word: u64) -> Self {
++        Self {
++            generation: u32::try_from(word >> (BLOCK_BITS + COUNT_BITS)).unwrap_or(0),
++            block: (word >> COUNT_BITS) & BLOCK_MASK,
++            count: usize::try_from(word & COUNT_MASK).unwrap_or(1),
++        }
++    }
++}
++
++/// What a runtime's shards are told: read by each at every request, on a line of its own that one shard writes
++/// once a block.
++#[repr(align(128))]
++struct Told {
++    /// [`Turn`].
++    turn: AtomicU64,
++    /// How many requests a shard answers before it closes the block ([`Pace::share`]).
++    share: AtomicU64,
++}
++
++/// Each runtime's, by its first shard's id: static as the registry's slots are, so a shard reads it with no pin
++/// and no handle to count, and a word that outlived its runtime is told by its generation.
++static TOLD: [Told; MAX_SHARDS] = [const {
++    Told {
++        turn: AtomicU64::new(0),
++        share: AtomicU64::new(0),
++    }
++}; MAX_SHARDS];
++
++/// Which shards serve a served address's connections ([`Serving::placement`], [`TcpStream::placement`]).
++///
++/// A runtime's sockets are served by its first [`SocketPlacement::active_shards`] shards: as many as answer
++/// soonest, found by measuring and followed as the load changes. The server tells it of each request
++/// ([`SocketPlacement::record_request`]), and moves a session that waits for its client where
++/// [`SocketPlacement::shed_target`] says ([`SocketPlacement::migrate`]). Until it is told of requests every
++/// shard serves, as the runtime's other work does throughout: a shared-memory listener
++/// ([`crate::shm::ShmListener`]) asks nothing of it.
++///
++/// A plain value, copied with no count to keep: one that outlived its runtime places nothing.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct SocketPlacement {
++    /// The runtime's first shard.
++    first: SlotHolder,
++    /// The address's count cell of that shard ([`Counts`]).
++    counts: CellRef,
++}
++
++impl SocketPlacement {
++    /// Seats `holders`, the runtime's shards in order, and starts its count at all of them, unless an address
++    /// served before this one did.
++    fn seat(self, holders: &[SlotHolder]) -> Result<(), RtError> {
++        for (place, holder) in (0u64..).zip(holders) {
++            let _ = registry::with_holder(*holder, |entry| {
++                let seat = &entry.sockets;
++                seat.place.store(place, Ordering::Relaxed);
++                seat.first.store(self.first.pack(), Ordering::Release);
++            });
++        }
++        let pace = Pace::new(holders.len());
++        let share = pace.share();
++        let ring = Ring::new(1)?;
++        let _ = ring.push(pace);
++        let ring = Box::new(ring);
++        let _ = registry::with_holder(self.first, |entry| entry.sockets.pace.set(ring));
++        let Some(told) = self.told() else {
++            return Ok(());
++        };
++        let seen = told.turn.load(Ordering::Acquire);
++        if Turn::unpack(seen).generation != self.first.generation() {
++            told.share.store(share, Ordering::Relaxed);
++            let turn = Turn {
++                generation: self.first.generation(),
++                block: 0,
++                count: holders.len(),
++            };
++            let _ =
++                told.turn
++                    .compare_exchange(seen, turn.pack(), Ordering::AcqRel, Ordering::Acquire);
++        }
++        Ok(())
++    }
++
++    /// The placement of the address whose count cell `count` is.
++    pub(super) fn of(count: CellRef) -> Option<Self> {
++        let here = shard_of(count)?;
++        let first =
++            registry::with_entry(here.0, |entry| entry.sockets.first.load(Ordering::Acquire))
++                .and_then(SlotHolder::unpack)?;
++        let counts = Counts::from(count)
++            .find(|count| shard_of(*count).is_some_and(|shard| shard.0 == first.shard()))?;
++        Some(Self { first, counts })
++    }
++
++    fn told(&self) -> Option<&'static Told> {
++        TOLD.get(usize::from(self.first.shard()))
++    }
++
++    /// The block under way, while the runtime is the one this was made for.
++    fn turn(&self) -> Option<Turn> {
++        let turn = Turn::unpack(self.told()?.turn.load(Ordering::Acquire));
++        Some(turn).filter(|turn| turn.generation == self.first.generation())
++    }
++
++    /// The calling shard's seat, where it is one of the runtime's.
++    fn here<R>(&self, f: impl FnOnce(&ShardContext, &Seat) -> R) -> Option<R> {
++        registry::with_current(|shard| {
++            let seat = &shard.entry?.sockets;
++            let ours = seat.first.load(Ordering::Relaxed) == self.first.pack();
++            ours.then(|| f(shard, seat))
++        })
++        .flatten()
++    }
++
++    /// How many of the runtime's shards serve sockets now: 1 to all of them, and 0 once the runtime is gone.
++    pub fn active_shards(&self) -> usize {
++        self.turn().map_or(0, |turn| turn.count)
++    }
++
++    /// When the shard was told that the socket the caller just waited for is ready, by the shard's clock
++    /// ([`crate::futures::now_ns`]): what [`SocketPlacement::record_request`]'s time is counted from. Asked for
++    /// as the wait ends.
++    ///
++    /// One wait of the driver's tells a shard of all that is ready, and a session polled behind the others
++    /// waited for them. So this is when the first session of that wait was taken up: a time counted from the
++    /// caller's own start would leave the wait out, and with it all that more shards are for.
++    pub fn ready_ns(&self) -> u64 {
++        self.here(|shard, seat| {
++            let (wait, now) = (shard.wait_epoch.get(), shard.now_ns());
++            if seat.told.load(Ordering::Relaxed) == wait {
++                return seat.told_ns.load(Ordering::Relaxed);
++            }
++            seat.told.store(wait, Ordering::Relaxed);
++            seat.told_ns.store(now, Ordering::Relaxed);
++            now
++        })
++        .unwrap_or_else(crate::futures::now_ns)
++    }
++
++    /// Counts a request answered on this shard, `elapsed` after its socket was ready
++    /// ([`SocketPlacement::ready_ns`]): the time the request waited for other sessions of the shard included.
++    /// Two loads and a few stores on the shard's own line; the shard that fills a block of requests judges it.
++    pub fn record_request(&self, elapsed: Duration) {
++        let Some(turn) = self.turn() else { return };
++        let share = self
++            .told()
++            .map_or(u64::MAX, |told| told.share.load(Ordering::Relaxed));
++        let answered = self.here(|_, seat| seat.answer(nanos(elapsed), turn.block));
++        if answered.is_some_and(|answered| answered >= share) {
++            self.close_block(turn);
++        }
++    }
++
++    /// Closes the block `turn` is of, unless another shard did or is about to.
++    #[cold]
++    fn close_block(&self, turn: Turn) {
++        let _ = registry::with_holder(self.first, |entry| {
++            let Some(place) = entry.sockets.pace.get() else {
++                return;
++            };
++            let Some(mut pace) = place.pop() else { return };
++            if let (Some(told), Some(now)) = (self.told(), self.turn())
++                && now.block == turn.block
++                && let Some((served, open)) = self.totals(pace.climb.shards)
++            {
++                pace.close(served, open);
++                told.share.store(pace.share(), Ordering::Relaxed);
++                let next = Turn {
++                    block: now.block.wrapping_add(1),
++                    count: pace.climb.count,
++                    ..now
++                };
++                told.turn.store(next.pack(), Ordering::Release);
++            }
++            let _ = place.push(pace);
++        });
++    }
++
++    /// What the runtime's `shards` answered together, and this address's open connections; `None` once the
++    /// address is served no more and its cells no longer name them all.
++    fn totals(&self, shards: usize) -> Option<(Served, u64)> {
++        let mut seen = 0usize;
++        let mut together = (Served::default(), 0u64);
++        for count in Counts::from(self.counts) {
++            let served = registry::with_entry(shard_of(count)?.0, |entry| entry.sockets.served())?;
++            together = (
++                together.0.and(served),
++                together.1.saturating_add(open(count)),
++            );
++            seen = seen.saturating_add(1);
++        }
++        if seen != shards {
++            return None;
++        }
++        Some(together)
++    }
++
++    /// Where a new connection goes: the shard with the fewest open among those that serve sockets, or, where
++    /// not even that one has room ([`has_room`]), among them all.
++    fn takes<'a>(
++        &self,
++        targets: &'a [(SlotHolder, HeldCell)],
++    ) -> Option<&'a (SlotHolder, HeldCell)> {
++        let least = |among: usize| {
++            targets
++                .iter()
++                .take(among)
++                .min_by_key(|(_, count)| open(count.get()))
++        };
++        least(self.active_shards())
++            .filter(|(_, count)| has_room(open(count.get())))
++            .or_else(|| least(targets.len()))
++    }
++
++    /// Where the calling shard should move a session that waits for its client, or `None` to keep it: a shard
++    /// that no longer serves sockets moves them all to the shards that do, and once the count changed, one that
++    /// does moves what it has over the least-loaded's, so a shard added gets its share. Each move evens two
++    /// shards out, so the moves end. A few loads of the shard's own line while there is nothing to move.
++    pub fn shed_target(&self) -> Option<ShardId> {
++        let turn = self.turn()?;
++        let count = u64::try_from(turn.count).unwrap_or(u64::MAX);
++        let place = self
++            .here(|_, seat| {
++                let place = seat.place.load(Ordering::Relaxed);
++                let spread = seat.spread.load(Ordering::Relaxed);
++                Some(place).filter(|place| *place >= count || spread != count)
++            })
++            .flatten()?;
++        let target = self.spreads(turn.count, place);
++        if target.is_none() {
++            let _ = self.here(|_, seat| seat.spread.store(count, Ordering::Relaxed));
++        }
++        target
++    }
++
++    /// The least-loaded of the first `count` shards, where the shard at `place` has a session to give it.
++    #[cold]
++    fn spreads(&self, count: usize, place: u64) -> Option<ShardId> {
++        let least = Counts::from(self.counts)
++            .take(count)
++            .min_by_key(|count| open(*count))?;
++        let serves = usize::try_from(place).is_ok_and(|place| place < count);
++        let held = usize::try_from(place)
++            .ok()
++            .and_then(|place| Counts::from(self.counts).nth(place))
++            .map_or(0, open);
++        let evens = !serves || held > open(least).saturating_add(1);
++        shard_of(least).filter(|_| evens && has_room(open(least)))
++    }
++
++    /// Moves `stream` and its session's `state` to the shard `target`, where `resume` goes on with both: its
++    /// future is made there, so it never crosses a thread and need not be `Send`. Called on the stream's shard,
++    /// with no wait on the stream under way. Never waits.
++    ///
++    /// The connection keeps its budget slot and is counted on `target` from here on. Refused with the stream and
++    /// the state as they were, still counted here: `ShardGone` where `target` serves no connection of this
++    /// address or is shutting down, `ControlFull` where its queue is, `Capacity` at the cell table's bound, and
++    /// `NotOnShardThread` off a shard. Where `target` turns out to have no task to spare the session comes back,
++    /// and `resume` goes on with it here.
++    pub fn migrate<S, T, H, F>(
++        &self,
++        stream: T,
++        state: S,
++        target: ShardId,
++        resume: H,
++    ) -> Result<(), (T, S, RtError)>
++    where
++        S: Send + 'static,
++        T: MovableStream,
++        H: FnOnce(T, S) -> F + Send + 'static,
++        F: Future<Output = ()> + 'static,
++    {
++        let Some(here) = registry::current_shard() else {
++            return Err((stream, state, RtError::NotOnShardThread));
++        };
++        let moving = Moving {
++            stream,
++            state,
++            resume,
++            left: ShardId(here),
++        };
++        moving
++            .to(target)
++            .map_err(|(moving, refusal)| (moving.stream, moving.state, refusal))
++    }
++}
++
++/// Whether a shard with `open` of an address's connections takes another for sure: a session handed over holds
++/// two of its tasks until it runs, the one that brought it and its own. The caller's shard stands for every
++/// other of its runtime, which are built alike.
++fn has_room(open: u64) -> bool {
++    registry::with_current(|shard| shard.tasks.capacity())
++        .and_then(|tasks| u64::try_from(tasks).ok())
++        .is_some_and(|tasks| open.saturating_mul(2) < tasks)
++}
++
++/// A session between two shards.
++struct Moving<S, T, H> {
++    stream: T,
++    state: S,
++    resume: H,
++    /// The shard it left.
++    left: ShardId,
++}
++
++impl<S, T, H, F> Moving<S, T, H>
++where
++    S: Send + 'static,
++    T: MovableStream,
++    H: FnOnce(T, S) -> F + Send + 'static,
++    F: Future<Output = ()> + 'static,
++{
++    /// Sends the session to `target`, or hands it back whole. The stream goes as it is, its socket withdrawn
++    /// from this shard's driver as `target` takes it: every refusal comes before that.
++    fn to(mut self, target: ShardId) -> Result<(), (Self, RtError)> {
++        let gone = RtError::ShardGone { shard: target.0 };
++        let Some(from) = self.stream.counted_in() else {
++            return Err((self, gone));
++        };
++        let from = HeldCell::retained(from.0);
++        let count = Counts::from(from.get()).find(|count| shard_of(*count) == Some(target));
++        let (Some(count), Some(holder)) = (count, registry::holder_of(target.0)) else {
++            return Err((self, gone));
++        };
++        let (sender, receiver) = match oneshot::<Parcel<S, T, H, F>>() {
++            Ok(ends) => ends,
++            Err(refusal) => return Err((self, refusal)),
++        };
++        let launch = async move {
++            if let Ok(parcel) = receiver.await {
++                // Refused a task, the session drops in its parcel, which takes it back.
++                let _ = crate::futures::spawn_detached(parcel.opened());
++            }
++        };
++        let request = Box::new(SpawnRequest::new(Box::pin(launch), None));
++        if let Err(refusal) = registry::send_control_to_holder(holder, Control::Spawn(request)) {
++            return Err((self, refusal));
++        }
++        self.stream.count_in(Count(count));
++        let Err(unsent) = sender.send(Parcel {
++            moving: Some(self),
++            session: std::marker::PhantomData,
++        }) else {
++            return Ok(());
++        };
++        let (SyncError::Closed(mut parcel)
++        | SyncError::Full(mut parcel)
++        | SyncError::NotOnShardThread(mut parcel)) = unsent;
++        match parcel.moving.take() {
++            Some(mut moving) => {
++                moving.stream.count_in(Count(from.get()));
++                Err((moving, gone))
++            }
++            None => Ok(()),
++        }
++    }
++
++    /// Goes on with the session on the current shard.
++    async fn resumed(self) {
++        let (owned, slot) = self.stream.into_parts();
++        if let Ok(stream) = T::from_parts(owned, slot) {
++            (self.resume)(stream, self.state).await;
++        }
++    }
++}
++
++/// A session on its way. Dropped unopened, for its target had no task to spare, it goes back to the shard it
++/// left, whose own task for it ended; a session that has none there either closes.
++struct Parcel<S, T, H, F>
++where
++    S: Send + 'static,
++    T: MovableStream,
++    H: FnOnce(T, S) -> F + Send + 'static,
++    F: Future<Output = ()> + 'static,
++{
++    moving: Option<Moving<S, T, H>>,
++    session: std::marker::PhantomData<fn() -> F>,
++}
++
++impl<S, T, H, F> Parcel<S, T, H, F>
++where
++    S: Send + 'static,
++    T: MovableStream,
++    H: FnOnce(T, S) -> F + Send + 'static,
++    F: Future<Output = ()> + 'static,
++{
++    /// Takes the session out on the current shard and goes on with it.
++    async fn opened(mut self) {
++        let moving = self.moving.take();
++        drop(self);
++        if let Some(moving) = moving {
++            moving.resumed().await;
++        }
++    }
++}
++
++impl<S, T, H, F> Drop for Parcel<S, T, H, F>
++where
++    S: Send + 'static,
++    T: MovableStream,
++    H: FnOnce(T, S) -> F + Send + 'static,
++    F: Future<Output = ()> + 'static,
++{
++    fn drop(&mut self) {
++        let Some(mut moving) = self.moving.take() else {
++            return;
++        };
++        let left = moving.left;
++        let count = moving
++            .stream
++            .counted_in()
++            .and_then(|count| Counts::from(count.0).find(|count| shard_of(*count) == Some(left)));
++        let (Some(count), Some(holder)) = (count, registry::holder_of(left.0)) else {
++            return;
++        };
++        moving.stream.count_in(Count(count));
++        let launch = async move {
++            let _ = crate::futures::spawn_detached(moving.resumed());
++        };
++        let request = Box::new(SpawnRequest::new(Box::pin(launch), None));
++        let _ = registry::send_control_to_holder(holder, Control::Spawn(request));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::machine::stats::Xorshift;
++
++    /// Runs `climb` for `windows` windows of a load that takes `took(count)` at each count, every block alike,
++    /// and returns the count each window was judged at.
++    fn climbed(climb: &mut Climb, windows: usize, took: impl Fn(usize) -> u64) -> Vec<usize> {
++        (0..windows)
++            .map(|_| {
++                let count = climb.count;
++                climb.judge(Window::of(&[took(count); BLOCKS]));
++                count
++            })
++            .collect()
++    }
++
++    /// A load answered soonest by `best` shards, a shard's difference either way costing `step`.
++    fn soonest_at(best: usize, step: u64) -> impl Fn(usize) -> u64 {
++        move |count| 10_000 + step * u64::try_from(count.abs_diff(best)).unwrap()
++    }
++
++    /// Do: climb from 18 shards where four answer soonest, as point SELECTs' do on macOS; then where all 18 do, as
++    /// batches of 64 do and as a system without the lock does. Expect: down a shard a window to four, one past it
++    /// and back; then, from the window that tells of the change, up a shard a window to 18.
++    #[test]
++    fn the_count_steps_down_to_the_fewest_that_answer_sooner_and_up_again() {
++        let mut climb = Climb::new(18);
++        let down = climbed(&mut climb, 18, soonest_at(4, 100));
++        assert_eq!(down[..16], (3..=18).rev().collect::<Vec<_>>());
++        assert_eq!((climb.kept, &down[16..]), (4, &[4, 5][..]));
++        let up = climbed(&mut climb, 40, soonest_at(18, 100));
++        assert_eq!(climb.kept, 18, "{up:?}");
++        let steps = up.windows(2).filter(|pair| pair[1] == pair[0] + 1).count();
++        assert!(steps >= 13, "a shard at a time: {up:?}");
++        assert!(
++            up.iter().position(|count| *count == 18).unwrap() <= 18,
++            "{up:?}"
++        );
++    }
++
++    /// Do: keep one load on a climb that found its count, for a thousand windows. Expect: the count kept
++    /// throughout, left for a window on each side between rests that double: ten rests at most fit (1 + 2 + … +
++    /// 512 is 1,023), so twenty windows away at most; and no longer left at all where there is nothing beside it.
++    #[test]
++    fn a_load_that_stays_keeps_its_count() {
++        for best in [1, 4, 18] {
++            let mut climb = Climb::new(18);
++            climbed(&mut climb, 64, soonest_at(best, 100));
++            let counts = climbed(&mut climb, 1_000, soonest_at(best, 100));
++            let away = counts.iter().filter(|count| **count != best).count();
++            assert!(away <= 20, "{away} windows away from {best}");
++            assert_eq!(climb.kept, best);
++        }
++        let mut one = Climb::new(1);
++        assert!(
++            climbed(&mut one, 1_000, |_| 7)
++                .iter()
++                .all(|count| *count == 1)
++        );
++    }
++
++    /// Do: rest on a count for long, then let the load change in the midst of a window, and another drift a little
++    /// a window, each too little to tell from the one before. Expect: both told, the first by the next window.
++    #[test]
++    fn a_change_is_told_however_it_falls_on_the_windows() {
++        let mut climb = Climb::new(18);
++        climbed(&mut climb, 1_000, soonest_at(4, 100));
++        while climb.stage == (Stage::Keeping { rest: 0 }) || climb.count != 4 {
++            climb.judge(Window::of(&[soonest_at(4, 100)(climb.count); BLOCKS]));
++        }
++        climb.judge(Window::of(&[10_000, 10_000, 30_000, 50_000, 50_000]));
++        assert_eq!(climb.count, 4, "a window of both loads tells neither apart");
++        climb.judge(Window::of(&[50_000; BLOCKS]));
++        assert_ne!(climb.count, 4, "the search began again");
++
++        let mut climb = Climb::new(18);
++        climbed(&mut climb, 1_000, soonest_at(4, 100));
++        let drifts = (0..200u64).map(|window| 10_000 + 10 * window);
++        let wide = |took: u64| [took - 50, took - 20, took, took + 20, took + 50];
++        let mut counts = Vec::new();
++        for took in drifts {
++            counts.push(climb.count);
++            climb.judge(Window::of(&wide(took)));
++        }
++        let away = counts.iter().filter(|count| **count != 4).count();
++        assert!(away >= 10, "{away} windows spent looking: {counts:?}");
++    }
++
++    /// Do: climb where the shards make no difference. Expect: every count tried and none kept but the first, for
++    /// no other answered sooner.
++    #[test]
++    fn a_count_that_answers_no_sooner_is_not_kept() {
++        let mut climb = Climb::new(6);
++        let counts = climbed(&mut climb, 200, |_| 5_000);
++        assert_eq!(climb.kept, 6);
++        assert_eq!(counts[..7], [6, 5, 4, 3, 2, 1, 6]);
++    }
++
++    /// `requests` that each took `took`.
++    fn alike(requests: u64, took: u64) -> Served {
++        Served {
++            requests,
++            spent_ns: requests * took,
++            squares: requests * took * took,
++        }
++    }
++
++    /// The requests of one block, whose mean is `took` give or take a twentieth, drawn from `rng`.
++    fn block(pace: &Pace, rng: &mut Xorshift, took: u64) -> Served {
++        let requests = pace.share() * u64::try_from(pace.climb.count).unwrap();
++        let off = u64::try_from(rng.below(101)).unwrap();
++        alike(requests, took * 95 / 100 + took * off / 1_000)
++    }
++
++    /// Do: pace a load whose blocks differ by a tenth between the fastest and the slowest, and whose requests
++    /// take 2.4 % less for each shard fewer down to six, as 18 to nine shards measured (2.4 % a shard): less than
++    /// any one window tells. Then let the load change to one every shard is for. Expect: the count found all the
++    /// same, within what a window tells of the soonest, and within it again after the change.
++    #[test]
++    fn steps_too_small_to_tell_add_up_to_one_that_is_told() {
++        let mut rng = Xorshift::new(Xorshift::SEED);
++        let mut pace = Pace::new(18);
++        let mut served = Served::default();
++        let mut run = |pace: &mut Pace, blocks: usize, took: &dyn Fn(usize) -> u64| {
++            for _ in 0..blocks {
++                served = served.and(block(pace, &mut rng, took(pace.climb.count)));
++                pace.close(served, 32);
++            }
++        };
++        let fewer = |count: usize| 10_000 + 240 * u64::try_from(count.abs_diff(6)).unwrap();
++        run(&mut pace, 3_000, &fewer);
++        let kept = fewer(pace.climb.kept);
++        assert!(kept <= 11_000, "{:?} takes {kept}", pace.climb);
++        let more = |count: usize| 200_000 / u64::try_from(count).unwrap();
++        run(&mut pace, 3_000, &more);
++        assert!(more(pace.climb.kept) <= 200_000 / 18 * 11 / 10);
++    }
++
++    /// Do: end a window that lowers the count, then a block of requests that waited on moving sockets, a
++    /// thousand times slower. Expect: that block is let go, as long as every open connection needs to move, and
++    /// the count judged by the ones after it.
++    #[test]
++    fn the_block_in_which_sockets_move_is_not_judged() {
++        let mut pace = Pace::new(2);
++        let mut served = Served::default();
++        let mut end = |pace: &mut Pace, took: u64| {
++            served = served.and(alike(pace.share(), took));
++            pace.close(served, 5_000);
++        };
++        for _ in 0..BLOCKS {
++            end(&mut pace, 1_000);
++        }
++        assert_eq!((pace.climb.count, pace.moving), (1, true));
++        assert_eq!(pace.share(), 5_000, "one for each open connection");
++        end(&mut pace, 1_000_000);
++        for _ in 0..BLOCKS {
++            end(&mut pace, 500);
++        }
++        assert_eq!(pace.climb.kept, 1, "judged by the blocks after the move");
++    }
++
++    /// Do: pace requests all alike; then ones that take nothing or twice the mean, whose spread is their mean; then
++    /// blocks a tenth apart, of requests alike; then one request held a second. Expect: the fewest requests a mean
++    /// is taken of; then the 1,600 that spread asks (⌈1.96 / 0.05⌉², 40 squared), reached by doubling and not
++    /// passed; the fewest again, for longer blocks tell no more of what holds whole blocks up; and one doubling for
++    /// the request held.
++    #[test]
++    fn a_block_is_as_long_as_the_spread_of_its_requests_asks() {
++        let mut pace = Pace::new(1);
++        let mut served = Served::default();
++        let mut window = |pace: &mut Pace, block: &dyn Fn(usize, u64) -> Served| {
++            for at in 0..BLOCKS {
++                served = served.and(block(at, pace.length));
++                pace.close(served, 0);
++            }
++            pace.length
++        };
++        let floor = shortest_block();
++        let same = |_, requests| alike(requests, 4_000);
++        assert_eq!(window(&mut pace, &same), floor);
++        let spread = |_, requests: u64| Served {
++            requests,
++            spent_ns: requests * 4_000,
++            squares: requests * 8_000 * 8_000 / 2,
++        };
++        let lengths = [0; 8].map(|_| window(&mut pace, &spread));
++        let [two, four, eight, sixteen] = [2, 4, 8, 16].map(|times| times * floor);
++        assert_eq!(lengths[..4], [two, four, eight, sixteen]);
++        assert_eq!(lengths[4..], [1_600; 4]);
++        let apart = |at, requests| alike(requests, [3_800, 4_200, 3_900, 4_100, 4_000][at]);
++        assert_eq!(window(&mut pace, &apart), floor);
++        let held = |at, requests| match at {
++            2 => alike(requests - 1, 4_000).and(alike(1, 1_000_000_000)),
++            _ => alike(requests, 4_000),
++        };
++        assert_eq!(window(&mut pace, &held), two);
++        assert_eq!(window(&mut pace, &same), floor);
++    }
++
++    /// The word a shard reads at every request holds the widest values of each part.
++    #[test]
++    fn a_turns_word_holds_its_parts() {
++        for (generation, block, count) in [
++            (2, 0, 1),
++            (u32::MAX, BLOCK_MASK, MAX_SHARDS),
++            (7, 1 << 20, 18),
++        ] {
++            let turn = Turn {
++                generation,
++                block,
++                count,
++            };
++            assert_eq!(Turn::unpack(turn.pack()), turn);
++        }
++        let wrapped = Turn {
++            generation: 9,
++            block: BLOCK_MASK + 1,
++            count: 3,
++        };
++        assert_eq!(
++            Turn::unpack(wrapped.pack()),
++            Turn {
++                block: 0,
++                ..wrapped
++            }
++        );
++    }
++
++    /// The totals wrap, and what was served between two of them does not.
++    #[test]
++    fn totals_that_wrapped_still_tell_what_was_served_between() {
++        let before = Served {
++            requests: u64::MAX,
++            spent_ns: u64::MAX - 5,
++            squares: u64::MAX - 1,
++        };
++        let between = alike(3, 30);
++        assert_eq!(before.and(between).since(before), between);
++    }
++}
+diff --git a/crates/hyper-rt/tests/local_serve.rs b/crates/hyper-rt/tests/local_serve.rs
+index a2abff4746437b16f57ae33ef10ede4d1ca340e5..282420ea86a2f5f8022b4b40b6d974d2415acb12 100644
+--- a/crates/hyper-rt/tests/local_serve.rs
++++ b/crates/hyper-rt/tests/local_serve.rs
+@@ -303,3 +303,49 @@ fn a_local_listener_closes_and_counts_a_connection_past_its_budget() {
+     })
+     .unwrap();
+ }
++
++/// Do (T-T1-RT-LOCAL-READ-1): on a connected pair, read without waiting while nothing came; wait for readiness and
++/// read what the other end then sent, in two reads and a third; then have the other end close, wait and read
++/// again. Expect: nothing to read, the bytes in order, nothing more, and the end.
++#[test]
++fn a_local_stream_waits_for_readiness_and_reads_without_waiting() {
++    let path = SocketPath::new("tryread");
++    let at = path.to_path_buf();
++    LocalRuntime::new(&config(1))
++        .unwrap()
++        .block_on(async move {
++            let listener = LocalListener::bind(&at, 1).unwrap();
++            let client = LocalStream::connect(&at).await.unwrap();
++            let served = listener.accept().await.unwrap();
++            let mut buf = [0u8; 4];
++            assert_eq!(served.try_read(&mut buf).unwrap(), None);
++            hyper_rt::futures::spawn(async move {
++                client.write_all(b"unread").await.unwrap();
++                hyper_rt::futures::sleep(1_000_000).await.unwrap();
++                drop(client);
++            })
++            .unwrap();
++            let readable = || async {
++                within(HANG_NS, served.readable())
++                    .await
++                    .unwrap()
++                    .expect("ready within the hang guard")
++                    .unwrap();
++            };
++            readable().await;
++            assert_eq!(served.try_read(&mut buf).unwrap(), Some(4));
++            assert_eq!(&buf, b"unre");
++            assert_eq!(served.try_read(&mut buf).unwrap(), Some(2));
++            assert_eq!(&buf[..2], b"ad");
++            assert_eq!(served.try_read(&mut buf).unwrap(), None);
++            // Readiness may be told once more for what was read already.
++            loop {
++                readable().await;
++                match served.try_read(&mut buf).unwrap() {
++                    None => {}
++                    ended => break assert_eq!(ended, Some(0)),
++                }
++            }
++        })
++        .unwrap();
++}
+diff --git a/crates/hyper-rt/tests/shm_turns.rs b/crates/hyper-rt/tests/shm_turns.rs
+index de9feca6ab6db066ecc4199b291fc4aa0f9a1e89..548108aed18404bbb226c7597607141dc3674b5a 100644
+--- a/crates/hyper-rt/tests/shm_turns.rs
++++ b/crates/hyper-rt/tests/shm_turns.rs
+@@ -1,5 +1,7 @@
+-//! [`hyper_rt::shm`] under a closed loop whose sides sleep and spin by turns: no doorbell is lost. Alone in
+-//! its file, for it keeps two cores busy and `shm_ring.rs` measures its own process's CPU.
++//! [`hyper_rt::shm`] under a closed loop whose sides sleep and spin by turns: no doorbell is lost. And the turns
++//! its accepting shards take: every shard serves, whatever the count of those that serve sockets, and an accept
++//! given up loses no connection. Apart from `shm_ring.rs`, for these keep cores busy and it measures its own
++//! process's CPU.
+ 
+ #![allow(
+     clippy::unwrap_used,
+@@ -83,3 +85,153 @@ fn no_ring_is_lost_while_the_sides_sleep_and_spin_by_turns() {
+         .expect("a side slept through its doorbell");
+     serving.join().unwrap();
+ }
++
++#[cfg(unix)]
++mod accepting {
++    use std::path::PathBuf;
++    use std::sync::{Arc, mpsc};
++    use std::time::Duration;
++
++    use hyper_rt::local::{self, LocalStream};
++    use hyper_rt::runtime::{Runtime, RuntimeConfig};
++    use hyper_rt::shm::{MIN_RING_BYTES, ShmChannel, ShmListener};
++    use hyper_rt::tcp::ConnectionBudget;
++
++    const SHARDS: u16 = 4;
++    /// Hang guard, as the test above's: a step takes microseconds.
++    const HANG: Duration = Duration::from_secs(60);
++
++    fn start() -> Runtime {
++        Runtime::start(&RuntimeConfig {
++            shards: SHARDS,
++            tasks_per_shard: 64,
++            timers_per_shard: 64,
++            interests_per_shard: 64,
++            ring_entries: 64,
++            step_budget_ns: 1_000_000_000,
++            timer_tick_ns: 10_000,
++            batch: 32,
++            pin: false,
++            cores: Vec::new(),
++            page_bytes: 4096,
++            spin_ns: 0,
++            wake_tracking: None,
++            latency_objective_ns: None,
++        })
++        .unwrap()
++    }
++
++    struct SocketPath(PathBuf);
++
++    impl SocketPath {
++        fn new(name: &str) -> Self {
++            let path = std::env::temp_dir().join(format!("hst-{}-{name}.sock", std::process::id()));
++            let _ = std::fs::remove_file(&path);
++            Self(path)
++        }
++    }
++
++    impl Drop for SocketPath {
++        fn drop(&mut self) {
++            let _ = std::fs::remove_file(&self.0);
++        }
++    }
++
++    /// Has every shard of `runtime` accept on `path`'s listener and tell each channel which shard it is, giving
++    /// an accept up after `patience` nanoseconds where one is given.
++    fn accept_on_every_shard(runtime: &Runtime, path: &SocketPath, patience: Option<u64>) {
++        let listener = Arc::new(ShmListener::bind(&path.0, MIN_RING_BYTES).unwrap());
++        for shard in runtime.shard_ids() {
++            let (listener, shard) = (Arc::clone(&listener), *shard);
++            let accepts = async move {
++                let mut patience = patience.map(|most| (most, u64::from(shard.0) + 1));
++                loop {
++                    let accepted = match &mut patience {
++                        None => Some(listener.accept().await),
++                        Some((most, seed)) => {
++                            *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
++                            hyper_rt::futures::within((*seed >> 33) % *most, listener.accept())
++                                .await
++                                .unwrap()
++                        }
++                    };
++                    // A handshake given up in its midst closes its client, which connects again.
++                    let Some(Ok(mut channel)) = accepted else {
++                        continue;
++                    };
++                    hyper_rt::futures::spawn_detached(async move {
++                        channel.send(&shard.0.to_le_bytes()).await.unwrap();
++                        let _ = channel.recv_into(&mut [0u8; 8]).await;
++                    })
++                    .unwrap();
++                }
++            };
++            runtime.spawn_on(shard, accepts).unwrap();
++        }
++    }
++
++    /// Connects to `path`, again where the accept was given up midway, and reads which shard serves.
++    fn connect(path: &SocketPath) -> (u16, ShmChannel) {
++        loop {
++            let Ok(mut channel) = ShmChannel::connect_blocking(&path.0) else {
++                continue;
++            };
++            let mut shard = [0u8; 2];
++            if channel.recv_blocking(&mut shard, Some(HANG)) == Ok(2) {
++                return (u16::from_le_bytes(shard), channel);
++            }
++        }
++    }
++
++    /// Do: bring the count of shards that serve sockets to one of four, then connect eight clients over shared
++    /// memory. Expect: two served on each shard: the count is the sockets' alone.
++    #[test]
++    fn every_shard_serves_shared_memory_whatever_the_sockets_count() {
++        let runtime = start();
++        let (sockets, rings) = (SocketPath::new("count"), SocketPath::new("rings"));
++        let budget = ConnectionBudget::new(1).unwrap();
++        let serving =
++            local::serve(&runtime, &sockets.0, 1, budget, |_: LocalStream| async {}).unwrap();
++        let placement = serving.placement();
++        accept_on_every_shard(&runtime, &rings, None);
++        let (done, told) = mpsc::channel();
++        runtime
++            .spawn_on(runtime.shard_ids()[0], async move {
++                while placement.active_shards() > 1 {
++                    let count = u64::try_from(placement.active_shards()).unwrap();
++                    placement.record_request(Duration::from_micros(10 * count));
++                }
++                done.send(()).unwrap();
++            })
++            .unwrap();
++        told.recv_timeout(HANG).unwrap();
++        let clients: Vec<_> = (0..8).map(|_| connect(&rings)).collect();
++        assert_eq!(placement.active_shards(), 1);
++        for shard in runtime.shard_ids() {
++            let served = clients.iter().filter(|(on, _)| *on == shard.0).count();
++            assert_eq!(served, 2, "shard {shard:?} of {clients:?}");
++        }
++        runtime.shutdown().unwrap();
++    }
++
++    /// Do: connect two hundred clients, one after another, to four shards that each give their accept up after a
++    /// seeded while of at most 50 µs and accept again. Expect: every client served: an accept given up hands its
++    /// turn on.
++    #[test]
++    fn an_accept_given_up_hands_its_turn_on() {
++        let runtime = start();
++        let path = SocketPath::new("given-up");
++        accept_on_every_shard(&runtime, &path, Some(50_000));
++        let (done, all_served) = mpsc::channel();
++        std::thread::spawn(move || {
++            for _ in 0..200 {
++                drop(connect(&path));
++            }
++            done.send(()).unwrap();
++        });
++        all_served
++            .recv_timeout(HANG)
++            .expect("a connection waited beside a turn nobody held");
++        runtime.shutdown().unwrap();
++    }
++}
+diff --git a/crates/hyper-rt/tests/socket_placement.rs b/crates/hyper-rt/tests/socket_placement.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8cf183126b9fc1175ed6e6c960bb6eed7f263059
+--- /dev/null
++++ b/crates/hyper-rt/tests/socket_placement.rs
+@@ -0,0 +1,897 @@
++//! Which shards serve sockets (`hyper_rt::tcp::SocketPlacement`): the count found by measuring requests,
++//! connections placed and sessions moved as it says, and every connection counted once wherever it went. Every
++//! wait runs under a hang guard ([`HANG`]), so a lost session fails the test instead of stalling the suite.
++
++// Test harness code: a panic here is a failed test (CLAUDE.md §1).
++#![allow(
++    clippy::unwrap_used,
++    clippy::expect_used,
++    clippy::panic,
++    clippy::indexing_slicing,
++    clippy::arithmetic_side_effects,
++    clippy::disallowed_macros,
++    clippy::disallowed_methods,
++    clippy::missing_panics_doc,
++    clippy::cognitive_complexity
++)]
++
++use std::ops::Deref;
++use std::path::{Path, PathBuf};
++use std::sync::mpsc;
++use std::time::Duration;
++
++use hyper_rt::error::RtError;
++use hyper_rt::futures::{now_ns, within, yield_now};
++use hyper_rt::local::{self, LocalListener, LocalStream};
++use hyper_rt::runtime::{LocalRuntime, Runtime, RuntimeConfig};
++use hyper_rt::shard::ShardId;
++use hyper_rt::task::Admission;
++use hyper_rt::tcp::{self, ConnectionBudget, Ipv4Addr, SocketAddr, SocketPlacement, TcpStream};
++
++/// Shape: the shards serving.
++const SHARDS: u16 = 4;
++/// Shape: the listener's accept queue: every connection may be pending at once.
++const BACKLOG: u32 = 64;
++/// Hang guard: how long any one wait may take before the test fails rather than hangs; a step takes
++/// microseconds.
++const HANG: Duration = Duration::from_secs(20);
++
++fn config(shards: u16, tasks: usize) -> RuntimeConfig {
++    RuntimeConfig {
++        shards,
++        tasks_per_shard: tasks,
++        timers_per_shard: 64,
++        interests_per_shard: 64,
++        ring_entries: 64,
++        step_budget_ns: 1_000_000_000,
++        timer_tick_ns: 100_000,
++        batch: 64,
++        pin: false,
++        cores: Vec::new(),
++        page_bytes: 4096,
++        spin_ns: 0,
++        wake_tracking: None,
++        latency_objective_ns: None,
++    }
++}
++
++/// A socket path of this test's own, short enough for `sun_path` (104 bytes on macOS), removed when it
++/// drops, so a failing test leaves no socket file behind.
++struct SocketPath(PathBuf);
++
++impl SocketPath {
++    fn new(name: &str) -> Self {
++        let path = std::env::temp_dir().join(format!("hrt-{}-{name}.sock", std::process::id()));
++        let _ = std::fs::remove_file(&path);
++        Self(path)
++    }
++}
++
++impl Deref for SocketPath {
++    type Target = Path;
++
++    fn deref(&self) -> &Path {
++        &self.0
++    }
++}
++
++impl Drop for SocketPath {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_file(&self.0);
++    }
++}
++
++/// `wait` under the hang guard.
++async fn guarded<T>(wait: impl Future<Output = T>) -> T {
++    within(u64::try_from(HANG.as_nanos()).unwrap(), wait)
++        .await
++        .unwrap()
++        .expect("within the hang guard")
++}
++
++/// Tells `placement` of requests from the shard `on`, each as long as `took` says at the count then in force,
++/// until `enough` of the requests told and the count. Returns the count before each request.
++fn tell(
++    rt: &Runtime,
++    on: ShardId,
++    placement: SocketPlacement,
++    took: fn(usize) -> u64,
++    enough: fn(usize, usize) -> bool,
++) -> mpsc::Receiver<Vec<usize>> {
++    let (done, told) = mpsc::channel();
++    rt.spawn_on(on, async move {
++        let mut counts = Vec::new();
++        while !enough(counts.len(), placement.active_shards()) {
++            assert!(counts.len() < 10_000_000, "the count never came");
++            let count = placement.active_shards();
++            placement.record_request(Duration::from_nanos(took(count)));
++            counts.push(count);
++            if counts.len() % 64 == 0 {
++                yield_now().await;
++            }
++        }
++        done.send(counts).unwrap();
++    })
++    .unwrap();
++    told
++}
++
++/// A load that fewer shards answer sooner, as calls that contend for one lock a process are.
++fn fewer(count: usize) -> u64 {
++    10_000 + 1_000 * u64::try_from(count).unwrap()
++}
++
++/// A load that more shards answer sooner, as work that fills a core is.
++fn more(count: usize) -> u64 {
++    1_000_000 / u64::try_from(count).unwrap()
++}
++
++/// A load two shards answer soonest.
++fn two(count: usize) -> u64 {
++    10_000 + 1_000 * u64::try_from(count.abs_diff(2)).unwrap()
++}
++
++/// The streams of both kinds, as a session and its client use them.
++trait Wire: tcp::MovableStream {
++    async fn take(&self, buf: &mut [u8]) -> usize;
++    async fn give(&self, bytes: &[u8]) -> bool;
++    fn placed(&self) -> Option<SocketPlacement>;
++
++    /// Reads exactly `N` bytes under the hang guard, or none at the stream's end.
++    async fn exactly<const N: usize>(&self) -> Option<[u8; N]> {
++        let mut bytes = [0u8; N];
++        let mut got = 0;
++        while got < N {
++            match guarded(self.take(&mut bytes[got..])).await {
++                0 => return None,
++                n => got += n,
++            }
++        }
++        Some(bytes)
++    }
++}
++
++macro_rules! wire {
++    ($stream:ty) => {
++        impl Wire for $stream {
++            async fn take(&self, buf: &mut [u8]) -> usize {
++                self.read(buf).await.unwrap_or(0)
++            }
++
++            async fn give(&self, bytes: &[u8]) -> bool {
++                self.write_all(bytes).await.is_ok()
++            }
++
++            fn placed(&self) -> Option<SocketPlacement> {
++                self.placement()
++            }
++        }
++    };
++}
++
++wire!(TcpStream);
++wire!(LocalStream);
++
++/// The shard this runs on.
++fn here() -> u16 {
++    hyper_rt::registry::current_shard().unwrap()
++}
++
++/// What a session's answer says: the shard that served it, how many requests the session answered, this one
++/// included, and what became of the move it asked for.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Answer {
++    shard: u16,
++    served: u16,
++    refusal: u8,
++}
++
++impl Answer {
++    fn bytes(self) -> [u8; 5] {
++        let ([a, b], [c, d]) = (self.shard.to_le_bytes(), self.served.to_le_bytes());
++        [a, b, c, d, self.refusal]
++    }
++
++    fn of([a, b, c, d, refusal]: [u8; 5]) -> Self {
++        Self {
++            shard: u16::from_le_bytes([a, b]),
++            served: u16::from_le_bytes([c, d]),
++            refusal,
++        }
++    }
++}
++
++/// A request for an answer alone, after which the session goes where its placement says.
++const ASK: u16 = u16::MAX - 1;
++/// What the answer to a request to move says of a move refused for `error`.
++fn refusal_of(error: &RtError) -> u8 {
++    match error {
++        RtError::ShardGone { .. } => 1,
++        RtError::ControlFull { .. } => 2,
++        _ => 3,
++    }
++}
++
++/// Answers each two-byte request, a shard to move to or [`ASK`], with an [`Answer`]. A move asked for is made
++/// before the answer, so the answer comes from where the session then is.
++async fn session<W: Wire>(mut stream: W, mut served: u16) {
++    while let Some(request) = stream.exactly::<2>().await.map(u16::from_le_bytes) {
++        served += 1;
++        let mut refusal = 0;
++        if request != ASK {
++            let placement = stream.placed().expect("a served stream is placed");
++            let resume = |stream: W, served: u16| async move {
++                let answer = Answer {
++                    shard: here(),
++                    served,
++                    refusal: 0,
++                };
++                if stream.give(&answer.bytes()).await {
++                    session(stream, served).await;
++                }
++            };
++            match placement.migrate(stream, served, ShardId(request), resume) {
++                Ok(()) => return,
++                Err((kept, state, error)) => {
++                    assert_eq!(state, served, "the state came back as it was");
++                    stream = kept;
++                    refusal = refusal_of(&error);
++                }
++            }
++        }
++        let answer = Answer {
++            shard: here(),
++            served,
++            refusal,
++        };
++        if !stream.give(&answer.bytes()).await {
++            return;
++        }
++        let placement = stream.placed().expect("a served stream is placed");
++        if let Some(target) = placement.shed_target() {
++            match placement.migrate(stream, served, target, session) {
++                Ok(()) => return,
++                Err((kept, _, _)) => stream = kept,
++            }
++        }
++    }
++}
++
++/// Sends `request` and reads its answer.
++async fn ask<W: Wire>(stream: &W, request: u16) -> Answer {
++    assert!(stream.give(&request.to_le_bytes()).await);
++    Answer::of(stream.exactly::<5>().await.expect("answered, not closed"))
++}
++
++/// What a served address says of its connections: the open ones by shard, and the budget's.
++fn open(serving: &[(ShardId, u64)]) -> Vec<u64> {
++    serving.iter().map(|(_, open)| *open).collect()
++}
++
++/// Waits until `settled`, for what another shard does after its answer left.
++fn until(settled: impl Fn() -> bool, what: &str) {
++    let began = std::time::Instant::now();
++    while !settled() {
++        assert!(began.elapsed() < HANG, "{what}");
++        std::thread::yield_now();
++    }
++}
++
++/// Do (T-T1-RT-PLACE-1): tell a four-shard runtime's placement, from one shard, of requests two shards answer
++/// soonest, then of ones all four do. Expect: four shards serve until it is told, two almost throughout once
++/// found, and four again once the load changed.
++#[test]
++fn the_count_follows_the_load_down_and_up() {
++    let rt = Runtime::start(&config(SHARDS, 64)).unwrap();
++    let path = SocketPath::new("follow");
++    let budget = ConnectionBudget::new(1).unwrap();
++    let serving = local::serve(&rt, &path, BACKLOG, budget, |_: LocalStream| async {}).unwrap();
++    let placement = serving.placement();
++    assert_eq!(placement.active_shards(), 4);
++    let on = rt.shard_ids()[0];
++    for (took, best) in [(two as fn(usize) -> u64, 2), (more, 4), (fewer, 1)] {
++        let counts = tell(&rt, on, placement, took, |told, _| told == 400_000)
++            .recv_timeout(HANG)
++            .unwrap();
++        let later = &counts[counts.len() / 2..];
++        let at_best = later.iter().filter(|count| **count == best).count();
++        assert!(
++            at_best * 10 > later.len() * 9,
++            "{at_best} of {} requests at {best} shards",
++            later.len()
++        );
++    }
++    rt.shutdown().unwrap();
++}
++
++/// Do (T-T1-RT-PLACE-2): tell the placement of the same load from every shard at once, two addresses of one
++/// runtime told apart. Expect: one count for both, which settles as one shard's does: the shards that close a
++/// block together close it once.
++#[test]
++fn shards_that_tell_at_once_settle_on_one_count_for_every_address() {
++    let rt = Runtime::start(&config(SHARDS, 64)).unwrap();
++    let path = SocketPath::new("shared");
++    let budget = ConnectionBudget::new(1).unwrap();
++    let over_path = local::serve(
++        &rt,
++        &path,
++        BACKLOG,
++        budget.clone(),
++        |_: LocalStream| async {},
++    )
++    .unwrap();
++    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
++    let over_tcp = tcp::serve(&rt, addr, BACKLOG, budget, |_: TcpStream| async {}).unwrap();
++    let placements = [over_path.placement(), over_tcp.placement()];
++    let told: Vec<_> = rt
++        .shard_ids()
++        .iter()
++        .zip(placements.iter().cycle())
++        .map(|(shard, placement)| tell(&rt, *shard, *placement, two, |told, _| told == 400_000))
++        .collect();
++    for told in told {
++        let counts = told.recv_timeout(HANG).unwrap();
++        let later = &counts[counts.len() / 2..];
++        let at_best = later.iter().filter(|count| **count == 2).count();
++        assert!(
++            at_best * 10 > later.len() * 9,
++            "{at_best} of {}",
++            later.len()
++        );
++    }
++    assert_eq!(placements[0].active_shards(), placements[1].active_shards());
++    rt.shutdown().unwrap();
++    assert_eq!(std::mem::size_of_val(&placements[0]), 16, "a value to copy");
++}
++
++/// The end-to-end course of [`sessions_follow_the_count_over_a_local_socket`] for one kind of stream.
++fn follow<W: Wire>(
++    rt: &Runtime,
++    placement: SocketPlacement,
++    budget: &ConnectionBudget,
++    shards: impl Fn() -> Vec<(ShardId, u64)>,
++    streams: Vec<W>,
++    clients: &mut LocalRuntime,
++) {
++    let sessions = streams.len();
++    let on = rt.shard_ids()[0];
++    let first = on.0;
++    let total = u64::try_from(sessions).unwrap();
++    until(
++        || open(&shards()).iter().sum::<u64>() == total,
++        "every connection is counted",
++    );
++
++    tell(rt, on, placement, fewer, |_, count| count == 1)
++        .recv_timeout(HANG)
++        .unwrap();
++    let (streams, answers) = clients
++        .block_on(async move {
++            let mut answers = Vec::new();
++            for _ in 0..2 {
++                answers.clear();
++                for stream in &streams {
++                    answers.push(ask(stream, ASK).await);
++                }
++            }
++            (streams, answers)
++        })
++        .unwrap();
++    assert!(
++        answers.iter().all(|answer| *answer
++            == Answer {
++                shard: first,
++                served: 2,
++                refusal: 0
++            }),
++        "the second request of each is answered on the one shard serving: {answers:?}"
++    );
++    assert_eq!(open(&shards()), [total, 0, 0, 0]);
++    assert_eq!(
++        budget.open(),
++        total,
++        "a move takes no slot and gives none back"
++    );
++
++    tell(rt, on, placement, more, |_, count| count == 4)
++        .recv_timeout(HANG)
++        .unwrap();
++    let (streams, answers) = clients
++        .block_on(async move {
++            let mut answers = Vec::new();
++            for _ in 0..3 {
++                answers.clear();
++                for stream in &streams {
++                    answers.push(ask(stream, ASK).await);
++                }
++            }
++            (streams, answers)
++        })
++        .unwrap();
++    assert!(
++        answers.iter().all(|answer| answer.served == 5),
++        "{answers:?}"
++    );
++    let each = total / u64::from(SHARDS);
++    assert_eq!(open(&shards()), [each; 4], "spread over every shard again");
++    assert_eq!(budget.open(), total);
++
++    drop(streams);
++    clients.run_until_idle();
++    until(
++        || budget.open() == 0,
++        "every slot came back as its client left",
++    );
++    assert_eq!(open(&shards()), [0; 4]);
++}
++
++/// Do (T-T1-RT-PLACE-3): hold eight sessions open on four shards, bring the count to one, ask each for two
++/// answers, bring the count to four and ask each for three more, and close. Expect: each session answers on the
++/// one shard from its second request on and evenly on the four after, its own count of requests never broken;
++/// every connection counted once throughout, on the shard that serves it and in the budget.
++#[test]
++fn sessions_follow_the_count_over_a_local_socket() {
++    let rt = Runtime::start(&config(SHARDS, 64)).unwrap();
++    let path = SocketPath::new("sessions");
++    let budget = ConnectionBudget::new(8).unwrap();
++    let serving = local::serve(&rt, &path, BACKLOG, budget.clone(), |stream| {
++        session::<LocalStream>(stream, 0)
++    })
++    .unwrap();
++    let mut clients = LocalRuntime::new(&config(1, 64)).unwrap();
++    let at = path.to_path_buf();
++    let streams = clients
++        .block_on(async move {
++            let mut streams = Vec::new();
++            for _ in 0..8 {
++                streams.push(guarded(LocalStream::connect(&at)).await.unwrap());
++            }
++            streams
++        })
++        .unwrap();
++    let shards = || serving.open();
++    follow(
++        &rt,
++        serving.placement(),
++        &budget,
++        shards,
++        streams,
++        &mut clients,
++    );
++    rt.shutdown().unwrap();
++}
++
++/// [`sessions_follow_the_count_over_a_local_socket`] over TCP, where Linux's kernel spreads the connections over
++/// every shard's listener whatever the count says.
++#[test]
++fn sessions_follow_the_count_over_tcp() {
++    let rt = Runtime::start(&config(SHARDS, 64)).unwrap();
++    let budget = ConnectionBudget::new(8).unwrap();
++    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
++    let serving = tcp::serve(&rt, addr, BACKLOG, budget.clone(), |stream| {
++        session::<TcpStream>(stream, 0)
++    })
++    .unwrap();
++    let mut clients = LocalRuntime::new(&config(1, 64)).unwrap();
++    let addr = serving.local_addr();
++    let streams = clients
++        .block_on(async move {
++            let mut streams = Vec::new();
++            for _ in 0..8 {
++                streams.push(guarded(TcpStream::connect(addr)).await.unwrap());
++            }
++            streams
++        })
++        .unwrap();
++    let shards = || serving.open();
++    follow(
++        &rt,
++        serving.placement(),
++        &budget,
++        shards,
++        streams,
++        &mut clients,
++    );
++    rt.shutdown().unwrap();
++}
++
++/// Do (T-T1-RT-PLACE-4): bring the count to two of four shards, then connect six clients to a runtime whose
++/// shards hold ten tasks, then six more. Expect: the first six on the two shards that serve, three each; the
++/// next fill those to the five they have room for (a connection handed over takes two tasks until it runs) and
++/// go on to the others, none refused.
++#[test]
++fn new_connections_go_where_sockets_are_served_until_those_shards_are_full() {
++    let rt = Runtime::start(&config(SHARDS, 10)).unwrap();
++    let path = SocketPath::new("places");
++    let budget = ConnectionBudget::new(64).unwrap();
++    let serving = local::serve(&rt, &path, BACKLOG, budget.clone(), |stream| {
++        session::<LocalStream>(stream, 0)
++    })
++    .unwrap();
++    tell(
++        &rt,
++        rt.shard_ids()[0],
++        serving.placement(),
++        two,
++        |_, count| count == 2,
++    )
++    .recv_timeout(HANG)
++    .unwrap();
++    let mut clients = LocalRuntime::new(&config(1, 64)).unwrap();
++    let mut held = Vec::new();
++    let serving_two = [rt.shard_ids()[0].0, rt.shard_ids()[1].0];
++    for expected in [[3, 3, 0, 0], [5, 5, 1, 1]] {
++        let at = path.to_path_buf();
++        held.extend(
++            clients
++                .block_on(async move {
++                    let mut streams = Vec::new();
++                    for _ in 0..6 {
++                        let stream = guarded(LocalStream::connect(&at)).await.unwrap();
++                        let answer = ask(&stream, ASK).await;
++                        assert_eq!(answer.served, 1);
++                        assert!(
++                            expected[2] > 0 || serving_two.contains(&answer.shard),
++                            "accepted where sockets are served: {answer:?}"
++                        );
++                        streams.push(stream);
++                    }
++                    streams
++                })
++                .unwrap(),
++        );
++        assert_eq!(open(&serving.open()), expected);
++    }
++    assert_eq!(budget.open(), 12);
++    rt.shutdown().unwrap();
++}
++
++/// Do (T-T1-RT-PLACE-5): ask a session to move to a shard of no runtime, to a shard of another runtime, and to
++/// one whose control queue is full. Expect: each refused with its reason, and the session going on where it
++/// was, its state and its place in the counts as they were; then, the queue drained, moved there.
++#[test]
++fn a_refused_move_leaves_the_session_where_it_was() {
++    let rt = Runtime::start(&config(2, 64)).unwrap();
++    let other = Runtime::start(&config(1, 64)).unwrap();
++    let path = SocketPath::new("refused");
++    let budget = ConnectionBudget::new(1).unwrap();
++    let serving = local::serve(&rt, &path, BACKLOG, budget.clone(), |stream| {
++        session::<LocalStream>(stream, 0)
++    })
++    .unwrap();
++    let [home, busy] = [rt.shard_ids()[0], rt.shard_ids()[1]];
++    let strangers = [u16::MAX - 2, other.shard_ids()[0].0];
++
++    // The target held inside one poll, so nothing drains its queue while it fills.
++    let (holding, held) = mpsc::channel();
++    let (release, released) = mpsc::channel::<()>();
++    rt.spawn_on(busy, async move {
++        holding.send(()).unwrap();
++        released.recv().unwrap();
++    })
++    .unwrap();
++    held.recv_timeout(HANG).unwrap();
++    until(
++        || {
++            matches!(
++                rt.spawn_on(busy, async {}),
++                Err(RtError::ControlFull { .. })
++            )
++        },
++        "the queue fills",
++    );
++
++    let mut clients = LocalRuntime::new(&config(1, 64)).unwrap();
++    let at = path.to_path_buf();
++    let (stream, answers) = clients
++        .block_on(async move {
++            let stream = guarded(LocalStream::connect(&at)).await.unwrap();
++            let mut answers = Vec::new();
++            for target in [strangers[0], strangers[1], busy.0] {
++                answers.push(ask(&stream, target).await);
++            }
++            (stream, answers)
++        })
++        .unwrap();
++    let stayed = |served, refusal| Answer {
++        shard: home.0,
++        served,
++        refusal,
++    };
++    assert_eq!(answers, [stayed(1, 1), stayed(2, 1), stayed(3, 2)]);
++    assert_eq!(open(&serving.open()), [1, 0]);
++    assert_eq!(budget.open(), 1);
++
++    release.send(()).unwrap();
++    until(|| rt.spawn_on(busy, async {}).is_ok(), "the queue drains");
++    let (stream, moved) = clients
++        .block_on(async move {
++            let moved = ask(&stream, busy.0).await;
++            (stream, moved)
++        })
++        .unwrap();
++    assert_eq!((moved.shard, moved.served, moved.refusal), (busy.0, 4, 0));
++    drop(stream);
++    rt.shutdown().unwrap();
++    other.shutdown().unwrap();
++    assert_eq!((budget.open(), open(&serving.open())), (0, vec![0, 0]));
++}
++
++/// Do (T-T1-RT-PLACE-6): fill a shard's tasks and ask a session to move there. Expect: the shard has no task for
++/// it, and the session goes on where it was, counted there.
++#[test]
++fn a_session_sent_to_a_shard_without_a_task_to_spare_comes_back() {
++    let rt = Runtime::start(&config(2, 8)).unwrap();
++    let path = SocketPath::new("full");
++    let budget = ConnectionBudget::new(1).unwrap();
++    let serving = local::serve(&rt, &path, BACKLOG, budget.clone(), |stream| {
++        session::<LocalStream>(stream, 0)
++    })
++    .unwrap();
++    let [home, full] = [rt.shard_ids()[0], rt.shard_ids()[1]];
++    let fill = || {
++        let receipt = rt
++            .spawn_on_with_receipt(full, std::future::pending::<()>())
++            .unwrap();
++        matches!(receipt.wait_blocking().unwrap(), Admission::Refused(_))
++    };
++    until(fill, "the shard's tasks run out");
++    let mut clients = LocalRuntime::new(&config(1, 64)).unwrap();
++    let at = path.to_path_buf();
++    let (stream, answers) = clients
++        .block_on(async move {
++            let stream = guarded(LocalStream::connect(&at)).await.unwrap();
++            let answers = [ask(&stream, full.0).await, ask(&stream, ASK).await];
++            (stream, answers)
++        })
++        .unwrap();
++    assert_eq!(answers.map(|answer| answer.shard), [home.0; 2]);
++    assert_eq!(answers.map(|answer| answer.served), [1, 2]);
++    assert_eq!(open(&serving.open()), [1, 0]);
++    assert_eq!(budget.open(), 1);
++    drop(stream);
++    rt.shutdown().unwrap();
++    assert_eq!(budget.open(), 0);
++}
++
++/// Do (T-T1-RT-PLACE-7): have sixteen sessions move at every one of their requests, all at once, to a shard each
++/// request names, and stop the runtime while they do. Expect: no request of any session lost or answered twice
++/// until then; and, once the runtime stopped, no connection left in the budget or on a shard.
++#[test]
++fn counts_stay_exact_through_moves_and_a_shutdown_in_their_midst() {
++    let rt = Runtime::start(&config(SHARDS, 128)).unwrap();
++    let path = SocketPath::new("churn");
++    let budget = ConnectionBudget::new(16).unwrap();
++    let serving = local::serve(&rt, &path, BACKLOG, budget.clone(), |stream| {
++        session::<LocalStream>(stream, 0)
++    })
++    .unwrap();
++    let ids: Vec<u16> = rt.shard_ids().iter().map(|shard| shard.0).collect();
++    let (tell, progress) = mpsc::channel();
++    let at = path.to_path_buf();
++    let clients = std::thread::spawn(move || {
++        let mut clients = LocalRuntime::new(&config(1, 64)).unwrap();
++        for client in 0..16usize {
++            let (at, ids, tell) = (at.clone(), ids.clone(), tell.clone());
++            clients
++                .spawn(async move {
++                    let stream = guarded(LocalStream::connect(&at)).await.unwrap();
++                    for request in 1u16.. {
++                        let target = ids[(client + usize::from(request)) % ids.len()];
++                        if !stream.give(&target.to_le_bytes()).await {
++                            return;
++                        }
++                        let Some(answer) = stream.exactly::<5>().await.map(Answer::of) else {
++                            return;
++                        };
++                        let moved = Answer {
++                            shard: target,
++                            served: request,
++                            refusal: 0,
++                        };
++                        // A runtime stopping refuses a move, and the session answers from where it stays.
++                        if answer.refusal == 0 {
++                            assert_eq!(answer, moved);
++                        }
++                        assert_eq!(answer.served, request, "answered once, in order");
++                        if request == 500 {
++                            tell.send(()).unwrap();
++                        }
++                    }
++                })
++                .unwrap();
++        }
++        drop(tell);
++        clients
++            .block_on(async {
++                while hyper_rt::futures::shard_counters().unwrap().completed < 16 {
++                    hyper_rt::futures::sleep(100_000).await.unwrap();
++                }
++            })
++            .unwrap();
++    });
++    for _ in 0..16 {
++        progress.recv_timeout(HANG).unwrap();
++    }
++    rt.shutdown().unwrap();
++    clients.join().unwrap();
++    assert_eq!(budget.open(), 0);
++    assert_eq!(open(&serving.open()), [0; 4]);
++}
++
++/// Do (T-T1-RT-PLACE-8): write to two sockets in one poll, with a session waiting on each, and have the session
++/// polled first hold the shard two milliseconds. Expect: the two ready at one time, that of the first; so the
++/// second's wait for the first is the second's to tell.
++#[test]
++fn sessions_one_wait_found_ready_were_ready_together() {
++    let path = SocketPath::new("ready");
++    let rt = Runtime::start(&config(1, 64)).unwrap();
++    let budget = ConnectionBudget::new(2).unwrap();
++    let (tell, told) = mpsc::channel();
++    let serving = local::serve(&rt, &path, BACKLOG, budget, move |stream: LocalStream| {
++        let tell = tell.clone();
++        async move {
++            let placement = stream.placement().unwrap();
++            let mut byte = [0u8; 1];
++            // Both are answered once, so both wait when the bytes of the second round come together.
++            for _ in 0..2 {
++                guarded(stream.readable()).await.unwrap();
++                let (ready, taken) = (placement.ready_ns(), now_ns());
++                while let Some(1..) = stream.try_read(&mut byte).unwrap() {}
++                while now_ns() < taken + 2_000_000 {
++                    std::hint::spin_loop();
++                }
++                tell.send((ready, taken)).unwrap();
++            }
++        }
++    })
++    .unwrap();
++    let mut clients = LocalRuntime::new(&config(1, 64)).unwrap();
++    let at = path.to_path_buf();
++    let streams = clients
++        .block_on(async move {
++            let first = guarded(LocalStream::connect(&at)).await.unwrap();
++            let second = guarded(LocalStream::connect(&at)).await.unwrap();
++            [first, second]
++        })
++        .unwrap();
++    let rounds: Vec<_> = (0..2)
++        .map(|_| {
++            // Held while both bytes are written, so one wait finds them.
++            let (holding, held) = mpsc::channel();
++            let (release, released) = mpsc::channel::<()>();
++            rt.spawn_on(rt.shard_ids()[0], async move {
++                holding.send(()).unwrap();
++                released.recv().unwrap();
++            })
++            .unwrap();
++            held.recv_timeout(HANG).unwrap();
++            for stream in &streams {
++                assert_eq!(
++                    stream
++                        .try_write_vectored(&[std::io::IoSlice::new(b"?")])
++                        .unwrap(),
++                    Some(1)
++                );
++            }
++            release.send(()).unwrap();
++            [0, 1].map(|_| told.recv_timeout(HANG).unwrap())
++        })
++        .collect();
++    let [(first_ready, first_taken), (second_ready, second_taken)] = rounds[1];
++    assert!(first_ready <= first_taken);
++    assert_eq!(second_ready, first_ready, "one wait told of both");
++    assert!(second_taken >= first_taken + 2_000_000);
++    drop(serving);
++    rt.shutdown().unwrap();
++}
++
++/// Do (T-T1-RT-PLACE-9): in a process of its own, move four sessions to the shard that does not accept, leave the
++/// process no descriptor, and connect two clients, each of which the accept finds none for; then close one of the
++/// four and connect another. Expect: neither of the two answered (macOS closes a connection whose accept finds no
++/// descriptor, Linux keeps it waiting), and the last one answered: the accept loop, which waits for a close after
++/// the second, was told of one on another shard.
++#[cfg(unix)]
++#[test]
++fn an_accept_out_of_descriptors_goes_on_once_a_session_closes_on_another_shard() {
++    use std::os::fd::AsRawFd as _;
++    /// Format: the variable that tells the child it is the run alone.
++    const ALONE: &str = "HYPER_RT_PLACEMENT_ALONE";
++    if std::env::var_os(ALONE).is_none() {
++        let name = "an_accept_out_of_descriptors_goes_on_once_a_session_closes_on_another_shard";
++        let run = std::process::Command::new(std::env::current_exe().unwrap())
++            .args(["--exact", name, "--test-threads=1", "--nocapture"])
++            .env(ALONE, "1")
++            .output()
++            .unwrap();
++        let told = String::from_utf8_lossy(&run.stderr);
++        assert!(run.status.success(), "{told}");
++        return;
++    }
++    let path = SocketPath::new("descriptors");
++    let rt = Runtime::start(&config(2, 64)).unwrap();
++    let budget = ConnectionBudget::new(8).unwrap();
++    let serving = local::serve(&rt, &path, BACKLOG, budget.clone(), |stream| {
++        session::<LocalStream>(stream, 0)
++    })
++    .unwrap();
++    let other = rt.shard_ids()[1].0;
++    let mut clients = LocalRuntime::new(&config(1, 64)).unwrap();
++    let at = path.to_path_buf();
++    let answered = clients
++        .block_on(async move {
++            let mut streams = Vec::new();
++            for _ in 0..4 {
++                let stream = guarded(LocalStream::connect(&at)).await.unwrap();
++                assert_eq!(ask(&stream, other).await.shard, other);
++                streams.push(stream);
++            }
++            let sockets = [(); 2].map(|()| {
++                let flags = rustix::net::SocketFlags::empty();
++                let (family, kind) = (
++                    rustix::net::AddressFamily::UNIX,
++                    rustix::net::SocketType::STREAM,
++                );
++                rustix::net::socket_with(family, kind, flags, None).unwrap()
++            });
++            // The lowest free descriptor is the next one opened; the limit ends below it.
++            let next = std::fs::File::open("/dev/null").unwrap().as_raw_fd();
++            rustix::process::setrlimit(
++                rustix::process::Resource::Nofile,
++                rustix::process::Rlimit {
++                    current: Some(u64::try_from(next).unwrap()),
++                    maximum: rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum,
++                },
++            )
++            .unwrap();
++            let served = rustix::net::SocketAddrUnix::new(&at).unwrap();
++            for socket in &sockets {
++                rustix::net::connect(socket, &served).unwrap();
++                let _ = rustix::io::write(socket, &ASK.to_le_bytes());
++                rustix::io::ioctl_fionbio(socket, true).unwrap();
++            }
++            hyper_rt::futures::sleep(50_000_000).await.unwrap();
++            for socket in &sockets {
++                let early = rustix::io::read(socket, &mut [0u8; 5]);
++                assert!(!matches!(early, Ok(1..)), "answered: {early:?}");
++            }
++            drop(sockets);
++            drop(streams.pop());
++            let last = guarded(LocalStream::connect(&at)).await.unwrap();
++            ask(&last, ASK).await
++        })
++        .unwrap();
++    assert_eq!(answered.served, 1);
++    assert!(serving.ended().is_empty(), "the accept loop goes on");
++    rt.shutdown().unwrap();
++}
++
++/// Do: ask the placement of a runtime that stopped, and of a stream no address accepted. Expect: no shard serves,
++/// none is named, a request told of is let go, and a move is refused with the stream.
++#[test]
++fn a_placement_whose_runtime_stopped_places_nothing() {
++    let path = SocketPath::new("gone");
++    let rt = Runtime::start(&config(2, 64)).unwrap();
++    let budget = ConnectionBudget::new(1).unwrap();
++    let serving = local::serve(&rt, &path, BACKLOG, budget, |_: LocalStream| async {}).unwrap();
++    let placement = serving.placement();
++    assert_eq!(placement.shed_target(), None, "off the runtime's shards");
++    placement.record_request(Duration::ZERO);
++    rt.shutdown().unwrap();
++    drop(serving);
++    let aside = SocketPath::new("aside");
++    let at = aside.to_path_buf();
++    let mut other = LocalRuntime::new(&config(1, 64)).unwrap();
++    other
++        .block_on(async move {
++            let listener = LocalListener::bind(&at, 1).unwrap();
++            let stream = guarded(LocalStream::connect(&at)).await.unwrap();
++            let _accepted = guarded(listener.accept()).await.unwrap();
++            assert_eq!(stream.placement(), None);
++            placement.record_request(Duration::ZERO);
++            assert_eq!(placement.shed_target(), None);
++            let moved = placement.migrate(stream, 7, ShardId(here()), |_, _| async {});
++            assert!(matches!(moved, Err((_, 7, RtError::ShardGone { .. }))));
++        })
++        .unwrap();
++}
