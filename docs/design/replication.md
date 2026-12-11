@@ -4537,8 +4537,6 @@ own (C3) are not built.
 ### Not built
 
 - C3, a follower's own read lease.
-- C4 reaches `bind_execute`'s paired path on a replica, not its single-statement fast path:
-  `try_bind_paired_select_single_fast` (`postgres/portal.rs`) still refuses a replicated session.
 
 ### Falsified by
 
@@ -4582,7 +4580,8 @@ Not yet shown, so the branch is not merged:
   lands (raw rows under `~/.astack/amphora/logging/metrics/w16a3_enable_leases_c4_2026_12_11/`).
 - `every_falsifier_of_the_floor_holds_under_a_nemesis` fails with option (b): "a driven operation was unanswered after
   60000 rounds", the leader holding entry 40 of a member change that no follower received and nothing in flight;
-  3 of 3 alone, and still with the learned-timeout ask removed. It passed with option (a). Not root-caused.
+  3 of 3 alone, and still with the learned-timeout ask removed. It passed with option (a). Its cause is the test
+  shells' leases on the machine clock ("Decision (W16A-4)").
 
 The ask: a leader asks its voters for its learned election timeout, at most the start pace's 200 ms
 (`Actor::repace`, `Replica::set_lease_ask`), so a voter whose leader is lost campaigns when the learned timeout says
@@ -4598,6 +4597,44 @@ all; the last value read after the leader is killed).
 
 Falsified by: a replicated `tpcb_like` at c=32 or c=64 below base with option (b) on a quiet host; a prepared SELECT
 on a leased leader that misses a write acknowledged before it began.
+
+## Decision (W16A-4): leases run on the shell's clock; the single-statement fast path takes a leased SELECT (2026-12-11, CP-T1.8; built, not merged)
+
+A member's leases are granted and judged on a `LeaseClock` its shell gives it beside its `Clock`: the machine's
+suspend-counting `shard_clock_ns` for the owner thread (`start`, `start_postgres`), as "Decision (W16A-2)" requires,
+and the shell's own clock, read in nanoseconds, for a test shell (`lease_clock_of`). The owner reads it before every
+step, tick and read (`Actor::clocked`); a read on the caller's thread reads the same clock
+(`ReplicaHandle::leased_point`). A test shell's leases and grants therefore age only as its test moves its clocks,
+as its ticks do. `Driven::elect` no longer sleeps out a reopened group's restart window: it moves every running
+member's clock through the stated `lease_duration_ns`, then campaigns.
+
+Why: the W16A-3 branch's leases ran on the machine clock inside the driven test shells, whose clocks stand still
+while they relay. `every_falsifier_of_the_floor_holds_under_a_nemesis`, one build, only the test shells' lease clock
+differing (`~/.astack/amphora/logging/metrics/w16a4_leases_portal_seal_2026_12_11/`):
+- machine clock: fails in 15.9 s, "a driven operation was unanswered after 60000 rounds". Leader 1 (term 3) has
+  entries 32 (a member change) and 33 persisted, committed 31, and its progress for each of 2, 3 and 4 is
+  `Replicate`, matched 31, next 34: it built the appends for 32 and 33. Every follower holds 31, and nothing is in
+  the relay, held or lost (`nemesis-debug-red-machineclock.log`).
+- shell clock: passes (48.6 s, debug; `nemesis-debug-run1.log`).
+
+Not yet shown: where those appends are lost between the leader's core and the followers' steps. In a running group
+time moves, the next heartbeat finds the lag and the leader sends again, so such a loss costs a write a heartbeat
+period. That cost bears on the write loss below and is the next thing to trace, with the red binary
+(`bins/amphora-lib-red-machineclock-debug`) replaying it.
+
+The single-statement fast path: `try_bind_paired_select_single_fast` (`postgres/portal.rs`) no longer refuses a
+replica. Its one caller, `bind_execute`, lets a replica in only for an autocommit SELECT the lease answers now
+(`Executor::reads_under_lease`), so a leased leader's `Bind`/`Describe`/`Execute`/`Sync` of a one-key prepared
+SELECT takes the same path a standalone database's does, and a follower, an expired lease, DML, transaction control
+and a statement in a block take the replicated path as before. Evidence: the C4 test above, whose reads are that
+shape (no counter tells which path ran; the Observe owner names any new `amphora_*` counter).
+
+The c=32 write loss is not settled. The base of W16A-3's A/B, `d81d0851`, also lacks `e4ac9737` (W15B R4, a
+follower's promise kept through a quiet spell, and E2), a write-path change that is not leases: its arms could not
+tell R4 from leases. A quiet-host A/B must add an arm at `e4ac9737`.
+
+Falsified by: a driven test whose outcome changes with the host's speed while its clocks stand still; a leased read
+on a test shell judged on a clock its test does not move.
 
 Card C1 of the W16 research ("SQLite reads off the session thread") was checked against the code first:
 `Client::submit` already runs every operation that writes nothing, `Database::query` among them, on the caller's thread
