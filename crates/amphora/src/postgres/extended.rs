@@ -118,6 +118,13 @@ pub(super) struct PipelineTail<'a> {
     pub(super) extra_consumed: &'a Cell<usize>,
 }
 
+/// Canonical wire framing of `Describe` for the unnamed portal (`'D'`, len 6, `'P'`, `""\0`).
+const DESCRIBE_UNNAMED_PORTAL: [u8; 7] = [b'D', 0, 0, 0, 6, b'P', 0];
+/// Canonical wire framing of `Execute` for the unnamed portal with `max_rows = 0`.
+const EXECUTE_UNNAMED_ALL: [u8; 10] = [b'E', 0, 0, 0, 9, 0, 0, 0, 0, 0];
+/// Canonical wire framing of `Sync` (`'S'`, len 4).
+const SYNC_FRAME: [u8; 5] = [b'S', 0, 0, 0, 4];
+
 /// A Bind of the unnamed portal followed at once, in the same input, by an Execute of all its rows,
 /// with a Describe of that portal between them where the client sends one (libpq's
 /// `PQsendQueryGuts` always does): the unit a prepared statement's run is
@@ -129,6 +136,8 @@ pub struct Paired<'a> {
     /// The message after the Execute is a Sync or another Bind of the unnamed portal: outside a
     /// transaction block, nothing can name this run's portal before it is gone.
     pub portal_ends: bool,
+    /// Byte length of an immediately trailing canonical `Sync` frame (`5`), or `0` otherwise.
+    pub(super) sync_len: usize,
     /// The input bytes the Describe and Execute take, after the Bind's.
     pub then: usize,
     /// Remaining already-buffered wire bytes attached by [`super::session::Session`], `None` for
@@ -137,21 +146,14 @@ pub struct Paired<'a> {
 }
 
 impl<'a> Paired<'a> {
-    /// The unit `bind`, a Bind's body, begins in `rest`, the whole messages after it; `None` where
-    /// they are anything else, or are malformed (each is then read alone, refused as it is).
-    pub fn read(
-        bind: &'a [u8],
+    #[cold]
+    #[inline(never)]
+    fn read_after_bind_slow(
+        statement: &'a str,
+        values: Values<'a>,
         rest: &'a [u8],
-        frame: impl Fn(&'a [u8]) -> Option<(u8, &'a [u8], usize)>,
+        frame: &impl Fn(&'a [u8]) -> Option<(u8, &'a [u8], usize)>,
     ) -> Option<Self> {
-        let Ok(Message::Bind {
-            portal: "",
-            statement,
-            values,
-        }) = Message::read(b'B', bind)
-        else {
-            return None;
-        };
         let (mut tag, mut body, mut len) = frame(rest)?;
         let mut then = 0usize;
         let describe = tag == b'D';
@@ -170,25 +172,155 @@ impl<'a> Paired<'a> {
             return None;
         };
         then = then.checked_add(len)?;
-        let portal_ends =
-            rest.get(then..)
-                .and_then(&frame)
-                .is_some_and(|(tag, body, _)| match tag {
-                    b'S' => body.is_empty(),
-                    b'B' => matches!(
-                        Message::read(tag, body),
-                        Ok(Message::Bind { portal: "", .. })
-                    ),
-                    _ => false,
-                });
+        let after_exec = rest.get(then..).unwrap_or_default();
+        let (sync_len, portal_ends) = Self::classify_tail(after_exec, frame);
         Some(Self {
             statement,
             values,
             describe,
             portal_ends,
+            sync_len,
             then,
             pipeline: None,
         })
+    }
+
+    #[inline(always)]
+    fn classify_tail(
+        after_exec: &'a [u8],
+        frame: &impl Fn(&'a [u8]) -> Option<(u8, &'a [u8], usize)>,
+    ) -> (usize, bool) {
+        if matches!(after_exec, [b'S', 0, 0, 0, 4, ..]) {
+            (SYNC_FRAME.len(), true)
+        } else if after_exec.first() == Some(&b'B') {
+            Self::classify_trailing_bind(after_exec, frame)
+        } else {
+            (0, false)
+        }
+    }
+
+    #[inline]
+    fn classify_trailing_bind(
+        after_exec: &'a [u8],
+        frame: &impl Fn(&'a [u8]) -> Option<(u8, &'a [u8], usize)>,
+    ) -> (usize, bool) {
+        let Some((b'B', body, _)) = frame(after_exec) else {
+            return (0, false);
+        };
+        if body.first() != Some(&0) {
+            return (0, false);
+        }
+        let Some(after_portal) = body.get(1..) else {
+            return (0, false);
+        };
+        let Some(stmt_end) = after_portal.iter().position(|&b| b == 0) else {
+            return (0, false);
+        };
+        let Some(stmt_bytes) = after_portal.get(..stmt_end) else {
+            return (0, false);
+        };
+        let ends = stmt_bytes.is_empty() || std::str::from_utf8(stmt_bytes).is_ok();
+        (0, ends)
+    }
+
+    /// Parses `Describe` (optional), `Execute` (unnamed portal, `max_rows <= 0`), and trailing
+    /// `Sync` / unnamed `Bind` lookahead from `rest`, matching canonical PG v3 wire bytes inline
+    /// without `memcmp` or `Message::read` calls on the hot path.
+    #[inline(always)]
+    fn read_after_bind(
+        statement: &'a str,
+        values: Values<'a>,
+        rest: &'a [u8],
+        frame: &impl Fn(&'a [u8]) -> Option<(u8, &'a [u8], usize)>,
+    ) -> Option<Self> {
+        let (describe, then) = match rest {
+            [
+                b'D',
+                0,
+                0,
+                0,
+                6,
+                b'P',
+                0,
+                b'E',
+                0,
+                0,
+                0,
+                9,
+                0,
+                0,
+                0,
+                0,
+                0,
+                ..,
+            ] => (
+                true,
+                DESCRIBE_UNNAMED_PORTAL
+                    .len()
+                    .saturating_add(EXECUTE_UNNAMED_ALL.len()),
+            ),
+            [b'E', 0, 0, 0, 9, 0, 0, 0, 0, 0, ..] => (false, EXECUTE_UNNAMED_ALL.len()),
+            _ => return Self::read_after_bind_slow(statement, values, rest, frame),
+        };
+        let after_exec = rest.get(then..).unwrap_or_default();
+        let (sync_len, portal_ends) = Self::classify_tail(after_exec, frame);
+        Some(Self {
+            statement,
+            values,
+            describe,
+            portal_ends,
+            sync_len,
+            then,
+            pipeline: None,
+        })
+    }
+
+    /// The unit `bind`, a Bind's body, begins in `rest`, the whole messages after it; `None` where
+    /// they are anything else, or are malformed (each is then read alone, refused as it is).
+    #[inline]
+    pub fn read(
+        bind: &'a [u8],
+        rest: &'a [u8],
+        frame: impl Fn(&'a [u8]) -> Option<(u8, &'a [u8], usize)>,
+    ) -> Option<Self> {
+        // Unnamed portal is a single NUL byte at index 0.
+        if bind.first() != Some(&0) {
+            return None;
+        }
+        let after_portal = bind.get(1..)?;
+        let stmt_end = after_portal.iter().position(|&b| b == 0)?;
+        let stmt_bytes = after_portal.get(..stmt_end)?;
+        // `stmt_bytes` contains no NUL bytes (delimited above), so direct UTF-8 validation is
+        // exact with `binary::text` while skipping its redundant NUL scan.
+        let statement = if stmt_bytes.is_empty() {
+            ""
+        } else {
+            std::str::from_utf8(stmt_bytes).ok()?
+        };
+        let values = Values::from_bytes(after_portal.get(stmt_end.checked_add(1)?..)?);
+        Self::read_after_bind(statement, values, rest, &frame)
+    }
+
+    /// Fast variant of [`Self::read`] for homogeneous batches where `statement` is already known
+    /// valid UTF-8: compares the statement bytes directly without re-scanning UTF-8.
+    #[inline]
+    pub(super) fn read_matching_statement(
+        bind: &'a [u8],
+        rest: &'a [u8],
+        statement: &'a str,
+        frame: impl Fn(&'a [u8]) -> Option<(u8, &'a [u8], usize)>,
+    ) -> Option<Self> {
+        if bind.first() != Some(&0) {
+            return None;
+        }
+        let after_portal = bind.get(1..)?;
+        let expected = statement.as_bytes();
+        let after_stmt = after_portal.strip_prefix(expected)?;
+        if after_stmt.first() != Some(&0) {
+            return None;
+        }
+        let values = Values::from_bytes(after_stmt.get(1..)?);
+        Self::read_after_bind(statement, values, rest, &frame)
     }
 
     /// Attaches the already-buffered bytes following this unit's `Execute` frame so

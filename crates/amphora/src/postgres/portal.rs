@@ -219,13 +219,16 @@ impl FusedInsertPlan {
 /// while preserving exact fallback encoding for mixed or custom [`FormatSpec`]s.
 pub(super) struct WireResultMeta {
     fields: Columns,
-    row_desc_text: Box<[u8]>,
+    /// `wire::BIND_COMPLETE` followed immediately by pre-encoded text `RowDescription` bytes,
+    /// allowing `Bind + Describe` to emit both frames in one slice copy while standalone
+    /// `Describe` slices past `wire::BIND_COMPLETE.len()`.
+    bind_and_row_desc_text: Box<[u8]>,
     row_desc_binary: Box<[u8]>,
 }
 
 impl WireResultMeta {
     fn from_fields(fields: Columns) -> Result<Self, PgError> {
-        let mut text_buf = Vec::new();
+        let mut text_buf = Vec::from(wire::BIND_COMPLETE);
         super::execute::row_description(&mut text_buf, &fields, &FormatSpec::AllText { given: 0 })?;
         let mut binary_buf = Vec::new();
         super::execute::row_description(
@@ -235,7 +238,7 @@ impl WireResultMeta {
         )?;
         Ok(Self {
             fields,
-            row_desc_text: text_buf.into_boxed_slice(),
+            bind_and_row_desc_text: text_buf.into_boxed_slice(),
             row_desc_binary: binary_buf.into_boxed_slice(),
         })
     }
@@ -253,7 +256,9 @@ impl WireResultMeta {
         formats: &FormatSpec,
     ) -> Result<(), PgError> {
         if formats.is_all_text() {
-            out.extend_from_slice(&self.row_desc_text);
+            if let Some(desc) = self.bind_and_row_desc_text.get(wire::BIND_COMPLETE.len()..) {
+                out.extend_from_slice(desc);
+            }
             Ok(())
         } else if formats.is_all_binary() {
             out.extend_from_slice(&self.row_desc_binary);
@@ -263,12 +268,30 @@ impl WireResultMeta {
         }
     }
 
+    /// Emits `BindComplete` followed immediately by `RowDescription` (one slice copy for
+    /// homogeneous text results).
+    #[inline]
+    fn write_bind_and_row_description(
+        &self,
+        executor: &Executor,
+        out: &mut Vec<u8>,
+        formats: &FormatSpec,
+    ) -> Result<(), PgError> {
+        if formats.is_all_text() {
+            out.extend_from_slice(&self.bind_and_row_desc_text);
+            Ok(())
+        } else {
+            out.extend_from_slice(&wire::BIND_COMPLETE);
+            self.write_row_description(executor, out, formats)
+        }
+    }
+
     fn held_bytes(&self) -> usize {
         std::mem::size_of::<usize>()
             .saturating_mul(2)
             .saturating_add(std::mem::size_of::<Self>())
             .saturating_add(fields_held_bytes(&self.fields))
-            .saturating_add(self.row_desc_text.len())
+            .saturating_add(self.bind_and_row_desc_text.len())
             .saturating_add(self.row_desc_binary.len())
     }
 }
@@ -864,6 +887,9 @@ pub(super) struct PreparedStore {
     free: Vec<u32>,
     unnamed: Option<PreparedId>,
     named: BTreeMap<String, PreparedId>,
+    /// Single-entry MRU cache (bounded to one `NAMEDATALEN - 1` name) avoiding `BTreeMap` lookup
+    /// on repeated executions of the same named prepared statement.
+    last_named: Option<(Box<str>, PreparedId)>,
 }
 
 impl PreparedStore {
@@ -879,9 +905,28 @@ impl PreparedStore {
     pub(super) fn lookup(&self, name: &str) -> Option<PreparedId> {
         if name.is_empty() {
             self.unnamed
+        } else if let Some((cached, id)) = self.last_named.as_ref()
+            && &**cached == name
+        {
+            Some(*id)
         } else {
             self.named.get(name).copied()
         }
+    }
+
+    #[inline]
+    pub(super) fn lookup_cached(&mut self, name: &str) -> Option<PreparedId> {
+        if name.is_empty() {
+            return self.unnamed;
+        }
+        if let Some((cached, id)) = self.last_named.as_ref()
+            && &**cached == name
+        {
+            return Some(*id);
+        }
+        let id = self.named.get(name).copied()?;
+        self.last_named = Some((Box::from(name), id));
+        Some(id)
     }
 
     pub(super) fn contains_named(&self, name: &str) -> bool {
@@ -938,6 +983,13 @@ impl PreparedStore {
         lease: Option<&Lease>,
     ) -> Result<PreparedId, PgError> {
         let id = self.alloc(prepared, lease)?;
+        if self
+            .last_named
+            .as_ref()
+            .is_some_and(|(cached, _)| &**cached == name.as_str())
+        {
+            self.last_named = None;
+        }
         if let Some(old) = self.named.insert(name, id) {
             self.unpin(old, lease);
         }
@@ -951,6 +1003,13 @@ impl PreparedStore {
     }
 
     pub(super) fn remove_named(&mut self, name: &str, lease: Option<&Lease>) {
+        if self
+            .last_named
+            .as_ref()
+            .is_some_and(|(cached, _)| &**cached == name)
+        {
+            self.last_named = None;
+        }
         if let Some(old) = self.named.remove(name) {
             self.unpin(old, lease);
         }
@@ -1037,6 +1096,55 @@ pub(super) struct Prepared {
     held: HeldBytes,
 }
 
+/// Pre-validated metadata on [`Analyzed`] for single-parameter integer point-`SELECT` queries
+/// (`WHERE pk = $1`, `INT4`/`INT8`, non-locking, no `CURRENT_TIMESTAMP` bindings), computed once
+/// per schema generation so steady-state autocommit `Bind + [Describe] + Execute + Sync` skips
+/// per-query query-tree inspection, scratch allocation, and `Statement::reset`.
+#[derive(Clone, Copy)]
+struct SingleIntSelectSpec {
+    key_oid: u32,
+    /// `Some(oid)` when the result has exactly one `INT4` or `INT8` column.
+    single_int_col_oid: Option<u32>,
+}
+
+fn build_single_int_select_spec(
+    query: &Query,
+    meta: Option<&WireResultMeta>,
+    template: Option<&WireTemplatePlan>,
+    any_point: Option<&AnyPointPlan>,
+) -> Option<SingleIntSelectSpec> {
+    if query.command != Command::Select || query.locking.is_some() || any_point.is_some() {
+        return None;
+    }
+    let meta = meta?;
+    let fields = meta.fields();
+    if fields.is_empty() {
+        return None;
+    }
+    let tpl = template?;
+    if !tpl.direct_wire_decode || tpl.bindings.len() != 1 {
+        return None;
+    }
+    let Some(&ParamBinding::DirectWire {
+        wire_idx: 0,
+        type_oid: key_oid,
+    }) = tpl.bindings.first()
+    else {
+        return None;
+    };
+    if !matches!(key_oid, type_oid::INT4 | type_oid::INT8) {
+        return None;
+    }
+    let single_int_col_oid = match fields {
+        [only] if matches!(only.type_oid, type_oid::INT4 | type_oid::INT8) => Some(only.type_oid),
+        _ => None,
+    };
+    Some(SingleIntSelectSpec {
+        key_oid,
+        single_int_col_oid,
+    })
+}
+
 /// A statement's analysis and the schema generation it was made at
 /// ([`amphora_engine::Connection::schema_generation`], which changes with every change to the
 /// schema and never repeats, so the analysis holds exactly while it is unchanged).
@@ -1049,6 +1157,8 @@ struct Analyzed {
     template: Option<WireTemplatePlan>,
     /// Pre-lowered single-key point-`SELECT` template for `WHERE pk = ANY($1)` AMAC batching.
     any_point: Option<AnyPointPlan>,
+    /// Pre-validated single-integer-parameter `SELECT` spec for zero-alloc single-shot reads.
+    single_int_select: Option<SingleIntSelectSpec>,
     held: HeldBytes,
 }
 
@@ -1097,6 +1207,9 @@ pub(super) struct Compiled {
 
 /// How a paired SELECT's run was answered ([`Executor::bind_paired_select`]).
 enum Sent {
+    /// Served directly by `Statement::try_stream_point_fast` (no VDBE state touched; statement is
+    /// already clean for reuse without `Statement::reset`).
+    RunFast,
     /// Its rows and CommandComplete, or its refusal, answered at its Execute.
     Run(Result<(), PgError>),
     /// No room for the rows a portal would hold: refused `53200` at its Bind, as a Bind alone is.
@@ -1161,6 +1274,25 @@ impl Keep {
             return;
         }
         statement.clear_bindings();
+        self.store_template_boxed(store, statement);
+    }
+
+    /// Gives `statement` back after a direct point-read (`try_stream_point_fast` /
+    /// `try_stream_point_batch_fast_in_burst`) completed with `Ok(Some(_))`, skipping
+    /// `Statement::reset()` because the VDBE never ran (`Statement::try_stream_point_fast` contract).
+    fn give_back_template_boxed_after_fast(
+        self,
+        store: &PreparedStore,
+        mut statement: Box<Statement>,
+        clear_bindings: bool,
+    ) {
+        if clear_bindings {
+            statement.clear_bindings();
+        }
+        self.store_template_boxed(store, statement);
+    }
+
+    fn store_template_boxed(self, store: &PreparedStore, statement: Box<Statement>) {
         if let Some(home) = store.get(self.home)
             && let Ok(mut kept) = home.compiled.try_borrow_mut()
         {
@@ -2464,9 +2596,74 @@ fn validate_zero_param_bind(mut values: Values<'_>) -> bool {
     values.end().is_ok()
 }
 
+/// Parses a PostgreSQL text-format `int8` directly from raw ASCII wire bytes without calling
+/// `binary::text` / `from_utf8` or allocating; returns `None` on empty, non-ASCII, malformed, or
+/// out-of-range input so callers fall back to PG 19's full `input()` error path.
+#[inline]
+fn parse_wire_int8_text(bytes: &[u8]) -> Option<i64> {
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while let Some(&b) = bytes.get(start) {
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+            start = start.checked_add(1)?;
+        } else {
+            break;
+        }
+    }
+    while end > start {
+        let prev = end.checked_sub(1)?;
+        if bytes
+            .get(prev)
+            .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+        {
+            end = prev;
+        } else {
+            break;
+        }
+    }
+    let slice = bytes.get(start..end)?;
+    let (&first, rest) = slice.split_first()?;
+    let (neg, digits) = match first {
+        b'-' => (true, rest),
+        b'+' => (false, rest),
+        _ => (false, slice),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let limit = if neg {
+        i64::MIN.unsigned_abs()
+    } else {
+        i64::MAX.cast_unsigned()
+    };
+    let mut acc = 0u64;
+    for &b in digits {
+        let d = b.checked_sub(b'0')?;
+        if d > 9 {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u64::from(d))?;
+        if acc > limit {
+            return None;
+        }
+    }
+    if neg {
+        Some(acc.wrapping_neg().cast_signed())
+    } else {
+        i64::try_from(acc).ok()
+    }
+}
+
+/// Parses a PostgreSQL text-format `int4` directly from raw ASCII wire bytes.
+#[inline]
+fn parse_wire_int4_text(bytes: &[u8]) -> Option<i32> {
+    i32::try_from(parse_wire_int8_text(bytes)?).ok()
+}
+
 /// Decodes a single non-NULL `INT4` or `INT8` Bind parameter plus result formats without mutating
 /// session state or allocating, returning `None` on NULL, invalid format/count, or malformed input
 /// so single-operation execution produces exact PG 19 semantics and errors.
+#[inline]
 fn decode_single_int_bind(
     key_oid: u32,
     columns_len: usize,
@@ -2479,18 +2676,8 @@ fn decode_single_int_bind(
     }
     let raw = values.value().ok()??;
     let key = match (param_formats.of(0), key_oid) {
-        (0, type_oid::INT4) => {
-            let s = text(raw).ok()?;
-            let trimmed =
-                s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
-            i64::from(trimmed.parse::<i32>().ok()?)
-        }
-        (0, type_oid::INT8) => {
-            let s = text(raw).ok()?;
-            let trimmed =
-                s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
-            trimmed.parse::<i64>().ok()?
-        }
+        (0, type_oid::INT4) => i64::from(parse_wire_int4_text(raw)?),
+        (0, type_oid::INT8) => parse_wire_int8_text(raw)?,
         (1, type_oid::INT4) if raw.len() == 4 => {
             let arr: [u8; 4] = raw.try_into().ok()?;
             i64::from(i32::from_be_bytes(arr))
@@ -2768,6 +2955,12 @@ impl Executor {
         } else {
             None
         };
+        let single_int_select = build_single_int_select_spec(
+            &query,
+            meta.as_deref(),
+            template.as_ref(),
+            any_point.as_ref(),
+        );
         let held = self.lease_charge(analyzed_bytes(
             &query,
             meta.as_deref(),
@@ -2780,6 +2973,7 @@ impl Executor {
             meta,
             template,
             any_point,
+            single_int_select,
             held,
         })
     }
@@ -3206,6 +3400,195 @@ impl Executor {
         Ok((params, result_formats))
     }
 
+    /// Single-shot zero-alloc autocommit path for `Bind + [Describe] + Execute + Sync` of a
+    /// pre-analyzed, pre-compiled single-integer-parameter point `SELECT` (`docs/design/postgres.md`
+    /// §13–§14): borrows the cached `Compiled` statement in-place, skips `clock_gettime`,
+    /// `stored_scratch`, `Statement::reset`, and the trailing `Sync` round-trip while preserving
+    /// exact MVCC, schema-generation, escrow, NULL, overflow, interrupt, and error semantics.
+    pub(super) fn try_bind_paired_select_single_fast(
+        &mut self,
+        prepared_id: PreparedId,
+        unit: &Paired<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Flow>, PgError> {
+        if self.block != Block::None
+            || self.is_replicated()
+            || self.has_fused()
+            || !self.portals.is_empty()
+            || unit.sync_len == 0
+        {
+            return Ok(None);
+        }
+        let Some(pipeline) = unit.pipeline.as_ref() else {
+            return Ok(None);
+        };
+        {
+            let conn = self.conn()?;
+            if !conn.get_auto_commit() {
+                return Ok(None);
+            }
+        }
+        let generation = self.schema_generation_now()?;
+        let unit_start = out.len();
+
+        enum FastOutcome {
+            Done,
+            Fallback,
+            Failed(PgError),
+        }
+
+        let outcome = {
+            let prepared = self.prepared_entry(prepared_id)?;
+            let Ok(analyzed_ref) = prepared.analyzed.try_borrow() else {
+                return Ok(None);
+            };
+            let Some(analyzed) = analyzed_ref.as_ref().filter(|a| a.generation == generation)
+            else {
+                return Ok(None);
+            };
+            let Some(spec) = analyzed.single_int_select else {
+                return Ok(None);
+            };
+            let Some(meta) = analyzed.meta.as_deref() else {
+                return Ok(None);
+            };
+            let columns = meta.fields();
+            let Some((key, formats)) =
+                decode_single_int_bind(spec.key_oid, columns.len(), unit.values)
+            else {
+                return Ok(None);
+            };
+            let Ok(mut compiled_slot) = prepared.compiled.try_borrow_mut() else {
+                return Ok(None);
+            };
+            let Some(compiled) = compiled_slot
+                .as_mut()
+                .filter(|c| c.generation == generation && c.key == CompiledKey::Template)
+            else {
+                return Ok(None);
+            };
+            let header_res = if unit.describe {
+                meta.write_bind_and_row_description(self, out, &formats)
+            } else {
+                out.extend_from_slice(&wire::BIND_COMPLETE);
+                Ok(())
+            };
+            if let Err(err) = header_res {
+                out.truncate(unit_start);
+                FastOutcome::Failed(err)
+            } else if let Some(col_oid) = spec.single_int_col_oid
+                && formats.is_all_text()
+            {
+                let mut need_fallback = false;
+                let streamed = compiled
+                    .statement
+                    .try_stream_point_key_fast(key, |at, value| {
+                        if at != 0 {
+                            need_fallback = true;
+                            return Ok(());
+                        }
+                        match value {
+                            ValueRef::Numeric(Numeric::Integer(v))
+                                if col_oid == type_oid::INT8 || i32::try_from(v).is_ok() =>
+                            {
+                                wire::write_single_i64_text_row(out, v, true);
+                                Ok(())
+                            }
+                            ValueRef::Null => {
+                                out.extend_from_slice(&wire::DATA_ROW_SINGLE_NULL);
+                                out.extend_from_slice(&wire::COMPLETE_SELECT_1_AND_RFQ);
+                                Ok(())
+                            }
+                            _ => {
+                                need_fallback = true;
+                                Ok(())
+                            }
+                        }
+                    });
+                match streamed {
+                    Ok(Some(true)) if !need_fallback => FastOutcome::Done,
+                    Ok(Some(false)) => {
+                        out.extend_from_slice(&wire::COMPLETE_SELECT_0_AND_RFQ);
+                        FastOutcome::Done
+                    }
+                    Ok(Some(_) | None) => {
+                        out.truncate(unit_start);
+                        FastOutcome::Fallback
+                    }
+                    Err(err) => {
+                        out.truncate(unit_start);
+                        let _dropped = compiled_slot.take();
+                        FastOutcome::Failed(engine(err))
+                    }
+                }
+            } else {
+                let row_start = out.len();
+                out.push(b'D');
+                out.extend_from_slice(&[0; 6]);
+                let session = self.analysis(None);
+                let mut written = 0usize;
+                let mut refused = None;
+                let streamed = compiled
+                    .statement
+                    .try_stream_point_key_fast(key, |at, value| {
+                        let Some(field) = columns.get(at) else {
+                            return Ok(());
+                        };
+                        match self.write_column(field, formats.of(at), value, &session, out) {
+                            Ok(()) => {
+                                written = written.saturating_add(1);
+                                Ok(())
+                            }
+                            Err(error) => {
+                                refused = Some(error);
+                                Err(LimboError::InternalError("a column was refused".to_owned()))
+                            }
+                        }
+                    });
+                match (streamed, refused) {
+                    (_, Some(err)) => {
+                        out.truncate(unit_start);
+                        let _dropped = compiled_slot.take();
+                        FastOutcome::Failed(err)
+                    }
+                    (Err(err), None) => {
+                        out.truncate(unit_start);
+                        let _dropped = compiled_slot.take();
+                        FastOutcome::Failed(engine(err))
+                    }
+                    (Ok(Some(true)), None) => match frame_row(out, row_start, written) {
+                        Ok(()) => {
+                            out.extend_from_slice(&wire::COMPLETE_SELECT_1_AND_RFQ);
+                            FastOutcome::Done
+                        }
+                        Err(err) => {
+                            out.truncate(unit_start);
+                            FastOutcome::Failed(err)
+                        }
+                    },
+                    (Ok(Some(false)), None) => {
+                        out.truncate(row_start);
+                        out.extend_from_slice(&wire::COMPLETE_SELECT_0_AND_RFQ);
+                        FastOutcome::Done
+                    }
+                    (Ok(None), None) => {
+                        out.truncate(unit_start);
+                        FastOutcome::Fallback
+                    }
+                }
+            }
+        };
+
+        match outcome {
+            FastOutcome::Done => {
+                pipeline.extra_consumed.set(unit.sync_len);
+                Ok(Some(Flow::Done))
+            }
+            FastOutcome::Fallback => Ok(None),
+            FastOutcome::Failed(err) => self.finish_extended_unit(Err(err), out).map(Some),
+        }
+    }
+
     /// Unified `Bind + [Describe] + Execute` of a prepared `SELECT` on the unnamed portal
     /// (`docs/design/postgres.md` §13–§14): uses pre-compiled [`WireTemplatePlan`] and
     /// [`WireResultMeta`] when eligible so steady-state runs allocate zero SQL strings, zero
@@ -3371,17 +3754,27 @@ impl Executor {
             let sent = match program {
                 SelectProgram::Template(mut statement, keep) => {
                     let sent = self.send_run(&mut statement, columns, &formats, unkept, out);
-                    if matches!(sent, Sent::Run(Ok(()))) {
-                        keep.give_back_template_boxed(&self.prepared, statement);
-                    } else {
-                        drop(statement);
-                        drop(keep);
+                    match sent {
+                        Sent::RunFast => {
+                            keep.give_back_template_boxed_after_fast(
+                                &self.prepared,
+                                statement,
+                                true,
+                            );
+                        }
+                        Sent::Run(Ok(())) => {
+                            keep.give_back_template_boxed(&self.prepared, statement);
+                        }
+                        Sent::Run(Err(_)) | Sent::NoRoom(_) => {
+                            drop(statement);
+                            drop(keep);
+                        }
                     }
                     sent
                 }
                 SelectProgram::Lowered(mut statement, keep, source) => {
                     let sent = self.send_run(&mut statement, columns, &formats, unkept, out);
-                    if matches!(sent, Sent::Run(Ok(()))) {
+                    if matches!(sent, Sent::RunFast | Sent::Run(Ok(()))) {
                         keep.give_back_boxed(&self.prepared, statement, &source);
                     } else {
                         drop(statement);
@@ -3393,7 +3786,7 @@ impl Executor {
                 SelectProgram::Refused(error) => Sent::Run(Err(error)),
             };
             match sent {
-                Sent::Run(ran) => {
+                Sent::RunFast | Sent::Run(Ok(())) => {
                     let kept_portal = if kept {
                         Some(Portal {
                             meta: analyzed.meta.clone(),
@@ -3408,7 +3801,24 @@ impl Executor {
                     } else {
                         None
                     };
-                    (ran, kept_portal)
+                    (Ok(()), kept_portal)
+                }
+                Sent::Run(Err(err)) => {
+                    let kept_portal = if kept {
+                        Some(Portal {
+                            meta: analyzed.meta.clone(),
+                            formats,
+                            run: Run::Rows {
+                                rows: Vec::new().into_iter(),
+                                refused: None,
+                                tag: Tag::Select,
+                            },
+                            held: held.into_held(),
+                        })
+                    } else {
+                        None
+                    };
+                    (Err(err), kept_portal)
                 }
                 Sent::NoRoom(error) => {
                     drop(held);
@@ -4173,12 +4583,12 @@ impl Executor {
                         return Sent::Run(Err(error));
                     }
                     out.extend_from_slice(&wire::COMPLETE_SELECT_1);
-                    return Sent::Run(Ok(()));
+                    return Sent::RunFast;
                 }
                 (Ok(Some(false)), None) => {
                     out.truncate(start);
                     out.extend_from_slice(&wire::COMPLETE_SELECT_0);
-                    return Sent::Run(Ok(()));
+                    return Sent::RunFast;
                 }
                 (Ok(None), None) => out.truncate(start),
             }
@@ -4308,25 +4718,22 @@ impl Executor {
                 Ok(Stored::Null)
             }
             (0, Some(bytes)) => {
-                let given = text(bytes)?;
-                *shown = Some(if given.is_empty() { "''" } else { "'...'" });
                 match type_oid {
                     type_oid::INT4 => {
-                        let trimmed = given.trim_matches(|c: char| {
-                            matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
-                        });
-                        if let Ok(n) = trimmed.parse::<i32>() {
+                        if let Some(n) = parse_wire_int4_text(bytes) {
                             return Ok(Stored::from_i64(i64::from(n)));
                         }
                     }
                     type_oid::INT8 => {
-                        let trimmed = given.trim_matches(|c: char| {
-                            matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
-                        });
-                        if let Ok(n) = trimmed.parse::<i64>() {
+                        if let Some(n) = parse_wire_int8_text(bytes) {
                             return Ok(Stored::from_i64(n));
                         }
                     }
+                    _ => {}
+                }
+                let given = text(bytes)?;
+                *shown = Some(if given.is_empty() { "''" } else { "'...'" });
+                match type_oid {
                     type_oid::BOOL => match given {
                         "t" | "true" | "1" => return Ok(Stored::from_i64(1)),
                         "f" | "false" | "0" => return Ok(Stored::from_i64(0)),
@@ -4503,12 +4910,19 @@ impl Executor {
         } else {
             None
         };
+        let single_int_select = build_single_int_select_spec(
+            &query,
+            meta.as_deref(),
+            template.as_ref(),
+            any_point.as_ref(),
+        );
         Ok(Some(Analyzed {
             generation,
             query,
             meta,
             template,
             any_point,
+            single_int_select,
             held: HeldBytes::ZERO,
         }))
     }
@@ -6103,16 +6517,14 @@ impl Executor {
         let Some(second_after_bind) = cursor.checked_add(second_len) else {
             return Ok(None);
         };
-        let Some(second_unit) = Paired::read(
+        let Some(_second_unit) = Paired::read_matching_statement(
             second_body,
             rest.get(second_after_bind..).unwrap_or_default(),
+            unit.statement,
             whole,
         ) else {
             return Ok(None);
         };
-        if second_unit.statement != unit.statement {
-            return Ok(None);
-        }
         {
             let conn = self.conn()?;
             if !conn.get_auto_commit() {
@@ -6220,14 +6632,14 @@ impl Executor {
                 let Some(after_bind) = cursor.checked_add(len) else {
                     break;
                 };
-                let Some(next_unit) =
-                    Paired::read(body, rest.get(after_bind..).unwrap_or_default(), whole)
-                else {
+                let Some(next_unit) = Paired::read_matching_statement(
+                    body,
+                    rest.get(after_bind..).unwrap_or_default(),
+                    unit.statement,
+                    whole,
+                ) else {
                     break;
                 };
-                if next_unit.statement != unit.statement {
-                    break;
-                }
                 let Some(exec_end) = after_bind.checked_add(next_unit.then) else {
                     break;
                 };
@@ -6334,7 +6746,7 @@ impl Executor {
         {
             Ok(Some(burst)) => burst,
             Ok(None) => {
-                keep.give_back_template_boxed(&exec.prepared, statement);
+                keep.give_back_template_boxed_after_fast(&exec.prepared, statement, false);
                 if let Some(charge) = last_portal_charge.take() {
                     exec.refund(charge);
                 }
@@ -6503,7 +6915,7 @@ impl Executor {
             Ok(Some(_found)) => {
                 if let Err(err) = burst.finish() {
                     out.truncate(batch_start);
-                    keep.give_back_template_boxed(&exec.prepared, statement);
+                    keep.give_back_template_boxed_after_fast(&exec.prepared, statement, false);
                     if let Some(charge) = last_portal_charge.take() {
                         exec.refund(charge);
                     }
@@ -6512,7 +6924,7 @@ impl Executor {
                     }
                     return exec.finish_extended_unit(Err(engine(err)), out).map(Some);
                 }
-                keep.give_back_template_boxed(&exec.prepared, statement);
+                keep.give_back_template_boxed_after_fast(&exec.prepared, statement, false);
                 pipeline.extra_consumed.set(cursor);
                 exec.amac_select_batches
                     .set(exec.amac_select_batches.get().saturating_add(1));
@@ -6559,7 +6971,7 @@ impl Executor {
             Ok(None) => {
                 out.truncate(batch_start);
                 let _ = burst.finish();
-                keep.give_back_template_boxed(&exec.prepared, statement);
+                keep.give_back_template_boxed_after_fast(&exec.prepared, statement, false);
                 if let Some(charge) = last_portal_charge.take() {
                     exec.refund(charge);
                 }
@@ -7001,17 +7413,27 @@ impl Executor {
         let sent = match program {
             SelectProgram::Template(mut statement, keep) => {
                 let sent = self.send_run(&mut statement, columns, &formats, unkept, out);
-                if matches!(sent, Sent::Run(Ok(()))) {
-                    keep.give_back_template(&self.prepared, statement);
-                } else {
-                    drop(statement);
-                    drop(keep);
+                match sent {
+                    Sent::RunFast => {
+                        keep.give_back_template_boxed_after_fast(
+                            &self.prepared,
+                            Box::new(statement),
+                            true,
+                        );
+                    }
+                    Sent::Run(Ok(())) => {
+                        keep.give_back_template(&self.prepared, statement);
+                    }
+                    Sent::Run(Err(_)) | Sent::NoRoom(_) => {
+                        drop(statement);
+                        drop(keep);
+                    }
                 }
                 sent
             }
             SelectProgram::Lowered(mut statement, keep, source) => {
                 let sent = self.send_run(&mut statement, columns, &formats, unkept, out);
-                if matches!(sent, Sent::Run(Ok(()))) {
+                if matches!(sent, Sent::RunFast | Sent::Run(Ok(()))) {
                     keep.give_back(&self.prepared, statement, &source);
                 } else {
                     drop(statement);
@@ -7023,6 +7445,7 @@ impl Executor {
             SelectProgram::Refused(error) => Sent::Run(Err(error)),
         };
         match sent {
+            Sent::RunFast => Ok(()),
             Sent::Run(ran) => ran,
             Sent::NoRoom(error) => {
                 out.truncate(unit_start);

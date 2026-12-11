@@ -1944,6 +1944,43 @@ Previously, `<data_dir>/postgres.db` ran node-local only, so `Daemon::start` ref
 
 Any `!Send` regression on `Session` or `Executor`; any `unsafe` block or hot-path mutex/atomic refcount bump on warm `Bind`/`Execute`; `can_migrate()` returning `true` while authenticating, in an explicit/implicit/failed transaction, in `COPY IN`, holding a portal/fused batch/lock wait/off-thread commit/`skip_to_sync`, or waiting on an unsettled durable fence; any re-analysis/re-lowering/re-compile of an already-prepared statement after cross-thread migration; or any non-zero `Budget::held(Use::Sessions)` after dropping a migrated session.
 
+## Decision (`W12C-SELECT-300NS`): Sub-300 ns Unified Prepared Point-`SELECT` Path (2026-12-11; built)
+
+### What was wrong
+
+Wave 12A (`19585a45`) proved a sharp client-sleep phase-transition cliff at `~400 ns` server work per prepared point `SELECT` (`SELECT abalance FROM pgbench_accounts WHERE aid = $1`) on unmodified stock `libpq`/`pgbench` over Unix sockets: `libpq` spends `~300–600 ns` between `send(Bind+Describe+Execute+Sync)` and calling `select()`, so `~600–700 ns` of server work forces the kernel to deschedule the client thread (`+4,000 ns` wakeup tax per query). Sampling `19585a45` under `--pg-shm 1:1` and bare UDS `c=1` decomposed that `~600–700 ns` across five avoidable walls:
+
+1. Per-query `out` `Vec<u8>` `malloc(56)` + `realloc(112)` + `free` in `listener.rs` (`park()` dropped `out` on every query while `EXTENDED_SINGLE_ROW_MIN_BYTES = 56` omitted `RowDescription`), plus per-query `stored_scratch` `malloc`/`shrink_to_fit` in `portal.rs`/`execute.rs`.
+2. Three `Session::step` iterations per single query (`Bind+Describe+Execute`, then `Sync` -> `commit_block` -> `end_returning_oid`, then empty-inbox `Need(5)`), plus `std::mem::replace` copying 136-byte `Phase::Ready { startup, .. }` out and back on every step.
+3. Per-query `(self.clock)()` (`clock_gettime`/`gettimeofday`/`mach_absolute_time`), `Connection::renew_snapshot()` (`Switch::renew` mutex lock with no open transaction), `Statement::reset()` (`ProgramState::reset`) after `try_stream_point_fast`, and 5 `binary::text` + `from_utf8` scans across `Bind`/`Describe`/`Execute`/integer parameter parsing.
+4. Copying the entire 100-byte leaf row payload into `Statement::fast_point_row` and parsing it through `ValueIterator` for single-column integer outputs.
+5. Acquiring and returning `SHARD_RECV_BUF` from TLS on every `socket.look()` spin iteration in `listener.rs`.
+
+### The decision
+
+Collapse all five walls on **one unified cross-OS path** (macOS arm64, Linux amd64/arm64, Windows amd64/arm64) with zero new optimization toggles, zero arbitrary constants, and zero `unsafe`:
+
+- **Shard-pooled `PQ_SEND_BUFFER_SIZE` output buffer + single-iteration flush (`listener.rs`):** Symmetric `SHARD_SEND_BUF` alongside `SHARD_RECV_BUF` (sized to PG 19's `PQ_SEND_BUFFER_SIZE = 8192`, returned on `park()` so idle connections hold 0 heap bytes, `AC-MB.1.2`); skip the dummy empty-inbox `Session::step(&[])` and redundant `Fences::answered` re-parse when flushing a clean unfenced reply immediately; hoist `SHARD_RECV_BUF` once outside `socket.look()` and return it before `readable().await`.
+- **In-place `Phase::Ready` & canonical `Paired::read` (`session.rs`, `extended.rs`):** Store `startup: Option<Box<Startup>>` on `Session` so `Phase::Ready` is stepped in-place without moving `Startup`; match canonical PG v3 `Describe`/`Execute`/`Sync` byte slices inline (`read_after_bind` with cold general fallback) and expose `Paired::sync_len` plus `PreparedStore::lookup_cached` (1-entry bounded MRU cache).
+- **Fused single-shot autocommit point-`SELECT` (`portal.rs`, `execute.rs`, `wire.rs`):** Precompute `SingleIntSelectSpec` on `Analyzed` and prefix `wire::BIND_COMPLETE` onto `WireResultMeta::bind_and_row_desc_text`; in `Executor::try_bind_paired_select_single_fast`, parse `$1` directly from raw ASCII/binary wire bytes (`parse_wire_int4_text`/`parse_wire_int8_text`), borrow `prepared.compiled` in-place, run `Statement::try_stream_point_key_fast(key, ...)` without `bind_at`/`Statement::reset`/`clock_gettime`/`renew_snapshot`/`stored_scratch`, write single-column text integer/NULL `DataRow` + `COMPLETE_SELECT_1_AND_RFQ` directly, consume the trailing `Sync` via `extra_consumed`, and cache monotonic `durable_known` in `Executor::fence`. Any NULL/overflow/malformed input, concurrent DDL (`schema_generation_now()`), non-autocommit transaction, or VDBE fallback delegates seamlessly to the exact PG 19 general path.
+- **Zero-copy single-int record decode (`crates/engine/translate/direct.rs`, `crates/engine/statement.rs`):** `read_record_col_int_fast` and `PointSelectPlan::try_extract_single_int` decode single-column integer/NULL outputs (and `UniqueIntIndex` affine key verification) directly from the leaf payload inside `stream_point_fast` without copying the full row into `fast_point_row` or instantiating `ValueIterator`, preserving escrow overrides, `NULL`, non-int/varint fallbacks, `CancelRequest`, and `query_timeout`.
+
+### Evidence
+
+- Paired alternating A/B (5 rounds × 2 s, M5 Max, `19585a45` vs HEAD, load ~10–22):
+  - Bare stock `pgbench` UDS `c=1`: `170,871 -> 219,216 QPS` (`x1.283` median pair; server `Session::ready` `~567 ns -> ~135 ns`, server instructions `-27%`).
+  - Bare stock `pgbench` UDS `c=32` (16 procs): `594,341 -> 636,284 QPS` (`x1.029`; user CPU `-42%`).
+  - Bare stock `pgbench` TCP `c=4`: `159,254 -> 175,150 QPS` (`x1.099`; user CPU `-32%`).
+  - `--pg-shm 1:1`: `1,008,902 -> 1,457,071 QPS` (`x1.422` `[1.403..1.444]`; server `987 -> 686 ns`, instructions `15,053 -> 8,400`, `-44.2%`).
+  - `--pg-shm 32:1`: `5,330,136 -> 8,299,071 QPS` (`x1.501` `[1.477..1.672]`; server `1,126 -> 730 ns`, instructions `-41.5%`).
+  - `--pg-shm 32:64`: `18,096,124 -> 18,229,120 QPS` (`x1.027`; instructions `-16.6%`).
+  - Fresh Idle RSS: `22.61 MiB` (`< 25.0 MiB`); post-load RSS: `70.64 -> 67.52 MiB`.
+- Regression test: `crates/amphora/tests/postgres_wire_1000x.rs::w12c_single_shot_point_select_mvcc_ddl_edge_values_escrow_timeout_and_sqlstates`.
+
+### What would falsify it
+
+Any wire byte differing from standalone message-by-message execution; any stale read after concurrent `UPDATE`/`DELETE`/DDL/escrow mutation; any broken `REPEATABLE READ`/`SERIALIZABLE` snapshot isolation, `CancelRequest` (`57014`), `query_timeout`, or `Bind`/`Execute` SQLSTATE (`22P02`, `22003`, `22021`, `08P01`, `26000`, `0A000`); or any non-zero idle send-buffer retention (`AC-MB.1.2`).
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.
