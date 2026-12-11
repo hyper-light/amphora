@@ -867,24 +867,121 @@ pub(super) struct PreparedId {
     generation: u32,
 }
 
-/// Deterministic FNV-1a 64-bit hash over `(sql, requested_types)` for per-session deduplication
-/// lookup in [`PreparedStore::by_spec`]. Lookups always verify exact `(sql, requested_types)`
-/// equality on the resolved [`Prepared`].
-fn spec_hash(sql: &str, types: &[u32]) -> u64 {
+#[inline]
+fn spec_hash_sql(sql: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for &byte in sql.as_bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash ^= 0xff;
-    hash = hash.wrapping_mul(0x0100_0000_01b3);
-    for &oid in types {
-        for byte in oid.to_le_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
+    hash.wrapping_mul(0x0100_0000_01b3)
+}
+
+#[inline]
+fn spec_hash_oid(mut hash: u64, oid: u32) -> u64 {
+    for byte in oid.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
+}
+
+/// Deterministic FNV-1a 64-bit hash over `(sql, requested_types)` for per-session deduplication
+/// lookup in [`PreparedStore::by_spec`]. Lookups always verify exact `(sql, requested_types)`
+/// equality on the resolved [`Prepared`].
+fn spec_hash(sql: &str, types: &[u32]) -> u64 {
+    let mut hash = spec_hash_sql(sql);
+    for &oid in types {
+        hash = spec_hash_oid(hash, oid);
+    }
+    hash
+}
+
+/// Parameter OIDs supplied in a client's `Parse` message (before type inference), stored inline as
+/// a 64-bit mask whenever `types.len() <= 64`, `types.len() <= params.len()`, and every supplied
+/// OID is either `0` or equal to the resolved `params[i]`. Keeps typed and untyped `Parse`
+/// charges identical (`AC-MB.1.1`) with zero extra heap allocation on the common path.
+enum RequestedTypes {
+    Inline { len: u8, given_mask: u64 },
+    Boxed(Box<[u32]>),
+}
+
+impl RequestedTypes {
+    fn from_parse(types: &[u32], params: &[u32]) -> Self {
+        if let Ok(len) = u8::try_from(types.len())
+            && types.len() <= 64
+            && types.len() <= params.len()
+        {
+            let mut given_mask = 0u64;
+            let mut fits_inline = true;
+            for (idx, (&req, &resolved)) in types.iter().zip(params.iter()).enumerate() {
+                if req == 0 {
+                    continue;
+                }
+                if req == resolved
+                    && let Ok(shift) = u32::try_from(idx)
+                    && let Some(bit) = 1u64.checked_shl(shift)
+                {
+                    given_mask |= bit;
+                } else {
+                    fits_inline = false;
+                    break;
+                }
+            }
+            if fits_inline {
+                return Self::Inline { len, given_mask };
+            }
+        }
+        Self::Boxed(types.into())
+    }
+
+    fn matches(&self, params: &[u32], types: &[u32]) -> bool {
+        match self {
+            Self::Inline { len, given_mask } => {
+                if types.len() != usize::from(*len) || types.len() > params.len() {
+                    return false;
+                }
+                for (idx, (&req, &resolved)) in types.iter().zip(params.iter()).enumerate() {
+                    let given = u32::try_from(idx)
+                        .ok()
+                        .and_then(|shift| 1u64.checked_shl(shift))
+                        .is_some_and(|bit| (*given_mask & bit) != 0);
+                    let expected = if given { resolved } else { 0 };
+                    if req != expected {
+                        return false;
+                    }
+                }
+                true
+            }
+            Self::Boxed(stored) => stored.as_ref() == types,
+        }
+    }
+
+    fn spec_hash(&self, sql: &str, params: &[u32]) -> u64 {
+        match self {
+            Self::Inline { len, given_mask } => {
+                let mut hash = spec_hash_sql(sql);
+                for (idx, &resolved) in params.iter().take(usize::from(*len)).enumerate() {
+                    let given = u32::try_from(idx)
+                        .ok()
+                        .and_then(|shift| 1u64.checked_shl(shift))
+                        .is_some_and(|bit| (*given_mask & bit) != 0);
+                    let oid = if given { resolved } else { 0 };
+                    hash = spec_hash_oid(hash, oid);
+                }
+                hash
+            }
+            Self::Boxed(stored) => spec_hash(sql, stored),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Boxed(stored) => std::mem::size_of_val(stored.as_ref()),
+        }
+    }
 }
 
 /// Exact session memory charge for one named-statement alias entry in [`PreparedStore::named`].
@@ -982,7 +1079,12 @@ impl PreparedStore {
             return None;
         }
         let entry = slot.entry.as_ref()?;
-        if entry.prepared.sql.as_ref() == sql && entry.prepared.requested_types.as_ref() == types {
+        if entry.prepared.sql.as_ref() == sql
+            && entry
+                .prepared
+                .requested_types
+                .matches(&entry.prepared.params, types)
+        {
             Some((id, entry.prepared.what, entry.parsed_generation))
         } else {
             None
@@ -995,7 +1097,9 @@ impl PreparedStore {
         parsed_generation: Option<u64>,
         lease: Option<&Lease>,
     ) -> Result<PreparedId, PgError> {
-        let hash = spec_hash(&prepared.sql, &prepared.requested_types);
+        let hash = prepared
+            .requested_types
+            .spec_hash(&prepared.sql, &prepared.params);
         if let Some(index) = self.free.pop()
             && let Ok(idx) = usize::try_from(index)
             && let Some(slot) = self.slots.get_mut(idx)
@@ -1198,7 +1302,7 @@ pub(super) struct Prepared {
     sql: Arc<str>,
     /// Parameter OIDs supplied in the client's `Parse` message (before type inference), used to
     /// verify exact `(sql, requested_types)` matches in [`PreparedStore::by_spec`].
-    requested_types: Box<[u32]>,
+    requested_types: RequestedTypes,
     /// Parse tree retained only when execution or re-analysis reads it (`None` for `Empty`/`Txn`).
     tree: Option<Arc<Tree>>,
     /// Its raw statement: none for an empty query string.
@@ -3203,15 +3307,15 @@ impl Executor {
         } else {
             0
         };
-        let requested_types: Box<[u32]> = types.into();
         let params: Box<[u32]> = params.into_boxed_slice();
+        let requested_types = RequestedTypes::from_parse(types, &params);
         // The statement's text, retained parse tree (when needed), type lists, and spec index slot.
         let held_bytes = [
             std::mem::size_of::<Prepared>(),
             std::mem::size_of::<(u64, PreparedId)>(),
             sql.len(),
             kept_tree_bytes,
-            std::mem::size_of_val(requested_types.as_ref()),
+            requested_types.heap_bytes(),
             std::mem::size_of_val(params.as_ref()),
             meta.as_deref().map_or(0, WireResultMeta::held_bytes),
             fused.as_deref().map_or(0, FusedInsertPlan::held_bytes),
@@ -7967,5 +8071,58 @@ mod tests {
             .map_err(|e| e.code.code());
         assert_eq!(parsed, Err("0A000"));
         assert!(out.is_empty());
+    }
+
+    /// AC-MB.1.1: `RequestedTypes` encodes `Parse` parameter lists inline with zero extra heap
+    /// charge when `types.len() <= 64` and every OID is `0` or matches resolved `params`,
+    /// distinguishes `[]`, `[0]`, `[23]`, and `[20]`, preserves exact `spec_hash` parity, and
+    /// falls back to `Boxed` for `UNKNOWN` (705) or `> 64` parameters.
+    #[test]
+    fn requested_types_inline_mask_distinguishes_all_shapes_and_boxes_overflow() {
+        use super::{RequestedTypes, spec_hash};
+        use amphora_pg_catalog::data::type_oid;
+        let sql = "SELECT v FROM t WHERE k = $1";
+        let resolved = [23u32];
+
+        let empty = RequestedTypes::from_parse(&[], &resolved);
+        let zero = RequestedTypes::from_parse(&[0], &resolved);
+        let typed = RequestedTypes::from_parse(&[23], &resolved);
+        let unknown = RequestedTypes::from_parse(&[type_oid::UNKNOWN], &resolved);
+
+        assert_eq!(empty.heap_bytes(), 0);
+        assert_eq!(zero.heap_bytes(), 0);
+        assert_eq!(typed.heap_bytes(), 0);
+        assert_eq!(unknown.heap_bytes(), std::mem::size_of::<u32>());
+
+        assert!(empty.matches(&resolved, &[]));
+        assert!(!empty.matches(&resolved, &[0]));
+        assert!(!empty.matches(&resolved, &[23]));
+
+        assert!(zero.matches(&resolved, &[0]));
+        assert!(!zero.matches(&resolved, &[]));
+        assert!(!zero.matches(&resolved, &[23]));
+
+        assert!(typed.matches(&resolved, &[23]));
+        assert!(!typed.matches(&resolved, &[20]));
+        assert!(!typed.matches(&resolved, &[0]));
+        assert!(!typed.matches(&resolved, &[]));
+
+        assert!(unknown.matches(&resolved, &[type_oid::UNKNOWN]));
+        assert!(!unknown.matches(&resolved, &[23]));
+
+        assert_eq!(empty.spec_hash(sql, &resolved), spec_hash(sql, &[]));
+        assert_eq!(zero.spec_hash(sql, &resolved), spec_hash(sql, &[0]));
+        assert_eq!(typed.spec_hash(sql, &resolved), spec_hash(sql, &[23]));
+        assert_eq!(
+            unknown.spec_hash(sql, &resolved),
+            spec_hash(sql, &[type_oid::UNKNOWN])
+        );
+
+        let wide = vec![23u32; 65];
+        let boxed = RequestedTypes::from_parse(&wide, &wide);
+        assert_eq!(boxed.heap_bytes(), 65 * std::mem::size_of::<u32>());
+        assert!(boxed.matches(&wide, &wide));
+        assert!(!boxed.matches(&wide, &wide[..64]));
+        assert_eq!(boxed.spec_hash(sql, &wide), spec_hash(sql, &wide));
     }
 }
