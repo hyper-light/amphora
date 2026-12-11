@@ -2305,6 +2305,17 @@ impl Level {
 }
 
 impl crate::Connection {
+    /// Acknowledges this connection's commits before they are durable from here on, the storage's
+    /// group-commit flusher asked to make each durable behind it (PostgreSQL's
+    /// `synchronous_commit = off`). What it answers waits on no commit, and what it answered is
+    /// shown to every later reader; a close or a drop of the storage flushes what is left.
+    /// [`crate::Connection::set_versioned_deferred_sync`] ends it.
+    pub fn set_versioned_async_commit(&self) {
+        if let Some(switch) = &self.versioned {
+            switch.set_sync_mode(SyncMode::Async);
+        }
+    }
+
     /// This connection's next answers depend on `fence`, a commit another connection made for it:
     /// its reads show the commit even before it is durable, and
     /// [`crate::Connection::last_dependency_fence`] covers it, as for one it made itself
@@ -2828,12 +2839,18 @@ impl SwitchState {
 /// and must advance `unflushed_external_ts` for strict linearizability) from internal group-commit
 /// `Deferred` mode (where a dedicated flusher calls `Storage::sync_through` before acknowledging
 /// callers, letting concurrent `Full` readers snapshot at `durable_visible` with zero flushes).
+///
+/// `Async` is PostgreSQL's `synchronous_commit = off` (REL_19_0 src/backend/access/transam/xact.c,
+/// `RecordTransactionCommit`): a commit is acknowledged before it is durable, as at `Off`, and the
+/// group-commit flusher is asked at once to make it durable, as 19 tells its WAL writer of one
+/// (`XLogSetAsyncXactLSN`), so a crash undoes at most what two flushes had yet to write.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 enum SyncMode {
     Full = 0,
     Off = 1,
     Deferred = 2,
+    Async = 3,
 }
 
 impl SyncMode {
@@ -2841,7 +2858,34 @@ impl SyncMode {
         match v {
             1 => Self::Off,
             2 => Self::Deferred,
+            3 => Self::Async,
             _ => Self::Full,
+        }
+    }
+
+    /// Whether answers leave before the commits they show are durable, so every later reader must
+    /// be shown those commits too (`unflushed_external_ts`).
+    const fn answers_undurable(self) -> bool {
+        match self {
+            Self::Off | Self::Async => true,
+            Self::Full | Self::Deferred => false,
+        }
+    }
+
+    /// Whether the group-commit flusher makes its commits durable behind it, and wakes the
+    /// collection of the versions they leave.
+    const fn flushed_behind(self) -> bool {
+        match self {
+            Self::Deferred | Self::Async => true,
+            Self::Full | Self::Off => false,
+        }
+    }
+
+    const fn commit_durability(self) -> CommitDurability {
+        match self {
+            Self::Full => CommitDurability::GroupFlusher,
+            Self::Deferred | Self::Async => CommitDurability::Deferred,
+            Self::Off => CommitDurability::Unflushed,
         }
     }
 }
@@ -3142,7 +3186,8 @@ impl Drop for Switch {
             self.fast_header
                 .sync_mode
                 .swap(SyncMode::Full as u8, Ordering::AcqRel),
-        ) == SyncMode::Deferred
+        )
+        .flushed_behind()
         {
             db.v.clock.leave_deferred_writer();
             db.wake_background_collect_if_due();
@@ -3335,7 +3380,7 @@ impl Switch {
                 return false;
             }
             let mode = self.sync_mode();
-            let new_db_deferred = (mode == SyncMode::Deferred).then(|| Arc::clone(&new_gen.db));
+            let new_db_deferred = mode.flushed_behind().then(|| Arc::clone(&new_gen.db));
             let old_gen = std::mem::replace(&mut *gen_slot, new_gen);
             if let Some(new_db) = new_db_deferred {
                 old_gen.db.v.clock.leave_deferred_writer();
@@ -3707,11 +3752,31 @@ impl Switch {
         self.last_dependency_ts.fetch_max(ts, Ordering::AcqRel);
     }
 
-    /// A commit at `ts` made here: its acknowledgement depends on it.
+    /// A commit at `ts` made here under `mode`: its acknowledgement depends on it, and the
+    /// connection owes its durability until a flush covers it. At `Async` the acknowledgement
+    /// leaves first and the flusher owes it instead ([`VDatabase::flush_behind`], out of line so
+    /// the commits that wait carry none of it).
     #[inline]
-    fn committed(&self, ts: Ts) {
+    fn committed_on(&self, db: &Arc<VDatabase>, mode: SyncMode, ts: Ts) {
         self.last_commit_ts.store(ts, Ordering::Release);
+        if mode == SyncMode::Async {
+            db.flush_behind(ts);
+            return;
+        }
         self.depend_on(ts);
+        self.owes.fetch_max(ts, Ordering::Release);
+    }
+
+    /// What is answered here under `mode` shows commits up to `ts`, some not yet durable: it depends
+    /// on them, or, at `Async`, it leaves before they are durable and every later reader is shown
+    /// them.
+    #[inline]
+    fn show_undurable_on(&self, db: &VDatabase, mode: SyncMode, ts: Ts) {
+        if mode == SyncMode::Async {
+            db.record_unflushed_external(ts);
+        } else {
+            self.depend_on(ts);
+        }
     }
 
     /// Records a durable read snapshot `start` (`start <= db.durable_published()` by construction on
@@ -3724,15 +3789,16 @@ impl Switch {
         }
     }
 
-    /// A read at snapshot `start` on a specific pinned `db`: what it answers may show any commit
-    /// up to `start`, so it depends on `start` while that is past `db.durable_published()`.
+    /// A read under `mode` at snapshot `start` on a specific pinned `db`: what it answers may show
+    /// any commit up to `start`, so it depends on `start` while that is past
+    /// `db.durable_published()`.
     #[inline]
-    fn read_at_on(&self, db: &VDatabase, start: Ts) {
+    fn read_at_on(&self, db: &VDatabase, mode: SyncMode, start: Ts) {
         // Only this method writes the field, and only upward: a read at a snapshot no newer than
         // the last one's leaves it as it is, without the read-modify-write.
         self.record_durable_read_at(start);
         if start > db.durable_published() {
-            self.depend_on(start);
+            self.show_undurable_on(db, mode, start);
         }
     }
 
@@ -3741,17 +3807,18 @@ impl Switch {
     #[inline]
     pub(crate) fn read_at(&self, start: Ts) {
         let gen = self.gen.read();
-        self.read_at_on(&gen.db, start);
+        self.read_at_on(&gen.db, self.sync_mode(), start);
     }
 
     #[inline]
     fn settle_external_read_on(&self, gen: &Generation, start: Ts) -> Result<()> {
         let db = &gen.db;
-        if self.sync_mode() == SyncMode::Off {
+        let mode = self.sync_mode();
+        if mode == SyncMode::Off {
             db.record_unflushed_external(start);
         }
         self.settle_read_ts_on(gen, start)?;
-        self.read_at_on(db, start);
+        self.read_at_on(db, mode, start);
         Ok(())
     }
 
@@ -3771,12 +3838,13 @@ impl Switch {
         let gen = self.current_gen();
         let db = &gen.db;
         let newest = db.newest();
-        if self.sync_mode() == SyncMode::Off {
+        let mode = self.sync_mode();
+        if mode == SyncMode::Off {
             db.record_unflushed_external(newest);
         }
         self.settle_read_ts_on(&gen, newest)?;
         if newest > db.durable_published() {
-            self.depend_on(newest);
+            self.show_undurable_on(db, mode, newest);
         }
         Ok(())
     }
@@ -3796,12 +3864,12 @@ impl Switch {
             return;
         }
         if nc <= db.v.clock.published() {
-            self.depend_on(nc);
+            self.show_undurable_on(db, self.sync_mode(), nc);
             return;
         }
         let newest = db.newest();
         if newest > db.durable_published() {
-            self.depend_on(newest);
+            self.show_undurable_on(db, self.sync_mode(), newest);
         }
     }
 
@@ -3838,7 +3906,7 @@ impl Switch {
                 .sync_mode
                 .swap(mode as u8, Ordering::AcqRel),
         );
-        match (prev == SyncMode::Deferred, mode == SyncMode::Deferred) {
+        match (prev.flushed_behind(), mode.flushed_behind()) {
             (false, true) => self.db().v.clock.enter_deferred_writer(),
             (true, false) => self.db().v.clock.leave_deferred_writer(),
             _ => {}
@@ -3888,10 +3956,10 @@ impl Switch {
     }
 
     /// Whether an explicit `READ COMMITTED` / `READ UNCOMMITTED` statement-snapshot opening or
-    /// renewal must take every commit published now rather than `durable_ts`: at `OFF` or when an
-    /// undurable read floor holds. Clean statement-snapshot openings at `FULL` or `Deferred` read
-    /// `durable_ts` so their answers wait on no flush of another session's unacknowledged commit
-    /// (T-T1.3.1).
+    /// renewal must take every commit published now rather than `durable_ts`: at `OFF` or `Async`,
+    /// or when an undurable read floor holds. Clean statement-snapshot openings at `FULL` or
+    /// `Deferred` read `durable_ts` so their answers wait on no flush of another session's
+    /// unacknowledged commit (T-T1.3.1).
     #[inline]
     fn needs_latest_statement_snapshot_on(
         &self,
@@ -3899,7 +3967,7 @@ impl Switch {
         mode: SyncMode,
         durable_ts: Ts,
     ) -> bool {
-        mode == SyncMode::Off || self.has_undurable_read_floor_on(db, durable_ts)
+        mode.answers_undurable() || self.has_undurable_read_floor_on(db, durable_ts)
     }
 
     /// Whether a read at `durable_ts` would miss what this connection or the database must show:
@@ -4391,7 +4459,7 @@ impl Switch {
             txn.start
         };
         self.settle_read_ts_on(&gen, start)?;
-        self.read_at_on(db, start);
+        self.read_at_on(db, mode, start);
         Ok(())
     }
 
@@ -4637,7 +4705,7 @@ impl Switch {
         let db = &gen.db;
         if mode == SyncMode::Full {
             if let Some((slot, snap, ssi_seq_before)) = self.pin_safe_durable_on(&gen, is_ssi)? {
-                self.read_at_on(db, snap.start);
+                self.read_at_on(db, mode, snap.start);
                 return Ok(OwnSnapshot {
                     gen,
                     snap,
@@ -4656,7 +4724,7 @@ impl Switch {
             db.close_snapshot(snap);
             return Err(e);
         }
-        self.read_at_on(db, snap.start);
+        self.read_at_on(db, mode, snap.start);
         Ok(OwnSnapshot {
             gen,
             snap,
@@ -4948,10 +5016,11 @@ impl Switch {
                                 ));
                             }
                         }
-                        if self.sync_mode() == SyncMode::Off {
+                        let mode = self.sync_mode();
+                        if mode == SyncMode::Off {
                             db.record_unflushed_external(seen);
                         }
-                        self.read_at_on(db, seen);
+                        self.read_at_on(db, mode, seen);
                     }
                 }
                 return Ok(txn);
@@ -5129,7 +5198,7 @@ impl Switch {
             self.settle_read_unlocked_on(gen, state, start)?;
         }
         if matches!(state.tx, ActiveTx::None) && self.db_gen.load(Ordering::Acquire) == gen.gen_id {
-            self.read_at_on(&gen.db, start);
+            self.read_at_on(&gen.db, self.sync_mode(), start);
             Ok(())
         } else {
             Err(LimboError::TxError(
@@ -5337,7 +5406,7 @@ impl Switch {
                         ssi_seq_before,
                     },
                 };
-                self.read_at_on(db, snap.start);
+                self.read_at_on(db, SyncMode::Full, snap.start);
                 return Ok(Access::Read(snap));
             }
         }
@@ -5411,7 +5480,7 @@ impl Switch {
         let mode = self.sync_mode();
         let durable_read = match mode {
             SyncMode::Full => true,
-            SyncMode::Off | SyncMode::Deferred => false,
+            SyncMode::Off | SyncMode::Deferred | SyncMode::Async => false,
         };
         let (idle_clean, is_ssi) = self.fast_header.fast_flags();
         if !idle_clean {
@@ -5508,7 +5577,7 @@ impl Switch {
             if mode == SyncMode::Off {
                 pinned_db.record_unflushed_external(snap.start);
             }
-            self.read_at_on(pinned_db, snap.start);
+            self.read_at_on(pinned_db, mode, snap.start);
         }
         Ok(outcome)
     }
@@ -5664,7 +5733,7 @@ impl Switch {
         if mode == SyncMode::Off {
             db.record_unflushed_external(ts);
         }
-        self.read_at_on(db, ts);
+        self.read_at_on(db, mode, ts);
     }
 
     /// Resolves (or lazily opens for statement #1 of an explicit `BEGIN`) the active
@@ -5937,10 +6006,11 @@ impl Switch {
                 return Err(err);
             }
         }
-        if self.sync_mode() == SyncMode::Off {
+        let mode = self.sync_mode();
+        if mode == SyncMode::Off {
             pinned_gen.db.record_unflushed_external(prep.seen);
         }
-        self.read_at_on(&pinned_gen.db, prep.seen);
+        self.read_at_on(&pinned_gen.db, mode, prep.seen);
         Ok((outcome, prep.opened_txn))
     }
 
@@ -6029,7 +6099,7 @@ impl Switch {
         let mode = self.sync_mode();
         let durable_read = match mode {
             SyncMode::Full => true,
-            SyncMode::Off | SyncMode::Deferred => false,
+            SyncMode::Off | SyncMode::Deferred | SyncMode::Async => false,
         };
         let (idle_clean, is_ssi) = self.fast_header.fast_flags();
         if !idle_clean {
@@ -6107,7 +6177,7 @@ impl Switch {
                         if mode == SyncMode::Off {
                             pinned_db.record_unflushed_external(snap.start);
                         }
-                        self.read_at_on(pinned_db, snap.start);
+                        self.read_at_on(pinned_db, mode, snap.start);
                     }
                 }
                 on_row(key_idx, key, rowid, record_bytes)
@@ -6127,7 +6197,7 @@ impl Switch {
                 if mode == SyncMode::Off {
                     pinned_db.record_unflushed_external(snap.start);
                 }
-                self.read_at_on(pinned_db, snap.start);
+                self.read_at_on(pinned_db, mode, snap.start);
             }
         }
         Ok(BatchPointOutcome::Served { found })
@@ -7132,7 +7202,7 @@ impl Switch {
                 SyncMode::Full | SyncMode::Deferred => {
                     !self.has_undurable_read_floor_on(db, db.durable_published())
                 }
-                SyncMode::Off => false,
+                SyncMode::Off | SyncMode::Async => false,
             };
             let mut pinned = if durable_read {
                 clock.pin_leased_durable_read_snapshot(slot)?
@@ -7158,7 +7228,7 @@ impl Switch {
                         None
                     }
                 }
-                SyncMode::Off => None,
+                SyncMode::Off | SyncMode::Async => None,
             };
             // Transfer leased slot ownership into `ReadBurstGuard` (released in its Drop).
             std::mem::forget(slot_lease);
@@ -7187,7 +7257,7 @@ impl Switch {
         if !safe {
             return Ok(None);
         }
-        self.read_at_on(&burst.gen.db, snap.start);
+        self.read_at_on(&burst.gen.db, mode, snap.start);
         Ok(Some(burst))
     }
 
@@ -7998,7 +8068,7 @@ impl Switch {
                     .shared_txn()
                     .and_then(|txn| txn.lock().as_ref().map(Txn::max_seen_ts));
                 if let Some(seen) = seen {
-                    self.read_at_on(&gen_ref.db, seen);
+                    self.read_at_on(&gen_ref.db, self.sync_mode(), seen);
                 }
                 let txn_target = match state.statements.pop() {
                     Some((sp, mark)) if rollback => {
@@ -8216,15 +8286,7 @@ impl Switch {
                                 let gen_id = gen.gen_id;
                                 let mode = self.sync_mode();
                                 let escrow_deltas = txn.escrow_reservation_count();
-                                let durability = match mode {
-                                    SyncMode::Full => {
-                                        super::durable::CommitDurability::GroupFlusher
-                                    }
-                                    SyncMode::Deferred => {
-                                        super::durable::CommitDurability::Deferred
-                                    }
-                                    SyncMode::Off => super::durable::CommitDurability::Unflushed,
-                                };
+                                let durability = mode.commit_durability();
                                 let res = {
                                     let mut d = self.d.lock();
                                     db.commit_opt_with_routed_in_place(
@@ -8242,8 +8304,7 @@ impl Switch {
                                                 Ordering::Relaxed,
                                             );
                                         }
-                                        self.committed(ts);
-                                        self.owes.fetch_max(ts, Ordering::Release);
+                                        self.committed_on(db, mode, ts);
                                         let pending_durable_ts =
                                             (mode == SyncMode::Full).then_some(ts);
                                         let dropped_txn = if let ActiveTx::Txn(owned) =
@@ -8475,6 +8536,14 @@ impl Switch {
                 )
             }
         };
+        // A commit that drops a tree waits whatever the connection asks, as 19's does one that drops
+        // a relation (`RecordTransactionCommit`'s `nrels > 0`, REL_19_0
+        // src/backend/access/transam/xact.c).
+        let mode = if mode == SyncMode::Async && !dropped.is_empty() {
+            SyncMode::Deferred
+        } else {
+            mode
+        };
         let (shared, read_snap_ended) = match active_tx {
             ActiveTx::None => (None, None),
             ActiveTx::ReadOnlySnap { pin, .. } => match pin {
@@ -8503,11 +8572,7 @@ impl Switch {
                     if let Some(txn) = slot_opt.as_mut() {
                         if txn.wrote() && txn.can_recycle_in_place() {
                             let escrow_deltas = txn.escrow_reservation_count();
-                            let durability = match mode {
-                                SyncMode::Full => super::durable::CommitDurability::GroupFlusher,
-                                SyncMode::Deferred => super::durable::CommitDurability::Deferred,
-                                SyncMode::Off => super::durable::CommitDurability::Unflushed,
-                            };
+                            let durability = mode.commit_durability();
                             let res = {
                                 let mut d = self.d.lock();
                                 db.commit_opt_with_routed_in_place(
@@ -8525,8 +8590,7 @@ impl Switch {
                                             Ordering::Relaxed,
                                         );
                                     }
-                                    self.committed(ts);
-                                    self.owes.fetch_max(ts, Ordering::Release);
+                                    self.committed_on(db, mode, ts);
                                     if mode == SyncMode::Full {
                                         pending_durable_ts = Some(ts);
                                     }
@@ -8606,15 +8670,7 @@ impl Switch {
                             Ok((Some(txn), _)) => {
                                 let escrow_deltas = txn.escrow_reservation_count();
                                 let has_header_updates = txn.has_header_updates();
-                                let durability = match mode {
-                                    SyncMode::Full => {
-                                        super::durable::CommitDurability::GroupFlusher
-                                    }
-                                    SyncMode::Deferred => {
-                                        super::durable::CommitDurability::Deferred
-                                    }
-                                    SyncMode::Off => super::durable::CommitDurability::Unflushed,
-                                };
+                                let durability = mode.commit_durability();
                                 #[cfg(test)]
                                 let pause_hook = if has_header_updates {
                                     self.storage.commit_pause.lock().take().map(
@@ -8644,8 +8700,7 @@ impl Switch {
                                     }
                                     committed_header_delta = has_header_updates;
                                     returned_scratch = scratch;
-                                    self.committed(ts);
-                                    self.owes.fetch_max(ts, Ordering::Release);
+                                    self.committed_on(db, mode, ts);
                                     if mode == SyncMode::Full {
                                         pending_durable_ts = Some(ts);
                                     }
@@ -8653,7 +8708,7 @@ impl Switch {
                             }
                             Ok((None, scratch)) => {
                                 returned_scratch = scratch;
-                                self.read_at_on(db, seen_ts);
+                                self.read_at_on(db, mode, seen_ts);
                                 if mode == SyncMode::Off {
                                     db.record_unflushed_external(seen_ts);
                                 } else if durable && self.owes.load(Ordering::Acquire) != 0 {
@@ -9531,11 +9586,7 @@ impl Switch {
                         ),
                     );
                 }
-                let durability = match mode {
-                    SyncMode::Full => CommitDurability::GroupFlusher,
-                    SyncMode::Deferred => CommitDurability::Deferred,
-                    SyncMode::Off => CommitDurability::Unflushed,
-                };
+                let durability = mode.commit_durability();
                 match db.commit_opt_with_routed_in_place(
                     txn,
                     d,
@@ -9544,8 +9595,7 @@ impl Switch {
                 ) {
                     Ok((ts, _)) => {
                         self.record_durable_read_at(seen);
-                        self.committed(ts);
-                        self.owes.fetch_max(ts, Ordering::Release);
+                        self.committed_on(db, mode, ts);
                         let pending_durable_ts = if mode == SyncMode::Full {
                             Some(ts)
                         } else {
@@ -9642,11 +9692,7 @@ impl Switch {
             self.abort_local_autocommit_txn_cold(db, txn, d)?;
             return Err(LimboError::SchemaConflict);
         }
-        let durability = match meta.mode {
-            SyncMode::Full => CommitDurability::GroupFlusher,
-            SyncMode::Deferred => CommitDurability::Deferred,
-            SyncMode::Off => CommitDurability::Unflushed,
-        };
+        let durability = meta.mode.commit_durability();
         match db.commit_opt_with_routed_returning_scratch(
             txn,
             d,
@@ -9658,8 +9704,7 @@ impl Switch {
                     *self.scratch.lock() = Some(scratch);
                 }
                 self.record_durable_read_at(meta.seen);
-                self.committed(ts);
-                self.owes.fetch_max(ts, Ordering::Release);
+                self.committed_on(db, meta.mode, ts);
                 let pending_durable_ts = if meta.mode == SyncMode::Full {
                     Some(ts)
                 } else {
@@ -9743,7 +9788,7 @@ impl Switch {
                     if let Some(scratch) = scratch {
                         *self.scratch.lock() = Some(scratch);
                     }
-                    self.read_at_on(db, meta.seen);
+                    self.read_at_on(db, meta.mode, meta.seen);
                     if meta.mode == SyncMode::Off {
                         db.record_unflushed_external(meta.seen);
                     } else if durable && self.owes.load(Ordering::Acquire) != 0 {
@@ -9751,11 +9796,7 @@ impl Switch {
                     }
                 }
                 Ok((Some(leftover), _)) => {
-                    let durability = match meta.mode {
-                        SyncMode::Full => CommitDurability::GroupFlusher,
-                        SyncMode::Deferred => CommitDurability::Deferred,
-                        SyncMode::Off => CommitDurability::Unflushed,
-                    };
+                    let durability = meta.mode.commit_durability();
                     match db.commit_opt_with_routed_returning_scratch(
                         leftover,
                         d,
@@ -9767,8 +9808,7 @@ impl Switch {
                                 *self.scratch.lock() = Some(scratch);
                             }
                             self.record_durable_read_at(meta.seen);
-                            self.committed(ts);
-                            self.owes.fetch_max(ts, Ordering::Release);
+                            self.committed_on(db, meta.mode, ts);
                             let pending_durable_ts = if durable { Some(ts) } else { None };
                             pending_durable_fence = self.finish_committed_tail(
                                 db,
@@ -16067,6 +16107,42 @@ mod tests {
         assert_eq!(w.last_dependency_ts(), commit);
     }
 
+    /// AC-T1.1.1, AC-NS.2.1: on a connection whose commits are acknowledged before they are durable
+    /// (PostgreSQL's `synchronous_commit = off`), change a row, read it, fail a duplicate insert,
+    /// and drop a table. Expect: its answers depend on neither the commit nor the read nor the
+    /// refusal, while the storage owes the commit to later readers, a `FULL` one showing it; the
+    /// flusher makes the commit durable though nobody waits for it; the drop is depended on.
+    #[test]
+    fn an_asynchronous_commit_is_shown_to_all_and_waited_on_by_none() {
+        let (w, r, storage) = two_on_one_durable_row();
+        w.execute("CREATE TABLE gone (x INTEGER)").unwrap();
+        let depended = w.last_dependency_ts();
+        w.set_versioned_async_commit();
+        w.execute("UPDATE t SET v = 'w' WHERE id = 1").unwrap();
+        let commit = w.last_versioned_commit_ts();
+        assert!(commit > depended, "non-vacuity: the update committed");
+        assert!(storage.current_generation().db.unflushed_external_ts() >= commit);
+        let shown = |conn: &Arc<crate::Connection>| {
+            conn.prepare("SELECT v FROM t WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()
+        };
+        let want = vec![vec![crate::Value::build_text("w")]];
+        assert_eq!(shown(&w), want);
+        assert!(w.execute("INSERT INTO t VALUES (1, 'again')").is_err());
+        assert_eq!(w.last_dependency_ts(), depended);
+        assert_eq!(shown(&r), want, "a FULL reader is shown it");
+        storage
+            .current_generation()
+            .db
+            .subscribe_durable_advance()
+            .wait_through(commit)
+            .unwrap();
+        w.execute("DROP TABLE gone").unwrap();
+        assert_eq!(w.last_dependency_ts(), w.last_versioned_commit_ts());
+    }
+
     /// T-T1.3.1 (W2-0): read, at `DEFERRED` and at `OFF`, a row another connection changed at
     /// `OFF`, expect the read's snapshot to hold that undurable commit and to be both the
     /// reader's last read snapshot and its dependency.
@@ -17294,6 +17370,7 @@ mod tests {
             super::SyncMode::Full,
             super::SyncMode::Deferred,
             super::SyncMode::Off,
+            super::SyncMode::Async,
         ] {
             let io: Arc<dyn crate::io::IO> = Arc::new(crate::io::MemoryIO::new());
             let opts = crate::OpenOptions::new(Arc::new(crate::SqliteDialect))
@@ -17308,6 +17385,7 @@ mod tests {
                     super::SyncMode::Full => conn.set_sync_mode(crate::SyncMode::Full),
                     super::SyncMode::Deferred => conn.set_versioned_deferred_sync(true),
                     super::SyncMode::Off => conn.set_sync_mode(crate::SyncMode::Off),
+                    super::SyncMode::Async => conn.set_versioned_async_commit(),
                 }
                 conn
             };

@@ -3,7 +3,9 @@ members = ["crates/*"]
 # vendor/ holds what Amphora vendors (vendor/MANIFEST.toml), each project a workspace of its own.
 # The Python and Node.js bindings build against their language toolchains (maturin, napi-rs), not
 # in `cargo test --workspace`; crates/amphora-ffi, the core both share, is a member.
-exclude = ["vendor", "bench", "crates/amphora-py", "crates/amphora-node"]
+# crates/amphora-pq-shm is a standalone cross-OS C/OS socket interposer and client library with its
+# own Cargo.lock, built separately outside the zero-unsafe server workspace.
+exclude = ["vendor", "bench", "crates/amphora-py", "crates/amphora-node", "crates/amphora-pq-shm"]
 resolver = "3"
 
 # The engine's dependencies (crates/engine*: what Turso was, taken at 3e09a82 and Amphora's own

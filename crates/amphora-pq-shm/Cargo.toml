@@ -1,0 +1,70 @@
+[workspace]
+
+[package]
+name = "amphora-pq-shm"
+description = "Cross-OS standalone HRTSHM01 shared-memory PostgreSQL client library and drop-in libpq socket interposer"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.99.1"
+repository = "https://github.com/hyper-light/amphora"
+publish = false
+
+[lib]
+name = "amphora_pq_shm"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "amphora-pq-shm-run"
+path = "src/bin/amphora_pq_shm_run.rs"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.189"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Networking_WinSock",
+  "Win32_Security",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_IO",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_ProcessStatus",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+  "Win32_System_WindowsProgramming",
+] }
+
+[dev-dependencies]
+tempfile = "3.20.0"
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+panic = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+string_slice = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"
+undocumented_unsafe_blocks = "deny"
+mem_forget = "deny"
+exit = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+overflow-checks = true
+debug = "line-tables-only"

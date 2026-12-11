@@ -4399,94 +4399,7 @@ impl Plan<'_> {
         shared_budget: Option<&MemoryBudget>,
         charge: &mut Charge<'_>,
     ) -> Result<()> {
-        let range_start = range.start;
-        let range_end = range.end;
-        let q = self.query;
-        let Some(granules) = self.granules.get(range) else {
-            return Err(LimboError::InternalError(
-                "column scan: a granule range past the scan".into(),
-            ));
-        };
-        if p.contiguous_end.is_some_and(|end| end != range_start) {
-            p.clear_in_order();
-        }
-        p.contiguous_end = Some(range_end);
-        let granules = if q.keys.is_full() || granules.is_empty() {
-            granules
-        } else {
-            let g_lo = granules.partition_point(|pl| q.keys.below_lo(&pl.granule.last));
-            let tail = granules.get(g_lo..).unwrap_or(&[]);
-            let g_hi = tail.partition_point(|pl| !q.keys.above_hi(&pl.granule.first));
-            let skipped = g_lo.saturating_add(tail.len().saturating_sub(g_hi));
-            p.counts.skipped = p
-                .counts
-                .skipped
-                .saturating_add(u64::try_from(skipped).unwrap_or(u64::MAX));
-            tail.get(..g_hi).unwrap_or(&[])
-        };
-        let mut mask_words: Vec<u64> = Vec::new();
-        let mut row_slots = Vec::new();
-        for placed in granules {
-            let g = &*placed.granule;
-            if q.keys.excludes(&g.first, &g.last) || q.filters.iter().any(|f| f.excludes(g)) {
-                p.counts.skipped = p.counts.skipped.saturating_add(1);
-                continue;
-            }
-            p.counts.granules = p.counts.granules.saturating_add(1);
-            p.counts.rows = p
-                .counts
-                .rows
-                .saturating_add(u64::try_from(g.rows).unwrap_or(u64::MAX));
-            let row_range = q.keys.row_range(g);
-            if row_range.is_empty() {
-                continue;
-            }
-            let range_len = row_range.len();
-            let (selection, selected, filter_simd) = if q.filters.is_empty() {
-                (Selection::Range(row_range), range_len, false)
-            } else {
-                let (n, used_simd) =
-                    eval_filter_mask_u64(&q.filters, g, row_range.clone(), &mut mask_words);
-                (
-                    Selection::BitMask {
-                        range: row_range,
-                        words: &mask_words,
-                    },
-                    n,
-                    used_simd,
-                )
-            };
-            p.counts.selected = p
-                .counts
-                .selected
-                .saturating_add(u64::try_from(selected).unwrap_or(u64::MAX));
-            let fold_simd = if selected == 0 {
-                false
-            } else {
-                let at = u64::try_from(placed.at).unwrap_or(u64::MAX);
-                fold_selected_granule(
-                    q,
-                    FoldGranule {
-                        granule: g,
-                        selection: &selection,
-                        selected,
-                        at,
-                        shared_budget,
-                    },
-                    p,
-                    &mut row_slots,
-                    charge,
-                )?
-            };
-            if filter_simd || fold_simd {
-                p.counts.simd_granules = p.counts.simd_granules.saturating_add(1);
-                p.counts.simd_rows = p
-                    .counts
-                    .simd_rows
-                    .saturating_add(u64::try_from(range_len).unwrap_or(u64::MAX));
-            }
-        }
-        Ok(())
+        fold_granules_slice(&self.granules, self.query, range, p, shared_budget, charge)
     }
 
     /// Folds `later`, another partial's state, into `into`, new groups charged to
@@ -4507,93 +4420,7 @@ impl Plan<'_> {
         charge: &mut Charge<'_>,
         index_charge: &mut Charge<'_>,
     ) -> Result<()> {
-        into.counts.merge(&later.counts);
-        if matches!(later.groups, Groups::Empty) {
-            return Ok(());
-        }
-        if matches!(into.groups, Groups::Empty) {
-            if later.bytes > 0 {
-                let total = into
-                    .bytes
-                    .checked_add(later.bytes)
-                    .ok_or(LimboError::OutOfMemory)?;
-                charge(later.bytes, total)?;
-                into.bytes = total;
-            }
-            into.groups = later.groups;
-            return Ok(());
-        }
-        match (&mut into.groups, later.groups) {
-            (
-                Groups::Ungrouped {
-                    pos: dst_pos,
-                    accs: dst_accs,
-                },
-                Groups::Ungrouped {
-                    pos: src_pos,
-                    accs: src_accs,
-                },
-            ) => {
-                if src_pos < *dst_pos {
-                    *dst_pos = src_pos;
-                }
-                for (a, b) in dst_accs.iter_mut().zip(&src_accs) {
-                    a.merge(b)?;
-                }
-                Ok(())
-            }
-            (Groups::IntKeys(dst), Groups::IntKeys(src)) => {
-                let p_bytes = &mut into.bytes;
-                if let IntIndex::Direct { min, slots, .. } = &dst.index {
-                    let min = *min;
-                    let len = slots.len();
-                    if src
-                        .keys
-                        .iter()
-                        .flatten()
-                        .any(|&k| direct_offset(k, min, len).is_none())
-                    {
-                        dst.promote_index_to_hash(p_bytes, index_charge)?;
-                    }
-                }
-                for (src_slot, (key_opt, pos)) in src.keys.iter().zip(&src.positions).enumerate() {
-                    let dst_slot_u32 = match *key_opt {
-                        None => dst.get_or_insert_null(*pos, self.query, p_bytes, charge)?,
-                        Some(k) => dst.get_or_insert_int(k, *pos, self.query, p_bytes, charge)?,
-                    };
-                    let dst_slot = usize::try_from(dst_slot_u32).map_err(|_| {
-                        LimboError::InternalError("column scan: slot index overflow".into())
-                    })?;
-                    for (dst_col, src_col) in dst.acc_cols.iter_mut().zip(&src.acc_cols) {
-                        dst_col.merge_slot(dst_slot, src_col, src_slot)?;
-                    }
-                }
-                Ok(())
-            }
-            (_, other) => {
-                promote_to_generic(into);
-                let mut later_map = BTreeMap::new();
-                match other {
-                    Groups::Empty => {}
-                    Groups::Ungrouped { pos, accs } => {
-                        later_map.insert(Key(Vec::new()), (pos, accs));
-                    }
-                    Groups::IntKeys(ig) => {
-                        ig.into_btree(&mut later_map);
-                    }
-                    Groups::Generic(m) => {
-                        later_map = m;
-                    }
-                }
-                for (k, (pos, accs)) in later_map {
-                    let mine = group(self.query, into, k, pos, charge)?;
-                    for (a, b) in mine.iter_mut().zip(&accs) {
-                        a.merge(b)?;
-                    }
-                }
-                Ok(())
-            }
-        }
+        merge_partials(self.query, into, later, charge, index_charge)
     }
 
     /// The statement's rows: each group's key columns, then its aggregates, groups in key order.
@@ -4603,6 +4430,7 @@ impl Plan<'_> {
 
     /// Runs the statement on as many cores as the morsel executor finds pay, from its pilot's cost
     /// per granule and the machine's measured costs (`mode` off: the caller's thread alone).
+    /// Dispatches through the persistent lock-free morsel worker pool (`morsel::execute_owned`).
     pub fn run_on_cores(
         &self,
         mode: ParallelMode,
@@ -4615,7 +4443,11 @@ impl Plan<'_> {
                 kind: "a sum in row order, which runs on one thread",
             });
         }
-        let (p, stats) = morsel::execute(self, mode, costs, budget)?;
+        let owned = std::sync::Arc::new(OwnedPlan {
+            granules: self.granules.clone(),
+            query: self.query.clone(),
+        });
+        let (p, stats) = morsel::execute_owned(owned, mode, costs, budget)?;
         if sums != crate::RealSums::Exact && p.has_past_exact() {
             return Err(MorselError::Unsupported {
                 kind: "an average past a double's exact integers",
@@ -4688,6 +4520,270 @@ impl Pipeline for Plan<'_> {
         // created by Direct -> Hash promotion during merge is charged to the statement budget.
         let done = self.merge_with(into, from, &mut |_, _| Ok(()), &mut index_charge);
         morsel_result(done, refused)
+    }
+}
+
+/// Owned `'static` counterpart of [`Plan`] dispatched on the persistent lock-free morsel worker
+/// pool via [`morsel::execute_owned`].
+struct OwnedPlan {
+    granules: Vec<Placed>,
+    query: Query,
+}
+
+impl Pipeline for OwnedPlan {
+    type Partial = Partial;
+
+    fn rows(&self) -> usize {
+        self.granules.len()
+    }
+
+    fn empty(&self) -> Partial {
+        Partial::default()
+    }
+
+    fn run(
+        &self,
+        rows: Range<usize>,
+        partial: &mut Partial,
+        budget: &MemoryBudget,
+    ) -> std::result::Result<(), MorselError> {
+        let mut refused = None;
+        let done = fold_granules_slice(
+            &self.granules,
+            &self.query,
+            rows,
+            partial,
+            Some(budget),
+            &mut |bytes, _| {
+                refused = None;
+                budget.charge(bytes).map_err(|e| {
+                    refused = Some(e);
+                    LimboError::OutOfMemory
+                })
+            },
+        );
+        morsel_result(done, refused)
+    }
+
+    fn merge(
+        &self,
+        into: &mut Partial,
+        from: Partial,
+        budget: &MemoryBudget,
+    ) -> std::result::Result<(), MorselError> {
+        let mut refused = None;
+        let mut index_charge = |bytes: usize, _: usize| {
+            refused = None;
+            budget.charge(bytes).map_err(|e| {
+                refused = Some(e);
+                LimboError::OutOfMemory
+            })
+        };
+        let done = merge_partials(
+            &self.query,
+            into,
+            from,
+            &mut |_, _| Ok(()),
+            &mut index_charge,
+        );
+        morsel_result(done, refused)
+    }
+
+    fn refund(&self, partial: Partial, budget: &MemoryBudget) {
+        budget.release(partial.bytes);
+    }
+}
+
+fn fold_granules_slice(
+    granules_all: &[Placed],
+    q: &Query,
+    range: Range<usize>,
+    p: &mut Partial,
+    shared_budget: Option<&MemoryBudget>,
+    charge: &mut Charge<'_>,
+) -> Result<()> {
+    let range_start = range.start;
+    let range_end = range.end;
+    let Some(granules) = granules_all.get(range) else {
+        return Err(LimboError::InternalError(
+            "column scan: a granule range past the scan".into(),
+        ));
+    };
+    if p.contiguous_end.is_some_and(|end| end != range_start) {
+        p.clear_in_order();
+    }
+    p.contiguous_end = Some(range_end);
+    let granules = if q.keys.is_full() || granules.is_empty() {
+        granules
+    } else {
+        let g_lo = granules.partition_point(|pl| q.keys.below_lo(&pl.granule.last));
+        let tail = granules.get(g_lo..).unwrap_or(&[]);
+        let g_hi = tail.partition_point(|pl| !q.keys.above_hi(&pl.granule.first));
+        let skipped = g_lo.saturating_add(tail.len().saturating_sub(g_hi));
+        p.counts.skipped = p
+            .counts
+            .skipped
+            .saturating_add(u64::try_from(skipped).unwrap_or(u64::MAX));
+        tail.get(..g_hi).unwrap_or(&[])
+    };
+    let mut mask_words: Vec<u64> = Vec::new();
+    let mut row_slots = Vec::new();
+    for placed in granules {
+        let g = &*placed.granule;
+        if q.keys.excludes(&g.first, &g.last) || q.filters.iter().any(|f| f.excludes(g)) {
+            p.counts.skipped = p.counts.skipped.saturating_add(1);
+            continue;
+        }
+        p.counts.granules = p.counts.granules.saturating_add(1);
+        p.counts.rows = p
+            .counts
+            .rows
+            .saturating_add(u64::try_from(g.rows).unwrap_or(u64::MAX));
+        let row_range = q.keys.row_range(g);
+        if row_range.is_empty() {
+            continue;
+        }
+        let range_len = row_range.len();
+        let (selection, selected, filter_simd) = if q.filters.is_empty() {
+            (Selection::Range(row_range), range_len, false)
+        } else {
+            let (n, used_simd) =
+                eval_filter_mask_u64(&q.filters, g, row_range.clone(), &mut mask_words);
+            (
+                Selection::BitMask {
+                    range: row_range,
+                    words: &mask_words,
+                },
+                n,
+                used_simd,
+            )
+        };
+        p.counts.selected = p
+            .counts
+            .selected
+            .saturating_add(u64::try_from(selected).unwrap_or(u64::MAX));
+        let fold_simd = if selected == 0 {
+            false
+        } else {
+            let at = u64::try_from(placed.at).unwrap_or(u64::MAX);
+            fold_selected_granule(
+                q,
+                FoldGranule {
+                    granule: g,
+                    selection: &selection,
+                    selected,
+                    at,
+                    shared_budget,
+                },
+                p,
+                &mut row_slots,
+                charge,
+            )?
+        };
+        if filter_simd || fold_simd {
+            p.counts.simd_granules = p.counts.simd_granules.saturating_add(1);
+            p.counts.simd_rows = p
+                .counts
+                .simd_rows
+                .saturating_add(u64::try_from(range_len).unwrap_or(u64::MAX));
+        }
+    }
+    Ok(())
+}
+
+fn merge_partials(
+    q: &Query,
+    into: &mut Partial,
+    later: Partial,
+    charge: &mut Charge<'_>,
+    index_charge: &mut Charge<'_>,
+) -> Result<()> {
+    into.counts.merge(&later.counts);
+    if matches!(later.groups, Groups::Empty) {
+        return Ok(());
+    }
+    if matches!(into.groups, Groups::Empty) {
+        if later.bytes > 0 {
+            let total = into
+                .bytes
+                .checked_add(later.bytes)
+                .ok_or(LimboError::OutOfMemory)?;
+            charge(later.bytes, total)?;
+            into.bytes = total;
+        }
+        into.groups = later.groups;
+        return Ok(());
+    }
+    match (&mut into.groups, later.groups) {
+        (
+            Groups::Ungrouped {
+                pos: dst_pos,
+                accs: dst_accs,
+            },
+            Groups::Ungrouped {
+                pos: src_pos,
+                accs: src_accs,
+            },
+        ) => {
+            if src_pos < *dst_pos {
+                *dst_pos = src_pos;
+            }
+            for (a, b) in dst_accs.iter_mut().zip(&src_accs) {
+                a.merge(b)?;
+            }
+            Ok(())
+        }
+        (Groups::IntKeys(dst), Groups::IntKeys(src)) => {
+            let p_bytes = &mut into.bytes;
+            if let IntIndex::Direct { min, slots, .. } = &dst.index {
+                let min = *min;
+                let len = slots.len();
+                if src
+                    .keys
+                    .iter()
+                    .flatten()
+                    .any(|&k| direct_offset(k, min, len).is_none())
+                {
+                    dst.promote_index_to_hash(p_bytes, index_charge)?;
+                }
+            }
+            for (src_slot, (key_opt, pos)) in src.keys.iter().zip(&src.positions).enumerate() {
+                let dst_slot_u32 = match *key_opt {
+                    None => dst.get_or_insert_null(*pos, q, p_bytes, charge)?,
+                    Some(k) => dst.get_or_insert_int(k, *pos, q, p_bytes, charge)?,
+                };
+                let dst_slot = usize::try_from(dst_slot_u32).map_err(|_| {
+                    LimboError::InternalError("column scan: slot index overflow".into())
+                })?;
+                for (dst_col, src_col) in dst.acc_cols.iter_mut().zip(&src.acc_cols) {
+                    dst_col.merge_slot(dst_slot, src_col, src_slot)?;
+                }
+            }
+            Ok(())
+        }
+        (_, other) => {
+            promote_to_generic(into);
+            let mut later_map = BTreeMap::new();
+            match other {
+                Groups::Empty => {}
+                Groups::Ungrouped { pos, accs } => {
+                    later_map.insert(Key(Vec::new()), (pos, accs));
+                }
+                Groups::IntKeys(ig) => {
+                    ig.into_btree(&mut later_map);
+                }
+                Groups::Generic(m) => {
+                    later_map = m;
+                }
+            }
+            for (k, (pos, accs)) in later_map {
+                let mine = group(q, into, k, pos, charge)?;
+                for (a, b) in mine.iter_mut().zip(&accs) {
+                    a.merge(b)?;
+                }
+            }
+            Ok(())
+        }
     }
 }
 

@@ -3405,12 +3405,12 @@ impl VersionedCursor {
         Ok(())
     }
 
-    /// The rows the snapshot sees, a leaf's copy at a time.
+    /// The rows the snapshot sees, counted directly across B-link leaves without copying payloads.
     fn count_rows(&mut self) -> Result<usize> {
         // A count reads every row and every gap: the whole tree, kept once.
         self.note(None, None)?;
-        let mut n = 0usize;
         if self.speculative.is_some() {
+            let mut n = 0usize;
             let mut found = self.speculative_first_after(&Point::First, None, usize::MAX, false)?;
             while found {
                 stop_if_interrupted(&self.conn)?;
@@ -3430,26 +3430,17 @@ impl VersionedCursor {
             self.at = At::Nowhere;
             return Ok(n);
         }
-        let mut found = self.first_after(&Point::First, None)?;
-        while found {
-            stop_if_interrupted(&self.conn)?;
-            n = n
-                .checked_add(self.rows.len())
-                .ok_or(LimboError::IntegerOverflow)?;
-            let last = self
-                .rows
-                .len()
-                .checked_sub(1)
-                .ok_or(LimboError::IntegerOverflow)?;
-            let key = self.rows.key(last)?.to_vec();
-            found = match self.rows.right {
-                Some(right) => {
-                    let low = self.rows.high.take();
-                    self.first_after(&Point::Above(&key), Some((right, low)))?
-                }
-                None => false,
-            };
-        }
+        let _ = self.ensure_unsealed_visible_if_fresh()?;
+        let held;
+        let vt = match self.vtree.current(&self.db.v, Some(self.snap.start)) {
+            Some(vt) => vt,
+            None => {
+                held = self.db.v.tree_arc(self.tree, &self.snap)?;
+                held.arc()
+            }
+        };
+        let n = super::version::VTree::count_all(vt, &self.db, self.snap, &self.conn)?;
+        self.order.check()?;
         self.at = At::Nowhere;
         Ok(n)
     }

@@ -496,10 +496,6 @@ mod tests {
     #[cfg(unix)]
     const IDLE_HARVESTS: u64 = 256;
 
-    /// Format: the user word the test's readiness registration carries.
-    #[cfg(unix)]
-    const PIPE_TAG: u64 = 0x5EAD;
-
     /// §4.3 (a spinning shard polls the driver without blocking): a zero-timeout wait — the harvest a
     /// spinning or busy shard makes between tasks — delivers a readiness that is already there on its
     /// first call and never puts the thread to sleep. io_uring asked for one completion with a zero
@@ -548,19 +544,17 @@ mod tests {
         let kick = crate::registry::with_entry(shard, |entry| entry.kick).unwrap();
         let mut driver = (prepared.seed)(kick).unwrap();
         let (reader, writer) = rustix::pipe::pipe().unwrap();
+        let raw = std::os::fd::AsRawFd::as_raw_fd(&reader);
+        // The word the loop arms a handle with: the epoll driver tells a handle's news from a socket's by it.
+        let pipe = crate::interests::tag_of(raw);
         driver
-            .arm(
-                std::os::fd::AsRawFd::as_raw_fd(&reader),
-                crate::interests::Readiness::READ,
-                PIPE_TAG,
-            )
+            .arm(raw, crate::interests::Readiness::READ, pipe)
             .unwrap();
         rustix::io::write(&writer, &[1]).unwrap();
         let mut out = Vec::new();
         driver.wait(Some(0), &mut out).unwrap();
         assert!(
-            out.iter()
-                .any(|completion| completion.user_data == PIPE_TAG),
+            out.iter().any(|completion| completion.user_data == pipe),
             "{}: a readiness already there was not delivered by one zero-timeout wait: {out:?}",
             driver.kind().name()
         );

@@ -106,7 +106,7 @@ answer soonest, and a session that waits for its client moves there (docs/design
 |---|---|---|
 | `--pg <addr>`, `--listen <addr>` | TCP, plain or TLS | all |
 | `--pg-unix-dir <dir>` | `<dir>/.s.PGSQL.<port>` | macOS, Linux |
-| `--pg-shm <path>` | a shared-memory ring pair handed out at `<path>` (`hyper_rt::shm::ShmChannel::connect`) | all |
+| `--pg-shm <path>` | a shared-memory ring pair handed out at `<path>` (`hyper_rt::shm::ShmChannel::connect`; `crates/amphora-pq-shm` for `libpq` clients) | all |
 
 `off` or `none` leaves a local transport unserved, as leaving its flag out does.
 
@@ -125,6 +125,19 @@ answer soonest, and a session that waits for its client moves there (docs/design
   the client would have waited for, less what it spent; one that runs out costs a sleep's worth; and a shard
   looks while it has a sleep's worth, of two at most. Waits slept through are judged the same way, so it starts
   again when clients answer soon. An idle shard sleeps and stays asleep.
+- **A session whose client is the only one its shard serves looks for that client's next request by reading it**
+  (`hyper_rt::tcp::TcpStream::look`, called from `read_when_ready`), under the same rule and in the place of the
+  shard's own look. The driver would say only that the socket is readable, and a second call would then take the
+  bytes; the read takes them itself. It matters because a client that waits in `select` or `poll`, as libpq's do,
+  sleeps unless its answer is there by the time it asks, and one that slept waited about 4 µs for a core
+  again. Whatever else the shard has to run goes first. Another client served in between, time running out or, on
+  macOS, another shard awake ends the look, and the session waits for its driver as before. TLS sessions are
+  looked for through the driver. Stock `pgbench -S -M prepared` with one client over a Unix socket went from
+  118k to 145k queries a second (M5 Max, 2026-12-11, medians of 12 alternating pairs of 2 s on a host other
+  builds kept busy, so a smoke run and not a recorded benchmark); over TCP, and with 2 to 32 clients, it was level
+  (`vendor/hyper-raft`, patch `0030`). How much it gains falls with the work a query is: a server of no work
+  answered that client at 274k, one of 1 µs at 105k, behind one that slept (120k). What would show it wrong is a
+  recorded run where one client is level or behind.
 - **On macOS a shard looks only while every other shard sleeps.** Each call that names a descriptor takes the
   process's one descriptor-table lock there, so a shard that looks slows the others' reads and writes: with one
   at a time looking beside 32 clients the server answered 0.92 of what it did with none. Each shard says in a
@@ -145,7 +158,12 @@ answer soonest, and a session that waits for its client moves there (docs/design
   waits then (REL_19_0 `src/backend/libpq/pqcomm.c`, `AcceptConnection`), for no event tells that whoever holds
   the descriptors let one go (`t_pg_shm_accepts_again_once_the_process_has_descriptors`). A side makes a system call only to sleep, or to wake
   a peer that sleeps. The bytes are the v3 protocol's, so a driver needs a transport for the ring, not a
-  new protocol; libpq has none, so `psql` and `pgbench` connect over TCP or the Unix socket.
+  new protocol. Bare `libpq` connects over TCP or Unix sockets; Amphora ships a standalone drop-in
+  cross-OS shared-memory interposer and launcher (`crates/amphora-pq-shm`, `amphora-pq-shm-run`; see
+  [postgres-shm-client.md](postgres-shm-client.md)) that transparently upgrades unmodified local `libpq`
+  clients (`psql`, `pgbench`, and drivers) over Unix sockets or loopback TCP onto the shared-memory rings
+  across macOS arm64, Linux glibc/musl amd64/arm64, and Windows amd64/arm64 (falling back to regular OS
+  sockets when no matching `.shm` listener exists).
 - **How a ring waits.** A side that finds its ring empty looks again for as long as sleeping would cost it,
   in CPU it measured on itself, then sleeps in the kernel at no CPU.
   It says in shared memory that it sleeps, and only then does the other side ring it, once a sleep, with a
@@ -991,6 +1009,7 @@ of the row after the locker's commit is not refused. REPEATABLE READ is refused 
   it is refused `55P03`. The listener's timer is hyper-rt's, armed for the two deadlines alone.
 - `deadlock_timeout` (a superuser's to set, `PGC_SUSET`) and `lock_timeout` are set with SET, SET LOCAL and RESET and
   named by SHOW, in guc.c's units, and follow the transaction that set them (`crates/amphora/src/postgres/settings.rs`).
+  Like every setting there, a startup packet may give them (section 12, `synchronous_commit`).
 - A refusal in a block ends the engine's transaction at once, as `AbortCurrentTransaction` does: who waits for a row of
   it goes on before the client's ROLLBACK.
 
@@ -1332,10 +1351,10 @@ wrong-audience token is refused `28000` as PostgreSQL refuses it.
 **Decision.** A session on the versioned storage whose listener commits with the engine's own
 `COMMIT` (`Committer::new`) commits at deferred sync: the commit is made and visible at once, its
 redo buffered, and nothing on the event loop waits for the disk. What waits is the answer: before
-each message the listener takes the session's newest commit (`Statements::mark`), and after it asks
-what the answers just written depend on (`Statements::fence`: the engine's
-`last_versioned_commit_ts`, `last_dependency_ts` and `last_read_snapshot_ts`, the SQLite wire's
-fence, `sqlite_wire/session.rs`). An answer that depends on a commit not yet durable is fenced
+each message the listener takes the newest commit the session's answers depend on
+(`Statements::mark`), and after it asks what the answers just written depend on
+(`Statements::fence`: the engine's `last_dependency_ts`, which a commit, a read past
+`durable_published` and a refusal each raise). An answer that depends on a commit not yet durable is fenced
 (`listener.rs`, `Fences`): every answer of its cycle (from past the last ReadyForQuery written, so
 the BindComplete, rows and CommandComplete an Execute wrote before the Sync that commits them) and
 every answer after it stay in the output until the commit is durable, so no answer leaves before one
@@ -1368,7 +1387,8 @@ commit, a commit one of its answers already depended on, an external `OFF` commi
 catalog or header change, or an escrow registration past `durable_published`), so their answers
 wait on no other session's flush:
 - statements after the first renew via `Switch::renew` (`Clock::renew_durable` unless schema
-  renewal, `txn.max_seen_ts() > durable_ts`, `SyncMode::Off`, or an undurable read floor applies);
+  renewal, `txn.max_seen_ts() > durable_ts`, `SyncMode::Off` or `Async`, or an undurable read
+  floor applies);
 - a clean read-only first statement (`Opening::InTransaction`, `for_write == false`) begins at
   `durable_published` in `Switch::txn_locked`;
 - a clean write first statement — opened by its statement savepoint (`Switch::begin_statement`, run
@@ -1433,6 +1453,53 @@ running out, the Sync that ends the skip) runs nothing, and unless it commits it
 and every later commit on the storage is refused `58030` too, where the SQLite wire closes its
 connection after `FrameWriter::refuse_held`.
 
+**`synchronous_commit`** (W11-PG-WRITES-10X, 2026-12-11; built). A session may have its commits
+answered before they are durable, as 19 does (REL_19_0 src/backend/utils/misc/guc_parameters.dat,
+`PGC_USERSET`: any role sets it). It is `on` unless set, and `on` is all the rest of this section.
+
+| Value (and 19's other spellings) | What a commit's answer waits for on one node |
+|---|---|
+| `on` (`true`, `yes`, `1`), `local`, `remote_write`, `remote_apply` | the flush that makes the commit durable |
+| `off` (`false`, `no`, `0`) | nothing; the flusher is asked for that flush at once |
+
+- **Set by** SET, SET LOCAL, RESET, and the startup packet: as a parameter, or by an `options`
+  switch, `-c name=value` or `--name=value`, which is how `PGOPTIONS` reaches a server
+  (`Settings::at_startup`, after `process_startup_options`). RESET goes back to what the session
+  started with; a rollback undoes a SET. The other settings of `settings.rs` are taken from the
+  startup packet the same way; one Amphora does not have is still passed over there.
+- **Which commits.** The value in force as the commit runs, so a SET LOCAL decides for its own
+  transaction and no other. `Executor::change_settings` moves the connection between
+  `SyncMode::Deferred` and `SyncMode::Async` (`switch.rs`) whenever the value in force changes; the
+  commit path itself is the same one. A commit that drops a table always waits, as 19's does.
+- **What stays.** Every commit is logged, ordered, isolated and checked as at `on`. At `Async` the
+  commit raises `unflushed_external_ts` in place of `last_dependency_ts`: no answer of its session
+  waits on it, and every later snapshot of every session takes it, those that would pin
+  `durable_published` among them, so a client told of a commit finds it wherever it looks.
+- **What a crash can undo.** The commits the flusher had yet to write: at most those made during
+  the flush under way and the one before it (about 9 ms of them where a flush takes 4.3), where 19
+  promises three times `wal_writer_delay` (600 ms). Records reach the disk in commit order, so what
+  is left is a prefix, and none is torn. A clean stop loses none: the flusher makes what it was
+  asked for durable before it ends (`DurableFlusher::run_loop`).
+- **Beside sessions at `on`.** Such a session still answers nothing a crash could undo, so a read of
+  its own that shows another session's commit at `off` waits for that commit's flush. 19's does not
+  wait there.
+- **A replicated cluster** takes the setting and shows it, and every value waits for the quorum: it
+  decides whether the transaction committed at all, so there is nothing to answer before it.
+- **Memory.** Redo awaiting a flush is bounded as all redo is: a commit waits for a checkpoint once
+  the log, flushed or not, reaches twice the live data (`Database::checkpoint_when_due`).
+
+Autocommit INSERTs at `off` skip the coalescer, which exists to share a flush they do not wait for.
+
+**Flushes are not overlapped, and their writes are not moved ahead of them** (2026-12-11, Apple M5
+Max). Sampling the flusher under pgbench at `on` (32 and 64 clients, scale 10) found 71–87% of its
+time in `F_FULLFSYNC`, 1–3% in `pwrite`, at most 0.4% in extending the file, and 10–26% waiting for
+the clients the last flush released (`Regroup`): the round trips of their next transactions. A flush's records do not exist
+while the flush before it runs, because their clients are waiting for it, so there is nothing to
+write early. The drive serves `F_FULLFSYNC`s in turn (two at once took 8.5 ms each, one alone 4.3),
+and one takes 4.0–4.3 ms whether it follows an append, a first write to blocks set aside, or a
+rewrite of written ones, buffered or not. On a drive that does serve flushes side by side this
+would be worth measuring again.
+
 **Scope.** A pool with a stand-in runner (`Committer::with_runner`, the tests that hold or fail a
 commit) keeps the off-thread path, and so does the autocommit INSERT coalescer, whose commits are on
 its own connection. A connection not on the versioned storage has no fence and nothing deferred.
@@ -1465,8 +1532,18 @@ and a Bind/Execute/Sync's acknowledged UPDATEs there after `SIGKILL`) and
 `a_pipelined_burst_is_answered_in_order_in_at_most_two_writes` (64 prepared INSERTs sent in one
 write over TLS, answered in order in at most two).
 
-**What would falsify it.** An acknowledgement read by a client for a commit absent after a crash
-(the reopen tests); a pipeline whose commits take one flush each (the flush count above); an
+`tests/pg_synchronous_commit.rs` holds `synchronous_commit` to 19: its values, hint and
+transactions; startup packets; which answers wait (`a_commit_waits_by_the_value_in_force_as_it_runs`);
+every session reading a commit at `off` once it is answered; a `SIGKILL` under 24 mixed sessions,
+which loses no commit answered at `on` and leaves a gapless prefix of each session at `off`; and a
+clean stop that loses none. `durable.rs`
+`a_stop_flushes_what_was_asked_for_while_the_flusher_slept` checks that stop with no timing in it,
+and `tests/postgres_replicated.rs`
+`replicated_pg_a_commit_at_synchronous_commit_off_waits_for_its_quorum` the cluster.
+
+**What would falsify it.** An acknowledgement read by a client at `on` for a commit absent after a
+crash (the reopen tests); a commit at `off` missing from a later read, or from a database stopped
+cleanly, or present after a crash without one its session made before it; a pipeline whose commits take one flush each (the flush count above); an
 answer that leaves before one asked earlier (the in-order assertions); an answer written before a
 row-lock wait that the client reads only once the lock's holder ends; or a statement waiting on a
 row lock behind a commit the disk refuses that is answered twice or never (T-PG.14.3).
@@ -1930,6 +2007,43 @@ Previously, `<data_dir>/postgres.db` ran node-local only, so `Daemon::start` ref
 ### What would falsify it
 
 Any `!Send` regression on `Session` or `Executor`; any `unsafe` block or hot-path mutex/atomic refcount bump on warm `Bind`/`Execute`; `can_migrate()` returning `true` while authenticating, in an explicit/implicit/failed transaction, in `COPY IN`, holding a portal/fused batch/lock wait/off-thread commit/`skip_to_sync`, or waiting on an unsettled durable fence; any re-analysis/re-lowering/re-compile of an already-prepared statement after cross-thread migration; or any non-zero `Budget::held(Use::Sessions)` after dropping a migrated session.
+
+## Decision (`W12C-SELECT-300NS`): Sub-300 ns Unified Prepared Point-`SELECT` Path (2026-12-11; built)
+
+### What was wrong
+
+Wave 12A (`19585a45`) proved a sharp client-sleep phase-transition cliff at `~400 ns` server work per prepared point `SELECT` (`SELECT abalance FROM pgbench_accounts WHERE aid = $1`) on unmodified stock `libpq`/`pgbench` over Unix sockets: `libpq` spends `~300–600 ns` between `send(Bind+Describe+Execute+Sync)` and calling `select()`, so `~600–700 ns` of server work forces the kernel to deschedule the client thread (`+4,000 ns` wakeup tax per query). Sampling `19585a45` under `--pg-shm 1:1` and bare UDS `c=1` decomposed that `~600–700 ns` across five avoidable walls:
+
+1. Per-query `out` `Vec<u8>` `malloc(56)` + `realloc(112)` + `free` in `listener.rs` (`park()` dropped `out` on every query while `EXTENDED_SINGLE_ROW_MIN_BYTES = 56` omitted `RowDescription`), plus per-query `stored_scratch` `malloc`/`shrink_to_fit` in `portal.rs`/`execute.rs`.
+2. Three `Session::step` iterations per single query (`Bind+Describe+Execute`, then `Sync` -> `commit_block` -> `end_returning_oid`, then empty-inbox `Need(5)`), plus `std::mem::replace` copying 136-byte `Phase::Ready { startup, .. }` out and back on every step.
+3. Per-query `(self.clock)()` (`clock_gettime`/`gettimeofday`/`mach_absolute_time`), `Connection::renew_snapshot()` (`Switch::renew` mutex lock with no open transaction), `Statement::reset()` (`ProgramState::reset`) after `try_stream_point_fast`, and 5 `binary::text` + `from_utf8` scans across `Bind`/`Describe`/`Execute`/integer parameter parsing.
+4. Copying the entire 100-byte leaf row payload into `Statement::fast_point_row` and parsing it through `ValueIterator` for single-column integer outputs.
+5. Acquiring and returning `SHARD_RECV_BUF` from TLS on every `socket.look()` spin iteration in `listener.rs`.
+
+### The decision
+
+Collapse all five walls on **one unified cross-OS path** (macOS arm64, Linux amd64/arm64, Windows amd64/arm64) with zero new optimization toggles, zero arbitrary constants, and zero `unsafe`:
+
+- **Shard-pooled `PQ_SEND_BUFFER_SIZE` output buffer + single-iteration flush (`listener.rs`):** Symmetric `SHARD_SEND_BUF` alongside `SHARD_RECV_BUF` (sized to PG 19's `PQ_SEND_BUFFER_SIZE = 8192`, returned on `park()` so idle connections hold 0 heap bytes, `AC-MB.1.2`); skip the dummy empty-inbox `Session::step(&[])` and redundant `Fences::answered` re-parse when flushing a clean unfenced reply immediately; hoist `SHARD_RECV_BUF` once outside `socket.look()` and return it before `readable().await`.
+- **In-place `Phase::Ready` & canonical `Paired::read` (`session.rs`, `extended.rs`):** Store `startup: Option<Box<Startup>>` on `Session` so `Phase::Ready` is stepped in-place without moving `Startup`; match canonical PG v3 `Describe`/`Execute`/`Sync` byte slices inline (`read_after_bind` with cold general fallback) and expose `Paired::sync_len` plus `PreparedStore::lookup_cached` (1-entry bounded MRU cache).
+- **Fused single-shot autocommit point-`SELECT` (`portal.rs`, `execute.rs`, `wire.rs`):** Precompute `SingleIntSelectSpec` on `Analyzed` and prefix `wire::BIND_COMPLETE` onto `WireResultMeta::bind_and_row_desc_text`; in `Executor::try_bind_paired_select_single_fast`, parse `$1` directly from raw ASCII/binary wire bytes (`parse_wire_int4_text`/`parse_wire_int8_text`), borrow `prepared.compiled` in-place, run `Statement::try_stream_point_key_fast(key, ...)` without `bind_at`/`Statement::reset`/`clock_gettime`/`renew_snapshot`/`stored_scratch`, write single-column text integer/NULL `DataRow` + `COMPLETE_SELECT_1_AND_RFQ` directly, consume the trailing `Sync` via `extra_consumed`, and cache monotonic `durable_known` in `Executor::fence`. Any NULL/overflow/malformed input, concurrent DDL (`schema_generation_now()`), non-autocommit transaction, or VDBE fallback delegates seamlessly to the exact PG 19 general path.
+- **Zero-copy single-int record decode (`crates/engine/translate/direct.rs`, `crates/engine/statement.rs`):** `read_record_col_int_fast` and `PointSelectPlan::try_extract_single_int` decode single-column integer/NULL outputs (and `UniqueIntIndex` affine key verification) directly from the leaf payload inside `stream_point_fast` without copying the full row into `fast_point_row` or instantiating `ValueIterator`, preserving escrow overrides, `NULL`, non-int/varint fallbacks, `CancelRequest`, and `query_timeout`.
+
+### Evidence
+
+- Paired alternating A/B (5 rounds × 2 s, M5 Max, `19585a45` vs HEAD, load ~10–22):
+  - Bare stock `pgbench` UDS `c=1`: `170,871 -> 219,216 QPS` (`x1.283` median pair; server `Session::ready` `~567 ns -> ~135 ns`, server instructions `-27%`).
+  - Bare stock `pgbench` UDS `c=32` (16 procs): `594,341 -> 636,284 QPS` (`x1.029`; user CPU `-42%`).
+  - Bare stock `pgbench` TCP `c=4`: `159,254 -> 175,150 QPS` (`x1.099`; user CPU `-32%`).
+  - `--pg-shm 1:1`: `1,008,902 -> 1,457,071 QPS` (`x1.422` `[1.403..1.444]`; server `987 -> 686 ns`, instructions `15,053 -> 8,400`, `-44.2%`).
+  - `--pg-shm 32:1`: `5,330,136 -> 8,299,071 QPS` (`x1.501` `[1.477..1.672]`; server `1,126 -> 730 ns`, instructions `-41.5%`).
+  - `--pg-shm 32:64`: `18,096,124 -> 18,229,120 QPS` (`x1.027`; instructions `-16.6%`).
+  - Fresh Idle RSS: `22.61 MiB` (`< 25.0 MiB`); post-load RSS: `70.64 -> 67.52 MiB`.
+- Regression test: `crates/amphora/tests/postgres_wire_1000x.rs::w12c_single_shot_point_select_mvcc_ddl_edge_values_escrow_timeout_and_sqlstates`.
+
+### What would falsify it
+
+Any wire byte differing from standalone message-by-message execution; any stale read after concurrent `UPDATE`/`DELETE`/DDL/escrow mutation; any broken `REPEATABLE READ`/`SERIALIZABLE` snapshot isolation, `CancelRequest` (`57014`), `query_timeout`, or `Bind`/`Execute` SQLSTATE (`22P02`, `22003`, `22021`, `08P01`, `26000`, `0A000`); or any non-zero idle send-buffer retention (`AC-MB.1.2`).
 
 ## Choices for Ada
 

@@ -27,7 +27,7 @@ use crate::error::RtError;
 use crate::interests::{self, Interests};
 use crate::machine::wake::WakeTrack;
 use crate::mem::Encoded;
-use crate::park_cost::{AWAKE, Looking, ParkCost, Spending};
+use crate::park_cost::{AWAKE, ParkCost, Spending};
 use crate::parking::{Parked, Woken};
 use crate::registry::{self, Entry};
 use crate::runtime::RuntimeConfig;
@@ -291,8 +291,6 @@ struct Core {
     /// shard may spend looking before it sleeps. Learned only while the wake is tracked on a real clock.
     park_cost: ParkCost,
     kick_cost: ParkCost,
-    /// Whether looking before a sleep has paid, on a tracking shard.
-    looking: Looking,
     /// The parking word's kick sums last folded into `kick_cost`.
     kicks_seen: (u64, u64),
     idle_ratio: u64,
@@ -455,7 +453,6 @@ impl Shard {
             }),
             park_cost: ParkCost::new(),
             kick_cost: ParkCost::new(),
-            looking: Looking::new(),
             kicks_seen: (0, 0),
             idle_ratio: config
                 .wake_tracking
@@ -582,18 +579,6 @@ impl Shard {
         self.core
             .latency_objective_ns
             .map_or(quantum, |objective| objective.min(quantum).max(1))
-    }
-
-    /// The most a tracking shard spends looking before it sleeps: twice what blocking costs it, times the idle
-    /// ratio; `None` before its first measured park. Twice is the bound spin-then-block holds a wait's CPU to
-    /// [A: Karlin, Li, Manasse, Owicki, SOSP'91]: so a look that finds its answer keeps to it and saves the
-    /// request the shard's wake, and [`Looking`] stops the looks that do not. A client that answers takes longer
-    /// than the shard's own sleep costs, having slept itself: over a Unix socket 6.3 µs at the median, where
-    /// blocking cost the shard 4.4 µs (pgbench, M5 Max, 2026-12-10). Sized by the wake's latency instead, a look
-    /// was as long as the host's scheduler queue (`crate::park_cost`).
-    fn look_window(&self) -> Option<u64> {
-        let twice = self.blocking_cost()?.saturating_mul(2);
-        Some(twice.saturating_mul(self.core.idle_ratio))
     }
 
     /// What one park/wake cycle costs in CPU, the shard's park and its sender's kick, once a park has been
@@ -1132,9 +1117,10 @@ impl Shard {
 
     /// Looks for work before the shard parks, where a client's activity went before; true when some arrived or a
     /// timer fell due. A shard with a configured spin looks until it ends, counted from the activity. A tracking
-    /// shard looks once an activity, while looking pays ([`Looking`]), for what it may spend
-    /// ([`Shard::look_window`]) and, where its asks would slow the others' calls, only while it is the one awake
-    /// ([`AWAKE`]): one that parks for company's sake is judged as any that slept.
+    /// shard looks once an activity, while looking pays (`ShardContext::looking`), for what it may spend
+    /// (`ShardContext::look_window`) and, where its asks would slow the others' calls, only while it is the one
+    /// awake ([`AWAKE`]): one that parks for company's sake is judged as any that slept. A session that looks at its
+    /// own socket does it by the same rule and in this look's place ([`ShardContext::look_turn`]).
     fn spin_after_activity(&mut self, deadline_ns: Option<u64>) -> bool {
         if self.core.driver_lost {
             return false;
@@ -1147,9 +1133,10 @@ impl Shard {
             return self.carried_now_ns() < end
                 && self.spin(deadline_ns, |now| now >= end) != Spun::Out;
         }
-        let Some(window) = self.look_window().filter(|_| self.core.looking.pays()) else {
+        let window = self.desk.look_window.get();
+        if window == 0 || !self.desk.looking.get().pays() {
             return false;
-        };
+        }
         let asks = !self.core.waiting.is_empty();
         let id = self.desk.id;
         let in_company = || asks && !AWAKE.alone(id);
@@ -1165,42 +1152,17 @@ impl Shard {
         let now = self.carried_now_ns();
         let after_ns = now.saturating_sub(activity);
         match spun {
-            Spun::Found => self.judge_wait(after_ns, true),
+            Spun::Found => self.desk.judge_wait(after_ns, true),
             Spun::Due => {}
             Spun::Out if spending.by(now) < window => return false,
-            Spun::Out => {
-                self.core.looking.ran_out(after_ns);
-                self.judge_wait(u64::MAX, false);
-            }
+            Spun::Out => self.desk.look_ran_out(after_ns),
         }
         self.desk.activity_ns.set(None);
         spun != Spun::Out
     }
 
-    /// Judges a tracking shard's wait, whose work came `after_ns` from the activity before it, by what a look
-    /// does for it: `found` by one, or as the look it might have been. One that finds the work saves the sleep,
-    /// half of the most it may spend ([`Shard::look_window`]), and the wake the request would have waited for,
-    /// priced at no more than the sleep: a busy host stretches a wake past anything a look could save.
-    fn judge_wait(&mut self, after_ns: u64, found: bool) {
-        let lasts = self
-            .look_window()
-            .and_then(|window| self.core.looking.lasts_ns(window));
-        let Some(most) = lasts else {
-            return;
-        };
-        let sleep = most >> 1;
-        let saves = sleep.saturating_add(self.quantum_ns().min(sleep));
-        // Found by a look's last ask, the work may have come just past the most it had to spend.
-        let after_ns = if found {
-            after_ns.min(most.saturating_sub(1))
-        } else {
-            after_ns
-        };
-        self.core.looking.answered(saves, most, after_ns);
-    }
-
     /// Judges a wait a tracking shard slept through after a client's activity, over at `now_ns`: its work came
-    /// the shard's own wake before that, a wake priced as [`Shard::judge_wait`] prices it.
+    /// the shard's own wake before that, a wake priced as [`ShardContext::judge_wait`] prices it.
     fn judge_slept(&mut self, now_ns: u64) {
         if self.core.wake.is_none() {
             return;
@@ -1208,11 +1170,10 @@ impl Shard {
         let Some(activity) = self.desk.activity_ns.take() else {
             return;
         };
-        let lasts = self
-            .look_window()
-            .and_then(|window| self.core.looking.lasts_ns(window));
-        let wake = self.quantum_ns().min(lasts.unwrap_or(0) >> 1);
-        self.judge_wait(now_ns.saturating_sub(activity).saturating_sub(wake), false);
+        let lasts = self.desk.look_lasts_ns().unwrap_or(0);
+        let wake = self.quantum_ns().min(lasts >> 1);
+        self.desk
+            .judge_wait(now_ns.saturating_sub(activity).saturating_sub(wake), false);
     }
 
     /// Looks until work arrives, `deadline_ns` falls due or the time is `over`. Each turn asks the inboxes and
@@ -1669,6 +1630,8 @@ impl Shard {
         // What blocking costs, as the shard's rings and the counters read it, moves only here.
         let cost = self.blocking_cost().unwrap_or(0);
         self.desk.blocking_cost.set(cost);
+        let most = cost.saturating_mul(2).saturating_mul(self.core.idle_ratio);
+        self.desk.look_window.set(most);
         if !cfg!(windows) {
             self.desk.live.park_cost_ns.set(cost);
         }

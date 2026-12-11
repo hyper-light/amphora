@@ -564,6 +564,10 @@ fn record_col_equals_i64(
     if overrides.iter().any(|&(c, _)| usize::from(c) == col_idx) {
         return false;
     }
+    if let Some(val_opt) = crate::translate::direct::read_record_col_int_fast(record_bytes, col_idx)
+    {
+        return val_opt == Some(expected);
+    }
     let Ok(mut iter) = crate::types::ValueIterator::new(record_bytes) else {
         return false;
     };
@@ -1292,7 +1296,17 @@ impl Statement {
         &mut self,
         visit: impl FnMut(usize, ValueRef<'_>) -> Result<()>,
     ) -> Result<Option<bool>> {
-        self.stream_point_fast(None, visit)
+        self.stream_point_fast(None, None, visit)
+    }
+
+    /// Runs a single-parameter (`?1`/`$1`) point lookup for `key` without mutating or reading the
+    /// statement's parameter array, handing `visit` each result column with zero VDBE execution.
+    pub fn try_stream_point_key_fast(
+        &mut self,
+        key: i64,
+        visit: impl FnMut(usize, ValueRef<'_>) -> Result<()>,
+    ) -> Result<Option<bool>> {
+        self.stream_point_fast(None, Some(key), visit)
     }
 
     /// [`Statement::try_stream_point_fast`] on `burst`'s pinned snapshot
@@ -1306,7 +1320,7 @@ impl Statement {
         burst: &crate::storage::versioned::switch::ReadBurstGuard<'_>,
         visit: impl FnMut(usize, ValueRef<'_>) -> Result<()>,
     ) -> Result<Option<bool>> {
-        self.stream_point_fast(Some(burst), visit)
+        self.stream_point_fast(Some(burst), None, visit)
     }
 
     /// Runs a batch of point lookups for `keys` against a single pinned MVCC snapshot (or the
@@ -1526,6 +1540,7 @@ impl Statement {
     fn stream_point_fast(
         &mut self,
         burst: Option<&crate::storage::versioned::switch::ReadBurstGuard<'_>>,
+        direct_key: Option<i64>,
         mut visit: impl FnMut(usize, ValueRef<'_>) -> Result<()>,
     ) -> Result<Option<bool>> {
         use crate::storage::versioned::switch::{FastRowidCache, FastRowidOutcome};
@@ -1538,7 +1553,22 @@ impl Statement {
         {
             return Ok(None);
         }
-        let Some((tx_mode, key)) = self.fast_point_eligibility() else {
+        let Some((tx_mode, key)) = (match direct_key {
+            Some(key) => {
+                use crate::translate::direct::{DirectPlan, IntOperand};
+                let ok_param = matches!(
+                    self.program.direct_plan(),
+                    Some(DirectPlan::PointSelect(plan))
+                        if matches!(plan.key, IntOperand::Param(idx) if idx.get() == 1)
+                ) && self.parameters_count() == 1;
+                if ok_param {
+                    self.fast_point_tx_mode().map(|tx_mode| (tx_mode, key))
+                } else {
+                    None
+                }
+            }
+            None => self.fast_point_eligibility(),
+        }) else {
             return Ok(None);
         };
         if burst.is_some() && tx_mode != FastPointTxMode::Autocommit {
@@ -1606,20 +1636,36 @@ impl Statement {
             None
         };
         // A read retried over a concurrent change hands its bytes again: `visit` sees only the
-        // last, once the read is done.
+        // last, once the read is done. Single-column integer/NULL results decode directly into
+        // `extracted_scalar` inside the callback without copying the entire row into
+        // `self.fast_point_row`.
         let row = &mut self.fast_point_row;
         let mut found_rowid = key;
+        let mut extracted_scalar: Option<Option<i64>> = None;
         let mut found_overrides: smallvec::SmallVec<[(u16, i64); 2]> = smallvec::SmallVec::new();
         let mut speculative_hit: Option<Result<FastRowidOutcome>> = None;
         if let Some((table_root, key_col_idx, cand_rowid)) = affine_candidate {
             let direct_route = crate::translate::direct::PointLookupRoute::Rowid { table_root };
+            let mut key_matched = false;
             let probe = {
                 let mut keep = |rowid: i64, record_bytes: &[u8], overrides: &[(u16, i64)]| {
                     found_rowid = rowid;
-                    row.clear();
-                    row.extend_from_slice(record_bytes);
-                    found_overrides.clear();
-                    found_overrides.extend_from_slice(overrides);
+                    key_matched = record_col_equals_i64(record_bytes, key_col_idx, overrides, key);
+                    if key_matched {
+                        if let Some(val_opt) =
+                            plan.try_extract_single_int(key, rowid, record_bytes, overrides)
+                        {
+                            extracted_scalar = Some(val_opt);
+                        } else {
+                            extracted_scalar = None;
+                            row.clear();
+                            row.extend_from_slice(record_bytes);
+                            found_overrides.clear();
+                            found_overrides.extend_from_slice(overrides);
+                        }
+                    } else {
+                        extracted_scalar = None;
+                    }
                     Ok(())
                 };
                 match burst {
@@ -1642,15 +1688,14 @@ impl Statement {
                 }
             };
             match probe {
-                Ok(FastRowidOutcome::Found)
-                    if record_col_equals_i64(row, key_col_idx, &found_overrides, key) =>
-                {
+                Ok(FastRowidOutcome::Found) if key_matched => {
                     speculative_hit = Some(Ok(FastRowidOutcome::Found));
                 }
                 Err(err) => {
                     speculative_hit = Some(Err(err));
                 }
                 Ok(_) => {
+                    extracted_scalar = None;
                     if let Some(entry) = self.unique_int_affine.as_mut() {
                         entry.note_miss();
                     }
@@ -1662,10 +1707,17 @@ impl Statement {
             None => {
                 let mut keep = |rowid: i64, record_bytes: &[u8], overrides: &[(u16, i64)]| {
                     found_rowid = rowid;
-                    row.clear();
-                    row.extend_from_slice(record_bytes);
-                    found_overrides.clear();
-                    found_overrides.extend_from_slice(overrides);
+                    if let Some(val_opt) =
+                        plan.try_extract_single_int(key, rowid, record_bytes, overrides)
+                    {
+                        extracted_scalar = Some(val_opt);
+                    } else {
+                        extracted_scalar = None;
+                        row.clear();
+                        row.extend_from_slice(record_bytes);
+                        found_overrides.clear();
+                        found_overrides.extend_from_slice(overrides);
+                    }
                     Ok(())
                 };
                 let (res, opened) = match (burst, tx_mode) {
@@ -1734,14 +1786,21 @@ impl Statement {
                 if needs_begin_read {
                     conn.set_tx_state(TransactionState::Read);
                 }
-                plan.visit_row_with_escrow(
-                    key,
-                    found_rowid,
-                    &self.fast_point_row,
-                    &found_overrides,
-                    &mut visit,
-                )
-                .map(|()| Some(true))
+                if let Some(val_opt) = extracted_scalar {
+                    let value = val_opt.map_or(ValueRef::Null, |v| {
+                        ValueRef::Numeric(crate::numeric::Numeric::Integer(v))
+                    });
+                    visit(0, value).map(|()| Some(true))
+                } else {
+                    plan.visit_row_with_escrow(
+                        key,
+                        found_rowid,
+                        &self.fast_point_row,
+                        &found_overrides,
+                        &mut visit,
+                    )
+                    .map(|()| Some(true))
+                }
             }
             Ok(FastRowidOutcome::NotFound) => {
                 if needs_begin_read {
