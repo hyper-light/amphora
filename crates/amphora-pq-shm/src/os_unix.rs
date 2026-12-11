@@ -72,10 +72,51 @@ pub fn validate_sealed_fd(fd: RawFd, expected_bytes: usize) -> Result<(), ShmErr
     Ok(())
 }
 
+/// Helper conversions between `usize` and platform `msghdr.msg_controllen` / `cmsghdr.cmsg_len`
+/// (`usize` on Linux glibc; `socklen_t` / `u32` on Linux musl and macOS).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[inline]
+const fn cmsg_len_to_usize(len: usize) -> usize {
+    len
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[inline]
+fn cmsg_len_to_usize(len: libc::socklen_t) -> usize {
+    usize::try_from(len).unwrap_or(0)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[inline]
+const fn usize_to_cmsg_len(len: usize) -> usize {
+    len
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[inline]
+fn usize_to_cmsg_len(len: usize) -> libc::socklen_t {
+    libc::socklen_t::try_from(len).unwrap_or(0)
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+#[inline]
+fn u32_to_cmsg_len(len: u32) -> usize {
+    usize::try_from(len).unwrap_or(0)
+}
+
+#[cfg(all(test, not(all(target_os = "linux", target_env = "gnu"))))]
+#[inline]
+const fn u32_to_cmsg_len(len: u32) -> libc::socklen_t {
+    len
+}
+
 /// Maps a validated sealed shared-memory fd read/write shared for `len` bytes.
+///
+/// Works identically across 4 KiB, 16 KiB, and 64 KiB OS page kernels (`offset = 0` is aligned on
+/// every page size, and the kernel rounds the mapping length up to its runtime `PAGE_SIZE`).
 fn mmap_shared(fd: RawFd, len: usize) -> Result<Mapping, ShmError> {
     // SAFETY: `fd` was verified sealed/immutable with `st_size >= len`; `MAP_SHARED` maps
-    // `[0..len)` into fresh virtual memory owned by `Mapping`.
+    // `[0..len)` into fresh page-aligned virtual memory owned by `Mapping`.
     let raw = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -92,7 +133,12 @@ fn mmap_shared(fd: RawFd, len: usize) -> Result<Mapping, ShmError> {
     let Some(ptr) = NonNull::new(raw.cast::<u8>()) else {
         return Err(os_err("mmap", None));
     };
-    // SAFETY: `ptr` is a valid `MAP_SHARED` mapping of `len` bytes on a validated sealed fd.
+    if ptr.as_ptr().align_offset(std::mem::align_of::<u64>()) != 0 {
+        // SAFETY: unmapping a misaligned region before returning an error.
+        let _ = unsafe { libc::munmap(ptr.as_ptr().cast::<libc::c_void>(), len) };
+        return Err(os_err("mmap", Some(libc::EINVAL)));
+    }
+    // SAFETY: `ptr` is a valid page-aligned `MAP_SHARED` mapping of `len` bytes on a sealed fd.
     Ok(unsafe { Mapping::from_unix_mmap(ptr, len) })
 }
 
@@ -297,17 +343,10 @@ pub fn client_handshake(
         msg.msg_iov = &raw mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
-        #[cfg(target_os = "macos")]
-        {
-            msg.msg_controllen = libc::socklen_t::try_from(cmsg_byte_len).unwrap_or(0);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            msg.msg_controllen = cmsg_byte_len;
-        }
+        msg.msg_controllen = usize_to_cmsg_len(cmsg_byte_len);
 
         // SAFETY: `ctrl` is open, `msg` points to live stack `iov` and aligned `cmsg_buf`.
-        let n = unsafe { libc::recvmsg(ctrl.as_raw_fd(), &raw mut msg, recv_flags) };
+        let n = unsafe { real_unix::recvmsg(ctrl.as_raw_fd(), &raw mut msg, recv_flags) };
         if n < 0 {
             let code = std::io::Error::last_os_error().raw_os_error();
             if code == Some(libc::EAGAIN) || code == Some(libc::EWOULDBLOCK) {
@@ -355,10 +394,7 @@ pub fn client_handshake(
             while !cmsg.is_null() {
                 if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
                     let hdr_len = usize::try_from(libc::CMSG_LEN(0)).unwrap_or(0);
-                    #[cfg(target_os = "macos")]
-                    let cmsg_len = usize::try_from((*cmsg).cmsg_len).unwrap_or(0);
-                    #[cfg(not(target_os = "macos"))]
-                    let cmsg_len = (*cmsg).cmsg_len;
+                    let cmsg_len = cmsg_len_to_usize((*cmsg).cmsg_len);
                     let data_bytes = cmsg_len.saturating_sub(hdr_len);
                     let fd_count = data_bytes
                         .checked_div(std::mem::size_of::<RawFd>())
@@ -708,28 +744,14 @@ pub(crate) mod test_support {
         msg.msg_iov = &raw mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
-        #[cfg(target_os = "macos")]
-        {
-            msg.msg_controllen = libc::socklen_t::try_from(cmsg_byte_len).unwrap_or(0);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            msg.msg_controllen = cmsg_byte_len;
-        }
+        msg.msg_controllen = usize_to_cmsg_len(cmsg_byte_len);
         // SAFETY: writing single `RawFd` into `CMSG_DATA` of first control header.
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
             let len = libc::CMSG_LEN(u32::try_from(std::mem::size_of::<RawFd>()).unwrap_or(4));
-            #[cfg(target_os = "macos")]
-            {
-                (*cmsg).cmsg_len = len;
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                (*cmsg).cmsg_len = usize::try_from(len).unwrap_or(0);
-            }
+            (*cmsg).cmsg_len = u32_to_cmsg_len(len);
             let raw_shm = shm_fd.as_raw_fd();
             std::ptr::copy_nonoverlapping(
                 (&raw const raw_shm).cast::<u8>(),
@@ -738,7 +760,7 @@ pub(crate) mod test_support {
             );
         }
         // SAFETY: sending 16-byte handshake + 1 `SCM_RIGHTS` fd over `ctrl`.
-        let sent = unsafe { libc::sendmsg(ctrl.as_raw_fd(), &raw const msg, 0) };
+        let sent = unsafe { real_unix::sendmsg(ctrl.as_raw_fd(), &raw const msg, 0) };
         if sent != isize::try_from(payload.len()).unwrap_or(-1) {
             return Err(last_os("sendmsg"));
         }

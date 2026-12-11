@@ -61,6 +61,15 @@ int amphora_shm_has_readable(const AmphoraShmConn *conn);
  */
 uint64_t amphora_shm_interpose_upgrades(void);
 
+#ifdef _WIN32
+/*
+ * Installs or refreshes Windows PE32+ IAT Winsock2 hooks across all loaded modules in the current
+ * process (invoked automatically from DllMain and after dynamic LoadLibrary* calls).
+ * Returns the number of IAT slots patched (>= 0), or -1 on error.
+ */
+int amphora_pq_shm_install_hooks(void);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

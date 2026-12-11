@@ -16,7 +16,7 @@ use crate::layout::{
     FRAME_HEADER_BYTES, FRAME_MAGIC, OFF_MAGIC, OFF_RING_BYTES, OFF_VERSION, RingOffsets, RingSide,
     SHM_MAGIC, SHM_VERSION, ShmError, frame_wire_bytes, max_payload_bytes, stream_chunk_bytes,
 };
-#[cfg(test)]
+#[cfg(all(unix, test))]
 use crate::layout::{OFF_CLOSED_CREATOR, OFF_CLOSED_PEER};
 use crate::mapping::Mapping;
 #[cfg(unix)]
@@ -55,7 +55,7 @@ impl Drop for ParkGuard<'_> {
 }
 
 /// Initializes an `HRTSHM01` 4 KiB header page (used by in-process pairs and tests).
-#[cfg(test)]
+#[cfg(all(unix, test))]
 pub(crate) fn init_shm_header(mapping: &Mapping, ring_bytes: usize) {
     let cap = u32::try_from(ring_bytes).unwrap_or(0);
     if let Some(a) = mapping.atomic_u32(OFF_VERSION) {
@@ -199,7 +199,6 @@ impl ShmCore {
     }
 
     /// True if unread bytes are present (excluding pure EOF).
-    #[cfg(unix)]
     #[inline]
     pub(crate) fn has_unread_bytes(&self) -> bool {
         if self.rx_carried_avail.load(Ordering::Acquire) > 0 {
@@ -209,6 +208,24 @@ impl ShmCore {
         self.mapping
             .atomic_u64(self.rx.tail)
             .is_some_and(|tail| tail.load(Ordering::Acquire) != head)
+    }
+
+    /// Snapshot of peer's RX producer tail cursor (used by `EPOLLET` edge tracking).
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(crate) fn rx_tail_snapshot(&self) -> u64 {
+        self.mapping
+            .atomic_u64(self.rx.tail)
+            .map_or(0, |t| t.load(Ordering::Acquire))
+    }
+
+    /// Snapshot of peer's TX consumer head cursor (used by `EPOLLET` edge tracking).
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(crate) fn tx_head_snapshot(&self) -> u64 {
+        self.mapping
+            .atomic_u64(self.tx.head)
+            .map_or(0, |h| h.load(Ordering::Acquire))
     }
 
     /// True if the TX ring has room for at least a minimum frame, or if the peer closed/died.

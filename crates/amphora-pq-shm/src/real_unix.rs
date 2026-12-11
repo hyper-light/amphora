@@ -2,15 +2,22 @@
 //!
 //! - On macOS, `macos_interpose.c` calls libSystem directly (dyld never applies an image's own
 //!   `__DATA,__interpose` table to calls originating inside that image).
-//! - On Linux (`LD_PRELOAD`), each symbol is resolved once via `dlsym(RTLD_NEXT, ...)` and cached
-//!   in a `OnceLock` so calling `real_unix::*` from inside our interposer can never recurse.
+//! - On Linux (`LD_PRELOAD`, both glibc and musl), each symbol is resolved once via
+//!   `dlsym(RTLD_NEXT, ...)` and cached in a `OnceLock` so calling `real_unix::*` from inside our
+//!   interposer can never recurse.
 #![cfg(unix)]
 #![allow(unsafe_code)]
 
 use libc::{
-    c_int, c_ulong, c_void, fd_set, iovec, nfds_t, pollfd, size_t, sockaddr, socklen_t, ssize_t,
-    timeval,
+    c_int, c_void, fd_set, iovec, msghdr, nfds_t, pollfd, sigset_t, size_t, sockaddr, socklen_t,
+    ssize_t, timespec, timeval,
 };
+
+/// Platform `ioctl(2)` request integer type (`c_int` on Linux musl; `c_ulong` on glibc and macOS).
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+pub type IoctlReq = libc::c_int;
+#[cfg(not(all(target_os = "linux", target_env = "musl")))]
+pub type IoctlReq = libc::c_ulong;
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -19,6 +26,7 @@ mod imp {
     unsafe extern "C" {
         fn amphora_real_connect(fd: c_int, addr: *const sockaddr, addrlen: socklen_t) -> c_int;
         fn amphora_real_read(fd: c_int, buf: *mut c_void, count: size_t) -> ssize_t;
+        fn amphora_real_readv(fd: c_int, iov: *const iovec, iovcnt: c_int) -> ssize_t;
         fn amphora_real_recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int) -> ssize_t;
         fn amphora_real_recvfrom(
             fd: c_int,
@@ -28,6 +36,7 @@ mod imp {
             src: *mut sockaddr,
             addrlen: *mut socklen_t,
         ) -> ssize_t;
+        fn amphora_real_recvmsg(fd: c_int, msg: *mut msghdr, flags: c_int) -> ssize_t;
         fn amphora_real_write(fd: c_int, buf: *const c_void, count: size_t) -> ssize_t;
         fn amphora_real_send(fd: c_int, buf: *const c_void, len: size_t, flags: c_int) -> ssize_t;
         fn amphora_real_sendto(
@@ -38,6 +47,7 @@ mod imp {
             dest: *const sockaddr,
             addrlen: socklen_t,
         ) -> ssize_t;
+        fn amphora_real_sendmsg(fd: c_int, msg: *const msghdr, flags: c_int) -> ssize_t;
         fn amphora_real_writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> ssize_t;
         fn amphora_real_poll(fds: *mut pollfd, nfds: nfds_t, timeout: c_int) -> c_int;
         fn amphora_real_select(
@@ -47,9 +57,17 @@ mod imp {
             exceptfds: *mut fd_set,
             timeout: *mut timeval,
         ) -> c_int;
+        fn amphora_real_pselect(
+            nfds: c_int,
+            readfds: *mut fd_set,
+            writefds: *mut fd_set,
+            exceptfds: *mut fd_set,
+            timeout: *const timespec,
+            sigmask: *const sigset_t,
+        ) -> c_int;
         fn amphora_real_fcntl_0(fd: c_int, cmd: c_int) -> c_int;
         fn amphora_real_fcntl_int(fd: c_int, cmd: c_int, arg: c_int) -> c_int;
-        fn amphora_real_ioctl_ptr(fd: c_int, req: c_ulong, arg: *mut c_void) -> c_int;
+        fn amphora_real_ioctl_ptr(fd: c_int, req: IoctlReq, arg: *mut c_void) -> c_int;
         fn amphora_real_getsockopt(
             fd: c_int,
             level: c_int,
@@ -88,6 +106,10 @@ mod imp {
         // SAFETY: caller upholds `read(2)` buffer invariants.
         unsafe { amphora_real_read(fd, buf, count) }
     }
+    pub unsafe fn readv(fd: c_int, iov: *const iovec, iovcnt: c_int) -> ssize_t {
+        // SAFETY: caller upholds `readv(2)` invariants.
+        unsafe { amphora_real_readv(fd, iov, iovcnt) }
+    }
     pub unsafe fn recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int) -> ssize_t {
         // SAFETY: caller upholds `recv(2)` buffer invariants.
         unsafe { amphora_real_recv(fd, buf, len, flags) }
@@ -102,6 +124,10 @@ mod imp {
     ) -> ssize_t {
         // SAFETY: caller upholds `recvfrom(2)` invariants.
         unsafe { amphora_real_recvfrom(fd, buf, len, flags, src, addrlen) }
+    }
+    pub unsafe fn recvmsg(fd: c_int, msg: *mut msghdr, flags: c_int) -> ssize_t {
+        // SAFETY: caller upholds `recvmsg(2)` invariants.
+        unsafe { amphora_real_recvmsg(fd, msg, flags) }
     }
     pub unsafe fn write(fd: c_int, buf: *const c_void, count: size_t) -> ssize_t {
         // SAFETY: caller upholds `write(2)` buffer invariants.
@@ -122,6 +148,10 @@ mod imp {
         // SAFETY: caller upholds `sendto(2)` invariants.
         unsafe { amphora_real_sendto(fd, buf, len, flags, dest, addrlen) }
     }
+    pub unsafe fn sendmsg(fd: c_int, msg: *const msghdr, flags: c_int) -> ssize_t {
+        // SAFETY: caller upholds `sendmsg(2)` invariants.
+        unsafe { amphora_real_sendmsg(fd, msg, flags) }
+    }
     pub unsafe fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> ssize_t {
         // SAFETY: caller upholds `writev(2)` invariants.
         unsafe { amphora_real_writev(fd, iov, iovcnt) }
@@ -140,6 +170,17 @@ mod imp {
         // SAFETY: caller upholds `select(2)` invariants.
         unsafe { amphora_real_select(nfds, readfds, writefds, exceptfds, timeout) }
     }
+    pub unsafe fn pselect(
+        nfds: c_int,
+        readfds: *mut fd_set,
+        writefds: *mut fd_set,
+        exceptfds: *mut fd_set,
+        timeout: *const timespec,
+        sigmask: *const sigset_t,
+    ) -> c_int {
+        // SAFETY: caller upholds `pselect(2)` invariants.
+        unsafe { amphora_real_pselect(nfds, readfds, writefds, exceptfds, timeout, sigmask) }
+    }
     pub unsafe fn fcntl_0(fd: c_int, cmd: c_int) -> c_int {
         // SAFETY: caller upholds `fcntl(2)` command invariants.
         unsafe { amphora_real_fcntl_0(fd, cmd) }
@@ -148,7 +189,7 @@ mod imp {
         // SAFETY: caller upholds `fcntl(2)` command invariants.
         unsafe { amphora_real_fcntl_int(fd, cmd, arg) }
     }
-    pub unsafe fn ioctl_ptr(fd: c_int, req: c_ulong, arg: *mut c_void) -> c_int {
+    pub unsafe fn ioctl_ptr(fd: c_int, req: IoctlReq, arg: *mut c_void) -> c_int {
         // SAFETY: caller upholds `ioctl(2)` request invariants.
         unsafe { amphora_real_ioctl_ptr(fd, req, arg) }
     }
@@ -220,7 +261,7 @@ mod imp {
                     None
                 } else {
                     // SAFETY: `dlsym(RTLD_NEXT, ...)` returned the matching C library symbol with
-                    // exact POSIX signature `$ty`.
+                    // exact POSIX/Linux signature `$ty`.
                     Some(unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) })
                 }
             })
@@ -241,6 +282,15 @@ mod imp {
         match resolve_fn!(c"read", F) {
             // SAFETY: caller upholds `read(2)` invariants.
             Some(f) => unsafe { f(fd, buf, count) },
+            None => -1,
+        }
+    }
+
+    pub unsafe fn readv(fd: c_int, iov: *const iovec, iovcnt: c_int) -> ssize_t {
+        type F = unsafe extern "C" fn(c_int, *const iovec, c_int) -> ssize_t;
+        match resolve_fn!(c"readv", F) {
+            // SAFETY: caller upholds `readv(2)` invariants.
+            Some(f) => unsafe { f(fd, iov, iovcnt) },
             None => -1,
         }
     }
@@ -273,6 +323,15 @@ mod imp {
         match resolve_fn!(c"recvfrom", F) {
             // SAFETY: caller upholds `recvfrom(2)` invariants.
             Some(f) => unsafe { f(fd, buf, len, flags, src, addrlen) },
+            None => -1,
+        }
+    }
+
+    pub unsafe fn recvmsg(fd: c_int, msg: *mut msghdr, flags: c_int) -> ssize_t {
+        type F = unsafe extern "C" fn(c_int, *mut msghdr, c_int) -> ssize_t;
+        match resolve_fn!(c"recvmsg", F) {
+            // SAFETY: caller upholds `recvmsg(2)` invariants.
+            Some(f) => unsafe { f(fd, msg, flags) },
             None => -1,
         }
     }
@@ -318,6 +377,15 @@ mod imp {
         }
     }
 
+    pub unsafe fn sendmsg(fd: c_int, msg: *const msghdr, flags: c_int) -> ssize_t {
+        type F = unsafe extern "C" fn(c_int, *const msghdr, c_int) -> ssize_t;
+        match resolve_fn!(c"sendmsg", F) {
+            // SAFETY: caller upholds `sendmsg(2)` invariants.
+            Some(f) => unsafe { f(fd, msg, flags) },
+            None => -1,
+        }
+    }
+
     pub unsafe fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> ssize_t {
         type F = unsafe extern "C" fn(c_int, *const iovec, c_int) -> ssize_t;
         match resolve_fn!(c"writev", F) {
@@ -340,15 +408,11 @@ mod imp {
     pub unsafe fn ppoll(
         fds: *mut pollfd,
         nfds: nfds_t,
-        tmo_p: *const libc::timespec,
-        sigmask: *const libc::sigset_t,
+        tmo_p: *const timespec,
+        sigmask: *const sigset_t,
     ) -> c_int {
-        type F = unsafe extern "C" fn(
-            *mut pollfd,
-            nfds_t,
-            *const libc::timespec,
-            *const libc::sigset_t,
-        ) -> c_int;
+        type F =
+            unsafe extern "C" fn(*mut pollfd, nfds_t, *const timespec, *const sigset_t) -> c_int;
         match resolve_fn!(c"ppoll", F) {
             // SAFETY: caller upholds `ppoll(2)` invariants.
             Some(f) => unsafe { f(fds, nfds, tmo_p, sigmask) },
@@ -373,6 +437,29 @@ mod imp {
         match resolve_fn!(c"select", F) {
             // SAFETY: caller upholds `select(2)` invariants.
             Some(f) => unsafe { f(nfds, readfds, writefds, exceptfds, timeout) },
+            None => -1,
+        }
+    }
+
+    pub unsafe fn pselect(
+        nfds: c_int,
+        readfds: *mut fd_set,
+        writefds: *mut fd_set,
+        exceptfds: *mut fd_set,
+        timeout: *const timespec,
+        sigmask: *const sigset_t,
+    ) -> c_int {
+        type F = unsafe extern "C" fn(
+            c_int,
+            *mut fd_set,
+            *mut fd_set,
+            *mut fd_set,
+            *const timespec,
+            *const sigset_t,
+        ) -> c_int;
+        match resolve_fn!(c"pselect", F) {
+            // SAFETY: caller upholds `pselect(2)` invariants.
+            Some(f) => unsafe { f(nfds, readfds, writefds, exceptfds, timeout, sigmask) },
             None => -1,
         }
     }
@@ -404,8 +491,19 @@ mod imp {
         }
     }
 
-    pub unsafe fn ioctl_ptr(fd: c_int, req: c_ulong, arg: *mut c_void) -> c_int {
-        type F = unsafe extern "C" fn(c_int, c_ulong, *mut c_void) -> c_int;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub unsafe fn fcntl64_ptr(fd: c_int, cmd: c_int, arg: *mut c_void) -> c_int {
+        type F = unsafe extern "C" fn(c_int, c_int, *mut c_void) -> c_int;
+        match resolve_fn!(c"fcntl64", F) {
+            // SAFETY: System V ABI passes 3rd pointer arg in register identically for `fcntl64`.
+            Some(f) => unsafe { f(fd, cmd, arg) },
+            // SAFETY: falls back to `fcntl` if glibc omits `fcntl64`.
+            None => unsafe { fcntl_ptr(fd, cmd, arg) },
+        }
+    }
+
+    pub unsafe fn ioctl_ptr(fd: c_int, req: IoctlReq, arg: *mut c_void) -> c_int {
+        type F = unsafe extern "C" fn(c_int, IoctlReq, *mut c_void) -> c_int;
         match resolve_fn!(c"ioctl", F) {
             // SAFETY: System V ABI passes 3rd pointer arg in register identically for variadic `ioctl`.
             Some(f) => unsafe { f(fd, req, arg) },
@@ -494,6 +592,133 @@ mod imp {
             // SAFETY: caller upholds `dup2(2)` invariants.
             Some(f) => unsafe { f(oldfd, newfd) },
             None => -1,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub unsafe fn dup3(oldfd: c_int, newfd: c_int, flags: c_int) -> c_int {
+        type F = unsafe extern "C" fn(c_int, c_int, c_int) -> c_int;
+        match resolve_fn!(c"dup3", F) {
+            // SAFETY: caller upholds `dup3(2)` invariants.
+            Some(f) => unsafe { f(oldfd, newfd, flags) },
+            None => -1,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub unsafe fn epoll_ctl(
+        epfd: c_int,
+        op: c_int,
+        fd: c_int,
+        event: *mut libc::epoll_event,
+    ) -> c_int {
+        type F = unsafe extern "C" fn(c_int, c_int, c_int, *mut libc::epoll_event) -> c_int;
+        match resolve_fn!(c"epoll_ctl", F) {
+            // SAFETY: caller upholds `epoll_ctl(2)` invariants.
+            Some(f) => unsafe { f(epfd, op, fd, event) },
+            None => -1,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub unsafe fn epoll_wait(
+        epfd: c_int,
+        events: *mut libc::epoll_event,
+        maxevents: c_int,
+        timeout: c_int,
+    ) -> c_int {
+        type F = unsafe extern "C" fn(c_int, *mut libc::epoll_event, c_int, c_int) -> c_int;
+        match resolve_fn!(c"epoll_wait", F) {
+            // SAFETY: caller upholds `epoll_wait(2)` invariants.
+            Some(f) => unsafe { f(epfd, events, maxevents, timeout) },
+            None => -1,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub unsafe fn epoll_pwait(
+        epfd: c_int,
+        events: *mut libc::epoll_event,
+        maxevents: c_int,
+        timeout: c_int,
+        sigmask: *const sigset_t,
+    ) -> c_int {
+        type F = unsafe extern "C" fn(
+            c_int,
+            *mut libc::epoll_event,
+            c_int,
+            c_int,
+            *const sigset_t,
+        ) -> c_int;
+        match resolve_fn!(c"epoll_pwait", F) {
+            // SAFETY: caller upholds `epoll_pwait(2)` invariants.
+            Some(f) => unsafe { f(epfd, events, maxevents, timeout, sigmask) },
+            None => -1,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub unsafe fn read_chk(fd: c_int, buf: *mut c_void, nbytes: size_t, buflen: size_t) -> ssize_t {
+        type F = unsafe extern "C" fn(c_int, *mut c_void, size_t, size_t) -> ssize_t;
+        match resolve_fn!(c"__read_chk", F) {
+            // SAFETY: caller upholds glibc `__read_chk` invariants.
+            Some(f) => unsafe { f(fd, buf, nbytes, buflen) },
+            // SAFETY: fallback to real `read`.
+            None => unsafe { read(fd, buf, nbytes) },
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub unsafe fn recv_chk(
+        fd: c_int,
+        buf: *mut c_void,
+        len: size_t,
+        buflen: size_t,
+        flags: c_int,
+    ) -> ssize_t {
+        type F = unsafe extern "C" fn(c_int, *mut c_void, size_t, size_t, c_int) -> ssize_t;
+        match resolve_fn!(c"__recv_chk", F) {
+            // SAFETY: caller upholds glibc `__recv_chk` invariants.
+            Some(f) => unsafe { f(fd, buf, len, buflen, flags) },
+            // SAFETY: fallback to real `recv`.
+            None => unsafe { recv(fd, buf, len, flags) },
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub unsafe fn recvfrom_chk(
+        fd: c_int,
+        buf: *mut c_void,
+        len: size_t,
+        buflen: size_t,
+        flags: c_int,
+        src: *mut sockaddr,
+        addrlen: *mut socklen_t,
+    ) -> ssize_t {
+        type F = unsafe extern "C" fn(
+            c_int,
+            *mut c_void,
+            size_t,
+            size_t,
+            c_int,
+            *mut sockaddr,
+            *mut socklen_t,
+        ) -> ssize_t;
+        match resolve_fn!(c"__recvfrom_chk", F) {
+            // SAFETY: caller upholds glibc `__recvfrom_chk` invariants.
+            Some(f) => unsafe { f(fd, buf, len, buflen, flags, src, addrlen) },
+            // SAFETY: fallback to real `recvfrom`.
+            None => unsafe { recvfrom(fd, buf, len, flags, src, addrlen) },
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub fn chk_fail() -> ! {
+        type F = unsafe extern "C" fn() -> !;
+        match resolve_fn!(c"__chk_fail", F) {
+            // SAFETY: invokes glibc's canonical `_FORTIFY_SOURCE` buffer-overflow abort handler.
+            Some(f) => unsafe { f() },
+            None => std::process::abort(),
         }
     }
 }

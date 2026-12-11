@@ -197,6 +197,9 @@ fn open_and_verify_mapping(name: &str, expected_bytes: usize) -> Result<Mapping,
     };
     // SAFETY: `ptr` is a live mapped view backed by `section`; `Mapping` assumes ownership.
     let mapping = unsafe { Mapping::from_windows_view(ptr, expected_bytes, section) };
+    if ptr.as_ptr().align_offset(std::mem::align_of::<u64>()) != 0 {
+        return Err(os_err("MapViewOfFile", None));
+    }
     // SAFETY: zeroed `MEMORY_BASIC_INFORMATION` is a valid out-parameter for `VirtualQuery`.
     let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: querying our live mapped view address with exact struct size.
@@ -321,6 +324,12 @@ impl WakeChannel {
     #[must_use]
     pub fn raw_handle(&self) -> i64 {
         i64::try_from(self.ctrl.as_raw_socket()).unwrap_or(-1)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn raw_socket(&self) -> SOCKET {
+        raw_socket(&self.ctrl)
     }
 
     #[inline]

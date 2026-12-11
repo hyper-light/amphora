@@ -15,8 +15,6 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
-#[cfg(target_os = "linux")]
-use std::ffi::c_ulong;
 use std::ffi::{OsStr, c_int, c_void};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -25,10 +23,16 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use libc::{fd_set, iovec, nfds_t, pollfd, size_t, sockaddr, socklen_t, ssize_t, timeval};
+use libc::{
+    fd_set, iovec, msghdr, nfds_t, pollfd, sigset_t, size_t, sockaddr, socklen_t, ssize_t,
+    timespec, timeval,
+};
 
 use crate::adaptive::{Spending, Wait};
 use crate::clock::host_clock_ns;
+use crate::discovery::{
+    ConnectTarget, ShmEnvConfig, parse_ipv4_loopback, parse_ipv6_loopback, resolve_candidates,
+};
 use crate::layout::{RingSide, ShmError};
 use crate::os_unix;
 use crate::real_unix;
@@ -123,6 +127,58 @@ static FD_DIR: [AtomicPtr<LeafPage>; DIR_SIZE] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; DIR_SIZE];
 
 static UPGRADE_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Snapshot of a caller's original loopback `sockaddr` saved across TCP->SHM upgrades so
+/// `getpeername(2)` / `getsockname(2)` keep returning the expected `AF_INET`/`AF_INET6` endpoint.
+#[derive(Clone, Copy)]
+struct SavedSockAddr {
+    bytes: [u8; std::mem::size_of::<libc::sockaddr_storage>()],
+    len: socklen_t,
+}
+
+impl SavedSockAddr {
+    unsafe fn from_raw(addr: *const sockaddr, addrlen: socklen_t) -> Option<Self> {
+        if addr.is_null() {
+            return None;
+        }
+        let len_usize = usize::try_from(addrlen).ok()?;
+        if len_usize == 0 || len_usize > std::mem::size_of::<libc::sockaddr_storage>() {
+            return None;
+        }
+        let mut bytes = [0u8; std::mem::size_of::<libc::sockaddr_storage>()];
+        // SAFETY: caller guarantees `addr` is readable for `len_usize` bytes; `bytes` holds at
+        // least `len_usize` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(addr.cast::<u8>(), bytes.as_mut_ptr(), len_usize);
+        }
+        Some(Self {
+            bytes,
+            len: addrlen,
+        })
+    }
+
+    unsafe fn copy_to(&self, dst: *mut sockaddr, dst_len: *mut socklen_t) -> c_int {
+        if dst.is_null() || dst_len.is_null() {
+            set_errno(libc::EFAULT);
+            return -1;
+        }
+        // SAFETY: caller passed writable `dst_len` holding available buffer capacity.
+        let avail = usize::try_from(unsafe { *dst_len }).unwrap_or(0);
+        let full = usize::try_from(self.len).unwrap_or(0);
+        let to_copy = avail.min(full);
+        if to_copy > 0 {
+            // SAFETY: `dst` has at least `to_copy` writable bytes and `self.bytes` has `to_copy`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.bytes.as_ptr(), dst.cast::<u8>(), to_copy);
+            }
+        }
+        // SAFETY: POSIX `getpeername`/`getsockname` writes the untruncated address length.
+        unsafe { *dst_len = self.len };
+        0
+    }
+}
 
 /// Returns cumulative SHM auto-upgrades performed by the interposer in this process.
 #[must_use]
@@ -219,13 +275,19 @@ fn remove_conn(fd: RawFd) -> Option<Arc<ShmFdConn>> {
 /// ring cursor mutations without ever being held across kernel waits.
 #[repr(align(128))]
 struct ShmFdConn {
+    #[cfg(target_os = "linux")]
+    conn_id: u64,
+    orig_peer: Option<SavedSockAddr>,
     core: ShmCore,
     io: Mutex<ShmIoState>,
 }
 
 impl ShmFdConn {
-    fn new(core: ShmCore) -> Self {
+    fn new(core: ShmCore, orig_peer: Option<SavedSockAddr>) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
+            orig_peer,
             core,
             io: Mutex::new(ShmIoState::new()),
         }
@@ -299,62 +361,111 @@ fn debug_log(msg: &str) {
     let _ = unsafe { real_unix::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
 }
 
-/// Parses an `AF_UNIX` `sockaddr` into a filesystem `PathBuf`, rejecting abstract sockets and
-/// non-`AF_UNIX` families safely without reading past `addrlen`.
-fn parse_unix_path(addr: *const sockaddr, addrlen: socklen_t) -> Option<PathBuf> {
+/// Parses an `AF_UNIX`, `AF_INET` (`127.0.0.1`), or `AF_INET6` (`::1` / `::ffff:127.0.0.1`)
+/// `sockaddr` into a [`ConnectTarget`] without reading past `addrlen`.
+fn parse_connect_target(addr: *const sockaddr, addrlen: socklen_t) -> Option<ConnectTarget> {
     if addr.is_null() {
         return None;
     }
     let total_len = usize::try_from(addrlen).ok()?;
-    let path_off = std::mem::offset_of!(libc::sockaddr_un, sun_path);
-    if total_len <= path_off {
+    if total_len < std::mem::size_of::<libc::sa_family_t>() {
         return None;
     }
-    // SAFETY: `total_len > offset_of!(sockaddr_un, sun_path) >= size_of::<sa_family_t>()`.
-    let family = unsafe { (*addr).sa_family };
-    if i32::from(family) != libc::AF_UNIX {
-        return None;
-    }
-    let max_path_bytes = total_len
-        .saturating_sub(path_off)
-        .min(std::mem::size_of::<libc::sockaddr_un>().saturating_sub(path_off));
-    // SAFETY: `[path_off .. path_off + max_path_bytes)` lies within caller's `addrlen` bytes.
-    let raw_bytes =
-        unsafe { std::slice::from_raw_parts(addr.cast::<u8>().add(path_off), max_path_bytes) };
-    if raw_bytes.first() == Some(&0) {
-        // Linux abstract namespace socket — not a filesystem `.s.PGSQL.<port>` path.
-        return None;
-    }
-    let nul_pos = raw_bytes
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(raw_bytes.len());
-    let path_bytes = raw_bytes.get(..nul_pos)?;
-    if path_bytes.is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(OsStr::from_bytes(path_bytes)))
-}
-
-/// Determines the `--pg-shm` rendezvous path for an `AF_UNIX` connect target, or `None` if this
-/// socket is not a PostgreSQL Unix socket or SHM auto-upgrade is explicitly disabled.
-pub(crate) fn discover_shm_path(unix_path: &Path, env_override: Option<&OsStr>) -> Option<PathBuf> {
-    let file_name = unix_path.file_name()?.as_bytes();
-    if !file_name.starts_with(b".s.PGSQL.") {
-        return None;
-    }
-    if let Some(val) = env_override {
-        let raw = val.as_bytes();
-        if raw.eq_ignore_ascii_case(b"off") || raw.eq_ignore_ascii_case(b"none") || raw == b"0" {
+    // SAFETY: `total_len >= size_of::<sa_family_t>()` and `addr` is readable for `total_len` bytes.
+    let family = i32::from(unsafe { (*addr).sa_family });
+    if family == libc::AF_UNIX {
+        let path_off = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+        if total_len <= path_off {
             return None;
         }
-        if !raw.is_empty() {
-            return Some(PathBuf::from(val));
+        let max_path_bytes = total_len
+            .saturating_sub(path_off)
+            .min(std::mem::size_of::<libc::sockaddr_un>().saturating_sub(path_off));
+        // SAFETY: `[path_off .. path_off + max_path_bytes)` lies within caller's `addrlen` bytes.
+        let raw_bytes =
+            unsafe { std::slice::from_raw_parts(addr.cast::<u8>().add(path_off), max_path_bytes) };
+        if raw_bytes.first() == Some(&0) {
+            return None;
         }
+        let nul_pos = raw_bytes
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(raw_bytes.len());
+        let path_bytes = raw_bytes.get(..nul_pos)?;
+        if path_bytes.is_empty() {
+            return None;
+        }
+        return Some(ConnectTarget::UnixSocket(PathBuf::from(OsStr::from_bytes(
+            path_bytes,
+        ))));
     }
-    let mut sibling = unix_path.as_os_str().to_os_string();
-    sibling.push(".shm");
-    Some(PathBuf::from(sibling))
+    if family == libc::AF_INET {
+        let port_off = std::mem::offset_of!(libc::sockaddr_in, sin_port);
+        let addr_off = std::mem::offset_of!(libc::sockaddr_in, sin_addr);
+        let need = addr_off.checked_add(4)?.max(port_off.checked_add(2)?);
+        if total_len < need {
+            return None;
+        }
+        // SAFETY: `total_len >= need`, so both `sin_port` and `sin_addr` lie inside `addr`.
+        let raw = unsafe { std::slice::from_raw_parts(addr.cast::<u8>(), total_len) };
+        let port_be: [u8; 2] = raw
+            .get(port_off..port_off.checked_add(2)?)?
+            .try_into()
+            .ok()?;
+        let ip4: [u8; 4] = raw
+            .get(addr_off..addr_off.checked_add(4)?)?
+            .try_into()
+            .ok()?;
+        let port = parse_ipv4_loopback(port_be, ip4)?;
+        return Some(ConnectTarget::LoopbackTcp { port });
+    }
+    if family == libc::AF_INET6 {
+        let port_off = std::mem::offset_of!(libc::sockaddr_in6, sin6_port);
+        let addr_off = std::mem::offset_of!(libc::sockaddr_in6, sin6_addr);
+        let need = addr_off.checked_add(16)?.max(port_off.checked_add(2)?);
+        if total_len < need {
+            return None;
+        }
+        // SAFETY: `total_len >= need`, so both `sin6_port` and `sin6_addr` lie inside `addr`.
+        let raw = unsafe { std::slice::from_raw_parts(addr.cast::<u8>(), total_len) };
+        let port_be: [u8; 2] = raw
+            .get(port_off..port_off.checked_add(2)?)?
+            .try_into()
+            .ok()?;
+        let ip6: [u8; 16] = raw
+            .get(addr_off..addr_off.checked_add(16)?)?
+            .try_into()
+            .ok()?;
+        let port = parse_ipv6_loopback(port_be, ip6)?;
+        return Some(ConnectTarget::LoopbackTcp { port });
+    }
+    None
+}
+
+fn is_stream_socket(fd: RawFd) -> bool {
+    let mut sock_type: c_int = 0;
+    let mut len = socklen_t::try_from(std::mem::size_of::<c_int>()).unwrap_or(4);
+    // SAFETY: querying `SO_TYPE` into live local variables without modifying the socket.
+    let rc = unsafe {
+        real_unix::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&raw mut sock_type).cast::<c_void>(),
+            &raw mut len,
+        )
+    };
+    rc == 0 && sock_type == libc::SOCK_STREAM
+}
+
+/// Determines the primary `--pg-shm` rendezvous path for an `AF_UNIX` connect target, or `None`
+/// if this socket is not a PostgreSQL Unix socket or SHM auto-upgrade is explicitly disabled.
+#[cfg(test)]
+pub(crate) fn discover_shm_path(unix_path: &Path, env_override: Option<&OsStr>) -> Option<PathBuf> {
+    let cfg = ShmEnvConfig::from_values(env_override, None, Vec::new());
+    resolve_candidates(&ConnectTarget::UnixSocket(unix_path.to_path_buf()), &cfg)
+        .into_iter()
+        .next()
 }
 
 fn pg_connect_timeout_from_env() -> Option<Duration> {
@@ -363,7 +474,11 @@ fn pg_connect_timeout_from_env() -> Option<Duration> {
     (secs > 0).then(|| Duration::from_secs(secs))
 }
 
-fn try_upgrade_connect(fd: RawFd, shm_path: &Path) -> Result<(), ShmError> {
+fn try_upgrade_connect(
+    fd: RawFd,
+    shm_path: &Path,
+    orig_peer: Option<SavedSockAddr>,
+) -> Result<(), ShmError> {
     // Preserve caller's original `FD_CLOEXEC` and `O_NONBLOCK` flags configured before `connect()`.
     // SAFETY: querying flags on caller's open socket fd.
     let orig_fd_flags = unsafe { real_unix::fcntl_0(fd, libc::F_GETFD) };
@@ -398,7 +513,7 @@ fn try_upgrade_connect(fd: RawFd, shm_path: &Path) -> Result<(), ShmError> {
         ring_bytes,
         nonblocking,
     );
-    let conn = Arc::new(ShmFdConn::new(core));
+    let conn = Arc::new(ShmFdConn::new(core, orig_peer));
     if let Some(prev) = register_conn(fd, conn) {
         ShmFdConn::close_if_last(prev, fd);
     }
@@ -1219,61 +1334,178 @@ fn timeval_to_duration(tv: *const timeval) -> Result<Option<Duration>, ()> {
     Ok(Some(Duration::new(secs, usecs.saturating_mul(1000))))
 }
 
-fn select_impl(
+fn timespec_to_duration(ts_ptr: *const timespec) -> Result<Option<Duration>, ()> {
+    if ts_ptr.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: caller guarantees non-null `ts_ptr` points to a readable `timespec`.
+    let ts = unsafe { *ts_ptr };
+    let secs = u64::try_from(ts.tv_sec).map_err(|_| ())?;
+    let nsecs = u32::try_from(ts.tv_nsec).map_err(|_| ())?;
+    if nsecs >= 1_000_000_000 {
+        return Err(());
+    }
+    Ok(Some(Duration::new(secs, nsecs)))
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[inline]
+const fn msghdr_iovlen_to_usize(len: usize) -> Option<usize> {
+    Some(len)
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[inline]
+fn msghdr_iovlen_to_usize(len: c_int) -> Option<usize> {
+    usize::try_from(len).ok()
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[inline]
+const fn msghdr_controllen_to_usize(len: usize) -> usize {
+    len
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[inline]
+fn msghdr_controllen_to_usize(len: socklen_t) -> usize {
+    usize::try_from(len).unwrap_or(0)
+}
+
+fn shm_writev_common(
+    fd: RawFd,
+    conn: &ShmFdConn,
+    iov: *const iovec,
+    cnt: usize,
+    flags: c_int,
+) -> ssize_t {
+    if cnt == 0 {
+        return 0;
+    }
+    if iov.is_null() {
+        set_errno(libc::EFAULT);
+        return -1;
+    }
+    // SAFETY: caller guarantees `iov` points to `cnt` valid `iovec` entries.
+    let slices = unsafe { std::slice::from_raw_parts(iov, cnt) };
+    let nonblock =
+        conn.core.nonblocking.load(Ordering::Acquire) || (flags & libc::MSG_DONTWAIT) != 0;
+    let mut total = 0usize;
+    let mut io = conn.lock_io();
+    for vec in slices {
+        if vec.iov_len == 0 {
+            continue;
+        }
+        if vec.iov_base.is_null() {
+            if total > 0 {
+                break;
+            }
+            drop(io);
+            set_errno(libc::EFAULT);
+            return -1;
+        }
+        // SAFETY: each `iovec` describes `iov_len` readable bytes at `iov_base`.
+        let src = unsafe { std::slice::from_raw_parts(vec.iov_base.cast::<u8>(), vec.iov_len) };
+        let res = if nonblock {
+            io.try_send_stream(&conn.core, src, fd)
+        } else {
+            io.send_blocking(&conn.core, src, None, fd)
+        };
+        match res {
+            Ok(n) => {
+                total = total.saturating_add(n);
+                if n < src.len() {
+                    break;
+                }
+            }
+            Err(err) => {
+                if total > 0 {
+                    break;
+                }
+                drop(io);
+                set_errno(map_shm_errno(&err));
+                return -1;
+            }
+        }
+    }
+    ssize_t::try_from(total).unwrap_or(ssize_t::MAX)
+}
+
+fn shm_readv_common(
+    fd: RawFd,
+    conn: &ShmFdConn,
+    iov: *const iovec,
+    cnt: usize,
+    flags: c_int,
+) -> ssize_t {
+    if cnt == 0 {
+        return 0;
+    }
+    if iov.is_null() {
+        set_errno(libc::EFAULT);
+        return -1;
+    }
+    // SAFETY: caller guarantees `iov` points to `cnt` valid `iovec` entries.
+    let slices = unsafe { std::slice::from_raw_parts(iov, cnt) };
+    let peek = (flags & libc::MSG_PEEK) != 0;
+    let nonblock =
+        conn.core.nonblocking.load(Ordering::Acquire) || (flags & libc::MSG_DONTWAIT) != 0;
+    let mut total = 0usize;
+    let mut io = conn.lock_io();
+    for vec in slices {
+        if vec.iov_len == 0 {
+            continue;
+        }
+        if vec.iov_base.is_null() {
+            if total > 0 {
+                break;
+            }
+            drop(io);
+            set_errno(libc::EFAULT);
+            return -1;
+        }
+        // SAFETY: each `iovec` describes `iov_len` writable bytes at `iov_base`.
+        let dst = unsafe { std::slice::from_raw_parts_mut(vec.iov_base.cast::<u8>(), vec.iov_len) };
+        let res = if total > 0 || nonblock {
+            match io.try_recv_stream(&conn.core, dst, peek, fd) {
+                Ok(Some(n)) => Ok(n),
+                Ok(None) => Err(ShmError::WouldBlock),
+                Err(e) => Err(e),
+            }
+        } else {
+            io.recv_blocking(&conn.core, dst, peek, None, fd)
+        };
+        match res {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n);
+                if peek || n < dst.len() {
+                    break;
+                }
+            }
+            Err(err) => {
+                if total > 0 {
+                    break;
+                }
+                drop(io);
+                set_errno(map_shm_errno(&err));
+                return -1;
+            }
+        }
+    }
+    ssize_t::try_from(total).unwrap_or(ssize_t::MAX)
+}
+
+fn select_with_timeout(
     nfds: c_int,
     readfds: *mut fd_set,
     writefds: *mut fd_set,
     exceptfds: *mut fd_set,
-    timeout_ptr: *mut timeval,
+    timeout: Option<Duration>,
+    watches: &WatchList,
+    non_shm_seen: bool,
 ) -> c_int {
-    if nfds < 0 {
-        set_errno(libc::EINVAL);
-        return -1;
-    }
     let nfds_usize = usize::try_from(nfds).unwrap_or(0);
-    if nfds_usize == 0 {
-        // SAFETY: `nfds == 0` is a pure sleep idiom; pass straight to real `select(2)`.
-        return unsafe { real_unix::select(nfds, readfds, writefds, exceptfds, timeout_ptr) };
-    }
-
-    // Single pass: collect SHM watches on the stack with zero heap allocations for <= 64 fds.
-    let mut watches = WatchList::new();
-    let mut non_shm_seen = false;
-    let mut collect_fd = |fd: RawFd, want_in: bool, want_out: bool| {
-        if let Some(existing) = watches.find_by_fd_mut(fd) {
-            existing.want_in |= want_in;
-            existing.want_out |= want_out;
-        } else if let Some(conn) = lookup_conn(fd) {
-            let idx = watches.len();
-            watches.push(ShmWatch {
-                idx,
-                fd,
-                want_in,
-                want_out,
-                conn,
-            });
-        } else {
-            non_shm_seen = true;
-        }
-    };
-    // SAFETY: caller upholds `select(2)` `fd_set` bounds for `0..nfds_usize`.
-    unsafe {
-        for_each_set_fd(readfds, nfds_usize, |fd| collect_fd(fd, true, false));
-        for_each_set_fd(writefds, nfds_usize, |fd| collect_fd(fd, false, true));
-        for_each_set_fd(exceptfds, nfds_usize, |fd| collect_fd(fd, false, false));
-    }
-    if watches.is_empty() {
-        // SAFETY: zero SHM fds watched; straight pass-through to real `select(2)`.
-        return unsafe { real_unix::select(nfds, readfds, writefds, exceptfds, timeout_ptr) };
-    }
-
-    let timeout = match timeval_to_duration(timeout_ptr) {
-        Ok(t) => t,
-        Err(()) => {
-            set_errno(libc::EINVAL);
-            return -1;
-        }
-    };
 
     // Fast path: 100% of watched fds are SHM fds (100% of `pgbench` worker threads on macOS!).
     if !non_shm_seen {
@@ -1289,7 +1521,7 @@ fn select_impl(
             &mut heap_rev
         };
 
-        let rc = poll_all_shm(&watches, timeout, out_rev);
+        let rc = poll_all_shm(watches, timeout, out_rev);
         if rc < 0 {
             return -1;
         }
@@ -1383,12 +1615,86 @@ fn select_impl(
     total_bits
 }
 
+fn collect_select_watches(
+    nfds_usize: usize,
+    readfds: *const fd_set,
+    writefds: *const fd_set,
+    exceptfds: *const fd_set,
+) -> (WatchList, bool) {
+    let mut watches = WatchList::new();
+    let mut non_shm_seen = false;
+    let mut collect_fd = |fd: RawFd, want_in: bool, want_out: bool| {
+        if let Some(existing) = watches.find_by_fd_mut(fd) {
+            existing.want_in |= want_in;
+            existing.want_out |= want_out;
+        } else if let Some(conn) = lookup_conn(fd) {
+            let idx = watches.len();
+            watches.push(ShmWatch {
+                idx,
+                fd,
+                want_in,
+                want_out,
+                conn,
+            });
+        } else {
+            non_shm_seen = true;
+        }
+    };
+    // SAFETY: caller upholds `select(2)` `fd_set` bounds for `0..nfds_usize`.
+    unsafe {
+        for_each_set_fd(readfds, nfds_usize, |fd| collect_fd(fd, true, false));
+        for_each_set_fd(writefds, nfds_usize, |fd| collect_fd(fd, false, true));
+        for_each_set_fd(exceptfds, nfds_usize, |fd| collect_fd(fd, false, false));
+    }
+    (watches, non_shm_seen)
+}
+
+fn select_impl(
+    nfds: c_int,
+    readfds: *mut fd_set,
+    writefds: *mut fd_set,
+    exceptfds: *mut fd_set,
+    timeout_ptr: *mut timeval,
+) -> c_int {
+    if nfds < 0 {
+        set_errno(libc::EINVAL);
+        return -1;
+    }
+    let nfds_usize = usize::try_from(nfds).unwrap_or(0);
+    if nfds_usize == 0 {
+        // SAFETY: `nfds == 0` is a pure sleep idiom; pass straight to real `select(2)`.
+        return unsafe { real_unix::select(nfds, readfds, writefds, exceptfds, timeout_ptr) };
+    }
+    let (watches, non_shm_seen) = collect_select_watches(nfds_usize, readfds, writefds, exceptfds);
+    if watches.is_empty() {
+        // SAFETY: zero SHM fds watched; straight pass-through to real `select(2)`.
+        return unsafe { real_unix::select(nfds, readfds, writefds, exceptfds, timeout_ptr) };
+    }
+    let timeout = match timeval_to_duration(timeout_ptr) {
+        Ok(t) => t,
+        Err(()) => {
+            set_errno(libc::EINVAL);
+            return -1;
+        }
+    };
+    select_with_timeout(
+        nfds,
+        readfds,
+        writefds,
+        exceptfds,
+        timeout,
+        &watches,
+        non_shm_seen,
+    )
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn amphora_is_shm_fd(fd: c_int) -> c_int {
     c_int::from(lookup_slot(fd).is_some_and(FdSlot::is_occupied))
 }
 
-/// Interposes `connect(2)` to auto-upgrade local `.s.PGSQL.<port>` sockets to `--pg-shm`.
+/// Interposes `connect(2)` to auto-upgrade local `.s.PGSQL.<port>` Unix sockets and loopback TCP
+/// (`127.0.0.1:<port>` / `::1:<port>`) streams to `--pg-shm` with transparent fallback.
 ///
 /// # Safety
 /// Caller must uphold POSIX `connect(2)` pointer invariants for `addr` and `addrlen`.
@@ -1403,27 +1709,34 @@ pub unsafe extern "C" fn amphora_interpose_connect(
         return unsafe { real_unix::connect(fd, addr, addrlen) };
     };
 
-    if let Some(unix_path) = parse_unix_path(addr, addrlen) {
-        let env_override = std::env::var_os("AMPHORA_PG_SHM");
-        if let Some(shm_path) = discover_shm_path(&unix_path, env_override.as_deref()) {
-            match try_upgrade_connect(fd, &shm_path) {
-                Ok(()) => {
-                    if debug_log_enabled() {
-                        debug_log(&format!(
-                            "[amphora-pq-shm] upgraded fd={fd} ({}) -> {}\n",
-                            unix_path.display(),
-                            shm_path.display()
-                        ));
+    if let Some(target) = parse_connect_target(addr, addrlen) {
+        let is_loopback_tcp = matches!(target, ConnectTarget::LoopbackTcp { .. });
+        if !is_loopback_tcp || is_stream_socket(fd) {
+            let candidates = resolve_candidates(&target, &ShmEnvConfig::from_env());
+            let saved_peer = if is_loopback_tcp {
+                // SAFETY: caller upholds `connect(2)` `addr`/`addrlen` readability.
+                unsafe { SavedSockAddr::from_raw(addr, addrlen) }
+            } else {
+                None
+            };
+            for shm_path in candidates {
+                match try_upgrade_connect(fd, &shm_path, saved_peer) {
+                    Ok(()) => {
+                        if debug_log_enabled() {
+                            debug_log(&format!(
+                                "[amphora-pq-shm] upgraded fd={fd} ({target:?}) -> {}\n",
+                                shm_path.display()
+                            ));
+                        }
+                        return 0;
                     }
-                    return 0;
-                }
-                Err(err) => {
-                    if debug_log_enabled() {
-                        debug_log(&format!(
-                            "[amphora-pq-shm] fallback fd={fd} ({} -> {}): {err}\n",
-                            unix_path.display(),
-                            shm_path.display()
-                        ));
+                    Err(err) => {
+                        if debug_log_enabled() {
+                            debug_log(&format!(
+                                "[amphora-pq-shm] fallback fd={fd} ({target:?} -> {}): {err}\n",
+                                shm_path.display()
+                            ));
+                        }
                     }
                 }
             }
@@ -1560,6 +1873,102 @@ pub unsafe extern "C" fn amphora_interpose_sendto(
     unsafe { real_unix::sendto(fd, buf, len, flags, dest_addr, addrlen) }
 }
 
+/// Interposes `readv(2)` on registered shared-memory descriptors.
+///
+/// # Safety
+/// Caller must uphold POSIX `readv(2)` `iovec` slice invariants.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn amphora_interpose_readv(
+    fd: c_int,
+    iov: *const iovec,
+    iovcnt: c_int,
+) -> ssize_t {
+    if let Some(conn) = lookup_conn(fd)
+        && let Some(_guard) = ShimGuard::try_enter()
+    {
+        let Ok(cnt) = usize::try_from(iovcnt) else {
+            set_errno(libc::EINVAL);
+            return -1;
+        };
+        return shm_readv_common(fd, &conn, iov, cnt, 0);
+    }
+    // SAFETY: non-SHM fd or re-entrant shim call; forward to real `readv(2)`.
+    unsafe { real_unix::readv(fd, iov, iovcnt) }
+}
+
+/// Interposes `recvmsg(2)` on registered shared-memory descriptors.
+///
+/// # Safety
+/// Caller must uphold POSIX `recvmsg(2)` `msghdr` and `iovec` pointer invariants.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn amphora_interpose_recvmsg(
+    fd: c_int,
+    msg: *mut msghdr,
+    flags: c_int,
+) -> ssize_t {
+    if let Some(conn) = lookup_conn(fd)
+        && let Some(_guard) = ShimGuard::try_enter()
+    {
+        if msg.is_null() {
+            set_errno(libc::EFAULT);
+            return -1;
+        }
+        // SAFETY: caller passed a live mutable `msghdr`.
+        let hdr = unsafe { &mut *msg };
+        let Some(cnt) = msghdr_iovlen_to_usize(hdr.msg_iovlen) else {
+            set_errno(libc::EMSGSIZE);
+            return -1;
+        };
+        let n = shm_readv_common(fd, &conn, hdr.msg_iov, cnt, flags);
+        if n >= 0 {
+            hdr.msg_flags = 0;
+            hdr.msg_controllen = 0;
+            if !hdr.msg_name.is_null() {
+                hdr.msg_namelen = 0;
+            }
+        }
+        return n;
+    }
+    // SAFETY: non-SHM fd or re-entrant shim call; forward to real `recvmsg(2)`.
+    unsafe { real_unix::recvmsg(fd, msg, flags) }
+}
+
+/// Interposes `sendmsg(2)` on registered shared-memory descriptors.
+///
+/// Ancillary control messages (`msg_controllen > 0`, e.g. `SCM_RIGHTS`) are refused with
+/// `EOPNOTSUPP` rather than silently dropped.
+///
+/// # Safety
+/// Caller must uphold POSIX `sendmsg(2)` `msghdr` and `iovec` pointer invariants.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn amphora_interpose_sendmsg(
+    fd: c_int,
+    msg: *const msghdr,
+    flags: c_int,
+) -> ssize_t {
+    if let Some(conn) = lookup_conn(fd)
+        && let Some(_guard) = ShimGuard::try_enter()
+    {
+        if msg.is_null() {
+            set_errno(libc::EFAULT);
+            return -1;
+        }
+        // SAFETY: caller passed a live readable `msghdr`.
+        let hdr = unsafe { &*msg };
+        if msghdr_controllen_to_usize(hdr.msg_controllen) > 0 {
+            set_errno(libc::EOPNOTSUPP);
+            return -1;
+        }
+        let Some(cnt) = msghdr_iovlen_to_usize(hdr.msg_iovlen) else {
+            set_errno(libc::EMSGSIZE);
+            return -1;
+        };
+        return shm_writev_common(fd, &conn, hdr.msg_iov, cnt, flags);
+    }
+    // SAFETY: non-SHM fd or re-entrant shim call; forward to real `sendmsg(2)`.
+    unsafe { real_unix::sendmsg(fd, msg, flags) }
+}
+
 /// Interposes `writev(2)` on registered shared-memory descriptors.
 ///
 /// # Safety
@@ -1577,54 +1986,7 @@ pub unsafe extern "C" fn amphora_interpose_writev(
             set_errno(libc::EINVAL);
             return -1;
         };
-        if cnt == 0 {
-            return 0;
-        }
-        if iov.is_null() {
-            set_errno(libc::EFAULT);
-            return -1;
-        }
-        // SAFETY: caller guarantees `iov` points to `cnt` valid `iovec` entries.
-        let slices = unsafe { std::slice::from_raw_parts(iov, cnt) };
-        let nonblock = conn.core.nonblocking.load(Ordering::Acquire);
-        let mut total = 0usize;
-        let mut io = conn.lock_io();
-        for vec in slices {
-            if vec.iov_len == 0 {
-                continue;
-            }
-            if vec.iov_base.is_null() {
-                if total > 0 {
-                    break;
-                }
-                set_errno(libc::EFAULT);
-                return -1;
-            }
-            // SAFETY: each `iovec` describes `iov_len` readable bytes at `iov_base`.
-            let src = unsafe { std::slice::from_raw_parts(vec.iov_base.cast::<u8>(), vec.iov_len) };
-            let res = if nonblock {
-                io.try_send_stream(&conn.core, src, fd)
-            } else {
-                io.send_blocking(&conn.core, src, None, fd)
-            };
-            match res {
-                Ok(n) => {
-                    total = total.saturating_add(n);
-                    if n < src.len() {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    if total > 0 {
-                        break;
-                    }
-                    drop(io);
-                    set_errno(map_shm_errno(&err));
-                    return -1;
-                }
-            }
-        }
-        return ssize_t::try_from(total).unwrap_or(ssize_t::MAX);
+        return shm_writev_common(fd, &conn, iov, cnt, 0);
     }
     // SAFETY: non-SHM fd or re-entrant shim call; forward to real `writev(2)`.
     unsafe { real_unix::writev(fd, iov, iovcnt) }
@@ -1669,6 +2031,105 @@ pub unsafe extern "C" fn amphora_interpose_select(
         return unsafe { real_unix::select(nfds, readfds, writefds, exceptfds, timeout) };
     };
     select_impl(nfds, readfds, writefds, exceptfds, timeout)
+}
+
+/// Interposes `pselect(2)` to service SHM descriptors in user space (and with Dekker doorbells
+/// when a non-null `sigmask` requires kernel atomic signal-mask delivery).
+///
+/// # Safety
+/// Caller must uphold POSIX `pselect(2)` pointer invariants.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn amphora_interpose_pselect(
+    nfds: c_int,
+    readfds: *mut fd_set,
+    writefds: *mut fd_set,
+    exceptfds: *mut fd_set,
+    timeout: *const timespec,
+    sigmask: *const sigset_t,
+) -> c_int {
+    let Some(_guard) = ShimGuard::try_enter() else {
+        // SAFETY: re-entrant shim call; forward directly to real `pselect(2)`.
+        return unsafe { real_unix::pselect(nfds, readfds, writefds, exceptfds, timeout, sigmask) };
+    };
+    if nfds < 0 {
+        set_errno(libc::EINVAL);
+        return -1;
+    }
+    let nfds_usize = usize::try_from(nfds).unwrap_or(0);
+    if nfds_usize == 0 {
+        // SAFETY: `nfds == 0` is a pure sleep idiom; pass straight to real `pselect(2)`.
+        return unsafe { real_unix::pselect(nfds, readfds, writefds, exceptfds, timeout, sigmask) };
+    }
+    let (watches, non_shm_seen) = collect_select_watches(nfds_usize, readfds, writefds, exceptfds);
+    if watches.is_empty() {
+        // SAFETY: zero SHM fds watched; straight pass-through to real `pselect(2)`.
+        return unsafe { real_unix::pselect(nfds, readfds, writefds, exceptfds, timeout, sigmask) };
+    }
+    let dur = match timespec_to_duration(timeout) {
+        Ok(d) => d,
+        Err(()) => {
+            set_errno(libc::EINVAL);
+            return -1;
+        }
+    };
+    if sigmask.is_null() {
+        return select_with_timeout(
+            nfds,
+            readfds,
+            writefds,
+            exceptfds,
+            dur,
+            &watches,
+            non_shm_seen,
+        );
+    }
+    // Custom `sigmask`: check SHM rings immediately; otherwise arm Dekker guards and delegate to
+    // kernel `pselect(2)` with atomic `sigmask` delivery.
+    let mut imm_ready = 0i32;
+    for w in watches.iter() {
+        if shm_watch_revents(w) != 0 {
+            imm_ready = imm_ready.saturating_add(1);
+        }
+    }
+    if imm_ready > 0 {
+        return select_with_timeout(
+            nfds,
+            readfds,
+            writefds,
+            exceptfds,
+            Some(Duration::ZERO),
+            &watches,
+            non_shm_seen,
+        );
+    }
+    let mut guards: Vec<ParkGuard<'_>> = Vec::with_capacity(watches.len().saturating_mul(2));
+    for w in watches.iter() {
+        if w.want_in {
+            guards.push(ParkGuard::arm(
+                w.conn.core.mapping.atomic_u32(w.conn.core.rx.cons_parked),
+                &w.conn.core.wake,
+            ));
+        }
+        if w.want_out {
+            guards.push(ParkGuard::arm(
+                w.conn.core.mapping.atomic_u32(w.conn.core.tx.prod_parked),
+                &w.conn.core.wake,
+            ));
+        }
+    }
+    // SAFETY: kernel `pselect` handles atomic `sigmask`; doorbell fds wake on peer ring activity.
+    let rc = unsafe { real_unix::pselect(nfds, readfds, writefds, exceptfds, timeout, sigmask) };
+    drop(guards);
+    if rc > 0 {
+        for w in watches.iter() {
+            if let Err(ShmError::PeerDisconnected) =
+                os_unix::drain_wakes_raw(w.fd, &w.conn.core.wake.rung)
+            {
+                w.conn.core.ctrl_eof.store(true, Ordering::Release);
+            }
+        }
+    }
+    rc
 }
 
 /// Interposes `fcntl(fd, F_GETFL)` on registered shared-memory descriptors.
@@ -1783,7 +2244,8 @@ pub unsafe extern "C" fn amphora_interpose_getsockopt(
     unsafe { real_unix::getsockopt(fd, level, optname, optval, optlen) }
 }
 
-/// Interposes `setsockopt(2)` by delegating to the underlying connected doorbell socket.
+/// Interposes `setsockopt(2)`, honoring TCP-level hints (`TCP_NODELAY`, `SO_KEEPALIVE`) cleanly
+/// for loopback-upgraded SHM sockets and forwarding all other options to the doorbell socket.
 ///
 /// # Safety
 /// Caller must uphold POSIX `setsockopt(2)` pointer invariants for `optval` and `optlen`.
@@ -1795,13 +2257,17 @@ pub unsafe extern "C" fn amphora_interpose_setsockopt(
     optval: *const c_void,
     optlen: socklen_t,
 ) -> c_int {
-    // Underlying `fd` is a real connected `AF_UNIX` kernel socket (`ctrl_fd`), so forwarding
-    // handles `SO_NOSIGPIPE`, buffer hints, etc. natively.
+    if (level == libc::IPPROTO_TCP || (level == libc::SOL_SOCKET && optname == libc::SO_KEEPALIVE))
+        && lookup_slot(fd).is_some_and(FdSlot::is_occupied)
+    {
+        return 0;
+    }
     // SAFETY: caller upholds `setsockopt(2)` pointer invariants.
     unsafe { real_unix::setsockopt(fd, level, optname, optval, optlen) }
 }
 
-/// Interposes `getsockname(2)` by delegating to the underlying connected doorbell socket.
+/// Interposes `getsockname(2)`, returning the preserved loopback address for upgraded TCP sockets
+/// and delegating `AF_UNIX` sockets to the kernel.
 ///
 /// # Safety
 /// Caller must uphold POSIX `getsockname(2)` pointer invariants for `addr` and `addrlen`.
@@ -1811,11 +2277,18 @@ pub unsafe extern "C" fn amphora_interpose_getsockname(
     addr: *mut sockaddr,
     addrlen: *mut socklen_t,
 ) -> c_int {
+    if let Some(conn) = lookup_conn(fd)
+        && let Some(saved) = conn.orig_peer
+    {
+        // SAFETY: caller upholds `getsockname(2)` output buffer invariants.
+        return unsafe { saved.copy_to(addr, addrlen) };
+    }
     // SAFETY: underlying `fd` is a real connected `AF_UNIX` socket; delegate to kernel.
     unsafe { real_unix::getsockname(fd, addr, addrlen) }
 }
 
-/// Interposes `getpeername(2)` by delegating to the underlying connected doorbell socket.
+/// Interposes `getpeername(2)`, returning the preserved loopback address for upgraded TCP sockets
+/// and delegating `AF_UNIX` sockets to the kernel.
 ///
 /// # Safety
 /// Caller must uphold POSIX `getpeername(2)` pointer invariants for `addr` and `addrlen`.
@@ -1825,6 +2298,12 @@ pub unsafe extern "C" fn amphora_interpose_getpeername(
     addr: *mut sockaddr,
     addrlen: *mut socklen_t,
 ) -> c_int {
+    if let Some(conn) = lookup_conn(fd)
+        && let Some(saved) = conn.orig_peer
+    {
+        // SAFETY: caller upholds `getpeername(2)` output buffer invariants.
+        return unsafe { saved.copy_to(addr, addrlen) };
+    }
     // SAFETY: underlying `fd` is a real connected `AF_UNIX` socket; delegate to kernel.
     unsafe { real_unix::getpeername(fd, addr, addrlen) }
 }
@@ -1852,6 +2331,8 @@ pub unsafe extern "C" fn amphora_interpose_shutdown(fd: c_int, how: c_int) -> c_
 /// `fd` must be a file descriptor passed by a POSIX `close(2)` caller.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn amphora_interpose_close(fd: c_int) -> c_int {
+    #[cfg(target_os = "linux")]
+    linux_preload::clear_epfd(fd);
     if let Some(conn) = remove_conn(fd)
         && let Some(_guard) = ShimGuard::try_enter()
     {
@@ -1888,6 +2369,8 @@ pub unsafe extern "C" fn amphora_interpose_dup2(oldfd: c_int, newfd: c_int) -> c
         // SAFETY: POSIX no-op check via real `dup2(2)`.
         return unsafe { real_unix::dup2(oldfd, newfd) };
     }
+    #[cfg(target_os = "linux")]
+    linux_preload::clear_epfd(newfd);
     if let Some(prev) = remove_conn(newfd)
         && let Some(_guard) = ShimGuard::try_enter()
     {
@@ -1906,7 +2389,572 @@ pub unsafe extern "C" fn amphora_interpose_dup2(oldfd: c_int, newfd: c_int) -> c
 
 #[cfg(target_os = "linux")]
 mod linux_preload {
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
+    use crate::epoll_state::{
+        EpollError, EpollInterestSet, FiredEvent, RingReadiness, decode_doorbell_tag, doorbell_tag,
+    };
+
+    #[repr(align(128))]
+    struct EpollSlot {
+        lock: AtomicBool,
+        state: std::cell::UnsafeCell<Option<Arc<EpollFdState>>>,
+    }
+
+    // SAFETY: `state` is accessed exclusively while holding `lock`.
+    unsafe impl Sync for EpollSlot {}
+
+    impl EpollSlot {
+        fn new() -> Self {
+            Self {
+                lock: AtomicBool::new(false),
+                state: std::cell::UnsafeCell::new(None),
+            }
+        }
+
+        #[inline]
+        fn acquire(&self) {
+            while self
+                .lock
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                std::hint::spin_loop();
+            }
+        }
+
+        #[inline]
+        fn release(&self) {
+            self.lock.store(false, Ordering::Release);
+        }
+
+        fn get_cloned(&self) -> Option<Arc<EpollFdState>> {
+            self.acquire();
+            // SAFETY: `lock` guarantees exclusive access to `state`.
+            let out = unsafe { (*self.state.get()).clone() };
+            self.release();
+            out
+        }
+
+        fn get_or_insert(&self) -> Arc<EpollFdState> {
+            self.acquire();
+            // SAFETY: `lock` guarantees exclusive access to `state`.
+            let out = unsafe {
+                let slot = &mut *self.state.get();
+                match slot {
+                    Some(existing) => Arc::clone(existing),
+                    None => {
+                        let fresh = Arc::new(EpollFdState::new());
+                        *slot = Some(Arc::clone(&fresh));
+                        fresh
+                    }
+                }
+            };
+            self.release();
+            out
+        }
+
+        fn clear(&self) {
+            self.acquire();
+            // SAFETY: `lock` guarantees exclusive access to `state`.
+            let prev = unsafe { (*self.state.get()).take() };
+            self.release();
+            drop(prev);
+        }
+    }
+
+    struct EpollLeafPage {
+        slots: [AtomicPtr<EpollSlot>; LEAF_SIZE],
+    }
+
+    impl EpollLeafPage {
+        fn new_boxed() -> *mut Self {
+            let slots = [const { AtomicPtr::new(std::ptr::null_mut()) }; LEAF_SIZE];
+            Box::into_raw(Box::new(Self { slots }))
+        }
+    }
+
+    static EPFD_DIR: [AtomicPtr<EpollLeafPage>; DIR_SIZE] =
+        [const { AtomicPtr::new(std::ptr::null_mut()) }; DIR_SIZE];
+
+    struct EpollFdState {
+        has_shm: AtomicBool,
+        shm: Mutex<EpollInterestSet>,
+        non_shm_count: AtomicUsize,
+    }
+
+    impl EpollFdState {
+        fn new() -> Self {
+            Self {
+                has_shm: AtomicBool::new(false),
+                shm: Mutex::new(EpollInterestSet::new(MAX_TRACKED_FDS)),
+                non_shm_count: AtomicUsize::new(0),
+            }
+        }
+
+        fn lock_shm(&self) -> std::sync::MutexGuard<'_, EpollInterestSet> {
+            match self.shm.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            }
+        }
+    }
+
+    fn epoll_nonce() -> u32 {
+        static NONCE: OnceLock<u32> = OnceLock::new();
+        *NONCE.get_or_init(|| {
+            let pid = std::process::id();
+            let [t0, t1, t2, t3, ..] = host_clock_ns().to_le_bytes();
+            let lo = u32::from_le_bytes([t0, t1, t2, t3]);
+            (pid ^ lo ^ 0xA570_4A53) | 1
+        })
+    }
+
+    fn lookup_epfd_slot(epfd: RawFd) -> Option<&'static EpollSlot> {
+        let (dir_idx, leaf_idx) = fd_indices(epfd)?;
+        let page_ptr = EPFD_DIR.get(dir_idx)?.load(Ordering::Acquire);
+        if page_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: leaf pages installed in `EPFD_DIR` live for the remainder of the process.
+        let page = unsafe { &*page_ptr };
+        let slot_ptr = page.slots.get(leaf_idx)?.load(Ordering::Acquire);
+        if slot_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `EpollSlot` allocations live for the remainder of the process.
+        Some(unsafe { &*slot_ptr })
+    }
+
+    fn get_or_alloc_epfd_slot(epfd: RawFd) -> Option<&'static EpollSlot> {
+        let (dir_idx, leaf_idx) = fd_indices(epfd)?;
+        let dir_entry = EPFD_DIR.get(dir_idx)?;
+        let mut page_ptr = dir_entry.load(Ordering::Acquire);
+        if page_ptr.is_null() {
+            let fresh = EpollLeafPage::new_boxed();
+            match dir_entry.compare_exchange(
+                std::ptr::null_mut(),
+                fresh,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => page_ptr = fresh,
+                Err(existing) => {
+                    // SAFETY: `fresh` was never published; reclaim it immediately.
+                    drop(unsafe { Box::from_raw(fresh) });
+                    page_ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `page_ptr` is permanently published in `EPFD_DIR`.
+        let page = unsafe { &*page_ptr };
+        let slot_entry = page.slots.get(leaf_idx)?;
+        let mut slot_ptr = slot_entry.load(Ordering::Acquire);
+        if slot_ptr.is_null() {
+            let fresh = Box::into_raw(Box::new(EpollSlot::new()));
+            match slot_entry.compare_exchange(
+                std::ptr::null_mut(),
+                fresh,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => slot_ptr = fresh,
+                Err(existing) => {
+                    // SAFETY: `fresh` was never published; reclaim it immediately.
+                    drop(unsafe { Box::from_raw(fresh) });
+                    slot_ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `slot_ptr` is permanently published in `EpollLeafPage`.
+        Some(unsafe { &*slot_ptr })
+    }
+
+    pub(super) fn clear_epfd(fd: RawFd) {
+        if let Some(slot) = lookup_epfd_slot(fd) {
+            slot.clear();
+        }
+    }
+
+    fn snapshot_conn(fd: RawFd, expected_id: u64) -> Option<RingReadiness> {
+        let conn = lookup_conn(fd)?;
+        if conn.conn_id != expected_id {
+            return None;
+        }
+        Some(RingReadiness {
+            has_readable: conn.core.has_readable(),
+            has_unread_bytes: conn.core.has_unread_bytes(),
+            has_writable: conn.core.has_writable(),
+            peer_closed: conn.core.peer_closed(),
+            rx_tail: conn.core.rx_tail_snapshot(),
+            tx_head: conn.core.tx_head_snapshot(),
+        })
+    }
+
+    fn epoll_err_to_errno(err: EpollError) -> c_int {
+        match err {
+            EpollError::AlreadyExists => libc::EEXIST,
+            EpollError::NotFound => libc::ENOENT,
+            EpollError::InvalidOp => libc::EINVAL,
+            EpollError::CapacityExceeded => libc::ENOMEM,
+        }
+    }
+
+    fn emit_fired(out: &mut [libc::epoll_event], fired: &[FiredEvent], cursor: &mut usize) {
+        for ev in fired {
+            if let Some(slot) = out.get_mut(*cursor) {
+                slot.events = ev.events;
+                slot.u64 = ev.data;
+                *cursor = cursor.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn epoll_wait_impl(
+        epfd: c_int,
+        events_ptr: *mut libc::epoll_event,
+        maxevents: c_int,
+        timeout_ms: c_int,
+        sigmask: *const sigset_t,
+    ) -> c_int {
+        let Some(state) = lookup_epfd_slot(epfd)
+            .and_then(EpollSlot::get_cloned)
+            .filter(|s| s.has_shm.load(Ordering::Acquire))
+        else {
+            return if sigmask.is_null() {
+                // SAFETY: no SHM descriptors registered on `epfd`; direct passthrough.
+                unsafe { real_unix::epoll_wait(epfd, events_ptr, maxevents, timeout_ms) }
+            } else {
+                // SAFETY: no SHM descriptors registered on `epfd`; direct passthrough.
+                unsafe { real_unix::epoll_pwait(epfd, events_ptr, maxevents, timeout_ms, sigmask) }
+            };
+        };
+
+        let Ok(max_ev) = usize::try_from(maxevents) else {
+            set_errno(libc::EINVAL);
+            return -1;
+        };
+        if max_ev == 0 || events_ptr.is_null() {
+            set_errno(libc::EINVAL);
+            return -1;
+        }
+        // SAFETY: caller guarantees `events_ptr` holds `max_ev` writable `epoll_event` structs.
+        let out_events = unsafe { std::slice::from_raw_parts_mut(events_ptr, max_ev) };
+        let nonce = epoll_nonce();
+
+        let timeout = if timeout_ms < 0 {
+            None
+        } else {
+            Some(Duration::from_millis(
+                u64::try_from(timeout_ms).unwrap_or(0),
+            ))
+        };
+        let immediate_zero = timeout.is_some_and(|d| d.is_zero());
+        let deadline = timeout.and_then(|d| {
+            if d.is_zero() {
+                None
+            } else {
+                Instant::now().checked_add(d)
+            }
+        });
+
+        let mut fired: Vec<FiredEvent> = Vec::with_capacity(max_ev.min(INLINE_WATCHES));
+        let mut armed_meta: Vec<(i32, u64, bool, bool)> = Vec::new();
+        let mut raw_kernel: Vec<libc::epoll_event> = Vec::new();
+
+        loop {
+            fired.clear();
+            let shm_empty = {
+                let mut set = state.lock_shm();
+                set.collect_ready(max_ev, snapshot_conn, &mut fired);
+                set.is_empty()
+            };
+            if shm_empty {
+                state.has_shm.store(false, Ordering::Release);
+                let rem = duration_to_poll_ms(remaining_timeout(deadline));
+                return if sigmask.is_null() {
+                    // SAFETY: all SHM descriptors closed/removed; delegate directly to kernel.
+                    unsafe { real_unix::epoll_wait(epfd, events_ptr, maxevents, rem) }
+                } else {
+                    // SAFETY: all SHM descriptors closed/removed; delegate directly to kernel.
+                    unsafe { real_unix::epoll_pwait(epfd, events_ptr, maxevents, rem, sigmask) }
+                };
+            }
+
+            if !fired.is_empty() || immediate_zero {
+                let mut written = 0usize;
+                emit_fired(out_events, &fired, &mut written);
+                let rem_slots = max_ev.saturating_sub(written);
+                if rem_slots > 0 && state.non_shm_count.load(Ordering::Acquire) > 0 {
+                    raw_kernel.resize(rem_slots, libc::epoll_event { events: 0, u64: 0 });
+                    let rem_i32 = c_int::try_from(rem_slots).unwrap_or(c_int::MAX);
+                    // SAFETY: non-blocking probe of non-SHM fds on `epfd`.
+                    let krc =
+                        unsafe { real_unix::epoll_wait(epfd, raw_kernel.as_mut_ptr(), rem_i32, 0) };
+                    if krc < 0 && written == 0 {
+                        return -1;
+                    }
+                    if krc > 0 {
+                        let klen = usize::try_from(krc).unwrap_or(0).min(raw_kernel.len());
+                        if let Some(slice) = raw_kernel.get(..klen) {
+                            for ev in slice {
+                                if decode_doorbell_tag(nonce, ev.u64).is_none()
+                                    && let Some(slot) = out_events.get_mut(written)
+                                {
+                                    *slot = *ev;
+                                    written = written.saturating_add(1);
+                                }
+                            }
+                        }
+                    }
+                }
+                return c_int::try_from(written).unwrap_or(c_int::MAX);
+            }
+
+            // Collect live armed SHM connections for adaptive look-while-paying + Dekker parking.
+            {
+                let set = state.lock_shm();
+                set.armed_watches(&mut armed_meta);
+            }
+            let mut conns: Vec<(RawFd, bool, bool, Arc<ShmFdConn>)> =
+                Vec::with_capacity(armed_meta.len());
+            for &(fd, cid, want_in, want_out) in &armed_meta {
+                if let Some(c) = lookup_conn(fd)
+                    && c.conn_id == cid
+                {
+                    conns.push((fd, want_in, want_out, c));
+                }
+            }
+
+            // Adaptive look-while-paying when `epfd` watches only SHM descriptors.
+            let began_ns = host_clock_ns();
+            let shm_only = state.non_shm_count.load(Ordering::Acquire) == 0 && sigmask.is_null();
+            if shm_only {
+                let mut look_window: u64 = 0;
+                for (_, _, _, c) in &conns {
+                    if let Some(win) = c.core.should_look() {
+                        look_window = look_window.max(win);
+                    }
+                }
+                let capped = match remaining_timeout(deadline) {
+                    Some(rem) => {
+                        let rem_ns = u64::try_from(rem.as_nanos()).unwrap_or(u64::MAX);
+                        if rem_ns == 0 {
+                            return 0;
+                        }
+                        look_window.min(rem_ns)
+                    }
+                    None => look_window,
+                };
+                if capped > 0
+                    && let Some(spending) = Spending::since(began_ns)
+                {
+                    let (mut now, mut looked) = (began_ns, 0u64);
+                    while looked < capped {
+                        let any_moved = conns.iter().any(|(_, wi, wo, c)| {
+                            (*wi && c.core.has_readable()) || (*wo && c.core.has_writable())
+                        });
+                        if any_moved {
+                            fired.clear();
+                            {
+                                let mut set = state.lock_shm();
+                                set.collect_ready(max_ev, snapshot_conn, &mut fired);
+                            }
+                            if !fired.is_empty() {
+                                for (_, _, _, c) in &conns {
+                                    if !c.core.cached_at_max_credit.load(Ordering::Relaxed) {
+                                        let mut io = c.lock_io();
+                                        io.costs.answered(look_window, looked);
+                                        c.core.sync_cost_cache(&mut io.costs);
+                                    }
+                                }
+                                let mut written = 0usize;
+                                emit_fired(out_events, &fired, &mut written);
+                                return c_int::try_from(written).unwrap_or(c_int::MAX);
+                            }
+                        }
+                        std::hint::spin_loop();
+                        now = host_clock_ns();
+                        looked = spending.by(now);
+                    }
+                    let lasted = now.saturating_sub(began_ns);
+                    for (_, _, _, c) in &conns {
+                        if c.core.should_look().is_some() {
+                            let mut io = c.lock_io();
+                            io.costs.looking.ran_out(lasted);
+                        }
+                    }
+                    if deadline.is_some_and(|end| Instant::now() >= end) {
+                        return 0;
+                    }
+                }
+            }
+
+            // Drain stale doorbells before arming Dekker flags.
+            let mut eof_detected = false;
+            for (fd, _, _, c) in &conns {
+                if let Err(ShmError::PeerDisconnected) = c.core.wake.drain_if_rung(*fd) {
+                    c.core.ctrl_eof.store(true, Ordering::Release);
+                    eof_detected = true;
+                }
+            }
+            if eof_detected {
+                fired.clear();
+                {
+                    let mut set = state.lock_shm();
+                    set.collect_ready(max_ev, snapshot_conn, &mut fired);
+                }
+                if !fired.is_empty() {
+                    let mut written = 0usize;
+                    emit_fired(out_events, &fired, &mut written);
+                    return c_int::try_from(written).unwrap_or(c_int::MAX);
+                }
+            }
+
+            let wait_sleep = conns.first().and_then(|(_, _, _, c)| {
+                let win = c.core.cached_sleep_window.load(Ordering::Relaxed);
+                if win > 0 { Some(win) } else { None }
+            });
+            let wait_meta = Wait {
+                began_ns,
+                sleep: wait_sleep,
+            };
+
+            let mut guards: Vec<ParkGuard<'_>> = Vec::with_capacity(conns.len().saturating_mul(2));
+            for (_, want_in, want_out, c) in &conns {
+                if *want_in {
+                    guards.push(ParkGuard::arm(
+                        c.core.mapping.atomic_u32(c.core.rx.cons_parked),
+                        &c.core.wake,
+                    ));
+                }
+                if *want_out {
+                    guards.push(ParkGuard::arm(
+                        c.core.mapping.atomic_u32(c.core.tx.prod_parked),
+                        &c.core.wake,
+                    ));
+                }
+            }
+
+            // Dekker recheck after `SeqCst` fence: zero lost wakeups.
+            fired.clear();
+            {
+                let mut set = state.lock_shm();
+                set.collect_ready(max_ev, snapshot_conn, &mut fired);
+            }
+            if !fired.is_empty() {
+                drop(guards);
+                let mut written = 0usize;
+                emit_fired(out_events, &fired, &mut written);
+                return c_int::try_from(written).unwrap_or(c_int::MAX);
+            }
+
+            raw_kernel.resize(max_ev, libc::epoll_event { events: 0, u64: 0 });
+            let rem_ms = duration_to_poll_ms(remaining_timeout(deadline));
+            let measure_sleep = shm_only
+                && conns
+                    .first()
+                    .is_some_and(|(_, _, _, c)| c.lock_io().costs.sleep.due());
+            let cpu_before = if measure_sleep {
+                crate::clock::thread_cpu_now()
+            } else {
+                None
+            };
+            let krc = if sigmask.is_null() {
+                // SAFETY: `raw_kernel` holds `max_ev` writable `epoll_event` structs.
+                unsafe { real_unix::epoll_wait(epfd, raw_kernel.as_mut_ptr(), maxevents, rem_ms) }
+            } else {
+                // SAFETY: `raw_kernel` holds `max_ev` writable `epoll_event` structs.
+                unsafe {
+                    real_unix::epoll_pwait(
+                        epfd,
+                        raw_kernel.as_mut_ptr(),
+                        maxevents,
+                        rem_ms,
+                        sigmask,
+                    )
+                }
+            };
+            let measured_sleep = match (
+                cpu_before,
+                if measure_sleep {
+                    crate::clock::thread_cpu_now()
+                } else {
+                    None
+                },
+            ) {
+                (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+                _ => None,
+            };
+            drop(guards);
+
+            if krc < 0 {
+                return -1;
+            }
+
+            let mut written = 0usize;
+            let klen = usize::try_from(krc).unwrap_or(0).min(raw_kernel.len());
+            if let Some(slice) = raw_kernel.get(..klen) {
+                for ev in slice {
+                    if let Some(shm_fd) = decode_doorbell_tag(nonce, ev.u64) {
+                        if let Some(c) = lookup_conn(shm_fd) {
+                            if let Err(ShmError::PeerDisconnected) =
+                                os_unix::drain_wakes_raw(shm_fd, &c.core.wake.rung)
+                            {
+                                c.core.ctrl_eof.store(true, Ordering::Release);
+                            } else if (ev.events
+                                & (crate::epoll_state::EPOLLHUP
+                                    | crate::epoll_state::EPOLLERR
+                                    | crate::epoll_state::EPOLLRDHUP))
+                                != 0
+                                && (ev.events & crate::epoll_state::EPOLLIN) == 0
+                            {
+                                c.core.ctrl_eof.store(true, Ordering::Release);
+                            }
+                            let mut io = c.lock_io();
+                            if let Some(cost_ns) = measured_sleep {
+                                io.costs.sleep.record(cost_ns);
+                            }
+                            io.costs.woke(wait_meta, c.core.peer_rang());
+                            c.core.sync_cost_cache(&mut io.costs);
+                        }
+                    } else if let Some(slot) = out_events.get_mut(written) {
+                        *slot = *ev;
+                        written = written.saturating_add(1);
+                    }
+                }
+            }
+            if let Some(cost_ns) = measured_sleep
+                && let Some((_, _, _, first_c)) = conns.first()
+            {
+                let mut io = first_c.lock_io();
+                if io.costs.sleep.mean_ns().is_none() {
+                    io.costs.sleep.record(cost_ns);
+                    first_c.core.sync_cost_cache(&mut io.costs);
+                }
+            }
+
+            let rem_slots = max_ev.saturating_sub(written);
+            if rem_slots > 0 {
+                fired.clear();
+                {
+                    let mut set = state.lock_shm();
+                    set.collect_ready(rem_slots, snapshot_conn, &mut fired);
+                }
+                emit_fired(out_events, &fired, &mut written);
+            }
+            if written > 0 {
+                return c_int::try_from(written).unwrap_or(c_int::MAX);
+            }
+            if krc == 0 || deadline.is_some_and(|end| Instant::now() >= end) {
+                return 0;
+            }
+        }
+    }
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn connect(
@@ -1922,6 +2970,12 @@ mod linux_preload {
     pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, count: size_t) -> ssize_t {
         // SAFETY: delegates with exact POSIX `read(2)` ABI.
         unsafe { amphora_interpose_read(fd, buf, count) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn readv(fd: c_int, iov: *const iovec, iovcnt: c_int) -> ssize_t {
+        // SAFETY: delegates with exact POSIX `readv(2)` ABI.
+        unsafe { amphora_interpose_readv(fd, iov, iovcnt) }
     }
 
     #[unsafe(no_mangle)]
@@ -1946,6 +3000,12 @@ mod linux_preload {
     ) -> ssize_t {
         // SAFETY: delegates with exact POSIX `recvfrom(2)` ABI.
         unsafe { amphora_interpose_recvfrom(fd, buf, len, flags, src_addr, addrlen) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn recvmsg(fd: c_int, msg: *mut msghdr, flags: c_int) -> ssize_t {
+        // SAFETY: delegates with exact POSIX `recvmsg(2)` ABI.
+        unsafe { amphora_interpose_recvmsg(fd, msg, flags) }
     }
 
     #[unsafe(no_mangle)]
@@ -1979,6 +3039,12 @@ mod linux_preload {
     }
 
     #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn sendmsg(fd: c_int, msg: *const msghdr, flags: c_int) -> ssize_t {
+        // SAFETY: delegates with exact POSIX `sendmsg(2)` ABI.
+        unsafe { amphora_interpose_sendmsg(fd, msg, flags) }
+    }
+
+    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> ssize_t {
         // SAFETY: delegates with exact POSIX `writev(2)` ABI.
         unsafe { amphora_interpose_writev(fd, iov, iovcnt) }
@@ -1994,37 +3060,23 @@ mod linux_preload {
     pub unsafe extern "C" fn ppoll(
         fds: *mut pollfd,
         nfds: nfds_t,
-        tmo_p: *const libc::timespec,
-        sigmask: *const libc::sigset_t,
+        tmo_p: *const timespec,
+        sigmask: *const sigset_t,
     ) -> c_int {
         let Some(_guard) = ShimGuard::try_enter() else {
             // SAFETY: re-entrant shim call; forward to real `ppoll(2)`.
             return unsafe { real_unix::ppoll(fds, nfds, tmo_p, sigmask) };
         };
-        // Only take the user-space SHM fast path when caller passes no custom signal mask (100% of
-        // Linux `pgbench` `wait_on_socket_set`).
         if !sigmask.is_null() {
             // SAFETY: custom sigmask requires kernel atomic signal mask swap.
             return unsafe { real_unix::ppoll(fds, nfds, tmo_p, sigmask) };
         }
-        let dur = if tmo_p.is_null() {
-            None
-        } else {
-            // SAFETY: caller passed a valid readable `timespec`.
-            let ts = unsafe { *tmo_p };
-            let Ok(secs) = u64::try_from(ts.tv_sec) else {
-                set_errno(libc::EINVAL);
-                return -1;
-            };
-            let Ok(nsecs) = u32::try_from(ts.tv_nsec) else {
-                set_errno(libc::EINVAL);
-                return -1;
-            };
-            if nsecs >= 1_000_000_000 {
+        let dur = match timespec_to_duration(tmo_p) {
+            Ok(d) => d,
+            Err(()) => {
                 set_errno(libc::EINVAL);
                 return -1;
             }
-            Some(Duration::new(secs, nsecs))
         };
         poll_impl(fds, nfds, dur)
     }
@@ -2042,34 +3094,188 @@ mod linux_preload {
     }
 
     #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn pselect(
+        nfds: c_int,
+        readfds: *mut fd_set,
+        writefds: *mut fd_set,
+        exceptfds: *mut fd_set,
+        timeout: *const timespec,
+        sigmask: *const sigset_t,
+    ) -> c_int {
+        // SAFETY: delegates with exact POSIX `pselect(2)` ABI.
+        unsafe { amphora_interpose_pselect(nfds, readfds, writefds, exceptfds, timeout, sigmask) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn epoll_ctl(
+        epfd: c_int,
+        op: c_int,
+        fd: c_int,
+        event: *mut libc::epoll_event,
+    ) -> c_int {
+        let Some(_guard) = ShimGuard::try_enter() else {
+            // SAFETY: re-entrant shim call; forward to real `epoll_ctl(2)`.
+            return unsafe { real_unix::epoll_ctl(epfd, op, fd, event) };
+        };
+        if let Some(conn) = lookup_conn(fd) {
+            let Some(slot) = get_or_alloc_epfd_slot(epfd) else {
+                set_errno(libc::EBADF);
+                return -1;
+            };
+            let state = slot.get_or_insert();
+            if op == crate::epoll_state::EPOLL_CTL_DEL {
+                let mut set = state.lock_shm();
+                let removed = set.remove_fd(fd);
+                let empty = set.is_empty();
+                drop(set);
+                if empty {
+                    state.has_shm.store(false, Ordering::Release);
+                }
+                // SAFETY: removing doorbell fd from real kernel `epfd`.
+                let rc = unsafe { real_unix::epoll_ctl(epfd, op, fd, event) };
+                if rc == 0 || removed {
+                    return 0;
+                }
+                return rc;
+            }
+            if event.is_null() {
+                set_errno(libc::EFAULT);
+                return -1;
+            }
+            // SAFETY: caller passed a live `epoll_event`.
+            let user_ev = unsafe { *event };
+            let mut k_ev = libc::epoll_event {
+                events: crate::epoll_state::EPOLLIN
+                    | crate::epoll_state::EPOLLHUP
+                    | crate::epoll_state::EPOLLERR
+                    | crate::epoll_state::EPOLLRDHUP,
+                u64: doorbell_tag(epoll_nonce(), fd),
+            };
+            // SAFETY: registering/updating the underlying kernel doorbell socket on `epfd`.
+            let rc = unsafe { real_unix::epoll_ctl(epfd, op, fd, &raw mut k_ev) };
+            if rc != 0 {
+                return rc;
+            }
+            let mut set = state.lock_shm();
+            if let Err(err) = set.ctl(op, fd, conn.conn_id, user_ev.events, user_ev.u64) {
+                drop(set);
+                if op == crate::epoll_state::EPOLL_CTL_ADD {
+                    // SAFETY: rollback kernel registration on table error.
+                    let _ = unsafe {
+                        real_unix::epoll_ctl(
+                            epfd,
+                            crate::epoll_state::EPOLL_CTL_DEL,
+                            fd,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                }
+                set_errno(epoll_err_to_errno(err));
+                return -1;
+            }
+            state.has_shm.store(true, Ordering::Release);
+            return 0;
+        }
+        // Non-SHM fd: forward to kernel and keep `non_shm_count` accurate even if added before any
+        // SHM descriptor is registered on `epfd`.
+        // SAFETY: caller upholds `epoll_ctl(2)` invariants.
+        let rc = unsafe { real_unix::epoll_ctl(epfd, op, fd, event) };
+        if rc == 0 {
+            if op == crate::epoll_state::EPOLL_CTL_ADD {
+                if let Some(slot) = get_or_alloc_epfd_slot(epfd) {
+                    slot.get_or_insert()
+                        .non_shm_count
+                        .fetch_add(1, Ordering::AcqRel);
+                }
+            } else if op == crate::epoll_state::EPOLL_CTL_DEL
+                && let Some(state) = lookup_epfd_slot(epfd).and_then(EpollSlot::get_cloned)
+            {
+                let mut set = state.lock_shm();
+                let was_shm = set.remove_fd(fd);
+                let empty = set.is_empty();
+                drop(set);
+                if empty {
+                    state.has_shm.store(false, Ordering::Release);
+                }
+                if !was_shm {
+                    let _ =
+                        state
+                            .non_shm_count
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                Some(n.saturating_sub(1))
+                            });
+                }
+            }
+        }
+        rc
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn epoll_wait(
+        epfd: c_int,
+        events: *mut libc::epoll_event,
+        maxevents: c_int,
+        timeout: c_int,
+    ) -> c_int {
+        let Some(_guard) = ShimGuard::try_enter() else {
+            // SAFETY: re-entrant shim call; forward to real `epoll_wait(2)`.
+            return unsafe { real_unix::epoll_wait(epfd, events, maxevents, timeout) };
+        };
+        epoll_wait_impl(epfd, events, maxevents, timeout, std::ptr::null())
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn epoll_pwait(
+        epfd: c_int,
+        events: *mut libc::epoll_event,
+        maxevents: c_int,
+        timeout: c_int,
+        sigmask: *const sigset_t,
+    ) -> c_int {
+        let Some(_guard) = ShimGuard::try_enter() else {
+            // SAFETY: re-entrant shim call; forward to real `epoll_pwait(2)`.
+            return unsafe { real_unix::epoll_pwait(epfd, events, maxevents, timeout, sigmask) };
+        };
+        epoll_wait_impl(epfd, events, maxevents, timeout, sigmask)
+    }
+
+    fn dispatch_shm_fcntl(fd: c_int, cmd: c_int, arg: usize) -> Option<c_int> {
+        if !lookup_slot(fd).is_some_and(FdSlot::is_occupied) {
+            return None;
+        }
+        if cmd == libc::F_GETFL {
+            // SAFETY: handles `F_GETFL` on registered SHM fd.
+            return Some(unsafe { amphora_interpose_fcntl_getfl(fd) });
+        }
+        if cmd == libc::F_SETFL {
+            let flags = i32::try_from(arg & 0xFFFF_FFFF).unwrap_or(0);
+            // SAFETY: handles `F_SETFL` on registered SHM fd.
+            return Some(unsafe { amphora_interpose_fcntl_setfl(fd, flags) });
+        }
+        if cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC {
+            let min_fd = i32::try_from(arg & 0xFFFF_FFFF).unwrap_or(0);
+            // SAFETY: handles `F_DUPFD*` on registered SHM fd.
+            return Some(unsafe { amphora_interpose_fcntl_dupfd(fd, cmd, min_fd) });
+        }
+        None
+    }
+
+    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
-        if lookup_slot(fd).is_some_and(FdSlot::is_occupied) {
-            if cmd == libc::F_GETFL {
-                // SAFETY: handles `F_GETFL` on registered SHM fd.
-                return unsafe { amphora_interpose_fcntl_getfl(fd) };
-            }
-            if cmd == libc::F_SETFL {
-                let flags = i32::try_from(arg & 0xFFFF_FFFF).unwrap_or(0);
-                // SAFETY: handles `F_SETFL` on registered SHM fd.
-                return unsafe { amphora_interpose_fcntl_setfl(fd, flags) };
-            }
-            if cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC {
-                let min_fd = i32::try_from(arg & 0xFFFF_FFFF).unwrap_or(0);
-                // SAFETY: handles `F_DUPFD*` on registered SHM fd.
-                return unsafe { amphora_interpose_fcntl_dupfd(fd, cmd, min_fd) };
-            }
+        if let Some(rc) = dispatch_shm_fcntl(fd, cmd, arg) {
+            return rc;
         }
         // SAFETY: System V ABI passes 3rd integer/pointer arg identically in register on Linux.
         unsafe { real_unix::fcntl_ptr(fd, cmd, arg as *mut c_void) }
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ioctl(fd: c_int, req: c_ulong, arg: *mut c_void) -> c_int {
-        if req == c_ulong::from(libc::FIONBIO) && lookup_slot(fd).is_some_and(FdSlot::is_occupied) {
+    pub unsafe extern "C" fn ioctl(fd: c_int, req: real_unix::IoctlReq, arg: *mut c_void) -> c_int {
+        if req == libc::FIONBIO && lookup_slot(fd).is_some_and(FdSlot::is_occupied) {
             // SAFETY: caller passed `int *` for `FIONBIO`.
             return unsafe { amphora_interpose_ioctl_fionbio(fd, arg.cast::<c_int>()) };
         }
-        // SAFETY: System V ABI forwards `ioctl(fd, req, arg)` identically on Linux.
+        // SAFETY: System V ABI forwards `ioctl(fd, req, arg)` identically on Linux glibc & musl.
         unsafe { real_unix::ioctl_ptr(fd, req, arg) }
     }
 
@@ -2139,5 +3345,134 @@ mod linux_preload {
     pub unsafe extern "C" fn dup2(oldfd: c_int, newfd: c_int) -> c_int {
         // SAFETY: delegates with exact POSIX `dup2(2)` ABI.
         unsafe { amphora_interpose_dup2(oldfd, newfd) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn dup3(oldfd: c_int, newfd: c_int, flags: c_int) -> c_int {
+        if oldfd == newfd {
+            // SAFETY: Linux `dup3` returns `EINVAL` when `oldfd == newfd`.
+            return unsafe { real_unix::dup3(oldfd, newfd, flags) };
+        }
+        clear_epfd(newfd);
+        if let Some(prev) = remove_conn(newfd)
+            && let Some(_guard) = ShimGuard::try_enter()
+        {
+            ShmFdConn::close_if_last(prev, newfd);
+        }
+        // SAFETY: executing real Linux `dup3(2)`.
+        let rc = unsafe { real_unix::dup3(oldfd, newfd, flags) };
+        if rc >= 0
+            && let Some(conn) = lookup_conn(oldfd)
+            && let Some(prev) = register_conn(newfd, conn)
+        {
+            ShmFdConn::close_if_last(prev, newfd);
+        }
+        rc
+    }
+
+    #[cfg(target_env = "gnu")]
+    mod gnu_fortify {
+        use super::*;
+        use crate::discovery::{validate_fortify_array, validate_fortify_bytes};
+
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn fcntl64(fd: c_int, cmd: c_int, arg: usize) -> c_int {
+            if let Some(rc) = dispatch_shm_fcntl(fd, cmd, arg) {
+                return rc;
+            }
+            // SAFETY: System V ABI forwards `fcntl64(fd, cmd, arg)` identically on glibc.
+            unsafe { real_unix::fcntl64_ptr(fd, cmd, arg as *mut c_void) }
+        }
+
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn __read_chk(
+            fd: c_int,
+            buf: *mut c_void,
+            nbytes: size_t,
+            buflen: size_t,
+        ) -> ssize_t {
+            if lookup_slot(fd).is_some_and(FdSlot::is_occupied) {
+                if validate_fortify_bytes(nbytes, buflen).is_err() {
+                    real_unix::chk_fail();
+                }
+                // SAFETY: validated `nbytes <= buflen`; delegates to SHM `read`.
+                return unsafe { amphora_interpose_read(fd, buf, nbytes) };
+            }
+            // SAFETY: non-SHM fd; delegates to real glibc `__read_chk`.
+            unsafe { real_unix::read_chk(fd, buf, nbytes, buflen) }
+        }
+
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn __recv_chk(
+            fd: c_int,
+            buf: *mut c_void,
+            len: size_t,
+            buflen: size_t,
+            flags: c_int,
+        ) -> ssize_t {
+            if lookup_slot(fd).is_some_and(FdSlot::is_occupied) {
+                if validate_fortify_bytes(len, buflen).is_err() {
+                    real_unix::chk_fail();
+                }
+                // SAFETY: validated `len <= buflen`; delegates to SHM `recv`.
+                return unsafe { amphora_interpose_recv(fd, buf, len, flags) };
+            }
+            // SAFETY: non-SHM fd; delegates to real glibc `__recv_chk`.
+            unsafe { real_unix::recv_chk(fd, buf, len, buflen, flags) }
+        }
+
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn __recvfrom_chk(
+            fd: c_int,
+            buf: *mut c_void,
+            len: size_t,
+            buflen: size_t,
+            flags: c_int,
+            src_addr: *mut sockaddr,
+            addrlen: *mut socklen_t,
+        ) -> ssize_t {
+            if lookup_slot(fd).is_some_and(FdSlot::is_occupied) {
+                if validate_fortify_bytes(len, buflen).is_err() {
+                    real_unix::chk_fail();
+                }
+                // SAFETY: validated `len <= buflen`; delegates to SHM `recvfrom`.
+                return unsafe {
+                    amphora_interpose_recvfrom(fd, buf, len, flags, src_addr, addrlen)
+                };
+            }
+            // SAFETY: non-SHM fd; delegates to real glibc `__recvfrom_chk`.
+            unsafe { real_unix::recvfrom_chk(fd, buf, len, buflen, flags, src_addr, addrlen) }
+        }
+
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn __poll_chk(
+            fds: *mut pollfd,
+            nfds: nfds_t,
+            timeout: c_int,
+            fdslen: size_t,
+        ) -> c_int {
+            let count = usize::try_from(nfds).unwrap_or(usize::MAX);
+            if validate_fortify_array(count, std::mem::size_of::<pollfd>(), fdslen).is_err() {
+                real_unix::chk_fail();
+            }
+            // SAFETY: validated `nfds * size_of::<pollfd>() <= fdslen`; delegates to `poll`.
+            unsafe { amphora_interpose_poll(fds, nfds, timeout) }
+        }
+
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn __ppoll_chk(
+            fds: *mut pollfd,
+            nfds: nfds_t,
+            tmo_p: *const timespec,
+            sigmask: *const sigset_t,
+            fdslen: size_t,
+        ) -> c_int {
+            let count = usize::try_from(nfds).unwrap_or(usize::MAX);
+            if validate_fortify_array(count, std::mem::size_of::<pollfd>(), fdslen).is_err() {
+                real_unix::chk_fail();
+            }
+            // SAFETY: validated `nfds * size_of::<pollfd>() <= fdslen`; delegates to `ppoll`.
+            unsafe { ppoll(fds, nfds, tmo_p, sigmask) }
+        }
     }
 }

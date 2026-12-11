@@ -16,6 +16,7 @@
 /* Rust interposer entry points (defined in src/interpose.rs). */
 extern int amphora_interpose_connect(int fd, const struct sockaddr *addr, socklen_t addrlen);
 extern ssize_t amphora_interpose_read(int fd, void *buf, size_t count);
+extern ssize_t amphora_interpose_readv(int fd, const struct iovec *iov, int iovcnt);
 extern ssize_t amphora_interpose_recv(int fd, void *buf, size_t len, int flags);
 extern ssize_t amphora_interpose_recvfrom(
     int fd,
@@ -25,6 +26,7 @@ extern ssize_t amphora_interpose_recvfrom(
     struct sockaddr *src_addr,
     socklen_t *addrlen
 );
+extern ssize_t amphora_interpose_recvmsg(int fd, struct msghdr *msg, int flags);
 extern ssize_t amphora_interpose_write(int fd, const void *buf, size_t count);
 extern ssize_t amphora_interpose_send(int fd, const void *buf, size_t len, int flags);
 extern ssize_t amphora_interpose_sendto(
@@ -35,6 +37,7 @@ extern ssize_t amphora_interpose_sendto(
     const struct sockaddr *dest_addr,
     socklen_t addrlen
 );
+extern ssize_t amphora_interpose_sendmsg(int fd, const struct msghdr *msg, int flags);
 extern ssize_t amphora_interpose_writev(int fd, const struct iovec *iov, int iovcnt);
 extern int amphora_interpose_poll(struct pollfd *fds, nfds_t nfds, int timeout);
 extern int amphora_interpose_select(
@@ -43,6 +46,14 @@ extern int amphora_interpose_select(
     fd_set *writefds,
     fd_set *exceptfds,
     struct timeval *timeout
+);
+extern int amphora_interpose_pselect(
+    int nfds,
+    fd_set *readfds,
+    fd_set *writefds,
+    fd_set *exceptfds,
+    const struct timespec *timeout,
+    const sigset_t *sigmask
 );
 extern int amphora_interpose_fcntl_getfl(int fd);
 extern int amphora_interpose_fcntl_setfl(int fd, int flags);
@@ -77,6 +88,9 @@ int amphora_real_connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 ssize_t amphora_real_read(int fd, void *buf, size_t count) {
     return read(fd, buf, count);
 }
+ssize_t amphora_real_readv(int fd, const struct iovec *iov, int iovcnt) {
+    return readv(fd, iov, iovcnt);
+}
 ssize_t amphora_real_recv(int fd, void *buf, size_t len, int flags) {
     return recv(fd, buf, len, flags);
 }
@@ -89,6 +103,9 @@ ssize_t amphora_real_recvfrom(
     socklen_t *addrlen
 ) {
     return recvfrom(fd, buf, len, flags, src_addr, addrlen);
+}
+ssize_t amphora_real_recvmsg(int fd, struct msghdr *msg, int flags) {
+    return recvmsg(fd, msg, flags);
 }
 ssize_t amphora_real_write(int fd, const void *buf, size_t count) {
     return write(fd, buf, count);
@@ -106,6 +123,9 @@ ssize_t amphora_real_sendto(
 ) {
     return sendto(fd, buf, len, flags, dest_addr, addrlen);
 }
+ssize_t amphora_real_sendmsg(int fd, const struct msghdr *msg, int flags) {
+    return sendmsg(fd, msg, flags);
+}
 ssize_t amphora_real_writev(int fd, const struct iovec *iov, int iovcnt) {
     return writev(fd, iov, iovcnt);
 }
@@ -120,6 +140,16 @@ int amphora_real_select(
     struct timeval *timeout
 ) {
     return select(nfds, readfds, writefds, exceptfds, timeout);
+}
+int amphora_real_pselect(
+    int nfds,
+    fd_set *readfds,
+    fd_set *writefds,
+    fd_set *exceptfds,
+    const struct timespec *timeout,
+    const sigset_t *sigmask
+) {
+    return pselect(nfds, readfds, writefds, exceptfds, timeout, sigmask);
 }
 int amphora_real_fcntl_0(int fd, int cmd) {
     return fcntl(fd, cmd);
@@ -299,14 +329,18 @@ __attribute__((used)) static const amphora_interpose_entry_t amphora_interpose_t
     __attribute__((section("__DATA,__interpose"))) = {
         { (const void *)amphora_interpose_connect,     (const void *)connect     },
         { (const void *)amphora_interpose_read,        (const void *)read        },
+        { (const void *)amphora_interpose_readv,       (const void *)readv       },
         { (const void *)amphora_interpose_recv,        (const void *)recv        },
         { (const void *)amphora_interpose_recvfrom,    (const void *)recvfrom    },
+        { (const void *)amphora_interpose_recvmsg,     (const void *)recvmsg     },
         { (const void *)amphora_interpose_write,       (const void *)write       },
         { (const void *)amphora_interpose_send,        (const void *)send        },
         { (const void *)amphora_interpose_sendto,      (const void *)sendto      },
+        { (const void *)amphora_interpose_sendmsg,     (const void *)sendmsg     },
         { (const void *)amphora_interpose_writev,      (const void *)writev      },
         { (const void *)amphora_interpose_poll,        (const void *)poll        },
         { (const void *)amphora_interpose_select,      (const void *)select      },
+        { (const void *)amphora_interpose_pselect,     (const void *)pselect     },
         { (const void *)amphora_shim_fcntl,            (const void *)fcntl       },
         { (const void *)amphora_shim_ioctl,            (const void *)ioctl       },
         { (const void *)amphora_interpose_getsockopt,  (const void *)getsockopt  },

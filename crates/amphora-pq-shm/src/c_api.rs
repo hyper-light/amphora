@@ -218,7 +218,11 @@ pub extern "C" fn amphora_shm_interpose_upgrades() -> u64 {
     {
         crate::interpose::upgrade_count()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        crate::interpose_win::upgrade_count()
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         0
     }
