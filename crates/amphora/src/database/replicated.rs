@@ -3806,6 +3806,7 @@ fn open_with_dialect(
     validate(&config)?;
     validate_durability(&config, &durability)?;
     let log_owner = exclusive_file_of(log_path, &lease)?;
+    let log_len = log_made_before_machine(log_path)?;
     let machine = crate::replication::Machine::open_with_dialect(
         path,
         ConfState {
@@ -3822,15 +3823,10 @@ fn open_with_dialect(
     // Streaming snapshots decouple full DB disk size from per-chunk RAM / `wire_room` (`AC-MB.1.2`):
     // `image_cap` stays unbounded by `first.wire` while staging disk headroom (`flushing.image_disk`)
     // and per-chunk RAM (`MIN_CHUNK_RAM_BYTES`) enforce both limits independently.
-    let log_len = match std::fs::metadata(log_path) {
-        Ok(meta) => meta.len(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(e) => return Err(unavailable(e)),
-    };
     if log_len == 0 && machine.durable().index != 0 {
         return Err(fenced("state exists but its replication log is missing"));
     }
-    let file = open_raft_log_file(log_path, machine.durable().index == 0)?;
+    let file = open_raft_log_file(log_path, false)?;
     let file = LogDevice {
         file,
         disk: disk_switch(log_path)?,
@@ -4122,6 +4118,48 @@ fn member_bound(machine: &crate::replication::Machine, config: &ReplicaConfig) -
 /// Opens the Raft log preserving its buffered framing unit (`layout_block`) across upgrades and
 /// rollbacks on volumes whose preferred block differs from 4 KiB (e.g. HFS+ 16 KiB, 64 KiB
 /// Linux/ZFS), then upgrades to direct I/O at that exact layout when the volume accepts it.
+/// The replication log's length, the log made empty and durable, its folder's entry with it, where
+/// there is none (CP-T1.8, E2). A member's machine makes its versioned folder before it writes its
+/// replica marker, and a folder with neither a marker nor a log beside it is a standalone database
+/// the open refuses (`database.rs`, the versioned path probe): a member stopped in that span never
+/// opened again. With its log made first, a member stopped anywhere in its first open opens again.
+fn log_made_before_machine(log_path: &Path) -> Result<u64, Refusal> {
+    match std::fs::metadata(log_path) {
+        Ok(meta) => return Ok(meta.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(unavailable(e)),
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(log_path)
+        .and_then(|log| log.sync_all())
+        .map_err(unavailable)?;
+    sync_folder_of(log_path)?;
+    Ok(0)
+}
+
+/// Flushes the entries of `path`'s folder (fsync(2): a file's own flush makes no promise for the
+/// entry naming it). Windows has no portable way to open a folder for flushing from std, and NTFS
+/// journals its folder changes itself.
+fn sync_folder_of(path: &Path) -> Result<(), Refusal> {
+    #[cfg(unix)]
+    {
+        let folder = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        std::fs::File::open(folder)
+            .and_then(|folder| folder.sync_all())
+            .map_err(unavailable)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 fn open_raft_log_file(log_path: &Path, create: bool) -> Result<DeviceFile, Refusal> {
     let min_block = hyper_block::buf::Alignment::new(4096).map_err(unavailable)?;
     let buffered = DeviceFile::open(log_path, create, CachingRequest::Buffered, min_block)
@@ -17205,6 +17243,99 @@ mod tests {
     #[test]
     fn a_member_power_cut_loses_no_acknowledged_persisted_write() {
         power_seeds(12, 0, 4, &Durability::Persisted, None);
+    }
+
+    /// The table `kept`, made at the leader of `driven`'s members, the first elected. Returns the
+    /// leader.
+    fn kept_made(driven: &mut Driven<Gated>, clients: &[Client]) -> usize {
+        let mut pump = Pump::new(clients);
+        let leader = driven.elect(&mut pump, clients, 0, 1);
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("CREATE TABLE kept(value INTEGER PRIMARY KEY)")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+        driven.drain(&mut pump);
+        pump.finish();
+        leader
+    }
+
+    /// Three voters of three fates, two to span, their logs behind gates, once four writes have
+    /// left each follower a durable promise, every member's clock then moved `ticks` ticks with
+    /// nothing written: whether a write at the leader is answered with every log's flushes held,
+    /// and whether any follower still stated a promise before it.
+    fn write_after(ticks: impl Fn(&hyper_raft::Config) -> usize) -> (bool, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _power, gates, clients) = gated(dir.path());
+        let leader = kept_made(&mut driven, &clients);
+        let mut pump = Pump::new(&clients);
+        let insert = |value: u64| {
+            move |db: &mut Db| -> anyhow::Result<Vec<u8>> {
+                db.exec(&format!("INSERT INTO kept VALUES ({value})"))?;
+                Ok(Vec::new())
+            }
+        };
+        for value in 0..4 {
+            driven
+                .call(&mut pump, &clients[leader], insert(value))
+                .unwrap();
+        }
+        driven.quiet(&mut pump);
+        for _ in 0..ticks(driven.owner(leader).replica.core().raft.config()) {
+            for owner in 0..3 {
+                driven.tick(&mut pump, owner);
+            }
+        }
+        assert!(
+            driven.owner(leader).replica.is_leader(),
+            "the leader led on"
+        );
+        let promised = (0..3)
+            .filter(|at| *at != leader)
+            .any(|at| !driven.owner(at).replica.held_settled());
+        for gate in &gates {
+            gate.hold();
+        }
+        let write = submit(&clients[leader], driven.until(), insert(4));
+        let held = driven.answer_or_stall(&mut pump, &write);
+        for gate in &gates {
+            gate.release();
+        }
+        let answered = held.is_some();
+        held.unwrap_or_else(|| driven.settle(&mut pump, &write))
+            .unwrap();
+        driven.drain(&mut pump);
+        pump.finish();
+        (answered, promised)
+    }
+
+    /// CP-T1.8 (AC-T1.8.3; replication.md, "Decision (`W15B`)"): heartbeats between writes never
+    /// cost a replicated write its answer from memory. A learned tick is shorter than a flush, so
+    /// several heartbeats pass while one write waits for a disk. Do: a write after an election
+    /// timeout less one heartbeat, every log's flushes held. Expect: it is answered while held.
+    #[test]
+    fn a_replicated_write_behind_heartbeats_alone_is_answered_from_memory() {
+        let (answered, promised) =
+            write_after(|config| config.election_tick - config.heartbeat_tick - 1);
+        assert!(promised, "the followers' promises ended between the writes");
+        assert!(answered, "the write waited for a log flush");
+    }
+
+    /// The other side of the test above (hyper-raft R-8): a group quiet for an election timeout
+    /// states no promise, so one whose members all stop then opens unmarked. Do: the same after an
+    /// election timeout and a heartbeat. Expect: no follower states one, and the write is answered
+    /// once the flushes go.
+    #[test]
+    fn a_replicated_group_quiet_for_an_election_timeout_states_no_promise() {
+        let (answered, promised) =
+            write_after(|config| config.election_tick + config.heartbeat_tick);
+        assert!(!promised, "a quiet group's follower still stated a promise");
+        assert!(
+            !answered,
+            "a write was answered from memory under no promise"
+        );
     }
 
     /// A write at the leader of three voters of `durability`, each its raft log behind a gate, once

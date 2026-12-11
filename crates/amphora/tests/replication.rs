@@ -605,6 +605,66 @@ fn s2a_r2_open_replicated_refuses_legacy_store_db_and_recovers_pre_log_replica()
         .unwrap();
 }
 
+/// CP-T1.8 (E2; replication.md, "Decision (`W16A`)"): a member stopped anywhere in its first open
+/// opens again. Its log is made, empty and durable, before its machine's versioned folder, so a
+/// stop leaves a log alone, or a log beside a versioned folder whose replica marker was never
+/// written; a folder with neither a log nor a marker is a standalone database the open refuses.
+/// Do: open a member on each of those two states, write, and open it again. Expect: each opens,
+/// leads, and keeps its write across the restart; the first open on a fresh path leaves its log.
+#[test]
+fn a_member_stopped_in_its_first_open_opens_again() {
+    use amphora::database::{AnswerMax, Database};
+    use amphora_api::replication::ReplicaConfig;
+    use std::time::{Duration, Instant};
+
+    let until = || Instant::now() + Duration::from_secs(30);
+    let cfg = || ReplicaConfig {
+        node_id: 1,
+        voters: vec![1],
+        learners: Vec::new(),
+        bootstrap: None,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let write_and_reopen = |db_path: &std::path::Path, log_path: &std::path::Path| {
+        {
+            let db = Database::open_replicated(db_path, log_path, cfg(), until())
+                .expect("a member stopped in its first open must open again");
+            db.replica().unwrap().wait_leader(0, until()).unwrap();
+            db.call(until(), AnswerMax::fixed(), |c| {
+                c.execute_batch("CREATE TABLE kept(v INT); INSERT INTO kept VALUES (11)")?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let db = Database::open_replicated(db_path, log_path, cfg(), until())
+            .expect("the member must open again after its write");
+        db.replica().unwrap().wait_leader(0, until()).unwrap();
+        db.query(until(), AnswerMax::fixed(), |c| {
+            let v: i64 = c.query_row("SELECT v FROM kept", [], |r| r.get(0usize))?;
+            assert_eq!(v, 11);
+            Ok(())
+        })
+        .unwrap();
+    };
+
+    let log_alone_db = dir.path().join("log_alone.db");
+    let log_alone_log = dir.path().join("log_alone.raft.log");
+    std::fs::write(&log_alone_log, b"").unwrap();
+    write_and_reopen(&log_alone_db, &log_alone_log);
+
+    let unmarked_db = dir.path().join("unmarked.db");
+    let unmarked_log = dir.path().join("unmarked.raft.log");
+    std::fs::write(&unmarked_log, b"").unwrap();
+    drop(amphora::db::Db::open_versioned(&unmarked_db).unwrap());
+    assert!(dir.path().join("unmarked.db-versioned").exists());
+    write_and_reopen(&unmarked_db, &unmarked_log);
+
+    let fresh_db = dir.path().join("fresh.db");
+    let fresh_log = dir.path().join("fresh.raft.log");
+    drop(Database::open_replicated(&fresh_db, &fresh_log, cfg(), until()).unwrap());
+    assert!(fresh_log.exists() && dir.path().join("fresh.db-versioned").exists());
+}
+
 /// R2 Blocker #4 (`RAFT-V7-S2A`): `bootstrap::is_replica` and `bootstrap::inspect_source`
 /// recognize durable `gen-N/__amphora_replica` after a post-`install_snapshot`, pre-flush crash.
 #[test]

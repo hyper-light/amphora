@@ -574,8 +574,10 @@ pub(crate) struct HeldCommit {
     pub(crate) ahead: u64,
     /// Entries were taken from the leader since its last heartbeat.
     pub(crate) taken: bool,
-    /// A heartbeat found nothing taken since the one before: the promise drops to what is owed
-    /// until entries come again, and the write that drops it is the one write a quiet spell costs.
+    /// Ticks since entries were last taken from the leader ([`Raft::tick_held`]).
+    pub(crate) untaken: usize,
+    /// A quiet spell: the promise drops to what is owed until entries come again, and the write
+    /// that drops it is the one write the spell costs.
     pub(crate) idle: bool,
     /// The greatest entry this member answered for in memory, in this incarnation.
     pub(crate) answered: Lost,
@@ -2658,6 +2660,7 @@ impl<S: Storage> Raft<S> {
     fn tick_election(&mut self) -> Result<bool> {
         self.election_elapsed = self.election_elapsed.saturating_add(1);
         self.silence = self.silence.saturating_add(1);
+        self.tick_held()?;
         if self.election_elapsed
             < self
                 .randomized_election_timeout
@@ -4647,6 +4650,7 @@ impl<S: Storage> Raft<S> {
                 // them, its durable answer after.
                 self.held_commit.through = self.held_commit.through.max(last);
                 self.held_commit.taken = true;
+                self.held_commit.untaken = 0;
                 self.held_commit.idle = false;
                 self.refresh_held_promise()?;
                 self.answer_held(message.from, last)?;
@@ -5632,12 +5636,32 @@ impl<S: Storage> Raft<S> {
         self.settle_lost()?;
         self.refresh_held_promise()
     }
-    /// A heartbeat of its leader: where nothing was taken since the one before, the promise drops
-    /// to what is owed (R-8). A quiet spell costs that one write, and leaves a promise past the
-    /// log at most a heartbeat's span, so a group whose members all stop while quiet opens
-    /// unmarked; traffic with shorter gaps keeps its promise, stated with the entries it brings.
+    /// A tick of a member that elects on ticks: an election timeout of them with nothing taken is
+    /// a quiet spell, and the promise drops to what is owed (R-8). It costs that one write, and
+    /// leaves a promise past the log an election timeout at most, so a group whose members all
+    /// stop while quiet opens unmarked; traffic with shorter gaps keeps its promise, stated with
+    /// the entries it brings. An election timeout is longer than a flush and a round trip, as a
+    /// vote needs both (`docs/timing.md` §2.3), so a write that waits for a disk never ends the
+    /// spell that would have answered the next from memory. Heartbeats tell a spell no better:
+    /// they leave several times a flush, and once more for each read asked.
+    fn tick_held(&mut self) -> Result<()> {
+        self.held_commit.untaken = self.held_commit.untaken.saturating_add(1);
+        if self.held_commit.untaken >= self.config.election_tick {
+            self.quiet_spell()?;
+        }
+        Ok(())
+    }
+    /// A heartbeat of its leader at a member that takes no ticks: where nothing was taken since
+    /// the one before, a quiet spell began ([`Raft::tick_held`]).
     fn beat_held(&mut self) -> Result<()> {
-        if !std::mem::replace(&mut self.held_commit.taken, false) && !self.held_commit.idle {
+        let taken = std::mem::replace(&mut self.held_commit.taken, false);
+        if self.watch.is_some() && !taken {
+            self.quiet_spell()?;
+        }
+        Ok(())
+    }
+    fn quiet_spell(&mut self) -> Result<()> {
+        if !self.held_commit.idle {
             self.held_commit.idle = true;
             self.refresh_held_promise()?;
         }

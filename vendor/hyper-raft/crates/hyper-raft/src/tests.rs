@@ -5182,8 +5182,9 @@ fn a_suspected_members_held_answers_count_only_once_it_is_trusted() {
 /// past its log as its log ran while the promise before served, doubled where the log reached
 /// that promise (it held answers back), and is stated with the entries it takes, never in a write
 /// of its own; under a durable one, an append is answered at once, before its write, whatever the
-/// writes out (`RawNode::messages_now`). A heartbeat that finds nothing taken since the one before
-/// drops the promise, and while that lower promise is out no answer passes it.
+/// writes out (`RawNode::messages_now`). Heartbeats keep the promise, however many pass between
+/// entries; an election timeout of ticks with nothing taken drops it, and while that lower promise
+/// is out no answer passes it.
 #[test]
 fn a_follower_answers_for_memory_only_under_a_durable_promise() {
     let held = |messages: &[Message]| -> Vec<u64> {
@@ -5221,10 +5222,12 @@ fn a_follower_answers_for_memory_only_under_a_durable_promise() {
     node.step(append_of_two(7)).unwrap();
     assert_eq!(held(&node.messages_now()), vec![7]);
     let fourth = issue(&mut node);
-    // A heartbeat after entries keeps the promise; the next, after none, drops it.
-    node.step(beat.clone()).unwrap();
-    assert_ne!(promise_of(Some(node.raft.hard_state())), Some((0, 0)));
-    node.step(beat).unwrap();
+    for _ in 1..node.raft.config().election_tick {
+        node.tick().unwrap();
+        node.step(beat.clone()).unwrap();
+        assert_ne!(promise_of(Some(node.raft.hard_state())), Some((0, 0)));
+    }
+    node.tick().unwrap();
     assert_eq!(promise_of(Some(node.raft.hard_state())), Some((0, 0)));
     let fifth = issue(&mut node);
     assert_eq!(promise_of(fifth.2), Some((0, 0)));

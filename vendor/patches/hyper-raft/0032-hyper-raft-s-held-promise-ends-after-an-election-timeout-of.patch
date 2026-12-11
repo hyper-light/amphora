@@ -1,0 +1,107 @@
+Subject: hyper-raft's held promise ends after an election timeout of ticks
+Why: A follower dropped its R-8 promise at the second heartbeat with nothing taken since the one before; learned ticks of 0.6-1.3 ms send heartbeats every 1-3 ms, so every write that waited for a 4-12 ms flush lost the promise and the next write waited for a flush too (Amphora replicated:1 at 4.4-4.6 ms a write against 0.51 ms with flushes free). On ticks a quiet spell is now election_tick ticks with nothing taken; a member without ticks keeps the heartbeat rule.
+
+diff --git a/crates/hyper-raft/src/raft.rs b/crates/hyper-raft/src/raft.rs
+index bb7486768846c6c5965786c1eda8e7fb83601318..7a30f6f6579e12d702f1705563bef8c81b8df752 100644
+--- a/crates/hyper-raft/src/raft.rs
++++ b/crates/hyper-raft/src/raft.rs
+@@ -574,8 +574,10 @@ pub(crate) struct HeldCommit {
+     pub(crate) ahead: u64,
+     /// Entries were taken from the leader since its last heartbeat.
+     pub(crate) taken: bool,
+-    /// A heartbeat found nothing taken since the one before: the promise drops to what is owed
+-    /// until entries come again, and the write that drops it is the one write a quiet spell costs.
++    /// Ticks since entries were last taken from the leader ([`Raft::tick_held`]).
++    pub(crate) untaken: usize,
++    /// A quiet spell: the promise drops to what is owed until entries come again, and the write
++    /// that drops it is the one write the spell costs.
+     pub(crate) idle: bool,
+     /// The greatest entry this member answered for in memory, in this incarnation.
+     pub(crate) answered: Lost,
+@@ -2658,6 +2660,7 @@ impl<S: Storage> Raft<S> {
+     fn tick_election(&mut self) -> Result<bool> {
+         self.election_elapsed = self.election_elapsed.saturating_add(1);
+         self.silence = self.silence.saturating_add(1);
++        self.tick_held()?;
+         if self.election_elapsed
+             < self
+                 .randomized_election_timeout
+@@ -4647,6 +4650,7 @@ impl<S: Storage> Raft<S> {
+                 // them, its durable answer after.
+                 self.held_commit.through = self.held_commit.through.max(last);
+                 self.held_commit.taken = true;
++                self.held_commit.untaken = 0;
+                 self.held_commit.idle = false;
+                 self.refresh_held_promise()?;
+                 self.answer_held(message.from, last)?;
+@@ -5632,12 +5636,32 @@ impl<S: Storage> Raft<S> {
+         self.settle_lost()?;
+         self.refresh_held_promise()
+     }
+-    /// A heartbeat of its leader: where nothing was taken since the one before, the promise drops
+-    /// to what is owed (R-8). A quiet spell costs that one write, and leaves a promise past the
+-    /// log at most a heartbeat's span, so a group whose members all stop while quiet opens
+-    /// unmarked; traffic with shorter gaps keeps its promise, stated with the entries it brings.
++    /// A tick of a member that elects on ticks: an election timeout of them with nothing taken is
++    /// a quiet spell, and the promise drops to what is owed (R-8). It costs that one write, and
++    /// leaves a promise past the log an election timeout at most, so a group whose members all
++    /// stop while quiet opens unmarked; traffic with shorter gaps keeps its promise, stated with
++    /// the entries it brings. An election timeout is longer than a flush and a round trip, as a
++    /// vote needs both (`docs/timing.md` §2.3), so a write that waits for a disk never ends the
++    /// spell that would have answered the next from memory. Heartbeats tell a spell no better:
++    /// they leave several times a flush, and once more for each read asked.
++    fn tick_held(&mut self) -> Result<()> {
++        self.held_commit.untaken = self.held_commit.untaken.saturating_add(1);
++        if self.held_commit.untaken >= self.config.election_tick {
++            self.quiet_spell()?;
++        }
++        Ok(())
++    }
++    /// A heartbeat of its leader at a member that takes no ticks: where nothing was taken since
++    /// the one before, a quiet spell began ([`Raft::tick_held`]).
+     fn beat_held(&mut self) -> Result<()> {
+-        if !std::mem::replace(&mut self.held_commit.taken, false) && !self.held_commit.idle {
++        let taken = std::mem::replace(&mut self.held_commit.taken, false);
++        if self.watch.is_some() && !taken {
++            self.quiet_spell()?;
++        }
++        Ok(())
++    }
++    fn quiet_spell(&mut self) -> Result<()> {
++        if !self.held_commit.idle {
+             self.held_commit.idle = true;
+             self.refresh_held_promise()?;
+         }
+diff --git a/crates/hyper-raft/src/tests.rs b/crates/hyper-raft/src/tests.rs
+index 4711e57471d482782262400c4b840a7a7b0fb36b..87b829968f1354cb407d8f829ff7848ef6bd8dc6 100644
+--- a/crates/hyper-raft/src/tests.rs
++++ b/crates/hyper-raft/src/tests.rs
+@@ -5182,8 +5182,9 @@ fn a_suspected_members_held_answers_count_only_once_it_is_trusted() {
+ /// past its log as its log ran while the promise before served, doubled where the log reached
+ /// that promise (it held answers back), and is stated with the entries it takes, never in a write
+ /// of its own; under a durable one, an append is answered at once, before its write, whatever the
+-/// writes out (`RawNode::messages_now`). A heartbeat that finds nothing taken since the one before
+-/// drops the promise, and while that lower promise is out no answer passes it.
++/// writes out (`RawNode::messages_now`). Heartbeats keep the promise, however many pass between
++/// entries; an election timeout of ticks with nothing taken drops it, and while that lower promise
++/// is out no answer passes it.
+ #[test]
+ fn a_follower_answers_for_memory_only_under_a_durable_promise() {
+     let held = |messages: &[Message]| -> Vec<u64> {
+@@ -5221,10 +5222,12 @@ fn a_follower_answers_for_memory_only_under_a_durable_promise() {
+     node.step(append_of_two(7)).unwrap();
+     assert_eq!(held(&node.messages_now()), vec![7]);
+     let fourth = issue(&mut node);
+-    // A heartbeat after entries keeps the promise; the next, after none, drops it.
+-    node.step(beat.clone()).unwrap();
+-    assert_ne!(promise_of(Some(node.raft.hard_state())), Some((0, 0)));
+-    node.step(beat).unwrap();
++    for _ in 1..node.raft.config().election_tick {
++        node.tick().unwrap();
++        node.step(beat.clone()).unwrap();
++        assert_ne!(promise_of(Some(node.raft.hard_state())), Some((0, 0)));
++    }
++    node.tick().unwrap();
+     assert_eq!(promise_of(Some(node.raft.hard_state())), Some((0, 0)));
+     let fifth = issue(&mut node);
+     assert_eq!(promise_of(fifth.2), Some((0, 0)));

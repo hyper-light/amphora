@@ -4390,3 +4390,68 @@ interleaving or those of at most two preemptions, up to 1.4 million each, with n
 - a link woken with no room made, or left asleep with some (`a_record_the_queue_has_no_room_for_is_woken_by_the_room_alone`);
 - a write that waits on a worker another write holds
   (`writers_past_a_members_workers_hold_back_none_of_the_records_that_commit_them`).
+
+## Decision (`W15B`): a quiet spell is an election timeout of ticks (2026-12-11, CP-T1.8; built)
+
+### What was wrong
+
+A follower of the replicated class answers for entries it holds in memory only under a promise durable in its log
+(hyper-raft R-8). It dropped the promise at the second heartbeat that found nothing taken since the one before. A
+learned tick is 0.6 to 1.3 ms here, so heartbeats leave every 1 to 3 ms, and a write that waited for a 4 to 12 ms flush
+always saw two of them: the follower dropped the promise and stated it again with the next entries, so every write
+waited for a flush, and `replicated:1` ran at 4.4 to 4.6 ms a write where flushes held free gave 0.51 ms (M5 Max).
+
+### The decision
+
+A member that elects on ticks drops its promise once `election_tick` ticks pass with no entry taken (`Raft::tick_held`,
+vendor change `0032`); heartbeats no longer count. An election timeout is longer than a flush and a round trip, as a
+vote needs both (upstream hyper-raft's `docs/timing.md` §2.3, "The ballot"), so a write that waits for a disk never ends
+the spell that would answer the next from memory. A member that takes no ticks keeps the heartbeat rule. What it costs:
+after the last write a group states its promise for an election timeout, about 20 ms here, where it stated it for two
+heartbeats; a group whose members all lose power inside that window opens marked through the promise, as one did inside
+the two heartbeats before.
+
+### Falsified by
+
+- a replicated write that waits for a flush after heartbeats alone
+  (`a_replicated_write_behind_heartbeats_alone_is_answered_from_memory`);
+- a promise stated past an election timeout of quiet (`a_replicated_group_quiet_for_an_election_timeout_states_no_promise`);
+- hyper-raft's `a_follower_answers_for_memory_only_under_a_durable_promise`: heartbeats keep the promise, an election
+  timeout of ticks drops it.
+
+## Decision (`W16A`): a member's log is made before its machine (2026-12-11, CP-T1.8; built)
+
+### What was wrong
+
+A member's first open made its machine's versioned folder (`Machine::open_with_dialect`) before its raft log. The
+machine writes its replica marker after it makes the folder, so a member stopped between the two left a folder with
+neither a marker nor a log beside it, which the open refuses as a standalone versioned database (`database.rs`, the
+versioned path probe): a replica killed in its first milliseconds never opened again.
+
+### The decision
+
+The open makes the log first, where there is none: created empty, flushed, and its folder's entry flushed with it
+(`log_made_before_machine`; fsync(2) promises nothing for the entry naming a file from the file's own flush, and NTFS
+journals folder changes itself). A member stopped anywhere in its first open leaves a log alone, or a log beside a
+folder with no marker; the probe lets both through, as the log is there, and the machine adopts the folder. A member
+whose machine holds state and whose log is empty is still refused, fenced: its log was lost.
+
+What it costs: an open refused inside the machine (a bootstrap declaration it refuses, an unproven floor) now leaves an
+empty log behind. The next open of the same member refuses the same way or opens on it; nothing reads an empty log as
+state.
+
+### Evidence
+
+A fresh member of a three-voter `persisted` group (`amphora-bench --repl-member`, release builds, M5 Max, 2026-12-11,
+load 6 to 8) was killed with SIGKILL 12 to 44 ms into its first open, at the same seeded delays for both builds, and
+started again on its folder (`--reopen`). On d81d0851, 16 of 20 kills left a versioned folder with no log, and 13 of
+the 20 restarts were refused ("uses standalone versioned storage ... without an existing Raft log or bootstrap
+declaration"). With the log made first, no kill left a folder without its log, and all 20 restarts opened and made
+their log (one-sided Fisher exact p = 6.4e-6). The script is `~/.astack/amphora/repros/w16a-e2-first-open-kill`.
+
+### Falsified by
+
+- a member stopped after its log is made, or while its machine's folder is made, that doesn't open again
+  (`a_member_stopped_in_its_first_open_opens_again`);
+- a refused open of a legacy or ambiguous database that leaves a log (`replication.rs` and `sqlite_wire_versioned.rs`,
+  the refusals "without mutation").
