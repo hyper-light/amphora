@@ -3487,6 +3487,12 @@ impl ReplicaHandle {
             })?
     }
 
+    /// Whether a read on this member is answered now from its own state with no round trip
+    /// ([`Self::leased_point`]).
+    pub(crate) fn leased_read_ready(&self) -> bool {
+        self.leased_point().is_some()
+    }
+
     /// The read point this member's lease answers at once, on the caller's thread with no round
     /// trip and no hop to the owner: the published applied point, when the lease the owner
     /// published holds now and that point has applied the commit it covers. None otherwise, and

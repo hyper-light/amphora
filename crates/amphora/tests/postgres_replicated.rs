@@ -904,6 +904,96 @@ fn replicated_pg_wait_free_read_index_linearizability() {
     cluster.shutdown_all();
 }
 
+/// CP-T1.8 (C4, W16A-3): a prepared autocommit SELECT on a 3-node leader reads, through the
+/// leased paired path, the value of every write acknowledged before it, as each follower's
+/// round-tripped read does (zero stale reads); a prepared UPDATE and an explicit block's statements
+/// go through Raft, so followers read each write once it is acknowledged and a block's write only
+/// once COMMIT is; after the leader is killed, the new leader and the follower left read the last
+/// acknowledged value.
+#[test]
+fn replicated_pg_c4_a_leased_leaders_prepared_select_reads_every_acknowledged_write() {
+    let mut cluster = PgCluster::start();
+    let (leader, term) = cluster.wait_pg_leader(Duration::from_secs(15));
+    let followers = cluster.followers_of(leader);
+    let mut clients: Vec<PgClient> = (0..3)
+        .map(|i| PgClient::log_in_alice(cluster.pg_addr(i)))
+        .collect();
+    clients[leader]
+        .simple("CREATE TABLE c4_kv (k integer NOT NULL, v integer NOT NULL); ALTER TABLE c4_kv ADD PRIMARY KEY (k)")
+        .assert_ok("CREATE TABLE");
+    clients[leader]
+        .simple("INSERT INTO c4_kv VALUES (1, 0)")
+        .assert_ok("INSERT");
+    for client in &mut clients {
+        client
+            .parse_sync("c4_sel", "SELECT v FROM c4_kv WHERE k = $1")
+            .assert_ok("Parse SELECT");
+        client
+            .parse_sync("c4_upd", "UPDATE c4_kv SET v = $1 WHERE k = 1")
+            .assert_ok("Parse UPDATE");
+    }
+    let read_on = |client: &mut PgClient| {
+        let read = client.bind_describe_execute_sync("", "c4_sel", &[Some("1")]);
+        read.assert_ok("prepared SELECT");
+        read.rows
+    };
+    let value = |v: i32| vec![vec![Some(v.to_string())]];
+
+    for step in 1..=32i32 {
+        clients[leader]
+            .bind_describe_execute_sync("", "c4_upd", &[Some(&step.to_string())])
+            .assert_ok("prepared UPDATE");
+        for (node, reader) in clients.iter_mut().enumerate() {
+            assert_eq!(
+                read_on(reader),
+                value(step),
+                "stale read on node {} after write {step}",
+                node + 1
+            );
+        }
+    }
+
+    clients[leader].simple("BEGIN").assert_ok("BEGIN");
+    clients[leader]
+        .bind_describe_execute_sync("", "c4_upd", &[Some("100")])
+        .assert_ok("prepared UPDATE in a block");
+    assert_eq!(
+        read_on(&mut clients[leader]),
+        value(100),
+        "a block reads its write"
+    );
+    for &follower in &followers {
+        assert_eq!(
+            read_on(&mut clients[follower]),
+            value(32),
+            "node {} read a block's write before COMMIT",
+            follower + 1
+        );
+    }
+    clients[leader].simple("COMMIT").assert_ok("COMMIT");
+    for (node, reader) in clients.iter_mut().enumerate() {
+        assert_eq!(
+            read_on(reader),
+            value(100),
+            "stale read on node {} after COMMIT",
+            node + 1
+        );
+    }
+
+    cluster.kill_node(leader);
+    let (next, _) = cluster.wait_new_pg_leader(leader, term, Duration::from_secs(15));
+    for &node in &followers {
+        assert_eq!(
+            read_on(&mut clients[node]),
+            value(100),
+            "node {} (the new leader is node {}) lost a write",
+            node + 1,
+            next + 1
+        );
+    }
+    cluster.shutdown_all();
+}
+
 // =============================================================================
 // 3. PgCatalog, Prepared/WireTemplate & Portal Invalidation Across DDL,
 //    Streaming Snapshot `install()`, and Leader Failover

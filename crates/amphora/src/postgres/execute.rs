@@ -3628,6 +3628,21 @@ impl Executor {
         self.replica.is_some()
     }
 
+    /// Whether this replica answers a paired statement from its own state with no round trip
+    /// (C4, replication.md "Decision (W16A-3)"): an autocommit SELECT, with no block begun and no
+    /// replicated change pending, while the lease its owner published holds and it has applied
+    /// the commit that lease covers, the check `ReplicaHandle::read_index` answers by at once.
+    /// DML, transaction control and a statement in a block take the replicated path.
+    fn reads_under_lease(&self, kind: &PairedKind) -> bool {
+        matches!(kind, PairedKind::Select(_))
+            && self.block == Block::None
+            && self.replicated_spec.is_none()
+            && self
+                .replica
+                .as_ref()
+                .is_some_and(|rep| rep.handle.leased_read_ready())
+    }
+
     #[inline]
     pub(super) fn has_fused(&self) -> bool {
         self.fused.is_some()
@@ -8717,17 +8732,14 @@ impl Statements for Executor {
 
     /// A `SELECT`, DML (`UPDATE`/`INSERT`/`DELETE`), or plain transaction-control (`BEGIN`/
     /// `COMMIT`/`ROLLBACK`) bound to the unnamed portal with no fused `INSERT` batch held before
-    /// it, in a transaction that hasn't failed; anything else is run a message at a time.
+    /// it, in a transaction that hasn't failed; anything else is run a message at a time. On a
+    /// replica only a SELECT its lease answers now ([`Self::reads_under_lease`]).
     fn bind_execute(
         &mut self,
         unit: Paired<'_>,
         out: &mut Vec<u8>,
     ) -> Result<Option<Flow>, PgError> {
-        if self.conn.is_none()
-            || self.replica.is_some()
-            || self.fused.is_some()
-            || self.block == Block::Failed
-        {
+        if self.conn.is_none() || self.fused.is_some() || self.block == Block::Failed {
             return Ok(None);
         }
         let Some(prepared_id) = self.prepared.lookup_cached(unit.statement) else {
@@ -8747,6 +8759,9 @@ impl Statements for Executor {
         let Some(kind) = kind else {
             return Ok(None);
         };
+        if self.replica.is_some() && !self.reads_under_lease(&kind) {
+            return Ok(None);
+        }
         match kind {
             PairedKind::Select(id) => {
                 if self.block == Block::None {
