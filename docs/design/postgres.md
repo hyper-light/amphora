@@ -106,7 +106,7 @@ answer soonest, and a session that waits for its client moves there (docs/design
 |---|---|---|
 | `--pg <addr>`, `--listen <addr>` | TCP, plain or TLS | all |
 | `--pg-unix-dir <dir>` | `<dir>/.s.PGSQL.<port>` | macOS, Linux |
-| `--pg-shm <path>` | a shared-memory ring pair handed out at `<path>` (`hyper_rt::shm::ShmChannel::connect`) | all |
+| `--pg-shm <path>` | a shared-memory ring pair handed out at `<path>` (`hyper_rt::shm::ShmChannel::connect`; `crates/amphora-pq-shm` for `libpq` clients) | all |
 
 `off` or `none` leaves a local transport unserved, as leaving its flag out does.
 
@@ -158,7 +158,12 @@ answer soonest, and a session that waits for its client moves there (docs/design
   waits then (REL_19_0 `src/backend/libpq/pqcomm.c`, `AcceptConnection`), for no event tells that whoever holds
   the descriptors let one go (`t_pg_shm_accepts_again_once_the_process_has_descriptors`). A side makes a system call only to sleep, or to wake
   a peer that sleeps. The bytes are the v3 protocol's, so a driver needs a transport for the ring, not a
-  new protocol; libpq has none, so `psql` and `pgbench` connect over TCP or the Unix socket.
+  new protocol. Bare `libpq` connects over TCP or Unix sockets; Amphora ships a standalone drop-in
+  cross-OS shared-memory interposer and launcher (`crates/amphora-pq-shm`, `amphora-pq-shm-run`; see
+  [postgres-shm-client.md](postgres-shm-client.md)) that transparently upgrades unmodified local `libpq`
+  clients (`psql`, `pgbench`, and drivers) over Unix sockets or loopback TCP onto the shared-memory rings
+  across macOS arm64, Linux glibc/musl amd64/arm64, and Windows amd64/arm64 (falling back to regular OS
+  sockets when no matching `.shm` listener exists).
 - **How a ring waits.** A side that finds its ring empty looks again for as long as sleeping would cost it,
   in CPU it measured on itself, then sleeps in the kernel at no CPU.
   It says in shared memory that it sleeps, and only then does the other side ring it, once a sleep, with a
