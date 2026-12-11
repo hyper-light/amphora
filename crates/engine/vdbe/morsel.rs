@@ -787,6 +787,7 @@ struct PoolWave {
     entered_and_closed: AtomicUsize,
     finished: AtomicUsize,
     panicked: AtomicBool,
+    caller_parked: AtomicBool,
     caller: std::thread::Thread,
 }
 
@@ -804,6 +805,7 @@ impl PoolWave {
             entered_and_closed: AtomicUsize::new(0),
             finished: AtomicUsize::new(0),
             panicked: AtomicBool::new(false),
+            caller_parked: AtomicBool::new(false),
             caller,
         }
     }
@@ -827,15 +829,28 @@ impl PoolWave {
         }
     }
 
-    fn close_and_wait(&self) -> Result<usize, MorselError> {
+    fn close_and_wait(&self, spin_budget_iters: usize) -> Result<usize, MorselError> {
         // SeqCst pairs with `WaveExitGuard::drop`'s SeqCst `finished.fetch_add` (Dekker barrier)
         // so neither side can miss the other's write and lose the final wakeup.
         let prev = self
             .entered_and_closed
             .fetch_or(WAVE_CLOSED_BIT, Ordering::SeqCst);
         let entered = prev & !WAVE_CLOSED_BIT;
-        while self.finished.load(Ordering::SeqCst) < entered {
+        let mut spun = 0usize;
+        while self.finished.load(Ordering::Acquire) < entered {
+            if spun < spin_budget_iters {
+                std::hint::spin_loop();
+                spun = spun.saturating_add(1);
+                continue;
+            }
+            self.caller_parked.store(true, Ordering::SeqCst);
+            if self.finished.load(Ordering::SeqCst) >= entered {
+                self.caller_parked.store(false, Ordering::Relaxed);
+                break;
+            }
             std::thread::park();
+            self.caller_parked.store(false, Ordering::Relaxed);
+            spun = 0;
         }
         if self.panicked.load(Ordering::Acquire) {
             Err(MorselError::WorkerLost { worker: 1 })
@@ -861,7 +876,10 @@ impl Drop for WaveExitGuard<'_> {
             .fetch_add(1, Ordering::SeqCst)
             .saturating_add(1);
         let state = self.wave.entered_and_closed.load(Ordering::SeqCst);
-        if (state & WAVE_CLOSED_BIT) != 0 && done >= (state & !WAVE_CLOSED_BIT) {
+        if (state & WAVE_CLOSED_BIT) != 0
+            && done >= (state & !WAVE_CLOSED_BIT)
+            && self.wave.caller_parked.load(Ordering::SeqCst)
+        {
             self.wave.caller.unpark();
         }
     }
@@ -870,6 +888,7 @@ impl Drop for WaveExitGuard<'_> {
 #[repr(align(128))]
 struct HelperSlot {
     target_epoch: AtomicU64,
+    parked: AtomicBool,
     thread: std::sync::OnceLock<std::thread::Thread>,
 }
 
@@ -879,6 +898,9 @@ struct PoolShared {
     ready_count: AtomicUsize,
     ping_acks: AtomicUsize,
     init_waiter: std::sync::OnceLock<std::thread::Thread>,
+    /// 2-competitive ski-rental spin budget in `spin_loop()` iterations derived at startup from
+    /// the live-measured park/unpark round-trip latency (`wakeup_nanos`), zero picked constants.
+    spin_budget_iters: AtomicUsize,
 }
 
 struct DispatchGuard<'a> {
@@ -914,6 +936,7 @@ impl MorselWorkerPool {
         for _ in 0..helpers {
             slots.push(HelperSlot {
                 target_epoch: AtomicU64::new(0),
+                parked: AtomicBool::new(false),
                 thread: std::sync::OnceLock::new(),
             });
         }
@@ -923,6 +946,7 @@ impl MorselWorkerPool {
             ready_count: AtomicUsize::new(0),
             ping_acks: AtomicUsize::new(0),
             init_waiter: std::sync::OnceLock::new(),
+            spin_budget_iters: AtomicUsize::new(0),
         });
         let _ = shared.init_waiter.set(std::thread::current());
         let mut spawned = 0usize;
@@ -941,8 +965,22 @@ impl MorselWorkerPool {
                     }
                     let mut seen_epoch = 0u64;
                     loop {
+                        let spin_budget = pool_shared.spin_budget_iters.load(Ordering::Acquire);
+                        let mut spun = 0usize;
                         while slot.target_epoch.load(Ordering::Acquire) == seen_epoch {
+                            if spun < spin_budget {
+                                std::hint::spin_loop();
+                                spun = spun.saturating_add(1);
+                                continue;
+                            }
+                            slot.parked.store(true, Ordering::SeqCst);
+                            if slot.target_epoch.load(Ordering::SeqCst) != seen_epoch {
+                                slot.parked.store(false, Ordering::Relaxed);
+                                break;
+                            }
                             std::thread::park();
+                            slot.parked.store(false, Ordering::Relaxed);
+                            spun = 0;
                         }
                         let next = slot.target_epoch.load(Ordering::Acquire);
                         seen_epoch = next;
@@ -978,15 +1016,21 @@ impl MorselWorkerPool {
             }
             spawned = spawned.saturating_add(1);
         }
-        // Wait for every spawned helper to register its Thread handle, then measure one live
-        // unpark round-trip per helper so `choose_degree` prices wakeups from real hardware cost.
-        let wakeup_nanos = if spawned > 0 {
+        // Wait for every spawned helper to enter its parked state before measuring one live
+        // cold park/unpark round-trip so `choose_degree` prices real kernel wakeups and the
+        // 2-competitive ski-rental spin budget matches 1x real park/unpark latency.
+        let (wakeup_nanos, total_ping_nanos) = if spawned > 0 {
             while shared.ready_count.load(Ordering::SeqCst) < spawned {
                 std::thread::park();
             }
+            for slot in shared.slots.iter().take(spawned) {
+                while !slot.parked.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+            }
             let before = Instant::now();
             for slot in shared.slots.iter().take(spawned) {
-                slot.target_epoch.store(1, Ordering::Release);
+                slot.target_epoch.store(1, Ordering::SeqCst);
                 if let Some(t) = slot.thread.get() {
                     t.unpark();
                 }
@@ -994,10 +1038,46 @@ impl MorselWorkerPool {
             while shared.ping_acks.load(Ordering::SeqCst) < spawned {
                 std::thread::park();
             }
-            (nanos(before.elapsed()) / spawned as f64).max(1.0)
+            let total = nanos(before.elapsed()).max(1.0);
+            ((total / spawned as f64).max(1.0), total)
         } else {
-            1.0
+            (1.0, 0.0)
         };
+        // Calibrate `spin_loop()` duration against `total_ping_nanos` (Karlin-Manasse-McGeoch-Sleator
+        // 2-competitive ski-rental rule: spin for 1x the measured park/unpark round-trip, then
+        // park for 0% idle CPU).
+        let spin_budget_iters = if spawned > 0 && total_ping_nanos > 0.0 {
+            let mut probe_iters = cores.get().max(1);
+            let mut measured_nanos = 0.0;
+            while probe_iters < (usize::MAX >> 1) {
+                let s0 = Instant::now();
+                for _ in 0..probe_iters {
+                    std::hint::spin_loop();
+                }
+                let elapsed = nanos(s0.elapsed());
+                if elapsed >= wakeup_nanos {
+                    measured_nanos = elapsed;
+                    break;
+                }
+                probe_iters = probe_iters.saturating_mul(2);
+            }
+            if measured_nanos > 0.0 {
+                let ratio = (total_ping_nanos / measured_nanos).clamp(1.0, spawned as f64);
+                let budget = (probe_iters as f64 * ratio).round();
+                if budget.is_finite() && budget >= 1.0 && budget < (usize::MAX >> 1) as f64 {
+                    budget as usize
+                } else {
+                    probe_iters
+                }
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        shared
+            .spin_budget_iters
+            .store(spin_budget_iters, Ordering::Release);
         let dispatch_counter = AtomicUsize::new(0);
         let samples = cores.get().max(1);
         let d0 = Instant::now();
@@ -1017,7 +1097,17 @@ impl MorselWorkerPool {
     }
 
     pub(crate) fn costs(&self, cap: Option<NonZeroUsize>) -> MachineCosts {
-        let mut costs = MachineCosts::stated(self.cores, self.wakeup_nanos, self.dispatch_nanos);
+        let warm = self
+            .shared
+            .slots
+            .first()
+            .is_some_and(|s| !s.parked.load(Ordering::Relaxed));
+        let start = if warm {
+            self.dispatch_nanos
+        } else {
+            self.wakeup_nanos
+        };
+        let mut costs = MachineCosts::stated(self.cores, start, self.dispatch_nanos);
         costs.cap(cap);
         costs
     }
@@ -1059,14 +1149,17 @@ impl MorselWorkerPool {
             .active_wave
             .store(Some(std::sync::Arc::clone(&wave)));
         for slot in self.shared.slots.iter().take(want_helpers) {
-            slot.target_epoch.store(next_epoch, Ordering::Release);
-            if let Some(t) = slot.thread.get() {
-                t.unpark();
+            slot.target_epoch.store(next_epoch, Ordering::SeqCst);
+            if slot.parked.load(Ordering::SeqCst) {
+                if let Some(t) = slot.thread.get() {
+                    t.unpark();
+                }
             }
         }
         let out = caller_work();
         self.shared.active_wave.store(None);
-        let participated = wave.close_and_wait()?;
+        let spin_budget = self.shared.spin_budget_iters.load(Ordering::Acquire);
+        let participated = wave.close_and_wait(spin_budget)?;
         Ok(Some((out, participated)))
     }
 
@@ -1453,14 +1546,34 @@ where
 /// where a running sum passes the double's range and comes back. Finite partials never overlap,
 /// so there are at most as many as the double's exponent range over its precision (2098 / 53,
 /// about 40): the bound is the format's.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct ExactSum {
+    /// Inline zero-alloc exact two-component accumulator (`fast_hi + fast_lo` exact in ℝ via
+    /// Knuth's TwoSum); flushed into `partials` only on overflow, special values, or finalization.
+    fast_hi: f64,
+    fast_lo: f64,
+    fast_used: bool,
     /// Each below [`CARRY_UNIT`], so together below twice it.
     partials: Vec<f64>,
     /// The sum's multiple of [`CARRY_UNIT`] the partials don't hold.
     carry: i64,
     /// The sum of the non-finite inputs.
     special: Option<f64>,
+}
+
+impl PartialEq for ExactSum {
+    fn eq(&self, other: &Self) -> bool {
+        if !self.fast_used && !other.fast_used {
+            return self.partials == other.partials
+                && self.carry == other.carry
+                && self.special == other.special;
+        }
+        let mut a = self.clone();
+        let mut b = other.clone();
+        let _ = a.flush_fast();
+        let _ = b.flush_fast();
+        a.partials == b.partials && a.carry == b.carry && a.special == b.special
+    }
 }
 
 /// 2^1021, the unit of [`ExactSum`]'s carry. An input below it, a partial below it and the
@@ -1471,7 +1584,50 @@ const CARRY_UNIT: f64 = f64::from_bits(0x7FC0_0000_0000_0000);
 const CARRY_UNIT_INVERSE: f64 = f64::from_bits(0x0020_0000_0000_0000);
 
 impl ExactSum {
+    #[inline]
     pub fn add(&mut self, value: f64) -> Result<(), MorselError> {
+        // Zero-alloc exact Knuth TwoSum path for finite non-zero values below `CARRY_UNIT`
+        // (Boldo-Graillat-Muller 2017: exact even under subnormals whenever `|a + b| <= f64::MAX`,
+        // guaranteed since `|fast_hi|, |value| < 2^1021`). Zeroes route to `add_slow` so signed
+        // zero (`-0.0 + -0.0 = -0.0`) stays bit-identical to Shewchuk expansion.
+        if value != 0.0 && value.abs() < CARRY_UNIT {
+            let s = self.fast_hi + value;
+            let v = s - self.fast_hi;
+            let e1 = (self.fast_hi - (s - v)) + (value - v);
+            let lo_s = self.fast_lo + e1;
+            let lo_v = lo_s - self.fast_lo;
+            let e2 = (self.fast_lo - (lo_s - lo_v)) + (e1 - lo_v);
+            if s.abs() < CARRY_UNIT && lo_s.abs() < CARRY_UNIT {
+                self.fast_hi = s;
+                self.fast_lo = lo_s;
+                self.fast_used = true;
+                if e2 == 0.0 {
+                    return Ok(());
+                }
+                return self.add_slow(e2);
+            }
+            self.flush_fast()?;
+        }
+        self.add_slow(value)
+    }
+
+    fn flush_fast(&mut self) -> Result<(), MorselError> {
+        if !self.fast_used {
+            return Ok(());
+        }
+        let hi = self.fast_hi;
+        let lo = self.fast_lo;
+        self.fast_hi = 0.0;
+        self.fast_lo = 0.0;
+        self.fast_used = false;
+        self.add_slow(hi)?;
+        if lo != 0.0 {
+            self.add_slow(lo)?;
+        }
+        Ok(())
+    }
+
+    fn add_slow(&mut self, value: f64) -> Result<(), MorselError> {
         if !value.is_finite() {
             self.special = Some(self.special.map_or(value, |special| special + value));
             return Ok(());
@@ -1522,8 +1678,14 @@ impl ExactSum {
     }
 
     pub fn merge(&mut self, other: &ExactSum) -> Result<(), MorselError> {
+        if other.fast_used {
+            self.add(other.fast_hi)?;
+            if other.fast_lo != 0.0 {
+                self.add(other.fast_lo)?;
+            }
+        }
         for partial in &other.partials {
-            self.add(*partial)?;
+            self.add_slow(*partial)?;
         }
         self.carry = self
             .carry
@@ -1532,7 +1694,7 @@ impl ExactSum {
                 what: "an exact sum's carry",
             })?;
         if let Some(special) = other.special {
-            self.add(special)?;
+            self.add_slow(special)?;
         }
         Ok(())
     }
@@ -1541,6 +1703,11 @@ impl ExactSum {
     /// for `special` (0 none, 1 plus infinity, 2 minus infinity), the carry's eight bytes, then
     /// each partial's bits. A NaN special has none: the caller keeps it as SQLite's NULL.
     pub(crate) fn write_to(&self, out: &mut crate::alloc::Vec<u8>) -> Result<(), MorselError> {
+        if self.fast_used {
+            let mut flushed = self.clone();
+            flushed.flush_fast()?;
+            return flushed.write_to(out);
+        }
         out.clear();
         out.try_reserve_exact(
             self.partials
@@ -1585,6 +1752,9 @@ impl ExactSum {
             partials.push(f64::from_bits(u64::from_le_bytes(bits)));
         }
         Ok(ExactSum {
+            fast_hi: 0.0,
+            fast_lo: 0.0,
+            fast_used: false,
             partials,
             carry,
             special,
@@ -1602,6 +1772,15 @@ impl ExactSum {
     pub fn value(&self) -> f64 {
         if let Some(special) = self.special {
             return special;
+        }
+        if self.fast_used {
+            if self.partials.is_empty() && self.carry == 0 {
+                return self.fast_hi + self.fast_lo;
+            }
+            let mut flushed = self.clone();
+            if flushed.flush_fast().is_ok() {
+                return flushed.value();
+            }
         }
         let partials = self.partials.iter().rev().copied();
         match i8::try_from(self.carry) {
@@ -2049,6 +2228,9 @@ pub enum Aggregate {
     /// exact while the sum of their magnitudes stays within a double's exact integers.
     Avg(usize),
     Total(usize),
+    /// `COUNT(DISTINCT col)` over non-NULL values (parallel per-worker distinct sets merged across
+    /// morsels with exact memory budget charging).
+    CountDistinct(usize),
     /// SUM(CASE WHEN .. THEN .. ELSE .. END) (lane C3): the versioned storage's column copies
     /// take it; the pager's morsels decline it to the serial loop.
     SumCase(Case),
@@ -2091,6 +2273,10 @@ pub(crate) const DOUBLE_EXACT: u128 = 1 << 53;
 #[derive(Clone, Debug)]
 pub(crate) enum Accumulator {
     Count(u64),
+    CountDistinct {
+        set: rustc_hash::FxHashSet<KeyPart>,
+        charged: usize,
+    },
     /// Integers summed in 128 bits (no overflow before 2^64 rows), REALs exactly; `seen` is false
     /// while only NULLs have come. `pos_bound` and `neg_bound` upper-bound the sum of positive
     /// and negative integer magnitudes respectively so `finish` can prove no prefix sum in any
@@ -2144,6 +2330,10 @@ impl Accumulator {
                 }
             }
             Aggregate::CountStar | Aggregate::Count(_) => Accumulator::Count(0),
+            Aggregate::CountDistinct(_) => Accumulator::CountDistinct {
+                set: rustc_hash::FxHashSet::default(),
+                charged: 0,
+            },
             // `step` declines it before folding a row.
             Aggregate::Sum(_) | Aggregate::SumCase(_) => Accumulator::Sum {
                 integers: 0,
@@ -2201,6 +2391,26 @@ impl Accumulator {
             (Accumulator::Count(count), Aggregate::Count(at)) => {
                 if !matches!(column(row, at)?, Value::Null) {
                     *count = count.saturating_add(1);
+                }
+            }
+            (Accumulator::CountDistinct { set, charged }, Aggregate::CountDistinct(at)) => {
+                let value = column(row, at)?;
+                if !matches!(value, Value::Null) {
+                    let part = key_part(value);
+                    if !set.contains(&part) {
+                        let extra = std::mem::size_of::<KeyPart>().saturating_add(match &part {
+                            KeyPart::Text(s) => s.len(),
+                            KeyPart::Blob(b) => b.len(),
+                            _ => 0,
+                        });
+                        budget.charge(extra)?;
+                        if let Err(err) = set.try_reserve(1) {
+                            budget.release(extra);
+                            return Err(err.into());
+                        }
+                        *charged = charged.saturating_add(extra);
+                        set.insert(part);
+                    }
                 }
             }
             (
@@ -2309,6 +2519,17 @@ impl Accumulator {
                 *count = count.saturating_add(more)
             }
             (
+                Accumulator::CountDistinct { set, charged },
+                Accumulator::CountDistinct {
+                    set: more,
+                    charged: more_charged,
+                },
+            ) => {
+                set.try_reserve(more.len())?;
+                set.extend(more);
+                *charged = charged.saturating_add(more_charged);
+            }
+            (
                 Accumulator::Sum {
                     integers,
                     pos_bound,
@@ -2412,6 +2633,9 @@ impl Accumulator {
             }
             Accumulator::Count(count) => {
                 Value::from_i64(i64::try_from(count).map_err(|_| MorselError::IntegerOverflow)?)
+            }
+            Accumulator::CountDistinct { set, .. } => {
+                Value::from_i64(i64::try_from(set.len()).map_err(|_| MorselError::IntegerOverflow)?)
             }
             Accumulator::Sum { seen: false, .. } => Value::Null,
             Accumulator::Sum {
@@ -2870,6 +3094,7 @@ fn ordered_input_bytes(accs: &[Accumulator]) -> usize {
             Accumulator::Ordered { inputs, .. } => inputs
                 .len()
                 .saturating_mul(std::mem::size_of::<(usize, Value)>()),
+            Accumulator::CountDistinct { charged, .. } => *charged,
             _ => 0,
         })
     })
@@ -3665,6 +3890,7 @@ impl ScanAggregate<'_> {
             match agg {
                 Aggregate::CountStar => {}
                 Aggregate::Count(c)
+                | Aggregate::CountDistinct(c)
                 | Aggregate::Sum(c)
                 | Aggregate::Avg(c)
                 | Aggregate::Total(c)
@@ -5057,7 +5283,10 @@ pub fn lower_scan_aggregate(
                     Some(prev) => prev == c,
                 }
             }
-            Aggregate::Avg(_) | Aggregate::Total(_) | Aggregate::SumCase(_) => false,
+            Aggregate::Avg(_)
+            | Aggregate::Total(_)
+            | Aggregate::CountDistinct(_)
+            | Aggregate::SumCase(_) => false,
         });
 
     let (agg_refs, mode_ref) = if can_fuse {

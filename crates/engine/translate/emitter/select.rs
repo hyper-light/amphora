@@ -158,6 +158,34 @@ pub fn emit_query<'a>(
         program.reg_result_cols_start = t_ctx.reg_result_cols_start
     }
 
+    // Amphora (QT.6): allow materialized/coroutine aggregate CTEs and sorted coroutine subqueries
+    // (e.g. streaming window inputs) with single-table scans or selective index seeks to execute
+    // through the parallel morsel hook before serial fallback.
+    let sub_morsel_hook = if t_ctx.resolver.morsel_hook() != super::MorselHookFor::Off
+        && ((!plan.aggregates.is_empty()
+            && matches!(
+                plan.query_destination,
+                QueryDestination::CoroutineYield { .. }
+                    | QueryDestination::EphemeralTable {
+                        rowid_mode: EphemeralRowidMode::Auto,
+                        ..
+                    }
+            ))
+            || (!plan.order_by.is_empty()
+                && matches!(
+                    plan.query_destination,
+                    QueryDestination::CoroutineYield { .. }
+                ))) {
+        crate::translate::parallel::emit_morsel_hook_with_dest(
+            program,
+            plan,
+            &t_ctx.resolver,
+            t_ctx.reg_result_cols_start,
+        )?
+    } else {
+        None
+    };
+
     // For ungrouped aggregates with non-aggregate columns, initialize EXISTS subquery
     // result_regs to 0. EXISTS returns 0 (not NULL) when the subquery is never evaluated
     // (correlated EXISTS in empty loop). Non-aggregate columns themselves are evaluated
@@ -267,6 +295,9 @@ pub fn emit_query<'a>(
         // Without resolving this label before the early return, bytecode assembly fails
         // with an unresolved IfNot target.
         program.preassign_label_to_next_insn(after_main_loop_label);
+        if let Some(hook) = sub_morsel_hook {
+            program.preassign_label_to_next_insn(hook.end);
+        }
         return Ok(t_ctx.reg_result_cols_start.unwrap());
     }
 
@@ -335,6 +366,9 @@ pub fn emit_query<'a>(
         EmitOrderBy::emit(program, t_ctx, plan)?;
     }
 
+    if let Some(hook) = sub_morsel_hook {
+        program.preassign_label_to_next_insn(hook.end);
+    }
     Ok(t_ctx.reg_result_cols_start.unwrap())
 }
 

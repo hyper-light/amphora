@@ -9069,6 +9069,16 @@ impl Drop for VTreeWritePin<'_> {
     }
 }
 
+/// Lock-free clean-tree exact row count cached alongside the [`LiveTreeEpoch`] that proved
+/// zero version heads, zero open/aborted inline writes, zero newer commits, and zero graveyard
+/// visibility gaps. Invalidated automatically whenever any inline write epoch or head generation
+/// advances, preserving exact MVCC snapshot isolation with zero write-hot-path overhead.
+struct CachedCleanCount {
+    head_state: u64,
+    shard_epochs: SmallVec<[u64; 32]>,
+    count: usize,
+}
+
 /// A B-link tree whose rows have versions backed by immutable segmented [`UndoSlabBank`] slabs
 /// and a LeanStore-style [`GraveyardIndex`].
 pub struct VTree {
@@ -9092,6 +9102,8 @@ pub struct VTree {
     /// clean trees verify zero heads existed before, during, and after the leaf probe and skip
     /// `pool.version(leaf)` completely without adding any shared write on the write hot path.
     head_state: CachePadded<AtomicU64>,
+    /// Lock-free exact row count for clean trees (revalidated against [`LiveTreeEpoch`] on read).
+    clean_count_cache: arc_swap::ArcSwapOption<CachedCleanCount>,
     /// Highest `visible` timestamp at which Steam undo compaction pruned intermediate versions on
     /// this tree (enables sound SSI `out_first` lower-bounding against parallel commits).
     last_compacted_ts: AtomicU64,
@@ -9147,6 +9159,7 @@ impl VTree {
             undo: OnceLock::new(),
             graveyard: OnceLock::new(),
             head_state: CachePadded(AtomicU64::new(0)),
+            clean_count_cache: arc_swap::ArcSwapOption::empty(),
             last_compacted_ts: AtomicU64::new(0),
             budget: OnceLock::new(),
             fresh_builder: AtomicU64::new(0),
@@ -9508,6 +9521,7 @@ impl VTree {
 
     #[inline]
     fn clear_any_heads(&self) {
+        self.clean_count_cache.store(None);
         self.head_state.fetch_and(!HEAD_ANY_BIT, Ordering::Release);
     }
 
@@ -12132,6 +12146,7 @@ impl VTree {
 
     /// `op` made directly, with no versions: recovery's corrections and replay (decision 8).
     pub fn apply_plain(&self, pool: &Pool, d: &mut Descender, op: &Op) -> Result<()> {
+        self.clean_count_cache.store(None);
         match op {
             Op::Put { key, value, .. } => {
                 Tree::check_row(key, value)?;
@@ -12897,6 +12912,44 @@ impl VTree {
     /// (`choose_degree`) on multi-leaf trees while preserving exact MVCC visibility and
     /// concurrent-split safety.
     pub(super) fn count_all(
+        vt: &Arc<VTree>,
+        db: &Arc<super::durable::Database>,
+        snap: Snapshot,
+        conn: &crate::sync::Weak<crate::Connection>,
+    ) -> Result<usize> {
+        if conn
+            .upgrade()
+            .as_deref()
+            .is_some_and(crate::Connection::is_interrupted)
+        {
+            return Err(LimboError::Interrupt);
+        }
+        let entry_epoch = vt.capture_live_tree_epoch(&snap);
+        if let Some(ref epoch) = entry_epoch {
+            let guard = vt.clean_count_cache.load();
+            if let Some(cached) = guard.as_deref() {
+                if cached.head_state == epoch.head_state
+                    && cached.shard_epochs.as_slice() == epoch.shard_epochs.as_slice()
+                    && vt.verify_live_tree_epoch(&snap, epoch)
+                {
+                    return Ok(cached.count);
+                }
+            }
+        }
+        let total = Self::count_all_uncached(vt, db, snap, conn)?;
+        if let Some(ref epoch) = entry_epoch {
+            if vt.verify_live_tree_epoch(&snap, epoch) {
+                vt.clean_count_cache.store(Some(Arc::new(CachedCleanCount {
+                    head_state: epoch.head_state,
+                    shard_epochs: epoch.shard_epochs.clone(),
+                    count: total,
+                })));
+            }
+        }
+        Ok(total)
+    }
+
+    fn count_all_uncached(
         vt: &Arc<VTree>,
         db: &Arc<super::durable::Database>,
         snap: Snapshot,
@@ -23501,6 +23554,480 @@ pub(crate) fn scan_versioned_rowid_range_raw(
         };
         leaf = next;
         first_leaf = false;
+    }
+    Ok(())
+}
+
+/// Compares the first `eq_values.len()` columns of a serialized SQLite index key record against
+/// `eq_values` under `key_info` (respecting `SortOrder::Desc` and `CollationSeq`).
+#[inline]
+fn compare_index_prefix(
+    key: &[u8],
+    eq_values: &[crate::types::Value],
+    key_info: &[crate::types::KeyInfo],
+) -> Option<std::cmp::Ordering> {
+    let rec = crate::types::ImmutableRecordRef::from_bin_record(key);
+    for (idx, target) in eq_values.iter().enumerate() {
+        let col_val = rec.get_value_opt(idx)?;
+        let ki = key_info.get(idx).copied().unwrap_or(crate::types::KeyInfo {
+            sort_order: amphora_engine_parser::ast::SortOrder::Asc,
+            collation: crate::translate::collate::CollationSeq::Binary,
+            nulls_order: None,
+        });
+        let mut ord =
+            crate::types::compare_immutable_single(col_val, target.as_ref(), ki.collation);
+        if ki.sort_order == amphora_engine_parser::ast::SortOrder::Desc {
+            ord = ord.reverse();
+        }
+        if ord != std::cmp::Ordering::Equal {
+            return Some(ord);
+        }
+    }
+    Some(std::cmp::Ordering::Equal)
+}
+
+/// Extracts the trailing SQLite rowid (`i64`) from a secondary-index key record.
+#[inline]
+fn index_record_trailing_rowid(key: &[u8]) -> Option<i64> {
+    let rec = crate::types::ImmutableRecordRef::from_bin_record(key);
+    let last = rec.column_count().checked_sub(1)?;
+    match rec.get_value_opt(last)? {
+        crate::types::ValueRef::Numeric(crate::numeric::Numeric::Integer(rowid)) => Some(rowid),
+        _ => None,
+    }
+}
+
+/// Scans a single clean secondary-index `VTree` for all rowids matching the equality prefix
+/// `eq_values` under `key_info`, using lock-free optimistic leaf reads validated against
+/// [`LiveTreeEpoch`]. Returns `Ok(false)` if the index tree has active MVCC deltas/heads/graveyard
+/// entries or concurrent mutations so the caller falls back cleanly to exact MVCC serial execution.
+fn scan_clean_index_prefix_into(
+    vt: &VTree,
+    pool: &Pool,
+    snap: &Snapshot,
+    eq_values: &[crate::types::Value],
+    key_info: &[crate::types::KeyInfo],
+    scratch: &mut (Descender, [u8; page::PAGE_SIZE]),
+    out: &mut Vec<i64>,
+) -> Result<bool> {
+    let (descender, page_buf) = scratch;
+    if eq_values.is_empty()
+        || eq_values
+            .iter()
+            .any(|v| matches!(v, crate::types::Value::Null))
+    {
+        return Ok(true);
+    }
+    let Some(entry_epoch) = vt.capture_live_tree_epoch(snap) else {
+        return Ok(false);
+    };
+    // `leaf_for` finds the first leaf whose keys are not strictly less than `eq_values`.
+    let (mut leaf, _) = vt.tree.leaf_for(pool, descender, &mut |k: &[u8]| {
+        Ok(matches!(
+            compare_index_prefix(k, eq_values, key_info),
+            Some(std::cmp::Ordering::Less)
+        ))
+    })?;
+    let mut steps = 0u64;
+    let max_pages = pool.allocated().saturating_add(1);
+    loop {
+        steps = steps.saturating_add(1);
+        if steps > max_pages {
+            return Err(LimboError::Corrupt(
+                "versioned b-link index prefix walk exceeded allocated pages".into(),
+            ));
+        }
+        let clean_opt = pool.try_read_page_optimistic(leaf, page_buf)?.is_some()
+            && vt.verify_live_tree_epoch(snap, &entry_epoch)
+            && page::kind(page_buf)? == page::Kind::Leaf;
+        if !clean_opt {
+            return Ok(false);
+        }
+        let count = page::count(page_buf)?;
+        let right = page::right(page_buf)?;
+        let mut past_match = false;
+        for i in 0..count {
+            let key = page::key(page_buf, i)?;
+            let Some(ord) = compare_index_prefix(key, eq_values, key_info) else {
+                return Ok(false);
+            };
+            match ord {
+                std::cmp::Ordering::Less => continue,
+                std::cmp::Ordering::Greater => {
+                    past_match = true;
+                    break;
+                }
+                std::cmp::Ordering::Equal => {
+                    let (flags, inline_writer, _) = page::leaf_cell(page_buf, i)?;
+                    if flags.removed || inline_writer.is_some() {
+                        return Ok(false);
+                    }
+                    let Some(rowid) = index_record_trailing_rowid(key) else {
+                        return Ok(false);
+                    };
+                    out.try_reserve(1).map_err(|_| LimboError::OutOfMemory)?;
+                    out.push(rowid);
+                }
+            }
+        }
+        if past_match {
+            break;
+        }
+        let Some(next) = right else {
+            break;
+        };
+        leaf = next;
+    }
+    if !vt.verify_live_tree_epoch(snap, &entry_epoch) {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Collects sorted, deduplicated table rowids matching `eq_values` on secondary index `index_tree`
+/// at `snap`. Returns `Ok(None)` when the index is not clean so callers fall back to serial MVCC.
+pub(crate) fn scan_versioned_index_eq_rowids(
+    db: &super::durable::Database,
+    snap: &Snapshot,
+    index_tree: u64,
+    eq_values: &[crate::types::Value],
+    key_info: &[crate::types::KeyInfo],
+) -> Result<Option<Vec<i64>>> {
+    let held = db.v.tree_arc(index_tree, snap)?;
+    let vt = held.arc();
+    let mut scratch = (Descender::new(), [0u8; page::PAGE_SIZE]);
+    let mut rowids = Vec::new();
+    if !scan_clean_index_prefix_into(
+        vt,
+        &db.v.pool,
+        snap,
+        eq_values,
+        key_info,
+        &mut scratch,
+        &mut rowids,
+    )? {
+        return Ok(None);
+    }
+    rowids.sort_unstable();
+    rowids.dedup();
+    Ok(Some(rowids))
+}
+
+type IndexKeysResultSlot = crate::sync::Mutex<Option<Result<Option<Vec<i64>>>>>;
+
+struct ParallelIndexKeysTask {
+    db: Arc<super::durable::Database>,
+    vt: Arc<VTree>,
+    snap: Snapshot,
+    keys: Arc<[i64]>,
+    key_info: crate::types::KeyInfo,
+    next_chunk: AtomicUsize,
+    chunk_len: usize,
+    total_chunks: usize,
+    aborted: AtomicBool,
+    helper_out: Vec<IndexKeysResultSlot>,
+}
+
+impl ParallelIndexKeysTask {
+    fn run_chunks(&self) -> Result<Option<Vec<i64>>> {
+        let mut scratch = (Descender::new(), [0u8; page::PAGE_SIZE]);
+        let mut out = Vec::new();
+        let ki = [self.key_info];
+        loop {
+            if self.aborted.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let chunk = self.next_chunk.fetch_add(1, Ordering::Relaxed);
+            if chunk >= self.total_chunks {
+                break;
+            }
+            let start = chunk.saturating_mul(self.chunk_len);
+            let end = start.saturating_add(self.chunk_len).min(self.keys.len());
+            let Some(slice) = self.keys.get(start..end) else {
+                break;
+            };
+            for &k in slice {
+                if self.aborted.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                let eq = [crate::types::Value::from_i64(k)];
+                match scan_clean_index_prefix_into(
+                    &self.vt,
+                    &self.db.v.pool,
+                    &self.snap,
+                    &eq,
+                    &ki,
+                    &mut scratch,
+                    &mut out,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.aborted.store(true, Ordering::Relaxed);
+                        return Ok(None);
+                    }
+                    Err(e) => {
+                        self.aborted.store(true, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+}
+
+impl crate::vdbe::morsel::PoolTask for ParallelIndexKeysTask {
+    fn run_worker(&self, helper_slot: usize) {
+        let res = self.run_chunks();
+        if let Some(slot) = self.helper_out.get(helper_slot) {
+            *slot.lock() = Some(res);
+        }
+    }
+}
+
+/// Collects sorted, deduplicated table rowids matching any integer key in `keys` on single-column
+/// leading secondary index `index_tree` at `snap`, parallelized across `MorselWorkerPool` when
+/// multi-key work exceeds one thread. Returns `Ok(None)` when the index is not clean.
+pub(crate) fn scan_versioned_index_int_keys_rowids(
+    db: &Arc<super::durable::Database>,
+    snap: &Snapshot,
+    index_tree: u64,
+    keys: &[i64],
+    key_info: crate::types::KeyInfo,
+) -> Result<Option<Vec<i64>>> {
+    if keys.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let held = db.v.tree_arc(index_tree, snap)?;
+    let vt = held.arc();
+    if vt.capture_live_tree_epoch(snap).is_none() {
+        return Ok(None);
+    }
+    let mut rowids_opt: Option<Vec<i64>> = None;
+    if keys.len() > 1 {
+        if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
+            let max_workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .min(keys.len());
+            if max_workers > 1 {
+                let target_chunks = max_workers.saturating_mul(2).min(keys.len());
+                let chunk_len = keys.len().div_ceil(target_chunks).max(1);
+                let total_chunks = keys.len().div_ceil(chunk_len);
+                let helpers = max_workers.saturating_sub(1);
+                let mut helper_out = Vec::new();
+                helper_out
+                    .try_reserve_exact(helpers)
+                    .map_err(|_| LimboError::OutOfMemory)?;
+                for _ in 0..helpers {
+                    helper_out.push(crate::sync::Mutex::new(None));
+                }
+                let task = Arc::new(ParallelIndexKeysTask {
+                    db: Arc::clone(db),
+                    vt: Arc::clone(vt),
+                    snap: *snap,
+                    keys: Arc::from(keys),
+                    key_info,
+                    next_chunk: AtomicUsize::new(0),
+                    chunk_len,
+                    total_chunks,
+                    aborted: AtomicBool::new(false),
+                    helper_out,
+                });
+                let task_run = Arc::clone(&task);
+                match pool.run_wave_with_caller(Arc::clone(&task), max_workers, move || {
+                    task_run.run_chunks()
+                }) {
+                    Ok((caller_res, _)) => {
+                        let Some(mut merged) = caller_res? else {
+                            return Ok(None);
+                        };
+                        for slot in &task.helper_out {
+                            if let Some(res) = slot.lock().take() {
+                                let Some(part) = res? else {
+                                    return Ok(None);
+                                };
+                                merged
+                                    .try_reserve(part.len())
+                                    .map_err(|_| LimboError::OutOfMemory)?;
+                                merged.extend_from_slice(&part);
+                            }
+                        }
+                        rowids_opt = Some(merged);
+                    }
+                    Err(_) => {
+                        let Some(v) = task.run_chunks()? else {
+                            return Ok(None);
+                        };
+                        rowids_opt = Some(v);
+                    }
+                }
+            }
+        }
+    }
+    let mut rowids = match rowids_opt {
+        Some(v) => v,
+        None => {
+            let mut out = Vec::new();
+            let mut scratch = (Descender::new(), [0u8; page::PAGE_SIZE]);
+            let ki = [key_info];
+            for &k in keys {
+                let eq = [crate::types::Value::from_i64(k)];
+                if !scan_clean_index_prefix_into(
+                    vt,
+                    &db.v.pool,
+                    snap,
+                    &eq,
+                    &ki,
+                    &mut scratch,
+                    &mut out,
+                )? {
+                    return Ok(None);
+                }
+            }
+            out
+        }
+    };
+    rowids.sort_unstable();
+    rowids.dedup();
+    Ok(Some(rowids))
+}
+
+/// Fetches a sorted slice of `rowids` from versioned table `tree` at `snap`, invoking `each` with
+/// each visible row's `(rowid, record_payload)`. Uses lock-free zero-copy optimistic stack-buffered
+/// leaf reads with current-leaf caching across consecutive sorted rowids when `tree` is clean
+/// (validated via [`LiveTreeEpoch`]), falling back seamlessly to exact MVCC `VTree::get_into` on
+/// any dirty, concurrent, or inline-writer leaf.
+pub(crate) fn scan_versioned_rowid_list_raw(
+    db: &super::durable::Database,
+    snap: &Snapshot,
+    tree: u64,
+    rowids: &[i64],
+    mut each: impl FnMut(i64, &[u8]) -> Result<bool>,
+) -> Result<()> {
+    if rowids.is_empty() {
+        return Ok(());
+    }
+    let held = db.v.tree_arc(tree, snap)?;
+    let vt = held.arc();
+    let pool = &db.v.pool;
+    let mut fallback_from = 0usize;
+    if let Some(entry_epoch) = vt.capture_live_tree_epoch(snap) {
+        let mut page_buf = [0u8; page::PAGE_SIZE];
+        let mut overflow_buf: Vec<u8> = Vec::new();
+        let mut join_descender: Option<Descender> = None;
+        let mut cached_valid = false;
+        let mut cached_count = 0usize;
+        let mut cached_first = [0u8; 8];
+        let mut cached_high: Option<[u8; 8]> = None;
+
+        fallback_from = rowids.len();
+        for (idx, &rowid) in rowids.iter().enumerate() {
+            let key = super::cursor::rowid_key(rowid);
+            let in_cached_leaf = cached_valid
+                && key.as_slice() >= cached_first.as_slice()
+                && cached_high.is_none_or(|hi| key.as_slice() < hi.as_slice());
+            if !in_cached_leaf {
+                let _leaf = descend_rowid_leaf_zero_alloc(vt, pool, Some(&key), &mut page_buf)?;
+                let clean = vt.verify_live_tree_epoch(snap, &entry_epoch)
+                    && page::kind(&page_buf)? == page::Kind::Leaf;
+                if !clean {
+                    fallback_from = idx;
+                    break;
+                }
+                cached_count = page::count(&page_buf)?;
+                if cached_count > 0 {
+                    let first_k = page::key(&page_buf, 0)?;
+                    if first_k.len() == 8 {
+                        cached_first.copy_from_slice(first_k);
+                        cached_high = match page::high(&page_buf)? {
+                            Some(h) if h.len() == 8 => {
+                                let mut arr = [0u8; 8];
+                                arr.copy_from_slice(h);
+                                Some(arr)
+                            }
+                            Some(_) => {
+                                fallback_from = idx;
+                                break;
+                            }
+                            None => None,
+                        };
+                        cached_valid = true;
+                    } else {
+                        cached_valid = false;
+                    }
+                } else {
+                    cached_valid = false;
+                }
+            }
+            if cached_count == 0 {
+                continue;
+            }
+            let (mut lo, mut hi) = (0usize, cached_count);
+            let mut found = None;
+            while lo < hi {
+                let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+                match page::key(&page_buf, mid)?.cmp(key.as_slice()) {
+                    std::cmp::Ordering::Less => lo = mid.saturating_add(1),
+                    std::cmp::Ordering::Greater => hi = mid,
+                    std::cmp::Ordering::Equal => {
+                        found = Some(mid);
+                        break;
+                    }
+                }
+            }
+            let Some(pos) = found else {
+                continue;
+            };
+            let (flags, inline_writer, value) = page::leaf_cell(&page_buf, pos)?;
+            if flags.removed || inline_writer.is_some() {
+                fallback_from = idx;
+                break;
+            }
+            let cont = if overflow::continues(&key, value) {
+                overflow_buf.clear();
+                overflow_buf
+                    .try_reserve(value.len())
+                    .map_err(|_| LimboError::OutOfMemory)?;
+                overflow_buf.extend_from_slice(value);
+                let jd = join_descender.get_or_insert_with(Descender::new);
+                db.join(jd, snap, tree, &key, &mut overflow_buf)?;
+                each(rowid, &overflow_buf)?
+            } else {
+                each(rowid, value)?
+            };
+            if !cont {
+                return Ok(());
+            }
+        }
+    }
+    let Some(remaining) = rowids.get(fallback_from..) else {
+        return Ok(());
+    };
+    if remaining.is_empty() {
+        return Ok(());
+    }
+    let mut descender = Descender::new();
+    let mut payload_buf: Vec<u8> = Vec::new();
+    for &rowid in remaining {
+        let key = super::cursor::rowid_key(rowid);
+        payload_buf.clear();
+        if !vt.get_into(
+            pool,
+            &mut descender,
+            &db.v.clock,
+            snap,
+            &key,
+            &mut payload_buf,
+        )? {
+            continue;
+        }
+        if overflow::continues(&key, &payload_buf) {
+            db.join(&mut descender, snap, tree, &key, &mut payload_buf)?;
+        }
+        if !each(rowid, &payload_buf)? {
+            break;
+        }
     }
     Ok(())
 }

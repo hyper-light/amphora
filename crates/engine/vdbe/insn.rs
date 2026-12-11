@@ -646,6 +646,23 @@ pub struct GroupFindData {
     pub target_pc_full: BranchOffset,
 }
 
+/// A literal or bound-parameter equality key term for [`MorselIndexSeek`].
+#[derive(Debug, Clone)]
+pub enum MorselIndexKeyTerm {
+    Literal(crate::types::Value),
+    Parameter(std::num::NonZeroUsize),
+}
+
+/// Single-branch secondary-index equality prefix seek metadata driving parallel sorted rowid-list
+/// fetches across [`crate::vdbe::morsel::MorselWorkerPool`] (`TableSource::with_rowid_list`).
+#[derive(Debug, Clone)]
+pub struct MorselIndexSeek {
+    pub index_root_page: i64,
+    pub eq_terms: Vec<MorselIndexKeyTerm>,
+    pub key_info: Vec<crate::types::KeyInfo>,
+    pub col_affinities: Vec<crate::vdbe::affinity::Affinity>,
+}
+
 /// Amphora: data for [Insn::MorselAggregate] (QT.6).
 #[derive(Debug, Clone)]
 pub struct MorselAggregateData {
@@ -705,6 +722,15 @@ pub struct MorselAggregateData {
     pub result_top_n: Option<usize>,
     /// Optional zero-copy raw projected row scan (`SELECT <cols> FROM t WHERE <filter + LIKE> [LIMIT N]`).
     pub raw_rows: Option<MorselRawRows>,
+    /// Optional single-branch secondary-index equality seek driving parallel sorted rowid-list
+    /// fetches across `MorselWorkerPool`.
+    pub index_seek: Option<MorselIndexSeek>,
+    /// When true (e.g., covering index skip-scans such as `COUNT(*) WHERE created BETWEEN ? AND ?`),
+    /// run via the columnar copy when resident and otherwise jump straight to `target_pc_serial`
+    /// rather than scanning the whole table B-tree in row morsels.
+    pub columnar_only: bool,
+    /// Optional coroutine slot (`yield_reg`) isolating interleaved subquery coroutines' rows.
+    pub coroutine_slot: Option<usize>,
     pub target_pc_serial: BranchOffset,
 }
 
@@ -715,8 +741,13 @@ pub struct MorselRawRows {
     pub columns: Vec<usize>,
     /// Raw-slice `LIKE` filters evaluated via `CompiledLike::matches_raw_text` without allocating text.
     pub like_filters: Vec<crate::vdbe::morsel::LikeFilter>,
-    /// Optional `limit + offset` cap for atomic cross-morsel early exit (unsorted scans only).
+    /// Optional `limit + offset` cap for prefix-deterministic early exit or bounded Top-N heap.
     pub want: Option<u64>,
+    /// Optional ORDER BY key positions in the projected row (index, desc) and exact `KeyInfo`.
+    pub order: Vec<(usize, bool)>,
+    pub order_key_info: Vec<crate::types::KeyInfo>,
+    /// Number of result columns (projected columns past `width` are sort-only keys).
+    pub width: usize,
 }
 
 /// Amphora (QT.6, lane qs6-12): which rows an outer join keeps that match nothing. Each worker
@@ -811,6 +842,9 @@ pub struct MorselBody {
     /// a worker copies them and runs no code, when the connection's switch says so
     /// ([`crate::Connection::set_parallel_join_direct`]).
     pub direct: Option<Vec<Option<usize>>>,
+    /// For single-table bodies, the sorted unique table column indices referenced by the body's
+    /// filters/outputs so workers decode only referenced columns instead of every column in the row.
+    pub used_columns: Option<Vec<usize>>,
 }
 
 /// Amphora: how [MorselAggregateData]'s joined rows come out (QT.6).
@@ -2768,6 +2802,7 @@ pub enum Insn {
     MorselNext {
         dest_start: usize,
         count: usize,
+        coroutine_slot: Option<usize>,
         target_pc_done: BranchOffset,
     },
 

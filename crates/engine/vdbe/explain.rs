@@ -3027,6 +3027,7 @@ pub fn insn_to_row(
             dest_start,
             count,
             target_pc_done,
+            ..
         } => (
             "MorselNext",
             i64::try_from(*dest_start).unwrap_or(i64::MAX),

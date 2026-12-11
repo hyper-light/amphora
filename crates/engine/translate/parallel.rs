@@ -34,16 +34,16 @@ use crate::translate::expr::{
     WalkControl,
 };
 use crate::translate::plan::{
-    Distinctness, HashJoinType, IterationDirection, JoinType, JoinedTable, Operation,
-    QueryDestination, Scan, Search, SeekDef, SeekKeyComponent, SelectPlan, SimpleAggregate,
-    WhereTermOrigin,
+    Distinctness, EphemeralRowidMode, HashJoinType, IterationDirection, JoinType, JoinedTable,
+    MultiIndexBranchAccess, Operation, QueryDestination, Scan, Search, SeekDef, SeekKeyComponent,
+    SelectPlan, SetOperation, SimpleAggregate, WhereTermOrigin,
 };
 use crate::types::{KeyInfo, SeekOp, Value};
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::{
-    Insn, MorselAggregateData, MorselBody, MorselJoinData, MorselKeeps, MorselOuter, MorselRawRows,
-    MorselRows,
+    Insn, MorselAggregateData, MorselBody, MorselIndexKeyTerm, MorselIndexSeek, MorselJoinData,
+    MorselKeeps, MorselOuter, MorselRawRows, MorselRows,
 };
 use crate::vdbe::morsel::{
     Aggregate, Arm, Case, CmpOp, DateBucketFormat, DateBucketSpec, LikeFilter, LikeOperand,
@@ -63,6 +63,17 @@ pub(crate) fn emit_morsel_hook(
     program: &mut ProgramBuilder,
     plan: &SelectPlan,
     resolver: &Resolver,
+) -> crate::Result<Option<MorselHook>> {
+    emit_morsel_hook_with_dest(program, plan, resolver, None)
+}
+
+/// Like [`emit_morsel_hook`], targeting `fixed_dest_start` when emitting for a coroutine or
+/// materialized subquery (`QueryDestination::CoroutineYield` or `EphemeralTable { Auto }`).
+pub(crate) fn emit_morsel_hook_with_dest(
+    program: &mut ProgramBuilder,
+    plan: &SelectPlan,
+    resolver: &Resolver,
+    fixed_dest_start: Option<usize>,
 ) -> crate::Result<Option<MorselHook>> {
     // Morsel execution always reads the main database's pager/versioned storage; attached and
     // temp databases must stay on the serial VDBE cursor path (which resolves database_id).
@@ -107,45 +118,68 @@ pub(crate) fn emit_morsel_hook(
     // Whether a table the planner reads by a seek may be a link; how it is read (a hash table,
     // or a seek per joined row) is the executor's (lane qs6-16).
     let searched_links = resolver.searched_links() != crate::SearchedLinks::Off;
-    let (data, looped) = match (raw_rows, body_plan(plan), simple) {
-        (Some(data), _, _) => (data, None),
-        (None, looped, Some(data)) => (data, looped),
-        (None, Some(looped), None) => {
-            let data = MorselAggregateData {
-                root_page: looped.table.root_page,
-                columns: looped.table.columns().len(),
-                rowid_alias: rowid_alias(looped.table),
-                reals: Vec::new(),
-                defaults: defaults(looped.table),
-                rowid_range: looped.rowid_range,
-                filter: Vec::new(),
-                group_by: looped.group_by.clone(),
-                group_order: Vec::new(),
-                aggregates: looped.aggregates.clone(),
-                result_map: looped.result_map.clone(),
-                joins: Vec::new(),
-                // A scan's ORDER BY, sorted by the workers as a join's rows are (lane qs6-17).
-                joined_rows: looped.sorted.clone(),
-                body: None,
-                outer: None,
-                date_buckets: Vec::new(),
-                result_order: Vec::new(),
-                result_top_n: None,
-                raw_rows: None,
-                target_pc_serial: crate::vdbe::BranchOffset::Placeholder,
+    let non_result_rows = !matches!(plan.query_destination, QueryDestination::ResultRows);
+    let (data, looped) = if non_result_rows {
+        let data = if let Some(data) = simple {
+            data
+        } else if !plan.order_by.is_empty()
+            && matches!(
+                plan.query_destination,
+                QueryDestination::CoroutineYield { .. }
+            )
+        {
+            let Some(data) = raw_rows else {
+                return Ok(None);
             };
-            (data, Some(looped))
-        }
-        // Which table a two-table outer join probes (lane qs6-15): `shape_join` takes the padded
-        // one, `shape_chain` the kept one, as the connection's switch says.
-        // A table the planner reads by a seek is a hash link when the switch says so (lane
-        // qs6-16).
-        (None, None, None) => {
-            match shape_join(plan, resolver.outer_probe(), searched_links, &window)
-                .or_else(|| shape_chain(plan, resolver.outer_probe(), searched_links))
-            {
-                Some((data, looped)) => (data, Some(looped)),
-                None => return Ok(None),
+            data
+        } else {
+            return Ok(None);
+        };
+        (data, None)
+    } else {
+        match (raw_rows, body_plan(plan, &window), simple) {
+            (Some(data), _, _) => (data, None),
+            (None, looped, Some(data)) => (data, looped),
+            (None, Some(looped), None) => {
+                let data = MorselAggregateData {
+                    root_page: looped.table.root_page,
+                    columns: looped.table.columns().len(),
+                    rowid_alias: rowid_alias(looped.table),
+                    reals: Vec::new(),
+                    defaults: defaults(looped.table),
+                    rowid_range: looped.rowid_range,
+                    filter: Vec::new(),
+                    group_by: looped.group_by.clone(),
+                    group_order: Vec::new(),
+                    aggregates: looped.aggregates.clone(),
+                    result_map: looped.result_map.clone(),
+                    joins: Vec::new(),
+                    // A scan's ORDER BY, sorted by the workers as a join's rows are (lane qs6-17).
+                    joined_rows: looped.sorted.clone(),
+                    body: None,
+                    outer: None,
+                    date_buckets: Vec::new(),
+                    result_order: looped.result_order.clone(),
+                    result_top_n: looped.result_top_n,
+                    raw_rows: None,
+                    index_seek: looped.index_seek.clone(),
+                    columnar_only: false,
+                    coroutine_slot: None,
+                    target_pc_serial: crate::vdbe::BranchOffset::Placeholder,
+                };
+                (data, Some(looped))
+            }
+            // Which table a two-table outer join probes (lane qs6-15): `shape_join` takes the padded
+            // one, `shape_chain` the kept one, as the connection's switch says.
+            // A table the planner reads by a seek is a hash link when the switch says so (lane
+            // qs6-16).
+            (None, None, None) => {
+                match shape_join(plan, resolver.outer_probe(), searched_links, &window)
+                    .or_else(|| shape_chain(plan, resolver.outer_probe(), searched_links))
+                {
+                    Some((data, looped)) => (data, Some(looped)),
+                    None => return Ok(None),
+                }
             }
         }
     };
@@ -191,6 +225,7 @@ pub(crate) fn emit_morsel_hook(
         } else {
             direct_reads(looped)
         },
+        used_columns: single_table_used_columns(looped),
     });
     let serial = program.allocate_label();
     let end = program.allocate_label();
@@ -211,7 +246,14 @@ pub(crate) fn emit_morsel_hook(
     } else {
         shown
     };
-    let dest_start = program.alloc_registers(count);
+    let dest_start = match (having, fixed_dest_start) {
+        (false, Some(reg)) => reg,
+        _ => program.alloc_registers(count),
+    };
+    let coroutine_slot = match plan.query_destination {
+        QueryDestination::CoroutineYield { yield_reg, .. } => Some(yield_reg),
+        _ => None,
+    };
     let having_terms = if having {
         let first = dest_start.checked_add(shown).ok_or_else(|| {
             crate::LimboError::InternalError("a HAVING's register overflows".into())
@@ -258,6 +300,7 @@ pub(crate) fn emit_morsel_hook(
             target_pc_serial: serial,
             body: body.clone().map(Box::new),
             group_order,
+            coroutine_slot,
             ..data
         }),
     });
@@ -265,6 +308,7 @@ pub(crate) fn emit_morsel_hook(
     program.emit_insn(Insn::MorselNext {
         dest_start,
         count,
+        coroutine_slot,
         target_pc_done: end,
     });
     if let Some(reg) = offset {
@@ -291,10 +335,24 @@ pub(crate) fn emit_morsel_hook(
         )?;
         program.preassign_label_to_next_insn(passed);
     }
-    program.emit_insn(Insn::ResultRow {
-        start_reg: dest_start,
-        count: shown,
-    });
+    let emit_start = if let (true, Some(target)) = (having, fixed_dest_start) {
+        if let Some(extra) = shown.checked_sub(1) {
+            program.emit_insn(Insn::Copy {
+                src_reg: dest_start,
+                dst_reg: target,
+                extra_amount: extra,
+            });
+        }
+        target
+    } else {
+        dest_start
+    };
+    crate::translate::result_row::emit_columns_to_destination(
+        program,
+        &plan.query_destination,
+        emit_start,
+        shown,
+    )?;
     if let Some(reg) = limit {
         program.emit_insn(Insn::DecrJumpZero {
             reg,
@@ -371,6 +429,12 @@ struct BodyPlan<'p> {
     sorted: Option<MorselRows>,
     /// Full `KeyInfo` (sort direction + `NullsOrder`) for `ORDER BY` keys when `rows == true`.
     order_key_info: Vec<KeyInfo>,
+    /// Post-aggregation ordering (`(slot_in_pipeline_row, KeyInfo)`) when `rows == false`.
+    result_order: Vec<(usize, KeyInfo)>,
+    /// Bounded `limit + offset` cap for post-aggregation `result_order` when no `HAVING` applies.
+    result_top_n: Option<usize>,
+    /// Optional single-branch secondary-index equality seek driving sorted rowid-list morsels.
+    index_seek: Option<MorselIndexSeek>,
     /// The outputs are the result columns, returned as rows (lane qs6-8).
     rows: bool,
 }
@@ -421,7 +485,8 @@ fn body_outputs(plan: &SelectPlan, rows: bool) -> Option<BodyOutputs<'_>> {
     let mut sums = Vec::new();
     let mut agg_filters = Vec::new();
     for aggregate in &plan.aggregates {
-        if !matches!(aggregate.distinctness, Distinctness::NonDistinct) {
+        let is_distinct = matches!(aggregate.distinctness, Distinctness::Distinct { .. });
+        if is_distinct && (!matches!(aggregate.func, AggFunc::Count) || aggregate.args.len() != 1) {
             return None;
         }
         let at = outs.len();
@@ -442,7 +507,11 @@ fn body_outputs(plan: &SelectPlan, rows: bool) -> Option<BodyOutputs<'_>> {
             },
             (AggFunc::Count, [arg]) => {
                 outs.push(arg);
-                Aggregate::Count(at)
+                if is_distinct {
+                    Aggregate::CountDistinct(at)
+                } else {
+                    Aggregate::Count(at)
+                }
             }
             (AggFunc::Sum, [arg]) => {
                 outs.push(arg);
@@ -504,6 +573,52 @@ fn body_outputs(plan: &SelectPlan, rows: bool) -> Option<BodyOutputs<'_>> {
         result_map,
         agg_filters,
     })
+}
+
+/// Collects the sorted unique table column indices referenced by a single-table `BodyPlan`'s
+/// filters and outputs so workers decode only referenced columns instead of every column in the row.
+fn single_table_used_columns(looped: &BodyPlan<'_>) -> Option<Vec<usize>> {
+    let [place] = looped.places.as_slice() else {
+        return None;
+    };
+    let table_id = place.id;
+    let width = looped.width;
+    let mut cols = Vec::new();
+    let mut collect = |expr: &Expr| -> bool {
+        let mut ok = true;
+        let _ = walk_expr(expr, &mut |e| {
+            if let Expr::Column { table, column, .. } = e {
+                if *table == table_id {
+                    if *column < width {
+                        cols.push(*column);
+                    } else {
+                        ok = false;
+                        return Ok(WalkControl::SkipChildren);
+                    }
+                }
+            }
+            Ok(WalkControl::Continue)
+        });
+        ok
+    };
+    for expr in &looped.filter {
+        if !collect(expr) {
+            return None;
+        }
+    }
+    for expr in &looped.outs {
+        if !collect(expr) {
+            return None;
+        }
+    }
+    for (_, expr) in &looped.agg_filters {
+        if !collect(expr) {
+            return None;
+        }
+    }
+    cols.sort_unstable();
+    cols.dedup();
+    Some(cols)
 }
 
 /// The places in the joined row of the columns of REAL affinity (audit 3, prototypes 2), which
@@ -582,7 +697,7 @@ fn body_reads_numeric(exprs: &[&Expr], places: &[BodyTable], numeric: bool) -> O
     Some(())
 }
 
-fn body_plan(plan: &SelectPlan) -> Option<BodyPlan<'_>> {
+fn body_plan<'p>(plan: &'p SelectPlan, window: &Window) -> Option<BodyPlan<'p>> {
     // A scan with no aggregates returns its rows (lane qs6-8). A LIMIT and OFFSET cut the rows
     // in scan order, or in the ORDER BY's, which each worker sorts its morsels' rows by and a
     // stable merge joins (lane qs6-17, `scan_order`).
@@ -590,22 +705,32 @@ fn body_plan(plan: &SelectPlan) -> Option<BodyPlan<'_>> {
     if !(if rows {
         plain_rows(plan)
     } else {
-        plain(plan, false)
+        plain_agg_ordered(plan, false)
     }) {
         return None;
     }
     let [joined] = plan.table_references.joined_tables() else {
         return None;
     };
-    let rowid_range = scanned_rowids(&joined.op)?;
     let table = stored(joined)?;
-    // A rowid range's leaves hold rows past its bounds: the terms it was made from are tested on
-    // every row, consumed or not (lane qs6-17).
+    let (rowid_range, index_seek) = match scanned_rowids(&joined.op) {
+        Some(range) => (range, None),
+        None => {
+            let allow_search_seek = !rows || !plan.order_by.is_empty();
+            (
+                (None, None),
+                Some(extract_index_seek(&joined.op, table, allow_search_seek)?),
+            )
+        }
+    };
+    // A rowid range's leaves or an index seek's fetched rows may still carry consumed WHERE terms
+    // from additional index branches or range bounds: test every term on each fetched row.
     let ranged = rowid_range != (None, None);
+    let indexed = index_seek.is_some();
     let filter: Vec<&Expr> = plan
         .where_clause
         .iter()
-        .filter(|term| ranged || !term.consumed)
+        .filter(|term| ranged || indexed || !term.consumed)
         .map(|term| &term.expr)
         .collect();
     let BodyOutputs {
@@ -616,7 +741,27 @@ fn body_plan(plan: &SelectPlan) -> Option<BodyPlan<'_>> {
         result_map,
         agg_filters,
     } = body_outputs(plan, rows)?;
-    let (sorted, order_key_info) = scan_order(plan, joined.internal_id, table, &mut outs)?;
+    let (sorted, order_key_info, result_order, result_top_n) = if rows {
+        let (sorted, order_key_info) = scan_order(plan, joined.internal_id, table, &mut outs)?;
+        (sorted, order_key_info, Vec::new(), None)
+    } else {
+        let group_exprs: Vec<&Expr> = plan
+            .group_by
+            .as_ref()
+            .map(|g| g.exprs.iter().collect())
+            .unwrap_or_default();
+        let result_order = agg_result_order(plan, &group_exprs, &result_map)?;
+        let has_having = plan.group_by.as_ref().is_some_and(|g| g.having.is_some());
+        let result_top_n = if !result_order.is_empty() && !has_having {
+            window
+                .limit
+                .map(|lim| lim.saturating_add(window.offset))
+                .and_then(|n| usize::try_from(n).ok())
+        } else {
+            None
+        };
+        (None, Vec::new(), result_order, result_top_n)
+    };
     let places = vec![BodyTable {
         id: joined.internal_id,
         table,
@@ -642,8 +787,132 @@ fn body_plan(plan: &SelectPlan) -> Option<BodyPlan<'_>> {
         rowid_range,
         sorted,
         order_key_info,
+        result_order,
+        result_top_n,
+        index_seek,
         rows,
     })
+}
+
+/// Extracts a single-branch secondary-index equality prefix seek from `idx` and `seek_def`.
+fn extract_single_index_eq_seek(
+    idx: &crate::schema::Index,
+    seek_def: &SeekDef,
+    table: &BTreeTable,
+) -> Option<MorselIndexSeek> {
+    if idx.ephemeral
+        || idx.where_clause.is_some()
+        || idx.index_method.is_some()
+        || idx.columns.iter().any(|c| c.expr.is_some())
+        || seek_def.skip > 0
+        || seek_def.iter_dir != IterationDirection::Forwards
+    {
+        return None;
+    }
+    let mut eq_exprs: Vec<&Expr> = Vec::new();
+    for constraint in &seek_def.prefix {
+        let (_, expr, _) = constraint.eq.as_ref()?;
+        eq_exprs.push(expr);
+    }
+    if matches!(seek_def.start.op, SeekOp::GE { eq_only: true })
+        && matches!(seek_def.end.op, SeekOp::GT)
+    {
+        if let (SeekKeyComponent::Expr(start_expr), SeekKeyComponent::Expr(end_expr)) =
+            (&seek_def.start.last_component, &seek_def.end.last_component)
+        {
+            if start_expr == end_expr {
+                eq_exprs.push(start_expr);
+            }
+        }
+    }
+    if eq_exprs.is_empty() {
+        return None;
+    }
+    let mut eq_terms = Vec::with_capacity(eq_exprs.len());
+    let mut key_info = Vec::with_capacity(eq_exprs.len());
+    let mut col_affinities = Vec::with_capacity(eq_exprs.len());
+    for (i, expr) in eq_exprs.into_iter().enumerate() {
+        let idx_col = idx.columns.get(i)?;
+        let tbl_col = table.columns().get(idx_col.pos_in_table)?;
+        let affinity = tbl_col.affinity();
+        if !matches!(
+            affinity,
+            Affinity::Integer | Affinity::Real | Affinity::Text
+        ) {
+            return None;
+        }
+        let col_collation = idx_col.collation.unwrap_or_else(|| tbl_col.collation());
+        if !matches!(col_collation, CollationSeq::Binary | CollationSeq::Unset) {
+            return None;
+        }
+        let term = match expr {
+            Expr::Variable(v) => {
+                let idx_1based = std::num::NonZeroUsize::new(usize::try_from(v.index.get()).ok()?)?;
+                MorselIndexKeyTerm::Parameter(idx_1based)
+            }
+            other => {
+                let val = literal(other)?;
+                let same_kind = matches!(
+                    (&val, affinity),
+                    (
+                        Value::Numeric(crate::numeric::Numeric::Integer(_)),
+                        Affinity::Integer
+                    ) | (
+                        Value::Numeric(crate::numeric::Numeric::Float(_)),
+                        Affinity::Real
+                    ) | (Value::Text(_), Affinity::Text)
+                );
+                if !same_kind {
+                    return None;
+                }
+                MorselIndexKeyTerm::Literal(val)
+            }
+        };
+        eq_terms.push(term);
+        key_info.push(KeyInfo {
+            sort_order: idx_col.order,
+            collation: CollationSeq::Binary,
+            nulls_order: None,
+        });
+        col_affinities.push(affinity);
+    }
+    Some(MorselIndexSeek {
+        index_root_page: idx.root_page,
+        eq_terms,
+        key_info,
+        col_affinities,
+    })
+}
+
+/// Extracts a secondary-index equality prefix seek for sorted rowid-list morsel execution.
+/// `allow_search_seek` is `false` for unordered row-returning `Search::Seek` plans where the
+/// planner may have eliminated an `ORDER BY` satisfied by the index order.
+fn extract_index_seek(
+    op: &Operation,
+    table: &BTreeTable,
+    allow_search_seek: bool,
+) -> Option<MorselIndexSeek> {
+    match op {
+        Operation::Search(Search::Seek {
+            index: Some(idx),
+            seek_def,
+        }) if allow_search_seek => extract_single_index_eq_seek(idx, seek_def, table),
+        Operation::MultiIndexScan(multi)
+            if matches!(multi.set_op, SetOperation::Intersection { .. }) =>
+        {
+            for branch in &multi.branches {
+                if let (Some(idx), MultiIndexBranchAccess::Seek { seek_def }) =
+                    (&branch.index, &branch.access)
+                {
+                    if let Some(seek) = extract_single_index_eq_seek(idx, seek_def, table) {
+                        return Some(seek);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// A one-table scan's ORDER BY as its workers sort (or bound with per-worker Top-N heaps under
@@ -1461,26 +1730,30 @@ fn like_filter_expr(
 }
 
 /// Zero-copy raw projected row scan (`SELECT <plain cols/rowid> FROM t WHERE <predicates + LIKE>
-/// [LIMIT N]`, unsorted). Fires only when at least one `LIKE` filter is present (keeping existing
-/// non-LIKE row scans on their established pipelines).
+/// Zero-copy raw-payload row scan shape (`TableRawRows`): handles plain column projections with
+/// simple predicates, `LIKE` filters, secondary-index equality seeks, and plain-column `ORDER BY`
+/// (`[LIMIT N [OFFSET M]]`), decoding only referenced columns without running VDBE opcodes.
 fn shape_raw_rows(plan: &SelectPlan, window: &Window) -> Option<MorselAggregateData> {
-    if !plain_rows(plan) || !plan.order_by.is_empty() {
+    if !plain_rows(plan) {
         return None;
     }
     let [joined] = plan.table_references.joined_tables() else {
         return None;
     };
     let table = stored(joined)?;
-    let mut filter = match &joined.op {
+    let (mut filter, index_seek) = match &joined.op {
         Operation::Scan(Scan::BTreeTable {
             index: None,
             iter_dir: IterationDirection::Forwards,
-        }) => Vec::new(),
+        }) => (Vec::new(), None),
         Operation::Search(Search::Seek {
             index: None,
             seek_def,
-        }) => rowid_bounds(seek_def, rowid_alias(table)?)?,
-        _ => return None,
+        }) => (rowid_bounds(seek_def, rowid_alias(table)?)?, None),
+        other => (
+            Vec::new(),
+            Some(extract_index_seek(other, table, !plan.order_by.is_empty())?),
+        ),
     };
     let columns = table.columns();
     let id = joined.internal_id;
@@ -1523,9 +1796,10 @@ fn shape_raw_rows(plan: &SelectPlan, window: &Window) -> Option<MorselAggregateD
             None
         }
     };
+    let indexed = index_seek.is_some();
     let mut like_filters = Vec::new();
     for term in &plan.where_clause {
-        if term.consumed {
+        if term.consumed && !indexed {
             continue;
         }
         if let Some(lf) = like_filter_expr(&term.expr, id, table) {
@@ -1543,12 +1817,32 @@ fn shape_raw_rows(plan: &SelectPlan, window: &Window) -> Option<MorselAggregateD
             return None;
         }
     }
-    if like_filters.is_empty() {
+    if like_filters.is_empty() && !indexed && plan.order_by.is_empty() {
         return None;
     }
     let mut proj_cols = Vec::new();
     for rc in &plan.result_columns {
         proj_cols.push(column(&rc.expr)?);
+    }
+    let width = proj_cols.len();
+    let mut order = Vec::new();
+    let mut order_key_info = Vec::new();
+    for (expr, sort, nulls) in &plan.order_by {
+        let col_idx = compared(expr)?;
+        let slot = match proj_cols.iter().position(|&c| c == col_idx) {
+            Some(existing) => existing,
+            None => {
+                let pos = proj_cols.len();
+                proj_cols.push(col_idx);
+                pos
+            }
+        };
+        order.push((slot, matches!(sort, SortOrder::Desc)));
+        order_key_info.push(KeyInfo {
+            sort_order: *sort,
+            collation: CollationSeq::Binary,
+            nulls_order: *nulls,
+        });
     }
     let want = window
         .limit
@@ -1577,7 +1871,13 @@ fn shape_raw_rows(plan: &SelectPlan, window: &Window) -> Option<MorselAggregateD
             columns: proj_cols,
             like_filters,
             want,
+            order,
+            order_key_info,
+            width,
         }),
+        index_seek,
+        columnar_only: false,
+        coroutine_slot: None,
         target_pc_serial: crate::vdbe::BranchOffset::Placeholder,
     })
 }
@@ -1599,8 +1899,8 @@ fn shape(plan: &SelectPlan, count: bool, window: &Window) -> Option<MorselAggreg
         return None;
     };
     let table = stored(joined)?;
-    let mut filter = match &joined.op {
-        Operation::Scan(Scan::BTreeTable { index: None, .. }) => Vec::new(),
+    let (mut filter, index_seek, columnar_only) = match &joined.op {
+        Operation::Scan(Scan::BTreeTable { index: None, .. }) => (Vec::new(), None, false),
         Operation::Scan(Scan::BTreeTable {
             index: Some(idx), ..
         }) if count
@@ -1610,13 +1910,23 @@ fn shape(plan: &SelectPlan, count: bool, window: &Window) -> Option<MorselAggreg
             && idx.index_method.is_none()
             && plan.where_clause.is_empty() =>
         {
-            Vec::new()
+            (Vec::new(), None, false)
         }
         Operation::Search(Search::Seek {
             index: None,
             seek_def,
-        }) => rowid_bounds(seek_def, rowid_alias(table)?)?,
-        _ => return None,
+        }) => (rowid_bounds(seek_def, rowid_alias(table)?)?, None, false),
+        Operation::Search(Search::Seek {
+            index: Some(idx),
+            seek_def,
+        }) if seek_def.skip > 0 && idx.where_clause.is_none() && idx.index_method.is_none() => {
+            (Vec::new(), None, true)
+        }
+        other => (
+            Vec::new(),
+            Some(extract_index_seek(other, table, true)?),
+            false,
+        ),
     };
     let columns = table.columns();
     let id = joined.internal_id;
@@ -1664,8 +1974,9 @@ fn shape(plan: &SelectPlan, count: bool, window: &Window) -> Option<MorselAggreg
             None
         }
     };
+    let keep_consumed = index_seek.is_some() || columnar_only;
     for term in &plan.where_clause {
-        if term.consumed {
+        if term.consumed && !keep_consumed {
             continue;
         }
         if !push_where_predicates(
@@ -1795,6 +2106,9 @@ fn shape(plan: &SelectPlan, count: bool, window: &Window) -> Option<MorselAggreg
         result_order,
         result_top_n,
         raw_rows: None,
+        index_seek,
+        columnar_only,
+        coroutine_slot: None,
         target_pc_serial: crate::vdbe::BranchOffset::Placeholder,
     })
 }
@@ -2081,8 +2395,17 @@ fn plain_any_allow_distinct(plan: &SelectPlan, count: bool) -> bool {
         Some(SimpleAggregate::Count) => !count,
         Some(SimpleAggregate::MinMax(_)) => true,
     };
+    let supported_dest = matches!(
+        plan.query_destination,
+        QueryDestination::ResultRows
+            | QueryDestination::CoroutineYield { .. }
+            | QueryDestination::EphemeralTable {
+                rowid_mode: EphemeralRowidMode::Auto,
+                ..
+            }
+    );
     !(plan.contains_constant_false_condition
-        || !matches!(plan.query_destination, QueryDestination::ResultRows)
+        || !supported_dest
         || !plan.values.is_empty()
         || plan.window.is_some()
         || !plan.non_from_clause_subqueries.is_empty()
@@ -2158,7 +2481,7 @@ fn outputs_with_buckets<'p>(
     let mut group_by = Vec::new();
     let mut group_exprs: Vec<&'p Expr> = Vec::new();
     if let Some(group) = &plan.group_by {
-        if group.having.is_some() {
+        if group.having.is_some() && having_terms(plan, 0).is_none() {
             return None;
         }
         for (slot, expr) in group.exprs.iter().enumerate() {
@@ -2175,14 +2498,22 @@ fn outputs_with_buckets<'p>(
     }
     let mut aggregates = Vec::new();
     for aggregate in &plan.aggregates {
+        let is_distinct = matches!(aggregate.distinctness, Distinctness::Distinct { .. });
         if aggregate.filter_expr.is_some()
-            || !matches!(aggregate.distinctness, Distinctness::NonDistinct)
+            || (is_distinct
+                && (!matches!(aggregate.func, AggFunc::Count) || aggregate.args.len() != 1))
         {
             return None;
         }
         aggregates.push(match (&aggregate.func, aggregate.args.as_slice()) {
             (AggFunc::Count0, []) => Aggregate::CountStar,
-            (AggFunc::Count, [arg]) => Aggregate::Count(column(arg)?),
+            (AggFunc::Count, [arg]) => {
+                if is_distinct {
+                    Aggregate::CountDistinct(column(arg)?)
+                } else {
+                    Aggregate::Count(column(arg)?)
+                }
+            }
             (AggFunc::Sum, [arg]) => match summed(arg) {
                 Some(at) => Aggregate::Sum(at),
                 None => Aggregate::SumCase(case(arg)?),
@@ -2696,6 +3027,9 @@ fn shape_join<'p>(
         result_order,
         result_top_n,
         raw_rows: None,
+        index_seek: None,
+        columnar_only: false,
+        coroutine_slot: None,
         target_pc_serial: crate::vdbe::BranchOffset::Placeholder,
     };
     let looped = BodyPlan {
@@ -2714,6 +3048,9 @@ fn shape_join<'p>(
         rowid_range: (None, None),
         sorted: None,
         order_key_info,
+        result_order: Vec::new(),
+        result_top_n: None,
+        index_seek: None,
         rows: rows_mode,
     };
     Some((data, looped))
@@ -3115,6 +3452,9 @@ fn shape_chain(
         result_order: Vec::new(),
         result_top_n: None,
         raw_rows: None,
+        index_seek: None,
+        columnar_only: false,
+        coroutine_slot: None,
         target_pc_serial: crate::vdbe::BranchOffset::Placeholder,
     };
     let looped = BodyPlan {
@@ -3134,6 +3474,9 @@ fn shape_chain(
         rowid_range: (None, None),
         sorted: None,
         order_key_info,
+        result_order: Vec::new(),
+        result_top_n: None,
+        index_seek: None,
         rows: rows_mode,
     };
     Some((data, looped))

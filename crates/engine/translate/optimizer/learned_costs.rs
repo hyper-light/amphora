@@ -810,6 +810,7 @@ pub(crate) struct LearnedCosts {
     /// runs append to their batch without acquiring `rates` until a batch closes.
     batch_means: AtomicBool,
     /// Which runs of each sampled operation are timed (step 3a).
+    row: Sampling,
     seek: Sampling,
     rowid_seek: Sampling,
     hash_build: Sampling,
@@ -961,6 +962,11 @@ impl LearnedCosts {
     }
 
     fn from_rates(rates: &Rates) -> Self {
+        let row_epoch = if rates.row.epoch > 0.0 {
+            rates.row.epoch
+        } else {
+            rates.seek.epoch
+        };
         let rowid_epoch = if rates.rowid_seek.epoch > 0.0 {
             rates.rowid_seek.epoch
         } else {
@@ -975,6 +981,7 @@ impl LearnedCosts {
             rates: Mutex::new(*rates),
             snapshot: ArcSwap::from_pointee(WeightsSnapshot::from_rates(rates)),
             batch_means: AtomicBool::new(rates.seek.rule == WeightRule::BatchMeans),
+            row: Sampling::new(row_epoch),
             seek: Sampling::new(rates.seek.epoch),
             rowid_seek: Sampling::new(rowid_epoch),
             hash_build: Sampling::new(rates.hash_build.epoch),
@@ -1011,6 +1018,34 @@ impl LearnedCosts {
             })
             .unwrap_or(0);
         self.page.sampled(run).then(PageReadTimer::start)
+    }
+
+    /// Whether to time this in-memory B-tree row step (`op_next`), counted per thread so
+    /// non-sampled rows execute zero `Instant::now()` calls and write no shared cache line.
+    /// Keeps `Work::Row` on the same runtime VDBE scale as `Work::Seek` / `Work::HashBuild`.
+    #[inline]
+    pub(crate) fn sampled_row(&self) -> bool {
+        thread_local! {
+            static ROW_RUNS: Cell<u64> = const { Cell::new(0) };
+        }
+        let run = ROW_RUNS
+            .try_with(|c| {
+                let r = c.get();
+                c.set(r.wrapping_add(1));
+                r
+            })
+            .unwrap_or(0);
+        self.row.sampled(run)
+    }
+
+    /// Records a timed batch of `units` cached B-tree row steps taking `nanos` total (`Work::Row`).
+    pub(crate) fn observe_sampled_row_batch(&self, units: f64, nanos: f64) {
+        if !(units.is_finite() && units > 0.0 && nanos.is_finite() && nanos > 0.0) {
+            return;
+        }
+        self.observe(Work::Row, units, nanos);
+        self.row
+            .add(nanos / units, self.row.epoch, self.timing_nanos);
     }
 
     /// Whether to time this in-memory cached page fetch (`Pager::read_page_into`), counted per
@@ -1100,12 +1135,13 @@ impl LearnedCosts {
 
     fn sampling(&self, work: Work) -> Option<&Sampling> {
         match work {
+            Work::Row => Some(&self.row),
             Work::Seek => Some(&self.seek),
             Work::RowidSeek => Some(&self.rowid_seek),
             Work::HashBuild => Some(&self.hash_build),
             Work::HashProbe => Some(&self.hash_probe),
             Work::CachedPage => Some(&self.cached_page),
-            Work::Row | Work::Sort | Work::BloomProbe | Work::WhereStep | Work::PageRead => None,
+            Work::Sort | Work::BloomProbe | Work::WhereStep | Work::PageRead => None,
         }
     }
 
