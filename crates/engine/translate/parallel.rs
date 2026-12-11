@@ -161,6 +161,7 @@ pub(crate) fn emit_morsel_hook_with_dest(
                     date_buckets: Vec::new(),
                     result_order: looped.result_order.clone(),
                     result_top_n: looped.result_top_n,
+                    having_filters: Vec::new(),
                     raw_rows: None,
                     semi_anti: None,
                     index_seek: looped.index_seek.clone(),
@@ -240,7 +241,27 @@ pub(crate) fn emit_morsel_hook_with_dest(
     // row loop to test its terms on.
     let having = plan.group_by.as_ref().is_some_and(|g| g.having.is_some());
     let mut data = data;
-    let count = if having {
+    let coroutine_slot = match plan.query_destination {
+        QueryDestination::CoroutineYield { yield_reg, .. } => Some(yield_reg),
+        _ => None,
+    };
+    let mut pushed_having = false;
+    if having {
+        if let Some(raw_terms) = having_terms(plan, 0) {
+            if let Some(preds) = lower_having_predicates(&raw_terms, 0, data.group_by.len()) {
+                data.having_filters = preds;
+                if !data.result_order.is_empty() && data.result_top_n.is_none() {
+                    data.result_top_n = window
+                        .limit
+                        .map(|lim| lim.saturating_add(window.offset))
+                        .and_then(|n| usize::try_from(n).ok());
+                }
+                pushed_having = true;
+            }
+        }
+    }
+    let vdbe_having = having && !pushed_having;
+    let count = if vdbe_having {
         let keys = data.group_by.len();
         for at in 0..plan.aggregates.len() {
             data.result_map.push(keys.checked_add(at).ok_or_else(|| {
@@ -251,15 +272,11 @@ pub(crate) fn emit_morsel_hook_with_dest(
     } else {
         shown
     };
-    let dest_start = match (having, fixed_dest_start) {
+    let dest_start = match (vdbe_having, fixed_dest_start) {
         (false, Some(reg)) => reg,
         _ => program.alloc_registers(count),
     };
-    let coroutine_slot = match plan.query_destination {
-        QueryDestination::CoroutineYield { yield_reg, .. } => Some(yield_reg),
-        _ => None,
-    };
-    let having_terms = if having {
+    let having_terms = if vdbe_having {
         let first = dest_start.checked_add(shown).ok_or_else(|| {
             crate::LimboError::InternalError("a HAVING's register overflows".into())
         })?;
@@ -340,7 +357,7 @@ pub(crate) fn emit_morsel_hook_with_dest(
             decrement_by: 1,
         });
     }
-    let emit_start = if let (true, Some(target)) = (having, fixed_dest_start) {
+    let emit_start = if let (true, Some(target)) = (vdbe_having, fixed_dest_start) {
         if let Some(extra) = shown.checked_sub(1) {
             program.emit_insn(Insn::Copy {
                 src_reg: dest_start,
@@ -1137,6 +1154,78 @@ fn having_terms(plan: &SelectPlan, first: usize) -> Option<Vec<Expr>> {
         terms.push(term);
     }
     Some(terms)
+}
+
+/// Lowers simple aggregate-comparison `HAVING` terms (where `having_terms` already mapped
+/// aggregate `i` to `Expr::Register(first + i)`) into [`Predicate`]s evaluated inside
+/// `morsel_rows` strictly before `result_top_n` selection and `OFFSET`.
+fn lower_having_predicates(terms: &[Expr], first: usize, keys: usize) -> Option<Vec<Predicate>> {
+    let mut out = Vec::with_capacity(terms.len());
+    for term in terms {
+        match term {
+            Expr::IsNull(inner) => {
+                let Expr::Register(reg) = inner.as_ref() else {
+                    return None;
+                };
+                let col = keys.checked_add(reg.checked_sub(first)?)?;
+                out.push(Predicate::IsNull { column: col });
+            }
+            Expr::NotNull(inner) => {
+                let Expr::Register(reg) = inner.as_ref() else {
+                    return None;
+                };
+                let col = keys.checked_add(reg.checked_sub(first)?)?;
+                out.push(Predicate::NotNull { column: col });
+            }
+            Expr::Binary(left, op, right) => {
+                let cmp = match op {
+                    Operator::Less => CmpOp::Lt,
+                    Operator::LessEquals => CmpOp::Le,
+                    Operator::Equals => CmpOp::Eq,
+                    Operator::NotEquals => CmpOp::Ne,
+                    Operator::Greater => CmpOp::Gt,
+                    Operator::GreaterEquals => CmpOp::Ge,
+                    _ => return None,
+                };
+                let flipped = match cmp {
+                    CmpOp::Lt => CmpOp::Gt,
+                    CmpOp::Le => CmpOp::Ge,
+                    CmpOp::Eq => CmpOp::Eq,
+                    CmpOp::Ne => CmpOp::Ne,
+                    CmpOp::Gt => CmpOp::Lt,
+                    CmpOp::Ge => CmpOp::Le,
+                };
+                let (reg, eff_op, rhs) = match (left.as_ref(), right.as_ref()) {
+                    (Expr::Register(r), other) => (*r, cmp, other),
+                    (other, Expr::Register(r)) => (*r, flipped, other),
+                    _ => return None,
+                };
+                let col = keys.checked_add(reg.checked_sub(first)?)?;
+                if let Expr::Variable(var) = rhs {
+                    let index =
+                        std::num::NonZeroUsize::new(usize::try_from(var.index.get()).ok()?)?;
+                    out.push(Predicate::Parameter {
+                        column: col,
+                        op: eff_op,
+                        index,
+                        affinity: Affinity::None,
+                    });
+                } else {
+                    let value = literal(rhs)?;
+                    if matches!(value, Value::Null) {
+                        return None;
+                    }
+                    out.push(Predicate::Compare {
+                        column: col,
+                        op: eff_op,
+                        value,
+                    });
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 /// The FILTER expressions of `agg_filters`, for [`body_reads`] (lane qs6-17).
@@ -2177,6 +2266,7 @@ fn shape_raw_rows(plan: &SelectPlan, window: &Window) -> Option<MorselAggregateD
         date_buckets: Vec::new(),
         result_order: Vec::new(),
         result_top_n: None,
+        having_filters: Vec::new(),
         raw_rows: Some(MorselRawRows {
             columns: proj_cols,
             like_filters,
@@ -2429,6 +2519,7 @@ fn shape_semi_anti(plan: &SelectPlan, window: &Window) -> Option<MorselAggregate
             date_buckets: Vec::new(),
             result_order: Vec::new(),
             result_top_n: None,
+            having_filters: Vec::new(),
             raw_rows: None,
             semi_anti: Some(Box::new(MorselSemiAnti {
                 is_anti,
@@ -2651,6 +2742,7 @@ fn shape_semi_anti(plan: &SelectPlan, window: &Window) -> Option<MorselAggregate
         date_buckets: Vec::new(),
         result_order: Vec::new(),
         result_top_n: None,
+        having_filters: Vec::new(),
         raw_rows: None,
         semi_anti: Some(Box::new(MorselSemiAnti {
             is_anti,
@@ -2898,6 +2990,7 @@ fn shape(plan: &SelectPlan, count: bool, window: &Window) -> Option<MorselAggreg
         date_buckets,
         result_order,
         result_top_n,
+        having_filters: Vec::new(),
         raw_rows: None,
         semi_anti: None,
         index_seek,
@@ -3493,6 +3586,7 @@ fn shape_join<'p>(
     let mut tables: Vec<&BTreeTable> = Vec::new();
     // Each table's rowid range, `(None, None)` where it is read whole (lane qs6-17).
     let mut ranges: Vec<(Option<i64>, Option<i64>)> = Vec::new();
+    let mut param_rowid_filters: Vec<Vec<Predicate>> = Vec::new();
     // An outer join (lane qs6-12): its table and which rows it keeps that match nothing.
     let mut outer: Option<(usize, MorselOuter)> = None;
     for (at, table) in joined.iter().enumerate() {
@@ -3508,11 +3602,21 @@ fn shape_join<'p>(
             }
             outer = Some((at, kind));
         }
+        let bt = stored(table)?;
+        let mut seek_preds = Vec::new();
         match &table.op {
             Operation::Scan(Scan::BTreeTable { index: None, .. }) => {}
             // A forward search by a rowid range between literals reads the leaves that hold it
             // (lane qs6-17); every term is tested on the joined row, the range's among them.
             op if scanned_rowids(op).is_some() => {}
+            // Parameterized primary-key range seek on the driving inner-join aggregate table
+            // (e.g. `WHERE i.id BETWEEN ? AND ?` on a PK star join) binds `rowid_range` at runtime.
+            Operation::Search(Search::Seek {
+                index: None,
+                seek_def,
+            }) if outer.is_none() && !rows_mode => {
+                seek_preds = rowid_bounds(seek_def, rowid_alias(bt)?)?;
+            }
             // A seek in an index the statement builds from the whole table reads it whole too.
             Operation::Search(Search::Seek {
                 index: Some(index), ..
@@ -3538,8 +3642,9 @@ fn shape_join<'p>(
             }
             _ => return None,
         }
-        tables.push(stored(table)?);
+        tables.push(bt);
         ranges.push(scanned_rowids(&table.op).unwrap_or((None, None)));
+        param_rowid_filters.push(seek_preds);
     }
     // A range's leaves drop the rows it leaves out before the join, right only where each would
     // fail a term of an inner join; in an outer join the range is read whole, and the terms decide
@@ -3619,7 +3724,7 @@ fn shape_join<'p>(
     // every row the join reads): an equality of two tables' columns, a filter on one table, or
     // a term the loop body tests on the joined row.
     let mut edges: Vec<((usize, usize), (usize, usize))> = Vec::new();
-    let mut filters: Vec<Vec<Predicate>> = tables.iter().map(|_| Vec::new()).collect();
+    let mut filters: Vec<Vec<Predicate>> = param_rowid_filters;
     let mut residual: Vec<&Expr> = Vec::new();
     let mut on_terms: Vec<&Expr> = Vec::new();
     for term in &plan.where_clause {
@@ -3828,6 +3933,7 @@ fn shape_join<'p>(
         date_buckets: Vec::new(),
         result_order,
         result_top_n,
+        having_filters: Vec::new(),
         raw_rows: None,
         semi_anti: None,
         index_seek: None,
@@ -4254,6 +4360,7 @@ fn shape_chain(
         date_buckets: Vec::new(),
         result_order: Vec::new(),
         result_top_n: None,
+        having_filters: Vec::new(),
         raw_rows: None,
         semi_anti: None,
         index_seek: None,

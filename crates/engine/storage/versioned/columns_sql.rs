@@ -45,8 +45,8 @@
 use super::blink::Descender;
 use super::columns::scan::{
     cell_to_value, eval_filter_mask_u64, order, scan_matching_rows, select_granule_rows, Agg,
-    BloomPushdown, Cache, Cell, Counts, Data, Decode, Filter, Granule, KeyRange, Op, OverlayScope,
-    Placed, Plan, Query, RecordTransform, Records, Sources, Summary, Wanted,
+    BloomPushdown, Cache, Cell, Counts, Data, Decode, Filter, Granule, KbnAvg, KbnSum, KeyRange,
+    Op, OverlayScope, Placed, Plan, Query, RecordTransform, Records, Sources, Summary, Wanted,
 };
 use super::columns::{
     as_u64, sized_for_retry, Block, Columns, Feed, Packed, RowSink, Rows, Rowset,
@@ -1238,7 +1238,7 @@ impl CopiesInner {
         }
     }
 
-    fn has(&self, tree: u64) -> bool {
+    pub(crate) fn has(&self, tree: u64) -> bool {
         if self
             .resident_tables
             .load(std::sync::atomic::Ordering::Acquire)
@@ -1755,7 +1755,7 @@ impl<B: Block> CopyScan<B> for OnCores<'_> {
             q
         };
         if q.in_row_order() {
-            let ran = Plan { granules, query: q }.run_all();
+            let ran = Plan { granules, query: q }.run_in_row_order(self.mode);
             return match ran {
                 Ok((answer, counts)) => Ok(Scanned {
                     answer,
@@ -2880,15 +2880,93 @@ fn granule_col_i64_key(
 pub(crate) struct RawRowsResidentReq<'a> {
     pub data: &'a MorselAggregateData,
     pub raw_rows: &'a crate::vdbe::insn::MorselRawRows,
+    pub like_filters: &'a [crate::vdbe::morsel_scan::BoundLikeFilter],
     pub json_int_filters: &'a [crate::vdbe::morsel_scan::BoundJsonIntFilter],
     pub int_in_filters: &'a [(usize, crate::vdbe::morsel_scan::DirectKeyIndex)],
     pub program: &'a crate::vdbe::Program,
     pub pager: &'a Arc<crate::Pager>,
 }
 
-/// Evaluates `MorselRawRows` (`filter`, `Truthy`, `int_in_filters`, `json_int_filters`, optional
-/// `ORDER BY` Top-N / `LIMIT`) directly on an ALREADY-RESIDENT built column copy (never triggers
-/// rent or cold rebuilds). Returns `Ok(None)` when no copy is resident or fallback is needed.
+/// Returns true when `p` is an integer rowid bound already strictly enforced by `rowid_range`.
+#[inline]
+fn predicate_implied_by_rowid_range(
+    p: &Predicate,
+    rowid_alias: Option<usize>,
+    rowid_range: (Option<i64>, Option<i64>),
+) -> bool {
+    let Some(alias) = rowid_alias else {
+        return false;
+    };
+    let Predicate::Compare { column, op, value } = p else {
+        return false;
+    };
+    if *column != alias {
+        return false;
+    }
+    let Value::Numeric(Numeric::Integer(v)) = *value else {
+        return false;
+    };
+    match op {
+        CmpOp::Ge => rowid_range.0.is_some_and(|lo| lo >= v),
+        CmpOp::Gt => rowid_range.0.is_some_and(|lo| lo > v),
+        CmpOp::Le => rowid_range.1.is_some_and(|hi| hi <= v),
+        CmpOp::Lt => rowid_range.1.is_some_and(|hi| hi < v),
+        CmpOp::Eq => rowid_range.0 == Some(v) && rowid_range.1 == Some(v),
+        CmpOp::Ne => false,
+    }
+}
+
+#[inline]
+fn i64_order_bits(v: i64, desc: bool) -> u64 {
+    let asc = v.cast_unsigned() ^ (1u64 << 63);
+    if desc {
+        !asc
+    } else {
+        asc
+    }
+}
+
+#[inline]
+fn f64_order_bits(v: f64, desc: bool) -> Option<u64> {
+    if v.is_nan() {
+        return None;
+    }
+    let norm = if v == 0.0 { 0.0f64 } else { v };
+    let bits = norm.to_bits();
+    let asc = if (bits & (1u64 << 63)) != 0 {
+        !bits
+    } else {
+        bits ^ (1u64 << 63)
+    };
+    Some(if desc { !asc } else { asc })
+}
+
+/// Extracts `(lo_byte, hi_byte, inner_bytes)` when `pattern` is a pure `%ascii_literal%`
+/// substring LIKE pattern without escape or `_` wildcards.
+fn simple_ascii_contains_like(pattern: &str, escape: Option<char>) -> Option<(u8, u8, &[u8])> {
+    if escape.is_some() || !pattern.is_ascii() {
+        return None;
+    }
+    let bytes = pattern.as_bytes();
+    if bytes.len() < 3 || bytes.first() != Some(&b'%') || bytes.last() != Some(&b'%') {
+        return None;
+    }
+    let inner = bytes.get(1..bytes.len().saturating_sub(1))?;
+    if inner.is_empty() || inner.contains(&b'%') || inner.contains(&b'_') || inner.contains(&0) {
+        return None;
+    }
+    let &first = inner.first()?;
+    Some((
+        first.to_ascii_lowercase(),
+        first.to_ascii_uppercase(),
+        inner,
+    ))
+}
+
+/// Evaluates `MorselRawRows` (`filter`, `like_filters`, `Truthy`, `int_in_filters`,
+/// `json_int_filters`, optional `ORDER BY` Top-N / `LIMIT`) directly on an ALREADY-RESIDENT built
+/// column copy (never triggers rent or cold rebuilds). Returns `Ok(None)` when no copy is
+/// resident or fallback is needed.
 pub(crate) fn aggregate_raw_rows_resident(
     switch: &Switch,
     req: &RawRowsResidentReq<'_>,
@@ -2896,18 +2974,27 @@ pub(crate) fn aggregate_raw_rows_resident(
     let RawRowsResidentReq {
         data,
         raw_rows,
+        like_filters,
         json_int_filters,
         int_in_filters,
         program,
         pager,
     } = *req;
-    if !raw_rows.like_filters.is_empty() || !data.defaults.is_empty() || data.root_page <= 1 {
+    if !data.defaults.is_empty() || data.root_page <= 1 {
         return Ok(None);
     }
-    if json_int_filters.iter().any(|f| f.target.is_none())
+    if like_filters
+        .iter()
+        .any(|f| matches!(f, crate::vdbe::morsel_scan::BoundLikeFilter::AlwaysFalse))
+        || json_int_filters.iter().any(|f| f.target.is_none())
         || int_in_filters.iter().any(|(_, set)| set.is_empty())
     {
         return Ok(Some((Vec::new(), 0)));
+    }
+    // Only route LIKE filters through the resident column copy when unsorted + LIMIT-bounded so
+    // block-wave scanning decodes only the prefix of text blocks needed to satisfy LIMIT.
+    if !like_filters.is_empty() && (!raw_rows.order.is_empty() || raw_rows.want.is_none()) {
+        return Ok(None);
     }
     switch.refresh_if_needed();
     let gen = switch.pinned_generation();
@@ -2955,6 +3042,9 @@ pub(crate) fn aggregate_raw_rows_resident(
     let mut truthy_cols = Vec::new();
     let mut wanted_cols = Vec::new();
     for p in &data.filter {
+        if predicate_implied_by_rowid_range(p, data.rowid_alias, data.rowid_range) {
+            continue;
+        }
         match p {
             Predicate::Compare { column, op, value } => {
                 base_filters.push(Filter::Cmp {
@@ -2994,6 +3084,13 @@ pub(crate) fn aggregate_raw_rows_resident(
             Predicate::Parameter { .. } => return Ok(None),
         }
     }
+    for lf in like_filters {
+        if let crate::vdbe::morsel_scan::BoundLikeFilter::Match { column, .. } = lf {
+            if *column < data.columns && !wanted_cols.contains(column) {
+                wanted_cols.push(*column);
+            }
+        }
+    }
     for (col, _) in int_in_filters {
         if *col < data.columns && !wanted_cols.contains(col) {
             wanted_cols.push(*col);
@@ -3023,6 +3120,286 @@ pub(crate) fn aggregate_raw_rows_resident(
         rowid_alias: data.rowid_alias,
         reals: &data.reals,
     };
+    let want = raw_rows
+        .want
+        .map(|w| usize::try_from(w).unwrap_or(usize::MAX));
+
+    // Streaming parallel block-wave fast path for unsorted LIMIT-bounded single ASCII `%word%` LIKE
+    // (e.g. `SELECT id FROM items WHERE body LIKE '%zephyr%' LIMIT 20`): decodes only the prefix
+    // of blocks needed to fill `want` and scans each granule's contiguous UTF-8 buffer via SIMD
+    // `memchr::memchr2` across `morsel_worker_pool()`.
+    if let (
+        [crate::vdbe::morsel_scan::BoundLikeFilter::Match {
+            column: like_col,
+            pattern,
+            escape,
+            negated: false,
+        }],
+        Some(limit_want),
+    ) = (like_filters, want)
+    {
+        if base_filters.is_empty()
+            && truthy_cols.is_empty()
+            && int_in_filters.is_empty()
+            && json_int_filters.is_empty()
+            && data.rowid_alias != Some(*like_col)
+        {
+            if let Some((lo_b, hi_b, inner)) = simple_ascii_contains_like(pattern, *escape) {
+                let total_blocks = copy.columns.block_count_at(snap.start);
+                if total_blocks > 0 {
+                    let pool = crate::vdbe::morsel::morsel_worker_pool();
+                    let wave_blocks = if program.connection.parallel_mode() == ParallelMode::On {
+                        pool.map_or(1, |p| p.cores().get()).max(1)
+                    } else {
+                        1
+                    };
+                    let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(limit_want);
+                    let mut scan_counts = Counts::default();
+                    let mut total_sources = Sources::default();
+                    let mut fallback = false;
+                    let mut b_pos = 0usize;
+                    let pat_owned = pattern.clone();
+                    let esc_copy = *escape;
+                    let inner_owned: Arc<[u8]> = Arc::from(inner);
+
+                    struct LikeWaveTask {
+                        granules: Vec<Placed>,
+                        key_range: KeyRange,
+                        like_col: usize,
+                        lo_b: u8,
+                        hi_b: u8,
+                        inner: Arc<[u8]>,
+                        pattern: String,
+                        escape: Option<char>,
+                        next: std::sync::atomic::AtomicUsize,
+                        hits:
+                            Vec<crate::sync::Mutex<Option<std::result::Result<Vec<usize>, bool>>>>,
+                    }
+
+                    impl LikeWaveTask {
+                        fn work(&self) {
+                            let Ok(mut compiled) = crate::vdbe::value::CompiledLike::compile_owned(
+                                self.pattern.clone(),
+                                self.escape,
+                            ) else {
+                                return;
+                            };
+                            loop {
+                                let idx =
+                                    self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(placed) = self.granules.get(idx) else {
+                                    break;
+                                };
+                                let g = &placed.granule;
+                                let row_range = self.key_range.row_range(g);
+                                if row_range.is_empty() {
+                                    if let Some(slot) = self.hits.get(idx) {
+                                        *slot.lock() = Some(Ok(Vec::new()));
+                                    }
+                                    continue;
+                                }
+                                let Some(vec) = g.column(self.like_col) else {
+                                    if let Some(slot) = self.hits.get(idx) {
+                                        *slot.lock() = Some(Ok(Vec::new()));
+                                    }
+                                    continue;
+                                };
+                                let Data::Text { bytes, offsets } = &vec.data else {
+                                    if let Some(slot) = self.hits.get(idx) {
+                                        *slot.lock() = Some(Err(true));
+                                    }
+                                    continue;
+                                };
+                                let mut matched = Vec::new();
+                                let mut err_flag = false;
+                                let mut byte_pos = offsets.get(row_range.start).unwrap_or(0);
+                                let end_byte = offsets.get(row_range.end).unwrap_or(bytes.len());
+                                let search_slice = bytes.get(..end_byte).unwrap_or(bytes);
+                                let inner_len = self.inner.len();
+                                while byte_pos < search_slice.len() {
+                                    let Some(tail) = search_slice.get(byte_pos..) else {
+                                        break;
+                                    };
+                                    let Some(rel) = memchr::memchr2(self.lo_b, self.hi_b, tail)
+                                    else {
+                                        break;
+                                    };
+                                    let hit = byte_pos.saturating_add(rel);
+                                    let Some((row_idx, _row_start, row_end)) =
+                                        offsets.row_at_byte(hit)
+                                    else {
+                                        byte_pos = hit.saturating_add(1);
+                                        continue;
+                                    };
+                                    if row_idx < row_range.start {
+                                        byte_pos = row_end.max(hit.saturating_add(1));
+                                        continue;
+                                    }
+                                    if row_idx >= row_range.end {
+                                        break;
+                                    }
+                                    if hit.saturating_add(inner_len) > row_end {
+                                        byte_pos = row_end.max(hit.saturating_add(1));
+                                        continue;
+                                    }
+                                    let Some(cand) = bytes.get(hit..hit.saturating_add(inner_len))
+                                    else {
+                                        byte_pos = row_end.max(hit.saturating_add(1));
+                                        continue;
+                                    };
+                                    if !cand.eq_ignore_ascii_case(&self.inner) {
+                                        byte_pos = hit.saturating_add(1);
+                                        continue;
+                                    }
+                                    if let Some(row_bytes) = vec.text_bytes(row_idx) {
+                                        match compiled.matches_raw_text(row_bytes) {
+                                            Ok(true) => matched.push(row_idx),
+                                            Ok(false) => {}
+                                            Err(_) => {
+                                                err_flag = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    byte_pos = row_end.max(hit.saturating_add(1));
+                                }
+                                if let Some(slot) = self.hits.get(idx) {
+                                    *slot.lock() = if err_flag {
+                                        Some(Err(true))
+                                    } else {
+                                        Some(Ok(matched))
+                                    };
+                                }
+                            }
+                        }
+                    }
+
+                    impl crate::vdbe::morsel::PoolTask for LikeWaveTask {
+                        fn run_worker(&self, _helper_slot: usize) {
+                            self.work();
+                        }
+                    }
+
+                    while b_pos < total_blocks && out_rows.len() < limit_want {
+                        let b_end = b_pos.saturating_add(wave_blocks).min(total_blocks);
+                        let (wave_granules, wave_src) =
+                            match copy.columns.granules_block_slice_with_overlay(
+                                snap.start,
+                                &at,
+                                &dec,
+                                &copy.cache,
+                                OverlayScope {
+                                    keys: &key_range,
+                                    wanted: &wanted,
+                                    overlay_keys: &probe_overlay,
+                                    budget: Some(&budget),
+                                },
+                                Some(b_pos..b_end),
+                            ) {
+                                Ok(res) => res,
+                                Err(LimboError::MemoryBudget(_)) => return Ok(None),
+                                Err(err) => return Err(err),
+                            };
+                        total_sources.cached = total_sources.cached.saturating_add(wave_src.cached);
+                        total_sources.decoded =
+                            total_sources.decoded.saturating_add(wave_src.decoded);
+                        total_sources.changed =
+                            total_sources.changed.saturating_add(wave_src.changed);
+                        total_sources.skipped =
+                            total_sources.skipped.saturating_add(wave_src.skipped);
+                        b_pos = b_end;
+                        if wave_granules.is_empty() {
+                            continue;
+                        }
+                        let mut hit_slots = Vec::with_capacity(wave_granules.len());
+                        for _ in 0..wave_granules.len() {
+                            hit_slots.push(crate::sync::Mutex::new(None));
+                        }
+                        let task = Arc::new(LikeWaveTask {
+                            granules: wave_granules,
+                            key_range: key_range.clone(),
+                            like_col: *like_col,
+                            lo_b,
+                            hi_b,
+                            inner: Arc::clone(&inner_owned),
+                            pattern: pat_owned.clone(),
+                            escape: esc_copy,
+                            next: std::sync::atomic::AtomicUsize::new(0),
+                            hits: hit_slots,
+                        });
+                        let workers = wave_blocks.min(task.granules.len()).max(1);
+                        if workers > 1 {
+                            if let Some(p) = pool {
+                                let caller_task = Arc::clone(&task);
+                                let _ =
+                                    p.run_wave_with_caller(Arc::clone(&task), workers, move || {
+                                        caller_task.work();
+                                    });
+                            } else {
+                                task.work();
+                            }
+                        } else {
+                            task.work();
+                        }
+                        for (idx, placed) in task.granules.iter().enumerate() {
+                            scan_counts.rows =
+                                scan_counts.rows.saturating_add(as_u64(placed.granule.rows));
+                            let Some(res) = task.hits.get(idx).and_then(|m| m.lock().take()) else {
+                                fallback = true;
+                                break;
+                            };
+                            let matched_rows = match res {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    fallback = true;
+                                    break;
+                                }
+                            };
+                            for row_idx in matched_rows {
+                                let mut row_buf = Vec::with_capacity(raw_rows.columns.len());
+                                for &col in &raw_rows.columns {
+                                    let v = if data.rowid_alias == Some(col) {
+                                        Value::from_i64(placed.granule.rowid_at(row_idx)?)
+                                    } else {
+                                        cell_to_value(placed.granule.cell_at(col, row_idx))?
+                                    };
+                                    row_buf.push(v);
+                                }
+                                if raw_rows.width < row_buf.len() {
+                                    row_buf.truncate(raw_rows.width);
+                                }
+                                out_rows.push(row_buf);
+                                if out_rows.len() >= limit_want {
+                                    break;
+                                }
+                            }
+                            if out_rows.len() >= limit_want {
+                                break;
+                            }
+                        }
+                        if fallback {
+                            break;
+                        }
+                    }
+                    if !fallback {
+                        if let Some(shared) = shared_txn {
+                            let mut guard = shared.lock();
+                            let txn = guard.as_mut().ok_or_else(ended)?;
+                            db.v.keep_read(txn, tree, None, None)?;
+                        } else if let Some(own) = own_snap {
+                            own.close()?;
+                        }
+                        count_copy(copies, &scan_counts, &total_sources);
+                        return Ok(Some((out_rows, scan_counts.rows)));
+                    }
+                }
+            }
+        }
+    }
+    if !like_filters.is_empty() {
+        return Ok(None);
+    }
+
     let (granules, sources) = match copy.columns.granules_with_overlay(
         snap.start,
         &at,
@@ -3040,9 +3417,6 @@ pub(crate) fn aggregate_raw_rows_resident(
         Err(err) => return Err(err),
     };
 
-    let want = raw_rows
-        .want
-        .map(|w| usize::try_from(w).unwrap_or(usize::MAX));
     let mut keys = Vec::with_capacity(raw_rows.order.len());
     for (idx, &(col, desc)) in raw_rows.order.iter().enumerate() {
         let ki = raw_rows
@@ -3065,6 +3439,199 @@ pub(crate) fn aggregate_raw_rows_resident(
     } else {
         None
     };
+
+    // Fast typed numeric sort path for unfiltered/key-range sorted projections without LIMIT
+    // (e.g., `window_row_number` inner scan `ORDER BY grp ASC, price DESC`), avoiding per-row
+    // `Value` cloning and generic `cmp_in_column` during sort.
+    if !keys.is_empty()
+        && keys.len() <= 2
+        && top_n.is_none()
+        && base_filters.is_empty()
+        && truthy_cols.is_empty()
+        && int_in_filters.is_empty()
+        && json_int_filters.is_empty()
+        && keys.iter().all(|(_, ki)| {
+            matches!(
+                ki.collation,
+                crate::translate::collate::CollationSeq::Binary
+                    | crate::translate::collate::CollationSeq::Unset
+            )
+        })
+    {
+        let mut typed_ok = true;
+        let mut est_rows = 0usize;
+        for placed in &granules {
+            let g = &placed.granule;
+            let rr = key_range.row_range(g);
+            if rr.is_empty() {
+                continue;
+            }
+            est_rows = est_rows.saturating_add(rr.len());
+            for &(out_col, _) in &keys {
+                let Some(&tbl_col) = raw_rows.columns.get(out_col) else {
+                    typed_ok = false;
+                    break;
+                };
+                if data.rowid_alias == Some(tbl_col) {
+                    continue;
+                }
+                let Some(vec) = g.column(tbl_col) else {
+                    typed_ok = false;
+                    break;
+                };
+                if !vec.all_valid() || !matches!(vec.data, Data::Int(_) | Data::Real(_)) {
+                    typed_ok = false;
+                    break;
+                }
+            }
+            if !typed_ok {
+                break;
+            }
+        }
+        if typed_ok && est_rows > 0 {
+            let mut entries: Vec<(u64, u64, u32, u32)> = Vec::with_capacity(est_rows);
+            let mut scan_counts = Counts::default();
+            let k0_spec = keys.first().copied();
+            let k1_spec = keys.get(1).copied();
+            let mut nan_seen = false;
+            'extract: for (g_idx, placed) in granules.iter().enumerate() {
+                let g = &placed.granule;
+                let rr = key_range.row_range(g);
+                if rr.is_empty() {
+                    continue;
+                }
+                scan_counts.rows = scan_counts.rows.saturating_add(as_u64(rr.len()));
+                let Ok(g_u32) = u32::try_from(g_idx) else {
+                    nan_seen = true;
+                    break;
+                };
+                let (Some((k0_out, k0_ki)),) = (k0_spec,) else {
+                    nan_seen = true;
+                    break;
+                };
+                let Some(&k0_tbl) = raw_rows.columns.get(k0_out) else {
+                    nan_seen = true;
+                    break;
+                };
+                let k0_desc = matches!(
+                    k0_ki.sort_order,
+                    amphora_engine_parser::ast::SortOrder::Desc
+                );
+                let k1_info = k1_spec.and_then(|(out_c, ki)| {
+                    raw_rows.columns.get(out_c).map(|&tc| {
+                        (
+                            tc,
+                            matches!(ki.sort_order, amphora_engine_parser::ast::SortOrder::Desc),
+                        )
+                    })
+                });
+                for row_idx in rr {
+                    let Ok(r_u32) = u32::try_from(row_idx) else {
+                        nan_seen = true;
+                        break 'extract;
+                    };
+                    let k0_bits = if data.rowid_alias == Some(k0_tbl) {
+                        i64_order_bits(g.rowid_at(row_idx)?, k0_desc)
+                    } else {
+                        match g.column(k0_tbl).map(|v| &v.data) {
+                            Some(Data::Int(xs)) => {
+                                let Some(&v) = xs.get(row_idx) else {
+                                    nan_seen = true;
+                                    break 'extract;
+                                };
+                                i64_order_bits(v, k0_desc)
+                            }
+                            Some(Data::Real(xs)) => {
+                                let Some(&v) = xs.get(row_idx) else {
+                                    nan_seen = true;
+                                    break 'extract;
+                                };
+                                let Some(b) = f64_order_bits(v, k0_desc) else {
+                                    nan_seen = true;
+                                    break 'extract;
+                                };
+                                b
+                            }
+                            _ => {
+                                nan_seen = true;
+                                break 'extract;
+                            }
+                        }
+                    };
+                    let k1_bits = match k1_info {
+                        None => 0u64,
+                        Some((k1_tbl, k1_desc)) => {
+                            if data.rowid_alias == Some(k1_tbl) {
+                                i64_order_bits(g.rowid_at(row_idx)?, k1_desc)
+                            } else {
+                                match g.column(k1_tbl).map(|v| &v.data) {
+                                    Some(Data::Int(xs)) => {
+                                        let Some(&v) = xs.get(row_idx) else {
+                                            nan_seen = true;
+                                            break 'extract;
+                                        };
+                                        i64_order_bits(v, k1_desc)
+                                    }
+                                    Some(Data::Real(xs)) => {
+                                        let Some(&v) = xs.get(row_idx) else {
+                                            nan_seen = true;
+                                            break 'extract;
+                                        };
+                                        let Some(b) = f64_order_bits(v, k1_desc) else {
+                                            nan_seen = true;
+                                            break 'extract;
+                                        };
+                                        b
+                                    }
+                                    _ => {
+                                        nan_seen = true;
+                                        break 'extract;
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    entries.push((k0_bits, k1_bits, g_u32, r_u32));
+                }
+            }
+            if !nan_seen {
+                entries.sort_unstable();
+                let emit_cols = raw_rows
+                    .columns
+                    .get(..raw_rows.width)
+                    .unwrap_or(&raw_rows.columns);
+                let mut result: Vec<Vec<Value>> = Vec::with_capacity(entries.len());
+                for (_, _, g_u32, r_u32) in entries {
+                    let g_idx = usize::try_from(g_u32).unwrap_or(0);
+                    let row_idx = usize::try_from(r_u32).unwrap_or(0);
+                    let Some(placed) = granules.get(g_idx) else {
+                        return Ok(None);
+                    };
+                    let g = &placed.granule;
+                    let mut row = Vec::with_capacity(emit_cols.len());
+                    for &col in emit_cols {
+                        let v = if data.rowid_alias == Some(col) {
+                            Value::from_i64(g.rowid_at(row_idx)?)
+                        } else {
+                            cell_to_value(g.cell_at(col, row_idx))?
+                        };
+                        row.push(v);
+                    }
+                    result.push(row);
+                }
+                if let Some(shared) = shared_txn {
+                    let mut guard = shared.lock();
+                    let txn = guard.as_mut().ok_or_else(ended)?;
+                    db.v.keep_read(txn, tree, None, None)?;
+                } else if let Some(own) = own_snap {
+                    own.close()?;
+                }
+                count_copy(copies, &scan_counts, &sources);
+                return Ok(Some((result, scan_counts.rows)));
+            }
+        }
+    }
+
     let mut out_rows: Vec<Vec<Value>> = Vec::new();
     let mut row_buf: Vec<Value> = Vec::with_capacity(raw_rows.columns.len());
     let mut mask_words: Vec<u64> = Vec::new();
@@ -3074,27 +3641,29 @@ pub(crate) fn aggregate_raw_rows_resident(
 
     'granules: for placed in &granules {
         let g = &placed.granule;
-        if base_filters.iter().any(|f| f.excludes(g)) {
+        if key_range.excludes(&g.first, &g.last) || base_filters.iter().any(|f| f.excludes(g)) {
             scan_counts.skipped = scan_counts.skipped.saturating_add(as_u64(g.rows));
             continue;
         }
-        let n = g.rows;
-        scan_counts.rows = scan_counts.rows.saturating_add(as_u64(n));
-        if n == 0 {
+        let row_range = key_range.row_range(g);
+        if row_range.is_empty() {
             continue;
         }
-        let (selected, _) = eval_filter_mask_u64(&base_filters, g, 0..n, &mut mask_words);
+        let range_start = row_range.start;
+        let range_end = row_range.end;
+        scan_counts.rows = scan_counts.rows.saturating_add(as_u64(row_range.len()));
+        let (selected, _) = eval_filter_mask_u64(&base_filters, g, row_range, &mut mask_words);
         if selected == 0 {
             continue;
         }
         for (word_idx, &word_init) in mask_words.iter().enumerate() {
             let mut word = word_init;
-            let base_row = word_idx.saturating_mul(64);
+            let base_row = range_start.saturating_add(word_idx.saturating_mul(64));
             while word != 0 {
                 let bit = usize::try_from(word.trailing_zeros()).unwrap_or(0);
                 word &= word.wrapping_sub(1);
                 let row_idx = base_row.saturating_add(bit);
-                if row_idx >= n {
+                if row_idx >= range_end {
                     break;
                 }
                 let mut keep = true;
@@ -3608,7 +4177,13 @@ pub(crate) fn aggregate_date_bucket_resident(
         return Ok(None);
     }
 
-    let filters = predicates_to_filters(&data.filter)?;
+    let eff_filter: Vec<Predicate> = data
+        .filter
+        .iter()
+        .filter(|p| !predicate_implied_by_rowid_range(p, data.rowid_alias, data.rowid_range))
+        .cloned()
+        .collect();
+    let filters = predicates_to_filters(&eff_filter)?;
     let key_range = rowid_key_range(data.rowid_range);
     let budget = MemoryBudget::new(statement_memory.saturating_sub(overlay_budget.used()));
     let shape = ScanAggregate {
@@ -3619,7 +4194,7 @@ pub(crate) fn aggregate_date_bucket_resident(
         sums: program.connection.real_sums(),
     };
     let mut wanted_cols = shape.needed_columns(data.columns);
-    for p in &data.filter {
+    for p in &eff_filter {
         let col = match p {
             Predicate::Compare { column, .. }
             | Predicate::IsNull { column }
@@ -3671,33 +4246,121 @@ pub(crate) fn aggregate_date_bucket_resident(
                 rustc_hash::FxHashMap::default();
             let mut mask_words: Vec<u64> = Vec::new();
             let mut scan_counts = Counts::default();
+            // Cache `(bucket_key, lo_raw, hi_raw, run_count)` across consecutive rows so monotonic
+            // or clustered timestamps skip division, civil calendar math, and FxHashMap lookups.
+            let mut cached_range: Option<(i64, i64, i64, i64)> = None;
+            let flush_cached =
+                |counts: &mut rustc_hash::FxHashMap<Option<i64>, i64>,
+                 cached: &mut Option<(i64, i64, i64, i64)>| {
+                    if let Some((b, _, _, c)) = cached.take() {
+                        if c > 0 {
+                            let entry = counts.entry(Some(b)).or_insert(0);
+                            *entry = entry.saturating_add(c);
+                        }
+                    }
+                };
             for placed in &granules {
                 let g = &placed.granule;
-                if filters.iter().any(|f| f.excludes(g)) {
+                if key_range.excludes(&g.first, &g.last) || filters.iter().any(|f| f.excludes(g)) {
                     scan_counts.skipped = scan_counts.skipped.saturating_add(as_u64(g.rows));
                     continue;
                 }
-                let n = g.rows;
-                scan_counts.rows = scan_counts.rows.saturating_add(as_u64(n));
-                if n == 0 {
+                let row_range = key_range.row_range(g);
+                if row_range.is_empty() {
                     continue;
                 }
-                let (selected, _) = eval_filter_mask_u64(&filters, g, 0..n, &mut mask_words);
-                if selected == 0 {
-                    continue;
-                }
+                let range_start = row_range.start;
+                let range_end = row_range.end;
+                let range_len = row_range.len();
+                scan_counts.rows = scan_counts.rows.saturating_add(as_u64(range_len));
                 let fast_ts = g
                     .column(ts_col)
                     .filter(|v| v.all_valid())
                     .and_then(|v| v.as_i64_slice());
+                if filters.is_empty() {
+                    // Zone-map O(1) granule shortcut: `civil_bucket_key(v / divisor)` is
+                    // monotonically non-decreasing for `divisor > 0`, so when a non-null granule's
+                    // `[min_ts, max_ts]` falls inside one bucket, every row in `row_range` shares
+                    // that exact bucket.
+                    if fast_ts.is_some() && spec.divisor > 0 {
+                        if let Some(sum) = g.summary(ts_col) {
+                            if let (Some(Cell::Int(lo_ts)), Some(Cell::Int(hi_ts))) =
+                                (&sum.min, &sum.max)
+                            {
+                                if let (Some(lo_s), Some(hi_s)) = (
+                                    lo_ts.checked_div(spec.divisor),
+                                    hi_ts.checked_div(spec.divisor),
+                                ) {
+                                    if let (Some(b_lo), Some(b_hi)) = (
+                                        crate::vdbe::morsel::civil_bucket_key(lo_s, spec.format),
+                                        crate::vdbe::morsel::civil_bucket_key(hi_s, spec.format),
+                                    ) {
+                                        if b_lo == b_hi {
+                                            let add = i64::try_from(range_len).unwrap_or(i64::MAX);
+                                            if let Some((cb, _, _, cc)) = cached_range.as_mut() {
+                                                if *cb == b_lo {
+                                                    *cc = cc.saturating_add(add);
+                                                    continue;
+                                                }
+                                            }
+                                            let entry = counts.entry(Some(b_lo)).or_insert(0);
+                                            *entry = entry.saturating_add(add);
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ts_all) = fast_ts {
+                        let Some(slice) = ts_all.get(range_start..range_end) else {
+                            return Ok(None);
+                        };
+                        for &v in slice {
+                            if let Some((_, lo_r, hi_r, cc)) = cached_range.as_mut() {
+                                if v >= *lo_r && v <= *hi_r {
+                                    *cc = cc.saturating_add(1);
+                                    continue;
+                                }
+                            }
+                            flush_cached(&mut counts, &mut cached_range);
+                            let Some(secs) = v.checked_div(spec.divisor) else {
+                                return Ok(None);
+                            };
+                            if let Some((b, lo_r, hi_r)) =
+                                crate::vdbe::morsel::civil_bucket_raw_bounds(
+                                    secs,
+                                    spec.divisor,
+                                    spec.format,
+                                )
+                            {
+                                cached_range = Some((b, lo_r, hi_r, 1));
+                            } else {
+                                let Some(b) =
+                                    crate::vdbe::morsel::civil_bucket_key(secs, spec.format)
+                                else {
+                                    return Ok(None);
+                                };
+                                let entry = counts.entry(Some(b)).or_insert(0);
+                                *entry = entry.saturating_add(1);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let (selected, _) = eval_filter_mask_u64(&filters, g, row_range, &mut mask_words);
+                if selected == 0 {
+                    continue;
+                }
+                flush_cached(&mut counts, &mut cached_range);
                 for (word_idx, &word_init) in mask_words.iter().enumerate() {
                     let mut word = word_init;
-                    let base_row = word_idx.saturating_mul(64);
+                    let base_row = range_start.saturating_add(word_idx.saturating_mul(64));
                     while word != 0 {
                         let bit = usize::try_from(word.trailing_zeros()).unwrap_or(0);
                         word &= word.wrapping_sub(1);
                         let row_idx = base_row.saturating_add(bit);
-                        if row_idx >= n {
+                        if row_idx >= range_end {
                             break;
                         }
                         let key = match fast_ts {
@@ -3736,6 +4399,7 @@ pub(crate) fn aggregate_date_bucket_resident(
                     }
                 }
             }
+            flush_cached(&mut counts, &mut cached_range);
             let mut out = Vec::with_capacity(counts.len());
             for (k, c) in counts {
                 let kv = match k {
@@ -3758,6 +4422,1364 @@ pub(crate) fn aggregate_date_bucket_resident(
         }
     }
     Ok(None)
+}
+
+fn zero_col_agg(agg: Aggregate) -> Option<Aggregate> {
+    Some(match agg {
+        Aggregate::CountStar => Aggregate::CountStar,
+        Aggregate::Count(_) => Aggregate::Count(0),
+        Aggregate::Sum(_) => Aggregate::Sum(0),
+        Aggregate::Avg(_) => Aggregate::Avg(0),
+        Aggregate::Min(_) => Aggregate::Min(0),
+        Aggregate::Max(_) => Aggregate::Max(0),
+        Aggregate::Total(_) => Aggregate::Total(0),
+        Aggregate::CountDistinct(_) | Aggregate::SumCase(_) => return None,
+    })
+}
+
+#[derive(Clone)]
+enum DirectJoinAcc {
+    Count(u64),
+    SumSerial(KbnSum),
+    AvgSerial(KbnAvg),
+    Generic {
+        agg: Aggregate,
+        acc: crate::vdbe::morsel::Accumulator,
+    },
+}
+
+impl DirectJoinAcc {
+    fn new(agg: Aggregate, sums: crate::RealSums) -> Option<Self> {
+        let zero_agg = zero_col_agg(agg)?;
+        match zero_agg {
+            Aggregate::CountStar => Some(Self::Count(0)),
+            Aggregate::Sum(_) if sums != crate::RealSums::Exact => {
+                Some(Self::SumSerial(KbnSum::new()))
+            }
+            Aggregate::Avg(_) if sums != crate::RealSums::Exact => {
+                Some(Self::AvgSerial(KbnAvg::new()))
+            }
+            Aggregate::Count(_)
+            | Aggregate::Sum(_)
+            | Aggregate::Avg(_)
+            | Aggregate::Min(_)
+            | Aggregate::Max(_)
+            | Aggregate::Total(_) => Some(Self::Generic {
+                agg: zero_agg,
+                acc: crate::vdbe::morsel::Accumulator::new(zero_agg, sums),
+            }),
+            Aggregate::CountDistinct(_) | Aggregate::SumCase(_) => None,
+        }
+    }
+
+    #[inline]
+    fn step_f64(
+        &mut self,
+        v: f64,
+        pos: usize,
+        _agg: Aggregate,
+        budget: &MemoryBudget,
+    ) -> Result<()> {
+        match self {
+            Self::Count(c) => {
+                *c = c.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                Ok(())
+            }
+            Self::SumSerial(kbn) => kbn.step_real(v),
+            Self::AvgSerial(kbn) => kbn.step_real(v),
+            Self::Generic { agg, acc } => {
+                let val = Value::from_f64(v);
+                acc.step(*agg, std::slice::from_ref(&val), pos, budget)
+                    .map_err(morsel)
+            }
+        }
+    }
+
+    #[inline]
+    fn step_i64(
+        &mut self,
+        v: i64,
+        pos: usize,
+        _agg: Aggregate,
+        budget: &MemoryBudget,
+    ) -> Result<()> {
+        match self {
+            Self::Count(c) => {
+                *c = c.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                Ok(())
+            }
+            Self::SumSerial(kbn) => kbn.step_int(v),
+            Self::AvgSerial(kbn) => kbn.step_int(v),
+            Self::Generic { agg, acc } => {
+                let val = Value::from_i64(v);
+                acc.step(*agg, std::slice::from_ref(&val), pos, budget)
+                    .map_err(morsel)
+            }
+        }
+    }
+
+    #[inline]
+    fn step_val(
+        &mut self,
+        v: &Value,
+        pos: usize,
+        _agg: Aggregate,
+        budget: &MemoryBudget,
+    ) -> Result<bool> {
+        match self {
+            Self::Count(c) => {
+                if !matches!(v, Value::Null) {
+                    *c = c.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                }
+                Ok(true)
+            }
+            Self::SumSerial(kbn) => match v {
+                Value::Null => Ok(true),
+                Value::Numeric(Numeric::Integer(i)) => {
+                    kbn.step_int(*i)?;
+                    Ok(true)
+                }
+                Value::Numeric(Numeric::Float(f)) => {
+                    kbn.step_real(f64::from(*f))?;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
+            Self::AvgSerial(kbn) => match v {
+                Value::Null => Ok(true),
+                Value::Numeric(Numeric::Integer(i)) => {
+                    kbn.step_int(*i)?;
+                    Ok(true)
+                }
+                Value::Numeric(Numeric::Float(f)) => {
+                    kbn.step_real(f64::from(*f))?;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
+            Self::Generic { agg, acc } => {
+                acc.step(*agg, std::slice::from_ref(v), pos, budget)
+                    .map_err(morsel)?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn finish(self) -> Result<Value> {
+        match self {
+            Self::Count(c) => Ok(Value::from_i64(
+                i64::try_from(c).map_err(|_| LimboError::IntegerOverflow)?,
+            )),
+            Self::SumSerial(kbn) => value(kbn.finish()?),
+            Self::AvgSerial(kbn) => value(kbn.finish()?),
+            Self::Generic { acc, .. } => acc.finish().map_err(morsel),
+        }
+    }
+}
+
+/// Inputs for [`join_direct_aggregate_resident`].
+pub(crate) struct DirectJoinResidentReq<'a> {
+    pub data: &'a MorselAggregateData,
+    pub probe_key_col: usize,
+    pub build_rows: &'a [Vec<Value>],
+    pub build_index: &'a crate::vdbe::morsel_scan::DirectKeyIndex,
+    pub group_by_build_cols: &'a [usize],
+    pub agg_sources: &'a [crate::vdbe::morsel_scan::DirectAggSource],
+    pub aggregates: &'a [Aggregate],
+    pub program: &'a crate::vdbe::Program,
+    pub pager: &'a Arc<crate::Pager>,
+}
+
+/// Evaluates a direct integer-keyed 2-table join aggregate (e.g. `join_group`) against an
+/// ALREADY-RESIDENT built column copy of the probe table (`items`) using parallel granule probing
+/// over `morsel_worker_pool()` and exact probe-row-order folding (preserving bit-for-bit
+/// `RealSums::Serial` KBN sums and duplicate group-key merging). Never builds a cold copy.
+pub(crate) fn join_direct_aggregate_resident(
+    switch: &Switch,
+    req: &DirectJoinResidentReq<'_>,
+) -> Result<Option<(Vec<Vec<Value>>, u64)>> {
+    use crate::vdbe::morsel_scan::DirectAggSource;
+    let DirectJoinResidentReq {
+        data,
+        probe_key_col,
+        build_rows,
+        build_index,
+        group_by_build_cols,
+        agg_sources,
+        aggregates,
+        program,
+        pager,
+    } = *req;
+    if !data.defaults.is_empty()
+        || data.root_page <= 1
+        || data
+            .filter
+            .iter()
+            .any(|p| matches!(p, Predicate::Truthy { .. } | Predicate::Parameter { .. }))
+    {
+        return Ok(None);
+    }
+    let sums = program.connection.real_sums();
+    let mut proto_accs = Vec::with_capacity(aggregates.len());
+    for &agg in aggregates {
+        let Some(a) = DirectJoinAcc::new(agg, sums) else {
+            return Ok(None);
+        };
+        proto_accs.push(a);
+    }
+    if build_rows.is_empty() {
+        if group_by_build_cols.is_empty() {
+            let mut row = Vec::with_capacity(proto_accs.len());
+            for a in proto_accs {
+                row.push(a.finish()?);
+            }
+            return Ok(Some((vec![row], 0)));
+        }
+        return Ok(Some((Vec::new(), 0)));
+    }
+    switch.refresh_if_needed();
+    let gen = switch.pinned_generation();
+    let copies = &gen.copies;
+    let db: &VDatabase = &gen.db;
+    let tree = tree_of(data.root_page)?;
+    let Some(copy) = copies.resident_ready(tree) else {
+        return Ok(None);
+    };
+
+    let statement_memory = pager.statement_memory_budget();
+    let overlay_budget = MemoryBudget::new(statement_memory);
+    let reading = switch.reading_on(&gen, program.connection.get_auto_commit())?;
+    let (snap, probe_overlay, shared_txn, own_snap) = match reading {
+        Reading::Txn(shared) => {
+            let guard = shared.lock();
+            let txn = guard.as_ref().ok_or_else(ended)?;
+            let snap = txn.snapshot();
+            let Some(ov) = extract_txn_overlay(txn, tree, &overlay_budget) else {
+                return Ok(None);
+            };
+            drop(guard);
+            (snap, ov, Some(shared), None)
+        }
+        Reading::Own(own) => (
+            own.snap,
+            Vec::new(),
+            None,
+            Some(OwnSnapGuard::new(switch, own)),
+        ),
+    };
+
+    let base = copies.base;
+    if let Err(refused) = copy.columns.catch_up(tick(base)) {
+        let expected = as_u64(copy.columns.granted()).saturating_add(asked(&refused));
+        copies.let_go(db, tree, refused, expected)?;
+        return Ok(None);
+    }
+    let view = copy.columns.plan_view(snap.start);
+    if !view.exact {
+        return Ok(None);
+    }
+
+    let eff_filter: Vec<Predicate> = data
+        .filter
+        .iter()
+        .filter(|p| !predicate_implied_by_rowid_range(p, data.rowid_alias, data.rowid_range))
+        .cloned()
+        .collect();
+    let filters = predicates_to_filters(&eff_filter)?;
+    let key_range = rowid_key_range(data.rowid_range);
+    let mut wanted_cols = Vec::new();
+    if probe_key_col < data.columns && data.rowid_alias != Some(probe_key_col) {
+        wanted_cols.push(probe_key_col);
+    }
+    for p in &eff_filter {
+        let col = match p {
+            Predicate::Compare { column, .. }
+            | Predicate::IsNull { column }
+            | Predicate::NotNull { column }
+            | Predicate::Truthy { column }
+            | Predicate::Parameter { column, .. } => *column,
+        };
+        if col < data.columns && !wanted_cols.contains(&col) {
+            wanted_cols.push(col);
+        }
+    }
+    for src in agg_sources {
+        if let DirectAggSource::ProbeCol {
+            probe_col,
+            probe_rowid,
+            ..
+        } = *src
+        {
+            if !probe_rowid && probe_col < data.columns && !wanted_cols.contains(&probe_col) {
+                wanted_cols.push(probe_col);
+            }
+        }
+    }
+    wanted_cols.sort_unstable();
+    let wanted = Wanted::of(wanted_cols.iter().copied());
+    let budget = MemoryBudget::new(statement_memory.saturating_sub(overlay_budget.used()));
+    let at = At {
+        db,
+        snap: &snap,
+        tree,
+    };
+    let schema_reals = schema_reals_for_root(program, data.root_page);
+    let reals_slice = if schema_reals.is_empty() {
+        data.reals.as_slice()
+    } else {
+        schema_reals.as_slice()
+    };
+    let dec = SqlRows {
+        rowid_alias: data.rowid_alias,
+        reals: reals_slice,
+    };
+    let (granules, sources) = match copy.columns.granules_with_overlay(
+        snap.start,
+        &at,
+        &dec,
+        &copy.cache,
+        OverlayScope {
+            keys: &key_range,
+            wanted: &wanted,
+            overlay_keys: &probe_overlay,
+            budget: Some(&budget),
+        },
+    ) {
+        Ok(res) => res,
+        Err(LimboError::MemoryBudget(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+
+    // Map each `build_idx` to its canonical group slot so duplicate group keys across distinct
+    // build rows fold into the exact same accumulator in exact probe-row order.
+    let mut group_keys: Vec<Vec<Value>> = Vec::new();
+    let mut key_to_group: rustc_hash::FxHashMap<Vec<crate::vdbe::morsel::KeyPart>, usize> =
+        rustc_hash::FxHashMap::default();
+    let mut build_to_group: Vec<usize> = Vec::with_capacity(build_rows.len());
+    for brow in build_rows {
+        let mut gkey_vals = Vec::with_capacity(group_by_build_cols.len());
+        let mut gkey_parts = Vec::with_capacity(group_by_build_cols.len());
+        for &col in group_by_build_cols {
+            let Some(v) = brow.get(col) else {
+                return Ok(None);
+            };
+            gkey_parts.push(crate::vdbe::morsel::key_part(v));
+            gkey_vals.push(v.clone());
+        }
+        let gslot = match key_to_group.get(&gkey_parts) {
+            Some(&s) => s,
+            None => {
+                let s = group_keys.len();
+                group_keys.push(gkey_vals);
+                key_to_group.insert(gkey_parts, s);
+                s
+            }
+        };
+        build_to_group.push(gslot);
+    }
+
+    // Parallel Phase 1: probe `probe_key_col` across granules on `morsel_worker_pool()`, recording
+    // compact `(row_idx, build_idx)` matches per granule in exact granule order.
+    struct DirectProbeTask {
+        granules: Vec<Placed>,
+        key_range: KeyRange,
+        filters: Vec<Filter>,
+        probe_key_col: usize,
+        probe_rowid_alias: Option<usize>,
+        build_index: crate::vdbe::morsel_scan::DirectKeyIndex,
+        next: std::sync::atomic::AtomicUsize,
+        hits: Vec<crate::sync::Mutex<Option<std::result::Result<Vec<(u32, u32)>, ()>>>>,
+    }
+    impl DirectProbeTask {
+        fn work(&self) {
+            let mut mask_words = Vec::new();
+            loop {
+                let idx = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(placed) = self.granules.get(idx) else {
+                    break;
+                };
+                let g = &placed.granule;
+                if self.key_range.excludes(&g.first, &g.last)
+                    || self.filters.iter().any(|f| f.excludes(g))
+                {
+                    if let Some(slot) = self.hits.get(idx) {
+                        *slot.lock() = Some(Ok(Vec::new()));
+                    }
+                    continue;
+                }
+                let row_range = self.key_range.row_range(g);
+                if row_range.is_empty() {
+                    if let Some(slot) = self.hits.get(idx) {
+                        *slot.lock() = Some(Ok(Vec::new()));
+                    }
+                    continue;
+                }
+                let mut local: Vec<(u32, u32)> = Vec::new();
+                let mut ok = true;
+                let fast_keys = if self.probe_rowid_alias == Some(self.probe_key_col) {
+                    None
+                } else {
+                    g.column(self.probe_key_col)
+                        .filter(|v| v.all_valid())
+                        .and_then(|v| v.as_i64_slice())
+                };
+                if self.filters.is_empty() {
+                    if let Some(ks) = fast_keys {
+                        if let Some(slice) = ks.get(row_range.clone()) {
+                            for (off, &k) in slice.iter().enumerate() {
+                                if let Some(bidx) = self.build_index.get(k) {
+                                    if let (Ok(r32), Ok(b32)) = (
+                                        u32::try_from(row_range.start.saturating_add(off)),
+                                        u32::try_from(bidx),
+                                    ) {
+                                        local.push((r32, b32));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for row_idx in row_range {
+                            let k_opt = if self.probe_rowid_alias == Some(self.probe_key_col) {
+                                g.rowid_at(row_idx).ok()
+                            } else {
+                                match granule_col_i64_key(g, self.probe_key_col, row_idx) {
+                                    Ok(v) => v,
+                                    Err(()) => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            };
+                            if let Some(k) = k_opt {
+                                if let Some(bidx) = self.build_index.get(k) {
+                                    if let (Ok(r32), Ok(b32)) =
+                                        (u32::try_from(row_idx), u32::try_from(bidx))
+                                    {
+                                        local.push((r32, b32));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let r_start = row_range.start;
+                    let r_end = row_range.end;
+                    let (selected, _) =
+                        eval_filter_mask_u64(&self.filters, g, row_range, &mut mask_words);
+                    if selected > 0 {
+                        for (word_idx, &word_init) in mask_words.iter().enumerate() {
+                            let mut word = word_init;
+                            let base_row = r_start.saturating_add(word_idx.saturating_mul(64));
+                            while word != 0 {
+                                let bit = usize::try_from(word.trailing_zeros()).unwrap_or(0);
+                                word &= word.wrapping_sub(1);
+                                let row_idx = base_row.saturating_add(bit);
+                                if row_idx >= r_end {
+                                    break;
+                                }
+                                let k_opt = if let Some(ks) = fast_keys {
+                                    ks.get(row_idx).copied()
+                                } else if self.probe_rowid_alias == Some(self.probe_key_col) {
+                                    g.rowid_at(row_idx).ok()
+                                } else {
+                                    match granule_col_i64_key(g, self.probe_key_col, row_idx) {
+                                        Ok(v) => v,
+                                        Err(()) => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                };
+                                if let Some(k) = k_opt {
+                                    if let Some(bidx) = self.build_index.get(k) {
+                                        if let (Ok(r32), Ok(b32)) =
+                                            (u32::try_from(row_idx), u32::try_from(bidx))
+                                        {
+                                            local.push((r32, b32));
+                                        }
+                                    }
+                                }
+                            }
+                            if !ok {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(slot) = self.hits.get(idx) {
+                    *slot.lock() = Some(if ok { Ok(local) } else { Err(()) });
+                }
+            }
+        }
+    }
+    impl crate::vdbe::morsel::PoolTask for DirectProbeTask {
+        fn run_worker(&self, _helper_slot: usize) {
+            self.work();
+        }
+    }
+
+    let n_granules = granules.len();
+    let mut hit_slots = Vec::with_capacity(n_granules);
+    for _ in 0..n_granules {
+        hit_slots.push(crate::sync::Mutex::new(None));
+    }
+    let task = Arc::new(DirectProbeTask {
+        granules,
+        key_range,
+        filters,
+        probe_key_col,
+        probe_rowid_alias: data.rowid_alias,
+        build_index: build_index.clone(),
+        next: std::sync::atomic::AtomicUsize::new(0),
+        hits: hit_slots,
+    });
+    if program.connection.parallel_mode() == ParallelMode::On && n_granules >= 2 {
+        if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
+            let workers = pool.cores().get().min(n_granules);
+            let caller_task = Arc::clone(&task);
+            let _ = pool.run_wave_with_caller(Arc::clone(&task), workers, move || {
+                caller_task.work();
+            });
+        } else {
+            task.work();
+        }
+    } else {
+        task.work();
+    }
+
+    // Phase 2: fold matched rows in exact ascending `(granule, row_idx)` order.
+    let mut group_accs: Vec<Option<Vec<DirectJoinAcc>>> = vec![None; group_keys.len()];
+    let mut matched = 0u64;
+    let mut scan_counts = Counts::default();
+    let mut global_pos = 0usize;
+    for (g_idx, placed) in task.granules.iter().enumerate() {
+        let g = &placed.granule;
+        scan_counts.rows = scan_counts.rows.saturating_add(as_u64(g.rows));
+        let Some(res) = task.hits.get(g_idx).and_then(|m| m.lock().take()) else {
+            return Ok(None);
+        };
+        let Ok(hits) = res else {
+            return Ok(None);
+        };
+        if hits.is_empty() {
+            global_pos = global_pos.saturating_add(g.rows);
+            continue;
+        }
+        for &(r32, b32) in &hits {
+            let row_idx = usize::try_from(r32).unwrap_or(0);
+            let bidx = usize::try_from(b32).unwrap_or(0);
+            let Some(&gslot) = build_to_group.get(bidx) else {
+                return Ok(None);
+            };
+            let Some(slot_opt) = group_accs.get_mut(gslot) else {
+                return Ok(None);
+            };
+            let accs = slot_opt.get_or_insert_with(|| proto_accs.clone());
+            let pos = global_pos.saturating_add(row_idx);
+            matched = matched.saturating_add(1);
+            for (acc, (src, &agg)) in accs
+                .iter_mut()
+                .zip(agg_sources.iter().zip(aggregates.iter()))
+            {
+                match *src {
+                    DirectAggSource::CountStar => {
+                        if let DirectJoinAcc::Count(c) = acc {
+                            *c = c.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                        } else {
+                            let _ = acc.step_i64(1, pos, agg, &budget)?;
+                        }
+                    }
+                    DirectAggSource::ProbeCol {
+                        agg: p_agg,
+                        probe_col,
+                        probe_rowid,
+                        probe_is_real,
+                    } => {
+                        if probe_rowid {
+                            let rid = g.rowid_at(row_idx)?;
+                            acc.step_i64(rid, pos, p_agg, &budget)?;
+                        } else if let Some(vec) = g.column(probe_col) {
+                            if vec.all_valid() {
+                                match &vec.data {
+                                    Data::Real(xs) => {
+                                        if let Some(&f) = xs.get(row_idx) {
+                                            acc.step_f64(f, pos, p_agg, &budget)?;
+                                        }
+                                    }
+                                    Data::Int(xs) => {
+                                        if let Some(&i) = xs.get(row_idx) {
+                                            if probe_is_real {
+                                                acc.step_f64(i as f64, pos, p_agg, &budget)?;
+                                            } else {
+                                                acc.step_i64(i, pos, p_agg, &budget)?;
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        let v = cell_to_value(g.cell_at(probe_col, row_idx))?;
+                                        if !acc.step_val(&v, pos, p_agg, &budget)? {
+                                            return Ok(None);
+                                        }
+                                    }
+                                }
+                            } else {
+                                let v = cell_to_value(g.cell_at(probe_col, row_idx))?;
+                                if !acc.step_val(&v, pos, p_agg, &budget)? {
+                                    return Ok(None);
+                                }
+                            }
+                        } else {
+                            let v = cell_to_value(g.cell_at(probe_col, row_idx))?;
+                            if !acc.step_val(&v, pos, p_agg, &budget)? {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    DirectAggSource::BuildCol {
+                        agg: b_agg,
+                        build_col,
+                    } => {
+                        let Some(v) = build_rows.get(bidx).and_then(|r| r.get(build_col)) else {
+                            return Ok(None);
+                        };
+                        if !acc.step_val(v, pos, b_agg, &budget)? {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
+        global_pos = global_pos.saturating_add(g.rows);
+    }
+
+    let mut out = Vec::new();
+    for (gkey, accs_opt) in group_keys.into_iter().zip(group_accs.into_iter()) {
+        let Some(accs) = accs_opt else {
+            continue;
+        };
+        let mut row = Vec::with_capacity(gkey.len().saturating_add(accs.len()));
+        row.extend(gkey);
+        for a in accs {
+            row.push(a.finish()?);
+        }
+        out.push(row);
+    }
+    if out.is_empty() && group_by_build_cols.is_empty() {
+        let mut row = Vec::with_capacity(proto_accs.len());
+        for a in proto_accs {
+            row.push(a.finish()?);
+        }
+        out.push(row);
+    }
+
+    if let Some(shared) = shared_txn {
+        let mut guard = shared.lock();
+        let txn = guard.as_mut().ok_or_else(ended)?;
+        db.v.keep_read(txn, tree, None, None)?;
+    } else if let Some(own) = own_snap {
+        own.close()?;
+    }
+    count_copy(copies, &scan_counts, &sources);
+    Ok(Some((out, matched)))
+}
+
+/// Evaluates a bounded primary-key range probe joined along a chain of primary-key lookups
+/// (e.g. `join_three`: `items WHERE id BETWEEN ? AND ? JOIN owners ON o.id = i.owner JOIN
+/// regions ON r.id = o.region GROUP BY r.name`) by reading ONLY the matching probe range from
+/// an ALREADY-RESIDENT probe column copy and batching sorted PK lookups via
+/// `scan_versioned_rowid_list_raw` (zero full-table scan of dimension tables, exact row-order
+/// `RealSums::Serial` KBN sums).
+pub(crate) fn pk_star_join_aggregate_resident(
+    switch: &Switch,
+    data: &MorselAggregateData,
+    body: &MorselBody,
+    program: &crate::vdbe::Program,
+    pager: &Arc<crate::Pager>,
+) -> Result<Option<(Vec<Vec<Value>>, u64)>> {
+    if data.rowid_range == (None, None)
+        || data.joins.is_empty()
+        || data.outer.is_some()
+        || data.joined_rows.is_some()
+        || !data.defaults.is_empty()
+        || data.root_page <= 1
+        || body.rows
+        || !body.on.is_none()
+        || body.links_on.iter().any(|l| l.is_some())
+        || data
+            .filter
+            .iter()
+            .any(|p| matches!(p, Predicate::Truthy { .. } | Predicate::Parameter { .. }))
+    {
+        return Ok(None);
+    }
+    let Some(direct_map) = body.direct.as_deref() else {
+        return Ok(None);
+    };
+    // Require every join link to be an unfiltered PK lookup keyed on one column of the previous
+    // joined prefix.
+    let mut link_offsets = Vec::with_capacity(data.joins.len());
+    let mut offset = data.columns;
+    for j in &data.joins {
+        let Some(pk) = j.rowid_alias else {
+            return Ok(None);
+        };
+        if j.build_key.as_slice() != [pk]
+            || j.probe_key.len() != 1
+            || !j.filter.is_empty()
+            || j.rowid_range != (None, None)
+            || !j.defaults.is_empty()
+            || j.root_page <= 1
+        {
+            return Ok(None);
+        }
+        link_offsets.push((offset, offset.saturating_add(j.columns)));
+        offset = offset.saturating_add(j.columns);
+    }
+    let sums = program.connection.real_sums();
+    let mut proto_accs = Vec::with_capacity(body.aggregates.len());
+    for &agg in &body.aggregates {
+        let Some(a) = DirectJoinAcc::new(agg, sums) else {
+            return Ok(None);
+        };
+        proto_accs.push(a);
+    }
+
+    // Resolve each group_by and aggregate slot's source table (`0 = probe`, `1.. = link i-1`) and
+    // local column index (`None = probe rowid`).
+    let locate_joined = |joined_col: usize| -> Option<(usize, usize)> {
+        if joined_col < data.columns {
+            return Some((0, joined_col));
+        }
+        for (idx, &(lo, hi)) in link_offsets.iter().enumerate() {
+            if joined_col >= lo && joined_col < hi {
+                return Some((idx.saturating_add(1), joined_col.saturating_sub(lo)));
+            }
+        }
+        None
+    };
+
+    let mut group_srcs: Vec<(usize, Option<usize>)> = Vec::with_capacity(body.group_by.len());
+    for &out_idx in &body.group_by {
+        let Some(&mapped) = direct_map.get(out_idx) else {
+            return Ok(None);
+        };
+        match mapped {
+            None => group_srcs.push((0, None)),
+            Some(jc) => {
+                let Some((tbl, col)) = locate_joined(jc) else {
+                    return Ok(None);
+                };
+                group_srcs.push((tbl, Some(col)));
+            }
+        }
+    }
+    let mut agg_srcs: Vec<Option<(usize, Option<usize>, Aggregate)>> =
+        Vec::with_capacity(body.aggregates.len());
+    for &agg in &body.aggregates {
+        match agg {
+            Aggregate::CountStar => agg_srcs.push(None),
+            Aggregate::Count(o)
+            | Aggregate::Sum(o)
+            | Aggregate::Avg(o)
+            | Aggregate::Min(o)
+            | Aggregate::Max(o)
+            | Aggregate::Total(o) => {
+                let Some(&mapped) = direct_map.get(o) else {
+                    return Ok(None);
+                };
+                match mapped {
+                    None => agg_srcs.push(Some((0, None, agg))),
+                    Some(jc) => {
+                        let Some((tbl, col)) = locate_joined(jc) else {
+                            return Ok(None);
+                        };
+                        agg_srcs.push(Some((tbl, Some(col), agg)));
+                    }
+                }
+            }
+            Aggregate::CountDistinct(_) | Aggregate::SumCase(_) => return Ok(None),
+        }
+    }
+    let mut link_probe_srcs: Vec<(usize, usize)> = Vec::with_capacity(data.joins.len());
+    for j in &data.joins {
+        let Some(&pk_col) = j.probe_key.first() else {
+            return Ok(None);
+        };
+        let Some(src) = locate_joined(pk_col) else {
+            return Ok(None);
+        };
+        link_probe_srcs.push(src);
+    }
+
+    switch.refresh_if_needed();
+    let gen = switch.pinned_generation();
+    let copies = &gen.copies;
+    let db: &VDatabase = &gen.db;
+    let probe_tree = tree_of(data.root_page)?;
+    let Some(copy) = copies.resident_ready(probe_tree) else {
+        return Ok(None);
+    };
+    let mut link_trees = Vec::with_capacity(data.joins.len());
+    for j in &data.joins {
+        link_trees.push(tree_of(j.root_page)?);
+    }
+
+    let statement_memory = pager.statement_memory_budget();
+    let overlay_budget = MemoryBudget::new(statement_memory);
+    let reading = switch.reading_on(&gen, program.connection.get_auto_commit())?;
+    let (snap, probe_overlay, shared_txn, own_snap) = match reading {
+        Reading::Txn(shared) => {
+            let guard = shared.lock();
+            let txn = guard.as_ref().ok_or_else(ended)?;
+            // If any link table has uncommitted writes in this txn, fall back to serial VDBE.
+            if txn.buffered_write_count() > 0 {
+                return Ok(None);
+            }
+            let snap = txn.snapshot();
+            let Some(ov) = extract_txn_overlay(txn, probe_tree, &overlay_budget) else {
+                return Ok(None);
+            };
+            drop(guard);
+            (snap, ov, Some(shared), None)
+        }
+        Reading::Own(own) => (
+            own.snap,
+            Vec::new(),
+            None,
+            Some(OwnSnapGuard::new(switch, own)),
+        ),
+    };
+
+    let base = copies.base;
+    if let Err(refused) = copy.columns.catch_up(tick(base)) {
+        let expected = as_u64(copy.columns.granted()).saturating_add(asked(&refused));
+        copies.let_go(db, probe_tree, refused, expected)?;
+        return Ok(None);
+    }
+    let view = copy.columns.plan_view(snap.start);
+    if !view.exact {
+        return Ok(None);
+    }
+
+    // Collect needed probe columns (filters, join key from probe, group/agg cols from probe).
+    let eff_filter: Vec<Predicate> = data
+        .filter
+        .iter()
+        .filter(|p| !predicate_implied_by_rowid_range(p, data.rowid_alias, data.rowid_range))
+        .cloned()
+        .collect();
+    let filters = predicates_to_filters(&eff_filter)?;
+    let key_range = rowid_key_range(data.rowid_range);
+    let mut probe_wanted = Vec::new();
+    let mut add_probe_col = |c: usize| {
+        if c < data.columns && data.rowid_alias != Some(c) && !probe_wanted.contains(&c) {
+            probe_wanted.push(c);
+        }
+    };
+    for p in &eff_filter {
+        let col = match p {
+            Predicate::Compare { column, .. }
+            | Predicate::IsNull { column }
+            | Predicate::NotNull { column }
+            | Predicate::Truthy { column }
+            | Predicate::Parameter { column, .. } => *column,
+        };
+        add_probe_col(col);
+    }
+    for &(tbl, col) in &link_probe_srcs {
+        if tbl == 0 {
+            add_probe_col(col);
+        }
+    }
+    for &(tbl, col_opt) in &group_srcs {
+        if tbl == 0 {
+            if let Some(c) = col_opt {
+                add_probe_col(c);
+            }
+        }
+    }
+    for src_opt in &agg_srcs {
+        if let Some((0, Some(c), _)) = src_opt {
+            add_probe_col(*c);
+        }
+    }
+    probe_wanted.sort_unstable();
+    let wanted = Wanted::of(probe_wanted.iter().copied());
+    let budget = MemoryBudget::new(statement_memory.saturating_sub(overlay_budget.used()));
+    let at = At {
+        db,
+        snap: &snap,
+        tree: probe_tree,
+    };
+    let schema_reals = schema_reals_for_root(program, data.root_page);
+    let reals_slice = if schema_reals.is_empty() {
+        data.reals.as_slice()
+    } else {
+        schema_reals.as_slice()
+    };
+    let dec = SqlRows {
+        rowid_alias: data.rowid_alias,
+        reals: reals_slice,
+    };
+    let (granules, sources) = match copy.columns.granules_with_overlay(
+        snap.start,
+        &at,
+        &dec,
+        &copy.cache,
+        OverlayScope {
+            keys: &key_range,
+            wanted: &wanted,
+            overlay_keys: &probe_overlay,
+            budget: Some(&budget),
+        },
+    ) {
+        Ok(res) => res,
+        Err(LimboError::MemoryBudget(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+
+    // Collect surviving `(g_idx, row_idx)` probe positions in exact ascending rowid order.
+    let mut probe_rows: Vec<(usize, usize)> = Vec::new();
+    let mut mask_words = Vec::new();
+    let mut scan_counts = Counts::default();
+    for (g_idx, placed) in granules.iter().enumerate() {
+        let g = &placed.granule;
+        if key_range.excludes(&g.first, &g.last) || filters.iter().any(|f| f.excludes(g)) {
+            scan_counts.skipped = scan_counts.skipped.saturating_add(as_u64(g.rows));
+            continue;
+        }
+        let rr = key_range.row_range(g);
+        if rr.is_empty() {
+            continue;
+        }
+        scan_counts.rows = scan_counts.rows.saturating_add(as_u64(rr.len()));
+        if filters.is_empty() {
+            probe_rows.reserve(rr.len());
+            for row_idx in rr {
+                probe_rows.push((g_idx, row_idx));
+            }
+        } else {
+            let r_start = rr.start;
+            let r_end = rr.end;
+            let (selected, _) = eval_filter_mask_u64(&filters, g, rr, &mut mask_words);
+            if selected == 0 {
+                continue;
+            }
+            probe_rows.reserve(selected);
+            for (word_idx, &word_init) in mask_words.iter().enumerate() {
+                let mut word = word_init;
+                let base_row = r_start.saturating_add(word_idx.saturating_mul(64));
+                while word != 0 {
+                    let bit = usize::try_from(word.trailing_zeros()).unwrap_or(0);
+                    word &= word.wrapping_sub(1);
+                    let row_idx = base_row.saturating_add(bit);
+                    if row_idx >= r_end {
+                        break;
+                    }
+                    probe_rows.push((g_idx, row_idx));
+                }
+            }
+        }
+    }
+
+    // For each link, determine which columns of that link are actually needed downstream.
+    let mut link_needed_cols: Vec<Vec<usize>> = vec![Vec::new(); data.joins.len()];
+    for (next_idx, &(src_tbl, src_col)) in link_probe_srcs.iter().enumerate() {
+        if src_tbl > 0 && src_tbl <= next_idx {
+            if let Some(cols) = link_needed_cols.get_mut(src_tbl.saturating_sub(1)) {
+                if !cols.contains(&src_col) {
+                    cols.push(src_col);
+                }
+            }
+        }
+    }
+    for &(tbl, col_opt) in &group_srcs {
+        if tbl > 0 {
+            if let (Some(c), Some(cols)) =
+                (col_opt, link_needed_cols.get_mut(tbl.saturating_sub(1)))
+            {
+                if !cols.contains(&c) {
+                    cols.push(c);
+                }
+            }
+        }
+    }
+    for src_opt in &agg_srcs {
+        if let Some((tbl, Some(c), _)) = src_opt {
+            if *tbl > 0 {
+                if let Some(cols) = link_needed_cols.get_mut(tbl.saturating_sub(1)) {
+                    if !cols.contains(c) {
+                        cols.push(*c);
+                    }
+                }
+            }
+        }
+    }
+    for cols in &mut link_needed_cols {
+        cols.sort_unstable();
+    }
+
+    // Resolve each link via ONE sorted `scan_versioned_rowid_list_raw` over deduplicated PKs.
+    // `link_tables[l]` maps `pk -> Vec<Value>` (indexed by position in `link_needed_cols[l]`).
+    let mut link_maps: Vec<rustc_hash::FxHashMap<i64, Vec<Value>>> =
+        Vec::with_capacity(data.joins.len());
+    // `row_link_pks[l][r]` stores the resolved PK of link `l` for surviving probe row `r` (`None`
+    // if row `r` failed an earlier link).
+    let mut row_link_pks: Vec<Vec<Option<i64>>> = Vec::with_capacity(data.joins.len());
+    let mut alive: Vec<bool> = vec![true; probe_rows.len()];
+
+    for (l_idx, (join, &ltree)) in data.joins.iter().zip(&link_trees).enumerate() {
+        let Some(&(src_tbl, src_col)) = link_probe_srcs.get(l_idx) else {
+            return Ok(None);
+        };
+        let mut pks_for_rows: Vec<Option<i64>> = Vec::with_capacity(probe_rows.len());
+        let mut unique_pks: Vec<i64> = Vec::with_capacity(probe_rows.len());
+        for (r_idx, &(g_idx, row_idx)) in probe_rows.iter().enumerate() {
+            if !alive.get(r_idx).copied().unwrap_or(false) {
+                pks_for_rows.push(None);
+                continue;
+            }
+            let pk_opt = if src_tbl == 0 {
+                let Some(placed) = granules.get(g_idx) else {
+                    return Ok(None);
+                };
+                if data.rowid_alias == Some(src_col) {
+                    Some(placed.granule.rowid_at(row_idx)?)
+                } else {
+                    match granule_col_i64_key(&placed.granule, src_col, row_idx) {
+                        Ok(v) => v,
+                        Err(()) => return Ok(None),
+                    }
+                }
+            } else {
+                let prev_l = src_tbl.saturating_sub(1);
+                let prev_pk = row_link_pks
+                    .get(prev_l)
+                    .and_then(|v| v.get(r_idx))
+                    .copied()
+                    .flatten();
+                let col_pos = link_needed_cols
+                    .get(prev_l)
+                    .and_then(|cols| cols.iter().position(|&c| c == src_col));
+                match (prev_pk, col_pos) {
+                    (Some(ppk), Some(cp)) => link_maps
+                        .get(prev_l)
+                        .and_then(|m| m.get(&ppk))
+                        .and_then(|vals| vals.get(cp))
+                        .and_then(|v| match crate::vdbe::morsel::key_part(v) {
+                            crate::vdbe::morsel::KeyPart::Int(k) => Some(k),
+                            _ => None,
+                        }),
+                    _ => None,
+                }
+            };
+            if let Some(pk) = pk_opt {
+                unique_pks.push(pk);
+            } else if let Some(a) = alive.get_mut(r_idx) {
+                *a = false;
+            }
+            pks_for_rows.push(pk_opt);
+        }
+        unique_pks.sort_unstable();
+        unique_pks.dedup();
+        let needed = link_needed_cols
+            .get(l_idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let link_reals = schema_reals_for_root(program, join.root_page);
+        let mut map: rustc_hash::FxHashMap<i64, Vec<Value>> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(unique_pks.len(), Default::default());
+        let mut decode_err: Option<LimboError> = None;
+        if !unique_pks.is_empty() {
+            super::version::scan_versioned_rowid_list_raw(
+                db,
+                &snap,
+                ltree,
+                &unique_pks,
+                |rowid, payload| {
+                    use crate::vdbe::row_header::{locate_raw_column, RawColumn};
+                    let mut vals = Vec::with_capacity(needed.len());
+                    for &c in needed {
+                        if join.rowid_alias == Some(c) {
+                            vals.push(Value::from_i64(rowid));
+                            continue;
+                        }
+                        match locate_raw_column(payload, c) {
+                            Ok(RawColumn::Null | RawColumn::PastEnd) => {
+                                vals.push(Value::Null);
+                            }
+                            Ok(RawColumn::Text(bytes)) => match std::str::from_utf8(bytes) {
+                                Ok(s) => vals.push(Value::build_text(s.to_owned())),
+                                Err(_) => {
+                                    decode_err = Some(LimboError::Corrupt(
+                                        "non-utf8 text in star join link".into(),
+                                    ));
+                                    return Ok(false);
+                                }
+                            },
+                            Ok(RawColumn::Numeric {
+                                serial_type,
+                                data: raw,
+                            }) => {
+                                let decoded_int: Option<i64> = match serial_type {
+                                    8 => Some(0),
+                                    9 => Some(1),
+                                    1 => raw.first().map(|&b| i64::from(i8::from_be_bytes([b]))),
+                                    2 => <[u8; 2]>::try_from(raw)
+                                        .ok()
+                                        .map(|b| i64::from(i16::from_be_bytes(b))),
+                                    3 => <[u8; 3]>::try_from(raw).ok().map(|[b0, b1, b2]| {
+                                        let sign = if (b0 & 0x80) != 0 { 0xff } else { 0x00 };
+                                        i64::from(i32::from_be_bytes([sign, b0, b1, b2]))
+                                    }),
+                                    4 => <[u8; 4]>::try_from(raw)
+                                        .ok()
+                                        .map(|b| i64::from(i32::from_be_bytes(b))),
+                                    5 => <[u8; 6]>::try_from(raw).ok().map(
+                                        |[b0, b1, b2, b3, b4, b5]| {
+                                            let sign = if (b0 & 0x80) != 0 { 0xff } else { 0x00 };
+                                            i64::from_be_bytes([sign, sign, b0, b1, b2, b3, b4, b5])
+                                        },
+                                    ),
+                                    6 => <[u8; 8]>::try_from(raw).ok().map(i64::from_be_bytes),
+                                    _ => None,
+                                };
+                                let v = if let Some(i) = decoded_int {
+                                    if link_reals.contains(&c) {
+                                        Value::from_f64(i as f64)
+                                    } else {
+                                        Value::from_i64(i)
+                                    }
+                                } else if serial_type == 7 {
+                                    let Ok(b) = <[u8; 8]>::try_from(raw) else {
+                                        decode_err = Some(LimboError::Corrupt(
+                                            "truncated f64 in star join link".into(),
+                                        ));
+                                        return Ok(false);
+                                    };
+                                    Value::from_f64(f64::from_be_bytes(b))
+                                } else {
+                                    decode_err = Some(LimboError::Corrupt(
+                                        "unexpected numeric serial type in star join link".into(),
+                                    ));
+                                    return Ok(false);
+                                };
+                                vals.push(v);
+                            }
+                            Ok(RawColumn::Blob) => {
+                                decode_err = Some(LimboError::InternalError(
+                                    "blob column in pk star join".into(),
+                                ));
+                                return Ok(false);
+                            }
+                            Err(e) => {
+                                decode_err = Some(e);
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    map.insert(rowid, vals);
+                    Ok(true)
+                },
+            )?;
+            if decode_err.is_some() {
+                return Ok(None);
+            }
+        }
+        for (r_idx, pk_opt) in pks_for_rows.iter().enumerate() {
+            if let Some(pk) = pk_opt {
+                if !map.contains_key(pk) {
+                    if let Some(a) = alive.get_mut(r_idx) {
+                        *a = false;
+                    }
+                }
+            }
+        }
+        link_maps.push(map);
+        row_link_pks.push(pks_for_rows);
+    }
+
+    // Fold surviving rows in exact probe rowid order into groups.
+    let mut group_keys: Vec<Vec<Value>> = Vec::new();
+    let mut key_to_group: rustc_hash::FxHashMap<Vec<crate::vdbe::morsel::KeyPart>, usize> =
+        rustc_hash::FxHashMap::default();
+    let mut group_accs: Vec<Vec<DirectJoinAcc>> = Vec::new();
+    let mut matched = 0u64;
+
+    for (r_idx, &(g_idx, row_idx)) in probe_rows.iter().enumerate() {
+        if !alive.get(r_idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let Some(placed) = granules.get(g_idx) else {
+            return Ok(None);
+        };
+        let g = &placed.granule;
+        let mut gkey_vals = Vec::with_capacity(group_srcs.len());
+        let mut gkey_parts = Vec::with_capacity(group_srcs.len());
+        for &(tbl, col_opt) in &group_srcs {
+            let v = if tbl == 0 {
+                match col_opt {
+                    None => Value::from_i64(g.rowid_at(row_idx)?),
+                    Some(c) if data.rowid_alias == Some(c) => Value::from_i64(g.rowid_at(row_idx)?),
+                    Some(c) => cell_to_value(g.cell_at(c, row_idx))?,
+                }
+            } else {
+                let l = tbl.saturating_sub(1);
+                let Some(pk) = row_link_pks
+                    .get(l)
+                    .and_then(|v| v.get(r_idx))
+                    .copied()
+                    .flatten()
+                else {
+                    return Ok(None);
+                };
+                let Some(c) = col_opt else {
+                    return Ok(None);
+                };
+                let Some(cp) = link_needed_cols
+                    .get(l)
+                    .and_then(|cols| cols.iter().position(|&col| col == c))
+                else {
+                    return Ok(None);
+                };
+                let Some(val) = link_maps
+                    .get(l)
+                    .and_then(|m| m.get(&pk))
+                    .and_then(|v| v.get(cp))
+                else {
+                    return Ok(None);
+                };
+                val.clone()
+            };
+            gkey_parts.push(crate::vdbe::morsel::key_part(&v));
+            gkey_vals.push(v);
+        }
+        let gslot = match key_to_group.get(&gkey_parts) {
+            Some(&s) => s,
+            None => {
+                let s = group_keys.len();
+                group_keys.push(gkey_vals);
+                key_to_group.insert(gkey_parts, s);
+                group_accs.push(proto_accs.clone());
+                s
+            }
+        };
+        let Some(accs) = group_accs.get_mut(gslot) else {
+            return Ok(None);
+        };
+        let pos = r_idx;
+        matched = matched.saturating_add(1);
+        for (acc, src_opt) in accs.iter_mut().zip(&agg_srcs) {
+            match src_opt {
+                None => {
+                    if let DirectJoinAcc::Count(c) = acc {
+                        *c = c.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                    }
+                }
+                Some((0, None, agg)) => {
+                    acc.step_i64(g.rowid_at(row_idx)?, pos, *agg, &budget)?;
+                }
+                Some((0, Some(c), agg)) => {
+                    if data.rowid_alias == Some(*c) {
+                        acc.step_i64(g.rowid_at(row_idx)?, pos, *agg, &budget)?;
+                    } else if let Some(vec) = g.column(*c) {
+                        if vec.all_valid() {
+                            match &vec.data {
+                                Data::Real(xs) => {
+                                    if let Some(&f) = xs.get(row_idx) {
+                                        acc.step_f64(f, pos, *agg, &budget)?;
+                                    }
+                                }
+                                Data::Int(xs) => {
+                                    if let Some(&i) = xs.get(row_idx) {
+                                        if reals_slice.contains(c) {
+                                            acc.step_f64(i as f64, pos, *agg, &budget)?;
+                                        } else {
+                                            acc.step_i64(i, pos, *agg, &budget)?;
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    let v = cell_to_value(g.cell_at(*c, row_idx))?;
+                                    if !acc.step_val(&v, pos, *agg, &budget)? {
+                                        return Ok(None);
+                                    }
+                                }
+                            }
+                        } else {
+                            let v = cell_to_value(g.cell_at(*c, row_idx))?;
+                            if !acc.step_val(&v, pos, *agg, &budget)? {
+                                return Ok(None);
+                            }
+                        }
+                    } else {
+                        let v = cell_to_value(g.cell_at(*c, row_idx))?;
+                        if !acc.step_val(&v, pos, *agg, &budget)? {
+                            return Ok(None);
+                        }
+                    }
+                }
+                Some((tbl, Some(c), agg)) => {
+                    let l = tbl.saturating_sub(1);
+                    let Some(pk) = row_link_pks
+                        .get(l)
+                        .and_then(|v| v.get(r_idx))
+                        .copied()
+                        .flatten()
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(cp) = link_needed_cols
+                        .get(l)
+                        .and_then(|cols| cols.iter().position(|&col| col == *c))
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(val) = link_maps
+                        .get(l)
+                        .and_then(|m| m.get(&pk))
+                        .and_then(|v| v.get(cp))
+                    else {
+                        return Ok(None);
+                    };
+                    if !acc.step_val(val, pos, *agg, &budget)? {
+                        return Ok(None);
+                    }
+                }
+                Some((_, None, _)) => return Ok(None),
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(group_keys.len());
+    for (gkey, accs) in group_keys.into_iter().zip(group_accs.into_iter()) {
+        let mut row = Vec::with_capacity(gkey.len().saturating_add(accs.len()));
+        row.extend(gkey);
+        for a in accs {
+            row.push(a.finish()?);
+        }
+        out.push(row);
+    }
+    if out.is_empty() && group_srcs.is_empty() {
+        let mut row = Vec::with_capacity(proto_accs.len());
+        for a in proto_accs {
+            row.push(a.finish()?);
+        }
+        out.push(row);
+    }
+
+    if let Some(shared) = shared_txn {
+        let mut guard = shared.lock();
+        let txn = guard.as_mut().ok_or_else(ended)?;
+        db.v.keep_read(txn, probe_tree, None, None)?;
+        for &ltree in &link_trees {
+            db.v.keep_read(txn, ltree, None, None)?;
+        }
+    } else if let Some(own) = own_snap {
+        own.close()?;
+    }
+    count_copy(copies, &scan_counts, &sources);
+    Ok(Some((out, matched)))
 }
 
 fn ended() -> LimboError {

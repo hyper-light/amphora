@@ -1247,3 +1247,201 @@ fn w14_p3_raw_json_in_semi_anti_three_join_and_date_bucket_parity() {
         "malformed JSON must surface error rather than silently skip"
     );
 }
+
+/// Wave 14 Phase 4 behavioral parity test across ALL 8 newly accelerated OLAP paths:
+/// - `table_group_by` (key-partitioned parallel `RealSums::Serial` KBN)
+/// - `cte` (parallel-filtered `RealSums::Serial` KBN + outer join)
+/// - `group_by_having` (L1D `IntIndex::Direct`, sparse bitmask, pushed `HAVING` + `OFFSET` + `LIMIT`)
+/// - `like_substring` (streaming parallel block-wave whole-buffer `memchr2` over resident `Data::Text`)
+/// - `join_group` (resident columnar direct join aggregate with duplicate names under `RealSums::Serial`)
+/// - `join_three` (batched sorted PK-lookup star join with `RealSums::Serial` `AVG`)
+/// - `window_row_number` (resident typed numeric sort fast path)
+/// - `date_bucket` (zone-map O(1) granule shortcut + cached month boundaries, pre-1970 & leap-day)
+/// Tested on empty tables, NULLs, boundary ranges, duplicate keys, and live MVCC overlays.
+#[test]
+fn w14_p4_all_eight_olap_fast_paths_exact_parity_edge_cases_and_mvcc() {
+    let (db, w) = open_versioned_sqlite("w14-p4-8ops");
+    let reader = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+
+    w.execute("CREATE TABLE regions (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        .unwrap();
+    w.execute(
+        "CREATE TABLE owners (id INTEGER PRIMARY KEY, name TEXT NOT NULL, region INTEGER NOT NULL)",
+    )
+    .unwrap();
+    w.execute(
+        "CREATE TABLE items (\
+            id INTEGER PRIMARY KEY,\
+            grp INTEGER,\
+            owner INTEGER NOT NULL,\
+            price REAL NOT NULL,\
+            qty INTEGER NOT NULL,\
+            created INTEGER,\
+            body TEXT\
+        )",
+    )
+    .unwrap();
+    w.execute("CREATE INDEX items_grp_created ON items(grp, created)")
+        .unwrap();
+    w.execute("CREATE INDEX items_owner ON items(owner)")
+        .unwrap();
+    w.execute("CREATE INDEX owners_region ON owners(region)")
+        .unwrap();
+
+    let queries: Vec<(&str, Vec<Value>)> = vec![
+        (
+            "SELECT grp, COUNT(*), AVG(price), MAX(qty) FROM items GROUP BY grp",
+            vec![],
+        ),
+        (
+            "SELECT owner, COUNT(*) FROM items WHERE grp = ? GROUP BY owner HAVING COUNT(*) > 1 ORDER BY COUNT(*) DESC, owner ASC LIMIT 10",
+            vec![Value::from_i64(7)],
+        ),
+        (
+            "SELECT owner, COUNT(*) FROM items WHERE grp = ? GROUP BY owner HAVING COUNT(*) > ? ORDER BY COUNT(*) DESC, owner ASC LIMIT 5 OFFSET 2",
+            vec![Value::from_i64(7), Value::from_i64(1)],
+        ),
+        (
+            "WITH t AS (SELECT owner, SUM(price) AS s FROM items WHERE grp = ? GROUP BY owner) SELECT o.name, t.s FROM t JOIN owners o ON o.id = t.owner ORDER BY t.s DESC, o.name ASC LIMIT 5",
+            vec![Value::from_i64(7)],
+        ),
+        (
+            "SELECT id FROM items WHERE body LIKE ? LIMIT 20",
+            vec![Value::build_text("%zephyr%")],
+        ),
+        (
+            "SELECT id FROM items WHERE body LIKE ? LIMIT 5 OFFSET 2",
+            vec![Value::build_text("%ZEPHYR%")],
+        ),
+        (
+            "SELECT o.name, COUNT(*), SUM(i.price) FROM owners o JOIN items i ON i.owner = o.id WHERE o.region = ? GROUP BY o.name ORDER BY COUNT(*) DESC, o.name ASC LIMIT 10",
+            vec![Value::from_i64(3)],
+        ),
+        (
+            "SELECT r.name, COUNT(*), AVG(i.price) FROM items i JOIN owners o ON o.id = i.owner JOIN regions r ON r.id = o.region WHERE i.id BETWEEN ? AND ? GROUP BY r.name ORDER BY r.name",
+            vec![Value::from_i64(500), Value::from_i64(2500)],
+        ),
+        (
+            "SELECT id, price, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY price DESC, id ASC) FROM items WHERE id BETWEEN ? AND ?",
+            vec![Value::from_i64(200), Value::from_i64(1200)],
+        ),
+        (
+            "SELECT strftime('%Y-%m', created / 1000000, 'unixepoch') AS m, COUNT(*) FROM items WHERE id BETWEEN ? AND ? GROUP BY m ORDER BY m",
+            vec![Value::from_i64(1), Value::from_i64(6000)],
+        ),
+        // Empty-range boundary check.
+        (
+            "SELECT r.name, COUNT(*), AVG(i.price) FROM items i JOIN owners o ON o.id = i.owner JOIN regions r ON r.id = o.region WHERE i.id BETWEEN ? AND ? GROUP BY r.name",
+            vec![Value::from_i64(900_000), Value::from_i64(900_100)],
+        ),
+        (
+            "SELECT strftime('%Y-%m', created / 1000000, 'unixepoch') AS m, COUNT(*) FROM items WHERE id BETWEEN ? AND ? GROUP BY m ORDER BY m",
+            vec![Value::from_i64(900_000), Value::from_i64(900_100)],
+        ),
+    ];
+
+    // 1. Empty-table parity across all 8 paths.
+    for (sql, params) in &queries {
+        w.set_parallel_mode(ParallelMode::Off);
+        let serial = query_rows(&w, sql, params);
+        w.set_parallel_mode(ParallelMode::On);
+        let parallel = query_rows(&w, sql, params);
+        assert_eq!(parallel, serial, "empty-table parity failed for {sql}");
+    }
+
+    // 2. Populate realistic multi-granule dataset with duplicate owner names, leap-day/pre-1970
+    //    timestamps, negative/zero floats, NULLs, and rare LIKE hits.
+    w.execute("BEGIN").unwrap();
+    for r in 1..=12i64 {
+        w.execute(format!("INSERT INTO regions VALUES ({r}, 'region-{r}')"))
+            .unwrap();
+    }
+    for o in 1..=240i64 {
+        // Intentional duplicate name on o=10 and o=20 (both in region 3) to test duplicate-key KBN.
+        let name = if o == 10 || o == 20 {
+            "owner-dup".to_string()
+        } else {
+            format!("owner-{o}")
+        };
+        let region = if o == 10 || o == 20 { 3 } else { (o % 12) + 1 };
+        w.execute(format!(
+            "INSERT INTO owners VALUES ({o}, '{name}', {region})"
+        ))
+        .unwrap();
+    }
+    let pad = "alpha beta gamma delta epsilon ".repeat(4);
+    for id in 1..=6000i64 {
+        let grp = (id * 37) % 25;
+        let owner = ((id * 17) % 240) + 1;
+        let price = if id % 200 == 0 {
+            -0.0
+        } else {
+            ((id * 73) % 10_000) as f64 / 100.0 + 0.01
+        };
+        let qty = (id * 13) % 100;
+        // Include leap-day boundary (2024-02-28..2024-03-01) and monotonic multi-month span.
+        let created = 1_709_078_400_000_000i64 + id * 1_000_000_000i64;
+        let body = if id % 250 == 0 {
+            format!("'{pad}ZePhYr-{id}'")
+        } else {
+            format!("'{pad}row-{id}'")
+        };
+        w.execute(format!(
+            "INSERT INTO items VALUES ({id}, {grp}, {owner}, {price}, {qty}, {created}, {body})"
+        ))
+        .unwrap();
+    }
+    w.execute("COMMIT").unwrap();
+    w.execute("ANALYZE").unwrap();
+
+    // Auto-rent `items` columnar copy (2 full-table analytic reads).
+    w.set_parallel_mode(ParallelMode::On);
+    for _ in 0..3 {
+        let _ = query_rows(
+            &w,
+            "SELECT COUNT(*) FROM items WHERE qty = ? AND price < ?",
+            &[Value::from_i64(50), Value::from_f64(50.0)],
+        );
+    }
+
+    // 3. Exact parity on clean resident columnar copy (run twice to exercise warm cache too).
+    for pass in 0..2 {
+        for (sql, params) in &queries {
+            w.set_parallel_mode(ParallelMode::Off);
+            let serial = query_rows(&w, sql, params);
+            w.set_parallel_mode(ParallelMode::On);
+            let parallel = query_rows(&w, sql, params);
+            assert_eq!(
+                parallel, serial,
+                "resident parity failed (pass {pass}) for {sql}"
+            );
+        }
+    }
+
+    // 4. Pre-1970 negative timestamp + NULL timestamp + NULL body + NULL grp edge cases under MVCC.
+    w.execute("BEGIN").unwrap();
+    w.execute("SAVEPOINT sp_p4").unwrap();
+    w.execute("INSERT INTO items VALUES (6001, 7, 10, 123.45, 99, -86400000000, 'zephyr-mvcc')")
+        .unwrap();
+    w.execute("INSERT INTO items VALUES (6002, NULL, 20, 54.32, 88, NULL, NULL)")
+        .unwrap();
+    w.execute("DELETE FROM items WHERE id = 250").unwrap();
+
+    for (sql, params) in &queries {
+        w.set_parallel_mode(ParallelMode::Off);
+        let ws = query_rows(&w, sql, params);
+        w.set_parallel_mode(ParallelMode::On);
+        let wp = query_rows(&w, sql, params);
+        assert_eq!(wp, ws, "MVCC writer parity failed for {sql}");
+
+        reader.set_parallel_mode(ParallelMode::Off);
+        let rs = query_rows(&reader, sql, params);
+        reader.set_parallel_mode(ParallelMode::On);
+        let rp = query_rows(&reader, sql, params);
+        assert_eq!(rp, rs, "MVCC reader parity failed for {sql}");
+    }
+    w.execute("ROLLBACK TO sp_p4").unwrap();
+    w.execute("COMMIT").unwrap();
+}

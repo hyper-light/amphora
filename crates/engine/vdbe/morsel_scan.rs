@@ -5169,6 +5169,7 @@ pub enum DirectAggSource {
 /// Compact unique-integer join index for [`TableJoinDirectAggregate`]: uses a flat L1-resident
 /// direct-mapped array when key span fits in L1 data cache (`MachineProfile::current().l1d_bytes`),
 /// falling back to `FxHashMap` for wide sparse keys (zero picked constants).
+#[derive(Clone)]
 pub enum DirectKeyIndex {
     Dense {
         min_key: i64,

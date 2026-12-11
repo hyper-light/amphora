@@ -1170,6 +1170,10 @@ impl MorselWorkerPool {
         Some(pool)
     }
 
+    pub(crate) fn cores(&self) -> NonZeroUsize {
+        self.cores
+    }
+
     pub(crate) fn costs(&self, cap: Option<NonZeroUsize>) -> MachineCosts {
         let start = if self.helpers == 0 {
             self.dispatch_nanos
@@ -2095,6 +2099,82 @@ fn civil_from_days(days: i64) -> Option<(i64, i64, i64)> {
     Some((year, month, day))
 }
 
+/// Inverse of [`civil_from_days`] (Howard Hinnant's exact civil-to-days algorithm): returns the
+/// Unix day number (`1970-01-01 == 0`) for `(year, month, day)`.
+#[inline]
+fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    let y = if month <= 2 {
+        year.checked_sub(1)?
+    } else {
+        year
+    };
+    let era = y.div_euclid(400);
+    let yoe = y.checked_sub(era.checked_mul(400)?)?;
+    let m_adj = if month > 2 {
+        month.checked_sub(3)?
+    } else {
+        month.checked_add(9)?
+    };
+    let doy = m_adj
+        .checked_mul(153)?
+        .checked_add(2)?
+        .checked_div(5)?
+        .checked_add(day.checked_sub(1)?)?;
+    let doe = yoe
+        .checked_mul(365)?
+        .checked_add(yoe.checked_div(4)?)?
+        .checked_sub(yoe.checked_div(100)?)?
+        .checked_add(doy)?;
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
+}
+
+/// Returns `(bucket_key, lo_raw_inclusive, hi_raw_inclusive)` for a non-negative `unix_secs`
+/// divided by positive `divisor`, so any raw timestamp `v in lo_raw..=hi_raw` lands in the exact
+/// same `bucket_key` without repeating calendar division or hash lookup.
+pub(crate) fn civil_bucket_raw_bounds(
+    unix_secs: i64,
+    divisor: i64,
+    format: DateBucketFormat,
+) -> Option<(i64, i64, i64)> {
+    if divisor <= 0 || unix_secs < 0 {
+        return None;
+    }
+    let key = civil_bucket_key(unix_secs, format)?;
+    let (lo_sec, hi_sec_excl) = match format {
+        DateBucketFormat::Year => {
+            let d0 = days_from_civil(key, 1, 1)?;
+            let d1 = days_from_civil(key.checked_add(1)?, 1, 1)?;
+            (d0.checked_mul(86_400)?, d1.checked_mul(86_400)?)
+        }
+        DateBucketFormat::YearMonth => {
+            let year = key.div_euclid(12);
+            let month = key.rem_euclid(12).checked_add(1)?;
+            let (ny, nm) = if month == 12 {
+                (year.checked_add(1)?, 1)
+            } else {
+                (year, month.checked_add(1)?)
+            };
+            let d0 = days_from_civil(year, month, 1)?;
+            let d1 = days_from_civil(ny, nm, 1)?;
+            (d0.checked_mul(86_400)?, d1.checked_mul(86_400)?)
+        }
+        DateBucketFormat::YearMonthDay => (
+            key.checked_mul(86_400)?,
+            key.checked_add(1)?.checked_mul(86_400)?,
+        ),
+    };
+    let clamped_lo = lo_sec.max(0);
+    let clamped_hi = hi_sec_excl.min(UNIX_SECS_YEAR_9999_END.checked_add(1)?);
+    if clamped_lo >= clamped_hi {
+        return None;
+    }
+    let lo_raw = clamped_lo.checked_mul(divisor)?;
+    let hi_raw = clamped_hi.checked_mul(divisor)?.checked_sub(1)?;
+    Some((key, lo_raw, hi_raw))
+}
+
 /// Formats a packed integer bucket key produced by [`civil_bucket_key`] back to SQLite `strftime`
 /// text (called once per distinct output group).
 pub(crate) fn format_date_bucket(
@@ -2996,7 +3076,7 @@ impl Accumulator {
         Ok(())
     }
 
-    fn finish(self) -> Result<Value, MorselError> {
+    pub(crate) fn finish(self) -> Result<Value, MorselError> {
         Ok(match self {
             Accumulator::Ordered { func, mut inputs } => {
                 use crate::vdbe::execute::{

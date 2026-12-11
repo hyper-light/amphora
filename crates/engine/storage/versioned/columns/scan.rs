@@ -250,7 +250,7 @@ impl Offsets {
     }
 
     /// Offset `i`.
-    fn get(&self, i: usize) -> Option<usize> {
+    pub fn get(&self, i: usize) -> Option<usize> {
         match self {
             Offsets::Narrow(v) => v.get(i).and_then(|&x| usize::try_from(x).ok()),
             Offsets::Wide(v) => v.get(i).copied(),
@@ -268,6 +268,31 @@ impl Offsets {
     /// Value `i` of `bytes`.
     fn text<'a>(&self, bytes: &'a [u8], i: usize) -> Option<&'a [u8]> {
         bytes.get(self.get(i)?..self.get(i.checked_add(1)?)?)
+    }
+
+    /// Maps a byte offset inside `bytes` to `(row_idx, row_start, row_end)` in O(log rows).
+    pub fn row_at_byte(&self, byte_pos: usize) -> Option<(usize, usize, usize)> {
+        let rows = self.len().checked_sub(1)?;
+        if rows == 0 {
+            return None;
+        }
+        let end_idx = match self {
+            Offsets::Narrow(v) => {
+                let target = u32::try_from(byte_pos).ok()?;
+                v.get(1..)?.partition_point(|&e| e <= target)
+            }
+            Offsets::Wide(v) => v.get(1..)?.partition_point(|&e| e <= byte_pos),
+        };
+        if end_idx >= rows {
+            return None;
+        }
+        let start = self.get(end_idx)?;
+        let end = self.get(end_idx.checked_add(1)?)?;
+        if byte_pos >= start && byte_pos < end {
+            Some((end_idx, start, end))
+        } else {
+            None
+        }
     }
 }
 
@@ -1555,7 +1580,7 @@ impl KeyRange {
     }
 
     /// Whether a granule from `first` to `last` holds no key in the range.
-    fn excludes(&self, first: &[u8], last: &[u8]) -> bool {
+    pub fn excludes(&self, first: &[u8], last: &[u8]) -> bool {
         self.below_lo(last) || self.above_hi(first)
     }
 
@@ -1566,7 +1591,7 @@ impl KeyRange {
 
     /// Contiguous row range inside `g` whose keys fall in `self`: O(1) when covered, else
     /// O(log rows) via binary search on `g.keys`.
-    fn row_range(&self, g: &Granule) -> Range<usize> {
+    pub fn row_range(&self, g: &Granule) -> Range<usize> {
         if g.rows == 0 {
             return 0..0;
         }
@@ -3013,13 +3038,13 @@ enum KbnSumKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct KbnSum {
+pub(crate) struct KbnSum {
     kind: KbnSumKind,
     numbers: i64,
 }
 
 impl KbnSum {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             kind: KbnSumKind::Empty,
             numbers: 0,
@@ -3027,7 +3052,7 @@ impl KbnSum {
     }
 
     #[inline]
-    fn step_int(&mut self, i: i64) -> Result<()> {
+    pub(crate) fn step_int(&mut self, i: i64) -> Result<()> {
         self.numbers = self.numbers.checked_add(1).ok_or_else(overflow)?;
         match &mut self.kind {
             KbnSumKind::Empty => self.kind = KbnSumKind::Int(i),
@@ -3058,7 +3083,7 @@ impl KbnSum {
     }
 
     #[inline]
-    fn step_real(&mut self, r: f64) -> Result<()> {
+    pub(crate) fn step_real(&mut self, r: f64) -> Result<()> {
         self.numbers = self.numbers.checked_add(1).ok_or_else(overflow)?;
         match &mut self.kind {
             KbnSumKind::Empty => {
@@ -3126,7 +3151,7 @@ impl KbnSum {
         Ok(true)
     }
 
-    fn finish(&self) -> Result<Cell> {
+    pub(crate) fn finish(&self) -> Result<Cell> {
         let (total, state) = match self.kind {
             KbnSumKind::Empty => (Value::Null, SumAggState::default()),
             KbnSumKind::Int(i) => (Value::from_i64(i), SumAggState::default()),
@@ -3153,7 +3178,7 @@ impl KbnSum {
 
 /// Compact SQLite `avgStep` state (`KbnAvg`), bit-for-bit identical to `vdbe::execute`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct KbnAvg {
+pub(crate) struct KbnAvg {
     sum: f64,
     err: f64,
     numbers: i64,
@@ -3161,7 +3186,7 @@ struct KbnAvg {
 }
 
 impl KbnAvg {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             sum: 0.0,
             err: 0.0,
@@ -3171,7 +3196,7 @@ impl KbnAvg {
     }
 
     #[inline]
-    fn step_int(&mut self, i: i64) -> Result<()> {
+    pub(crate) fn step_int(&mut self, i: i64) -> Result<()> {
         if self.poisoned {
             return Ok(());
         }
@@ -3183,7 +3208,7 @@ impl KbnAvg {
     }
 
     #[inline]
-    fn step_real(&mut self, r: f64) -> Result<()> {
+    pub(crate) fn step_real(&mut self, r: f64) -> Result<()> {
         if self.poisoned {
             return Ok(());
         }
@@ -3194,7 +3219,7 @@ impl KbnAvg {
         Ok(())
     }
 
-    fn finish(&self) -> Result<Cell> {
+    pub(crate) fn finish(&self) -> Result<Cell> {
         let acc = if self.poisoned {
             Value::Null
         } else {
@@ -3554,11 +3579,15 @@ fn direct_span(lo: i64, hi: i64, selected_rows: usize, remaining_budget: usize) 
         .checked_add(1)
         .and_then(|n| usize::try_from(n).ok())?;
     let max_slots = usize::try_from(EMPTY_SLOT).unwrap_or(usize::MAX);
-    if span >= max_slots || span > selected_rows {
+    if span >= max_slots {
         return None;
     }
     let table_bytes = span.checked_mul(std::mem::size_of::<u32>())?;
-    if table_bytes <= remaining_budget {
+    let fits_l1d = crate::storage::machine_profile::MachineProfile::current()
+        .ok()
+        .and_then(|p| p.l1d_bytes)
+        .is_some_and(|l1d| table_bytes <= l1d.get());
+    if table_bytes <= remaining_budget && (span <= selected_rows || fits_l1d) {
         Some(span)
     } else {
         None
@@ -4522,6 +4551,727 @@ impl Plan<'_> {
         self.run(0..self.rows(), &mut p)?;
         let counts = p.counts;
         Ok((self.finish(p)?, counts))
+    }
+
+    /// Runs a row-order (`RealSums::Serial`) query while exploiting multi-core parallelism without
+    /// altering per-group summation order:
+    /// - Filtered queries evaluate filters in parallel across granules and fold surviving rows in
+    ///   exact ascending granule/row order.
+    /// - Unfiltered dense single-integer `GROUP BY` queries partition the key domain into disjoint
+    ///   contiguous ranges across workers, so each worker scans all granules in exact ascending row
+    ///   order for its own groups (bit-for-bit identical KBN sums, zero merge).
+    pub fn run_in_row_order(&self, mode: ParallelMode) -> Result<(Vec<Vec<Cell>>, Counts)> {
+        if mode != ParallelMode::On || self.granules.len() < 2 {
+            return self.run_all();
+        }
+        let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() else {
+            return self.run_all();
+        };
+        let cores = pool.cores().get();
+        if cores < 2 {
+            return self.run_all();
+        }
+        if !self.query.filters.is_empty() {
+            return self.run_in_row_order_filtered_parallel(pool, cores);
+        }
+        if let Some(res) = self.try_run_in_row_order_key_partitioned(pool, cores)? {
+            return Ok(res);
+        }
+        self.run_all()
+    }
+
+    fn run_in_row_order_filtered_parallel(
+        &self,
+        pool: &crate::vdbe::morsel::MorselWorkerPool,
+        cores: usize,
+    ) -> Result<(Vec<Vec<Cell>>, Counts)> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct FilterSlot {
+            skipped: bool,
+            rows: usize,
+            range: Range<usize>,
+            selected: usize,
+            used_simd: bool,
+            words: Vec<u64>,
+        }
+        struct FilterTask {
+            granules: Vec<Placed>,
+            keys: KeyRange,
+            filters: Vec<Filter>,
+            next: AtomicUsize,
+            out: Vec<crate::sync::Mutex<Option<FilterSlot>>>,
+        }
+        impl FilterTask {
+            fn work(&self) {
+                loop {
+                    let idx = self.next.fetch_add(1, Ordering::Relaxed);
+                    let Some(placed) = self.granules.get(idx) else {
+                        break;
+                    };
+                    let g = &*placed.granule;
+                    if self.keys.excludes(&g.first, &g.last)
+                        || self.filters.iter().any(|f| f.excludes(g))
+                    {
+                        if let Some(slot) = self.out.get(idx) {
+                            *slot.lock() = Some(FilterSlot {
+                                skipped: true,
+                                rows: 0,
+                                range: 0..0,
+                                selected: 0,
+                                used_simd: false,
+                                words: Vec::new(),
+                            });
+                        }
+                        continue;
+                    }
+                    let row_range = self.keys.row_range(g);
+                    if row_range.is_empty() {
+                        if let Some(slot) = self.out.get(idx) {
+                            *slot.lock() = Some(FilterSlot {
+                                skipped: false,
+                                rows: g.rows,
+                                range: row_range,
+                                selected: 0,
+                                used_simd: false,
+                                words: Vec::new(),
+                            });
+                        }
+                        continue;
+                    }
+                    let mut words = Vec::new();
+                    let (selected, used_simd) =
+                        eval_filter_mask_u64(&self.filters, g, row_range.clone(), &mut words);
+                    if selected == 0 {
+                        words.clear();
+                    }
+                    if let Some(slot) = self.out.get(idx) {
+                        *slot.lock() = Some(FilterSlot {
+                            skipped: false,
+                            rows: g.rows,
+                            range: row_range,
+                            selected,
+                            used_simd,
+                            words,
+                        });
+                    }
+                }
+            }
+        }
+        impl crate::vdbe::morsel::PoolTask for FilterTask {
+            fn run_worker(&self, _helper_slot: usize) {
+                self.work();
+            }
+        }
+
+        let n = self.granules.len();
+        let mut out_slots = Vec::new();
+        out_slots
+            .try_reserve_exact(n)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        for _ in 0..n {
+            out_slots.push(crate::sync::Mutex::new(None));
+        }
+        let task = Arc::new(FilterTask {
+            granules: self.granules.clone(),
+            keys: self.query.keys.clone(),
+            filters: self.query.filters.clone(),
+            next: AtomicUsize::new(0),
+            out: out_slots,
+        });
+        let workers = cores.min(n);
+        let task_caller = Arc::clone(&task);
+        let _ = pool
+            .run_wave_with_caller(Arc::clone(&task), workers, move || {
+                task_caller.work();
+            })
+            .map_err(|e| LimboError::InternalError(format!("column scan parallel filter: {e}")))?;
+
+        let mut p = self.empty();
+        let mut row_slots = Vec::new();
+        let mut charge = within(self.query);
+        for (idx, placed) in self.granules.iter().enumerate() {
+            let Some(slot) = task.out.get(idx).and_then(|m| m.lock().take()) else {
+                continue;
+            };
+            if slot.skipped {
+                p.counts.skipped = p.counts.skipped.saturating_add(1);
+                continue;
+            }
+            p.counts.granules = p.counts.granules.saturating_add(1);
+            p.counts.rows = p
+                .counts
+                .rows
+                .saturating_add(u64::try_from(slot.rows).unwrap_or(u64::MAX));
+            p.counts.selected = p
+                .counts
+                .selected
+                .saturating_add(u64::try_from(slot.selected).unwrap_or(u64::MAX));
+            let range_len = slot.range.len();
+            let fold_simd = if slot.selected == 0 {
+                false
+            } else {
+                let selection = Selection::BitMask {
+                    range: slot.range,
+                    words: &slot.words,
+                };
+                let at = u64::try_from(placed.at).unwrap_or(u64::MAX);
+                fold_selected_granule(
+                    self.query,
+                    FoldGranule {
+                        granule: &placed.granule,
+                        selection: &selection,
+                        selected: slot.selected,
+                        at,
+                        shared_budget: None,
+                    },
+                    &mut p,
+                    &mut row_slots,
+                    &mut charge,
+                )?
+            };
+            if slot.used_simd || fold_simd {
+                p.counts.simd_granules = p.counts.simd_granules.saturating_add(1);
+                p.counts.simd_rows = p
+                    .counts
+                    .simd_rows
+                    .saturating_add(u64::try_from(range_len).unwrap_or(u64::MAX));
+            }
+        }
+        let counts = p.counts;
+        Ok((self.finish(p)?, counts))
+    }
+
+    fn try_run_in_row_order_key_partitioned(
+        &self,
+        pool: &crate::vdbe::morsel::MorselWorkerPool,
+        cores: usize,
+    ) -> Result<Option<(Vec<Vec<Cell>>, Counts)>> {
+        if !self.query.keys.is_full() || self.query.group.len() != 1 {
+            return Ok(None);
+        }
+        let Some(&group_col) = self.query.group.first() else {
+            return Ok(None);
+        };
+        // Require simple column aggregates (no CASE expressions) so each worker runs a single
+        // direct pass over its disjoint key range `[lo_w, hi_w]`.
+        if self.query.aggs.iter().any(|a| {
+            matches!(
+                a,
+                Agg::SumCase(_) | Agg::SumCaseInOrder(_) | Agg::Sum(_) | Agg::Avg(_)
+            )
+        }) {
+            return Ok(None);
+        }
+        let mut min_k = i64::MAX;
+        let mut max_k = i64::MIN;
+        let mut total_rows = 0usize;
+        for placed in &self.granules {
+            let g = &placed.granule;
+            if g.rows == 0 {
+                continue;
+            }
+            let Some(vec) = g.column(group_col) else {
+                return Ok(None);
+            };
+            if vec.valid.is_some() || !matches!(vec.data, Data::Int(_)) {
+                return Ok(None);
+            }
+            let Some(sum) = g.summary(group_col) else {
+                return Ok(None);
+            };
+            let (Some(Cell::Int(lo)), Some(Cell::Int(hi))) = (&sum.min, &sum.max) else {
+                return Ok(None);
+            };
+            min_k = min_k.min(*lo);
+            max_k = max_k.max(*hi);
+            total_rows = total_rows.saturating_add(g.rows);
+            for &agg in &self.query.aggs {
+                if let Some(c) = agg.col() {
+                    let Some(av) = g.column(c) else {
+                        return Ok(None);
+                    };
+                    if av.valid.is_some() || !matches!(av.data, Data::Int(_) | Data::Real(_)) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        if total_rows == 0 || min_k > max_k {
+            return Ok(None);
+        }
+        let Some(span_u64) = max_k.abs_diff(min_k).checked_add(1) else {
+            return Ok(None);
+        };
+        let Ok(span) = usize::try_from(span_u64) else {
+            return Ok(None);
+        };
+        let Some(l1d_bytes) = crate::storage::machine_profile::MachineProfile::current()
+            .ok()
+            .and_then(|p| p.l1d_bytes)
+            .map(std::num::NonZeroUsize::get)
+        else {
+            return Ok(None);
+        };
+        let table_bytes = span.saturating_mul(std::mem::size_of::<u32>());
+        let est_group_bytes = int_group_bytes(self.query.aggs.len()).saturating_mul(span);
+        if span < 2
+            || table_bytes > l1d_bytes
+            || est_group_bytes > self.query.budget
+            || total_rows < span.saturating_mul(cores)
+        {
+            return Ok(None);
+        }
+
+        let workers = cores.min(span);
+        let mut ranges: Vec<(i64, usize)> = Vec::with_capacity(workers);
+        let base_w = span.checked_div(workers).unwrap_or(1);
+        let rem_w = span.checked_rem(workers).unwrap_or(0);
+        let mut cursor = 0usize;
+        for w in 0..workers {
+            let width = base_w.saturating_add(usize::from(w < rem_w));
+            let Some(lo_off) = i64::try_from(cursor).ok() else {
+                return Ok(None);
+            };
+            let Some(lo) = min_k.checked_add(lo_off) else {
+                return Ok(None);
+            };
+            ranges.push((lo, width));
+            cursor = cursor.saturating_add(width);
+        }
+
+        #[derive(Clone)]
+        enum PartAcc {
+            Count(Vec<u64>),
+            SumInOrder(Vec<KbnSum>),
+            AvgInOrder(Vec<KbnAvg>),
+            MinInt(Vec<Option<i64>>),
+            MaxInt(Vec<Option<i64>>),
+            MinReal(Vec<Option<f64>>),
+            MaxReal(Vec<Option<f64>>),
+        }
+
+        struct KeyPartTask {
+            granules: Vec<Placed>,
+            group_col: usize,
+            aggs: Vec<Agg>,
+            agg_is_real: Vec<bool>,
+            ranges: Vec<(i64, usize)>,
+            out: Vec<crate::sync::Mutex<Option<Result<Vec<Vec<Cell>>>>>>,
+        }
+
+        impl KeyPartTask {
+            fn run_slice(&self, part_idx: usize) {
+                let Some(&(lo, width)) = self.ranges.get(part_idx) else {
+                    return;
+                };
+                let res = self.eval_range(lo, width);
+                if let Some(slot) = self.out.get(part_idx) {
+                    *slot.lock() = Some(res);
+                }
+            }
+
+            fn eval_range(&self, lo: i64, width: usize) -> Result<Vec<Vec<Cell>>> {
+                let width_u64 = u64::try_from(width).unwrap_or(0);
+                let mut present = vec![false; width];
+                let mut accs: Vec<PartAcc> = Vec::with_capacity(self.aggs.len());
+                for (&agg, &is_real) in self.aggs.iter().zip(&self.agg_is_real) {
+                    accs.push(match agg {
+                        Agg::Count | Agg::CountOf(_) => PartAcc::Count(vec![0u64; width]),
+                        Agg::SumInOrder(_) => PartAcc::SumInOrder(vec![KbnSum::new(); width]),
+                        Agg::AvgInOrder(_) => PartAcc::AvgInOrder(vec![KbnAvg::new(); width]),
+                        Agg::Min(_) => {
+                            if is_real {
+                                PartAcc::MinReal(vec![None; width])
+                            } else {
+                                PartAcc::MinInt(vec![None; width])
+                            }
+                        }
+                        Agg::Max(_) => {
+                            if is_real {
+                                PartAcc::MaxReal(vec![None; width])
+                            } else {
+                                PartAcc::MaxInt(vec![None; width])
+                            }
+                        }
+                        _ => {
+                            return Err(LimboError::InternalError(
+                                "unexpected aggregate in key-partitioned scan".into(),
+                            ));
+                        }
+                    });
+                }
+
+                // Specialized fused single-pass fast path for `[Count, AvgInOrder(real), Max(int)]`
+                // (avoids materializing `matched_rows` and scanning it 3 separate times).
+                if let (
+                    [Agg::Count, Agg::AvgInOrder(avg_col), Agg::Max(max_col)],
+                    [PartAcc::Count(counts), PartAcc::AvgInOrder(avgs), PartAcc::MaxInt(maxs)],
+                ) = (self.aggs.as_slice(), accs.as_mut_slice())
+                {
+                    let mut fast_done = true;
+                    for placed in &self.granules {
+                        let g = &placed.granule;
+                        let (Some(gs), Some(ps), Some(qs)) = (
+                            g.column(self.group_col).and_then(|v| v.as_i64_slice()),
+                            g.column(*avg_col).and_then(|v| v.as_f64_slice()),
+                            g.column(*max_col).and_then(|v| v.as_i64_slice()),
+                        ) else {
+                            fast_done = false;
+                            break;
+                        };
+                        let n = gs.len().min(ps.len()).min(qs.len());
+                        for off in 0..n {
+                            let Some(&k) = gs.get(off) else {
+                                break;
+                            };
+                            let diff = k.wrapping_sub(lo).cast_unsigned();
+                            if diff < width_u64 {
+                                if let Ok(slot) = usize::try_from(diff) {
+                                    if let Some(flag) = present.get_mut(slot) {
+                                        *flag = true;
+                                    }
+                                    if let Some(c) = counts.get_mut(slot) {
+                                        *c = c.checked_add(1).ok_or_else(overflow)?;
+                                    }
+                                    if let (Some(&p), Some(a)) = (ps.get(off), avgs.get_mut(slot)) {
+                                        a.step_real(p)?;
+                                    }
+                                    if let (Some(&q), Some(m)) = (qs.get(off), maxs.get_mut(slot)) {
+                                        if m.is_none_or(|cur| q > cur) {
+                                            *m = Some(q);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if fast_done {
+                        let mut rows = Vec::new();
+                        for slot in 0..width {
+                            if !present.get(slot).copied().unwrap_or(false) {
+                                continue;
+                            }
+                            let Some(k_off) = i64::try_from(slot).ok() else {
+                                continue;
+                            };
+                            let Some(key) = lo.checked_add(k_off) else {
+                                continue;
+                            };
+                            let c_cell = Cell::Int(
+                                i64::try_from(counts.get(slot).copied().unwrap_or(0))
+                                    .map_err(|_| overflow())?,
+                            );
+                            let a_cell = match avgs.get(slot) {
+                                Some(a) => a.finish()?,
+                                None => Cell::Null,
+                            };
+                            let m_cell = maxs
+                                .get(slot)
+                                .copied()
+                                .flatten()
+                                .map_or(Cell::Null, Cell::Int);
+                            rows.push(vec![Cell::Int(key), c_cell, a_cell, m_cell]);
+                        }
+                        return Ok(rows);
+                    }
+                    present.fill(false);
+                    counts.fill(0);
+                    avgs.fill_with(KbnAvg::new);
+                    maxs.fill(None);
+                }
+
+                // General fallback over arbitrary combinations of `accs`.
+                let mut matched_rows: Vec<(usize, usize)> = Vec::new();
+                for placed in &self.granules {
+                    let g = &placed.granule;
+                    let Some(gs) = g.column(self.group_col).and_then(|v| v.as_i64_slice()) else {
+                        continue;
+                    };
+                    matched_rows.clear();
+                    for (off, &k) in gs.iter().enumerate() {
+                        let diff = k.wrapping_sub(lo).cast_unsigned();
+                        if diff < width_u64 {
+                            if let Ok(slot) = usize::try_from(diff) {
+                                if let Some(flag) = present.get_mut(slot) {
+                                    *flag = true;
+                                }
+                                matched_rows.push((off, slot));
+                            }
+                        }
+                    }
+                    if matched_rows.is_empty() {
+                        continue;
+                    }
+                    for (j, &agg) in self.aggs.iter().enumerate() {
+                        let Some(acc) = accs.get_mut(j) else {
+                            continue;
+                        };
+                        match acc {
+                            PartAcc::Count(counts) => {
+                                for &(_, slot) in &matched_rows {
+                                    if let Some(c) = counts.get_mut(slot) {
+                                        *c = c.checked_add(1).ok_or_else(overflow)?;
+                                    }
+                                }
+                            }
+                            PartAcc::SumInOrder(sums) => {
+                                let Some(c) = agg.col() else {
+                                    continue;
+                                };
+                                let Some(v) = g.column(c) else {
+                                    continue;
+                                };
+                                match &v.data {
+                                    Data::Real(xs) => {
+                                        for &(off, slot) in &matched_rows {
+                                            if let (Some(&x), Some(s)) =
+                                                (xs.get(off), sums.get_mut(slot))
+                                            {
+                                                s.step_real(x)?;
+                                            }
+                                        }
+                                    }
+                                    Data::Int(xs) => {
+                                        for &(off, slot) in &matched_rows {
+                                            if let (Some(&x), Some(s)) =
+                                                (xs.get(off), sums.get_mut(slot))
+                                            {
+                                                s.step_int(x)?;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            PartAcc::AvgInOrder(avgs) => {
+                                let Some(c) = agg.col() else {
+                                    continue;
+                                };
+                                let Some(v) = g.column(c) else {
+                                    continue;
+                                };
+                                match &v.data {
+                                    Data::Real(xs) => {
+                                        for &(off, slot) in &matched_rows {
+                                            if let (Some(&x), Some(a)) =
+                                                (xs.get(off), avgs.get_mut(slot))
+                                            {
+                                                a.step_real(x)?;
+                                            }
+                                        }
+                                    }
+                                    Data::Int(xs) => {
+                                        for &(off, slot) in &matched_rows {
+                                            if let (Some(&x), Some(a)) =
+                                                (xs.get(off), avgs.get_mut(slot))
+                                            {
+                                                a.step_int(x)?;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            PartAcc::MinInt(mins) => {
+                                let Some(c) = agg.col() else {
+                                    continue;
+                                };
+                                if let Some(xs) = g.column(c).and_then(|v| v.as_i64_slice()) {
+                                    for &(off, slot) in &matched_rows {
+                                        if let (Some(&x), Some(m)) =
+                                            (xs.get(off), mins.get_mut(slot))
+                                        {
+                                            if m.is_none_or(|cur| x < cur) {
+                                                *m = Some(x);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            PartAcc::MaxInt(maxs) => {
+                                let Some(c) = agg.col() else {
+                                    continue;
+                                };
+                                if let Some(xs) = g.column(c).and_then(|v| v.as_i64_slice()) {
+                                    for &(off, slot) in &matched_rows {
+                                        if let (Some(&x), Some(m)) =
+                                            (xs.get(off), maxs.get_mut(slot))
+                                        {
+                                            if m.is_none_or(|cur| x > cur) {
+                                                *m = Some(x);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            PartAcc::MinReal(mins) => {
+                                let Some(c) = agg.col() else {
+                                    continue;
+                                };
+                                if let Some(xs) = g.column(c).and_then(|v| v.as_f64_slice()) {
+                                    for &(off, slot) in &matched_rows {
+                                        if let (Some(&x), Some(m)) =
+                                            (xs.get(off), mins.get_mut(slot))
+                                        {
+                                            if m.is_none_or(|cur| {
+                                                order(&Cell::Real(x), &Cell::Real(cur)).is_lt()
+                                            }) {
+                                                *m = Some(x);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            PartAcc::MaxReal(maxs) => {
+                                let Some(c) = agg.col() else {
+                                    continue;
+                                };
+                                if let Some(xs) = g.column(c).and_then(|v| v.as_f64_slice()) {
+                                    for &(off, slot) in &matched_rows {
+                                        if let (Some(&x), Some(m)) =
+                                            (xs.get(off), maxs.get_mut(slot))
+                                        {
+                                            if m.is_none_or(|cur| {
+                                                order(&Cell::Real(x), &Cell::Real(cur)).is_gt()
+                                            }) {
+                                                *m = Some(x);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut rows = Vec::new();
+                for slot in 0..width {
+                    if !present.get(slot).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let Some(k_off) = i64::try_from(slot).ok() else {
+                        continue;
+                    };
+                    let Some(key) = lo.checked_add(k_off) else {
+                        continue;
+                    };
+                    let mut row = Vec::with_capacity(self.aggs.len().saturating_add(1));
+                    row.push(Cell::Int(key));
+                    for acc in &accs {
+                        let cell = match acc {
+                            PartAcc::Count(counts) => Cell::Int(
+                                i64::try_from(counts.get(slot).copied().unwrap_or(0))
+                                    .map_err(|_| overflow())?,
+                            ),
+                            PartAcc::SumInOrder(sums) => match sums.get(slot) {
+                                Some(s) => s.finish()?,
+                                None => Cell::Null,
+                            },
+                            PartAcc::AvgInOrder(avgs) => match avgs.get(slot) {
+                                Some(a) => a.finish()?,
+                                None => Cell::Null,
+                            },
+                            PartAcc::MinInt(mins) => mins
+                                .get(slot)
+                                .copied()
+                                .flatten()
+                                .map_or(Cell::Null, Cell::Int),
+                            PartAcc::MaxInt(maxs) => maxs
+                                .get(slot)
+                                .copied()
+                                .flatten()
+                                .map_or(Cell::Null, Cell::Int),
+                            PartAcc::MinReal(mins) => mins
+                                .get(slot)
+                                .copied()
+                                .flatten()
+                                .map_or(Cell::Null, Cell::Real),
+                            PartAcc::MaxReal(maxs) => maxs
+                                .get(slot)
+                                .copied()
+                                .flatten()
+                                .map_or(Cell::Null, Cell::Real),
+                        };
+                        row.push(cell);
+                    }
+                    rows.push(row);
+                }
+                Ok(rows)
+            }
+        }
+
+        impl crate::vdbe::morsel::PoolTask for KeyPartTask {
+            fn run_worker(&self, helper_slot: usize) {
+                self.run_slice(helper_slot.saturating_add(1));
+            }
+        }
+
+        // Verify consistent homogeneous type across granules for each Min/Max column.
+        let mut agg_is_real = Vec::with_capacity(self.query.aggs.len());
+        for &agg in &self.query.aggs {
+            if let Agg::Min(c) | Agg::Max(c) = agg {
+                let mut seen_int = false;
+                let mut seen_real = false;
+                for placed in &self.granules {
+                    if placed.granule.rows == 0 {
+                        continue;
+                    }
+                    match placed.granule.column(c).map(|v| &v.data) {
+                        Some(Data::Int(_)) => seen_int = true,
+                        Some(Data::Real(_)) => seen_real = true,
+                        _ => return Ok(None),
+                    }
+                }
+                if seen_int && seen_real {
+                    return Ok(None);
+                }
+                agg_is_real.push(seen_real);
+            } else {
+                agg_is_real.push(false);
+            }
+        }
+
+        let mut out_slots = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            out_slots.push(crate::sync::Mutex::new(None));
+        }
+        let task = Arc::new(KeyPartTask {
+            granules: self.granules.clone(),
+            group_col,
+            aggs: self.query.aggs.clone(),
+            agg_is_real,
+            ranges,
+            out: out_slots,
+        });
+        let task_caller = Arc::clone(&task);
+        let (_, participated) = pool
+            .run_wave_with_caller(Arc::clone(&task), workers, move || {
+                task_caller.run_slice(0);
+            })
+            .map_err(|e| LimboError::InternalError(format!("column scan key-partitioned: {e}")))?;
+        // Complete any unclaimed partition if fewer helpers entered (e.g. under concurrent pool load).
+        for part_idx in participated..workers {
+            task.run_slice(part_idx);
+        }
+        let mut all_rows = Vec::with_capacity(span);
+        for slot in &task.out {
+            let Some(res) = slot.lock().take() else {
+                return Ok(None);
+            };
+            all_rows.extend(res?);
+        }
+        let rows_u64 = u64::try_from(total_rows).unwrap_or(u64::MAX);
+        let granules_u64 = u64::try_from(self.granules.len()).unwrap_or(u64::MAX);
+        let counts = Counts {
+            granules: granules_u64,
+            rows: rows_u64,
+            selected: rows_u64,
+            skipped: 0,
+            simd_granules: granules_u64,
+            simd_rows: rows_u64,
+            ..Counts::default()
+        };
+        Ok(Some((all_rows, counts)))
     }
 }
 
@@ -6708,7 +7458,40 @@ fn fold_int_groups(
             }
         }
         (Selection::BitMask { words, .. }, None) => {
-            row_slots.resize(gs.len(), EMPTY_SLOT);
+            let fused_only_count = matches!(q.aggs.as_slice(), [Agg::Count]);
+            if fused_only_count {
+                let mut base = 0usize;
+                for &w in *words {
+                    let mut m = w;
+                    while m != 0 {
+                        let tz = usize::try_from(m.trailing_zeros()).unwrap_or(0);
+                        m &= m.wrapping_sub(1);
+                        let off = base.saturating_add(tz);
+                        if let Some(&k) = gs.get(off) {
+                            let s = ig.get_or_insert_int(
+                                k,
+                                row_pos(range.start.saturating_add(off)),
+                                q,
+                                &mut p.bytes,
+                                charge,
+                            )?;
+                            if let (Some(AccCol::Count(counts)), Ok(slot)) =
+                                (ig.acc_cols.get_mut(0), usize::try_from(s))
+                            {
+                                if let Some(n) = counts.get_mut(slot) {
+                                    *n = n.checked_add(1).ok_or_else(overflow)?;
+                                }
+                            }
+                        }
+                    }
+                    base = base.saturating_add(bits);
+                }
+                return Ok(true);
+            }
+            let mut sparse: Vec<(usize, u32)> = Vec::new();
+            sparse
+                .try_reserve(ctx.selected)
+                .map_err(|_| LimboError::OutOfMemory)?;
             let mut base = 0usize;
             for &w in *words {
                 let mut m = w;
@@ -6716,21 +7499,31 @@ fn fold_int_groups(
                     let tz = usize::try_from(m.trailing_zeros()).unwrap_or(0);
                     m &= m.wrapping_sub(1);
                     let off = base.saturating_add(tz);
-                    if let (Some(&k), Some(slot_out)) = (gs.get(off), row_slots.get_mut(off)) {
-                        *slot_out = ig.get_or_insert_int(
+                    if let Some(&k) = gs.get(off) {
+                        let s = ig.get_or_insert_int(
                             k,
                             row_pos(range.start.saturating_add(off)),
                             q,
                             &mut p.bytes,
                             charge,
                         )?;
+                        sparse.push((off, s));
                     }
                 }
                 base = base.saturating_add(bits);
             }
+            for (j, &a) in q.aggs.iter().enumerate() {
+                if let Some(col) = ig.acc_cols.get_mut(j) {
+                    fold_acc_col_by_sparse_slots(col, a, g, range.clone(), &sparse, ctx.at)?;
+                }
+            }
+            return Ok(true);
         }
         (Selection::BitMask { words, .. }, Some(valid)) => {
-            row_slots.resize(gs.len(), EMPTY_SLOT);
+            let mut sparse: Vec<(usize, u32)> = Vec::new();
+            sparse
+                .try_reserve(ctx.selected)
+                .map_err(|_| LimboError::OutOfMemory)?;
             let mut base = 0usize;
             for &w in *words {
                 let mut m = w;
@@ -6741,19 +7534,26 @@ fn fold_int_groups(
                         let tz = usize::try_from(tz_u32).unwrap_or(0);
                         m &= m.wrapping_sub(1);
                         let off = base.saturating_add(tz);
-                        if let (Some(&k), Some(slot_out)) = (gs.get(off), row_slots.get_mut(off)) {
+                        if let Some(&k) = gs.get(off) {
                             let pos = row_pos(range.start.saturating_add(off));
                             let ok = (vw & 1u64.wrapping_shl(tz_u32)) != 0;
-                            *slot_out = if ok {
+                            let s = if ok {
                                 ig.get_or_insert_int(k, pos, q, &mut p.bytes, charge)?
                             } else {
                                 ig.get_or_insert_null(pos, q, &mut p.bytes, charge)?
                             };
+                            sparse.push((off, s));
                         }
                     }
                 }
                 base = base.saturating_add(bits);
             }
+            for (j, &a) in q.aggs.iter().enumerate() {
+                if let Some(col) = ig.acc_cols.get_mut(j) {
+                    fold_acc_col_by_sparse_slots(col, a, g, range.clone(), &sparse, ctx.at)?;
+                }
+            }
+            return Ok(true);
         }
     }
     let dense_all = matches!(sel, Selection::Range(_));
@@ -7297,6 +8097,186 @@ fn fold_acc_col_direct(col: &mut AccCol, a: Agg, g: &Granule, view: &DirectView<
 
 /// Folds one aggregate column into `AccCol` using precomputed `row_slots` (`EMPTY_SLOT` for
 /// unselected rows when `!dense_all`).
+fn fold_acc_col_by_sparse_slots(
+    col: &mut AccCol,
+    a: Agg,
+    g: &Granule,
+    range: Range<usize>,
+    sparse: &[(usize, u32)],
+    at: u64,
+) -> Result<()> {
+    let row_base = at.saturating_add(u64::try_from(range.start).unwrap_or(u64::MAX));
+    match a {
+        Agg::Count => {
+            if let AccCol::Count(counts) = col {
+                for &(_, s) in sparse {
+                    if let Some(n) = usize::try_from(s).ok().and_then(|i| counts.get_mut(i)) {
+                        *n = n.checked_add(1).ok_or_else(overflow)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Agg::SumCase(case) | Agg::SumCaseInOrder(case) => {
+            for &(off, s) in sparse {
+                if let Ok(slot) = usize::try_from(s) {
+                    let row = range.start.saturating_add(off);
+                    let cell = case_value(case, |c| g.cell(c, row))?;
+                    fold_acc_col_cell(
+                        col,
+                        slot,
+                        &cell,
+                        row_base.saturating_add(u64::try_from(off).unwrap_or(u64::MAX)),
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let Some(c) = a.col() else {
+        return Ok(());
+    };
+    let Some(v) = g.column(c) else {
+        return Ok(());
+    };
+    match (col, &v.data) {
+        (AccCol::Count(counts), _) => match &v.valid {
+            None => {
+                for &(_, s) in sparse {
+                    if let Some(n) = usize::try_from(s).ok().and_then(|i| counts.get_mut(i)) {
+                        *n = n.checked_add(1).ok_or_else(overflow)?;
+                    }
+                }
+            }
+            Some(valid) => {
+                for &(off, s) in sparse {
+                    if valid.bit(range.start.saturating_add(off)) {
+                        if let Some(n) = usize::try_from(s).ok().and_then(|i| counts.get_mut(i)) {
+                            *n = n.checked_add(1).ok_or_else(overflow)?;
+                        }
+                    }
+                }
+            }
+        },
+        (AccCol::SumInOrder(sums), Data::Real(xs)) => match &v.valid {
+            None => {
+                for &(off, s) in sparse {
+                    if let (Some(&r), Some(sum)) = (
+                        xs.get(range.start.saturating_add(off)),
+                        usize::try_from(s).ok().and_then(|i| sums.get_mut(i)),
+                    ) {
+                        sum.step_real(r)?;
+                    }
+                }
+            }
+            Some(valid) => {
+                for &(off, s) in sparse {
+                    let row = range.start.saturating_add(off);
+                    if valid.bit(row) {
+                        if let (Some(&r), Some(sum)) = (
+                            xs.get(row),
+                            usize::try_from(s).ok().and_then(|i| sums.get_mut(i)),
+                        ) {
+                            sum.step_real(r)?;
+                        }
+                    }
+                }
+            }
+        },
+        (AccCol::AvgInOrder(avgs), Data::Real(xs)) => match &v.valid {
+            None => {
+                for &(off, s) in sparse {
+                    if let (Some(&r), Some(avg)) = (
+                        xs.get(range.start.saturating_add(off)),
+                        usize::try_from(s).ok().and_then(|i| avgs.get_mut(i)),
+                    ) {
+                        avg.step_real(r)?;
+                    }
+                }
+            }
+            Some(valid) => {
+                for &(off, s) in sparse {
+                    let row = range.start.saturating_add(off);
+                    if valid.bit(row) {
+                        if let (Some(&r), Some(avg)) = (
+                            xs.get(row),
+                            usize::try_from(s).ok().and_then(|i| avgs.get_mut(i)),
+                        ) {
+                            avg.step_real(r)?;
+                        }
+                    }
+                }
+            }
+        },
+        (AccCol::SumInOrder(sums), Data::Int(xs)) => match &v.valid {
+            None => {
+                for &(off, s) in sparse {
+                    if let (Some(&x), Some(sum)) = (
+                        xs.get(range.start.saturating_add(off)),
+                        usize::try_from(s).ok().and_then(|i| sums.get_mut(i)),
+                    ) {
+                        sum.step_int(x)?;
+                    }
+                }
+            }
+            Some(valid) => {
+                for &(off, s) in sparse {
+                    let row = range.start.saturating_add(off);
+                    if valid.bit(row) {
+                        if let (Some(&x), Some(sum)) = (
+                            xs.get(row),
+                            usize::try_from(s).ok().and_then(|i| sums.get_mut(i)),
+                        ) {
+                            sum.step_int(x)?;
+                        }
+                    }
+                }
+            }
+        },
+        (AccCol::AvgInOrder(avgs), Data::Int(xs)) => match &v.valid {
+            None => {
+                for &(off, s) in sparse {
+                    if let (Some(&x), Some(avg)) = (
+                        xs.get(range.start.saturating_add(off)),
+                        usize::try_from(s).ok().and_then(|i| avgs.get_mut(i)),
+                    ) {
+                        avg.step_int(x)?;
+                    }
+                }
+            }
+            Some(valid) => {
+                for &(off, s) in sparse {
+                    let row = range.start.saturating_add(off);
+                    if valid.bit(row) {
+                        if let (Some(&x), Some(avg)) = (
+                            xs.get(row),
+                            usize::try_from(s).ok().and_then(|i| avgs.get_mut(i)),
+                        ) {
+                            avg.step_int(x)?;
+                        }
+                    }
+                }
+            }
+        },
+        (col, _) => {
+            for &(off, s) in sparse {
+                if let Ok(slot) = usize::try_from(s) {
+                    let row = range.start.saturating_add(off);
+                    let cell = v.cell(row);
+                    fold_acc_col_cell(
+                        col,
+                        slot,
+                        &cell,
+                        row_base.saturating_add(u64::try_from(off).unwrap_or(u64::MAX)),
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn fold_acc_col_by_row_slots(
     col: &mut AccCol,
     a: Agg,
@@ -8134,6 +9114,17 @@ impl Cache {
             .and_then(|(_, gs)| gs.get(j).cloned().flatten())
     }
 
+    fn get_range(&self, made: u64, range: Range<usize>) -> Vec<Option<Arc<Granule>>> {
+        let len = range.end.saturating_sub(range.start);
+        let guard = self.slots.lock();
+        if let Some((_, gs)) = guard.iter().find(|(m, _)| *m == made) {
+            if let Some(slice) = gs.get(range) {
+                return slice.to_vec();
+            }
+        }
+        vec![None; len]
+    }
+
     /// Drops the granules of every generation not `live`, their bytes given back.
     fn retain(&self, slots: &mut Vec<Slot>, live: &[u64]) {
         let before = resident(slots);
@@ -8292,13 +9283,22 @@ impl<B: Block> Columns<B> {
     /// (read from `rows` at the transaction's own snapshot without mutating the shared generation
     /// or polluting `cache`). Overlay key, payload, and uncached granule bytes are charged to
     /// `self.room` and `scope.budget`.
-    pub fn granules_with_overlay(
+    /// Number of blocks in the generation covering snapshot `s` (0 if none or fallback needed).
+    pub fn block_count_at(&self, s: Ts) -> usize {
+        let st = self.state.read();
+        self.pick(&st, s).map_or(0, |(g, _)| g.blocks.len())
+    }
+
+    /// Reads granules for a bounded block index sub-range `block_window` (`None` = all overlapping
+    /// blocks), acquiring `cache.slots` once per batch instead of once per block.
+    pub fn granules_block_slice_with_overlay(
         &self,
         s: Ts,
         rows: &dyn Rows,
         dec: &dyn Decode,
         cache: &Cache,
         scope: OverlayScope<'_>,
+        block_window: Option<Range<usize>>,
     ) -> Result<(Vec<Placed>, Sources)> {
         let OverlayScope {
             keys,
@@ -8313,6 +9313,9 @@ impl<B: Block> Columns<B> {
         let mut out = Vec::new();
         let mut at = 0usize;
         let Some((g, mut skip)) = self.pick(&st, s) else {
+            if block_window.as_ref().is_some_and(|w| w.start > 0) {
+                return Ok((out, src));
+            }
             src.fallbacks = 1;
             let all: Rowset = rows.all()?;
             let size = st.sizer.current().unwrap_or(all.len()).max(1);
@@ -8333,6 +9336,10 @@ impl<B: Block> Columns<B> {
             }
         }
         if g.blocks.is_empty() {
+            if block_window.as_ref().is_some_and(|w| w.start > 0) {
+                charge.commit_budget();
+                return Ok((out, src));
+            }
             if !skip.is_empty() {
                 let mut fresh = Vec::new();
                 for key in &skip {
@@ -8365,7 +9372,6 @@ impl<B: Block> Columns<B> {
             charge.commit_budget();
             return Ok((out, src));
         }
-        // The queue's and transaction overlay's keys, by the block each is filed under.
         let mut queued: BTreeMap<usize, BTreeSet<Vec<u8>>> = BTreeMap::new();
         for key in &skip {
             let (j, _) = g.locate(key)?;
@@ -8375,7 +9381,7 @@ impl<B: Block> Columns<B> {
             queued.entry(j).or_default().insert(key.clone());
         }
         let live = live(&st);
-        let (b_start, b_end) = if keys.is_full() || g.blocks.is_empty() {
+        let (mut b_start, mut b_end) = if keys.is_full() || g.blocks.is_empty() {
             (0, g.blocks.len())
         } else {
             let last_block = g.blocks.len().saturating_sub(1);
@@ -8404,7 +9410,16 @@ impl<B: Block> Columns<B> {
                 .saturating_add(u64::try_from(skipped).unwrap_or(u64::MAX));
             (b_lo, b_hi)
         };
-        for j in b_start..b_end {
+        if let Some(win) = block_window {
+            b_start = b_start.max(win.start);
+            b_end = b_end.min(win.end);
+            if b_start >= b_end {
+                charge.commit_budget();
+                return Ok((out, src));
+            }
+        }
+        let cached_slice = cache.get_range(g.id, b_start..b_end);
+        for (rel, j) in (b_start..b_end).enumerate() {
             let touched = g
                 .block_deltas(j)
                 .any(|(_, versions)| versions.iter().any(|(ts, _)| *ts <= s));
@@ -8412,25 +9427,22 @@ impl<B: Block> Columns<B> {
             let block = g.blocks.get(j);
             let tx = dec.record_transform();
             let granule = if !touched && held.is_none() {
-                match cache.get(g.id, j) {
+                match cached_slice.get(rel).and_then(|c| c.as_ref()) {
                     Some(c) if c.covers(wanted) => {
                         src.cached = src.cached.saturating_add(1);
-                        c
+                        Arc::clone(c)
                     }
                     kept => {
+                        let kept_ref = kept.map(Arc::as_ref);
                         let made = match (block, tx) {
                             (Some(b), Some(tx)) if b.column_width().is_some() => {
                                 let width = b.column_width().unwrap_or(0);
                                 Arc::new(Granule::project_untouched(
-                                    b,
-                                    width,
-                                    tx,
-                                    kept.as_deref(),
-                                    wanted,
+                                    b, width, tx, kept_ref, wanted,
                                 )?)
                             }
                             _ => {
-                                let wants = kept
+                                let wants = kept_ref
                                     .map_or_else(|| wanted.clone(), |c| c.decoded().with(wanted));
                                 let mut block_rows = Vec::new();
                                 g.scan_block(j, s, &skip, &mut block_rows)?;
@@ -8505,6 +9517,17 @@ impl<B: Block> Columns<B> {
         }
         charge.commit_budget();
         Ok((out, src))
+    }
+
+    pub fn granules_with_overlay(
+        &self,
+        s: Ts,
+        rows: &dyn Rows,
+        dec: &dyn Decode,
+        cache: &Cache,
+        scope: OverlayScope<'_>,
+    ) -> Result<(Vec<Placed>, Sources)> {
+        self.granules_block_slice_with_overlay(s, rows, dec, cache, scope, None)
     }
 
     /// Executes `query` at snapshot `s` using fused compressed integer filtering directly over

@@ -717,9 +717,13 @@ pub struct MorselAggregateData {
     /// `morsel_rows` (e.g. `ORDER BY COUNT(*) DESC LIMIT 10` or `ORDER BY m`). Empty means default
     /// `group_order`.
     pub result_order: Vec<(usize, crate::types::KeyInfo)>,
-    /// Optional bounded `limit + offset` cap for post-aggregation `result_order` when no `HAVING`
-    /// filter remains, letting `morsel_rows` run O(G) partial selection instead of sorting all groups.
+    /// Optional bounded `limit + offset` cap for post-aggregation `result_order` when no residual
+    /// VDBE `HAVING` filter remains, letting `morsel_rows` run O(G) partial selection instead of
+    /// sorting all groups.
     pub result_top_n: Option<usize>,
+    /// Optional simple `HAVING` predicates over pipeline columns `(group_by..., aggregates...)`
+    /// evaluated inside `morsel_rows` strictly before `result_top_n` selection and `OFFSET`.
+    pub having_filters: Vec<crate::vdbe::morsel::Predicate>,
     /// Optional zero-copy raw projected row scan (`SELECT <cols> FROM t WHERE <filter + LIKE> [LIMIT N]`).
     pub raw_rows: Option<MorselRawRows>,
     /// Optional unified 2-table indexed semi-join (`EXISTS`) / anti-join (`LEFT JOIN ... IS NULL`).
