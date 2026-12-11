@@ -8,7 +8,7 @@
 //! (docs/design/postgres.md section 2, "Portals and long reads hold no connection between fetches").
 
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZero;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -867,6 +867,36 @@ pub(super) struct PreparedId {
     generation: u32,
 }
 
+/// Deterministic FNV-1a 64-bit hash over `(sql, requested_types)` for per-session deduplication
+/// lookup in [`PreparedStore::by_spec`]. Lookups always verify exact `(sql, requested_types)`
+/// equality on the resolved [`Prepared`].
+fn spec_hash(sql: &str, types: &[u32]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in sql.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash ^= 0xff;
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
+    for &oid in types {
+        for byte in oid.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// Exact session memory charge for one named-statement alias entry in [`PreparedStore::named`].
+fn named_alias_bytes(name: &str) -> usize {
+    std::mem::size_of::<(String, NamedPrepared)>().saturating_add(name.len())
+}
+
+struct NamedPrepared {
+    id: PreparedId,
+    held: HeldBytes,
+}
+
 struct PreparedSlot {
     generation: u32,
     entry: Option<PreparedEntry>,
@@ -877,16 +907,24 @@ struct PreparedEntry {
     /// Persistent owner count (`named`/`unnamed` table + open `Portal`s + `FusedBatch` +
     /// suspended `Stopped` wait). Hot-path stack execution does not touch `pins`.
     pins: Cell<u32>,
+    /// Schema generation at `Parse` time (`None` for schema-independent statements).
+    parsed_generation: Option<u64>,
+    /// Hash key in [`PreparedStore::by_spec`].
+    spec_hash: u64,
 }
 
 /// Single-owner `Send` arena storing all [`Prepared`] statements for one [`Executor`] with zero
-/// `Arc`/`Mutex` overhead and zero hot-path refcount traffic.
+/// `Arc`/`Mutex` overhead and zero hot-path refcount traffic. Identical `(sql, requested_types)`
+/// prepared statements at the same schema generation share one [`Prepared`] slot (including its
+/// parse tree, cached analysis, and compiled engine [`Statement`] + B-link cursor caches) so deep
+/// pipelines with hundreds of repeated named statements keep O(distinct templates) memory.
 #[derive(Default)]
 pub(super) struct PreparedStore {
     slots: Vec<PreparedSlot>,
     free: Vec<u32>,
     unnamed: Option<PreparedId>,
-    named: BTreeMap<String, PreparedId>,
+    named: BTreeMap<String, NamedPrepared>,
+    by_spec: HashMap<u64, PreparedId>,
     /// Single-entry MRU cache (bounded to one `NAMEDATALEN - 1` name) avoiding `BTreeMap` lookup
     /// on repeated executions of the same named prepared statement.
     last_named: Option<(Box<str>, PreparedId)>,
@@ -910,7 +948,7 @@ impl PreparedStore {
         {
             Some(*id)
         } else {
-            self.named.get(name).copied()
+            self.named.get(name).map(|alias| alias.id)
         }
     }
 
@@ -924,7 +962,7 @@ impl PreparedStore {
         {
             return Some(*id);
         }
-        let id = self.named.get(name).copied()?;
+        let id = self.named.get(name).map(|alias| alias.id)?;
         self.last_named = Some((Box::from(name), id));
         Some(id)
     }
@@ -933,7 +971,31 @@ impl PreparedStore {
         self.named.contains_key(name)
     }
 
-    fn alloc(&mut self, prepared: Prepared, lease: Option<&Lease>) -> Result<PreparedId, PgError> {
+    /// Looks up an already-parsed live statement with identical `(sql, types)`, returning its
+    /// [`PreparedId`], classification, and `Parse`-time schema generation.
+    fn lookup_spec(&self, sql: &str, types: &[u32]) -> Option<(PreparedId, What, Option<u64>)> {
+        let hash = spec_hash(sql, types);
+        let id = *self.by_spec.get(&hash)?;
+        let idx = usize::try_from(id.index).ok()?;
+        let slot = self.slots.get(idx)?;
+        if slot.generation != id.generation {
+            return None;
+        }
+        let entry = slot.entry.as_ref()?;
+        if entry.prepared.sql.as_ref() == sql && entry.prepared.requested_types.as_ref() == types {
+            Some((id, entry.prepared.what, entry.parsed_generation))
+        } else {
+            None
+        }
+    }
+
+    fn alloc(
+        &mut self,
+        prepared: Prepared,
+        parsed_generation: Option<u64>,
+        lease: Option<&Lease>,
+    ) -> Result<PreparedId, PgError> {
+        let hash = spec_hash(&prepared.sql, &prepared.requested_types);
         if let Some(index) = self.free.pop()
             && let Ok(idx) = usize::try_from(index)
             && let Some(slot) = self.slots.get_mut(idx)
@@ -942,8 +1004,12 @@ impl PreparedStore {
             slot.entry = Some(PreparedEntry {
                 prepared,
                 pins: Cell::new(1),
+                parsed_generation,
+                spec_hash: hash,
             });
-            return Ok(PreparedId { index, generation });
+            let id = PreparedId { index, generation };
+            self.by_spec.insert(hash, id);
+            return Ok(id);
         }
         let Ok(index) = u32::try_from(self.slots.len()) else {
             prepared.drop_and_refund(lease);
@@ -957,32 +1023,73 @@ impl PreparedStore {
             entry: Some(PreparedEntry {
                 prepared,
                 pins: Cell::new(1),
+                parsed_generation,
+                spec_hash: hash,
             }),
         });
-        Ok(PreparedId {
+        let id = PreparedId {
             index,
             generation: 1,
-        })
+        };
+        self.by_spec.insert(hash, id);
+        Ok(id)
     }
 
     pub(super) fn set_unnamed(
         &mut self,
         prepared: Prepared,
+        parsed_generation: Option<u64>,
         lease: Option<&Lease>,
     ) -> Result<PreparedId, PgError> {
         self.clear_unnamed(lease);
-        let id = self.alloc(prepared, lease)?;
+        let id = self.alloc(prepared, parsed_generation, lease)?;
         self.unnamed = Some(id);
         Ok(id)
+    }
+
+    pub(super) fn set_unnamed_alias(&mut self, id: PreparedId, lease: Option<&Lease>) {
+        self.clear_unnamed(lease);
+        self.pin(id);
+        self.unnamed = Some(id);
     }
 
     pub(super) fn insert_named(
         &mut self,
         name: String,
         prepared: Prepared,
+        parsed_generation: Option<u64>,
+        alias_held: HeldBytes,
         lease: Option<&Lease>,
     ) -> Result<PreparedId, PgError> {
-        let id = self.alloc(prepared, lease)?;
+        let id = match self.alloc(prepared, parsed_generation, lease) {
+            Ok(id) => id,
+            Err(err) => {
+                alias_held.refund(lease);
+                return Err(err);
+            }
+        };
+        self.insert_named_entry(name, id, alias_held, lease);
+        Ok(id)
+    }
+
+    pub(super) fn insert_named_alias(
+        &mut self,
+        name: String,
+        id: PreparedId,
+        alias_held: HeldBytes,
+        lease: Option<&Lease>,
+    ) {
+        self.pin(id);
+        self.insert_named_entry(name, id, alias_held, lease);
+    }
+
+    fn insert_named_entry(
+        &mut self,
+        name: String,
+        id: PreparedId,
+        alias_held: HeldBytes,
+        lease: Option<&Lease>,
+    ) {
         if self
             .last_named
             .as_ref()
@@ -990,10 +1097,16 @@ impl PreparedStore {
         {
             self.last_named = None;
         }
-        if let Some(old) = self.named.insert(name, id) {
-            self.unpin(old, lease);
+        if let Some(old) = self.named.insert(
+            name,
+            NamedPrepared {
+                id,
+                held: alias_held,
+            },
+        ) {
+            old.held.refund(lease);
+            self.unpin(old.id, lease);
         }
-        Ok(id)
     }
 
     pub(super) fn clear_unnamed(&mut self, lease: Option<&Lease>) {
@@ -1011,7 +1124,8 @@ impl PreparedStore {
             self.last_named = None;
         }
         if let Some(old) = self.named.remove(name) {
-            self.unpin(old, lease);
+            old.held.refund(lease);
+            self.unpin(old.id, lease);
         }
     }
 
@@ -1049,6 +1163,9 @@ impl PreparedStore {
             slot.generation = if next_gen == 0 { 1 } else { next_gen };
             self.free.push(id.index);
             if let Some(entry) = entry {
+                if self.by_spec.get(&entry.spec_hash) == Some(&id) {
+                    self.by_spec.remove(&entry.spec_hash);
+                }
                 entry.prepared.drop_and_refund(lease);
             }
         }
@@ -1066,7 +1183,8 @@ impl PreparedStore {
         out
     }
 
-    pub(super) fn invalidate_all_cached(&self, lease: Option<&Lease>) {
+    pub(super) fn invalidate_all_cached(&mut self, lease: Option<&Lease>) {
+        self.by_spec.clear();
         for slot in &self.slots {
             if let Some(entry) = slot.entry.as_ref() {
                 entry.prepared.invalidate_cached(lease);
@@ -1077,13 +1195,17 @@ impl PreparedStore {
 
 /// A prepared statement (`CachedPlanSource`).
 pub(super) struct Prepared {
-    sql: String,
-    tree: Arc<Tree>,
+    sql: Arc<str>,
+    /// Parameter OIDs supplied in the client's `Parse` message (before type inference), used to
+    /// verify exact `(sql, requested_types)` matches in [`PreparedStore::by_spec`].
+    requested_types: Box<[u32]>,
+    /// Parse tree retained only when execution or re-analysis reads it (`None` for `Empty`/`Txn`).
+    tree: Option<Arc<Tree>>,
     /// Its raw statement: none for an empty query string.
     statement: Option<NodeId>,
     what: What,
-    /// `$n`'s types, `$1` first.
-    params: Vec<u32>,
+    /// `$n`'s resolved types, `$1` first.
+    params: Box<[u32]>,
     /// Its result's columns and pre-encoded `RowDescription` bytes: none where it gives no rows.
     meta: Option<Arc<WireResultMeta>>,
     /// Eligible plain single-row `INSERT` plan for pipeline fusion, if any.
@@ -1303,6 +1425,7 @@ impl Prepared {
         drop(self.compiled);
         drop(self.tree);
         drop(self.sql);
+        drop(self.requested_types);
         drop(self.params);
         drop(self.meta);
         drop(self.fused);
@@ -2889,6 +3012,40 @@ impl Executor {
         if name.is_empty() {
             self.prepared.clear_unnamed(self.lease.as_ref());
         }
+        if let Some((existing_id, what, parsed_gen)) = self.prepared.lookup_spec(sql, types) {
+            if self.block == Block::Failed && !what.is_exit() {
+                return Err(aborted());
+            }
+            let reusable = match parsed_gen {
+                Some(gen_id) => {
+                    self.take_snapshot()?;
+                    self.schema_generation_now()? == gen_id
+                }
+                None => true,
+            };
+            if reusable {
+                if name.is_empty() {
+                    self.prepared
+                        .set_unnamed_alias(existing_id, self.lease.as_ref());
+                } else if self.prepared.contains_named(name) {
+                    return Err(PgError::error(
+                        SqlState::DUPLICATE_PREPARED_STATEMENT,
+                        format!("prepared statement \"{name}\" already exists"),
+                    ));
+                } else {
+                    let alias_held = self.lease_charge(named_alias_bytes(name))?;
+                    self.prepared.insert_named_alias(
+                        name.to_owned(),
+                        existing_id,
+                        alias_held,
+                        self.lease.as_ref(),
+                    );
+                }
+                self.release_idle_lease();
+                out.extend_from_slice(&wire::PARSE_COMPLETE);
+                return Ok(());
+            }
+        }
         let (tree, statements) = gram::parse(sql.as_bytes()).map_err(unparsed)?;
         let statement = match statements.as_slice() {
             [] => None,
@@ -2900,9 +3057,10 @@ impl Executor {
                 ));
             }
         };
-        let prepared = self.analyzed(name, sql, tree, statement, types)?;
+        let (prepared, parsed_gen) = self.analyzed(sql, tree, statement, types)?;
         if name.is_empty() {
-            self.prepared.set_unnamed(prepared, self.lease.as_ref())?;
+            self.prepared
+                .set_unnamed(prepared, parsed_gen, self.lease.as_ref())?;
         } else if self.prepared.contains_named(name) {
             prepared.drop_and_refund(self.lease.as_ref());
             return Err(PgError::error(
@@ -2910,8 +3068,20 @@ impl Executor {
                 format!("prepared statement \"{name}\" already exists"),
             ));
         } else {
-            self.prepared
-                .insert_named(name.to_owned(), prepared, self.lease.as_ref())?;
+            let alias_held = match self.lease_charge(named_alias_bytes(name)) {
+                Ok(held) => held,
+                Err(err) => {
+                    prepared.drop_and_refund(self.lease.as_ref());
+                    return Err(err);
+                }
+            };
+            self.prepared.insert_named(
+                name.to_owned(),
+                prepared,
+                parsed_gen,
+                alias_held,
+                self.lease.as_ref(),
+            )?;
         }
         self.release_idle_lease();
         out.extend_from_slice(&wire::PARSE_COMPLETE);
@@ -2959,17 +3129,17 @@ impl Executor {
 
     fn analyzed(
         &mut self,
-        name: &str,
         sql: &str,
         tree: Tree,
         statement: Option<NodeId>,
         types: &[u32],
-    ) -> Result<Prepared, PgError> {
+    ) -> Result<(Prepared, Option<u64>), PgError> {
         let mut what = What::Empty;
         let mut params = types.to_vec();
         let mut meta = None;
         let mut fused = None;
         let mut pending_analyzed = None;
+        let mut parsed_generation = None;
         if let Some(id) = statement {
             let node = raw(&tree, id)?;
             what = What::of(node);
@@ -2995,6 +3165,9 @@ impl Executor {
                     // is that one only where the client gave them all, and only while the schema
                     // it read stood until it ended.
                     let stood = self.schema_generation_now()? == generation;
+                    if stood {
+                        parsed_generation = Some(generation);
+                    }
                     if stood && types == query.params.as_slice() {
                         pending_analyzed = Some((generation, query, id));
                     }
@@ -3024,13 +3197,22 @@ impl Executor {
                 ));
             }
         }
-        // The statement under its name, its text, its tree, and the strings in that, which are the text's.
+        let keep_tree = !matches!(what, What::Empty | What::Txn(_));
+        let kept_tree_bytes = if keep_tree {
+            sql.len().saturating_add(tree.bytes())
+        } else {
+            0
+        };
+        let requested_types: Box<[u32]> = types.into();
+        let params: Box<[u32]> = params.into_boxed_slice();
+        // The statement's text, retained parse tree (when needed), type lists, and spec index slot.
         let held_bytes = [
             std::mem::size_of::<Prepared>(),
-            name.len(),
-            sql.len().saturating_mul(2),
-            tree.bytes(),
-            std::mem::size_of_val(params.as_slice()),
+            std::mem::size_of::<(u64, PreparedId)>(),
+            sql.len(),
+            kept_tree_bytes,
+            std::mem::size_of_val(requested_types.as_ref()),
+            std::mem::size_of_val(params.as_ref()),
             meta.as_deref().map_or(0, WireResultMeta::held_bytes),
             fused.as_deref().map_or(0, FusedInsertPlan::held_bytes),
         ];
@@ -3042,18 +3224,22 @@ impl Executor {
             }
             None => None,
         };
-        Ok(Prepared {
-            sql: sql.to_owned(),
-            tree: Arc::new(tree),
-            statement,
-            what,
-            params,
-            meta,
-            fused,
-            analyzed: RefCell::new(analyzed),
-            compiled: RefCell::new(None),
-            held: held.into_held(),
-        })
+        Ok((
+            Prepared {
+                sql: Arc::from(sql),
+                requested_types,
+                tree: keep_tree.then(|| Arc::new(tree)),
+                statement,
+                what,
+                params,
+                meta,
+                fused,
+                analyzed: RefCell::new(analyzed),
+                compiled: RefCell::new(None),
+                held: held.into_held(),
+            },
+            parsed_generation,
+        ))
     }
 
     /// Fail-closed eligibility analysis at `Parse` time for PG v3 pipeline homogeneous `INSERT`
@@ -3683,7 +3869,7 @@ impl Executor {
                         SelectProgram::Template(statement, keep)
                     } else {
                         self.lowerings.set(self.lowerings.get().saturating_add(1));
-                        let sql = prepared.sql.as_str();
+                        let sql = prepared.sql.as_ref();
                         let session = self.analysis(Some(self.began));
                         match self.lower_direct(&analyzed.query, &session, &params, false) {
                             Err(error) if error.runs => SelectProgram::Refused(refusal(error, sql)),
@@ -4130,7 +4316,7 @@ impl Executor {
                 GeneralDml::Template(source, values)
             } else {
                 self.lowerings.set(self.lowerings.get().saturating_add(1));
-                let sql_str = prepared.sql.as_str();
+                let sql_str = prepared.sql.as_ref();
                 let session = self.analysis(Some(self.began));
                 match self.lower_direct(&analyzed.query, &session, &params, false) {
                     Err(error) if error.runs => GeneralDml::Refused(refusal(error, sql_str)),
@@ -4845,10 +5031,14 @@ impl Executor {
         {
             *kept = None;
         }
-        let sql = prepared.sql.as_str();
+        let sql = prepared.sql.as_ref();
+        let tree = prepared.tree.as_deref().ok_or_else(|| {
+            engine(LimboError::InternalError(
+                "missing prepared parse tree".to_owned(),
+            ))
+        })?;
         self.analyses.set(self.analyses.get().saturating_add(1));
-        let query =
-            analyze(&prepared.tree, id, session, &prepared.params).map_err(|e| refusal(e, sql))?;
+        let query = analyze(tree, id, session, &prepared.params).map_err(|e| refusal(e, sql))?;
         let meta = match query.command {
             Command::Select => {
                 let cols = Arc::from(fields(&query).map_err(|e| refusal(e, sql))?);
@@ -4865,9 +5055,9 @@ impl Executor {
                 "cached plan must not change result type",
             ));
         }
-        let node = raw(&prepared.tree, id)?;
+        let node = raw(tree, id)?;
         if self.schema_generation_now()? == generation {
-            let built = self.build_analyzed(generation, &prepared.tree, query, node, meta)?;
+            let built = self.build_analyzed(generation, tree, query, node, meta)?;
             if let Ok(mut kept) = prepared.analyzed.try_borrow_mut() {
                 if let Some(old) = kept.replace(built) {
                     old.drop_and_refund(self.lease.as_ref());
@@ -4878,7 +5068,7 @@ impl Executor {
         }
         let session_a = self.analysis(Some(0));
         let session_b = self.analysis(Some(1));
-        let template = build_wire_template(&prepared.tree, &query, node, &session_a, &session_b);
+        let template = build_wire_template(tree, &query, node, &session_a, &session_b);
         let any_point = if template.is_none() {
             build_any_point_plan(&query, node, &session_a)
         } else {
@@ -5194,7 +5384,7 @@ impl Executor {
         query: &Query,
         params: &[Option<Value>],
     ) -> Result<Planned, PgError> {
-        let sql = prepared.sql.as_str();
+        let sql = prepared.sql.as_ref();
         let session = self.analysis(Some(self.began));
         self.may_run(query)?;
         if query.locking.is_some() {
@@ -5229,13 +5419,20 @@ impl Executor {
         let mut pinned = false;
         let run = match (prepared.what, prepared.statement) {
             (What::Empty, _) | (_, None) => Run::Empty,
-            (What::Show, Some(id)) => match raw(&prepared.tree, id)? {
-                Node::VariableShowStmt { name: Some(name) } => Run::Show(name.clone()),
-                _ => {
-                    pinned = true;
-                    Run::Utility(prepared_id)
+            (What::Show, Some(id)) => {
+                let tree = prepared.tree.as_deref().ok_or_else(|| {
+                    engine(LimboError::InternalError(
+                        "missing prepared parse tree".to_owned(),
+                    ))
+                })?;
+                match raw(tree, id)? {
+                    Node::VariableShowStmt { name: Some(name) } => Run::Show(name.clone()),
+                    _ => {
+                        pinned = true;
+                        Run::Utility(prepared_id)
+                    }
                 }
-            },
+            }
             (What::Txn(control), Some(_)) => Run::Txn(control),
             (What::Utility | What::Exit, Some(_)) => {
                 pinned = true;
@@ -5627,7 +5824,8 @@ impl Executor {
             Run::Utility(prepared_id) => {
                 let utility = self.prepared.get(prepared_id).and_then(|p| {
                     p.statement
-                        .map(|id| (p.sql.clone(), Arc::clone(&p.tree), id))
+                        .zip(p.tree.as_ref())
+                        .map(|(id, tree)| (Arc::clone(&p.sql), Arc::clone(tree), id))
                 });
                 let ran = match utility {
                     Some((sql, tree, id)) => self.statement(&sql, &tree, id, out),
@@ -6431,7 +6629,7 @@ impl Executor {
         }
         let key_oid = {
             let prepared = self.prepared_entry(prepared_id)?;
-            let [key_oid] = prepared.params.as_slice() else {
+            let [key_oid] = &*prepared.params else {
                 return Ok(None);
             };
             if !matches!(*key_oid, type_oid::INT4 | type_oid::INT8) {
@@ -7275,7 +7473,7 @@ impl Executor {
                     SelectProgram::Template(statement, keep)
                 } else {
                     self.lowerings.set(self.lowerings.get().saturating_add(1));
-                    let sql = prepared.sql.as_str();
+                    let sql = prepared.sql.as_ref();
                     let session = self.analysis(Some(self.began));
                     match self.lower_direct(&analyzed.query, &session, &params, false) {
                         Err(error) if error.runs => SelectProgram::Refused(refusal(error, sql)),
@@ -7572,7 +7770,7 @@ impl Executor {
                 GeneralDmlPlan::Template(source, values)
             } else {
                 self.lowerings.set(self.lowerings.get().saturating_add(1));
-                let sql_str = prepared.sql.as_str();
+                let sql_str = prepared.sql.as_ref();
                 let session = self.analysis(Some(self.began));
                 match self.lower_direct(&analyzed.query, &session, &params, false) {
                     Err(error) if error.runs => {
