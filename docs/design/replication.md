@@ -535,7 +535,7 @@ goes, and its host reads the counts through `ReplicaHandle::counters`, a plain s
 
 | metric | type | what it counts |
 |---|---|---|
-| `amphora_replica_flush_backlog_entries` | gauge | entries the member applied that its database's log hasn't flushed: what a whole-site power cut can take in the replicated class; in the persisted class, what a restart applies again from the raft log ("A replica's database log") |
+| `amphora_replica_flush_backlog_entries` | gauge | entries the member applied that its database's log hasn't flushed: what a whole-site power cut can take in the replicated class; in the persisted class, what a restart applies again from the raft log ("A replica's database log"). It grows while writes keep coming, up to an append's bytes, and ends once they pause ("Decision (`W12B-1-FIX1`)") |
 | `amphora_replica_flush_seconds` | histogram | each flush the flushing thread completed, timed on that thread (a failed flush fences the owner, so none is counted); buckets of at most 62.5 µs · 2^i, 62.5 µs to 16.384 s (19 bounds), then the rest |
 | `amphora_replica_commits_total{quorum}` | counter | entries the member committed as leader, by the quorum that committed each first: `held` or `classic`; leader only, so a follower's stays at 0 |
 | `amphora_replica_batch_writes` | histogram | writes proposed together in one replicated batch (`Actor::decide_back`, when `propose_entries` succeeds); buckets of at most 2^i writes from 1 to 8,192 (14 finite bounds derived from the append page format ceiling), then the rest |
@@ -1694,7 +1694,9 @@ AC-T1.8.D1 and AC-T1.8.D2, tests T-T1.8.D1 and T-T1.8.D2 (docs/requirements.toml
 1. **Every class flushes on the owner's flushing thread** (AC-T1.8.D2). `Flushing::start` spawns
    `amphora.replica.flush` in both classes, and `Machine::apply` flushes no ordinary entry in either. The owner hands
    the thread the point it applied, one flush out at a time, and takes the point back once the flush made it durable
-   (`flushed_through`); `durable()` stays at what a finished flush covers. That ask after every apply wave is
+   (`flushed_through`); `durable()` stays at what a finished flush covers. (Since 2026-12-11 a flush is no longer
+   asked after every apply wave: "Decision (`W12B-1-FIX1`)". What follows is why it was on the page WAL, which
+   `Versioned` replaced.) That ask after every apply wave was
    load-bearing, not only for compaction. An attempt to ask only when a restart, a compaction or a whole owner
    period waits on the flush (2026-11-30, W3D-1) lost frames:
    `v7_a_hundred_and_twenty_eight_spread_writers_are_each_answered_with_no_stale_base` fenced on a page in neither
@@ -3537,7 +3539,8 @@ transaction of its own and reads the pages of the writes before it in the batch 
   change, member change, transfer or write slot in the way, the log applied to its end), the leader drains the next
   application writes of the same namespace from `waiting` in arrival order, bounded by the queue's own bound, into
   one `Pending` (`batch`, each write `Running`, `Proposed` or `Held`), and stops at anything else, and at the first
-  write that came after this write asked its read barrier (`Waiting::fence`): each write in a batch crossed a
+  write that came after this write asked its read barrier (`Waiting::fence`; a leader may ask it once more, for the
+  writers coming back behind it: "Decision (`W12B-1-FIX1`)"): each write in a batch crossed a
   barrier asked after it came, as a write of its own does, so a write that reads nothing new is never answered from
   a deposed leader's state. Each write's
   claim is checked at the batch's base and refused alone, as are writes past their deadline. On the session worker
@@ -4202,10 +4205,116 @@ After `W12B-1-UNLOCK`, `Folded` and `readsets::validate_rebase` supported commut
   - `tpcb_like c=32`: `6.7 TPS (92.7% abort, 23 ok / 291 failed)` -> **`138.6 TPS (0.0% abort, 447 ok / 0 failed)`** (`20.7×`)
   - `tpcb_like c=64`: `6.7 TPS (96.0% abort, 23 ok / 558 failed)` -> **`252.5 TPS (0.0% abort, 810 ok / 0 failed)`** (`37.5×`)
 - **`pgbench -i -s 1 -I tgp` (`100k ADD PRIMARY KEY`):** 5/5 consecutive passes on `6ce5f085` (`13.27–16.36s`, `load1 = 2.9–3.7`) plus `12.67s` pass in `pg_ab.jsonl`. The earlier `1/3` `"outcome unknown across leadership change"` failure in `pg_ab.log` occurred under heavy host contention (`load1 = 6.2–16.5`) when the ~100k-op `ADD PRIMARY KEY` Raft entry (~5 MiB sync) exceeded initial unadapted `election_tick * TICK` (`100 ms`) before `repace()` adapted to NVMe flush latency, causing a follower election and leader step-down (`Refusal::UnknownOutcome`, fail-closed without double-apply).
-- **Still open (`persisted w=8` regression from `7e0312ca`):** `52f453d9` ran `173.3 w/s` (`avg/wf = 5.84`, `47` full batches of 8, `p50 = 44.0 ms`) vs `6ce5f085`'s `98.0 w/s` (`avg/wf = 3.24`, `0` batches of 8, `p50 = 76.8 ms`) because removing the ~3–4 ms `inspect_redo_segments()` stall in `Actor::flush()` unmasked unbounded `chain.laid` sub-wave fragmentation (`{1:19, 2:21, 3:35}`) and `0-delta` commit-alone flushes (`100` `0d` frames vs `116` write-frames). A prototype combining idle-gated `Versioned` redo flushing and `chain.laid.len() == 1` lifted `persisted:1/32/128` (`+49%/+28%/+58%`) and `replicated:8/32/128` (`+60%/+50%/+31%`) but only lifted `persisted:8` to `114.3 w/s` (`p99 = 282.6 ms`) and broke two `Driven` test timing assumptions (`a28`, `c4_pipelined_a_followers_write_slot`), so it was reverted before commit pending a proper commit-ride / `persisted:8` fix.
+- The `persisted` regression at 8 writers that `7e0312ca` brought (173 to 98 writes/s) was open here. "Decision (`W12B-1-FIX1`)", next, says what it was and ends it.
 
 ### Falsified by
 
 - a concurrent `UPDATE ... SET c = c + $1 WHERE pk = $k` committing past a `WHERE` or `CHECK` bound or overflowing `INT4`/`INT8`;
 - a transaction reading a column after staging `Op::EscrowAdd` failing to demote to `Op::Put` + `read_keys` and missing a concurrent write conflict;
 - an earlier-step `EscrowSpec` losing its bounds through `Prepared::from_resolved_pg` or a cancelling add (`+d`, `-d`) leaving a stale `EscrowSpec`.
+
+## Decision (`W12B-1-FIX1`): a wave leaves whole, and the database's log waits for the raft log (2026-12-11, CP-T1.13; built)
+
+### What was wrong
+
+After `7e0312ca`, three nodes at 8 `persisted` writers ran at about 60% of the rate they had before it. Every flush and
+write of every member was traced on the unchanged release binaries (a `DYLD_INSERT_LIBRARIES` interposer on `fcntl` and
+`pwrite`). Two facts of the machine frame what it showed. The three members share one drive, which serves flushes in
+turn, so the flushes a write costs set the rate. And a `persisted` entry applies only once its commit is durable on that
+member (`acts_at_start`), so a wave costs each member two flushes of its raft log, one for its entries and one for its
+commit, unless the next wave's entries carry that commit.
+
+1. **Waves left in pieces.** The writers one batch answers write again within a round trip of each other. The first of
+   them to arrive asks a read barrier at once, and a write that comes after a barrier was asked may not join its batch
+   (`Actor::drain`), so it left with one to three writes and the rest followed in waves of their own. Before `7e0312ca`
+   every wave was whole, by accident: the owner's step stood 3 to 4 ms in `inspect_redo_segments`, and the other writers
+   arrived while it did. Each piece costs all three members a flush, and the commit of a piece that no later piece
+   carried cost them another: the commit-alone frames.
+2. **The database's log flushed after every wave, on every member.** No answer waits for that flush, and on the shared
+   drive the next wave's did: 3 of the 9 full flushes of a whole wave.
+3. **The leader checkpointed after nearly every flush.** `Spacing` spaces checkpoints by the entries that waited in the
+   owner's own steps. That was the cost of a page WAL's restart, which ran there. A checkpoint of `Versioned` runs on
+   the flushing thread, so it held no step and looked free: 5 a second, four full flushes each. It had been hidden by
+   the same slow steps, which counted against the share.
+
+### The decision
+
+- **The database's log is flushed once the raft log has been still** (`log_bound::Stillness`). Still is a step of the
+  owner that begins with nothing in flight in its raft log and no write on its way there. How many such steps are enough
+  is learned from the flushes themselves: none at first, so a flush follows each apply as before; one after a flush that
+  held entries up, twice as many after each more; half after each that held none. It counts steps and not time, so no
+  timer is added, and an owner whose flushes hold nothing up flushes as it always did. Only a flush that waited for the
+  stillness teaches it. One asked for sooner, for the room it frees, holds entries up whatever the stillness: learned
+  of, a steady load would double the wait at each, past any pause, and leave its tail unflushed once it ended.
+- **The barrier is asked once more when a batch's writers are coming back** (`Actor::gather`). When the leader's write
+  passes its barrier and a write that could join its batch came since the barrier was asked, the barrier is asked again
+  and fences those writes too. Every write in a batch has still crossed a barrier asked after it came, so what it reads
+  is no older than before. What bounds it:
+  - It is asked again once, so a write waits one more round trip at most.
+  - It is asked again only if one of the writers whose entries this leader answered wrote again behind it
+    (`Actor::returning` counts those still to: up as an entry is answered, down as a write comes, to none at a tick that
+    finds the owner with no work in hand). On a quiet log, and for one writer alone, it is not.
+  - It never reaches past another input. Once the owner takes anything but a submit (a member's record, a membership
+    change, a caller's read barrier), the submits that come after it stand behind it (`Waiting::cut`) and join a later
+    batch, as a submit read ahead from the queue already stops there ("Decision (C4)").
+  - A follower never asks twice: its second barrier would end its write slot.
+- **What stays unflushed is bounded.** A flush is asked at once, still or not, when the database's log is past its room
+  (as before), or when the applied bytes it does not cover reach the core's `max_size_per_msg`. That is what one append
+  may carry, so applying one command may leave as much there anyway, and it follows the memory budget (memory.md,
+  decision 6). A compaction that is due kicks the flusher as before.
+- **A checkpoint is charged for what it held** (`Spacing::passed`): the entries the raft log took, or had yet to apply,
+  from when the checkpoint was asked for until it ended. The rule and its quantile are unchanged.
+
+Durability is unchanged. An answer leaves when it left before: after a quorum's `F_FULLFSYNC` (`fdatasync`,
+`FlushFileBuffers`) and, in the `persisted` class, the member's own flush of the commit. The raft log keeps every entry
+until `durable()` covers it (I8), so a restart after a power cut applies again what the database's log lacked. That may
+now be up to an append's bytes of entries where it was about a wave's, and until they are applied again a local read can
+be that much older ("A local read on a replica" states the limit, and it still holds). While the member runs, a local
+read is as fresh as before: it pins the published read point, and waits for that point's flush itself if none has
+covered it. None of this depends on the platform: the rules are in the owner, above the flush each OS gives.
+
+### What was tried and left out
+
+Each was a switch in one throwaway binary, measured against the others in turn:
+- charging checkpoints alone: 92 writes/s against 98 without it, at 8 writers. The checkpoints were real but not the
+  cause;
+- a follower's commit riding its next write unless someone waits for it: no gain over the three rules above in any cell,
+  for a change to the vendored `hyper-durable`;
+- asking the barrier up to four times, or letting no batch start behind another: no better than asking twice.
+
+### Evidence
+
+Three nodes on one host and one NVMe drive (M5 Max, loopback, `F_FULLFSYNC`), `amphora-bench --repl commit --system
+amphora-procs --route leader --batch 1 --text-bytes 100`, a fresh cluster a cell, arms in turn, 2026-12-11. `main` is
+`f5580f74`. Other work ran on the host (load 6 to 8), so these are checks and not a CLAUDE.md section 7 record; each arm
+met the same load, and the change was the faster in every round of every cell. Medians, over six rounds of 3 s at 8
+`persisted` writers and three of 2 s elsewhere; raw records, traces and drivers are in the `w12b1_fix1_2026_12_11`
+metrics.
+
+| class:writers | `main` writes/s | this, writes/s | `main` p50 / p99 ms | this, p50 / p99 ms |
+|---|---|---|---|---|
+| persisted:1 | 23.5 | 39.5 | 42.5 / 60.4 | 26.4 / 42.0 |
+| persisted:8 | 177.5 | 295.0 (least 258.7) | 43.5 / 71.4 | 26.2 / 45.1 (most 52.7) |
+| persisted:32 | 332.5 | 1,056 | 89.1 / 172.0 | 28.9 / 52.2 |
+| persisted:128 | 390 | 3,669 | 380.9 / 524.3 | 32.5 / 49.7 |
+| replicated:1 | 41.0 | 99.5 | 24.1 / 50.2 | 9.5 / 36.4 |
+| replicated:8 | 205 | 588 | 36.4 / 80.9 | 13.8 / 34.3 |
+| replicated:32 | 336 | 2,037 | 92.2 / 172.0 | 15.2 / 46.1 |
+| replicated:128 | 384 | 6,080 | 360.4 / 639.0 | 21.8 / 44.0 |
+
+- The trace of `main` at `persisted:8`: 19.3 waves a second, each costing every member one entries frame (24 KiB), one
+  commit-alone frame (12 KiB) and one flush of the database's log. Of `6ce5f085`: 47 raft log flushes a second a member
+  in frames of 12 to 20 KiB, and on the leader 5.3 checkpoints a second.
+- Tests: `w12b1_writes_behind_a_barrier_in_flight_join_its_writes_batch`,
+  `w12b1_after_a_flush_that_held_a_write_the_next_waits_for_a_still_log`,
+  `w12b1_a_checkpoint_pass_that_held_a_write_spaces_the_next`, `a_flush_that_held_entries_asks_for_twice_the_stillness`,
+  `a_checkpoint_pass_spends_the_entries_it_held`.
+
+### Falsified by
+
+- a write in a batch that crossed no barrier asked after it came, or a barrier asked more than twice for one batch;
+- applied bytes the database's log does not hold flushed that pass an append's bytes with no flush out;
+- a flush that held entries up followed by one in the step that applies the next write;
+- a backlog (`amphora_replica_flush_backlog_entries`) that stays once writes stop;
+- a checkpoint asked while the entries the last one held are not covered a thousand times;
+- `persisted` at 8 writers no faster than `f5580f74` in paired runs on one drive.

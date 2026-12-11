@@ -230,3 +230,20 @@ picked constants):
   warmup; a holder refused or starved while idle shard credit could cover it; shard credit retained
   while a `take_until` waiter blocks; a grant after which the resident bytes and the credit together pass the
   limit read for it; or bytes counted for a session that ended, on whichever shards it ran.
+
+## Decision 6: what a replica's database log leaves unflushed is an append's bytes (`W12B-1-FIX1`)
+
+A replica applies entries to its database before that database's own log is flushed, and since 2026-12-11 a flush waits
+until the raft log has been still (replication.md, "Decision (`W12B-1-FIX1`)"). What is applied and not yet flushed
+waits in the database's redo buffers, so the wait needs a bound.
+
+- **The bound.** A flush is asked at once, still or not, when the applied bytes no flush covers reach the core's
+  `max_size_per_msg` (`Actor::flush`). Past that stands only what one drive applies before the owner looks again
+  (`max_committed_size_per_ready`) and what it applies while the flush asked for is out, as before this decision.
+- **Why that number.** It is what one append carries, so applying one command may leave as much unflushed whatever the
+  rule. It is derived and not picked (`wire_page`): the smaller of a message that carries one command whole and the
+  wire record's bound, less the record's own bytes. The wire's bound comes from the memory budget's room (QB.1) and is
+  set again as that room moves (`Actor::rebound`), so a member short of memory flushes sooner.
+- **On overflow** nothing is refused or dropped. The flush is asked for, and the owner goes on applying while it runs.
+- **What would falsify it.** A member whose applied bytes not covered by a flush pass `max_size_per_msg` at the end of
+  a step with no flush out.

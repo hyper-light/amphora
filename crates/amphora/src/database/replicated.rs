@@ -1248,9 +1248,34 @@ impl Outgoing {
         }
     }
 }
+/// What came behind the write barrier out since it was first asked (`Actor::gather`).
+enum Behind {
+    /// No writer this owner had answered.
+    Nobody,
+    /// One it had answered, writing again: the barrier may be asked once more.
+    Returned,
+    /// The barrier was asked once more, and is not again.
+    Gathered,
+}
 struct Envelope {
     command: Input,
     _reservation: Reservation,
+}
+impl Envelope {
+    /// Whether it may join a batch of writes to `namespace` (`Actor::drain`): a caller's write
+    /// there, but for a compaction.
+    fn joins(&self, namespace: &str) -> bool {
+        matches!(
+            &self.command,
+            Input::Submit {
+                namespace: to,
+                operation,
+                ..
+            } if to == namespace
+                && operation.writes()
+                && !matches!(operation, Operation::Mutation(Mutation::CompactStep { .. }))
+        )
+    }
 }
 enum Input {
     Submit {
@@ -1925,15 +1950,17 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     // What this owner's restarts of its database's log held, against what it applied
     // (replication.md, "A replica's database log bounded by what it measures").
     spacing: log_bound::Spacing,
+    // When a flush of the database's log may have the drive this owner's log flushes to (`flush`).
+    still: log_bound::Stillness,
+    // The writers whose entries this owner applied that haven't written again, until a tick finds
+    // it with no work in hand.
+    returning: u64,
+    // What came behind the write barrier out (`gather`).
+    behind: Behind,
     // What this owner's images and its log's replay cost a byte, which its compactions follow
     // (replication.md, "Decision (lane constants): the compaction's expansion learned where it
     // runs"; CT.1).
     compacting: super::compacting::Costs,
-    // The frames the log's current segment held as the flushing thread was last asked for a pass, and
-    // how many it grew by while that pass ran: what the next may grow it by, before the room is gone
-    // (`flush`; store.md, decision 45).
-    asked_frames: u64,
-    pass_grew: u64,
     // While the database's log is past its room: why, for the submits this member refuses.
     log_full: Option<String>,
     // The input queued as this step began, its own envelope among it: what a restart in the
@@ -2055,6 +2082,9 @@ enum Flushing {
         done: mpsc::Receiver<Result<Flushed, String>>,
         out: bool,
         redo_bytes: u64,
+        /// The machine's applied bytes ([`crate::replication::Machine::applied_bytes`]) the last
+        /// flush covered.
+        covered: u64,
         pass: Pass,
         handle: Option<std::thread::JoinHandle<()>>,
         #[cfg(test)]
@@ -2355,14 +2385,19 @@ fn run_session(
 /// as it was asked (`held`).
 struct Ask {
     at: Point,
+    /// The machine's applied bytes through `at`.
+    applied_bytes: u64,
     fence: Option<amphora_engine::storage::versioned::switch::DurableFence>,
     copy: bool,
     held: bool,
 }
-/// A flush done, its refreshed on-disk redo byte total, and what its checkpoint pass said, if one ran.
+/// A flush done, its refreshed on-disk redo byte total, whether a checkpoint followed it
+/// (`Ask::copy`), and what its pass said, if one ran.
 struct Flushed {
     at: Point,
+    applied_bytes: u64,
     redo_bytes: u64,
+    copied: bool,
     pass: Option<Pass>,
 }
 /// What a checkpoint pass said of the database's log.
@@ -2404,6 +2439,7 @@ impl Flushing {
                 let mut copied_at: Option<Instant> = None;
                 for Ask {
                     at,
+                    applied_bytes,
                     fence,
                     copy,
                     held,
@@ -2424,7 +2460,9 @@ impl Flushing {
                                     let redo_bytes = storage_redo_bytes(&storage)?;
                                     Ok(Flushed {
                                         at,
+                                        applied_bytes,
                                         redo_bytes,
+                                        copied: copy,
                                         pass: None,
                                     })
                                 })
@@ -2433,7 +2471,9 @@ impl Flushing {
                             let redo_bytes = storage_redo_bytes(&storage)?;
                             Ok(Flushed {
                                 at,
+                                applied_bytes,
                                 redo_bytes,
+                                copied: copy,
                                 pass: None,
                             })
                         }
@@ -2495,6 +2535,7 @@ impl Flushing {
             done,
             out: false,
             redo_bytes: initial_redo_bytes,
+            covered: machine.applied_bytes(),
             pass: Pass {
                 room,
                 image,
@@ -4312,9 +4353,10 @@ fn open_on<F: BlockFile + 'static>(
         serial: 0,
         transferred: None,
         spacing: log_bound::Spacing::default(),
+        still: log_bound::Stillness::default(),
+        returning: 0,
+        behind: Behind::Nobody,
         compacting: super::compacting::Costs::default(),
-        asked_frames: 0,
-        pass_grew: 0,
         log_full: None,
         step_queued: 0,
         answers: patience::Answers::new(election, members),
@@ -5130,6 +5172,9 @@ impl<F: BlockFile + 'static> Actor<F> {
             // The command queue's reader is this intake (QB.1).
             let bytes = u64::try_from(envelope._reservation.bytes).unwrap_or(u64::MAX);
             self.intake.drained(bytes, 1);
+            if !matches!(envelope.command, Input::Submit { .. }) {
+                self.waiting.cut();
+            }
             self.receive(envelope, Arrival::New, receiver)?;
         }
         #[cfg(test)]
@@ -5139,6 +5184,9 @@ impl<F: BlockFile + 'static> Actor<F> {
         if at.saturating_duration_since(self.ticked) >= self.pace.period() {
             // A delayed owner does not invent missed heartbeats or run an unbounded catchup.
             self.ticked = at;
+            if self.idle() {
+                self.returning = 0;
+            }
             self.repace()?;
             self.rebound()?;
             // The quorum patience in force for this tick's check, from the answers measured.
@@ -5199,6 +5247,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         }
         self.resend()?;
         self.poll_inbound_snapshot()?;
+        self.still.stepped(self.idle());
         let mut output = Output::default();
         let nanos = self.now()?;
         let (began, applying) = ((self.clock)(), self.replica.machine().applied_bytes());
@@ -5355,6 +5404,10 @@ impl<F: BlockFile + 'static> Actor<F> {
     /// Passive `Versioned` durability advance + background flushing/checkpoint pass (`§1.4`):
     /// zero extra apply-path barriers; advances `StateMachine::durable()` passively when
     /// `Versioned`'s flusher advances and triggers background flush/checkpoint passes off-thread.
+    /// No answer waits for one, as this owner's log keeps every entry until a flush here covers it
+    /// (I8). So one waits until that log has been still (`log_bound::Stillness`), unless the
+    /// database's log is past its room, or what it holds unflushed fills an append
+    /// (`max_size_per_msg`), as much as applying one command may leave there anyway.
     fn flush(&mut self) -> Result<(), Refusal> {
         let storage_gen = self.replica.machine().storage().storage_gen();
         let gen_changed = storage_gen != self.durable_sub_gen;
@@ -5368,6 +5421,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 done,
                 out,
                 redo_bytes: cached_redo_bytes,
+                covered,
                 pass,
                 ..
             } => {
@@ -5378,13 +5432,21 @@ impl<F: BlockFile + 'static> Actor<F> {
                 if self.durable_sub.try_advance().ok().flatten().is_some() {
                     self.replica.machine_mut().sync_durable_from_storage();
                 }
-                let mut passed = false;
                 match done.try_recv() {
                     Ok(Ok(flushed)) => {
                         self.replica.machine_mut().flushed_through(flushed.at);
                         *cached_redo_bytes = flushed.redo_bytes;
+                        *covered = flushed.applied_bytes;
                         *out = false;
-                        passed = flushed.pass.is_some();
+                        let log = self.replica.core().raft.log();
+                        let held = log
+                            .last_index()
+                            .map_err(unavailable)?
+                            .saturating_sub(flushed.at.index);
+                        self.still.flushed(held);
+                        if flushed.copied {
+                            self.spacing.passed(held)?;
+                        }
                         if let Some(said) = flushed.pass {
                             self.replica.machine_mut().set_image_disk(said.image);
                             *pass = said;
@@ -5413,9 +5475,6 @@ impl<F: BlockFile + 'static> Actor<F> {
                 self.control
                     .meter
                     .log_limit_bytes(pass.room.saturating_mul(log_bound::FRAME_BYTES));
-                if passed {
-                    self.pass_grew = frames.saturating_sub(self.asked_frames);
-                }
                 let past = frames > pass.room;
                 let due = past || (frames > 0 && self.spacing.due()?);
                 self.log_full = past.then(|| {
@@ -5428,16 +5487,21 @@ impl<F: BlockFile + 'static> Actor<F> {
                     )
                 });
                 let next_fence = self.replica.machine().unflushed_fence();
-                if !*out {
+                let applied_bytes = self.replica.machine().applied_bytes();
+                let append = self.replica.core().raft.config().max_size_per_msg;
+                let full = applied_bytes.saturating_sub(*covered) >= append;
+                if !*out && (self.still.enough() || past || full) {
                     let ask_item = match next_fence {
                         Some((fence, at)) => Some(Ask {
                             at,
+                            applied_bytes,
                             fence: Some(fence),
                             copy: due,
                             held: frames > 0,
                         }),
                         None if due => Some(Ask {
                             at: self.replica.machine().applied(),
+                            applied_bytes,
                             fence: None,
                             copy: true,
                             held: frames > 0,
@@ -5445,8 +5509,8 @@ impl<F: BlockFile + 'static> Actor<F> {
                         None => None,
                     };
                     if let Some(item) = ask_item {
+                        self.still.asked();
                         if due {
-                            self.asked_frames = frames;
                             self.spacing.restarted(self.step_queued)?;
                             self.control.meter.restarted();
                         }
@@ -6243,6 +6307,9 @@ impl<F: BlockFile + 'static> Actor<F> {
     fn push_pre_drained_submit(&mut self, envelope: Envelope) {
         let bytes = u64::try_from(envelope._reservation.bytes).unwrap_or(u64::MAX);
         self.intake.drained(bytes, 1);
+        if matches!(&envelope.command, Input::Submit { operation, .. } if operation.writes()) {
+            self.wrote_again();
+        }
         match envelope.command {
             Input::Submit {
                 until, response, ..
@@ -7081,6 +7148,9 @@ impl<F: BlockFile + 'static> Actor<F> {
                 until,
                 response,
             } => {
+                if matches!(arrival, Arrival::New) && operation.writes() {
+                    self.wrote_again();
+                }
                 if self.at >= until {
                     answer(response, Err(Refusal::Timeout));
                 } else if let Some(full) = &self.log_full {
@@ -7131,6 +7201,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                             // The submits waiting now came before this barrier: they may join
                             // this write's batch, and no later one (`Actor::drain`).
                             self.waiting.fence();
+                            self.behind = Behind::Nobody;
                             let barrier = Pending {
                                 context,
                                 term: self.replica.term(),
@@ -8950,6 +9021,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 let applied = result.is_ok();
                 if let Some(response) = pending.response.take() {
                     answer(response, result);
+                    self.returning = self.returning.saturating_add(1);
                 }
                 self.pending = Pending::next(
                     pending.term,
@@ -8971,13 +9043,17 @@ impl<F: BlockFile + 'static> Actor<F> {
                     waiter.response.answer(Ok(point));
                 }
             } else if self.pending.as_ref().is_some_and(|p| p.context == context) {
-                self.prepare()?;
+                if !self.gather()? {
+                    self.prepare()?;
+                }
             } else if self
                 .next
                 .as_ref()
                 .is_some_and(|next| next.context == context)
             {
-                self.prepare_next()?;
+                if !self.gather()? {
+                    self.prepare_next()?;
+                }
             } else if self.changing.as_ref().is_some_and(|c| c.context == context) {
                 self.propose_change();
             }
@@ -11828,6 +11904,16 @@ impl<F: BlockFile + 'static> Actor<F> {
                 .entries()
                 .is_empty()
     }
+    /// Whether this owner has no work in hand: nothing in flight in its log, and no write on its
+    /// way there.
+    fn idle(&self) -> bool {
+        !self.leader_log_busy()
+            && self.pending.is_none()
+            && self.next.is_none()
+            && self.waiting.is_empty()
+            && self.paused_inputs.is_empty()
+            && self.pg_waiters.is_empty()
+    }
     /// `pipelines` but for the chain's room.
     fn joins_chain(&self, namespace: &str, operation: &Operation) -> bool {
         let Some(chain) = self.extending() else {
@@ -11974,6 +12060,57 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.driving = true;
         }
     }
+    /// A caller's write came: of the writers answered still to write again, one, if any is.
+    fn wrote_again(&mut self) {
+        if let Some(left) = self.returning.checked_sub(1) {
+            self.returning = left;
+            if matches!(self.behind, Behind::Nobody) {
+                self.behind = Behind::Returned;
+            }
+        }
+    }
+    /// Asks the read barrier of the leader's write that just passed it once more, if a write that
+    /// came behind that barrier could join its batch: whether it did, the write then waiting on the
+    /// new one.
+    ///
+    /// The writers one batch answers submit again within a round trip of each other, so the barrier
+    /// the first of them asks passes before the rest have come, and no write joins a batch whose
+    /// barrier it came after (`drain`). Left behind, they go in batches of their own, and each batch
+    /// costs every member a flush for its entries and one for its commit, where a barrier costs a
+    /// round trip and no flush. It is asked again once, so a write waits one more round trip at
+    /// most; only if a writer answered wrote again behind it ([`Behind`]); and for no write that came
+    /// behind another input (`Waiting::cut`), which keeps its place in line.
+    fn gather(&mut self) -> Result<bool, Refusal> {
+        let Some(first) = self.next.as_ref().or(self.pending.as_ref()) else {
+            return Ok(false);
+        };
+        let until = first.until;
+        let gathers = matches!(self.behind, Behind::Returned)
+            && self.replica.is_leader()
+            && self.at < until
+            && matches!(first.author, Author::Application(_))
+            && matches!(&first.phase, Phase::Barrier(Some(operation)) if operation.writes())
+            && self
+                .waiting
+                .joins_late(|submit| submit.joins(&first.namespace))
+            && self.batches(first)?;
+        if !gathers {
+            return Ok(false);
+        }
+        let context = self.write_context(until)?;
+        match self.replica.read(context.clone()).map_err(raft_error) {
+            Ok(()) => {}
+            Err(error @ Refusal::Fenced(_)) => return Err(error),
+            // The barrier already passed stands for the write and those that came before it.
+            Err(_) => return Ok(false),
+        }
+        self.waiting.fence_late();
+        self.behind = Behind::Gathered;
+        if let Some(first) = self.next.as_mut().or(self.pending.as_mut()) {
+            first.context = context;
+        }
+        Ok(true)
+    }
     /// Takes the writes waiting behind `pending` into its batch, in their order of arrival, up to
     /// the first that can't join it: one that came after `pending`'s read barrier was asked for,
     /// or anything but a caller's write to the same namespace, or a compaction. So each write in
@@ -11999,25 +12136,10 @@ impl<F: BlockFile + 'static> Actor<F> {
             };
         loop {
             let joins = jobs.len() < entries
-                && match self.waiting.fenced_front() {
-                    Some(Envelope {
-                        command:
-                            Input::Submit {
-                                namespace,
-                                operation,
-                                ..
-                            },
-                        ..
-                    }) => {
-                        *namespace == pending.namespace
-                            && operation.writes()
-                            && !matches!(
-                                operation,
-                                Operation::Mutation(Mutation::CompactStep { .. })
-                            )
-                    }
-                    _ => false,
-                };
+                && self
+                    .waiting
+                    .fenced_front()
+                    .is_some_and(|submit| submit.joins(&pending.namespace));
             if !joins {
                 return Ok(());
             }
@@ -26290,6 +26412,106 @@ mod tests {
             "no restart once its generation covered its spend: {:?}",
             handle.counters()
         );
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// AC-T1.8.D1, T-T1.8.D3 (replication.md, "Decision (`W12B-1-FIX1`)"): a checkpoint pass has the
+    /// drive the owner's log flushes to, so it spends the entries that log took meanwhile. Do: hold
+    /// a voter's flushing thread with a pass out, write once more under it, and let it go; then
+    /// write ten times, each flushed. Expect: no other pass, as one that held an entry is covered
+    /// only by a thousand times as many.
+    #[test]
+    fn w12b1_a_checkpoint_pass_that_held_a_write_spaces_the_next() {
+        own_account();
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let clients = voter_and_learner(&mut driven, dir.path());
+        let mut pump = Pump::new(&clients);
+        let (voter, handle) = (&clients[0], clients[0].handle());
+        let flushed = |driven: &mut Driven, pump: &mut Pump<'_>| {
+            for _ in 0..ROUNDS {
+                if handle.counters().flush_backlog == 0 {
+                    return;
+                }
+                driven.round(pump);
+            }
+            panic!("the voter did not flush in {ROUNDS} driven rounds");
+        };
+        write(&mut driven, &mut pump, voter, 1);
+        flushed(&mut driven, &mut pump);
+        log_idle(&mut driven, &mut pump, 0);
+        let gate = driven.owner(0).replica.machine().flush_gate();
+        gate.hold();
+        driven.owner_mut(0).spacing = log_bound::Spacing::default();
+        let before = handle.counters().database_log_restarts;
+        write(&mut driven, &mut pump, voter, 2);
+        for _ in 0..ROUNDS {
+            if handle.counters().database_log_restarts > before {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        let asked = handle.counters().database_log_restarts;
+        assert_eq!(asked, before + 1, "one pass asked for the write of 2");
+        write(&mut driven, &mut pump, voter, 3);
+        gate.open();
+        for value in 4..=13 {
+            write(&mut driven, &mut pump, voter, value);
+            flushed(&mut driven, &mut pump);
+            log_idle(&mut driven, &mut pump, 0);
+        }
+        assert_eq!(handle.counters().database_log_restarts, asked);
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// AC-T1.8.D2, CP-T1.13 (replication.md, "Decision (`W12B-1-FIX1`)"): once a flush of the
+    /// database's log held a write up, the next waits until the owner's log is still. Do: a voter
+    /// whose last flush held a write applies another, stepped until the step that applied it ends;
+    /// then rounds with nothing more to write. Expect: no flush asked by that step; and one once the
+    /// owner's log has been still, which leaves no backlog.
+    #[test]
+    fn w12b1_after_a_flush_that_held_a_write_the_next_waits_for_a_still_log() {
+        own_account();
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let clients = voter_and_learner(&mut driven, dir.path());
+        let mut pump = Pump::new(&clients);
+        let voter = &clients[0];
+        write(&mut driven, &mut pump, voter, 1);
+        settle_log(&mut driven, &mut pump, &clients);
+        driven.drain(&mut pump);
+        log_idle(&mut driven, &mut pump, 0);
+        let still = &mut driven.owner_mut(0).still;
+        still.asked();
+        still.flushed(1);
+        let before = driven.owner(0).replica.applied().index;
+        let made = submit(voter, driven.until(), |db| {
+            db.exec("INSERT INTO member_items VALUES(2)")?;
+            Ok(Vec::new())
+        });
+        let out = |driven: &Driven| {
+            matches!(driven.owner(0).flushing, Flushing::Thread { out: true, .. })
+        };
+        let mut applying = None;
+        for _ in 0..ROUNDS {
+            driven.round(&mut pump);
+            if driven.owner(0).replica.applied().index > before {
+                applying = Some(out(&driven));
+                break;
+            }
+        }
+        assert_eq!(applying, Some(false), "a flush asked as the write applied");
+        driven.answer(&mut pump, &made).unwrap();
+        let handle = voter.handle();
+        for _ in 0..ROUNDS {
+            if handle.counters().flush_backlog == 0 {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        assert_eq!(handle.counters().flush_backlog, 0);
         driven.drain(&mut pump);
         pump.finish();
     }

@@ -239,7 +239,9 @@ fn t2(db: &mut Db) -> anyhow::Result<Vec<u8>> {
     Ok(values)
 }
 
-/// What `read` sees on every member once each has applied all the leader has.
+/// What `read` sees on every member once each has applied all the leader has committed, as every
+/// answered write is. What the leader has applied says less: a follower whose write the group
+/// committed may apply and answer it before the leader applies it.
 fn everywhere<F: BlockFile + 'static>(
     driven: &mut Driven<F>,
     pump: &mut Pump<'_>,
@@ -247,9 +249,8 @@ fn everywhere<F: BlockFile + 'static>(
     leader: usize,
     read: fn(&mut Db) -> anyhow::Result<Vec<u8>>,
 ) -> Vec<Vec<u8>> {
-    for owner in 0..clients.len() {
-        catch_up(driven, pump, clients, leader, owner);
-    }
+    let committed = driven.owner(leader).replica.core().raft.log().committed();
+    driven.follow(pump, clients, committed);
     driven.drain_held_reads(pump);
     clients
         .iter()
@@ -768,12 +769,15 @@ fn c4_a_batch_whose_lead_moved_while_it_ran_proposes_nothing_and_runs_each_call_
     pump.finish();
 }
 
-/// C4 (replication.md, "Decision (C4)"; AC-T1.10.R4): a write that came after the first of a
-/// batch asked for its read barrier never joins that batch, as that barrier was not asked after
-/// it came: what it read at the batch's base could be a deposed leader's state. Do: a write
-/// submitted at the leader, taken with its barrier asked; a second write submitted after; rounds
-/// until the first's session runs on the worker; it let go. Expect: no write joined the first's
-/// batch; both answered with tokens, the second's past the first's; each session run once.
+/// C4 (replication.md, "Decision (C4)" and "Decision (`W12B-1-FIX1`)"; AC-T1.10.R4): a write joins
+/// a batch only across a read barrier asked after it came, as what it read at the batch's base
+/// across an earlier one could be a deposed leader's state. Do: a write submitted at the leader,
+/// taken with its barrier asked; a second write submitted after; rounds until the first's session
+/// runs on the worker; it let go: (a) on a quiet log; (b) as the writers of a batch just answered
+/// write again. Expect: (a) no write joined the first's batch, which ran across the barrier asked
+/// as it was taken; (b) the second joined it, across a barrier the leader asked its followers for
+/// once the second had come; each time both answered with tokens, the second's past the first's;
+/// each session run once.
 #[test]
 fn c4_a_write_that_came_after_its_batchs_barrier_was_asked_waits_for_its_own() {
     let dir = tempfile::tempdir().unwrap();
@@ -785,29 +789,87 @@ fn c4_a_write_that_came_after_its_batchs_barrier_was_asked_waits_for_its_own() {
     let leader = driven.elect(&mut pump, &clients, 0, 0);
     let writer = clients.get(leader).unwrap();
     let ran = Arc::new(AtomicUsize::new(0));
-    let (began, started) = mpsc::channel();
-    let (go, wait) = mpsc::channel();
     let until = driven.until() + Duration::from_secs(3600);
-    let first = submit(writer, until, held(&ran, began, wait));
-    rounds_until(&mut driven, &mut pump, |driven| {
-        driven.owner(leader).pending.is_some()
-    });
-    let second = submit(
-        writer,
-        until,
-        counted(&ran, "INSERT INTO member_items VALUES(1)"),
-    );
-    rounds_until(&mut driven, &mut pump, |_| started.try_recv().is_ok());
+    let id = u64::try_from(leader + 1).unwrap();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let record = Arc::clone(&asked);
+    pump.losing = Some(Box::new(move |from, message: &Message| {
+        if from == id && message.msg_type == hyper_raft::proto::MessageType::MsgHeartbeat {
+            record.lock().unwrap().push(message.context.clone());
+        }
+        false
+    }));
+    let barrier = |driven: &Driven| {
+        driven
+            .owner(leader)
+            .pending
+            .as_ref()
+            .unwrap()
+            .context
+            .clone()
+    };
+    // The second write taken behind the first's barrier: the barrier the first was taken with, the
+    // one its session ran across, and the word that lets the session go on.
+    let late = |driven: &mut Driven, pump: &mut Pump<'_>| {
+        let (began, started) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        let first = submit(writer, until, held(&ran, began, wait));
+        rounds_until(driven, pump, |driven| {
+            driven.owner(leader).pending.is_some()
+        });
+        let taken = barrier(driven);
+        let second = submit(
+            writer,
+            until,
+            counted(&ran, "INSERT INTO member_items VALUES(1)"),
+        );
+        rounds_until(driven, pump, |_| started.try_recv().is_ok());
+        (taken, barrier(driven), go, first, second)
+    };
+
+    driven.quiet(&mut pump);
+    let (taken, crossed, go, first, second) = late(&mut driven, &mut pump);
     assert_eq!(
         driven.owner(leader).batched,
         0,
         "the second came after the first's barrier was asked"
     );
+    assert_eq!(crossed, taken, "a quiet log's barrier was asked again");
     go.send(()).unwrap();
     let first = driven.answer(&mut pump, &first).unwrap().token.unwrap();
     let second = driven.answer(&mut pump, &second).unwrap().token.unwrap();
     assert!(first.index < second.index, "{first:?} {second:?}");
     assert_eq!(ran.load(Ordering::Relaxed), 2, "each session ran once");
+
+    let wave = [2, 3].map(|n| submit(writer, until, insert(n)));
+    for answer in &wave {
+        driven.answer(&mut pump, answer).unwrap();
+    }
+    let before = driven.owner(leader).batched;
+    let (taken, crossed, go, first, second) = late(&mut driven, &mut pump);
+    assert_eq!(
+        driven.owner(leader).batched - before,
+        1,
+        "the second joined the first's batch"
+    );
+    assert_ne!(crossed, taken, "no barrier was asked after the second came");
+    let asked_for = |context: &[u8]| {
+        let asked = asked.lock().unwrap();
+        asked
+            .iter()
+            .filter(|round| round.starts_with(context))
+            .count()
+    };
+    assert_eq!(
+        asked_for(&crossed),
+        clients.len() - 1,
+        "each follower was asked for the second barrier, once"
+    );
+    go.send(()).unwrap();
+    let first = driven.answer(&mut pump, &first).unwrap().token.unwrap();
+    let second = driven.answer(&mut pump, &second).unwrap().token.unwrap();
+    assert!(first.index < second.index, "{first:?} {second:?}");
+    assert_eq!(ran.load(Ordering::Relaxed), 4, "each session ran once");
     driven.drain(&mut pump);
     pump.finish();
 }
@@ -4309,6 +4371,88 @@ fn w3d3a_submits_arriving_during_an_in_flight_leader_flush_coalesce_into_one_bat
     );
     for values in everywhere(&mut driven, &mut pump, &clients, leader, values) {
         assert_eq!(values, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+    driven.drain(&mut pump);
+    pump.finish();
+}
+
+/// CP-T1.13 (replication.md, "Decision (`W12B-1-FIX1`)"): the writers a batch answers write again
+/// within a round trip of each other. Do: at a leader that just answered a batch of eight, submit
+/// a write, and seven more once its read barrier is out. Expect: one batch of the eight, in their
+/// order, each member holding them all; and a write alone, with none behind its barrier, still a
+/// batch of its own.
+#[test]
+fn w12b1_writes_behind_a_barrier_in_flight_join_its_writes_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut driven = Driven::<Gated>::empty();
+    let powers: Vec<Power> = (1..=3).map(Power::new).collect();
+    let gates: Vec<Arc<Gate>> = (0..3).map(|_| Arc::new(Gate::default())).collect();
+    let clients = gated_three(&mut driven, dir.path(), &powers, &gates);
+    let mut pump = Pump::new(&clients);
+    let leader = driven.elect(&mut pump, &clients, 0, 0);
+    let writer = clients.get(leader).unwrap();
+    let until = driven.until() + Duration::from_secs(3600);
+    let made = submit(writer, until, |db| {
+        db.exec("CREATE TABLE member_items(value)")?;
+        Ok(Vec::new())
+    });
+    driven.answer(&mut pump, &made).unwrap();
+    driven.drain(&mut pump);
+
+    let wave: Vec<_> = (11..=18u8)
+        .map(|n| submit(writer, until, insert(n)))
+        .collect();
+    for made in &wave {
+        driven.answer(&mut pump, made).unwrap();
+    }
+    driven.drain(&mut pump);
+
+    let before = writer.handle().counters();
+    let mut answers = vec![submit(writer, until, insert(1))];
+    let step_leader = |driven: &mut Driven<Gated>| {
+        let (owner, inputs) = driven.owners.get_mut(leader).unwrap().as_mut().unwrap();
+        while let Ok(input) = inputs.try_recv() {
+            owner.run_step(Some(input), Some(inputs)).unwrap();
+        }
+    };
+    step_leader(&mut driven);
+    let at_barrier = driven
+        .owner(leader)
+        .pending
+        .as_ref()
+        .is_some_and(|pending| matches!(pending.phase, Phase::Barrier(_)));
+    assert!(at_barrier, "the write of 1 waits on its barrier");
+    answers.extend((2..=8u8).map(|n| submit(writer, until, insert(n))));
+    step_leader(&mut driven);
+    assert_eq!(driven.owner(leader).waiting.len(), 7);
+
+    let mut tokens = Vec::new();
+    for made in &answers {
+        tokens.push(driven.answer(&mut pump, made).unwrap().token.unwrap().index);
+    }
+    assert!(tokens.is_sorted_by(|a, b| a < b), "{tokens:?}");
+    let batches = |from: &crate::meter::ReplicaCounters, to: &crate::meter::ReplicaCounters| {
+        to.batch_writes
+            .iter()
+            .zip(from.batch_writes.iter())
+            .map(|(to, from)| to - from)
+            .collect::<Vec<u64>>()
+    };
+    let after = writer.handle().counters();
+    let eight = batches(&before, &after);
+    assert_eq!(eight.iter().sum::<u64>(), 1, "one batch: {eight:?}");
+    assert_eq!(
+        eight[crate::meter::batch_bucket(8)],
+        1,
+        "of eight: {eight:?}"
+    );
+
+    let alone = submit(writer, until, insert(9));
+    driven.answer(&mut pump, &alone).unwrap();
+    let one = batches(&after, &writer.handle().counters());
+    assert_eq!(one[crate::meter::batch_bucket(1)], 1, "{one:?}");
+    for values in everywhere(&mut driven, &mut pump, &clients, leader, values) {
+        assert_eq!(values, (1..=9).chain(11..=18).collect::<Vec<_>>());
     }
     driven.drain(&mut pump);
     pump.finish();
