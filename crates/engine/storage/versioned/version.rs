@@ -3423,6 +3423,14 @@ fn tree_bit(tree: u64) -> u64 {
     1u64 << (tree & 63)
 }
 
+/// Bitmask encoding for per-tree column-feed routing: exact bit `0..63` for trees `< 63`, and
+/// conservative overflow sentinel bit `63` for any tree `>= 63` (zero false negatives).
+#[inline]
+pub(super) fn column_tree_bit(tree: u64) -> u64 {
+    let shift = u32::try_from(tree.min(63)).unwrap_or(63);
+    1u64.wrapping_shl(shift)
+}
+
 /// Exact sorted-set intersection over `(tree, key)` runs belonging to one tree, using O(1)
 /// min/max bounding-box rejection followed by whichever of binary search (`O(min * log max)`) or
 /// two-pointer merge (`O(a + b)`) performs fewer comparisons (zero picked constants, zero heap
@@ -4605,6 +4613,14 @@ impl Txn {
     #[inline]
     pub(super) fn has_buffered_writes(&self) -> bool {
         self.arena.as_ref().is_some_and(|a| !a.writes().is_empty())
+    }
+
+    /// Returns true if any tree mutated by this transaction intersects `mask` (`column_tree_bit`).
+    #[inline]
+    pub(super) fn touches_column_tree_mask(&self, mask: u64) -> bool {
+        self.changed
+            .iter()
+            .any(|(tree, _)| (mask & column_tree_bit(*tree)) != 0)
     }
 
     /// Whether it has changed a row or buffered a mutation/header update: a read of a column
