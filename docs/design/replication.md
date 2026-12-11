@@ -4572,10 +4572,14 @@ lease. Writes wait at their barrier as they did before leases; reads take the le
 batching tests pass unchanged.
 
 Not yet shown, so the branch is not merged:
-- That option (b) matches base for writes. Its paired A/B against base did not complete: at host load 17 to 22 the
-  base binary's `pgbench -i` failed in every round with `08007` (a leadership change during `ALTER TABLE
-  pgbench_accounts ADD PRIMARY KEY`), while the leases-on binary loaded every time (raw rows:
-  `~/.astack/amphora/logging/metrics/w16a3_enable_leases_c4_2026_12_11/ab-pg-optB*.out`).
+- That option (b) matches base for writes; the one paired measure says it doesn't. Two rounds a side at host load
+  17 to 28 (`ab-pg-optB-2.out`; in a first run the base binary's `pgbench -i` failed both rounds with `08007`, a
+  leadership change during `ALTER TABLE pgbench_accounts ADD PRIMARY KEY`, `ab-pg-optB.out`): `tpcb_like` c=32
+  134.8 and 158.1 TPS at base against 102.8 and 107.1 with option (b), c=64 216.6 and 207.8 against 191.3 and 222.2,
+  c=1 36.9 and 32.7 against 31.9 and 36.3; `select_only` c=32 18,080 and 15,957 against 20,365 and 31,366. A write
+  loss at c=32 with the barrier's round kept says leases cost writes somewhere other than the barrier, or that load
+  this high decides the result: a quiet host must compare base, leases off at this head, (a) and (b) before either
+  lands (raw rows under `~/.astack/amphora/logging/metrics/w16a3_enable_leases_c4_2026_12_11/`).
 - `every_falsifier_of_the_floor_holds_under_a_nemesis` fails with option (b): "a driven operation was unanswered after
   60000 rounds", the leader holding entry 40 of a member change that no follower received and nothing in flight;
   3 of 3 alone, and still with the learned-timeout ask removed. It passed with option (a). Not root-caused.

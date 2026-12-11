@@ -3503,13 +3503,14 @@ impl ReplicaHandle {
             return None;
         }
         let (point, _) = shared.published.load();
-        shared
-            .lease
-            .serves(
-                hyper_rt::machine::clock::shard_clock_ns(),
-                point.applied_index,
-            )
-            .then_some(point)
+        if shared.lease.serves(
+            hyper_rt::machine::clock::shard_clock_ns(),
+            point.applied_index,
+        ) {
+            Some(point)
+        } else {
+            None
+        }
     }
 
     /// Shared engine [`amphora_engine::Database`] handle for opening PG wire connections directly
