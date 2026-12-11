@@ -689,13 +689,9 @@ impl Record for Message {
     }
     fn take_body(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let msg_type = take_message_kind(reader.byte()?)?;
+        // Every bit of the flag byte names a part ([`LEASE`] the last); each is checked against the
+        // kinds that carry it as it is read.
         let flags = reader.byte()?;
-        if flags & !(REJECT | HAS_SNAPSHOT | LOST | KEPT | CLASSIC | HELD | TOLD | LEASE) != 0 {
-            return Err(DecodeError::Unknown {
-                what: "message flags",
-                value: flags,
-            });
-        }
         let mut fields = [0u64; 9];
         for field in &mut fields {
             *field = reader.u64()?;
@@ -1465,7 +1461,7 @@ mod tests {
             Message::decode(&sealed(1, &body)),
             Err(DecodeError::Unknown { .. })
         ));
-        // Bits 5 and 6 are R-8's held answer and told incarnation; bit 7 names nothing.
+        // Bit 7 is a lease, which only a heartbeat and its answer carry.
         let mut body = vec![3, 1 << 7];
         body.extend_from_slice(&[0; 9 * 8 + 8 + 8]);
         assert!(matches!(

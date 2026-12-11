@@ -1562,7 +1562,7 @@ index 87b829968f1354cb407d8f829ff7848ef6bd8dc6..2f8ff8e243e67a290435dbf88d1549cc
  fn a_batch_proposed_as_one_message_appends_all_or_none_and_goes_out_in_one_append() {
      let mut node = leader_with(Config {
 diff --git a/crates/hyper-raft/src/wire.rs b/crates/hyper-raft/src/wire.rs
-index 4c2f357d00d33591bc095f4fdfabde39449c9f15..88fae3f03fa28c37f09601c4bad731aecfc754e1 100644
+index 4c2f357d00d33591bc095f4fdfabde39449c9f15..6e67bcda8015fcd9916ac404771227e5e845c9b4 100644
 --- a/crates/hyper-raft/src/wire.rs
 +++ b/crates/hyper-raft/src/wire.rs
 @@ -60,6 +60,12 @@ const HELD: u8 = 1 << 5;
@@ -1608,16 +1608,23 @@ index 4c2f357d00d33591bc095f4fdfabde39449c9f15..88fae3f03fa28c37f09601c4bad731ae
      }
      fn put_body(&self, out: &mut Vec<u8>) {
          let mut hdr = [0u8; MESSAGE_FIXED_BYTES];
-@@ -675,7 +690,7 @@ impl Record for Message {
+@@ -674,13 +689,9 @@ impl Record for Message {
+     }
      fn take_body(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
          let msg_type = take_message_kind(reader.byte()?)?;
++        // Every bit of the flag byte names a part ([`LEASE`] the last); each is checked against the
++        // kinds that carry it as it is read.
          let flags = reader.byte()?;
 -        if flags & !(REJECT | HAS_SNAPSHOT | LOST | KEPT | CLASSIC | HELD | TOLD) != 0 {
-+        if flags & !(REJECT | HAS_SNAPSHOT | LOST | KEPT | CLASSIC | HELD | TOLD | LEASE) != 0 {
-             return Err(DecodeError::Unknown {
-                 what: "message flags",
-                 value: flags,
-@@ -745,6 +760,29 @@ impl Record for Message {
+-            return Err(DecodeError::Unknown {
+-                what: "message flags",
+-                value: flags,
+-            });
+-        }
+         let mut fields = [0u64; 9];
+         for field in &mut fields {
+             *field = reader.u64()?;
+@@ -745,6 +756,29 @@ impl Record for Message {
          } else {
              (0, 0)
          };
@@ -1647,7 +1654,7 @@ index 4c2f357d00d33591bc095f4fdfabde39449c9f15..88fae3f03fa28c37f09601c4bad731ae
          Ok(Self {
              msg_type,
              to,
-@@ -767,6 +805,7 @@ impl Record for Message {
+@@ -767,6 +801,7 @@ impl Record for Message {
              context,
              priority,
              classic,
@@ -1655,7 +1662,7 @@ index 4c2f357d00d33591bc095f4fdfabde39449c9f15..88fae3f03fa28c37f09601c4bad731ae
          })
      }
  }
-@@ -976,6 +1015,7 @@ mod tests {
+@@ -976,6 +1011,7 @@ mod tests {
              held: false,
              incarnation: 0,
              end: 0,
@@ -1663,7 +1670,7 @@ index 4c2f357d00d33591bc095f4fdfabde39449c9f15..88fae3f03fa28c37f09601c4bad731ae
          }
      }
  
-@@ -1068,6 +1108,39 @@ mod tests {
+@@ -1068,6 +1104,39 @@ mod tests {
          }
      }
  
@@ -1703,6 +1710,15 @@ index 4c2f357d00d33591bc095f4fdfabde39449c9f15..88fae3f03fa28c37f09601c4bad731ae
      /// A hard state with a promise (R-8): the last entry its member may answer for in memory.
      fn promised() -> HardState {
          HardState {
+@@ -1392,7 +1461,7 @@ mod tests {
+             Message::decode(&sealed(1, &body)),
+             Err(DecodeError::Unknown { .. })
+         ));
+-        // Bits 5 and 6 are R-8's held answer and told incarnation; bit 7 names nothing.
++        // Bit 7 is a lease, which only a heartbeat and its answer carry.
+         let mut body = vec![3, 1 << 7];
+         body.extend_from_slice(&[0; 9 * 8 + 8 + 8]);
+         assert!(matches!(
 diff --git a/crates/hyper-raft/tests/support/convert.rs b/crates/hyper-raft/tests/support/convert.rs
 index 2bb5c1bf580f674d0fc149c5a9f23cfe5608c99a..f75aa69b01e1d0ce242b689f37a5c178eba1a270 100644
 --- a/crates/hyper-raft/tests/support/convert.rs
