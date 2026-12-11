@@ -1016,12 +1016,17 @@ impl MorselWorkerPool {
             }
             spawned = spawned.saturating_add(1);
         }
-        // Wait for every spawned helper to register its Thread handle, then measure one live
-        // unpark round-trip per helper so `choose_degree` prices wakeups from real hardware cost
-        // and the 2-competitive ski-rental spin budget matches 1x measured park/unpark latency.
+        // Wait for every spawned helper to enter its parked state before measuring one live
+        // cold park/unpark round-trip so `choose_degree` prices real kernel wakeups and the
+        // 2-competitive ski-rental spin budget matches 1x real park/unpark latency.
         let (wakeup_nanos, total_ping_nanos) = if spawned > 0 {
             while shared.ready_count.load(Ordering::SeqCst) < spawned {
                 std::thread::park();
+            }
+            for slot in shared.slots.iter().take(spawned) {
+                while !slot.parked.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
             }
             let before = Instant::now();
             for slot in shared.slots.iter().take(spawned) {
@@ -1092,7 +1097,17 @@ impl MorselWorkerPool {
     }
 
     pub(crate) fn costs(&self, cap: Option<NonZeroUsize>) -> MachineCosts {
-        let mut costs = MachineCosts::stated(self.cores, self.wakeup_nanos, self.dispatch_nanos);
+        let warm = self
+            .shared
+            .slots
+            .first()
+            .is_some_and(|s| !s.parked.load(Ordering::Relaxed));
+        let start = if warm {
+            self.dispatch_nanos
+        } else {
+            self.wakeup_nanos
+        };
+        let mut costs = MachineCosts::stated(self.cores, start, self.dispatch_nanos);
         costs.cap(cap);
         costs
     }
@@ -1759,6 +1774,9 @@ impl ExactSum {
             return special;
         }
         if self.fast_used {
+            if self.partials.is_empty() && self.carry == 0 {
+                return self.fast_hi + self.fast_lo;
+            }
             let mut flushed = self.clone();
             if flushed.flush_fast().is_ok() {
                 return flushed.value();
@@ -2255,7 +2273,10 @@ pub(crate) const DOUBLE_EXACT: u128 = 1 << 53;
 #[derive(Clone, Debug)]
 pub(crate) enum Accumulator {
     Count(u64),
-    CountDistinct(rustc_hash::FxHashSet<KeyPart>),
+    CountDistinct {
+        set: rustc_hash::FxHashSet<KeyPart>,
+        charged: usize,
+    },
     /// Integers summed in 128 bits (no overflow before 2^64 rows), REALs exactly; `seen` is false
     /// while only NULLs have come. `pos_bound` and `neg_bound` upper-bound the sum of positive
     /// and negative integer magnitudes respectively so `finish` can prove no prefix sum in any
@@ -2309,9 +2330,10 @@ impl Accumulator {
                 }
             }
             Aggregate::CountStar | Aggregate::Count(_) => Accumulator::Count(0),
-            Aggregate::CountDistinct(_) => {
-                Accumulator::CountDistinct(rustc_hash::FxHashSet::default())
-            }
+            Aggregate::CountDistinct(_) => Accumulator::CountDistinct {
+                set: rustc_hash::FxHashSet::default(),
+                charged: 0,
+            },
             // `step` declines it before folding a row.
             Aggregate::Sum(_) | Aggregate::SumCase(_) => Accumulator::Sum {
                 integers: 0,
@@ -2371,7 +2393,7 @@ impl Accumulator {
                     *count = count.saturating_add(1);
                 }
             }
-            (Accumulator::CountDistinct(set), Aggregate::CountDistinct(at)) => {
+            (Accumulator::CountDistinct { set, charged }, Aggregate::CountDistinct(at)) => {
                 let value = column(row, at)?;
                 if !matches!(value, Value::Null) {
                     let part = key_part(value);
@@ -2382,7 +2404,11 @@ impl Accumulator {
                             _ => 0,
                         });
                         budget.charge(extra)?;
-                        set.try_reserve(1)?;
+                        if let Err(err) = set.try_reserve(1) {
+                            budget.release(extra);
+                            return Err(err.into());
+                        }
+                        *charged = charged.saturating_add(extra);
                         set.insert(part);
                     }
                 }
@@ -2492,9 +2518,16 @@ impl Accumulator {
             (Accumulator::Count(count), Accumulator::Count(more)) => {
                 *count = count.saturating_add(more)
             }
-            (Accumulator::CountDistinct(set), Accumulator::CountDistinct(more)) => {
+            (
+                Accumulator::CountDistinct { set, charged },
+                Accumulator::CountDistinct {
+                    set: more,
+                    charged: more_charged,
+                },
+            ) => {
                 set.try_reserve(more.len())?;
                 set.extend(more);
+                *charged = charged.saturating_add(more_charged);
             }
             (
                 Accumulator::Sum {
@@ -2601,7 +2634,7 @@ impl Accumulator {
             Accumulator::Count(count) => {
                 Value::from_i64(i64::try_from(count).map_err(|_| MorselError::IntegerOverflow)?)
             }
-            Accumulator::CountDistinct(set) => {
+            Accumulator::CountDistinct { set, .. } => {
                 Value::from_i64(i64::try_from(set.len()).map_err(|_| MorselError::IntegerOverflow)?)
             }
             Accumulator::Sum { seen: false, .. } => Value::Null,
@@ -3061,6 +3094,7 @@ fn ordered_input_bytes(accs: &[Accumulator]) -> usize {
             Accumulator::Ordered { inputs, .. } => inputs
                 .len()
                 .saturating_mul(std::mem::size_of::<(usize, Value)>()),
+            Accumulator::CountDistinct { charged, .. } => *charged,
             _ => 0,
         })
     })

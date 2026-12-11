@@ -120,7 +120,19 @@ pub(crate) fn emit_morsel_hook_with_dest(
     let searched_links = resolver.searched_links() != crate::SearchedLinks::Off;
     let non_result_rows = !matches!(plan.query_destination, QueryDestination::ResultRows);
     let (data, looped) = if non_result_rows {
-        let Some(data) = simple else {
+        let data = if let Some(data) = simple {
+            data
+        } else if !plan.order_by.is_empty()
+            && matches!(
+                plan.query_destination,
+                QueryDestination::CoroutineYield { .. }
+            )
+        {
+            let Some(data) = raw_rows else {
+                return Ok(None);
+            };
+            data
+        } else {
             return Ok(None);
         };
         (data, None)
@@ -213,6 +225,7 @@ pub(crate) fn emit_morsel_hook_with_dest(
         } else {
             direct_reads(looped)
         },
+        used_columns: single_table_used_columns(looped),
     });
     let serial = program.allocate_label();
     let end = program.allocate_label();
@@ -562,6 +575,52 @@ fn body_outputs(plan: &SelectPlan, rows: bool) -> Option<BodyOutputs<'_>> {
     })
 }
 
+/// Collects the sorted unique table column indices referenced by a single-table `BodyPlan`'s
+/// filters and outputs so workers decode only referenced columns instead of every column in the row.
+fn single_table_used_columns(looped: &BodyPlan<'_>) -> Option<Vec<usize>> {
+    let [place] = looped.places.as_slice() else {
+        return None;
+    };
+    let table_id = place.id;
+    let width = looped.width;
+    let mut cols = Vec::new();
+    let mut collect = |expr: &Expr| -> bool {
+        let mut ok = true;
+        let _ = walk_expr(expr, &mut |e| {
+            if let Expr::Column { table, column, .. } = e {
+                if *table == table_id {
+                    if *column < width {
+                        cols.push(*column);
+                    } else {
+                        ok = false;
+                        return Ok(WalkControl::SkipChildren);
+                    }
+                }
+            }
+            Ok(WalkControl::Continue)
+        });
+        ok
+    };
+    for expr in &looped.filter {
+        if !collect(expr) {
+            return None;
+        }
+    }
+    for expr in &looped.outs {
+        if !collect(expr) {
+            return None;
+        }
+    }
+    for (_, expr) in &looped.agg_filters {
+        if !collect(expr) {
+            return None;
+        }
+    }
+    cols.sort_unstable();
+    cols.dedup();
+    Some(cols)
+}
+
 /// The places in the joined row of the columns of REAL affinity (audit 3, prototypes 2), which
 /// the workers turn from INTEGER to REAL as they load a row ([`MorselBody::reals`]).
 fn real_places(places: &[BodyTable]) -> Vec<usize> {
@@ -793,12 +852,16 @@ fn extract_single_index_eq_seek(
             }
             other => {
                 let val = literal(other)?;
-                let same_kind = match (&val, affinity) {
-                    (Value::Numeric(crate::numeric::Numeric::Integer(_)), Affinity::Integer)
-                    | (Value::Numeric(crate::numeric::Numeric::Float(_)), Affinity::Real)
-                    | (Value::Text(_), Affinity::Text) => true,
-                    _ => false,
-                };
+                let same_kind = matches!(
+                    (&val, affinity),
+                    (
+                        Value::Numeric(crate::numeric::Numeric::Integer(_)),
+                        Affinity::Integer
+                    ) | (
+                        Value::Numeric(crate::numeric::Numeric::Float(_)),
+                        Affinity::Real
+                    ) | (Value::Text(_), Affinity::Text)
+                );
                 if !same_kind {
                     return None;
                 }
@@ -1667,10 +1730,11 @@ fn like_filter_expr(
 }
 
 /// Zero-copy raw projected row scan (`SELECT <plain cols/rowid> FROM t WHERE <predicates + LIKE>
-/// [LIMIT N]`, unsorted). Fires only when at least one `LIKE` filter is present (keeping existing
-/// non-LIKE row scans on their established pipelines).
+/// Zero-copy raw-payload row scan shape (`TableRawRows`): handles plain column projections with
+/// simple predicates, `LIKE` filters, secondary-index equality seeks, and plain-column `ORDER BY`
+/// (`[LIMIT N [OFFSET M]]`), decoding only referenced columns without running VDBE opcodes.
 fn shape_raw_rows(plan: &SelectPlan, window: &Window) -> Option<MorselAggregateData> {
-    if !plain_rows(plan) || !plan.order_by.is_empty() {
+    if !plain_rows(plan) {
         return None;
     }
     let [joined] = plan.table_references.joined_tables() else {
@@ -1686,7 +1750,10 @@ fn shape_raw_rows(plan: &SelectPlan, window: &Window) -> Option<MorselAggregateD
             index: None,
             seek_def,
         }) => (rowid_bounds(seek_def, rowid_alias(table)?)?, None),
-        other => (Vec::new(), Some(extract_index_seek(other, table, false)?)),
+        other => (
+            Vec::new(),
+            Some(extract_index_seek(other, table, !plan.order_by.is_empty())?),
+        ),
     };
     let columns = table.columns();
     let id = joined.internal_id;
@@ -1750,12 +1817,32 @@ fn shape_raw_rows(plan: &SelectPlan, window: &Window) -> Option<MorselAggregateD
             return None;
         }
     }
-    if like_filters.is_empty() && !indexed {
+    if like_filters.is_empty() && !indexed && plan.order_by.is_empty() {
         return None;
     }
     let mut proj_cols = Vec::new();
     for rc in &plan.result_columns {
         proj_cols.push(column(&rc.expr)?);
+    }
+    let width = proj_cols.len();
+    let mut order = Vec::new();
+    let mut order_key_info = Vec::new();
+    for (expr, sort, nulls) in &plan.order_by {
+        let col_idx = compared(expr)?;
+        let slot = match proj_cols.iter().position(|&c| c == col_idx) {
+            Some(existing) => existing,
+            None => {
+                let pos = proj_cols.len();
+                proj_cols.push(col_idx);
+                pos
+            }
+        };
+        order.push((slot, matches!(sort, SortOrder::Desc)));
+        order_key_info.push(KeyInfo {
+            sort_order: *sort,
+            collation: CollationSeq::Binary,
+            nulls_order: *nulls,
+        });
     }
     let want = window
         .limit
@@ -1784,6 +1871,9 @@ fn shape_raw_rows(plan: &SelectPlan, window: &Window) -> Option<MorselAggregateD
             columns: proj_cols,
             like_filters,
             want,
+            order,
+            order_key_info,
+            width,
         }),
         index_seek,
         columnar_only: false,

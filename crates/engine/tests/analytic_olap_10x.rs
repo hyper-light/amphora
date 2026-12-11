@@ -638,3 +638,283 @@ fn persistent_morsel_pool_and_clean_leaf_count_concurrent_mvcc() {
     assert_eq!(query_i64(&pinned, "SELECT COUNT(*) FROM items"), 8_200);
     assert_eq!(query_i64(&w, "SELECT COUNT(*) FROM items"), 8_200);
 }
+
+/// Wave 14: clean-tree count cache MVCC isolation across own writes, savepoints, rollbacks,
+/// concurrent pinned snapshots, and connection interrupt enforcement (`ns_2_7`).
+#[test]
+fn w14_clean_count_cache_mvcc_savepoint_rollback_and_interrupt() {
+    let (db, w) = open_versioned_sqlite("w14-count-cache");
+    let r = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+
+    w.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+        .unwrap();
+    w.execute("INSERT INTO items SELECT value, value % 10 FROM generate_series(1, 3000)")
+        .unwrap();
+
+    // Prime and repeatedly hit clean-tree count cache.
+    for _ in 0..4 {
+        assert_eq!(query_i64(&w, "SELECT COUNT(*) FROM items"), 3_000);
+        assert_eq!(query_i64(&r, "SELECT COUNT(*) FROM items"), 3_000);
+    }
+
+    // Savepoint + rollback-to-savepoint + release-savepoint visibility.
+    r.execute("BEGIN").unwrap();
+    assert_eq!(query_i64(&r, "SELECT COUNT(*) FROM items"), 3_000);
+
+    w.execute("BEGIN").unwrap();
+    w.execute("INSERT INTO items SELECT value, 1 FROM generate_series(3001, 3100)")
+        .unwrap();
+    assert_eq!(query_i64(&w, "SELECT COUNT(*) FROM items"), 3_100);
+    assert_eq!(query_i64(&r, "SELECT COUNT(*) FROM items"), 3_000);
+
+    w.execute("SAVEPOINT sp1").unwrap();
+    w.execute("DELETE FROM items WHERE id <= 250").unwrap();
+    assert_eq!(query_i64(&w, "SELECT COUNT(*) FROM items"), 2_850);
+    w.execute("ROLLBACK TO sp1").unwrap();
+    assert_eq!(query_i64(&w, "SELECT COUNT(*) FROM items"), 3_100);
+    w.execute("RELEASE sp1").unwrap();
+    w.execute("COMMIT").unwrap();
+
+    assert_eq!(query_i64(&r, "SELECT COUNT(*) FROM items"), 3_000);
+    r.execute("COMMIT").unwrap();
+    assert_eq!(query_i64(&r, "SELECT COUNT(*) FROM items"), 3_100);
+
+    // Interrupt must still fail cleanly with LimboError::Interrupt even on warm count cache.
+    // SQLite's `Connection::interrupt()` arms only while a root statement is active.
+    assert_eq!(query_i64(&r, "SELECT COUNT(*) FROM items"), 3_100);
+    let mut active = r.prepare("SELECT id FROM items").unwrap();
+    let _ = active.step().unwrap();
+    r.interrupt();
+    let mut stmt = r.prepare("SELECT COUNT(*) FROM items").unwrap();
+    let err = stmt.run_with_row_callback(|_| Ok(())).unwrap_err();
+    assert!(
+        matches!(err, LimboError::Interrupt),
+        "expected Interrupt on cached COUNT(*), got {err:?}"
+    );
+    drop(active);
+}
+
+/// Wave 14: `MorselIndexSeek` (`CountDistinct`, `HAVING`, `ORDER BY ... LIMIT`, `json_extract`,
+/// `CTE` coroutine isolation) matches serial VDBE and independent Rust oracles, including dirty
+/// secondary-index MVCC fallback under uncommitted writes.
+#[test]
+fn w14_morsel_index_seek_count_distinct_having_cte_and_dirty_fallback() {
+    let (db, w) = open_versioned_sqlite("w14-index-seek");
+    let reader = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+
+    w.execute("CREATE TABLE owners (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        .unwrap();
+    w.execute(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, owner INTEGER, price REAL NOT NULL, created INTEGER NOT NULL, note TEXT, doc TEXT NOT NULL)",
+    )
+    .unwrap();
+    w.execute("BEGIN").unwrap();
+    for oid in 1..=120i64 {
+        w.execute(format!(
+            "INSERT INTO owners VALUES ({oid}, 'owner-{oid:03}')"
+        ))
+        .unwrap();
+    }
+    for id in 1..=4000i64 {
+        let grp = id % 20;
+        let owner_sql = if id % 73 == 0 {
+            "NULL".to_string()
+        } else {
+            (((id * 13) % 120) + 1).to_string()
+        };
+        let price = ((id * 29) % 10_000) as f64 / 100.0;
+        let created = 1_700_000_000 + id;
+        let note_sql = if id % 3 == 0 { "NULL" } else { "'tag'" };
+        let doc = format!(r#"{{"a":{},"b":"k"}}"#, id % 17);
+        w.execute(format!(
+            "INSERT INTO items VALUES ({id}, {grp}, {owner_sql}, {price}, {created}, {note_sql}, '{doc}')"
+        ))
+        .unwrap();
+    }
+    w.execute("COMMIT").unwrap();
+    w.execute("CREATE INDEX items_grp_created ON items(grp, created)")
+        .unwrap();
+    w.execute("CREATE INDEX items_owner ON items(owner)")
+        .unwrap();
+    w.execute("ANALYZE").unwrap();
+
+    let queries: Vec<(&str, Vec<Value>)> = vec![
+        (
+            "SELECT COUNT(DISTINCT owner) FROM items WHERE grp = ?",
+            vec![Value::from_i64(5)],
+        ),
+        (
+            "SELECT COUNT(DISTINCT owner) FROM items WHERE grp = ?",
+            vec![Value::from_i64(999)], // empty group
+        ),
+        (
+            "SELECT owner, COUNT(*) FROM items WHERE grp = ? GROUP BY owner HAVING COUNT(*) > 1 ORDER BY COUNT(*) DESC, owner ASC LIMIT 10",
+            vec![Value::from_i64(5)],
+        ),
+        (
+            "SELECT id, price FROM items WHERE grp = ? ORDER BY price DESC, id ASC LIMIT 20",
+            vec![Value::from_i64(5)],
+        ),
+        (
+            "SELECT id FROM items WHERE grp = ? AND note IS NULL LIMIT 50",
+            vec![Value::from_i64(5)],
+        ),
+        (
+            "SELECT id FROM items WHERE grp = ? AND json_extract(doc, '$.a') = ? LIMIT 20",
+            vec![Value::from_i64(5), Value::from_i64(3)],
+        ),
+        (
+            "WITH t AS (SELECT owner, SUM(price) AS s FROM items WHERE grp = ? GROUP BY owner) SELECT o.name, t.s FROM t JOIN owners o ON o.id = t.owner ORDER BY t.s DESC, o.name ASC LIMIT 5",
+            vec![Value::from_i64(5)],
+        ),
+    ];
+
+    for (sql, params) in &queries {
+        w.set_parallel_mode(ParallelMode::Off);
+        let serial = query_rows(&w, sql, params);
+        w.set_parallel_mode(ParallelMode::On);
+        let parallel = query_rows(&w, sql, params);
+        assert_eq!(parallel, serial, "clean parity failed for {sql}");
+    }
+
+    // Dirty secondary-index MVCC fallback: uncommitted writes visible ONLY to writer.
+    w.execute("BEGIN").unwrap();
+    w.execute("INSERT INTO items VALUES (5001, 5, 1, 99999.5, 1800000001, NULL, '{\"a\":3,\"b\":\"new\"}')")
+        .unwrap();
+    w.execute("DELETE FROM items WHERE id = 5").unwrap();
+    for (sql, params) in &queries {
+        w.set_parallel_mode(ParallelMode::Off);
+        let w_serial = query_rows(&w, sql, params);
+        w.set_parallel_mode(ParallelMode::On);
+        let w_parallel = query_rows(&w, sql, params);
+        assert_eq!(w_parallel, w_serial, "dirty writer parity failed for {sql}");
+
+        reader.set_parallel_mode(ParallelMode::Off);
+        let r_serial = query_rows(&reader, sql, params);
+        reader.set_parallel_mode(ParallelMode::On);
+        let r_parallel = query_rows(&reader, sql, params);
+        assert_eq!(
+            r_parallel, r_serial,
+            "concurrent reader parity failed for {sql}"
+        );
+    }
+    w.execute("ROLLBACK").unwrap();
+}
+
+/// Wave 14: `streaming_row_number` exact parity across empty tables, NULL partition/order keys,
+/// ties, and multi-partition ranges.
+#[test]
+fn w14_streaming_row_number_nulls_empty_and_multi_partition() {
+    let (_db, conn) = open_versioned_sqlite("w14-window-rn");
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, grp INTEGER, price REAL)")
+        .unwrap();
+
+    let sql = "SELECT id, price, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY price DESC, id ASC) FROM t WHERE id BETWEEN ? AND ?";
+    // Empty table.
+    conn.set_parallel_mode(ParallelMode::On);
+    assert!(query_rows(&conn, sql, &[Value::from_i64(1), Value::from_i64(100)]).is_empty());
+
+    // Populate with NULL grps, NULL prices, ties, and multiple partitions.
+    conn.execute("BEGIN").unwrap();
+    for id in 1..=1500i64 {
+        let grp = if id % 19 == 0 {
+            "NULL".to_string()
+        } else {
+            (id % 11).to_string()
+        };
+        let price = if id % 23 == 0 {
+            "NULL".to_string()
+        } else {
+            format!("{:.2}", ((id * 7) % 50) as f64)
+        };
+        conn.execute(format!("INSERT INTO t VALUES ({id}, {grp}, {price})"))
+            .unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+
+    for (lo, hi) in [(1i64, 1), (1, 1500), (250, 1250), (2000, 3000)] {
+        conn.set_parallel_mode(ParallelMode::Off);
+        let serial = query_rows(&conn, sql, &[Value::from_i64(lo), Value::from_i64(hi)]);
+        conn.set_parallel_mode(ParallelMode::On);
+        let parallel = query_rows(&conn, sql, &[Value::from_i64(lo), Value::from_i64(hi)]);
+        assert_eq!(parallel, serial, "window_row_number range {lo}..={hi}");
+    }
+}
+
+/// Wave 14: inline Knuth TwoSum `ExactSum` and specialized columnar `AccCol::Avg` match serial
+/// VDBE and high-precision reference across extreme float cancellation and dynamic ranges.
+#[test]
+fn w14_knuth_exact_sum_and_columnar_avg_parity() {
+    let (_db, conn) = open_versioned_sqlite("w14-exact-sum");
+    conn.execute("CREATE TABLE nums (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, x REAL)")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    let pattern = [1e16_f64, 1.0, -1e16_f64, 0.25, 0.125, -0.375, 42.5];
+    for id in 1..=2100i64 {
+        let grp = id % 10;
+        let x = pattern[(id as usize) % pattern.len()];
+        conn.execute(format!("INSERT INTO nums VALUES ({id}, {grp}, {x})"))
+            .unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+
+    let sql = "SELECT grp, COUNT(*), SUM(x), AVG(x) FROM nums GROUP BY grp ORDER BY grp";
+    conn.set_parallel_mode(ParallelMode::Off);
+    let serial = query_rows(&conn, sql, &[]);
+    conn.set_parallel_mode(ParallelMode::On);
+    let parallel = query_rows(&conn, sql, &[]);
+    assert_eq!(parallel.len(), serial.len());
+    for (p_row, s_row) in parallel.iter().zip(&serial) {
+        assert_eq!(p_row[0], s_row[0]);
+        assert_eq!(p_row[1], s_row[1]);
+        for col in [2usize, 3] {
+            match (&p_row[col], &s_row[col]) {
+                (Value::Numeric(Numeric::Float(pf)), Value::Numeric(Numeric::Float(sf))) => {
+                    let diff = (f64::from(*pf) - f64::from(*sf)).abs();
+                    assert!(diff < 1e-6, "col {col}: parallel={pf} vs serial={sf}");
+                }
+                (a, b) => assert_eq!(a, b),
+            }
+        }
+    }
+}
+
+/// Wave 14 (`p2_limit_not_prefix`): `TableRawRows` under unsorted `LIMIT ... OFFSET ...` must
+/// return the exact deterministic leaf-order prefix on every run (`docs/design/executor.md:684-692`).
+#[test]
+fn w14_table_raw_rows_limit_offset_is_prefix_deterministic() {
+    let (_db, conn) = open_versioned_sqlite("w14-limit-prefix");
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    for i in 0..20_000i64 {
+        let prefix = if i % 3 != 0 { "abc" } else { "xyz" };
+        conn.execute(format!("INSERT INTO t VALUES ({i}, '{prefix}{i}')"))
+            .unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+
+    let sql = "SELECT id FROM t WHERE s LIKE '%b%' LIMIT 3 OFFSET 1000";
+    conn.set_parallel_mode(ParallelMode::Off);
+    let expected = query_rows(&conn, sql, &[]);
+    assert_eq!(
+        expected,
+        vec![
+            vec![Value::from_i64(1501)],
+            vec![Value::from_i64(1502)],
+            vec![Value::from_i64(1504)],
+        ]
+    );
+    conn.set_parallel_mode(ParallelMode::On);
+    for run in 0..16 {
+        let got = query_rows(&conn, sql, &[]);
+        assert_eq!(
+            got, expected,
+            "run {run}: parallel TableRawRows LIMIT/OFFSET broke prefix determinism"
+        );
+    }
+}

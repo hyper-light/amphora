@@ -2106,6 +2106,368 @@ impl Pipeline for TableBodyRows<'_> {
     }
 }
 
+/// Persistent-pool (`'static`) variant of [`TableBodyRows`] running on [`MorselWorkerPool`] via
+/// [`execute_owned`] with zero per-query OS thread spawn/teardown and selective raw column
+/// decoding (`MorselBody::used_columns`) directly into worker registers.
+pub struct OwnedTableBodyRows {
+    pub table: Arc<TableSource>,
+    pub body: crate::vdbe::insn::MorselBody,
+    pub program: crate::vdbe::Program,
+    pub pager: Arc<crate::storage::pager::Pager>,
+    pub registers: Vec<(usize, Value)>,
+    pub parameters: Vec<Value>,
+    pub no_real: Vec<usize>,
+    pub want: Option<usize>,
+    pub kept: std::sync::atomic::AtomicUsize,
+    pub order: Vec<(usize, bool)>,
+    pub ran: std::sync::atomic::AtomicU64,
+}
+
+impl OwnedTableBodyRows {
+    fn as_body_agg(&self) -> TableBodyAggregate<'_> {
+        static EMPTY_SHAPE: std::sync::OnceLock<ScanAggregate<'static>> =
+            std::sync::OnceLock::new();
+        let shape = EMPTY_SHAPE.get_or_init(|| ScanAggregate {
+            rows: &[],
+            filter: &[],
+            group_by: &[],
+            aggregates: &[],
+            sums: crate::RealSums::Exact,
+        });
+        TableBodyAggregate {
+            table: &self.table,
+            body: &self.body,
+            program: &self.program,
+            pager: &self.pager,
+            registers: &self.registers,
+            parameters: &self.parameters,
+            shape,
+            ran: &self.ran,
+            direct: None,
+            no_real: &self.no_real,
+        }
+    }
+
+    fn order_spec(&self) -> OrderSpec {
+        build_order_spec(
+            &self.program,
+            &self.body,
+            &self.registers,
+            &self.order,
+            self.want,
+        )
+    }
+
+    fn row_selective(
+        &self,
+        body_agg: &TableBodyAggregate<'_>,
+        worker: &mut BodyWorker,
+        used_cols: &[usize],
+        scratch: &mut (RowHeader, crate::vdbe::Register),
+        rowid: i64,
+        payload: &[u8],
+    ) -> Result<bool, MorselError> {
+        use crate::vdbe::Register;
+        let (header, reg) = scratch;
+        header.forget();
+        for &col in used_cols {
+            let val = self
+                .table
+                .decode_col_from_header(header, payload, rowid, col, reg)?;
+            let target_reg =
+                self.body
+                    .columns_start
+                    .checked_add(col)
+                    .ok_or(MorselError::Overflow {
+                        what: "a column's register",
+                    })?;
+            let register =
+                worker
+                    .state
+                    .registers
+                    .get_mut(target_reg)
+                    .ok_or(MorselError::Corrupt(
+                        "the loop body's register is past the program's",
+                    ))?;
+            *register = Register::Value(val);
+            if self.body.reals.contains(&col) {
+                crate::vdbe::execute::apply_real_affinity(register);
+            }
+        }
+        *worker
+            .state
+            .registers
+            .get_mut(self.body.rowid)
+            .ok_or(MorselError::Corrupt(
+                "the loop body's register is past the program's",
+            ))? = Register::Value(Value::from_i64(rowid));
+        body_agg.passes(worker, self.body.start, self.body.keep)
+    }
+
+    pub fn finish(&self, mut partial: BodyRowsPartial) -> Result<Vec<Vec<Value>>, MorselError> {
+        let spec = self.order_spec();
+        if let Some(heap) = partial.top_n {
+            return heap.into_sorted_rows(&spec.keys);
+        }
+        partial.runs.sort_by_key(|(first, _)| *first);
+        let total = partial
+            .runs
+            .iter()
+            .map(|(_, run)| run.len())
+            .fold(0usize, usize::saturating_add);
+        let take = if spec.keys.is_empty() {
+            self.want.map_or(total, |want| want.min(total))
+        } else {
+            total
+        };
+        let mut out = Vec::new();
+        out.try_reserve_exact(take)?;
+        for (_, run) in partial.runs {
+            let room = take.saturating_sub(out.len());
+            out.extend(run.into_iter().take(room));
+        }
+        if !spec.keys.is_empty() {
+            out.sort_by(|a, b| compare_row_with_keys(&spec.keys, a, b));
+        }
+        Ok(out)
+    }
+
+    pub fn run_mode(
+        self,
+        mode: ParallelMode,
+        costs: &mut MachineCosts,
+        budget: &MemoryBudget,
+    ) -> Result<(Vec<Vec<Value>>, u64, RunStats), MorselError> {
+        let pipe = Arc::new(self);
+        let (partial, stats) = execute_owned(Arc::clone(&pipe), mode, costs, budget)?;
+        let scanned = pipe.ran.load(std::sync::atomic::Ordering::Relaxed);
+        let out = pipe.finish(partial)?;
+        Ok((out, scanned, stats))
+    }
+}
+
+impl Pipeline for OwnedTableBodyRows {
+    type Partial = BodyRowsPartial;
+
+    fn rows(&self) -> usize {
+        self.table.leaves()
+    }
+
+    fn empty(&self) -> Self::Partial {
+        BodyRowsPartial::default()
+    }
+
+    fn done(&self) -> bool {
+        self.order.is_empty()
+            && self
+                .want
+                .is_some_and(|want| self.kept.load(std::sync::atomic::Ordering::Relaxed) >= want)
+    }
+
+    fn run(
+        &self,
+        leaves: Range<usize>,
+        partial: &mut Self::Partial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        let body_agg = self.as_body_agg();
+        let spec = self.order_spec();
+        let BodyRowsPartial {
+            runs,
+            runs_charged,
+            top_n,
+            worker,
+        } = partial;
+        let worker = match worker {
+            Some(worker) => worker,
+            None => worker.insert(Box::new(body_agg.worker()?)),
+        };
+        let mut scratch = (
+            RowHeader::new(self.table.columns),
+            crate::vdbe::Register::Value(Value::Null),
+        );
+        if let Some(limit) = spec.top_n {
+            let heap = top_n.get_or_insert_with(|| TopNHeap::new(limit));
+            let mut ran = 0u64;
+            let scanned = if let Some(used_cols) = &self.body.used_columns {
+                self.table.scan_raw_while(leaves, |rowid, payload| {
+                    ran = ran.saturating_add(1);
+                    if !self.row_selective(
+                        &body_agg,
+                        worker,
+                        used_cols,
+                        &mut scratch,
+                        rowid,
+                        payload,
+                    )? {
+                        return Ok(true);
+                    }
+                    let tie = (0usize, position(rowid)?, 0usize);
+                    heap.offer(&spec.keys, &worker.out, tie, budget)?;
+                    Ok(true)
+                })
+            } else {
+                self.table.scan(leaves, |rowid, row| {
+                    ran = ran.saturating_add(1);
+                    if !body_agg.row(worker, rowid, row)? {
+                        return Ok(());
+                    }
+                    let tie = (0usize, position(rowid)?, 0usize);
+                    heap.offer(&spec.keys, &worker.out, tie, budget)
+                })
+            };
+            if scanned.is_ok() {
+                self.ran
+                    .fetch_add(ran, std::sync::atomic::Ordering::Relaxed);
+            }
+            return scanned;
+        }
+        let first = leaves.start;
+        let mut found: Vec<Vec<Value>> = Vec::new();
+        let mut local_charged = 0usize;
+        let mut ran = 0u64;
+        let scanned = if let Some(used_cols) = &self.body.used_columns {
+            self.table.scan_raw_while(leaves, |rowid, payload| {
+                ran = ran.saturating_add(1);
+                if !self.row_selective(
+                    &body_agg,
+                    worker,
+                    used_cols,
+                    &mut scratch,
+                    rowid,
+                    payload,
+                )? {
+                    return Ok(true);
+                }
+                found.try_reserve(1)?;
+                let (row_owned, bytes) = kept_charged(&worker.out, budget)?;
+                local_charged = local_charged.saturating_add(bytes);
+                found.push(row_owned);
+                self.kept.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(match self.want {
+                    Some(want) if self.order.is_empty() => found.len() < want,
+                    _ => true,
+                })
+            })
+        } else {
+            self.table.scan_while(leaves, |rowid, row| {
+                ran = ran.saturating_add(1);
+                if !body_agg.row(worker, rowid, row)? {
+                    return Ok(true);
+                }
+                found.try_reserve(1)?;
+                let (row_owned, bytes) = kept_charged(&worker.out, budget)?;
+                local_charged = local_charged.saturating_add(bytes);
+                found.push(row_owned);
+                self.kept.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(match self.want {
+                    Some(want) if self.order.is_empty() => found.len() < want,
+                    _ => true,
+                })
+            })
+        };
+        if scanned.is_ok() {
+            self.ran
+                .fetch_add(ran, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            budget.release(local_charged);
+        }
+        scanned?;
+        if !spec.keys.is_empty() {
+            found.sort_by(|a, b| compare_row_with_keys(&spec.keys, a, b));
+        }
+        if let Err(err) = runs.try_reserve(1) {
+            budget.release(local_charged);
+            return Err(err.into());
+        }
+        *runs_charged = runs_charged.saturating_add(local_charged);
+        runs.push((first, found));
+        Ok(())
+    }
+
+    fn merge(
+        &self,
+        into: &mut Self::Partial,
+        from: Self::Partial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        let spec = self.order_spec();
+        if let Some(limit) = spec.top_n {
+            let mut heaps = Vec::new();
+            if let Some(h) = into.top_n.take() {
+                heaps.push(h);
+            }
+            if let Some(h) = from.top_n {
+                heaps.push(h);
+            }
+            if !heaps.is_empty() {
+                into.top_n = Some(TopNHeap::merge_all(heaps, &spec.keys, limit, budget)?);
+            }
+            return Ok(());
+        }
+        if let Err(err) = into.runs.try_reserve(from.runs.len()) {
+            self.refund(from, budget);
+            return Err(err.into());
+        }
+        into.runs.extend(from.runs);
+        into.runs_charged = into.runs_charged.saturating_add(from.runs_charged);
+        Ok(())
+    }
+
+    fn refund(&self, partial: Self::Partial, budget: &MemoryBudget) {
+        if let Some(heap) = partial.top_n {
+            heap.refund(budget);
+        }
+        budget.release(partial.runs_charged);
+    }
+
+    fn combine_all(
+        &self,
+        partials: Vec<Self::Partial>,
+        _workers: usize,
+        budget: &MemoryBudget,
+    ) -> Result<Self::Partial, MorselError> {
+        let spec = self.order_spec();
+        if let Some(limit) = spec.top_n {
+            let mut heaps = Vec::new();
+            if let Err(err) = heaps.try_reserve_exact(partials.len()) {
+                for p in partials {
+                    self.refund(p, budget);
+                }
+                return Err(err.into());
+            }
+            for p in partials {
+                budget.release(p.runs_charged);
+                if let Some(h) = p.top_n {
+                    heaps.push(h);
+                }
+            }
+            let merged = TopNHeap::merge_all(heaps, &spec.keys, limit, budget)?;
+            return Ok(BodyRowsPartial {
+                runs: Vec::new(),
+                runs_charged: 0,
+                top_n: Some(merged),
+                worker: None,
+            });
+        }
+        let mut out = BodyRowsPartial::default();
+        let mut iter = partials.into_iter();
+        while let Some(p) = iter.next() {
+            if let Err(err) = out.runs.try_reserve(p.runs.len()) {
+                self.refund(out, budget);
+                self.refund(p, budget);
+                for rem in iter {
+                    self.refund(rem, budget);
+                }
+                return Err(err.into());
+            }
+            out.runs.extend(p.runs);
+            out.runs_charged = out.runs_charged.saturating_add(p.runs_charged);
+        }
+        Ok(out)
+    }
+}
+
 /// A hash join's probe side read from a table's leaves against a table built once.
 pub struct TableProbe<'a> {
     pub table: &'a TableSource,
@@ -4339,16 +4701,22 @@ pub fn bind_like_filter(
     })
 }
 
-/// Zero-copy parallel raw row scan (`SELECT <cols> FROM t WHERE <filter + LIKE> [LIMIT N]`),
+/// Zero-copy parallel raw row scan (`SELECT <cols> FROM t WHERE <filter + LIKE> [ORDER BY ...] [LIMIT N]`),
 /// evaluating `LIKE` directly against borrowed leaf record UTF-8 slices on the persistent morsel
-/// worker pool with zero per-row heap allocation and atomic cross-worker early-exit once `want`
-/// matches are found.
+/// worker pool with zero per-row heap allocation. Under an unsorted LIMIT (`want`), no new morsel
+/// is claimed once `want` rows are kept, and every claimed morsel stops only on its own kept count
+/// so the returned prefix in leaf order matches the serial loop deterministically
+/// (`docs/design/executor.md:684-692`). Under `ORDER BY ... LIMIT N`, workers maintain bounded
+/// per-worker Top-N heaps merged across morsels.
 pub struct TableRawRows {
     pub table: Arc<TableSource>,
     pub filter: Vec<Predicate>,
     pub like_filters: Vec<BoundLikeFilter>,
     pub columns: Vec<usize>,
     pub want: Option<usize>,
+    pub order: Vec<(usize, bool)>,
+    pub order_key_info: Vec<crate::types::KeyInfo>,
+    pub width: usize,
     pub kept: std::sync::atomic::AtomicUsize,
     pub ran: std::sync::atomic::AtomicU64,
     pub fp_digits: crate::numeric::fp::FpDigits,
@@ -4358,10 +4726,32 @@ pub struct TableRawRows {
 pub struct RawRowsPartial {
     runs: Vec<(usize, Vec<Vec<Value>>)>,
     charged: usize,
+    top_n: Option<TopNHeap>,
     matchers: Vec<(usize, bool, CompiledLike)>,
 }
 
 impl TableRawRows {
+    fn sort_keys(&self) -> Vec<(usize, crate::types::KeyInfo)> {
+        let mut keys = Vec::with_capacity(self.order.len());
+        for (idx, &(col, desc)) in self.order.iter().enumerate() {
+            let ki = self
+                .order_key_info
+                .get(idx)
+                .copied()
+                .unwrap_or(crate::types::KeyInfo {
+                    sort_order: if desc {
+                        amphora_engine_parser::ast::SortOrder::Desc
+                    } else {
+                        amphora_engine_parser::ast::SortOrder::Asc
+                    },
+                    collation: crate::translate::collate::CollationSeq::Binary,
+                    nulls_order: None,
+                });
+            keys.push((col, ki));
+        }
+        keys
+    }
+
     pub fn run_mode(
         self,
         mode: ParallelMode,
@@ -4376,23 +4766,43 @@ impl TableRawRows {
             return Ok((Vec::new(), 0, RunStats::default()));
         }
         let want = self.want;
+        let width = self.width;
+        let full_width = self.columns.len();
+        let keys = self.sort_keys();
         let pipe = Arc::new(self);
         let (mut partial, stats) = execute_owned(Arc::clone(&pipe), mode, costs, budget)?;
         let scanned = pipe.ran.load(std::sync::atomic::Ordering::Relaxed);
-        partial.runs.sort_by_key(|(first, _)| *first);
-        let total = partial
-            .runs
-            .iter()
-            .map(|(_, r)| r.len())
-            .fold(0usize, usize::saturating_add);
-        let take = want.map_or(total, |w| w.min(total));
-        let mut out = Vec::new();
-        out.try_reserve_exact(take)?;
-        for (_, run) in partial.runs {
-            let room = take.saturating_sub(out.len());
-            out.extend(run.into_iter().take(room));
-            if out.len() >= take {
-                break;
+        let mut out = if let Some(heap) = partial.top_n {
+            heap.into_sorted_rows(&keys)?
+        } else {
+            partial.runs.sort_by_key(|(first, _)| *first);
+            let total = partial
+                .runs
+                .iter()
+                .map(|(_, r)| r.len())
+                .fold(0usize, usize::saturating_add);
+            let take = if keys.is_empty() {
+                want.map_or(total, |w| w.min(total))
+            } else {
+                total
+            };
+            let mut out = Vec::new();
+            out.try_reserve_exact(take)?;
+            for (_, run) in partial.runs {
+                let room = take.saturating_sub(out.len());
+                out.extend(run.into_iter().take(room));
+                if out.len() >= take {
+                    break;
+                }
+            }
+            if !keys.is_empty() {
+                out.sort_by(|a, b| compare_row_with_keys(&keys, a, b));
+            }
+            out
+        };
+        if width < full_width {
+            for row in &mut out {
+                row.truncate(width);
             }
         }
         Ok((out, scanned, stats))
@@ -4460,8 +4870,10 @@ impl Pipeline for TableRawRows {
     }
 
     fn done(&self) -> bool {
-        self.want
-            .is_some_and(|w| self.kept.load(std::sync::atomic::Ordering::Relaxed) >= w)
+        self.order.is_empty()
+            && self
+                .want
+                .is_some_and(|w| self.kept.load(std::sync::atomic::Ordering::Relaxed) >= w)
     }
 
     fn run(
@@ -4470,9 +4882,6 @@ impl Pipeline for TableRawRows {
         partial: &mut Self::Partial,
         budget: &MemoryBudget,
     ) -> Result<(), MorselError> {
-        if self.done() {
-            return Ok(());
-        }
         if partial.matchers.is_empty() && !self.like_filters.is_empty() {
             partial
                 .matchers
@@ -4506,6 +4915,8 @@ impl Pipeline for TableRawRows {
         filter_cols.sort_unstable();
         filter_cols.dedup();
 
+        let keys = self.sort_keys();
+        let top_n_limit = if !keys.is_empty() { self.want } else { None };
         let first = leaves.start;
         let mut found: Vec<Vec<Value>> = Vec::new();
         let mut local_charged = 0usize;
@@ -4519,11 +4930,10 @@ impl Pipeline for TableRawRows {
         let mut reg = crate::vdbe::Register::Value(Value::Null);
         let mut out_row: Vec<Value> = Vec::new();
         out_row.try_reserve_exact(self.columns.len())?;
+        let mut top_n_heap =
+            top_n_limit.map(|lim| partial.top_n.take().unwrap_or_else(|| TopNHeap::new(lim)));
 
         let res = self.table.scan_raw_while(leaves, |rowid, payload| {
-            if self.done() {
-                return Ok(false);
-            }
             scanned = scanned.saturating_add(1);
             if !filter_cols.is_empty() {
                 header.forget();
@@ -4565,13 +4975,27 @@ impl Pipeline for TableRawRows {
                 };
                 out_row.push(val);
             }
+            if let Some(heap) = top_n_heap.as_mut() {
+                let tie = (0usize, position(rowid)?, 0usize);
+                heap.offer(&keys, &out_row, tie, budget)?;
+                return Ok(true);
+            }
             found.try_reserve(1)?;
             let (owned, bytes) = kept_charged(&out_row, budget)?;
             local_charged = local_charged.saturating_add(bytes);
             found.push(owned);
-            let prev = self.kept.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(self.want.is_none_or(|w| prev.saturating_add(1) < w))
+            self.kept.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Claimed morsels stop only on their own kept count so the joined runs in leaf order
+            // always form an exact deterministic prefix matching the serial loop
+            // (`docs/design/executor.md:684-692`).
+            Ok(match self.want {
+                Some(w) if self.order.is_empty() => found.len() < w,
+                _ => true,
+            })
         });
+        if let Some(heap) = top_n_heap {
+            partial.top_n = Some(heap);
+        }
         if res.is_ok() {
             if scanned > 0 {
                 self.ran
@@ -4581,6 +5005,9 @@ impl Pipeline for TableRawRows {
             budget.release(local_charged);
         }
         res?;
+        if top_n_limit.is_some() {
+            return Ok(());
+        }
         if let Err(err) = partial.runs.try_reserve(1) {
             budget.release(local_charged);
             return Err(err.into());
@@ -4596,6 +5023,20 @@ impl Pipeline for TableRawRows {
         from: Self::Partial,
         budget: &MemoryBudget,
     ) -> Result<(), MorselError> {
+        let keys = self.sort_keys();
+        if let Some(limit) = if !keys.is_empty() { self.want } else { None } {
+            let mut heaps = Vec::new();
+            if let Some(h) = into.top_n.take() {
+                heaps.push(h);
+            }
+            if let Some(h) = from.top_n {
+                heaps.push(h);
+            }
+            if !heaps.is_empty() {
+                into.top_n = Some(TopNHeap::merge_all(heaps, &keys, limit, budget)?);
+            }
+            return Ok(());
+        }
         if let Err(err) = into.runs.try_reserve(from.runs.len()) {
             self.refund(from, budget);
             return Err(err.into());
@@ -4606,6 +5047,9 @@ impl Pipeline for TableRawRows {
     }
 
     fn refund(&self, partial: Self::Partial, budget: &MemoryBudget) {
+        if let Some(heap) = partial.top_n {
+            heap.refund(budget);
+        }
         budget.release(partial.charged);
     }
 }

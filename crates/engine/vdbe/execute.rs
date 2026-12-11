@@ -25131,8 +25131,8 @@ pub fn op_morsel_aggregate(
     };
     use crate::vdbe::morsel_scan::{
         bind_like_filter, no_real_outputs, try_build_direct_key_index, DirectAggSource,
-        JitTableAggregate, JoinStage, OwnedScanAggregate, OwnedTableAggregate, OwnedTableBuild,
-        OwnedTableRows, SeekLink, TableBodyAggregate, TableBodyRows, TableChain,
+        JitTableAggregate, JoinStage, OwnedScanAggregate, OwnedTableAggregate, OwnedTableBodyRows,
+        OwnedTableBuild, OwnedTableRows, SeekLink, TableBodyAggregate, TableChain,
         TableDateBucketAggregate, TableJoinAggregate, TableJoinDirectAggregate, TableJoinRows,
         TableOuterJoin, TableRawRows, TableSource,
     };
@@ -25407,18 +25407,16 @@ pub fn op_morsel_aggregate(
                     has_null = true;
                     break;
                 }
-                let matches_affinity = match (&val, affinity) {
+                let matches_affinity = matches!(
+                    (&val, affinity),
                     (
                         Value::Numeric(crate::Numeric::Integer(_)),
                         crate::vdbe::affinity::Affinity::Integer,
-                    )
-                    | (
+                    ) | (
                         Value::Numeric(crate::Numeric::Float(_)),
                         crate::vdbe::affinity::Affinity::Real,
-                    )
-                    | (Value::Text(_), crate::vdbe::affinity::Affinity::Text) => true,
-                    _ => false,
-                };
+                    ) | (Value::Text(_), crate::vdbe::affinity::Affinity::Text)
+                );
                 if !matches_affinity {
                     return Err(MorselError::Unsupported {
                         kind: "secondary-index seek parameter requires affinity coercion",
@@ -25487,6 +25485,9 @@ pub fn op_morsel_aggregate(
                     want: raw_rows
                         .want
                         .map(|w| usize::try_from(w).unwrap_or(usize::MAX)),
+                    order: raw_rows.order.clone(),
+                    order_key_info: raw_rows.order_key_info.clone(),
+                    width: raw_rows.width,
                     kept: std::sync::atomic::AtomicUsize::new(0),
                     ran: std::sync::atomic::AtomicU64::new(0),
                     fp_digits: connection.fp_digits(),
@@ -25590,6 +25591,38 @@ pub fn op_morsel_aggregate(
             }
             // A copy of the serial loop's body, run per row by each worker (lane qs6-7).
             if let Some(body) = &data.body {
+                let no_real = no_real_outputs(body, connection.real_sums())?;
+                // A scan's rows: run on the persistent morsel worker pool with selective column
+                // decoding (eliminating per-query OS thread spawn/teardown and unused-column copies).
+                if body.rows {
+                    let owned_rows = OwnedTableBodyRows {
+                        table: Arc::new(table),
+                        body: body.as_ref().clone(),
+                        program: program.clone(),
+                        pager: Arc::clone(pager),
+                        registers: registers.clone(),
+                        parameters: parameters.clone(),
+                        no_real,
+                        want: body
+                            .want
+                            .map(|want| usize::try_from(want).unwrap_or(usize::MAX)),
+                        kept: std::sync::atomic::AtomicUsize::new(0),
+                        order: data
+                            .joined_rows
+                            .as_ref()
+                            .map_or_else(Vec::new, |rows| rows.order.clone()),
+                        ran: std::sync::atomic::AtomicU64::new(0),
+                    };
+                    let (rows, scanned, stats) =
+                        owned_rows.run_mode(connection.parallel_mode(), &mut costs, &budget)?;
+                    morsel_workers = stats.workers.max(1);
+                    if scanned > 0 {
+                        connection
+                            .morsel_body_rows
+                            .fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    return Ok((rows, true));
+                }
                 let shape = ScanAggregate {
                     rows: &[],
                     filter: &[],
@@ -25597,7 +25630,6 @@ pub fn op_morsel_aggregate(
                     aggregates: &body.aggregates,
                     sums: connection.real_sums(),
                 };
-                let no_real = no_real_outputs(body, connection.real_sums())?;
                 let pipeline = TableBodyAggregate {
                     table: &table,
                     body,
@@ -25610,24 +25642,6 @@ pub fn op_morsel_aggregate(
                     direct: None,
                     no_real: &no_real,
                 };
-                // A scan's rows: kept in leaf order, the result columns as they stand (lane qs6-8).
-                if body.rows {
-                    let rows = TableBodyRows {
-                        body: &pipeline,
-                        want: body
-                            .want
-                            .map(|want| usize::try_from(want).unwrap_or(usize::MAX)),
-                        kept: std::sync::atomic::AtomicUsize::new(0),
-                        // Under an ORDER BY each worker sorts its morsels' rows (lane qs6-17).
-                        order: data
-                            .joined_rows
-                            .as_ref()
-                            .map_or(&[][..], |rows| rows.order.as_slice()),
-                    };
-                    return rows
-                        .run_mode(connection.parallel_mode(), &mut costs, &budget)
-                        .map(|(rows, _)| (rows, true));
-                }
                 return pipeline
                     .run_mode(connection.parallel_mode(), &mut costs, &budget)
                     .map(|(rows, _)| (rows, false));
@@ -25816,62 +25830,54 @@ pub fn op_morsel_aggregate(
                 if let Some(build_index) = try_build_direct_key_index(&rows, build_key_col)? {
                     if data.rowid_range == (None, None) && rows.len() <= table.leaves() {
                         if let Some((db, snap)) = &versioned_source {
-                            let fk_index = program
-                                .table_references
-                                .joined_tables()
-                                .iter()
-                                .find_map(|jt| {
-                                    let crate::schema::Table::BTree(bt) = &jt.table else {
-                                        return None;
-                                    };
-                                    if bt.root_page != data.root_page {
-                                        return None;
-                                    }
-                                    let probe_col = bt.columns().get(probe_key_col)?;
-                                    if probe_col.affinity()
-                                        != crate::vdbe::affinity::Affinity::Integer
-                                    {
-                                        return None;
-                                    }
-                                    let crate::translate::plan::Operation::Search(
-                                        crate::translate::plan::Search::Seek {
-                                            index: Some(idx),
-                                            ..
-                                        },
-                                    ) = &jt.op
-                                    else {
-                                        return None;
-                                    };
-                                    if idx.ephemeral
-                                        || idx.where_clause.is_some()
-                                        || idx.index_method.is_some()
-                                        || idx.columns.iter().any(|c| c.expr.is_some())
-                                    {
-                                        return None;
-                                    }
-                                    let first = idx.columns.first()?;
-                                    if first.pos_in_table != probe_key_col {
-                                        return None;
-                                    }
-                                    let coll =
-                                        first.collation.unwrap_or_else(|| probe_col.collation());
-                                    if !matches!(
-                                        coll,
-                                        crate::translate::collate::CollationSeq::Binary
-                                            | crate::translate::collate::CollationSeq::Unset
-                                    ) {
-                                        return None;
-                                    }
-                                    Some((
-                                        idx.root_page,
-                                        crate::types::KeyInfo {
-                                            sort_order: first.order,
-                                            collation:
-                                                crate::translate::collate::CollationSeq::Binary,
-                                            nulls_order: None,
-                                        },
-                                    ))
-                                });
+                            let fk_index = {
+                                let schema = connection.schema.read();
+                                schema
+                                    .tables
+                                    .values()
+                                    .filter_map(|t| t.btree())
+                                    .find(|bt| bt.root_page == data.root_page)
+                                    .and_then(|bt| {
+                                        let probe_col = bt.columns().get(probe_key_col)?;
+                                        if probe_col.affinity()
+                                            != crate::vdbe::affinity::Affinity::Integer
+                                        {
+                                            return None;
+                                        }
+                                        schema.get_indices(&bt.name).find_map(|idx| {
+                                            if idx.ephemeral
+                                                || idx.where_clause.is_some()
+                                                || idx.index_method.is_some()
+                                                || idx.columns.iter().any(|c| c.expr.is_some())
+                                            {
+                                                return None;
+                                            }
+                                            let first = idx.columns.first()?;
+                                            if first.pos_in_table != probe_key_col {
+                                                return None;
+                                            }
+                                            let coll = first
+                                                .collation
+                                                .unwrap_or_else(|| probe_col.collation());
+                                            if !matches!(
+                                                coll,
+                                                crate::translate::collate::CollationSeq::Binary
+                                                    | crate::translate::collate::CollationSeq::Unset
+                                            ) {
+                                                return None;
+                                            }
+                                            Some((
+                                                idx.root_page,
+                                                crate::types::KeyInfo {
+                                                    sort_order: first.order,
+                                                    collation:
+                                                        crate::translate::collate::CollationSeq::Binary,
+                                                    nulls_order: None,
+                                                },
+                                            ))
+                                        })
+                                    })
+                            };
                             if let Some((idx_root, ki)) = fk_index {
                                 let mut keys = Vec::new();
                                 let mut all_int_or_null = keys.try_reserve(rows.len()).is_ok();

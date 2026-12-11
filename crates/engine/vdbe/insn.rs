@@ -741,8 +741,13 @@ pub struct MorselRawRows {
     pub columns: Vec<usize>,
     /// Raw-slice `LIKE` filters evaluated via `CompiledLike::matches_raw_text` without allocating text.
     pub like_filters: Vec<crate::vdbe::morsel::LikeFilter>,
-    /// Optional `limit + offset` cap for atomic cross-morsel early exit (unsorted scans only).
+    /// Optional `limit + offset` cap for prefix-deterministic early exit or bounded Top-N heap.
     pub want: Option<u64>,
+    /// Optional ORDER BY key positions in the projected row (index, desc) and exact `KeyInfo`.
+    pub order: Vec<(usize, bool)>,
+    pub order_key_info: Vec<crate::types::KeyInfo>,
+    /// Number of result columns (projected columns past `width` are sort-only keys).
+    pub width: usize,
 }
 
 /// Amphora (QT.6, lane qs6-12): which rows an outer join keeps that match nothing. Each worker
@@ -837,6 +842,9 @@ pub struct MorselBody {
     /// a worker copies them and runs no code, when the connection's switch says so
     /// ([`crate::Connection::set_parallel_join_direct`]).
     pub direct: Option<Vec<Option<usize>>>,
+    /// For single-table bodies, the sorted unique table column indices referenced by the body's
+    /// filters/outputs so workers decode only referenced columns instead of every column in the row.
+    pub used_columns: Option<Vec<usize>>,
 }
 
 /// Amphora: how [MorselAggregateData]'s joined rows come out (QT.6).
