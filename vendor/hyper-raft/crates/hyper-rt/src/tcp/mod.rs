@@ -14,6 +14,12 @@
 //! otherwise waits for the client's delayed ACK, 40 ms on Linux (`TCP_DELACK_MIN`; slates measured 42 ms,
 //! docs/bugs/2026-10-05-nagle-delayed-ack.md). A write to a peer that closed is `EPIPE`, never a `SIGPIPE`.
 //!
+//! **A request that comes in parts is not held up.** A peer whose own socket keeps Nagle's rule sends the rest
+//! of a request only once its first part is acknowledged, and Linux puts the acknowledgement off, by the same
+//! 40 ms, to send it with an answer. A stream that waits for more ([`TcpStream::readable`]) when it has
+//! written nothing since it last read has no answer to send it with, so it asks for the acknowledgement first
+//! (`TCP_QUICKACK`). Where an answer went out, nothing is asked.
+//!
 //! **Where offered**, [`TcpStream::set_notsent_lowat`] makes writability mean "the unsent queue is low"
 //! (Linux, macOS), keeping a slow peer's backlog in the application's hands where a budget sees it, and
 //! [`TcpStream::set_user_timeout`] bounds how long sent data may stay unacknowledged (Linux
@@ -37,7 +43,7 @@ pub(crate) use serve::{Acceptor, Count, Handed, Seat};
 pub use serve::{MovableStream, Serving, SocketPlacement, serve};
 
 use std::io::{IoSlice, IoSliceMut};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::error::RtError;
 use crate::interests::Readiness;
@@ -286,6 +292,7 @@ impl TcpListener {
                 return Ok(TcpStream {
                     stream: accepted,
                     slot,
+                    unanswered: Some(AtomicBool::new(false)),
                 });
             }
             if blocked {
@@ -305,6 +312,9 @@ pub struct TcpStream {
     stream: Stream,
     /// Its place in the listener's budget, if it was accepted under one.
     slot: Option<ConnectionSlot>,
+    /// Whether bytes were read since the last were written; `None` for a local stream, whose peer waits for
+    /// no acknowledgement.
+    unanswered: Option<AtomicBool>,
 }
 
 impl TcpStream {
@@ -324,7 +334,11 @@ impl TcpStream {
             }
         }
         tcpsys::set_options(&stream)?;
-        Ok(TcpStream { stream, slot: None })
+        Ok(TcpStream {
+            stream,
+            slot: None,
+            unanswered: Some(AtomicBool::new(false)),
+        })
     }
 
     /// Gives up the stream's socket, to move the connection to another shard. No readiness is armed
@@ -353,7 +367,11 @@ impl TcpStream {
         slot: Option<ConnectionSlot>,
     ) -> Result<TcpStream, RtError> {
         tcpsys::set_no_sigpipe(&stream)?;
-        Ok(TcpStream { stream, slot })
+        Ok(TcpStream {
+            stream,
+            slot,
+            unanswered: None,
+        })
     }
 
     /// Adopts a local stream's socket and the budget slot it moved with on the current shard.
@@ -406,7 +424,11 @@ impl TcpStream {
     ) -> Result<TcpStream, RtError> {
         let stream = tcpsys::adopt(owned)?;
         tcpsys::set_options(&stream)?;
-        Ok(TcpStream { stream, slot })
+        Ok(TcpStream {
+            stream,
+            slot,
+            unanswered: Some(AtomicBool::new(false)),
+        })
     }
 
     /// The local address.
@@ -446,9 +468,32 @@ impl TcpStream {
         tcpsys::user_timeout_ms(&self.stream)
     }
 
-    /// Awaits read readiness once (or a spurious wake).
+    /// Awaits read readiness once (or a spurious wake), the peer's bytes acknowledged first where no answer
+    /// to them went out.
     pub fn readable(&self) -> crate::readiness::Ready {
+        if self.set_unanswered(false) {
+            tcpsys::acknowledge(&self.stream);
+        }
         ready(self.stream.target(Readiness::READ), false)
+    }
+
+    /// Notes whether bytes wait for an answer, and tells whether any did before.
+    fn set_unanswered(&self, now: bool) -> bool {
+        self.unanswered.as_ref().is_some_and(|unanswered| {
+            let before = unanswered.load(Ordering::Relaxed);
+            if before != now {
+                unanswered.store(now, Ordering::Relaxed);
+            }
+            before
+        })
+    }
+
+    /// Notes a write the kernel took `n` bytes of: any carry the acknowledgement of what was read before.
+    fn note_written(&self, n: usize) {
+        self.stream.note_ready(Readiness::WRITE);
+        if n > 0 {
+            self.set_unanswered(false);
+        }
     }
 
     /// Awaits write readiness once (or a spurious wake).
@@ -576,6 +621,7 @@ impl TcpStream {
         if n > 0 {
             let socket = self.stream.tag();
             let _ = crate::registry::with_current(|shard| shard.note_served(socket));
+            self.set_unanswered(true);
         }
         if n > 0 && n < room {
             self.stream.note_eagain(Readiness::READ);
@@ -588,7 +634,7 @@ impl TcpStream {
     pub fn try_write(&self, buf: &[u8]) -> Result<Option<usize>, RtError> {
         Ok(match tcpsys::write(&self.stream, buf)? {
             Io::Ready(n) => {
-                self.stream.note_ready(Readiness::WRITE);
+                self.note_written(n);
                 Some(n)
             }
             Io::WouldBlock => {
@@ -604,7 +650,7 @@ impl TcpStream {
         loop {
             match tcpsys::write(&self.stream, buf)? {
                 Io::Ready(n) => {
-                    self.stream.note_ready(Readiness::WRITE);
+                    self.note_written(n);
                     return Ok(n);
                 }
                 Io::WouldBlock => {
@@ -622,7 +668,7 @@ impl TcpStream {
     pub fn try_write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<Option<usize>, RtError> {
         Ok(match tcpsys::write_vectored(&self.stream, bufs)? {
             Io::Ready(n) => {
-                self.stream.note_ready(Readiness::WRITE);
+                self.note_written(n);
                 Some(n)
             }
             Io::WouldBlock => {
@@ -638,7 +684,7 @@ impl TcpStream {
         loop {
             match tcpsys::write_vectored(&self.stream, bufs)? {
                 Io::Ready(n) => {
-                    self.stream.note_ready(Readiness::WRITE);
+                    self.note_written(n);
                     return Ok(n);
                 }
                 Io::WouldBlock => {
