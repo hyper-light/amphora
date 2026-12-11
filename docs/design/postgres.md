@@ -98,8 +98,9 @@ off unless set, as in PostgreSQL). A session is a state machine with its memory 
 process budget; a session refused for room is refused with `53300` (too_many_connections) or
 `53200` (out_of_memory), typed, never dropped.
 
-**Transports.** One loop, `listener.rs`'s `drive_pg_session`, drives a session over each of these,
-with the same SCRAM, `max_connections` and memory budget:
+**Transports.** One loop, `listener.rs`'s `serve_pg_session`, drives a session over each of these,
+with the same SCRAM, `max_connections` and memory budget. TCP and Unix sockets are served on the shards that
+answer soonest, and a session that waits for its client moves there (docs/design/daemon.md section 1):
 
 | Flag (`amphora start`, `amphora postgres`) | Client connects to | Platforms |
 |---|---|---|
@@ -112,9 +113,10 @@ with the same SCRAM, `max_connections` and memory budget:
 - **One read and one write a query.** A read shorter than its buffer took all the client had sent, so
   the answer leaves at once and the session waits, and the wait asks the socket nothing it just told
   (epoll(7), question 9): the next bytes are an edge of the shard's driver, and so is the client's end,
-  which the driver keeps when it came in the last bytes' own edge. The bytes that wake it are read into
-  a 128-byte buffer in the session, so a single `Bind`, `Execute` and `Sync` takes no heap buffer and no
-  charge for one, on TCP as on a Unix socket; a longer message, or a fuller burst, moves to a charged buffer.
+  which the driver keeps when it came in the last bytes' own edge. The bytes that wake it are taken in one
+  read of up to 8 KiB into a buffer the shard lends, on TCP as on a Unix socket: fewer than 128 go to a buffer
+  in the session, so a single `Bind`, `Execute` and `Sync` takes no heap buffer and no charge for one, and a
+  longer message, or a fuller burst, keeps the 8 KiB buffer, charged.
 - **How a socket waits.** A shard that has served a client and has nothing left to run looks for more before it
   sleeps: it asks its driver without blocking (`kevent64` with `KEVENT_FLAG_IMMEDIATE`, `epoll_wait` with a
   zero timeout, `GetQueuedCompletionStatusEx` with one), and asks again as long after each ask as it took. It
@@ -137,7 +139,11 @@ with the same SCRAM, `max_connections` and memory budget:
   PostgreSQL's 8 KiB sends and their headers, rounded up to the power of two a ring takes. It is charged
   to the sessions' budget with its header page and one more ring, for a frame longer than the read that
   meets it, as it is accepted, so each shard maps at most one channel not yet charged: one there is no
-  room for is closed unanswered, and one past `max_connections` is told `53300` like any other. A side makes a system call only to sleep, or to wake
+  room for is closed unanswered, and one past `max_connections` is told `53300` like any other. An accept the
+  system refuses (no descriptor, socket buffer or memory left) ends no shard's accept loop: it says so on
+  standard error and accepts again once a channel of its own closes or after the 0.1 s PostgreSQL's postmaster
+  waits then (REL_19_0 `src/backend/libpq/pqcomm.c`, `AcceptConnection`), for no event tells that whoever holds
+  the descriptors let one go (`t_pg_shm_accepts_again_once_the_process_has_descriptors`). A side makes a system call only to sleep, or to wake
   a peer that sleeps. The bytes are the v3 protocol's, so a driver needs a transport for the ring, not a
   new protocol; libpq has none, so `psql` and `pgbench` connect over TCP or the Unix socket.
 - **How a ring waits.** A side that finds its ring empty looks again for as long as sleeping would cost it,
@@ -1913,7 +1919,7 @@ Previously, `<data_dir>/postgres.db` ran node-local only, so `Daemon::start` ref
   - In `listener.rs` and `daemon.rs`, duplicate `auth_done: Option<Rc<Cell<bool>>>` state is replaced by `Session::is_ready()`.
 - **Explicit idle-migration gate (`Session::can_migrate(&self) -> bool`, `Statements::can_migrate(&self) -> bool`, `ObservedStatements::can_migrate(&self) -> bool`):**
   - Returns `true` **only** when `Phase::Ready { skip_to_sync: false, activity: Activity::Idle, .. }` (exhaustive match on `Phase` and `Activity`), `Executor::block == Block::None`, `conn.get_auto_commit()`, `portals.is_empty()`, `fused.is_none()`, `committing.is_none()`, `copying.is_none()`, `stopped.is_none()`, `wait_refused.is_none()`, no replicated speculative capture / read-point / deferred-out / lone-execute state is active, no daemon query observation is active (`started.is_none() && active_token.is_none()`), and no durable commit fence remains unsettled (`(mark.ts == 0 || mark <= durable) && fence(mark).is_none()`).
-  - Transport callers (`listener.rs`) must additionally verify empty inbox (no unread/partial frame bytes) and outbox (no unsent reply bytes or pending wire fences) before migrating a socket and `Session` to another shard.
+  - `listener.rs`'s `drive_pg_session` also sees an empty inbox (no unread or partial frame bytes) and outbox (no unsent reply bytes or pending wire fences) and a finished authentication before it moves a socket and its `Session` to another shard (docs/design/daemon.md section 1).
 
 ### Evidence
 

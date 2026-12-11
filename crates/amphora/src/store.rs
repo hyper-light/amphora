@@ -2171,7 +2171,7 @@ impl<E: Engine> WriterWake<E> {
         locked(&self.inbox).writer_thread = Some(thread_id);
     }
 
-    fn push(&self, mut msg: Msg<E>) -> Result<(), (Msg<E>, Refused)> {
+    fn push(&self, mut msg: Msg<E>) -> Result<(), (Box<Msg<E>>, Refused)> {
         let mut inbox = locked(&self.inbox);
         while inbox.state == InboxState::Stopping
             && inbox.writer_thread != Some(std::thread::current().id())
@@ -2180,7 +2180,7 @@ impl<E: Engine> WriterWake<E> {
         }
         if inbox.state != InboxState::Open {
             drop(inbox);
-            return Err((msg, Refused::Stopped));
+            return Err((Box::new(msg), Refused::Stopped));
         }
         match &mut msg {
             Msg::Rows {
@@ -2189,7 +2189,7 @@ impl<E: Engine> WriterWake<E> {
                 if let Some(charge) = queued {
                     let Some(next) = inbox.inbox_queue_bytes.checked_add(charge.bytes()) else {
                         drop(inbox);
-                        return Err((msg, Refused::Full));
+                        return Err((Box::new(msg), Refused::Full));
                     };
                     inbox.inbox_queue_bytes = next;
                 }
@@ -3106,7 +3106,7 @@ impl<E: Engine> Store<E> {
                 // Never committed: drop payload before charge, then settle keys so nothing waits.
                 if let Msg::Rows {
                     rows, keys, queued, ..
-                } = back
+                } = *back
                 {
                     drop(rows);
                     drop(queued);

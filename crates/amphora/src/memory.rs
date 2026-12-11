@@ -495,6 +495,15 @@ impl ShardSlot {
     }
 }
 
+/// What the process holds beside one use ([`Budget::others`]).
+struct Others {
+    /// The larger of the resident bytes, the use's own live charge given back, and the live charges of
+    /// every other use.
+    held: u64,
+    /// The credit the other uses' shards keep, granted and not charged: no part of the resident bytes.
+    idle: u64,
+}
+
 /// Number of per-shard credit slots, derived strictly from live host parallelism clamped to
 /// `hyper-rt`'s shard table ceiling (zero picked constants).
 fn shard_slot_count() -> usize {
@@ -508,7 +517,9 @@ fn shard_slot_count() -> usize {
 /// as that use's measured bytes. Each use charges what it holds as it takes it ([`Budget::take`])
 /// and gives it back as it lets it go; a use's room is the limit less what everything else holds,
 /// the larger of the process's resident bytes and the charges counted, its own charge given back.
-/// No share is picked: a use has what the others leave, as measured now.
+/// No share is picked: a use has what the others leave, as measured now. A grant counts the credit
+/// the shards keep beside all that, so what is granted is never past the limit once the credit is
+/// spent.
 pub struct Budget {
     readings: Box<dyn Readings>,
     /// Total bytes reserved against the OS limit per [`Use`]:
@@ -759,10 +770,12 @@ impl Lease {
     /// `bytes` of the lease's live charges ([`Lease::hold`]) given back to the lease for its next
     /// charges; at most what they hold.
     pub fn give(&self, bytes: u64) {
+        // Moves the whole balance first: lowered before it moved, `bytes` of it would stay behind.
+        let shard = self.active_shard();
         let out = self.out.get();
         let given = bytes.min(out);
         self.out.set(out.saturating_sub(given));
-        if let Some(shard) = self.active_shard() {
+        if let Some(shard) = shard {
             self.budget.shard_give(shard, self.used, given);
             return;
         }
@@ -1297,29 +1310,37 @@ impl Budget {
         self.reserved_slot(used).load(Ordering::Acquire)
     }
 
-    /// The bytes `used` may hold at most now: the limit less what the rest of the process holds
-    /// (the larger of its resident bytes and every charge counted, `used`'s own charge given back).
-    /// Refused, typed and naming the platform, when the limit can't be read.
-    pub fn room(&self, used: Use) -> Result<u64, Refusal> {
-        self.room_in(self.readings.read(), used)
-            .map(|(room, _)| room)
+    /// The bytes of `used`'s shard credit that no charge holds now, counted in its reserved bytes.
+    fn idle_credit(&self, used: Use) -> u64 {
+        self.shards.iter().fold(0u64, |sum, shard| {
+            sum.saturating_add(shard.of(used).credit.load(Ordering::Acquire))
+        })
     }
 
-    /// `used`'s room under `reading` ([`Budget::room`]), and the limit `reading` gave.
-    fn room_in(&self, reading: Reading, used: Use) -> Result<(u64, u64), Refusal> {
+    /// The bytes `used` may hold at most now: the limit less what the rest of the process holds
+    /// (the larger of its resident bytes and every live charge counted, `used`'s own given back).
+    /// Other uses' idle credit is room: a take short of it takes that credit back
+    /// ([`Budget::reclaim`]). Refused, typed and naming the platform, when the limit can't be read.
+    pub fn room(&self, used: Use) -> Result<u64, Refusal> {
+        let reading = self.readings.read();
         let limit = reading.limit.ok_or_else(|| unread("memory limit"))?;
-        let own_reserved = self.reserved_bytes(used);
-        let own_live = self.held(used).min(own_reserved);
-        let others_charged = Use::ALL
-            .iter()
-            .filter(|each| **each != used)
-            .fold(0u64, |sum, each| {
-                sum.saturating_add(self.reserved_bytes(*each))
-            });
-        let others = reading.resident.map_or(others_charged, |resident| {
-            resident.saturating_sub(own_live).max(others_charged)
+        Ok(limit.saturating_sub(self.others(reading.resident, used).held))
+    }
+
+    /// What the rest of the process holds beside `used`, where `resident` bytes were read.
+    fn others(&self, resident: Option<u64>, used: Use) -> Others {
+        let (charged, idle) = Use::ALL.iter().filter(|each| **each != used).fold(
+            (0u64, 0u64),
+            |(charged, idle), each| {
+                let credit = self.idle_credit(*each);
+                let live = self.reserved_bytes(*each).saturating_sub(credit);
+                (charged.saturating_add(live), idle.saturating_add(credit))
+            },
+        );
+        let held = resident.map_or(charged, |resident| {
+            resident.saturating_sub(self.held(used)).max(charged)
         });
-        Ok((limit.saturating_sub(others), limit))
+        Others { held, idle }
     }
 
     /// Between `least` and `most` more bytes reserved by `used`, as many as its room leaves, from
@@ -1331,10 +1352,14 @@ impl Budget {
         least: u64,
         most: u64,
     ) -> (Result<u64, Refusal>, Option<u64>) {
-        let (room, limit) = match self.room_in(self.readings.read(), used) {
-            Ok(read) => read,
-            Err(refusal) => return (Err(refusal), None),
+        let reading = self.readings.read();
+        let Some(limit) = reading.limit else {
+            return (Err(unread("memory limit")), None);
         };
+        // Idle credit is spent with no reading, so it counts beside the resident bytes, which do not
+        // hold it yet, in every grant made while it lasts.
+        let others = self.others(reading.resident, used);
+        let room = limit.saturating_sub(others.held.saturating_add(others.idle));
         let mut granted = 0;
         let held = self
             .reserved_slot(used)
@@ -1602,7 +1627,7 @@ impl Budget {
 
     /// The room for one image: [`Use::Images`]' room, in the `usize` an image's bytes are
     /// counted in (the seam owner's ruling (c): an image is bounded by the memory budget's room
-    /// for one; SB.1).
+    /// for one; SB.1). The credit idle shards keep is part of it, as of every room ([`Budget::room`]).
     pub fn image_room(&self) -> Result<usize, Refusal> {
         self.room(Use::Images)
             .map(|room| usize::try_from(room).unwrap_or(usize::MAX))
@@ -2933,6 +2958,101 @@ pub(crate) mod tests {
             ),
             (0, 0)
         );
+    }
+
+    /// PG-BIG-10 (`AC-MB.1.2`, REV-MAIN-L92-L97 B3): a shard's credit is spent with no reading, so every grant
+    /// made beside it counts it. Do: under 1,000 B with 300 B resident outside the budget, leave 400 B of
+    /// session credit on a shard; hold queue bytes 50 at a time, resident once held, until one is refused; then
+    /// take 400 B for a session there. Expect: the resident bytes and the credit within the limit at every step,
+    /// the queues granted all 700 B that nothing holds, and the session refused the credit that went to them.
+    #[test]
+    fn mb1_a_grant_counts_the_credit_idle_shards_keep_beside_the_resident_bytes() {
+        let fed = Fed::new(Some(1_000), Some(300));
+        let budget = Budget::new(Box::new(fed.clone()));
+        budget.shard_take(0, Use::Sessions, 400).unwrap();
+        budget.shard_give(0, Use::Sessions, 400);
+        let mut queues = Vec::new();
+        let mut resident = 300;
+        while let Ok(charge) = budget.try_take(Use::Queues, 50) {
+            queues.push(charge);
+            resident += 50;
+            fed.set(Some(1_000), Some(resident));
+            let once_spent = resident + budget.idle_credit(Use::Sessions);
+            assert!(once_spent <= 1_000, "{once_spent} B of 1,000");
+        }
+        assert_eq!(resident, 1_000);
+        assert!(matches!(
+            budget.shard_take(0, Use::Sessions, 400),
+            Err(Refusal::TooLarge { limit: 0, .. })
+        ));
+        drop(queues);
+        assert_eq!(budget.held(Use::Queues), 0);
+    }
+
+    /// PG-BIG-10 (SB.1, REV-MAIN-L92-L97 S1): credit nothing holds is room. Do: leave 400 B of session credit on a
+    /// shard under 1,000 B with nothing held; ask an image's room and take an image that long. Expect: the room
+    /// is the whole limit, and the image is held.
+    #[test]
+    fn mb1_credit_that_nothing_holds_is_an_images_room() {
+        let budget = Budget::new(Box::new(Fed::new(Some(1_000), Some(0))));
+        budget.shard_take(0, Use::Sessions, 400).unwrap();
+        budget.shard_give(0, Use::Sessions, 400);
+        assert_eq!(budget.image_room().unwrap(), 1_000);
+        let image = budget.take(Use::Images, 1_000).unwrap();
+        assert_eq!(budget.held(Use::Images), 1_000);
+        drop(image);
+        assert_eq!(budget.reserved_bytes(Use::Images), 0);
+    }
+
+    /// PG-BIG-10 (`AC-MB.1.2`, REV-MAIN-L92-L97 S2): a session's lease moves with it. Do: hold 100 B from a lease
+    /// on one shard; on another, give 30 B back first of all, hold 10 B, and drop the lease. Expect: 70 B, then
+    /// 80 B, then nothing held, whichever shards the bytes were counted on.
+    #[test]
+    fn mb1_a_lease_moved_to_another_shard_leaves_nothing_behind() {
+        let budget = Budget::new(Box::new(Fed::new(Some(1_000), Some(0))));
+        let config = hyper_rt::runtime::RuntimeConfig {
+            shards: 2,
+            tasks_per_shard: 16,
+            timers_per_shard: 16,
+            interests_per_shard: 16,
+            ring_entries: 64,
+            step_budget_ns: 1_000_000,
+            timer_tick_ns: 100_000,
+            batch: 16,
+            pin: false,
+            cores: Vec::new(),
+            page_bytes: 4096,
+            spin_ns: 0,
+            wake_tracking: None,
+            latency_objective_ns: None,
+        };
+        let rt = hyper_rt::runtime::Runtime::start(&config).unwrap();
+        let [first, second] = rt.shard_ids() else {
+            panic!("two shards");
+        };
+        let (moves, moved) = std::sync::mpsc::channel();
+        let (told, held) = std::sync::mpsc::channel();
+        let charged = Arc::clone(&budget);
+        rt.spawn_on(*first, async move {
+            let lease = charged.lease(Use::Sessions);
+            lease.hold(100).unwrap();
+            moves.send(lease).unwrap();
+        })
+        .unwrap();
+        let lease = moved.recv().unwrap();
+        let charged = Arc::clone(&budget);
+        rt.spawn_on(*second, async move {
+            lease.give(30);
+            let given = charged.held(Use::Sessions);
+            lease.hold(10).unwrap();
+            let again = charged.held(Use::Sessions);
+            drop(lease);
+            told.send([given, again, charged.held(Use::Sessions)])
+                .unwrap();
+        })
+        .unwrap();
+        assert_eq!(held.recv().unwrap(), [70, 80, 0]);
+        rt.shutdown().unwrap();
     }
 
     /// PG-BIG-10C (`AC-MB.1.2`): concurrent shard credit takes/gives/reclaims across threads never

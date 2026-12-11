@@ -79,8 +79,8 @@ use crate::postgres::execute::Executor;
 use crate::postgres::execute::SessionRole;
 use crate::postgres::extended::{Message as ExtMessage, Paired as PgPaired};
 use crate::postgres::listener::{
-    PgExecutorContext, PgSessionPolicy, PgTls, PgTlsMaterial, PgTransport, StoredRoles,
-    drive_pg_session, log_ended, open_pg_executor, pg_seed, session_bytes,
+    PgConnection, PgExecutorContext, PgSessionPolicy, PgTls, PgTlsMaterial, PgTransport,
+    StoredRoles, log_ended, open_pg_executor, pg_seed, serve_pg_session, session_bytes,
 };
 use crate::postgres::runtime::{PgRuntime, ReplicatedPgOpen};
 use crate::postgres::session::{
@@ -487,6 +487,29 @@ impl SessionGate {
         self.cores.first().map_or(1, |c| c.max_sessions())
     }
 
+    /// A session's place on a core: on the one it came to or, where that is full, on the next that is not.
+    /// How many shards serve sockets is measured (`hyper_rt::tcp::SocketPlacement`), so some are handed more
+    /// than an even share of them while others are handed none. Refused with a core's bound once all are full.
+    fn claim_core(&self, core_idx: usize) -> Result<usize, u32> {
+        let cores = self.cores.len();
+        let came_to = core_idx.checked_rem(cores).unwrap_or(0);
+        let mut bound = 0;
+        for (idx, core) in self
+            .cores
+            .iter()
+            .enumerate()
+            .cycle()
+            .skip(came_to)
+            .take(cores)
+        {
+            match core.try_claim() {
+                Ok(()) => return Ok(idx),
+                Err(full) => bound = full,
+            }
+        }
+        Err(bound)
+    }
+
     fn try_admit(
         self: &Arc<Self>,
         core_idx: usize,
@@ -513,19 +536,19 @@ impl SessionGate {
             self.metrics.connection_refused(RefusalReason::Full);
             return Err(refused);
         }
-        let idx = core_idx.checked_rem(self.cores.len().max(1)).unwrap_or(0);
-        if let Some(core) = self.cores.get(idx)
-            && let Err(core_limit) = core.try_claim()
-        {
-            let _ = self
-                .total_active
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(1))
-                });
-            let refused = Refused::Full { limit: core_limit };
-            self.metrics.connection_refused(RefusalReason::Full);
-            return Err(refused);
-        }
+        let idx = match self.claim_core(core_idx) {
+            Ok(idx) => idx,
+            Err(core_limit) => {
+                let _ = self
+                    .total_active
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        Some(cur.saturating_sub(1))
+                    });
+                let refused = Refused::Full { limit: core_limit };
+                self.metrics.connection_refused(RefusalReason::Full);
+                return Err(refused);
+            }
+        };
         let mem_charge = match self.budget.try_take(Use::Sessions, session_bytes()) {
             Ok(charge) => charge,
             Err(_) => {
@@ -1543,20 +1566,20 @@ async fn handle_pg_transport(
             .connection_refused(RefusalReason::from_refused(&refused));
         session.refuse(refused.to_pg_error());
     }
-    let ended = drive_pg_session(
-        transport,
+    let connection = PgConnection {
         session,
-        &*ctx.pg_roles,
-        &ctx.budget,
-        PgSessionPolicy {
+        roles: Arc::clone(&ctx.pg_roles),
+        budget: Arc::clone(&ctx.budget),
+        policy: PgSessionPolicy {
             charge_frames: !pre_refused,
             require_tls: allow_tls && pg_rt.require_tls,
             auth_deadline: Some(ctx.deadline),
         },
         tls_material,
-    )
-    .await;
-    log_ended(peer, ended);
+        peer,
+        _admitted: None,
+    };
+    serve_pg_session(transport, connection).await;
 }
 
 fn keyed_hmac(secret: &[u8]) -> anyhow::Result<Hmac<Sha256>> {
@@ -6056,6 +6079,35 @@ mod control_tests {
             SqliteEngine::Store
         );
         assert!(SqliteEngine::for_folder(Some("versioned"), &legacy_raft, false).is_err());
+    }
+
+    /// PG-BIG-10 (T-PG.2.2; docs/design/daemon.md section 1): how many shards serve sockets is measured, so one
+    /// core may be handed every session there is room for. Do: admit the sessions a budget for four holds on two
+    /// cores, all come to the first, then a fifth; end one and admit another. Expect: four admitted, two a core;
+    /// the fifth refused; the last admitted; and nothing counted once all ended.
+    #[test]
+    fn sessions_that_all_come_to_one_core_take_the_places_of_the_others() {
+        let room = session_bytes().saturating_mul(4);
+        let fed = crate::memory::tests::Fed::new(Some(room), Some(0));
+        let budget = Budget::new(Box::new(fed));
+        let lifecycle = Arc::new(Lifecycle::new());
+        lifecycle.mark_ready();
+        let metrics = Arc::new(DaemonMetrics::new());
+        let gate = SessionGate::new(2, None, budget, lifecycle, metrics).unwrap();
+        let mut admitted: Vec<SessionPermit> = (0..4)
+            .map(|_| gate.try_admit(0, Protocol::Pg).unwrap())
+            .collect();
+        let by_core = || gate.cores.iter().map(|core| core.active_sessions());
+        assert!(by_core().eq([2, 2]), "{:?}", by_core().collect::<Vec<_>>());
+        assert!(matches!(
+            gate.try_admit(0, Protocol::Pg),
+            Err(Refused::Full { .. })
+        ));
+        drop(admitted.pop());
+        admitted.push(gate.try_admit(0, Protocol::Pg).unwrap());
+        drop(admitted);
+        assert!(by_core().eq([0, 0]));
+        assert_eq!(gate.total_active.load(Ordering::Acquire), 0);
     }
 
     /// BUG-CP25-3a: `DbExecutorPool::new` spawns zero OS worker threads at startup, grows lazily

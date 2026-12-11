@@ -47,7 +47,7 @@ mod unix_pg_tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     use amphora::daemon::{Daemon, PgLocal, ServerSpec};
@@ -796,6 +796,288 @@ mod unix_pg_tests {
             c.send(&frontend(b'X', &[]));
         }
         until_held(&budget, |held| held == 0);
+        drop(serving);
+        runtime.shutdown().unwrap();
+    }
+
+    /// Shape: the shards a listener is served on here, each with tasks for every client of a test.
+    fn served_on(shards: u16) -> Runtime {
+        Runtime::start(&RuntimeConfig {
+            shards,
+            tasks_per_shard: 64,
+            timers_per_shard: 64,
+            interests_per_shard: 64,
+            ring_entries: 64,
+            step_budget_ns: 1_000_000,
+            timer_tick_ns: 100_000,
+            batch: 64,
+            pin: false,
+            cores: Vec::new(),
+            page_bytes: 4096,
+            spin_ns: 0,
+            wake_tracking: None,
+            latency_objective_ns: None,
+        })
+        .unwrap()
+    }
+
+    fn listener_in(dir: &Path, budget: &Arc<Budget>) -> Arc<Listener> {
+        let database = amphora::postgres::execute::Database::open(
+            dir.join("postgres.db").to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let roles = StoredRoles::single_user(PG_USER, PG_PASS, true).unwrap();
+        Arc::new(Listener::new(roles, database, Arc::clone(budget), 16).unwrap())
+    }
+
+    /// What one client asks a round, and what it must hear: a point SELECT of its own row's number and, where the
+    /// round `counts`, an UPDATE that raises the row's count, each its own Bind, Execute and Sync of a statement
+    /// prepared once, all sent at once.
+    fn round_of(client: &mut UnixPgClient, id: usize, counts: bool) {
+        let id = id.to_string();
+        let mut burst = Vec::new();
+        for statement in ["read", "read", "count"] {
+            if statement == "count" && !counts {
+                continue;
+            }
+            burst.extend(bind_text_frame("", statement, &[Some(&id)]));
+            burst.extend(execute_frame("", 0));
+            burst.extend(sync_frame());
+        }
+        client.send(&burst);
+        let mut heard = Vec::new();
+        for _ in 0..2 + usize::from(counts) {
+            loop {
+                match client.recv() {
+                    (b'D', body) => heard.push(decode_data_row(&body)[0].clone().unwrap()),
+                    (b'C', body) if body.starts_with(b"UPDATE") => {
+                        heard.push(String::from_utf8(body[..body.len() - 1].to_vec()).unwrap());
+                    }
+                    (b'E', body) => panic!("client {id} was refused {}", sqlstate(&body)),
+                    (b'Z', _) => break,
+                    _ => {}
+                }
+            }
+        }
+        let mut expected = vec![format!("{id}0"), format!("{id}0")];
+        if counts {
+            expected.push("UPDATE 1".to_owned());
+        }
+        assert_eq!(heard, expected, "client {id}");
+    }
+
+    /// PG-BIG-10 (docs/design/daemon.md section 1; `AC-MB.1.2`, `AC-T1.1.1`): a session that waits for its client
+    /// goes where sockets are served, whole. Do: serve a Unix domain socket on four shards and log eight clients
+    /// in, each with two prepared statements and the first in an open transaction. From one shard tell the
+    /// placement of requests that fewer shards answer sooner, while every client goes on asking; commit the first
+    /// client's transaction; then tell it of requests more shards answer sooner. Expect: the sessions come
+    /// together on one shard, all but the one in its transaction before it ends and it too after, and spread over
+    /// all four again; every answer right and in order throughout, from the statements prepared at the start;
+    /// every UPDATE counted once; and nothing held or open once the clients left.
+    #[test]
+    fn t_pg_10_live_unix_sessions_follow_the_shards_that_serve_and_lose_nothing() {
+        const CLIENTS: usize = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let limit = Arc::new(AtomicU64::new(256 << 20));
+        let budget = Budget::new(Box::new(Movable(limit)));
+        let runtime = served_on(4);
+        let serving = listener_in(dir.path(), &budget)
+            .serve_unix(&runtime, &dir.path().join("run"), 15433, 64)
+            .unwrap();
+        let sock = serving.socket_path().to_path_buf();
+        let login = || {
+            let mut client = UnixPgClient::connect(&sock);
+            client.login(PG_USER, PG_PASS);
+            client
+        };
+
+        let mut setup = login();
+        for table in [
+            "CREATE TABLE moved (id INT NOT NULL, v INT NOT NULL, counted INT NOT NULL)",
+            "ALTER TABLE moved ADD PRIMARY KEY (id)",
+        ] {
+            assert_eq!(setup.ask(&query(table)), Ok(vec![]));
+        }
+        for id in 1..=CLIENTS {
+            let row = format!("INSERT INTO moved VALUES ({id}, {id}0, 0)");
+            assert_eq!(setup.ask(&query(&row)), Ok(vec![]));
+        }
+        let mut clients: Vec<UnixPgClient> = (0..CLIENTS).map(|_| login()).collect();
+        for client in &mut clients {
+            let read = "SELECT v FROM moved WHERE id = $1";
+            let count = "UPDATE moved SET counted = counted + 1 WHERE id = $1";
+            let mut prepare = parse_frame("read", read, &[23]);
+            prepare.extend(parse_frame("count", count, &[23]));
+            prepare.extend(sync_frame());
+            assert_eq!(client.ask(&prepare), Ok(vec![]));
+        }
+        assert_eq!(clients[0].ask(&query("BEGIN")), Ok(vec![]));
+
+        let placement = serving.serving().placement();
+        let (fewer, telling) = (
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let (fewer_answer, goes_on) = (Arc::clone(&fewer), Arc::clone(&telling));
+        let (done, told) = std::sync::mpsc::channel();
+        // Far longer than any request the clients make, so theirs weigh next to nothing beside these.
+        runtime
+            .spawn_on(runtime.shard_ids()[0], async move {
+                while goes_on.load(Ordering::Acquire) {
+                    for _ in 0..64 {
+                        let count = u64::try_from(placement.active_shards()).unwrap();
+                        let took = if fewer_answer.load(Ordering::Acquire) {
+                            1_000 + 1_000 * count
+                        } else {
+                            20_000 / count
+                        };
+                        placement.record_request(Duration::from_millis(took));
+                    }
+                    hyper_rt::futures::yield_now().await;
+                }
+                done.send(()).unwrap();
+            })
+            .unwrap();
+
+        let open = || -> Vec<u64> {
+            let open = serving.serving().open();
+            open.into_iter().map(|(_, count)| count).collect()
+        };
+        let mut counted = 0usize;
+        let mut asked_until = |clients: &mut Vec<UnixPgClient>,
+                               settled: &dyn Fn(&[u64]) -> bool| {
+            let guard = Instant::now() + HANG;
+            let mut round = 0usize;
+            while !settled(&open()) {
+                assert!(Instant::now() < guard, "open by shard: {:?}", open());
+                let counts = round.is_multiple_of(16);
+                for (at, client) in clients.iter_mut().enumerate() {
+                    round_of(client, at + 1, counts);
+                }
+                counted += usize::from(counts);
+                round += 1;
+            }
+        };
+        drop(setup);
+        let most = |open: &[u64]| open.iter().copied().max().unwrap();
+        asked_until(&mut clients, &|open| most(open) >= 7);
+        assert_eq!(clients[0].ask(&query("COMMIT")), Ok(vec![]));
+        asked_until(&mut clients, &|open| most(open) == 8);
+        fewer.store(false, Ordering::Release);
+        asked_until(&mut clients, &|open| open.iter().all(|count| *count > 0));
+        telling.store(false, Ordering::Release);
+        told.recv_timeout(HANG).unwrap();
+
+        let counts = clients[0]
+            .ask(&query("SELECT counted FROM moved ORDER BY id"))
+            .unwrap();
+        assert_eq!(counts, vec![vec![Some(counted.to_string())]; CLIENTS]);
+        assert!(counted > 0);
+        for mut client in clients {
+            client.send(&frontend(b'X', &[]));
+        }
+        until_held(&budget, |held| held == 0);
+        let guard = Instant::now() + HANG;
+        while open() != [0; 4] {
+            assert!(Instant::now() < guard, "open by shard: {:?}", open());
+            std::thread::yield_now();
+        }
+        drop(serving);
+        runtime.shutdown().unwrap();
+    }
+
+    /// The environment variable naming the directory a child of this binary runs a test of few descriptors in: the
+    /// limit is the process's, and so would hold for every test beside it.
+    const FEW_DESCRIPTORS: &str = "AMPHORA_TEST_FEW_DESCRIPTORS";
+
+    /// Sends a word for every event that says an accept failed.
+    #[derive(Clone)]
+    struct Accepts(std::sync::mpsc::Sender<()>);
+
+    impl Write for Accepts {
+        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+            if line.windows(13).any(|word| word == b"accept_failed") {
+                let _ = self.0.send(());
+            }
+            Ok(line.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// PG-BIG-10 (CLAUDE.md section 2; REV-MAIN-L92-L97 B2): running out of descriptors does not end a
+    /// shared-memory listener. Do: in a process of its own, serve one on two shards with no client; use every
+    /// descriptor the process may have but the one a client connects with, twice over; then let them all go and
+    /// connect once more. Expect: each failed accept told, and the last client logged in and answered.
+    #[test]
+    fn t_pg_shm_accepts_again_once_the_process_has_descriptors() {
+        let name = "unix_pg_tests::t_pg_shm_accepts_again_once_the_process_has_descriptors";
+        let Some(dir) = std::env::var_os(FEW_DESCRIPTORS).map(PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            let ran = Command::new(std::env::current_exe().unwrap())
+                .args([name, "--exact", "--nocapture", "--test-threads=1"])
+                .env(FEW_DESCRIPTORS, dir.path())
+                .output()
+                .unwrap();
+            let (said, told) = (
+                String::from_utf8_lossy(&ran.stdout),
+                String::from_utf8_lossy(&ran.stderr),
+            );
+            assert!(
+                ran.status.success() && said.contains("1 passed"),
+                "{said}\n{told}"
+            );
+            assert!(
+                told.contains("could not accept a PostgreSQL shared-memory client"),
+                "{told}"
+            );
+            return;
+        };
+        let (tell, failed) = std::sync::mpsc::channel();
+        let events = tracing_subscriber::fmt().with_writer(std::sync::Mutex::new(Accepts(tell)));
+        tracing::subscriber::set_global_default(events.finish()).unwrap();
+
+        let path = dir.join("pg.ring");
+        let budget = Budget::new(Box::new(Movable(Arc::new(AtomicU64::new(u64::MAX)))));
+        let runtime = served_on(2);
+        let serving = listener_in(&dir, &budget)
+            .serve_shm(&runtime, &path)
+            .unwrap();
+
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        let most = getrlimit(Resource::Nofile).maximum;
+        let few = Rlimit {
+            current: Some(256),
+            maximum: most,
+        };
+        setrlimit(Resource::Nofile, few).unwrap();
+        let null = || std::fs::File::open("/dev/null");
+        let mut held: Vec<std::fs::File> = std::iter::from_fn(|| null().ok()).collect();
+        let mut waiting = Vec::new();
+        for _ in 0..2 {
+            held.pop().unwrap();
+            let path = path.clone();
+            // Told that it was let go, or served once there is room: which, is the system's to choose.
+            waiting.push(std::thread::spawn(move || {
+                drop(ShmChannel::connect_blocking(&path));
+            }));
+            failed.recv_timeout(HANG).unwrap();
+            held.extend(std::iter::from_fn(|| null().ok()));
+        }
+        drop(held);
+        for client in waiting {
+            client.join().unwrap();
+        }
+        let mut client = ShmPgClient::attach(&path);
+        client.login(PG_USER, PG_PASS);
+        assert_eq!(
+            client.ask(&query("SELECT 7")),
+            Ok(vec![vec![Some("7".to_owned())]])
+        );
+        drop(client);
         drop(serving);
         runtime.shutdown().unwrap();
     }

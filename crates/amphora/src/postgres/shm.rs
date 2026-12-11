@@ -4,7 +4,7 @@
 //! A client connects to a local socket at the listener's path and is handed a sealed mapping of two
 //! rings, one a direction (`hyper_rt::shm`, which holds every `unsafe` the mapping needs). The
 //! protocol's bytes go through the rings as PostgreSQL's go through a socket, cut into frames that
-//! carry no meaning of their own, and the session runs on [`super::listener::drive_pg_session`] as any
+//! carry no meaning of their own, and the session runs on [`super::listener::serve_pg_session`] as any
 //! other does: SCRAM, `max_connections` and the memory budget hold alike. A side makes a system call
 //! only to wake a peer that sleeps, or to sleep.
 //!
@@ -14,13 +14,18 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::{Future, poll_fn};
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Poll, Waker};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use hyper_rt::combine::race2;
+use hyper_rt::RtError;
+use hyper_rt::combine::{Either, race2};
+use hyper_rt::futures::{sleep, yield_now};
 use hyper_rt::local::{UserId, current_user};
 use hyper_rt::runtime::Runtime;
 use hyper_rt::shm::{MIN_RING_BYTES, ShmChannel, ShmError, ShmListener};
@@ -72,12 +77,9 @@ impl Drop for Place {
 }
 
 impl Serving {
-    /// Waits until a channel of this shard's closes; `false` at once when none is open.
-    async fn one_closed(&self) -> bool {
+    /// Waits until a channel of this shard's closes; with none open, for as long as it is asked.
+    async fn one_closed(&self) {
         let open = self.open.get();
-        if open == 0 {
-            return false;
-        }
         poll_fn(|cx| {
             if self.open.get() < open {
                 return Poll::Ready(());
@@ -86,8 +88,58 @@ impl Serving {
             Poll::Pending
         })
         .await;
-        true
     }
+}
+
+/// How long an accept loop waits after an accept that failed before it accepts again, where no channel of its
+/// own closes sooner: what PostgreSQL's postmaster waits then (`pg_usleep(100000L)` in `AcceptConnection`,
+/// REL_19_0 src/backend/libpq/pqcomm.c). Whoever holds the descriptors, a TCP client, a file, another process
+/// of the machine, no event tells of the one it lets go.
+const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
+
+/// The accepts of one listener that the system refused, on every shard together.
+#[derive(Default)]
+struct Shortages(AtomicU64);
+
+impl Shortages {
+    /// Tells of `error` on standard error too, for the shipped binary subscribes to no events: at the first and
+    /// then whenever the count has doubled, for every shard asks again as long as the shortage lasts.
+    fn met(&self, path: &Path, error: &ShmError) {
+        let count = self.0.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        if !count.is_power_of_two() {
+            return;
+        }
+        let path = path.display();
+        tracing::warn!(target: TARGET, event = "accept_failed", %path, %error, count, "shared-memory clients wait until the system has a descriptor for them");
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "amphora: could not accept a PostgreSQL shared-memory client at {path}: {error}. Accepting goes on once the process has descriptors to spare; raise its open-file limit if this recurs ({count} so far)"
+        );
+    }
+}
+
+/// Whether the system had no descriptor, socket buffer or memory for a client, or failed its accept in any other
+/// way: the listener is whole, and the next client may fare better.
+fn unaccepted(error: &ShmError) -> bool {
+    let code = match error {
+        ShmError::Os { call, .. } if call.starts_with("accept") => return true,
+        ShmError::Os {
+            code: Some(code), ..
+        }
+        | ShmError::Rt(RtError::DriverRefused {
+            code: Some(code), ..
+        }) => *code,
+        _ => return false,
+    };
+    #[cfg(unix)]
+    let short = {
+        use rustix::io::Errno;
+        [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM].map(Errno::raw_os_error)
+    };
+    // WSAEMFILE and WSAENOBUFS (Microsoft, Windows Sockets Error Codes).
+    #[cfg(not(unix))]
+    let short = [10_024, 10_055];
+    short.contains(&code)
 }
 
 /// One client's rings, read and written as a stream of bytes.
@@ -190,6 +242,8 @@ impl Drop for PgShmServing {
 /// What every shard's accept loop shares.
 struct Accepting {
     listener: ShmListener,
+    path: PathBuf,
+    shortages: Shortages,
     budget: Arc<Budget>,
     connections: ConnectionBudget,
     user: UserId,
@@ -218,6 +272,8 @@ where
     })?;
     let accepting = Arc::new(Accepting {
         listener,
+        path: path.to_path_buf(),
+        shortages: Shortages::default(),
         budget,
         connections,
         user: current_user().map_err(|e| anyhow!("asking this process's user: {e}"))?,
@@ -253,25 +309,25 @@ where
     let _ = race2(&mut stopped, accept(&accepting, &handler)).await;
 }
 
-/// Accepts this shard's clients and serves each as a task of its own here.
+/// Accepts this shard's clients and serves each as a task of its own here. Nothing the system refuses a client
+/// ends it: it waits a moment and accepts again ([`ACCEPT_AGAIN`]).
 async fn accept<H, F>(accepting: &Accepting, handler: &H)
 where
     H: Fn(ShmStream) -> F,
     F: Future<Output = ()> + 'static,
 {
     let serving = Rc::new(Serving::default());
+    let again = u64::try_from(ACCEPT_AGAIN.as_nanos()).unwrap_or(u64::MAX);
     loop {
         let channel = match accepting.listener.accept().await {
             Ok(channel) => channel,
-            // The accept itself failed, and would again: the process is out of descriptors or memory. A
-            // channel of this shard's frees some as it closes; with none open this loop cannot be the
-            // cause, and stops, as `hyper_rt::tcp::serve` does.
-            Err(error @ ShmError::Os { call, .. }) if call.starts_with("accept") => {
-                tracing::warn!(target: TARGET, event = "accept_failed", %error, open = serving.open.get());
-                if serving.one_closed().await {
-                    continue;
+            Err(error) if unaccepted(&error) => {
+                accepting.shortages.met(&accepting.path, &error);
+                // No timer to wait on either: whatever else the shard runs goes first.
+                if let Either::Second(Err(_)) = race2(serving.one_closed(), sleep(again)).await {
+                    yield_now().await;
                 }
-                return;
+                continue;
             }
             // The client went, or its handshake failed: its channel is gone and the next is awaited.
             Err(error) => {
