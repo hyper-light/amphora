@@ -20,13 +20,15 @@ use std::sync::{Arc, mpsc};
 
 use amphora_api::{self as api, Refusal};
 use amphora_engine::Value;
+use amphora_engine::storage::versioned::cursor::rowid_key;
 #[cfg(test)]
 use amphora_engine::storage::versioned::disk::Disk as VersionedDisk;
 use amphora_engine::storage::versioned::durable::{
     CommitDurability, DurableAdvanceSubscription, RestoredSnapshotMeta, SNAPSHOT_V2_MAGIC,
     SnapshotWriter,
 };
-use amphora_engine::storage::versioned::escrow_bamboo::EscrowSpec;
+use amphora_engine::storage::versioned::escrow_bamboo::{EscrowSpec, patch_record_int_column};
+use amphora_engine::storage::versioned::overflow;
 use amphora_engine::storage::versioned::redo::Op;
 pub(crate) use amphora_engine::storage::versioned::switch::AppliedReadPoint;
 use amphora_engine::storage::versioned::switch::{
@@ -36,6 +38,7 @@ use amphora_engine::storage::versioned::txn_arena::HeaderDelta;
 use amphora_engine::storage::versioned::version::{
     ResolvedCommit, Snapshot as VersionedSnapshot, VersionedOverlay,
 };
+use amphora_engine::types::ImmutableRecord;
 use hyper_durable::{EntryRef, Fatal, Point, StateMachine};
 use hyper_raft::proto::{ConfChangeV2, ConfState};
 use hyper_raft::wire::Record;
@@ -940,6 +943,7 @@ pub(crate) struct Written {
     pub(crate) base_index: u64,
     pub(crate) ops: Vec<Op>,
     pub(crate) read_set: readsets::LogicalReadSet,
+    pub(crate) escrow_specs: Vec<EscrowSpec>,
 }
 
 /// The state a session is prepared at (`Machine::session_base`).
@@ -1005,12 +1009,139 @@ pub(crate) fn prepare_at<R>(
     Ok((prepared, answer))
 }
 
+/// What the steps of a transaction of several snapshots wrote, folded into one delta that applies as
+/// the steps one after another do ([`Prepared::from_resolved_pg`]). A row has one whole write at most,
+/// or an add to each of some columns.
+#[derive(Default)]
+struct Folded {
+    /// The first step's operations, then every later step's adds to rows the transaction wrote no
+    /// other way: an add reads no snapshot, so it is checked as the first step's. None where a later
+    /// write of the whole row took an add's place.
+    first: Vec<Option<Op>>,
+    /// The later steps' other operations, one step after another.
+    later: Vec<Option<Op>>,
+    /// Where each row is written.
+    written: std::collections::HashMap<(u64, Vec<u8>), Vec<Place>>,
+    /// `(tree, key, col_idx)` targets where a second add folded into an earlier write/add, so
+    /// neither step's individual bounds describe the combined delta.
+    folded_cols: std::collections::HashSet<(u64, Vec<u8>, u16)>,
+}
+
+#[derive(Clone, Copy)]
+enum Place {
+    First(usize),
+    Later(usize),
+}
+
+impl Folded {
+    /// Folds in one operation of the `first` step or of a later one. A row written again keeps its
+    /// first writer's place, so no commit since that writer's snapshot may have changed it, and
+    /// takes its last value.
+    fn push(&mut self, op: Op, first: bool) -> Result<(), Refusal> {
+        let row = match &op {
+            Op::Put { tree, key, .. }
+            | Op::Remove { tree, key }
+            | Op::EscrowAdd { tree, key, .. } => (*tree, key.clone()),
+            _ => {
+                let place = self.room(first);
+                self.set(place, Some(op));
+                return Ok(());
+            }
+        };
+        let mut places = self.written.remove(&row).unwrap_or_default();
+        if let Op::EscrowAdd { col_idx, delta, .. } = op {
+            for place in &places {
+                let held = match place {
+                    Place::First(i) => self.first.get_mut(*i),
+                    Place::Later(i) => self.later.get_mut(*i),
+                };
+                if let Some(held) = held.and_then(Option::as_mut)
+                    && add(held, col_idx, delta)?
+                {
+                    self.folded_cols.insert((row.0, row.1.clone(), col_idx));
+                    self.written.insert(row, places);
+                    return Ok(());
+                }
+            }
+            let place = self.room(true);
+            self.set(place, Some(op));
+            places.push(place);
+        } else {
+            for spent in places.drain(1.min(places.len())..) {
+                self.set(spent, None);
+            }
+            if places.is_empty() {
+                places.push(self.room(first));
+            }
+            for place in &places {
+                self.set(*place, Some(op.clone()));
+            }
+        }
+        self.written.insert(row, places);
+        Ok(())
+    }
+
+    fn room(&mut self, first: bool) -> Place {
+        let (ops, place): (_, fn(usize) -> Place) = if first {
+            (&mut self.first, Place::First)
+        } else {
+            (&mut self.later, Place::Later)
+        };
+        ops.push(None);
+        place(ops.len().saturating_sub(1))
+    }
+
+    fn set(&mut self, place: Place, op: Option<Op>) {
+        let held = match place {
+            Place::First(i) => self.first.get_mut(i),
+            Place::Later(i) => self.later.get_mut(i),
+        };
+        if let Some(held) = held {
+            *held = op;
+        }
+    }
+}
+
+/// Adds `delta` to column `col_idx` in what the transaction already wrote of the row: its record, or
+/// its add to the same column. False where that is an add to another column, which stands beside it.
+fn add(held: &mut Op, col_idx: u16, delta: i64) -> Result<bool, Refusal> {
+    let past = || {
+        api::invalid(
+            "replicated transaction",
+            "a commutative update the row the transaction wrote has no room for",
+        )
+    };
+    match held {
+        Op::Put { key, value, .. } if !overflow::continues(key, value) => {
+            *value = patch_record_int_column(value, col_idx, |v| {
+                v.checked_add(delta)
+                    .ok_or(amphora_engine::LimboError::IntegerOverflow)
+            })
+            .map_err(|_| past())?;
+            Ok(true)
+        }
+        Op::EscrowAdd {
+            col_idx: col,
+            delta: sum,
+            ..
+        } => {
+            if *col != col_idx {
+                return Ok(false);
+            }
+            *sum = sum.checked_add(delta).ok_or_else(past)?;
+            Ok(true)
+        }
+        _ => Err(past()),
+    }
+}
+
 impl Prepared {
     /// Constructs a proposable [`Prepared`] delta from the last speculative capture of a PostgreSQL
     /// 19 transaction (`Connection::finish_speculative`), its commit checked for `read_set`, and
     /// what its statements wrote under the snapshots before that one, `earlier`, the first of them
-    /// taken at committed Raft `base`. A key written again keeps its first writer's snapshot, since
-    /// which no other commit may have changed it, and its last value.
+    /// taken at committed Raft `base` ([`Folded`]). An add keeps its bounds to be checked past
+    /// another's add only where it is its row's one write: one folded into another or into a record
+    /// is refused past any write of the row, as a plain write is.
     pub(crate) fn from_resolved_pg(
         base: Point,
         orig_schema_cookie: u32,
@@ -1023,53 +1154,50 @@ impl Prepared {
             base_index: last_index,
             ops: resolved.ops,
             read_set: last_reads,
+            escrow_specs: resolved.escrow_specs,
         });
-        let mut ops: Vec<Op> = Vec::new();
-        let mut written: std::collections::HashMap<(u64, Vec<u8>), usize> =
-            std::collections::HashMap::new();
-        let mut read_set = None;
         let mut later = Vec::new();
-        let alone = steps.len() == 1;
-        for step in steps {
-            let before = ops.len();
-            if alone {
-                ops = step.ops;
-            } else {
-                for op in step.ops {
-                    let key = match &op {
-                        Op::Put { tree, key, .. } | Op::Remove { tree, key } => {
-                            Some((*tree, key.clone()))
-                        }
-                        Op::EscrowAdd { .. } => {
-                            return Err(api::invalid(
-                                "replicated transaction",
-                                "a commutative update in a transaction of several snapshots",
-                            ));
-                        }
-                        _ => None,
-                    };
-                    let first = key.as_ref().and_then(|key| written.get(key)).copied();
-                    if let Some(slot) = first.and_then(|at| ops.get_mut(at)) {
-                        *slot = op;
-                        continue;
-                    }
-                    if let Some(key) = key {
-                        written.insert(key, ops.len());
-                    }
-                    ops.push(op);
-                }
+        let mut steps = steps.into_iter();
+        let first = steps.next().ok_or_else(|| {
+            api::invalid("replicated transaction", "a transaction with no snapshot")
+        })?;
+        let read_set = Some(first.read_set);
+        let (ops, escrow_specs) = if steps.len() == 0 {
+            (first.ops, first.escrow_specs)
+        } else {
+            let mut folded = Folded::default();
+            let mut all_specs = first.escrow_specs;
+            for op in first.ops {
+                folded.push(op, true)?;
             }
-            if read_set.is_none() {
-                read_set = Some(step.read_set);
-            } else {
-                let added = ops.len().saturating_sub(before);
+            for step in steps {
+                let before = folded.later.len();
+                all_specs.extend(step.escrow_specs);
+                for op in step.ops {
+                    folded.push(op, false)?;
+                }
                 later.push(readsets::Step {
                     base_index: step.base_index,
-                    ops: u64::try_from(added).map_err(unavailable)?,
+                    ops: u64::try_from(folded.later.len().saturating_sub(before))
+                        .map_err(unavailable)?,
                     read_set: step.read_set,
                 });
             }
-        }
+            let first_ops: Vec<Op> = folded.first.into_iter().flatten().collect();
+            let mut kept_specs = Vec::with_capacity(all_specs.len());
+            for spec in all_specs {
+                if !folded
+                    .folded_cols
+                    .contains(&(spec.tree, spec.key.clone(), spec.col_idx))
+                    && first_ops.contains(&spec.into_redo_op())
+                {
+                    kept_specs.push(spec);
+                }
+            }
+            let mut ops = first_ops;
+            ops.extend(folded.later.into_iter().flatten());
+            (ops, kept_specs)
+        };
         Ok(Self {
             base_index: base.index,
             base_term: base.term,
@@ -1078,7 +1206,7 @@ impl Prepared {
             orig_schema_cookie,
             ops,
             header_delta: resolved.header_delta,
-            escrow_specs: resolved.escrow_specs,
+            escrow_specs,
             read_set,
             later,
             overlay: Some(resolved.overlay),
@@ -1378,6 +1506,15 @@ pub struct Applied {
     pub result: Result<(), Refusal>,
 }
 
+/// Cached root tree IDs for the three single-row (`id = 1`) replica bookkeeping tables updated on
+/// every ordinary apply (`__amphora_replica`, `__amphora_closed`, `__amphora_pitr_state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MetaRoots {
+    replica: u64,
+    closed: u64,
+    pitr_state: u64,
+}
+
 /// Owned exclusively by one hyper-durable Replica. Runs 100% on `Versioned` storage.
 pub struct Machine {
     db: Db,
@@ -1401,6 +1538,10 @@ pub struct Machine {
     /// This member's ID.
     node: u64,
     configuration: ConfState,
+    /// Cached wire encoding of `configuration` so ordinary applies skip re-encoding it.
+    conf_encoded: Vec<u8>,
+    /// Cached root tree IDs for direct metadata `Op::Put` on ordinary applies.
+    meta_roots: Option<MetaRoots>,
     baseline: bootstrap::Baseline,
     /// The group's closed time at the last entry applied (`None` before first stamped entry).
     time: Option<u64>,
@@ -1955,6 +2096,78 @@ fn failed(e: impl std::fmt::Display) -> Fatal {
 
 fn text(n: u64) -> Value {
     Value::from_text(n.to_string())
+}
+
+fn encode_conf_state(configuration: &ConfState) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    configuration.encode(&mut bytes);
+    bytes
+}
+
+fn load_meta_roots(db: &Db) -> Option<MetaRoots> {
+    Some(MetaRoots {
+        replica: u64::from(db.root_page("__amphora_replica").ok()?),
+        closed: u64::from(db.root_page("__amphora_closed").ok()?),
+        pitr_state: u64::from(db.root_page("__amphora_pitr_state").ok()?),
+    })
+}
+
+fn direct_meta_ops(
+    roots: MetaRoots,
+    at: Point,
+    conf_encoded: &[u8],
+    write_closed_time: Option<u64>,
+    write_pitr: Option<closed::PitrState>,
+    out: &mut Vec<Op>,
+) -> Result<(), Fatal> {
+    let key = rowid_key(1).to_vec();
+    let replica_vals = [
+        Value::from_i64(1),
+        text(at.index),
+        text(at.term),
+        Value::from_blob(conf_encoded.to_vec()),
+    ];
+    let replica_rec =
+        ImmutableRecord::from_values(&replica_vals, replica_vals.len()).map_err(failed)?;
+    out.push(Op::Put {
+        tree: roots.replica,
+        key: key.clone(),
+        value: replica_rec.get_payload().to_vec(),
+    });
+    if let Some(time) = write_closed_time {
+        let micros = i64::try_from(time).map_err(failed)?;
+        let closed_vals = [Value::from_i64(1), Value::from_i64(micros)];
+        let closed_rec =
+            ImmutableRecord::from_values(&closed_vals, closed_vals.len()).map_err(failed)?;
+        out.push(Op::Put {
+            tree: roots.closed,
+            key: key.clone(),
+            value: closed_rec.get_payload().to_vec(),
+        });
+    }
+    if let Some(next_pitr) = write_pitr {
+        let closed_index = i64::try_from(next_pitr.closed_index).map_err(failed)?;
+        let closed_sec = match next_pitr.closed_sec {
+            Some(sec) => Value::from_i64(i64::try_from(sec).map_err(failed)?),
+            None => Value::Null,
+        };
+        let observed_causal_sec = i64::try_from(next_pitr.observed_causal_sec).map_err(failed)?;
+        let last_data_index = i64::try_from(next_pitr.last_data_index).map_err(failed)?;
+        let pitr_vals = [
+            Value::from_i64(1),
+            Value::from_i64(closed_index),
+            closed_sec,
+            Value::from_i64(observed_causal_sec),
+            Value::from_i64(last_data_index),
+        ];
+        let pitr_rec = ImmutableRecord::from_values(&pitr_vals, pitr_vals.len()).map_err(failed)?;
+        out.push(Op::Put {
+            tree: roots.pitr_state,
+            key,
+            value: pitr_rec.get_payload().to_vec(),
+        });
+    }
+    Ok(())
 }
 
 fn marker(db: &mut Db, point: Point, configuration: &ConfState) -> anyhow::Result<()> {
@@ -2523,6 +2736,8 @@ impl Machine {
         };
         storage.set_applied_read_point(initial_rp);
         let published = Arc::new(PublishedReadPoint::new(initial_rp, time.is_some()));
+        let conf_encoded = encode_conf_state(&configuration);
+        let meta_roots = load_meta_roots(&db);
         Ok(Self {
             db,
             storage,
@@ -2537,6 +2752,8 @@ impl Machine {
             replicated,
             node: node_id,
             configuration,
+            conf_encoded,
+            meta_roots,
             baseline,
             time,
             pitr_state,
@@ -3116,6 +3333,7 @@ impl Machine {
         self.opened_bytes = installed_bytes;
         self.last_installed_meta = Some(restored);
         self.take_configuration(configuration);
+        self.meta_roots = load_meta_roots(&self.db);
         self.configuration_at = at.index;
         self.baseline.completed();
         self.class = validated.class;
@@ -3507,6 +3725,18 @@ impl Machine {
         );
         combined.extend_from_slice(user_ops);
         combined.extend(meta_commit.ops);
+        self.commit_resolved_ops(at, &mut combined, configuration, flush, next_time, true)
+    }
+
+    fn commit_resolved_ops(
+        &mut self,
+        at: Point,
+        combined: &mut Vec<Op>,
+        configuration: &ConfState,
+        flush: bool,
+        next_time: Option<u64>,
+        publish: bool,
+    ) -> Result<u64, Fatal> {
         let touches_schema = combined.iter().any(|op| {
             matches!(
                 op,
@@ -3519,7 +3749,7 @@ impl Machine {
         if touches_schema {
             let cur_cookie = self.storage.schema_cookie();
             let mut max_cookie = cur_cookie;
-            for op in &combined {
+            for op in combined.iter() {
                 if let Op::Put { tree, key, value } = op
                     && *tree == amphora_engine::storage::versioned::redo::HEADER_DELTA_TREE
                     && let Ok(delta) =
@@ -3550,7 +3780,7 @@ impl Machine {
         };
         let outcome = self
             .storage
-            .apply_resolved_with_raft_index(&combined, durability, Some(at.index))
+            .apply_resolved_with_raft_index(combined, durability, Some(at.index))
             .map_err(failed)?;
         if outcome.schema_or_header_changed {
             self.db.clear_statement_cache().map_err(failed)?;
@@ -3560,6 +3790,9 @@ impl Machine {
                     .refresh_schema_from_versioned(false)
                     .map_err(failed)?;
                 self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            if touches_schema {
+                self.meta_roots = load_meta_roots(&self.db);
             }
         }
         if flush {
@@ -3604,7 +3837,9 @@ impl Machine {
         self.point = at;
         self.take_configuration(configuration);
         self.time = next_time;
-        self.publish_read_point(outcome.ts);
+        if publish || outcome.schema_or_header_changed {
+            self.publish_read_point(outcome.ts);
+        }
         #[cfg(test)]
         self.record_digest(at.index)?;
         Ok(outcome.ts)
@@ -3615,6 +3850,7 @@ impl Machine {
     fn take_configuration(&mut self, configuration: &ConfState) {
         if self.configuration != *configuration {
             self.configuration = configuration.clone();
+            self.conf_encoded = encode_conf_state(&self.configuration);
             self.db.share_rowids(self.node, configuration);
         }
     }
@@ -3864,10 +4100,14 @@ fn validate_staged_snapshot_generation(
     checked
 }
 
-impl StateMachine for Machine {
-    type Answer = Applied;
-
-    fn apply(&mut self, entry: &EntryRef<'_>, answers: &mut Vec<Applied>) -> Result<(), Fatal> {
+impl Machine {
+    fn apply_entry_inner(
+        &mut self,
+        entry: &EntryRef<'_>,
+        answers: &mut Vec<Applied>,
+        buf: &mut Vec<Op>,
+        publish: bool,
+    ) -> Result<Option<u64>, Fatal> {
         if entry.index <= self.point.index {
             return Err(failed("a committed entry was applied twice"));
         }
@@ -3947,6 +4187,7 @@ impl StateMachine for Machine {
                 self.record_lifted(next);
                 self.pitr_state = closed::pitr_load_state(&self.db).map_err(failed)?;
                 self.pitr_history = closed::pitr_load_history(&self.db).map_err(failed)?;
+                self.meta_roots = load_meta_roots(&self.db);
                 self.publish_read_point(self.storage.latest_sealed());
                 answers.push(Applied {
                     index: entry.index,
@@ -3954,7 +4195,7 @@ impl StateMachine for Machine {
                     context: entry.context.to_vec(),
                     result: Ok(()),
                 });
-                return Ok(());
+                return Ok(None);
             }
         }
 
@@ -3975,7 +4216,7 @@ impl StateMachine for Machine {
                 self.members.fetch_max(stated, Ordering::AcqRel);
             }
             self.record_lifted(next);
-            return Ok(());
+            return Ok(None);
         }
 
         // 3. Replicated durability class entry.
@@ -4002,7 +4243,8 @@ impl StateMachine for Machine {
                 })?;
             }
             self.record_lifted(next);
-            return self.hold_to_class();
+            self.hold_to_class()?;
+            return Ok(None);
         }
 
         // 4. Strictly-monotonic quorum-committed `PitrClose` (`amphora.pitr.v2\0`, §1.5).
@@ -4058,7 +4300,7 @@ impl StateMachine for Machine {
                     ))
                 },
             });
-            return Ok(());
+            return Ok(None);
         }
 
         // 4b. Monotonic PostgreSQL `pg_next_oid` floor raise after aborted DDL (`S2b`).
@@ -4092,7 +4334,7 @@ impl StateMachine for Machine {
                 context: entry.context.to_vec(),
                 result: Ok(()),
             });
-            return Ok(());
+            return Ok(None);
         }
 
         // 5. Ordinary resolved `.v2` delta (or empty Raft election no-op).
@@ -4138,19 +4380,39 @@ impl StateMachine for Machine {
         }
 
         let configuration = self.configuration.clone();
-        self.advance_with(at, &user_ops, &configuration, false, next.time, |db| {
-            closed::record(db, before, next.time)?;
-            if pitr_dirty {
-                closed::pitr_save_state(db, next_pitr)?;
-            }
-            if let Some(txn) = lock {
-                let time = next.time.ok_or_else(|| {
-                    anyhow::anyhow!("a replicated lock delta requires a closed time")
-                })?;
-                crate::xgroup::sql::keep_lock_stamp(db, txn, time)?;
-            }
-            Ok(())
-        })?;
+        let deferred_ts = if lock.is_none()
+            && let Some(roots) = self.meta_roots
+        {
+            buf.clear();
+            buf.reserve(user_ops.len().saturating_add(4));
+            buf.extend(user_ops);
+            direct_meta_ops(
+                roots,
+                at,
+                &self.conf_encoded,
+                next.time.filter(|&time| before != Some(time)),
+                if pitr_dirty { Some(next_pitr) } else { None },
+                buf,
+            )?;
+            let ts =
+                self.commit_resolved_ops(at, buf, &configuration, false, next.time, publish)?;
+            if publish { None } else { Some(ts) }
+        } else {
+            self.advance_with(at, &user_ops, &configuration, false, next.time, |db| {
+                closed::record(db, before, next.time)?;
+                if pitr_dirty {
+                    closed::pitr_save_state(db, next_pitr)?;
+                }
+                if let Some(txn) = lock {
+                    let time = next.time.ok_or_else(|| {
+                        anyhow::anyhow!("a replicated lock delta requires a closed time")
+                    })?;
+                    crate::xgroup::sql::keep_lock_stamp(db, txn, time)?;
+                }
+                Ok(())
+            })?;
+            None
+        };
         self.pitr_state = next_pitr;
         if applied_data && at.term > self.last_data_term {
             self.prev_term_data_index = before_last_data_index;
@@ -4164,6 +4426,42 @@ impl StateMachine for Machine {
                 context: entry.context.to_vec(),
                 result,
             });
+        }
+        Ok(deferred_ts)
+    }
+}
+
+impl StateMachine for Machine {
+    type Answer = Applied;
+
+    fn apply(&mut self, entry: &EntryRef<'_>, answers: &mut Vec<Applied>) -> Result<(), Fatal> {
+        let mut buf = Vec::new();
+        let _ = self.apply_entry_inner(entry, answers, &mut buf, true)?;
+        Ok(())
+    }
+
+    fn apply_batch(
+        &mut self,
+        entries: &[EntryRef<'_>],
+        answers: &mut Vec<Applied>,
+    ) -> Result<(), Fatal> {
+        let mut buf = Vec::new();
+        let mut unpublished_ts: Option<u64> = None;
+        let last_idx = entries.len().saturating_sub(1);
+        for (idx, entry) in entries.iter().enumerate() {
+            let publish = idx == last_idx;
+            match self.apply_entry_inner(entry, answers, &mut buf, publish) {
+                Ok(ts) => unpublished_ts = ts,
+                Err(err) => {
+                    if let Some(ts) = unpublished_ts {
+                        self.publish_read_point(ts);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        if let Some(ts) = unpublished_ts {
+            self.publish_read_point(ts);
         }
         Ok(())
     }
@@ -5832,5 +6130,560 @@ mod batch_tests {
                 .unwrap();
             assert_eq!(after_dup, "post-seed-delta", "crash_op {crash_op}");
         }
+    }
+
+    #[test]
+    fn w12b1_direct_meta_ops_and_apply_batch_preserve_rows_metadata_and_pitr_cuts() {
+        let dir = tempfile::tempdir().unwrap();
+        let ref_path = dir.path().join("ref.db");
+        let batch_path = dir.path().join("batch.db");
+        let initial = ConfState {
+            voters: vec![1, 2, 3],
+            ..ConfState::default()
+        };
+        let open_disk =
+            |path: &std::path::Path| -> Machine { Machine::open(path, initial.clone()).unwrap() };
+
+        let mut ref_m = open_disk(&ref_path);
+        let (p1, ()) = ref_m
+            .prepare(|c| {
+                c.execute_batch("CREATE TABLE items(id INTEGER PRIMARY KEY, v TEXT)")?;
+                c.execute_batch("INSERT INTO items VALUES (1, 'a')")?;
+                Ok(())
+            })
+            .unwrap();
+        let e1 = closed::stamp(1_001_000_000, &p1.encode().unwrap());
+        ref_m
+            .apply(
+                &EntryRef {
+                    index: 1,
+                    term: 1,
+                    kind: hyper_raft::proto::EntryType::EntryNormal,
+                    context: b"e1",
+                    data: &e1,
+                },
+                &mut Vec::new(),
+            )
+            .unwrap();
+
+        let (p2, ()) = ref_m
+            .prepare(|c| {
+                c.execute_batch("INSERT INTO items VALUES (2, 'b')")?;
+                Ok(())
+            })
+            .unwrap();
+        let e2 = closed::stamp(1_002_000_000, &p2.encode().unwrap());
+        ref_m
+            .apply(
+                &EntryRef {
+                    index: 2,
+                    term: 1,
+                    kind: hyper_raft::proto::EntryType::EntryNormal,
+                    context: b"e2",
+                    data: &e2,
+                },
+                &mut Vec::new(),
+            )
+            .unwrap();
+
+        let (p3, ()) = ref_m
+            .prepare(|c| {
+                c.execute_batch("INSERT INTO items VALUES (3, 'c')")?;
+                Ok(())
+            })
+            .unwrap();
+        let e3 = closed::stamp(1_003_000_000, &p3.encode().unwrap());
+        let pitr_close = closed::PitrClose {
+            up_to_index: 2,
+            closed_sec: 1002,
+            unknown_from: None,
+        };
+        let e4 = closed::stamp(1_004_000_000, &closed::pitr_entry(pitr_close).unwrap());
+
+        // Compare direct_meta_ops bytes against SQL-generated metadata ops for the exact same state.
+        let roots = ref_m.meta_roots.expect("meta roots must be cached");
+        let pitr_state = closed::PitrState {
+            closed_index: 2,
+            closed_sec: Some(1002),
+            observed_causal_sec: 1002,
+            last_data_index: 2,
+        };
+        let mut direct_ops = Vec::new();
+        direct_meta_ops(
+            roots,
+            Point { index: 9, term: 2 },
+            &ref_m.conf_encoded,
+            Some(1_009_000_000),
+            Some(pitr_state),
+            &mut direct_ops,
+        )
+        .unwrap();
+        assert_eq!(direct_ops.len(), 3);
+        let conf_snapshot = ref_m.configuration.clone();
+        let before_time = ref_m.time;
+        let (_, sql_resolved, _, _) = ref_m
+            .db
+            .prepare_speculative(None, |c| {
+                marker(c, Point { index: 9, term: 2 }, &conf_snapshot)?;
+                closed::record(c, before_time, Some(1_009_000_000))?;
+                closed::pitr_save_state(c, pitr_state)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(direct_ops, sql_resolved.ops);
+
+        // Apply all 4 entries in a single StateMachine::apply_batch call on a fresh machine.
+        let mut batch_m = open_disk(&batch_path);
+        let batch_entries = [
+            EntryRef {
+                index: 1,
+                term: 1,
+                kind: hyper_raft::proto::EntryType::EntryNormal,
+                context: b"e1",
+                data: &e1,
+            },
+            EntryRef {
+                index: 2,
+                term: 1,
+                kind: hyper_raft::proto::EntryType::EntryNormal,
+                context: b"e2",
+                data: &e2,
+            },
+            EntryRef {
+                index: 3,
+                term: 1,
+                kind: hyper_raft::proto::EntryType::EntryNormal,
+                context: b"e3",
+                data: &e3,
+            },
+            EntryRef {
+                index: 4,
+                term: 1,
+                kind: hyper_raft::proto::EntryType::EntryNormal,
+                context: b"e4",
+                data: &e4,
+            },
+        ];
+        let mut answers = Vec::new();
+        batch_m.apply_batch(&batch_entries, &mut answers).unwrap();
+        assert_eq!(batch_m.applied(), Point { index: 4, term: 1 });
+        assert_eq!(batch_m.closed(), Some(1_004_000_000));
+        assert_eq!(batch_m.pitr_history(), &[pitr_close]);
+        let all_rows: Vec<(i64, String)> = batch_m
+            .read(|c| {
+                let mut out = Vec::new();
+                let mut stmt = c.prepare("SELECT id, v FROM items ORDER BY id")?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    out.push((r.get(0usize)?, r.get(1usize)?));
+                }
+                Ok(out)
+            })
+            .unwrap();
+        assert_eq!(
+            all_rows,
+            vec![(1, "a".into()), (2, "b".into()), (3, "c".into())]
+        );
+
+        // Flush, reopen at mid-batch RecoveryCut::RaftIndex(2), and verify exact prefix cut!
+        batch_m.flush_durable().unwrap();
+        drop(batch_m);
+        let reopened = open_disk(&batch_path);
+        assert_eq!(reopened.applied(), Point { index: 4, term: 1 });
+        assert_eq!(reopened.closed(), Some(1_004_000_000));
+        assert_eq!(reopened.pitr_history(), &[pitr_close]);
+        drop(reopened);
+
+        let cut_storage = VersionedStorage::open_recovering_through(
+            batch_path.to_str().unwrap(),
+            false,
+            None,
+            None,
+            amphora_engine::storage::versioned::redo::RecoveryCut::RaftIndex(2),
+            None,
+        )
+        .unwrap();
+        drop(cut_storage);
+        let cut_db = Db::open_versioned(&batch_path).unwrap();
+        let mut cut_rows = Vec::new();
+        cut_db
+            .query_owned("SELECT id, v FROM items ORDER BY id", [], |r| {
+                cut_rows.push((r.get::<i64>(0)?, r.get::<String>(1)?));
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(
+            cut_rows,
+            vec![(1, "a".into()), (2, "b".into())],
+            "apply_batch must preserve exact per-entry raft_index for middle-of-batch PITR cuts"
+        );
+    }
+
+    /// A `[NULL, a, b]` record, as a table with a rowid alias and two integers keeps it.
+    fn two_ints(a: i64, b: i64) -> Vec<u8> {
+        let mut out = vec![4u8, 0, 6, 6];
+        out.extend_from_slice(&a.to_be_bytes());
+        out.extend_from_slice(&b.to_be_bytes());
+        out
+    }
+
+    /// Applies `ops` to `rows` as a follower does: a put and a removal of the row, an add to the
+    /// column's value as it stands.
+    fn applied(rows: &mut std::collections::BTreeMap<Vec<u8>, (i64, i64)>, ops: &[Op]) {
+        use amphora_engine::storage::versioned::escrow_bamboo::read_record_int_column;
+        for op in ops {
+            match op {
+                Op::Put { key, value, .. } => {
+                    let int = |col| read_record_int_column(value, col).unwrap().unwrap();
+                    rows.insert(key.clone(), (int(1), int(2)));
+                }
+                Op::Remove { key, .. } => {
+                    rows.remove(key);
+                }
+                Op::EscrowAdd {
+                    key,
+                    col_idx,
+                    delta,
+                    ..
+                } => {
+                    let row = rows.get_mut(key).expect("an add to no row");
+                    *(if *col_idx == 1 {
+                        &mut row.0
+                    } else {
+                        &mut row.1
+                    }) += delta;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// Do: capture transactions of one to four snapshots, seeded, over eight rows of two integers,
+    /// each step over the ones before it, its statements putting rows, removing them and adding to
+    /// either column; fold each into a delta. Expect: the delta, applied, leaves the rows the steps
+    /// leave applied one after another; each add still carrying its bounds is the one write of its
+    /// column, and the steps count the operations they hold (W12B-1, `AC-T1.9.1`).
+    #[test]
+    fn w12b1_a_transactions_folded_steps_apply_as_its_steps_one_after_another() {
+        use amphora_engine::storage::versioned::escrow_bamboo::{EscrowEligibility, IntDomain};
+        use amphora_engine::storage::versioned::memory::Capped;
+        const TREE: u64 = 5;
+        let wide = |a: i64| 1_000_000_000_000 + a;
+        let eligible = EscrowEligibility {
+            has_returning: false,
+            read_col_before: false,
+            read_col_after: false,
+            has_triggers: false,
+            has_secondary_index_on_col: false,
+            has_foreign_key: false,
+            is_generated_col: false,
+            has_multi_col_check: false,
+            is_non_null_int_cell: true,
+            affected_rows: 1,
+        };
+        let mut rng = 0x5EED_u64;
+        let mut under = |bound: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % bound
+        };
+        let (mut kept, mut spent) = (0, 0);
+        for round in 0..400 {
+            let before: std::collections::BTreeMap<Vec<u8>, (i64, i64)> = (0..8i64)
+                .map(|r| (rowid_key(r).to_vec(), (wide(r), wide(-r))))
+                .collect();
+            let mut rows = before.clone();
+            let (mut earlier, mut last, mut parent) = (Vec::new(), None, None);
+            let steps = 1 + under(4);
+            for step in 0..steps {
+                let source = Arc::new(Capped::new(1 << 24));
+                let header = Default::default();
+                let mut ov = VersionedOverlay::new(source, parent.take(), 1, 0, header, 8);
+                for _ in 0..=under(4) {
+                    let key = rowid_key(i64::try_from(under(8)).unwrap()).to_vec();
+                    let by = i64::try_from(under(1_000)).unwrap() - 500;
+                    match (under(5), rows.get(&key).copied()) {
+                        (0, _) => {
+                            ov.put(TREE, key.clone(), two_ints(wide(by), wide(round)))
+                                .unwrap();
+                            rows.insert(key, (wide(by), wide(round)));
+                        }
+                        (1, _) => {
+                            ov.remove(TREE, key.clone()).unwrap();
+                            rows.remove(&key);
+                        }
+                        (_, None) => {}
+                        (_, Some((mut a, mut b))) => {
+                            let col_idx = 1 + u16::try_from(under(2)).unwrap();
+                            *(if col_idx == 1 { &mut a } else { &mut b }) += by;
+                            let spec = EscrowSpec {
+                                tree: TREE,
+                                key: key.clone(),
+                                col_idx,
+                                delta: by,
+                                domain: IntDomain::Int8,
+                                min_bound: None,
+                                max_bound: None,
+                                where_min: None,
+                                where_max: None,
+                                max_inline_bytes: 256,
+                            };
+                            ov.put_escrow_or_demote(spec, two_ints(a, b), eligible)
+                                .unwrap();
+                            rows.insert(key, (a, b));
+                        }
+                    }
+                }
+                let resolved = ov.into_resolved_commit();
+                parent = Some(Arc::clone(&resolved.overlay));
+                let reads = readsets::LogicalReadSet::default();
+                if step + 1 == steps {
+                    last = Some((10 + step, resolved, reads));
+                } else {
+                    earlier.push(Written {
+                        base_index: 10 + step,
+                        ops: resolved.ops,
+                        read_set: reads,
+                        escrow_specs: Vec::new(),
+                    });
+                }
+            }
+            let last = last.unwrap();
+            let offered = last.1.escrow_specs.len();
+            let base = Point { index: 10, term: 2 };
+            let prepared = Prepared::from_resolved_pg(base, 1, earlier, last).unwrap();
+            let mut folded = before.clone();
+            applied(&mut folded, &prepared.ops);
+            assert_eq!(folded, rows, "round {round}: {:?}", prepared.ops);
+            for spec in &prepared.escrow_specs {
+                let writes = prepared.ops.iter().filter(|op| match op {
+                    Op::Put { key, .. } | Op::Remove { key, .. } => *key == spec.key,
+                    Op::EscrowAdd { key, col_idx, .. } => {
+                        *key == spec.key && *col_idx == spec.col_idx
+                    }
+                    _ => false,
+                });
+                if steps > 1 {
+                    assert_eq!(writes.count(), 1, "round {round}: {spec:?}");
+                }
+                kept += 1;
+            }
+            spent += offered - prepared.escrow_specs.len();
+            let counted: u64 = prepared.later.iter().map(|step| step.ops).sum();
+            assert!(counted <= prepared.ops.len() as u64);
+            let read = Prepared::decode(&prepared.encode().unwrap()).unwrap();
+            assert_eq!((read.ops, read.later), (prepared.ops, prepared.later));
+        }
+        assert!(
+            kept > 0 && spent > 0,
+            "{kept} adds kept their bounds, {spent} lost them"
+        );
+    }
+
+    /// Do: end a transaction of two snapshots with an add of 5 to a row, beside its own insert, and
+    /// rebase it past another's add of 7 to the same column committed since both snapshots; then past
+    /// another's write of the whole row. Expect: the first allowed and the second refused, as one
+    /// snapshot's add is (W12B-1, `AC-T1.9.1`).
+    #[test]
+    fn w12b1_an_add_in_a_transactions_last_step_rebases_past_anothers_add() {
+        use amphora_engine::storage::versioned::escrow_bamboo::IntDomain;
+        use amphora_engine::storage::versioned::memory::Capped;
+        let (tree, key) = (5u64, rowid_key(1).to_vec());
+        let spec = EscrowSpec {
+            tree,
+            key: key.clone(),
+            col_idx: 1,
+            delta: 5,
+            domain: IntDomain::Int8,
+            min_bound: None,
+            max_bound: None,
+            where_min: None,
+            where_max: None,
+            max_inline_bytes: 256,
+        };
+        let overlay = VersionedOverlay::new(
+            Arc::new(Capped::new(1 << 20)),
+            None,
+            1,
+            0,
+            Default::default(),
+            8,
+        );
+        let mut resolved = overlay.into_resolved_commit();
+        resolved.ops = vec![spec.into_redo_op()];
+        resolved.escrow_specs = vec![spec];
+        let insert = Op::Put {
+            tree: 6,
+            key: rowid_key(9).to_vec(),
+            value: two_ints(1, 1),
+        };
+        let reads = readsets::LogicalReadSet::default;
+        let earlier = vec![Written {
+            base_index: 10,
+            ops: vec![insert.clone()],
+            read_set: reads(),
+            escrow_specs: Vec::new(),
+        }];
+        let base = Point { index: 10, term: 2 };
+        let prepared =
+            Prepared::from_resolved_pg(base, 1, earlier, (11, resolved, reads())).unwrap();
+        let write = readsets::Write::decode(&prepared.encode().unwrap()).unwrap();
+        let rebased_past = |op: Op| {
+            let intervening = [(
+                12,
+                readsets::Wrote::Delta {
+                    ops: vec![op],
+                    header_delta: None,
+                },
+            )];
+            readsets::validate_rebase(
+                std::slice::from_ref(&write),
+                &readsets::RebaseContext {
+                    orig_base_index: 10,
+                    applied_index: 11,
+                    intervening: &intervening,
+                    prior_unapplied: &[],
+                    internal_trees: &[],
+                    is_byte_order: |_: u64| true,
+                    unique: &Default::default(),
+                    read_applied_row: |_: u64, _: &[u8]| Some(two_ints(100, 100)),
+                },
+            )
+        };
+        assert!(rebased_past(Op::EscrowAdd {
+            tree,
+            key: key.clone(),
+            col_idx: 1,
+            delta: 7,
+        }));
+        assert!(!rebased_past(Op::Put {
+            tree,
+            key,
+            value: two_ints(3, 3),
+        }));
+        assert!(!rebased_past(insert));
+    }
+
+    /// W12B-1 Fix 2 (`AC-T1.9.1`, `tpcb_like` shape): an `EscrowAdd` staged in an earlier step
+    /// (`Written::escrow_specs`, e.g. `UPDATE pgbench_branches` before `INSERT INTO pgbench_history`)
+    /// preserves its `WHERE`/`CHECK`/domain bounds through `Prepared::from_resolved_pg` and rebases
+    /// past concurrent `Op::EscrowAdd`s only while bounds hold; two cancelling adds (`+d` then `-d`)
+    /// across steps fold to empty ops and leave no stale spec.
+    #[test]
+    fn w12b1_an_add_in_an_earlier_step_keeps_its_bounds_and_rebases_past_anothers_add() {
+        use amphora_engine::storage::versioned::escrow_bamboo::IntDomain;
+        use amphora_engine::storage::versioned::memory::Capped;
+        let (tree, key) = (5, rowid_key(1).to_vec());
+        let guarded_spec = |delta: i64| EscrowSpec {
+            tree,
+            key: key.clone(),
+            col_idx: 1,
+            delta,
+            domain: IntDomain::Int4,
+            min_bound: None,
+            max_bound: None,
+            where_min: Some(50),
+            where_max: None,
+            max_inline_bytes: 256,
+        };
+        let insert_history = Op::Put {
+            tree: 6,
+            key: rowid_key(9).to_vec(),
+            value: two_ints(1, 1),
+        };
+        let reads = readsets::LogicalReadSet::default;
+
+        // Case 1: earlier step stages guarded EscrowAdd(-40, where_min=50); last step inserts history.
+        let spec_ok = guarded_spec(-40);
+        let earlier = vec![Written {
+            base_index: 10,
+            ops: vec![spec_ok.into_redo_op()],
+            read_set: reads(),
+            escrow_specs: vec![spec_ok],
+        }];
+        let mut last_resolved = VersionedOverlay::new(
+            Arc::new(Capped::new(1 << 20)),
+            None,
+            1,
+            0,
+            Default::default(),
+            8,
+        )
+        .into_resolved_commit();
+        last_resolved.ops = vec![insert_history.clone()];
+        let prepared = Prepared::from_resolved_pg(
+            Point { index: 10, term: 2 },
+            1,
+            earlier,
+            (11, last_resolved, reads()),
+        )
+        .unwrap();
+        let write = readsets::Write::decode(&prepared.encode().unwrap()).unwrap();
+        let rebase_with = |intervening_delta: i64| {
+            let intervening = [(
+                12,
+                readsets::Wrote::Delta {
+                    ops: vec![Op::EscrowAdd {
+                        tree,
+                        key: key.clone(),
+                        col_idx: 1,
+                        delta: intervening_delta,
+                    }],
+                    header_delta: None,
+                },
+            )];
+            readsets::validate_rebase(
+                std::slice::from_ref(&write),
+                &readsets::RebaseContext {
+                    orig_base_index: 10,
+                    applied_index: 11,
+                    intervening: &intervening,
+                    prior_unapplied: &[],
+                    internal_trees: &[],
+                    is_byte_order: |_: u64| true,
+                    unique: &Default::default(),
+                    read_applied_row: |_: u64, _: &[u8]| Some(two_ints(100, 100)),
+                },
+            )
+        };
+        // 100 + (-10) = 90 >= 50 (pre-bound holds) and 90 + (-40) = 50 -> rebase succeeds.
+        assert!(rebase_with(-10));
+        // 100 + (-55) = 45 < 50 -> where_min bound from the earlier step is violated -> rebase rejects!
+        assert!(!rebase_with(-55));
+
+        // Case 2: cancelling adds (+25 in earlier step, -25 in last step) fold cleanly to zero ops.
+        let spec_plus = guarded_spec(25);
+        let spec_minus = guarded_spec(-25);
+        let earlier_cancel = vec![Written {
+            base_index: 10,
+            ops: vec![spec_plus.into_redo_op()],
+            read_set: reads(),
+            escrow_specs: vec![spec_plus],
+        }];
+        let mut last_cancel = VersionedOverlay::new(
+            Arc::new(Capped::new(1 << 20)),
+            None,
+            1,
+            0,
+            Default::default(),
+            8,
+        )
+        .into_resolved_commit();
+        last_cancel.ops = vec![spec_minus.into_redo_op(), insert_history];
+        last_cancel.escrow_specs = vec![spec_minus];
+        let prepared_cancel = Prepared::from_resolved_pg(
+            Point { index: 10, term: 2 },
+            1,
+            earlier_cancel,
+            (11, last_cancel, reads()),
+        )
+        .unwrap();
+        let write_cancel = readsets::Write::decode(&prepared_cancel.encode().unwrap()).unwrap();
+        assert_eq!(
+            write_cancel.escrow_specs.len(),
+            0,
+            "cancelling adds across steps must not keep stale EscrowSpecs"
+        );
     }
 }

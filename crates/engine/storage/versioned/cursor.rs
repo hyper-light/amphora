@@ -34,7 +34,7 @@
 //! read of that row of a copy; moves, seeks and counts, which read keys alone, read no tail. What
 //! waits for the catalog (step 2): dropping a tree, and a comparison per tree in one database.
 
-use super::blink::{Comparator, Descender, Leaf};
+use super::blink::{Before, Comparator, Descender, Leaf};
 use super::durable::Database;
 use super::durable::RowLock;
 use super::overflow;
@@ -592,6 +592,20 @@ impl Rows {
         self.joined.value.capacity()
     }
 
+    /// An empty copy of no leaf, spanning every key: a tree with no committed rows.
+    fn copy_nothing(&mut self) {
+        self.joined.row = None;
+        self.release_joined(false, false);
+        self.bump_copy();
+        self.exact = false;
+        self.leaf = 0;
+        self.version = 0;
+        (self.low, self.high, self.right, self.edge) = (None, None, None, None);
+        self.end = true;
+        self.bytes.clear();
+        self.at.clear();
+    }
+
     /// Copies `leaf`'s rows on `after`'s side of the point it was read for, as `snap` sees them.
     fn copy(
         &mut self,
@@ -670,42 +684,338 @@ pub enum Access {
     },
 }
 
-/// Cold per-cursor cache used solely when [`Access::Speculative`] is active (`None` on all
-/// standalone read/write cursors). Merged rows are pre-charged to `source` before retention and
-/// refunded strictly after freeing `rows`; `VersionedCursor::rows` materializes only one
-/// [`super::page::PAGE_SIZE`]-bounded window `[window_start..window_end]` at a time.
+/// What a speculative cursor ([`Access::Speculative`]; `None` on every other cursor) keeps beside the
+/// committed rows it walks: its overlay chain, and the rows the chain stages on the cursor's tree, in
+/// the tree's order. The committed rows are never gathered: each leaf's copy is laid under the staged
+/// rows of its span ([`SpeculativeCursor::lay_over`]), so a move costs its descent and the rows it
+/// reads, whatever the table's size.
 struct SpeculativeCursor {
     overlay: SharedSpeculative,
+    /// The newest row the chain puts under each key of the tree, sorted. A key the chain removed has
+    /// none: [`VersionedOverlay::lookup`] says so of the committed row it hides.
+    staged: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The overlay's `mutation_seq` the staged rows were read at; none before the first read.
+    staged_at: Option<u64>,
+    /// Whether the chain made or dropped the tree, which then has no committed rows.
+    hides_committed: bool,
+    /// The most rows the last copy could take: one where a walk starts, so a seek asks the chain
+    /// about the row it lands on and no other, and twice the copy before's as the walk goes on.
+    window: usize,
+    /// What `staged` is charged to, and the bytes charged (`CLAUDE.md §2`).
     source: Option<Arc<dyn super::memory::Source>>,
-    charged_rows: u64,
-    cached_seq: u64,
-    rows: Vec<(Vec<u8>, Vec<u8>)>,
-    window_start: usize,
-    window_end: usize,
+    charged: u64,
+    /// The buffers the next copy is laid in, then traded with the cursor's.
+    laid: Vec<Laid>,
+    bytes: Vec<u8>,
+    at: Vec<(usize, usize, usize)>,
+}
+
+/// A row of a speculative cursor's copy, by its place in the side it comes from.
+#[derive(Clone, Copy)]
+enum Laid {
+    Committed(usize),
+    Staged(usize),
+}
+
+/// A leaf a walk goes on from, with its lower bound (none: the leftmost leaf).
+type OnFrom = (u64, Option<Vec<u8>>);
+
+/// The tree a speculative walk reads, and the snapshot its committed rows are read at.
+#[derive(Clone, Copy)]
+struct Walked<'a> {
+    db: &'a Database,
+    snap: &'a Snapshot,
+    tree: u64,
+    order: &'a KeyOrder,
 }
 
 impl SpeculativeCursor {
-    fn clear_rows(&mut self) {
-        drop(std::mem::take(&mut self.rows));
-        self.window_start = 0;
-        self.window_end = 0;
-        let refund = self.charged_rows;
-        self.charged_rows = 0;
-        if refund > 0 {
-            if let Some(ref src) = self.source {
-                src.give(refund);
+    fn new(overlay: SharedSpeculative) -> Box<Self> {
+        Box::new(Self {
+            overlay,
+            staged: Vec::new(),
+            staged_at: None,
+            hides_committed: false,
+            window: 1,
+            source: None,
+            charged: 0,
+            laid: Vec::new(),
+            bytes: Vec::new(),
+            at: Vec::new(),
+        })
+    }
+
+    /// Reads the chain's rows of `tree` again where the overlay has changed since they were read,
+    /// charged before they are copied: the `mutation_seq` they are now those of.
+    fn read_staged(&mut self, tree: u64, order: &KeyOrder) -> Result<u64> {
+        let overlay = Arc::clone(&self.overlay);
+        let guard = overlay.lock();
+        let ov = guard.as_ref().ok_or_else(ended)?;
+        let seq = ov.mutation_seq();
+        if self.staged_at == Some(seq) {
+            return Ok(seq);
+        }
+        self.drop_staged();
+        let source = ov.source();
+        let bound = ov.overlay_tree_row_bytes_bound(tree)?;
+        if bound > 0 {
+            source.take("speculative_cursor_rows", bound)?;
+        }
+        self.source = Some(Arc::clone(&source));
+        self.charged = bound;
+        self.staged = ov.merge_tree_rows(tree, Vec::new(), &*order.comparator());
+        let mut held: u64 = 0;
+        for (key, value) in &self.staged {
+            held = held
+                .checked_add(staged_row_bytes(key.len(), value.len())?)
+                .ok_or(LimboError::IntegerOverflow)?;
+        }
+        // The bound counts a key's row once for each overlay that puts it.
+        let spare = bound.saturating_sub(held);
+        if spare > 0 {
+            self.charged = held;
+            source.give(spare);
+        }
+        self.hides_committed = ov.tree_status(tree).is_some();
+        self.staged_at = Some(seq);
+        Ok(seq)
+    }
+
+    /// Follows the cursor's own put of `value` under `key` (none: its removal), which took the
+    /// overlay from `was` to `now`, so a run of them reads the chain's rows once. Where the staged
+    /// rows aren't those at `was`, or the new row's room is refused, the next read takes them from
+    /// the chain again.
+    fn follow(
+        &mut self,
+        (was, now): (u64, u64),
+        order: &KeyOrder,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) -> Result<()> {
+        if self.staged_at != Some(was) {
+            return Ok(());
+        }
+        let place = self.first_staged(|k| Ok(order.order(k, key)? == Ordering::Less))?;
+        if self.staged.get(place).is_some_and(|(k, _)| k == key) {
+            let (k, v) = self.staged.remove(place);
+            let bytes = staged_row_bytes(k.len(), v.len())?;
+            drop((k, v));
+            self.charged = self.charged.saturating_sub(bytes);
+            if let Some(source) = &self.source {
+                source.give(bytes);
             }
         }
+        if let Some(value) = value {
+            let bytes = staged_row_bytes(key.len(), value.len())?;
+            let granted = self
+                .source
+                .as_ref()
+                .is_some_and(|source| source.take("speculative_cursor_rows", bytes).is_ok());
+            if !granted {
+                self.drop_staged();
+                return Ok(());
+            }
+            self.charged = self.charged.saturating_add(bytes);
+            self.staged.insert(place, (key.to_vec(), value.to_vec()));
+        }
+        self.staged_at = Some(now);
+        Ok(())
+    }
+
+    fn drop_staged(&mut self) {
+        self.staged_at = None;
+        drop(std::mem::take(&mut self.staged));
+        let refund = std::mem::take(&mut self.charged);
+        if let Some(source) = self.source.as_ref().filter(|_| refund > 0) {
+            source.give(refund);
+        }
+    }
+
+    /// The place of the first staged row `before` doesn't hold for: it holds for those up to it.
+    fn first_staged(&self, mut before: impl FnMut(&[u8]) -> Result<bool>) -> Result<usize> {
+        let mut failed = None;
+        let place = self.staged.partition_point(|(key, _)| {
+            before(key).unwrap_or_else(|error| {
+                failed = Some(error);
+                false
+            })
+        });
+        failed.map_or(Ok(place), Err)
+    }
+
+    fn staged_row(&self, i: usize) -> Result<(&[u8], &[u8])> {
+        self.staged
+            .get(i)
+            .map(|(key, value)| (key.as_slice(), value.as_slice()))
+            .ok_or_else(|| corrupt("a row past the staged rows"))
+    }
+
+    /// The nearest key on the far side of a walk's point, the leaf's (`Rows::edge`) or the
+    /// chain's, whichever is nearer; `place` is the first staged row past the point.
+    fn edge(
+        &self,
+        rows: &Rows,
+        order: &KeyOrder,
+        place: usize,
+        after: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        let staged = if after {
+            place.checked_sub(1)
+        } else {
+            Some(place)
+        }
+        .and_then(|i| self.staged.get(i))
+        .map(|(key, _)| key);
+        let (leaf, staged) = match (&rows.edge, staged) {
+            (Some(leaf), Some(staged)) => (leaf, staged),
+            (leaf, staged) => return Ok(leaf.as_ref().or(staged).cloned()),
+        };
+        let farther = if after {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+        Ok(Some(if order.order(leaf, staged)? == farther {
+            staged.clone()
+        } else {
+            leaf.clone()
+        }))
+    }
+
+    /// Lays the chain's rows over `rows`, a leaf's committed rows on one side of a walk's point
+    /// (`after` it, else before it; `before` tells the sides apart). The staged rows of the leaf's
+    /// span on that side take their places among them, and the committed rows the chain put again
+    /// or removed leave. What stays is the run of rows nearest the point: as many as the walk's
+    /// window, up to a page's bytes, and one at least where the leaf has any.
+    ///
+    /// Returns the place of the first staged row past the point.
+    fn lay_over(
+        &mut self,
+        rows: &mut Rows,
+        walked: Walked<'_>,
+        before: Before<'_>,
+        after: bool,
+    ) -> Result<usize> {
+        let Walked {
+            db,
+            snap,
+            tree,
+            order,
+        } = walked;
+        let place = self.first_staged(|key| before(key))?;
+        let short_of = |bound: &Option<Vec<u8>>| {
+            bound
+                .as_ref()
+                .map(|b| self.first_staged(|key| Ok(order.order(key, b)? == Ordering::Less)))
+                .transpose()
+        };
+        let mut staged = if after {
+            place
+                ..short_of(&rows.high)?
+                    .unwrap_or(self.staged.len())
+                    .max(place)
+        } else {
+            short_of(&rows.low)?.unwrap_or(0).min(place)..place
+        };
+        let mut committed = 0..rows.len();
+        let nearest = |side: &std::ops::Range<usize>| {
+            let mut side = side.clone();
+            if after {
+                side.next()
+            } else {
+                side.next_back()
+            }
+        };
+        let pass = |side: &mut std::ops::Range<usize>| {
+            if after {
+                side.next()
+            } else {
+                side.next_back()
+            }
+        };
+        let mut laid = std::mem::take(&mut self.laid);
+        laid.clear();
+        let mut bytes = 0usize;
+        let guard = self.overlay.lock();
+        let ov = guard.as_ref().ok_or_else(ended)?;
+        while laid.len() < self.window && bytes < super::page::PAGE_SIZE {
+            let next = match (nearest(&committed), nearest(&staged)) {
+                (None, None) => break,
+                (Some(c), None) => Laid::Committed(c),
+                (None, Some(s)) => Laid::Staged(s),
+                (Some(c), Some(s)) => {
+                    match (order.order(rows.key(c)?, self.staged_row(s)?.0)?, after) {
+                        (Ordering::Equal, _) => {
+                            let _ = pass(&mut committed);
+                            Laid::Staged(s)
+                        }
+                        (Ordering::Less, true) | (Ordering::Greater, false) => Laid::Committed(c),
+                        (Ordering::Less, false) | (Ordering::Greater, true) => Laid::Staged(s),
+                    }
+                }
+            };
+            let (key, value) = match next {
+                Laid::Committed(c) => {
+                    let _ = pass(&mut committed);
+                    let row = rows.row(c)?;
+                    if ov.lookup(tree, row.0) != OverlayLookup::Fallthrough {
+                        continue;
+                    }
+                    row
+                }
+                Laid::Staged(s) => {
+                    let _ = pass(&mut staged);
+                    self.staged_row(s)?
+                }
+            };
+            bytes = bytes.saturating_add(key.len()).saturating_add(value.len());
+            laid.push(next);
+        }
+        drop(guard);
+        if !after {
+            laid.reverse();
+        }
+        let mut out = std::mem::take(&mut self.bytes);
+        let mut at = std::mem::take(&mut self.at);
+        out.clear();
+        at.clear();
+        for row in &laid {
+            let resolved: Vec<u8>;
+            let (key, value) = match *row {
+                Laid::Committed(c) => {
+                    let (key, value) = rows.row(c)?;
+                    if db.v.has_escrow() {
+                        resolved =
+                            db.v.resolve_escrow_record_at(tree, key, snap.start, value.to_vec())?;
+                        (key, resolved.as_slice())
+                    } else {
+                        (key, value)
+                    }
+                }
+                Laid::Staged(s) => self.staged_row(s)?,
+            };
+            at.push((out.len(), key.len(), value.len()));
+            out.extend_from_slice(key);
+            out.extend_from_slice(value);
+        }
+        self.laid = laid;
+        self.bytes = std::mem::replace(&mut rows.bytes, out);
+        self.at = std::mem::replace(&mut rows.at, at);
+        // Going back, the copy stops at the point: the chain's rows past it in the leaf's span are
+        // read once the walk turns forward.
+        rows.end = after && committed.is_empty() && staged.is_empty();
+        Ok(place)
     }
 }
 
 impl Drop for SpeculativeCursor {
     fn drop(&mut self) {
-        self.clear_rows();
+        self.drop_staged();
     }
 }
 
-fn speculative_row_bytes(key_len: usize, val_len: usize) -> Result<u64> {
+/// The bytes a staged row keeps: its key, its value, and their place.
+fn staged_row_bytes(key_len: usize, val_len: usize) -> Result<u64> {
     let total = key_len
         .checked_add(val_len)
         .and_then(|n| n.checked_add(std::mem::size_of::<(Vec<u8>, Vec<u8>)>()))
@@ -926,19 +1236,9 @@ impl VersionedCursor {
                 let snap = txn.lock().as_ref().ok_or_else(ended)?.snapshot();
                 (snap, Some(txn), None)
             }
-            Access::Speculative { snap, overlay } => (
-                snap,
-                None,
-                Some(Box::new(SpeculativeCursor {
-                    overlay,
-                    source: None,
-                    charged_rows: 0,
-                    cached_seq: u64::MAX,
-                    rows: Vec::new(),
-                    window_start: 0,
-                    window_end: 0,
-                })),
-            ),
+            Access::Speculative { snap, overlay } => {
+                (snap, None, Some(SpeculativeCursor::new(overlay)))
+            }
         };
         let vtree = if speculative.is_some() {
             match db.v.tree_arc(tree, &snap) {
@@ -1040,19 +1340,9 @@ impl VersionedCursor {
                 let snap = txn.lock().as_ref().ok_or_else(ended)?.snapshot();
                 (snap, Some(txn), None)
             }
-            Access::Speculative { snap, overlay } => (
-                snap,
-                None,
-                Some(Box::new(SpeculativeCursor {
-                    overlay,
-                    source: None,
-                    charged_rows: 0,
-                    cached_seq: u64::MAX,
-                    rows: Vec::new(),
-                    window_start: 0,
-                    window_end: 0,
-                })),
-            ),
+            Access::Speculative { snap, overlay } => {
+                (snap, None, Some(SpeculativeCursor::new(overlay)))
+            }
         };
         if speculative.is_none() && self.vtree.current(&self.db.v, Some(snap.start)).is_none() {
             self.vtree = self.db.v.tree_arc(self.tree, &snap)?;
@@ -1166,262 +1456,197 @@ impl VersionedCursor {
         Ok(self.db.v.pool.version(self.rows.leaf)? == self.rows.version)
     }
 
-    /// Refreshes the speculative cursor's merged sorted view of `self.tree` against `self.db` +
-    /// overlay chain whenever the overlay's `mutation_seq` advanced, charging all buffered row
-    /// bytes to the overlay's memory budget source before retention (`CLAUDE.md §2`).
-    fn refresh_speculative_rows(&mut self) -> Result<u64> {
-        let Some(ref mut spec) = self.speculative else {
-            return Err(ended());
-        };
-        let overlay = Arc::clone(&spec.overlay);
-        let guard = overlay.lock();
-        let ov = guard.as_ref().ok_or_else(ended)?;
-        let seq = ov.mutation_seq();
-        if spec.cached_seq == seq {
-            return Ok(seq);
-        }
-        let source = ov.source();
-        spec.clear_rows();
-        spec.source = Some(Arc::clone(&source));
-
-        struct ChargedLiveRows {
-            source: Arc<dyn super::memory::Source>,
-            rows: Vec<(Vec<u8>, Vec<u8>)>,
-            charged: u64,
-        }
-        impl Drop for ChargedLiveRows {
-            fn drop(&mut self) {
-                drop(std::mem::take(&mut self.rows));
-                let refund = self.charged;
-                self.charged = 0;
-                if refund > 0 {
-                    self.source.give(refund);
-                }
-            }
-        }
-        let mut live = ChargedLiveRows {
-            source: Arc::clone(&source),
-            rows: Vec::new(),
-            charged: 0,
-        };
-        if ov.tree_status(self.tree).is_none() {
-            let db = &self.db;
-            let snap = &self.snap;
-            let tree = self.tree;
-            let mut d = Descender::new();
-            db.v.for_each_row_at(&mut d, snap, tree, |k, v| {
-                let resolved = db.v.resolve_escrow_record_at(tree, k, snap.start, v)?;
-                let row_bytes = speculative_row_bytes(k.len(), resolved.len())?;
-                live.source.take("speculative_cursor_rows", row_bytes)?;
-                live.charged = live
-                    .charged
-                    .checked_add(row_bytes)
-                    .ok_or(LimboError::IntegerOverflow)?;
-                live.rows.push((k.to_vec(), resolved));
-                Ok(true)
-            })?;
-        }
-        let overlay_bound = ov.overlay_tree_row_bytes_bound(self.tree)?;
-        if overlay_bound > 0 {
-            live.source.take("speculative_cursor_rows", overlay_bound)?;
-            live.charged = live
-                .charged
-                .checked_add(overlay_bound)
-                .ok_or(LimboError::IntegerOverflow)?;
-        }
-        let cmp = self.order.comparator();
-        let live_rows = std::mem::take(&mut live.rows);
-        let pre_charged = live.charged;
-        let merged = ov.merge_tree_rows(self.tree, live_rows, &*cmp);
-        let mut merged_bytes: u64 = 0;
-        for (k, v) in &merged {
-            merged_bytes = merged_bytes
-                .checked_add(speculative_row_bytes(k.len(), v.len())?)
-                .ok_or(LimboError::IntegerOverflow)?;
-        }
-        if merged_bytes > pre_charged {
-            let extra = merged_bytes.saturating_sub(pre_charged);
-            if let Err(err) = source.take("speculative_cursor_rows", extra) {
-                drop(merged);
-                return Err(err);
-            }
-        } else if pre_charged > merged_bytes {
-            source.give(pre_charged.saturating_sub(merged_bytes));
-        }
-        live.charged = 0;
-        spec.rows = merged;
-        spec.window_start = 0;
-        spec.window_end = 0;
-        spec.charged_rows = merged_bytes;
-        spec.cached_seq = seq;
-        Ok(seq)
-    }
-
-    fn load_speculative_window(
-        &mut self,
-        anchor_idx: usize,
-        forward: bool,
-        seq: u64,
-    ) -> Result<()> {
-        let Some(ref mut spec) = self.speculative else {
-            return Err(ended());
-        };
-        let total = spec.rows.len();
-        if anchor_idx >= total {
-            spec.window_start = total;
-            spec.window_end = total;
-            self.rows.bytes.clear();
-            self.rows.at.clear();
-            self.rows.end = true;
-            self.rows.mutation_seq = seq;
-            self.at = At::Nowhere;
-            return Ok(());
-        }
-        let budget = super::page::PAGE_SIZE;
-        let (win_start, win_end, at_idx) = if forward {
-            let mut end = anchor_idx;
-            let mut bytes = 0usize;
-            while let Some((k, v)) = spec.rows.get(end) {
-                let row_bytes = k.len().saturating_add(v.len());
-                if end > anchor_idx && bytes.saturating_add(row_bytes) > budget {
-                    break;
-                }
-                bytes = bytes.saturating_add(row_bytes);
-                end = end.saturating_add(1);
-            }
-            (anchor_idx, end, 0usize)
-        } else {
-            let mut start = anchor_idx;
-            let mut bytes = 0usize;
-            while let Some((k, v)) = spec.rows.get(start) {
-                let row_bytes = k.len().saturating_add(v.len());
-                if start < anchor_idx && bytes.saturating_add(row_bytes) > budget {
-                    start = start.saturating_add(1);
-                    break;
-                }
-                bytes = bytes.saturating_add(row_bytes);
-                let Some(prev) = start.checked_sub(1) else {
-                    break;
-                };
-                start = prev;
-            }
-            let end = anchor_idx.saturating_add(1);
-            let at = anchor_idx.saturating_sub(start);
-            (start, end, at)
-        };
-        spec.window_start = win_start;
-        spec.window_end = win_end;
-        self.rows.bump_copy();
-        self.rows.exact = false;
-        self.rows.leaf = 0;
-        self.rows.version = 0;
-        self.rows.low = None;
-        self.rows.high = None;
-        self.rows.right = None;
-        self.rows.edge = None;
-        self.rows.end = win_end >= total;
-        self.rows.mutation_seq = seq;
-        self.rows.bytes.clear();
-        self.rows.at.clear();
-        self.rows.joined.row = None;
-        let slice = spec.rows.get(win_start..win_end).unwrap_or(&[]);
-        for (k, v) in slice {
-            self.rows.at.push((self.rows.bytes.len(), k.len(), v.len()));
-            self.rows.bytes.extend_from_slice(k);
-            self.rows.bytes.extend_from_slice(v);
-        }
-        self.at = if self.rows.is_empty() {
-            At::Nowhere
-        } else {
-            At::Row(at_idx)
-        };
-        Ok(())
-    }
-
-    fn speculative_first_after(&mut self, point: &Point<'_>) -> Result<bool> {
-        let seq = self.refresh_speculative_rows()?;
-        let (start_idx, total, from_key, to_key) = {
-            let Some(ref spec) = self.speculative else {
-                return Err(ended());
-            };
-            let mut idx = 0usize;
-            while let Some((k, _)) = spec.rows.get(idx) {
-                if !self.order.before(point, k)? {
-                    break;
-                }
-                idx = idx.saturating_add(1);
-            }
-            let total = spec.rows.len();
-            let from_key: Option<Vec<u8>> = match point {
-                Point::First => None,
-                Point::Below(k) | Point::Above(k) => Some((*k).to_vec()),
-                Point::Last | Point::Probe { .. } => idx
-                    .checked_sub(1)
-                    .and_then(|p| spec.rows.get(p).map(|(k, _)| k.clone())),
-            };
-            let to_key: Option<Vec<u8>> = if idx < total {
-                spec.rows.get(idx).map(|(k, _)| k.clone())
-            } else {
-                None
-            };
-            (idx, total, from_key, to_key)
-        };
-        self.note(from_key.as_deref(), to_key.as_deref())?;
-        if start_idx >= total {
-            self.rows.bytes.clear();
-            self.rows.at.clear();
-            self.rows.mutation_seq = seq;
-            self.at = At::Nowhere;
-            return Ok(false);
-        }
-        self.load_speculative_window(start_idx, true, seq)?;
-        Ok(true)
-    }
-
-    fn speculative_last_before_inner(
+    /// [`VersionedCursor::first_after`] on a speculative cursor: the same walk over the committed
+    /// leaves, the chain's rows laid over each ([`SpeculativeCursor::lay_over`]), its copy at most
+    /// `window` rows. Keeps the span it read past where `noted`.
+    fn speculative_first_after(
         &mut self,
         point: &Point<'_>,
-        record_note: bool,
+        from: Option<OnFrom>,
+        window: usize,
+        noted: bool,
     ) -> Result<bool> {
-        let seq = self.refresh_speculative_rows()?;
-        let (end_idx, from_key, to_key) = {
-            let Some(ref spec) = self.speculative else {
-                return Err(ended());
-            };
-            let mut idx = 0usize;
-            while let Some((k, _)) = spec.rows.get(idx) {
-                if !self.order.before(point, k)? {
-                    break;
-                }
-                idx = idx.saturating_add(1);
-            }
-            let to_key: Option<Vec<u8>> = match point {
-                Point::Last => None,
-                Point::Below(k) | Point::Above(k) => Some((*k).to_vec()),
-                Point::First | Point::Probe { .. } => spec.rows.get(idx).map(|(k, _)| k.clone()),
-            };
-            let from_key: Option<Vec<u8>> = idx
-                .checked_sub(1)
-                .and_then(|last| spec.rows.get(last).map(|(k, _)| k.clone()));
-            (idx, from_key, to_key)
+        let Self {
+            db,
+            tree,
+            order,
+            snap,
+            d,
+            rows,
+            conn,
+            speculative,
+            ..
+        } = self;
+        let spec = speculative.as_deref_mut().ok_or_else(ended)?;
+        let seq = spec.read_staged(*tree, order)?;
+        spec.window = window;
+        let (db, order, snap): (&Database, &KeyOrder, &Snapshot) = (db, order, snap);
+        let walked = Walked {
+            db,
+            snap,
+            tree: *tree,
+            order,
         };
-        if record_note {
-            self.note(from_key.as_deref(), to_key.as_deref())?;
+        let mut before = |key: &[u8]| order.before(point, key);
+        let mut first_edge: Option<Vec<u8>> = None;
+        if spec.hides_committed {
+            rows.copy_nothing();
+            let place = spec.lay_over(rows, walked, &mut before, true)?;
+            first_edge = spec.edge(rows, order, place, true)?;
+        } else {
+            let pool = &db.v.pool;
+            db.v.with_tree_at(*tree, snap, |vt| {
+                let (mut leaf, mut low) = match from {
+                    Some(from) => from,
+                    None => vt.tree().leaf_for(pool, d, &mut before)?,
+                };
+                let mut leaves = 0u64;
+                loop {
+                    vt.tree().read_leaf(pool, leaf, low, &mut before, |l| {
+                        rows.copy(vt, db, snap, l, true, |k| Ok(!order.before(point, k)?))
+                    })?;
+                    let place = spec.lay_over(rows, walked, &mut before, true)?;
+                    if leaves == 0 {
+                        first_edge = spec.edge(rows, order, place, true)?;
+                    }
+                    if !rows.is_empty() {
+                        return Ok(());
+                    }
+                    let Some(right) = rows.right else {
+                        return Ok(());
+                    };
+                    leaves = leaves.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                    if leaves > pool.allocated() {
+                        return Err(corrupt("right links that don't end"));
+                    }
+                    leaf = right;
+                    low = rows.high.take();
+                    stop_if_interrupted(conn)?;
+                }
+            })?;
         }
-        if end_idx == 0 {
-            self.rows.bytes.clear();
-            self.rows.at.clear();
-            self.rows.mutation_seq = seq;
-            self.at = At::Nowhere;
-            return Ok(false);
+        rows.mutation_seq = seq;
+        let found = !rows.is_empty();
+        self.at = if found { At::Row(0) } else { At::Nowhere };
+        if noted {
+            let from_key = match point {
+                Point::First => None,
+                Point::Below(k) | Point::Above(k) => Some(*k),
+                Point::Last | Point::Probe { .. } => first_edge.as_deref(),
+            };
+            let to = if found { Some(self.rows.key(0)?) } else { None };
+            self.note(from_key, to)?;
         }
-        let last = end_idx.saturating_sub(1);
-        self.load_speculative_window(last, false, seq)?;
-        Ok(true)
+        Ok(found)
     }
 
-    fn speculative_last_before(&mut self, point: &Point<'_>) -> Result<bool> {
-        self.speculative_last_before_inner(point, true)
+    /// [`VersionedCursor::last_before`] on a speculative cursor, as
+    /// [`VersionedCursor::speculative_first_after`] is its other way.
+    fn speculative_last_before(
+        &mut self,
+        point: &Point<'_>,
+        window: usize,
+        noted: bool,
+    ) -> Result<bool> {
+        let Self {
+            db,
+            tree,
+            order,
+            snap,
+            d,
+            rows,
+            conn,
+            speculative,
+            ..
+        } = self;
+        let spec = speculative.as_deref_mut().ok_or_else(ended)?;
+        let seq = spec.read_staged(*tree, order)?;
+        spec.window = window;
+        let (db, order, snap): (&Database, &KeyOrder, &Snapshot) = (db, order, snap);
+        let walked = Walked {
+            db,
+            snap,
+            tree: *tree,
+            order,
+        };
+        let mut first_edge: Option<Vec<u8>> = None;
+        if spec.hides_committed {
+            rows.copy_nothing();
+            let mut before = |key: &[u8]| order.before(point, key);
+            let place = spec.lay_over(rows, walked, &mut before, false)?;
+            first_edge = spec.edge(rows, order, place, false)?;
+        } else {
+            let pool = &db.v.pool;
+            db.v.with_tree_at(*tree, snap, |vt| {
+                // The point, then just short of the lower bound of each leaf found with no row
+                // before it: each lower than the last, so the walk ends within the leaves.
+                let mut bound: Option<Vec<u8>> = None;
+                let mut leaves = 0u64;
+                loop {
+                    let short = |key: &[u8]| match &bound {
+                        None => order.before(point, key),
+                        Some(b) => Ok(order.order(key, b)? == Ordering::Less),
+                    };
+                    let mut before = short;
+                    let (leaf, low) = vt.tree().leaf_for(pool, d, &mut before)?;
+                    vt.tree().read_leaf(pool, leaf, low, &mut before, |l| {
+                        rows.copy(vt, db, snap, l, false, short)
+                    })?;
+                    let place = spec.lay_over(rows, walked, &mut before, false)?;
+                    if leaves == 0 {
+                        first_edge = spec.edge(rows, order, place, false)?;
+                    }
+                    if !rows.is_empty() {
+                        return Ok(());
+                    }
+                    let Some(low) = rows.low.take() else {
+                        return Ok(());
+                    };
+                    leaves = leaves.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                    if leaves > pool.allocated() {
+                        return Err(corrupt("lower bounds that don't end"));
+                    }
+                    bound = Some(low);
+                    stop_if_interrupted(conn)?;
+                }
+            })?;
+        }
+        rows.mutation_seq = seq;
+        let last = rows.len().checked_sub(1);
+        self.at = last.map_or(At::Nowhere, At::Row);
+        if noted {
+            let to_key = match point {
+                Point::Last => None,
+                Point::Below(k) | Point::Above(k) => Some(*k),
+                Point::First | Point::Probe { .. } => first_edge.as_deref(),
+            };
+            let from = last.map(|last| self.rows.key(last)).transpose()?;
+            self.note(from, to_key)?;
+        }
+        Ok(last.is_some())
+    }
+
+    /// Where a speculative walk forward goes on from past its copy's last row: that row's key, and
+    /// the rest of its leaf, or the leaf right of it; `None` where the tree ends.
+    fn past_copy(&mut self) -> Result<Option<(Vec<u8>, OnFrom)>> {
+        let Some(last) = self.rows.len().checked_sub(1) else {
+            return Ok(None);
+        };
+        let key = self.rows.key(last)?.to_vec();
+        if !self.rows.end {
+            return Ok(Some((key, (self.rows.leaf, self.rows.low.clone()))));
+        }
+        Ok(self
+            .rows
+            .right
+            .map(|right| (key, (right, self.rows.high.take()))))
+    }
+
+    /// The window of a speculative walk's next copy ([`SpeculativeCursor::window`]).
+    fn wider(&self) -> usize {
+        self.speculative
+            .as_ref()
+            .map_or(1, |spec| spec.window.saturating_mul(2))
     }
 
     /// Seals any active unsealed parallel epoch and renews the snapshot of an autocommit write
@@ -1459,7 +1684,7 @@ impl VersionedCursor {
         from: Option<(u64, Option<Vec<u8>>)>,
     ) -> Result<bool> {
         if self.speculative.is_some() {
-            return self.speculative_first_after(point);
+            return self.speculative_first_after(point, from, 1, true);
         }
         let _ = self.ensure_unsealed_visible_if_fresh()?;
         let mutation_seq = self.current_mutation_seq().unwrap_or(u64::MAX);
@@ -1525,7 +1750,7 @@ impl VersionedCursor {
     /// found one.
     fn last_before(&mut self, point: &Point<'_>) -> Result<bool> {
         if self.speculative.is_some() {
-            return self.speculative_last_before(point);
+            return self.speculative_last_before(point, 1, true);
         }
         let _ = self.ensure_unsealed_visible_if_fresh()?;
         let mutation_seq = self.current_mutation_seq().unwrap_or(u64::MAX);
@@ -1596,7 +1821,7 @@ impl VersionedCursor {
         let _ = self.ensure_unsealed_visible_if_fresh()?;
         let txn = self.txn.take();
         let found = if self.speculative.is_some() {
-            self.speculative_last_before_inner(&Point::Last, false)
+            self.speculative_last_before(&Point::Last, 1, false)
         } else {
             self.last_before(&Point::Last)
         };
@@ -1621,7 +1846,7 @@ impl VersionedCursor {
         let saved_snap = self.snap;
         self.snap = saved_snap.committed_only();
         let found = if self.speculative.is_some() {
-            self.speculative_last_before_inner(&Point::Last, false)
+            self.speculative_last_before(&Point::Last, 1, false)
         } else {
             self.last_before(&Point::Last)
         };
@@ -1641,7 +1866,7 @@ impl VersionedCursor {
     /// range read `[last_key, +inf)` (or full tree when empty) so concurrent tail inserts
     /// conflict deterministically under Raft OCC rebase.
     fn speculative_largest_rowid_recording_tail(&mut self) -> Result<Option<i64>> {
-        let found = self.speculative_last_before_inner(&Point::Last, true)?;
+        let found = self.speculative_last_before(&Point::Last, 1, true)?;
         let rowid = if found { self.rowid_now()? } else { None };
         self.record_stale();
         self.at = At::Nowhere;
@@ -1825,16 +2050,14 @@ impl VersionedCursor {
                         self.at = At::Row(next);
                         return Ok(());
                     }
-                    if let Some(ref spec) = self.speculative {
-                        let next_global = spec.window_end;
-                        let seq = spec.cached_seq;
-                        let cur_key = self.rows.key(i)?.to_vec();
-                        if let Some((next_key, _)) = spec.rows.get(next_global) {
-                            let next_key = next_key.clone();
-                            self.note(Some(&cur_key), Some(&next_key))?;
-                            return self.load_speculative_window(next_global, true, seq);
-                        }
-                        return self.note(Some(&cur_key), None);
+                    if self.speculative.is_some() {
+                        let Some((key, from)) = self.past_copy()? else {
+                            return self.note(Some(self.rows.key(i)?), None);
+                        };
+                        let (point, window) = (Point::Above(&key), self.wider());
+                        return self
+                            .speculative_first_after(&point, Some(from), window, true)
+                            .map(|_| ());
                     }
                     // Past the copy's last row, where the copy stops short of the leaf's end
                     // (copied going back): the rest of this leaf, then on (T-NS.1.1).
@@ -1874,17 +2097,12 @@ impl VersionedCursor {
                         self.at = At::Row(prev);
                         return Ok(());
                     }
-                    if let Some(ref spec) = self.speculative {
-                        let cur_key = self.rows.key(i)?.to_vec();
-                        let seq = spec.cached_seq;
-                        if let Some(prev_global) = spec.window_start.checked_sub(1) {
-                            if let Some((prev_key, _)) = spec.rows.get(prev_global) {
-                                let prev_key = prev_key.clone();
-                                self.note(Some(&prev_key), Some(&cur_key))?;
-                                return self.load_speculative_window(prev_global, false, seq);
-                            }
-                        }
-                        return self.note(None, Some(&cur_key));
+                    if self.speculative.is_some() {
+                        let key = self.rows.key(i)?.to_vec();
+                        let (point, window) = (Point::Below(&key), self.wider());
+                        return self
+                            .speculative_last_before(&point, window, true)
+                            .map(|_| ());
                     }
                 }
                 CursorKey::from_slice(self.rows.key(i)?)
@@ -2813,10 +3031,11 @@ impl VersionedCursor {
     }
 
     fn put(&mut self, key: &[u8], value: &[u8], table_rowid: Option<i64>) -> Result<()> {
-        if let Some(ref spec) = self.speculative {
+        if let Some(ref mut spec) = self.speculative {
             let (head, chunks) = overflow::split(key, value)?;
             let mut guard = spec.overlay.lock();
             let ov = guard.as_mut().ok_or_else(ended)?;
+            let was = ov.mutation_seq();
             // Clean up any excess overflow chunks beyond the new chunk count.
             let prev_had_overflow = match ov.lookup(self.tree, key) {
                 OverlayLookup::Put(prev) => overflow::continues(key, prev),
@@ -2870,6 +3089,9 @@ impl VersionedCursor {
                 }
             }
             ov.put(self.tree, key.to_vec(), head.to_vec())?;
+            let now = ov.mutation_seq();
+            drop(guard);
+            spec.follow((was, now), &self.order, key, Some(head))?;
             return self.order.check();
         }
         let txn = self.txn()?;
@@ -2881,9 +3103,10 @@ impl VersionedCursor {
     }
 
     fn remove(&mut self, key: &[u8]) -> Result<()> {
-        if let Some(ref spec) = self.speculative {
+        if let Some(ref mut spec) = self.speculative {
             let mut guard = spec.overlay.lock();
             let ov = guard.as_mut().ok_or_else(ended)?;
+            let was = ov.mutation_seq();
             let prev_had_overflow = match ov.lookup(self.tree, key) {
                 OverlayLookup::Put(prev) => overflow::continues(key, prev),
                 OverlayLookup::Removed | OverlayLookup::TreeNewEmpty => false,
@@ -2929,6 +3152,9 @@ impl VersionedCursor {
                 }
             }
             ov.remove(self.tree, key.to_vec())?;
+            let now = ov.mutation_seq();
+            drop(guard);
+            spec.follow((was, now), &self.order, key, None)?;
             return self.order.check();
         }
         let txn = self.txn()?;
@@ -3184,10 +3410,25 @@ impl VersionedCursor {
         // A count reads every row and every gap: the whole tree, kept once.
         self.note(None, None)?;
         if self.speculative.is_some() {
-            let _ = self.refresh_speculative_rows()?;
-            let count = self.speculative.as_ref().map_or(0, |spec| spec.rows.len());
+            let mut n = 0usize;
+            let mut found = self.speculative_first_after(&Point::First, None, usize::MAX, false)?;
+            while found {
+                stop_if_interrupted(&self.conn)?;
+                n = n
+                    .checked_add(self.rows.len())
+                    .ok_or(LimboError::IntegerOverflow)?;
+                found = match self.past_copy()? {
+                    Some((key, from)) => self.speculative_first_after(
+                        &Point::Above(&key),
+                        Some(from),
+                        usize::MAX,
+                        false,
+                    )?,
+                    None => false,
+                };
+            }
             self.at = At::Nowhere;
-            return Ok(count);
+            return Ok(n);
         }
         let _ = self.ensure_unsealed_visible_if_fresh()?;
         let held;
@@ -3211,7 +3452,7 @@ impl VersionedCursor {
         self.note(None, None)?;
         let mut n = 0u64;
         let mut keys: Vec<Vec<u8>> = Vec::new();
-        let mut found = self.first_after(&Point::First, None)?;
+        let mut found = self.clear_from(&Point::First)?;
         while found {
             stop_if_interrupted(&self.conn)?;
             keys.clear();
@@ -3223,10 +3464,19 @@ impl VersionedCursor {
                 n = n.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
             }
             let Some(last) = keys.last() else { break };
-            found = self.first_after(&Point::Above(last), None)?;
+            found = self.clear_from(&Point::Above(last))?;
         }
         self.at = At::Nowhere;
         Ok(n)
+    }
+
+    /// The next rows past `point` for [`VersionedCursor::clear_rows`], which has kept the whole tree
+    /// as read.
+    fn clear_from(&mut self, point: &Point<'_>) -> Result<bool> {
+        if self.speculative.is_some() {
+            return self.speculative_first_after(point, None, usize::MAX, false);
+        }
+        self.first_after(point, None)
     }
 
     fn rowid_now(&mut self) -> Result<Option<i64>> {
@@ -4352,5 +4602,340 @@ mod tests {
             );
         }
         assert_eq!(now(w.count()), 6);
+    }
+
+    /// `[value, rowid]` rows committed under `rowids` in a table's tree.
+    fn committed_rows(rowids: &[i64]) -> (Arc<Database>, u64, Arc<Pager>) {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let engine = crate::Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = engine.connect(ConnectOpts::new()).unwrap();
+        let pager = conn.pager.load().clone();
+        let db = Arc::new(
+            Database::open(Arc::new(Simulated::new(23, 1).unwrap()), 4_000, 1, || {
+                KeyOrder::rowid().comparator()
+            })
+            .unwrap(),
+        );
+        let mut d = Descender::new();
+        let tree = db
+            .make_tree(&mut d, KeyOrder::rowid().comparator())
+            .unwrap();
+        let txn = Arc::new(Mutex::new(Some(db.begin().unwrap())));
+        let mut w = VersionedCursor::new(
+            db.clone(),
+            tree,
+            KeyOrder::rowid(),
+            Access::Write(txn.clone()),
+            pager.clone(),
+        )
+        .unwrap();
+        for rowid in rowids {
+            now(w.insert(&BTreeKey::new_table_rowid(
+                *rowid,
+                Some(&int_entry(*rowid, *rowid)),
+            )));
+        }
+        drop(w);
+        let txn = txn.lock().take().unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        (db, tree, pager)
+    }
+
+    /// An empty overlay over `parent` at `snap`, charged to `source`.
+    fn overlay(
+        source: &Arc<crate::storage::versioned::memory::Capped>,
+        parent: Option<Arc<VersionedOverlay>>,
+        snap: &Snapshot,
+    ) -> VersionedOverlay {
+        let source: Arc<dyn crate::storage::versioned::memory::Source> = source.clone();
+        let header = crate::storage::versioned::txn_arena::HeaderMetadata::default();
+        VersionedOverlay::new(source, parent, snap.start, 0, header, 8)
+    }
+
+    /// The next number under `bound` of a seeded run (Marsaglia's xorshift64).
+    fn next_under(seed: &mut u64, bound: i64) -> i64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed % bound as u64) as i64
+    }
+
+    /// The row the cursor is on, as `(rowid, value)` read from its record.
+    fn row_at(c: &mut VersionedCursor) -> Option<(i64, i64)> {
+        let rowid = now(c.rowid())?;
+        let record = now(c.record()).expect("a row without its record");
+        match record.get_values().unwrap().as_slice() {
+            [ValueRef::Numeric(Numeric::Integer(value)), _] => Some((rowid, *value)),
+            other => panic!("not [value, rowid]: {other:?}"),
+        }
+    }
+
+    /// Do: commit 1,500 rows; stage over them a chain of three overlays, each putting rows again,
+    /// putting new ones and removing others, a run of 300 rowids among them; then, as a `BTreeMap`
+    /// does beside it, seek a speculative cursor by every comparison and to both ends, walk it on
+    /// and back, and change rows under it, for eight seeds. Expect: the map's row at every step, its
+    /// count at the end, and every byte the chain and its cursor were charged given back (W12B-1,
+    /// `AC-NS.2.1`).
+    #[test]
+    fn a_speculative_cursor_walks_its_chain_over_the_committed_rows_as_one_table() {
+        use std::collections::BTreeMap;
+        use std::ops::Bound::{Excluded, Unbounded};
+        let rows: Vec<i64> = (0..1_500).map(|i| i * 2).collect();
+        let mut past_an_empty_leaf = 0;
+        for seed in 1..=8u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let (db, tree, pager) = committed_rows(&rows);
+            let snap = db.snapshot().unwrap();
+            let source = Arc::new(crate::storage::versioned::memory::Capped::new(1 << 30));
+            let mut model: BTreeMap<i64, i64> = rows.iter().map(|r| (*r, *r)).collect();
+            let mut parent = None;
+            let mut top = None;
+            for layer in 0..3 {
+                let mut ov = overlay(&source, parent.take(), &snap);
+                for i in 0..200 {
+                    let rowid = next_under(&mut rng, 3_040) - 20;
+                    let key = rowid_key(rowid).to_vec();
+                    if next_under(&mut rng, 3) == 0 {
+                        ov.remove(tree, key).unwrap();
+                        model.remove(&rowid);
+                    } else {
+                        let value = (layer + 1) * 10_000 + i;
+                        let record = int_entry(value, rowid).get_payload().to_vec();
+                        ov.put(tree, key, record).unwrap();
+                        model.insert(rowid, value);
+                    }
+                }
+                // The last layer's run ends at the greatest committed rowid, so `last` steps back
+                // over leaves with no row left.
+                let from = if layer == 2 {
+                    2_700
+                } else {
+                    next_under(&mut rng, 2_700)
+                };
+                for rowid in from..from + 300 {
+                    ov.remove(tree, rowid_key(rowid).to_vec()).unwrap();
+                    model.remove(&rowid);
+                }
+                if layer == 2 {
+                    top = Some(ov);
+                } else {
+                    parent = Some(ov.into_resolved_commit().overlay);
+                }
+            }
+            let shared = Arc::new(Mutex::new(top));
+            let mut c = VersionedCursor::new(
+                db.clone(),
+                tree,
+                KeyOrder::rowid(),
+                Access::Speculative {
+                    snap,
+                    overlay: shared.clone(),
+                },
+                pager,
+            )
+            .unwrap();
+            for round in 0..250i64 {
+                let probe = next_under(&mut rng, 3_060) - 30;
+                let seek = next_under(&mut rng, 7);
+                let mut want = match seek {
+                    0 => model.range(probe..).next(),
+                    1 => model.range((Excluded(probe), Unbounded)).next(),
+                    2 => model.range(..=probe).next_back(),
+                    3 => model.range(..probe).next_back(),
+                    4 => model.get_key_value(&probe),
+                    5 => model.iter().next(),
+                    _ => model.iter().next_back(),
+                }
+                .map(|(k, v)| (*k, *v));
+                let key = SeekKey::TableRowId(probe);
+                match seek {
+                    0 => drop(c.seek(key, SeekOp::GE { eq_only: false }).unwrap()),
+                    1 => drop(c.seek(key, SeekOp::GT).unwrap()),
+                    2 => drop(c.seek(key, SeekOp::LE { eq_only: false }).unwrap()),
+                    3 => drop(c.seek(key, SeekOp::LT).unwrap()),
+                    4 => drop(c.seek(key, SeekOp::GE { eq_only: true }).unwrap()),
+                    5 => now(c.rewind()),
+                    _ => now(c.last()),
+                }
+                assert_eq!(
+                    row_at(&mut c),
+                    want,
+                    "seed {seed} round {round} seek {seek} {probe}"
+                );
+                let mut forward = next_under(&mut rng, 2) == 0;
+                for step in 0..next_under(&mut rng, 120) {
+                    let Some((here, _)) = want else { break };
+                    match next_under(&mut rng, 24) {
+                        0 => {
+                            now(c.delete());
+                            model.remove(&here);
+                        }
+                        1 => {
+                            let value = 90_000 + round;
+                            let entry = int_entry(value, here);
+                            now(c.insert(&BTreeKey::new_table_rowid(here, Some(&entry))));
+                            model.insert(here, value);
+                        }
+                        2 => forward = !forward,
+                        _ => {}
+                    }
+                    let next = if forward {
+                        now(c.next());
+                        model.range((Excluded(here), Unbounded)).next()
+                    } else {
+                        now(c.prev());
+                        model.range(..here).next_back()
+                    };
+                    want = next.map(|(k, v)| (*k, *v));
+                    if want.is_some_and(|(there, _)| (there - here).abs() > 250) {
+                        past_an_empty_leaf += 1;
+                    }
+                    assert_eq!(
+                        row_at(&mut c),
+                        want,
+                        "seed {seed} round {round} step {step} from {here}, forward {forward}"
+                    );
+                }
+            }
+            assert_eq!(now(c.count()), model.len(), "seed {seed}");
+            drop(c);
+            shared.lock().take();
+            assert_eq!(source.held(), 0, "seed {seed}: bytes still charged");
+        }
+        assert!(past_an_empty_leaf > 0, "no walk crossed a leaf left empty");
+    }
+
+    /// Do: over 600 committed rows, and over a tree the chain itself made and filled with 600, take
+    /// the span a speculative cursor keeps for a seek each way, a step each way, the last row and a
+    /// seek past the ends. Expect: from the row or key it started at to the row it stopped on, and
+    /// to the tree's end where it found none, so a commit that puts or changes a row there is
+    /// refused and none elsewhere is (W12B-1, `AC-NS.2.1`, T-G8.4.1).
+    #[test]
+    fn a_speculative_cursor_keeps_exactly_the_spans_it_reads() {
+        let rows: Vec<i64> = (0..600).map(|i| i * 10).collect();
+        let (db, live, pager) = committed_rows(&rows);
+        let snap = db.snapshot().unwrap();
+        let source = Arc::new(crate::storage::versioned::memory::Capped::new(1 << 30));
+        for made in [false, true] {
+            let mut ov = overlay(&source, None, &snap);
+            let tree = if made {
+                let tree = ov.make_tree(true, u64::MAX).unwrap();
+                for rowid in &rows {
+                    let record = int_entry(*rowid, *rowid).get_payload().to_vec();
+                    ov.put(tree, rowid_key(*rowid).to_vec(), record).unwrap();
+                }
+                tree
+            } else {
+                live
+            };
+            // The greatest row goes, so the last is one the chain leaves.
+            ov.remove(tree, rowid_key(5_990).to_vec()).unwrap();
+            let shared = Arc::new(Mutex::new(Some(ov)));
+            let mut c = VersionedCursor::new(
+                db.clone(),
+                tree,
+                KeyOrder::rowid(),
+                Access::Speculative {
+                    snap,
+                    overlay: shared.clone(),
+                },
+                pager.clone(),
+            )
+            .unwrap();
+            let seek = |c: &mut VersionedCursor, rowid: i64, op: SeekOp| {
+                drop(c.seek(SeekKey::TableRowId(rowid), op).unwrap());
+            };
+            seek(&mut c, 1_005, SeekOp::GE { eq_only: false });
+            now(c.next());
+            seek(&mut c, 1_005, SeekOp::LE { eq_only: false });
+            now(c.prev());
+            seek(&mut c, 5_980, SeekOp::GT);
+            seek(&mut c, 0, SeekOp::LT);
+            now(c.last());
+            assert_eq!(
+                c.next_rowid_after(None).unwrap(),
+                Some((5_981, Some(5_980)))
+            );
+            assert_eq!(c.largest_rowid().unwrap(), Some(5_980));
+            seek(&mut c, 2_000, SeekOp::GE { eq_only: true });
+            drop(c);
+            let read = shared
+                .lock()
+                .take()
+                .unwrap()
+                .into_resolved_commit()
+                .read_set;
+            let rowid = |key: &Vec<u8>| key_rowid(key).unwrap();
+            let spans: Vec<(Option<i64>, Option<i64>)> = read
+                .read_ranges
+                .iter()
+                .map(|r| (r.start.as_ref().map(rowid), r.end.as_ref().map(rowid)))
+                .collect();
+            assert_eq!(
+                spans,
+                [
+                    (Some(1_005), Some(1_010)),
+                    (Some(1_010), Some(1_020)),
+                    (Some(1_000), Some(1_005)),
+                    (Some(990), Some(1_000)),
+                    (Some(5_980), None),
+                    (None, Some(0)),
+                    (Some(5_980), None),
+                    (Some(5_980), None),
+                ],
+                "made {made}"
+            );
+            assert_eq!(read.read_keys, [(tree, rowid_key(2_000).to_vec())]);
+        }
+    }
+
+    /// Do: drop in an overlay a tree of 600 committed rows and read it with a speculative cursor;
+    /// beside it, read one the chain made and left empty. Expect: no row any way, a first rowid of
+    /// 1, and the whole tree kept as read (W12B-1, `AC-NS.2.1`).
+    #[test]
+    fn a_speculative_cursor_reads_no_row_of_a_tree_its_chain_dropped_or_left_empty() {
+        let rows: Vec<i64> = (1..=600).collect();
+        let (db, live, pager) = committed_rows(&rows);
+        let snap = db.snapshot().unwrap();
+        let source = Arc::new(crate::storage::versioned::memory::Capped::new(1 << 30));
+        for dropped in [false, true] {
+            let mut ov = overlay(&source, None, &snap);
+            let tree = if dropped {
+                ov.put(live, rowid_key(9).to_vec(), vec![1]).unwrap();
+                ov.drop_tree(live).unwrap();
+                live
+            } else {
+                ov.make_tree(true, u64::MAX).unwrap()
+            };
+            let shared = Arc::new(Mutex::new(Some(ov)));
+            let mut c = VersionedCursor::new(
+                db.clone(),
+                tree,
+                KeyOrder::rowid(),
+                Access::Speculative {
+                    snap,
+                    overlay: shared.clone(),
+                },
+                pager.clone(),
+            )
+            .unwrap();
+            now(c.rewind());
+            assert_eq!(now(c.rowid()), None);
+            now(c.last());
+            assert_eq!(now(c.rowid()), None);
+            assert_eq!(now(c.count()), 0);
+            assert_eq!(c.next_rowid_after(None).unwrap(), Some((1, None)));
+            drop(c);
+            let read = shared
+                .lock()
+                .take()
+                .unwrap()
+                .into_resolved_commit()
+                .read_set;
+            assert!(read
+                .read_ranges
+                .iter()
+                .all(|r| r.tree == tree && r.start.is_none() && r.end.is_none()));
+        }
     }
 }

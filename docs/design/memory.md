@@ -49,7 +49,8 @@ when it drops).
   unused bytes counted as its own, and a charge past the whole limit is judged by its own bytes:
   refused from one reading, with no reclaim.
 - **Idle credit.** A holder short of room (`Budget::take`, `Budget::take_until`,
-  `StorageMemory::take`) takes every lease's spare back (`Budget::reclaim`), with the engine's
+  `StorageMemory::take` / `Budget::storage_reserve`) takes every shard's idle credit (including
+  `Use::Caches` storage credit) and every lease's spare back (`Budget::reclaim`), with the engine's
   version budgets' idle credit, before it is refused or waits. While a holder waits for room
   (`Budget::take_until` counts it in `pressure_waiters` before it reclaims), a lease keeps no spare:
   a charge given back goes straight to the budget, and a lease short of bytes takes only the
@@ -179,6 +180,18 @@ picked constants):
   session to another shard at the lease's first charge or give-back there, the whole of it before either
   changes it, so none stays counted on the shard it left. Off-shard `Lease`s retain their existing
   `Arc<Spare>` path unchanged.
+- **Storage credit slots (`Budget::storage_take` / `Budget::storage_give`, `StorageSlot`).**
+  `StorageMemory` (`Use::Caches`) charges through its thread's `ShardSlot` (`storage: StorageSlot {
+  taken, given, grant }` paired with `slot.of(Use::Caches).credit`). Because versioned storage may
+  allocate on one thread and drop on another, each `StorageSlot` accumulates wrapping `taken` and
+  `given` totals separately, and `Budget::held(Use::Caches)` subtracts `sum(given)` from `sum(taken)`.
+  A charge within the slot's `Use::Caches` credit succeeds with one CAS and zero OS readings; on a
+  miss, `storage_take` reserves up to `2 * slot.storage.grant` (bounded so total idle `Use::Caches`
+  credit never exceeds `held(Use::Caches)`, and zero ahead while any `take_until` waiter is active)
+  via `storage_reserve`, reclaiming all shard/lease/engine idle credit before refusing. `storage_give`
+  retains freed bytes up to the slot's last `grant` as local credit (or returns all bytes immediately
+  while `waited_on()`). Every `StorageSlot` credit is swept by `Budget::reclaim()` before any lease's
+  spare.
 - **What an ask is, and what it holds (`AC-MB.1.1`, `AC-MB.1.2`).** An ask is a charge for bytes not granted
   yet: it reads the limit and the resident bytes, every time. Credit is bytes granted already, and a charge
   within it asks nothing. So that this passes no limit, every grant holds to
@@ -217,3 +230,20 @@ picked constants):
   warmup; a holder refused or starved while idle shard credit could cover it; shard credit retained
   while a `take_until` waiter blocks; a grant after which the resident bytes and the credit together pass the
   limit read for it; or bytes counted for a session that ended, on whichever shards it ran.
+
+## Decision 6: what a replica's database log leaves unflushed is an append's bytes (`W12B-1-FIX1`)
+
+A replica applies entries to its database before that database's own log is flushed, and since 2026-12-11 a flush waits
+until the raft log has been still (replication.md, "Decision (`W12B-1-FIX1`)"). What is applied and not yet flushed
+waits in the database's redo buffers, so the wait needs a bound.
+
+- **The bound.** A flush is asked at once, still or not, when the applied bytes no flush covers reach the core's
+  `max_size_per_msg` (`Actor::flush`). Past that stands only what one drive applies before the owner looks again
+  (`max_committed_size_per_ready`) and what it applies while the flush asked for is out, as before this decision.
+- **Why that number.** It is what one append carries, so applying one command may leave as much unflushed whatever the
+  rule. It is derived and not picked (`wire_page`): the smaller of a message that carries one command whole and the
+  wire record's bound, less the record's own bytes. The wire's bound comes from the memory budget's room (QB.1) and is
+  set again as that room moves (`Actor::rebound`), so a member short of memory flushes sooner.
+- **On overflow** nothing is refused or dropped. The flush is asked for, and the owner goes on applying while it runs.
+- **What would falsify it.** A member whose applied bytes not covered by a flush pass `max_size_per_msg` at the end of
+  a step with no flush out.

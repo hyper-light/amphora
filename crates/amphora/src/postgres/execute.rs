@@ -16,14 +16,25 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use amphora_engine::dialect::postgres::{from_engine, to_engine};
+use amphora_engine::storage::versioned::blink::Descender;
+use amphora_engine::storage::versioned::cursor::rowid_key;
+use amphora_engine::storage::versioned::escrow_bamboo::{
+    EscrowEligibility, EscrowSpec, Guard, IntDomain, classify_escrow_spec_bounds,
+    patch_record_int_column, read_record_int_column,
+};
 use amphora_engine::storage::versioned::memory::Source;
+use amphora_engine::storage::versioned::overflow;
 use amphora_engine::storage::versioned::switch::{DurableFence, Level, Storage};
 use amphora_engine::storage::versioned::txn_policy::TxnPolicy;
-use amphora_engine::storage::versioned::version::{ResolvedCommit, VersionedOverlay};
+use amphora_engine::storage::versioned::version::{
+    OverlayLookup, ResolvedCommit, SharedSpeculative, VersionedOverlay,
+};
 use amphora_engine::{
     BulkInsertOpts, CompletionError, ConnectOpts, Connection, FkCheckMode, LimboError, PlatformIO,
     PostgresDialect, Statement, StepResult, Value,
 };
+use amphora_engine_parser::ast as engine_ast;
+use amphora_engine_parser::parser::Parser as EngineParser;
 use amphora_pg_analysis::datetime::TimeZone;
 use amphora_pg_analysis::stmt::Command;
 use amphora_pg_analysis::utility::{Effect, Utility};
@@ -85,6 +96,9 @@ struct ReplicatedSpec {
     /// it to the ones after them.
     written: Vec<Written>,
     overlay: Option<Arc<VersionedOverlay>>,
+    /// Live overlay handle for the currently open speculative step (enables zero-read-pollution
+    /// lookup for blind commutative `Op::EscrowAdd` staging).
+    active_overlay: SharedSpeculative,
     /// Whether it changed the catalog: its statements then read one snapshot from there on, and its
     /// commit is checked for all it read since, as [`Executor::change_schema`] has it.
     changed_catalog: bool,
@@ -169,6 +183,24 @@ fn ends_block(sql: &str) -> bool {
         .any(|word| words.eq_ignore_ascii_case(word))
 }
 
+fn is_pure_tx_control(sql: &str) -> bool {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.contains(';') {
+        return false;
+    }
+    if ends_block(trimmed) {
+        return true;
+    }
+    [
+        "begin",
+        "begin work",
+        "begin transaction",
+        "start transaction",
+    ]
+    .iter()
+    .any(|word| trimmed.eq_ignore_ascii_case(word))
+}
+
 /// The bytes a resolved row operation holds.
 fn op_bytes(op: &amphora_engine::storage::versioned::redo::Op) -> usize {
     use amphora_engine::storage::versioned::redo::Op;
@@ -179,6 +211,373 @@ fn op_bytes(op: &amphora_engine::storage::versioned::redo::Op) -> usize {
         Op::Made { .. } | Op::Dropped { .. } | Op::Header(_) | Op::EpochSeal { .. } => 0,
     };
     std::mem::size_of::<Op>().saturating_add(row)
+}
+
+#[derive(Clone, Copy)]
+enum PgEscrowRoute {
+    Rowid,
+    UniqueIntIndex(u64),
+}
+
+fn pg_col_escrow_domain(col: &amphora_engine::schema::Column) -> Option<IntDomain> {
+    if col.is_generated() || col.array_dimensions() != 0 || !col.ty_params.is_empty() {
+        return None;
+    }
+    let ct = amphora_pg_catalog::column_type(&col.ty_str, &[]).ok()?;
+    match ct.oid {
+        type_oid::INT4 => Some(IntDomain::Int4),
+        type_oid::INT8 => Some(IntDomain::Int8),
+        _ => None,
+    }
+}
+
+fn pg_pk_fits_column_domain(col: &amphora_engine::schema::Column, value: i64) -> bool {
+    if col.array_dimensions() != 0 || !col.ty_params.is_empty() {
+        return false;
+    }
+    let Ok(ct) = amphora_pg_catalog::column_type(&col.ty_str, &[]) else {
+        return false;
+    };
+    match ct.oid {
+        type_oid::INT2 => i16::try_from(value).is_ok(),
+        type_oid::INT4 => i32::try_from(value).is_ok(),
+        type_oid::INT8 => true,
+        _ => false,
+    }
+}
+
+fn peel_engine_parens(mut expr: &engine_ast::Expr) -> &engine_ast::Expr {
+    while let engine_ast::Expr::Parenthesized(inner) = expr {
+        match inner.as_slice() {
+            [only] => expr = only.as_ref(),
+            _ => break,
+        }
+    }
+    expr
+}
+
+fn extract_engine_i64_operand(
+    expr: &engine_ast::Expr,
+    param: &dyn Fn(std::num::NonZeroU32) -> Option<i64>,
+) -> Option<i64> {
+    let mut negated = false;
+    let mut cur = peel_engine_parens(expr);
+    let raw = loop {
+        match cur {
+            engine_ast::Expr::Unary(engine_ast::UnaryOperator::Negative, inner) => {
+                negated = !negated;
+                cur = peel_engine_parens(inner);
+            }
+            engine_ast::Expr::Unary(engine_ast::UnaryOperator::Positive, inner) => {
+                cur = peel_engine_parens(inner);
+            }
+            engine_ast::Expr::Literal(engine_ast::Literal::Numeric(text)) => {
+                break text.parse::<i64>().ok()?;
+            }
+            engine_ast::Expr::Variable(variable) => break param(variable.index)?,
+            _ => return None,
+        }
+    };
+    if negated {
+        raw.checked_neg()
+    } else {
+        Some(raw)
+    }
+}
+
+fn strip_simple_leaf_qualifier(
+    expr: &engine_ast::Expr,
+    table_name: &str,
+    alias: Option<&str>,
+) -> Option<engine_ast::Expr> {
+    let cur = peel_engine_parens(expr);
+    match cur {
+        engine_ast::Expr::Id(_)
+        | engine_ast::Expr::Name(_)
+        | engine_ast::Expr::Literal(_)
+        | engine_ast::Expr::Variable(_) => Some(cur.clone()),
+        engine_ast::Expr::Qualified(tbl, col) => {
+            let matches_tbl = tbl.as_str().eq_ignore_ascii_case(table_name)
+                || alias.is_some_and(|a| tbl.as_str().eq_ignore_ascii_case(a));
+            matches_tbl.then(|| engine_ast::Expr::Id(col.clone()))
+        }
+        engine_ast::Expr::Unary(
+            op @ (engine_ast::UnaryOperator::Positive | engine_ast::UnaryOperator::Negative),
+            inner,
+        ) => {
+            let inner = peel_engine_parens(inner);
+            match inner {
+                engine_ast::Expr::Literal(engine_ast::Literal::Numeric(_))
+                | engine_ast::Expr::Variable(_) => {
+                    Some(engine_ast::Expr::Unary(*op, Box::new(inner.clone())))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn strip_pg_arith_or_leaf(
+    expr: &engine_ast::Expr,
+    table_name: &str,
+    alias: Option<&str>,
+) -> Option<engine_ast::Expr> {
+    let cur = peel_engine_parens(expr);
+    if let engine_ast::Expr::Binary(
+        lhs,
+        op @ (engine_ast::Operator::Add | engine_ast::Operator::Subtract),
+        rhs,
+    ) = cur
+    {
+        let nl = strip_simple_leaf_qualifier(lhs, table_name, alias)?;
+        let nr = strip_simple_leaf_qualifier(rhs, table_name, alias)?;
+        return Some(engine_ast::Expr::Binary(Box::new(nl), *op, Box::new(nr)));
+    }
+    strip_simple_leaf_qualifier(cur, table_name, alias)
+}
+
+fn normalize_pg_escrow_set_expr(
+    expr: &engine_ast::Expr,
+    table_name: &str,
+    alias: Option<&str>,
+    target_domain: IntDomain,
+) -> Option<engine_ast::Expr> {
+    const PG_PROC_INT4PL: &str = "pg_proc_177";
+    const PG_PROC_INT4MI: &str = "pg_proc_181";
+    const PG_PROC_INT8PL: &str = "pg_proc_463";
+    const PG_PROC_INT8MI: &str = "pg_proc_464";
+
+    let cur = peel_engine_parens(expr);
+    match cur {
+        engine_ast::Expr::FunctionCall {
+            name,
+            distinctness: None,
+            args,
+            filter_over:
+                engine_ast::FunctionTail {
+                    filter_clause: None,
+                    over_clause: None,
+                },
+            ..
+        } if args.len() == 2 => {
+            let fn_name = name.as_str();
+            let (op, proc_domain) = if fn_name.eq_ignore_ascii_case(PG_PROC_INT4PL) {
+                (engine_ast::Operator::Add, IntDomain::Int4)
+            } else if fn_name.eq_ignore_ascii_case(PG_PROC_INT4MI) {
+                (engine_ast::Operator::Subtract, IntDomain::Int4)
+            } else if fn_name.eq_ignore_ascii_case(PG_PROC_INT8PL) {
+                (engine_ast::Operator::Add, IntDomain::Int8)
+            } else if fn_name.eq_ignore_ascii_case(PG_PROC_INT8MI) {
+                (engine_ast::Operator::Subtract, IntDomain::Int8)
+            } else {
+                return None;
+            };
+            if proc_domain != target_domain {
+                return None;
+            }
+            let lhs = strip_simple_leaf_qualifier(args.first()?, table_name, alias)?;
+            let rhs = strip_simple_leaf_qualifier(args.get(1)?, table_name, alias)?;
+            Some(engine_ast::Expr::Binary(Box::new(lhs), op, Box::new(rhs)))
+        }
+        engine_ast::Expr::Binary(
+            lhs,
+            op @ (engine_ast::Operator::Add | engine_ast::Operator::Subtract),
+            rhs,
+        ) => {
+            let nl = strip_simple_leaf_qualifier(lhs, table_name, alias)?;
+            let nr = strip_simple_leaf_qualifier(rhs, table_name, alias)?;
+            Some(engine_ast::Expr::Binary(Box::new(nl), *op, Box::new(nr)))
+        }
+        _ => None,
+    }
+}
+
+fn strip_pg_table_qualifiers(
+    where_expr: &engine_ast::Expr,
+    table_name: &str,
+    alias: Option<&str>,
+) -> Option<engine_ast::Expr> {
+    let mut work: Vec<&engine_ast::Expr> = vec![where_expr];
+    let mut normalized_terms: Vec<engine_ast::Expr> = Vec::new();
+    while let Some(node) = work.pop() {
+        match peel_engine_parens(node) {
+            engine_ast::Expr::Binary(lhs, engine_ast::Operator::And, rhs) => {
+                work.push(rhs);
+                work.push(lhs);
+            }
+            engine_ast::Expr::Binary(lhs, op, rhs) => {
+                let nl = strip_pg_arith_or_leaf(lhs, table_name, alias)?;
+                let nr = strip_pg_arith_or_leaf(rhs, table_name, alias)?;
+                normalized_terms.push(engine_ast::Expr::Binary(Box::new(nl), *op, Box::new(nr)));
+            }
+            _ => return None,
+        }
+    }
+    let mut iter = normalized_terms.into_iter();
+    let mut acc = iter.next()?;
+    for term in iter {
+        acc = engine_ast::Expr::Binary(Box::new(acc), engine_ast::Operator::And, Box::new(term));
+    }
+    Some(acc)
+}
+
+fn extract_pg_escrow_pk<'a>(
+    bt: &'a amphora_engine::schema::BTreeTable,
+    schema: &amphora_engine::schema::Schema,
+    target_logical_idx: usize,
+    norm_where: &engine_ast::Expr,
+    param: &dyn Fn(std::num::NonZeroU32) -> Option<i64>,
+) -> Option<(&'a str, i64, PgEscrowRoute)> {
+    let rowid_alias = bt.get_rowid_alias_column();
+    let mut work: Vec<&engine_ast::Expr> = vec![norm_where];
+    let mut found: Option<(&'a str, i64, PgEscrowRoute)> = None;
+    while let Some(node) = work.pop() {
+        match peel_engine_parens(node) {
+            engine_ast::Expr::Binary(lhs, engine_ast::Operator::And, rhs) => {
+                work.push(rhs);
+                work.push(lhs);
+            }
+            engine_ast::Expr::Binary(lhs, engine_ast::Operator::Equals, rhs) => {
+                let (col_ident, pk_val) = match (
+                    peel_engine_parens(lhs),
+                    extract_engine_i64_operand(rhs, param),
+                    peel_engine_parens(rhs),
+                    extract_engine_i64_operand(lhs, param),
+                ) {
+                    (engine_ast::Expr::Id(n) | engine_ast::Expr::Name(n), Some(v), _, _) => {
+                        (n.as_str(), v)
+                    }
+                    (_, _, engine_ast::Expr::Id(n) | engine_ast::Expr::Name(n), Some(v)) => {
+                        (n.as_str(), v)
+                    }
+                    _ => return None,
+                };
+                if found.is_some() {
+                    return None;
+                }
+                if let Some((alias_idx, alias_col)) = rowid_alias
+                    && alias_idx != target_logical_idx
+                    && let Some(alias_name) = alias_col.name.as_deref()
+                    && alias_name.eq_ignore_ascii_case(col_ident)
+                    && pg_pk_fits_column_domain(alias_col, pk_val)
+                {
+                    found = Some((alias_name, pk_val, PgEscrowRoute::Rowid));
+                    continue;
+                }
+                let matched_idx = schema.get_indices(&bt.name).find_map(|idx| {
+                    if !idx.is_public() || idx.root_page <= 0 || !bt.index_is_unique_int_be8(idx) {
+                        return None;
+                    }
+                    let pos = idx.columns.first()?.pos_in_table;
+                    if pos == target_logical_idx {
+                        return None;
+                    }
+                    let col = bt.columns().get(pos)?;
+                    let name = col.name.as_deref()?;
+                    if !name.eq_ignore_ascii_case(col_ident)
+                        || !pg_pk_fits_column_domain(col, pk_val)
+                    {
+                        return None;
+                    }
+                    let idx_tree = u64::try_from(idx.root_page).ok()?;
+                    Some((name, pk_val, PgEscrowRoute::UniqueIntIndex(idx_tree)))
+                });
+                found = Some(matched_idx?);
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Demotes any earlier speculative step's `Op::EscrowAdd` whose `(tree, key)` was read by a
+/// subsequent statement snapshot (`renew_capture` / `finish_replicated_speculative`) back to a
+/// full-row `Op::Put` + `read_keys` entry so read-after-write semantics stay exact under OCC.
+fn demote_read_escrow_steps(
+    written: &mut [Written],
+    prior_overlay: Option<&VersionedOverlay>,
+    read_set: &amphora_engine::storage::versioned::version::SpeculativeReadSet,
+) {
+    use amphora_engine::storage::versioned::redo::Op;
+    let Some(prior_overlay) = prior_overlay else {
+        return;
+    };
+    let read_touches = |tree: u64, key: &[u8]| -> bool {
+        if read_set
+            .read_keys
+            .iter()
+            .any(|(t, k)| *t == tree && k.as_slice() == key)
+        {
+            return true;
+        }
+        read_set.read_ranges.iter().any(|r| {
+            r.tree == tree
+                && r.start.as_deref().is_none_or(|s| key >= s)
+                && r.end.as_deref().is_none_or(|e| key <= e)
+        })
+    };
+    for step in written {
+        if step.escrow_specs.is_empty() {
+            continue;
+        }
+        let mut demoted_rows: Vec<(u64, Vec<u8>)> = Vec::new();
+        for spec in &step.escrow_specs {
+            if read_touches(spec.tree, &spec.key)
+                && !demoted_rows
+                    .iter()
+                    .any(|(t, k)| *t == spec.tree && k.as_slice() == spec.key.as_slice())
+            {
+                demoted_rows.push((spec.tree, spec.key.clone()));
+            }
+        }
+        if demoted_rows.is_empty() {
+            continue;
+        }
+        step.escrow_specs.retain(|spec| {
+            !demoted_rows
+                .iter()
+                .any(|(t, k)| *t == spec.tree && k.as_slice() == spec.key.as_slice())
+        });
+        let mut replaced: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut next_ops: Vec<Op> = Vec::with_capacity(step.ops.len());
+        for op in std::mem::take(&mut step.ops) {
+            if let Op::EscrowAdd { tree, key, .. } = &op
+                && demoted_rows
+                    .iter()
+                    .any(|(t, k)| t == tree && k.as_slice() == key.as_slice())
+            {
+                if !replaced
+                    .iter()
+                    .any(|(t, k)| t == tree && k.as_slice() == key.as_slice())
+                {
+                    if let OverlayLookup::Put(bytes) = prior_overlay.lookup(*tree, key) {
+                        next_ops.push(Op::Put {
+                            tree: *tree,
+                            key: key.clone(),
+                            value: bytes.to_vec(),
+                        });
+                        replaced.push((*tree, key.clone()));
+                    } else {
+                        next_ops.push(op);
+                    }
+                }
+            } else {
+                next_ops.push(op);
+            }
+        }
+        step.ops = next_ops;
+        for (tree, key) in demoted_rows {
+            if !step
+                .read_set
+                .read_keys
+                .iter()
+                .any(|(t, k)| *t == tree && k.as_slice() == key.as_slice())
+            {
+                step.read_set.read_keys.push((tree, key));
+            }
+        }
+    }
 }
 
 fn is_reserved_amphora_name(name: &str) -> bool {
@@ -3174,9 +3573,11 @@ impl Executor {
         let ReplicatedSpec {
             written,
             overlay,
+            active_overlay,
             held,
             ..
         } = spec;
+        drop(active_overlay);
         drop(written);
         drop(overlay);
         self.refund(held);
@@ -3355,7 +3756,8 @@ impl Executor {
         if self.replicated_spec.is_some() || self.replica.is_none() {
             return Ok(());
         }
-        let (at, orig_schema_cookie, initial_pg_next_oid) = self.open_capture(None)?;
+        let (at, orig_schema_cookie, initial_pg_next_oid, active_overlay) =
+            self.open_capture(None)?;
         self.replicated_spec = Some(ReplicatedSpec {
             base: Point {
                 index: at.applied_index,
@@ -3367,6 +3769,7 @@ impl Executor {
             read_gen: at.gen_id,
             written: Vec::new(),
             overlay: None,
+            active_overlay,
             changed_catalog: false,
             held: HeldBytes::ZERO,
         });
@@ -3378,7 +3781,7 @@ impl Executor {
     fn open_capture(
         &mut self,
         overlay: Option<&Arc<VersionedOverlay>>,
-    ) -> Result<(AppliedReadPoint, u32, u32), PgError> {
+    ) -> Result<(AppliedReadPoint, u32, u32, SharedSpeculative), PgError> {
         let rep = self
             .replica
             .clone()
@@ -3403,7 +3806,7 @@ impl Executor {
                     overlay.base_gen() == rp_before.gen_id && overlay.base_ts() == rp_before.mvcc_ts
                 });
             if aligned {
-                return Ok((rp_before, orig_schema_cookie, initial_pg_next_oid));
+                return Ok((rp_before, orig_schema_cookie, initial_pg_next_oid, ov));
             }
             let _ = conn.abort_speculative();
         }
@@ -3432,12 +3835,23 @@ impl Executor {
         let Some(mut spec) = self.replicated_spec.take() else {
             return Ok(());
         };
+        demote_read_escrow_steps(
+            &mut spec.written,
+            spec.overlay.as_deref(),
+            &resolved.read_set,
+        );
         if !resolved.ops.is_empty() {
-            let bytes = resolved
+            let op_mem = resolved
                 .ops
                 .iter()
                 .map(op_bytes)
                 .fold(0, usize::saturating_add);
+            let spec_mem = resolved
+                .escrow_specs
+                .iter()
+                .map(|s| std::mem::size_of::<EscrowSpec>().saturating_add(s.key.len()))
+                .fold(0, usize::saturating_add);
+            let bytes = op_mem.saturating_add(spec_mem);
             match self.lease_charge(bytes) {
                 Ok(charge) => spec.held.add(charge),
                 Err(err) => {
@@ -3449,16 +3863,18 @@ impl Executor {
                 base_index: spec.read_index,
                 read_set: self.checked_reads(&spec, &resolved, &schema),
                 ops: resolved.ops,
+                escrow_specs: resolved.escrow_specs,
             });
             spec.overlay = Some(resolved.overlay);
         }
-        let (at, orig_schema_cookie, _) = match self.open_capture(spec.overlay.as_ref()) {
-            Ok(opened) => opened,
-            Err(err) => {
-                self.drop_replicated_spec(spec);
-                return Err(err);
-            }
-        };
+        let (at, orig_schema_cookie, _, active_overlay) =
+            match self.open_capture(spec.overlay.as_ref()) {
+                Ok(opened) => opened,
+                Err(err) => {
+                    self.drop_replicated_spec(spec);
+                    return Err(err);
+                }
+            };
         if at.gen_id != spec.read_gen {
             self.drop_replicated_spec(spec);
             if let Err(error) = conn.abort_speculative() {
@@ -3477,6 +3893,7 @@ impl Executor {
             spec.orig_schema_cookie = orig_schema_cookie;
         }
         spec.read_index = at.applied_index;
+        spec.active_overlay = active_overlay;
         self.replicated_spec = Some(spec);
         Ok(())
     }
@@ -3593,6 +4010,11 @@ impl Executor {
             self.drop_replicated_spec(spec);
             return SpeculativeFinish::ReadOnly;
         }
+        demote_read_escrow_steps(
+            &mut spec.written,
+            spec.overlay.as_deref(),
+            &resolved.read_set,
+        );
         let read_set = self.checked_reads(&spec, &resolved, &speculative_schema);
         let held = spec.held.take();
         let res = ReplicatedPrepared::from_resolved_pg(
@@ -3601,6 +4023,7 @@ impl Executor {
             spec.written,
             (spec.read_index, resolved, read_set),
         );
+        drop(spec.active_overlay);
         drop(spec.overlay);
         self.refund(held);
         match res {
@@ -4484,7 +4907,12 @@ impl Executor {
     pub(super) fn change(&self, mut running: Box<Running>, out: &mut Vec<u8>) -> Result<(), Stop> {
         let conn = self.conn()?;
         loop {
-            let error = match self.step(&mut running.statement) {
+            let error = match self.try_stage_replicated_escrow_change(&running) {
+                Ok(Some(changed)) => Ok(Ran::Done(changed)),
+                Ok(None) => self.step(&mut running.statement),
+                Err(err) => Err(err),
+            };
+            let error = match error {
                 Ok(Ran::Done(changed)) => {
                     if running.in_block {
                         conn.close_statement(false).map_err(engine)?;
@@ -4594,6 +5022,346 @@ impl Executor {
                 StepResult::Busy => return Err(LimboError::Busy),
             }
         }
+    }
+
+    /// Recognizes blind single-row commutative `UPDATE t SET col = col +/- delta WHERE pk = k`
+    /// under an active replicated speculative capture and stages an [`EscrowSpec`] (`Op::EscrowAdd`)
+    /// directly via [`Connection::record_speculative_escrow`]. Any ineligible shape, missing row,
+    /// NULL/non-int value, `WHERE`/`CHECK`/overflow violation, or overflow row returns `Ok(None)`
+    /// so normal VDBE execution preserves exact PostgreSQL 19 behavior and SQLSTATEs.
+    fn try_stage_replicated_escrow_change(
+        &self,
+        running: &Running,
+    ) -> Result<Option<i64>, LimboError> {
+        if running.command != Command::Update {
+            return Ok(None);
+        }
+        let Some(spec) = self.replicated_spec.as_ref() else {
+            return Ok(None);
+        };
+        let Some(conn) = self.conn.as_ref() else {
+            return Ok(None);
+        };
+        let Some(storage) = self.storage.as_ref() else {
+            return Ok(None);
+        };
+
+        type EscrowParamLookup<'a> = Box<dyn Fn(std::num::NonZeroU32) -> Option<i64> + 'a>;
+        let (source, param_lookup): (&StmtSource, EscrowParamLookup<'_>) = match &running.source {
+            ChangeSource::Lowered(lowered) => (
+                &lowered.source,
+                Box::new(|idx: std::num::NonZeroU32| {
+                    let pos = usize::try_from(idx.get()).ok()?.checked_sub(1)?;
+                    let (oid, val) = lowered.binds.get(pos)?;
+                    let stored = to_engine(*oid, val.as_ref()?).ok()?;
+                    match stored {
+                        Value::Numeric(amphora_engine::Numeric::Integer(n)) => Some(n),
+                        _ => None,
+                    }
+                }),
+            ),
+            ChangeSource::Template { source, values } => (
+                source,
+                Box::new(|idx: std::num::NonZeroU32| {
+                    let pos = usize::try_from(idx.get()).ok()?.checked_sub(1)?;
+                    match values.get(pos)? {
+                        Value::Numeric(amphora_engine::Numeric::Integer(n)) => Some(*n),
+                        _ => None,
+                    }
+                }),
+            ),
+            ChangeSource::Fused { .. } => return Ok(None),
+        };
+
+        let parsed_owned: Option<engine_ast::Update>;
+        let upd: &engine_ast::Update = match source {
+            StmtSource::Bridged { stmt, .. } => match stmt.as_ref() {
+                engine_ast::Stmt::Update(u) => u,
+                _ => return Ok(None),
+            },
+            StmtSource::Sql(sql) => {
+                let mut parser = EngineParser::new(sql.as_bytes());
+                let Some(Ok(engine_ast::Cmd::Stmt(engine_ast::Stmt::Update(u)))) = parser.next()
+                else {
+                    return Ok(None);
+                };
+                if parser.next().is_some() {
+                    return Ok(None);
+                }
+                parsed_owned = Some(u);
+                match parsed_owned.as_ref() {
+                    Some(u) => u,
+                    None => return Ok(None),
+                }
+            }
+        };
+
+        if upd.with.is_some()
+            || !matches!(upd.or_conflict, None | Some(engine_ast::ResolveType::Abort))
+            || upd.from.is_some()
+            || !upd.returning.is_empty()
+            || upd.indexed.is_some()
+            || upd
+                .tbl_name
+                .db_name
+                .as_ref()
+                .is_some_and(|d| !d.as_str().eq_ignore_ascii_case("main"))
+        {
+            return Ok(None);
+        }
+        let [only_set] = upd.sets.as_slice() else {
+            return Ok(None);
+        };
+        let [target_col_ident] = only_set.col_names.as_slice() else {
+            return Ok(None);
+        };
+        let Some(where_expr) = upd.where_clause.as_deref() else {
+            return Ok(None);
+        };
+
+        let schema = conn.current_schema();
+        let Some(bt) = schema.get_btree_table(upd.tbl_name.name.as_str()) else {
+            return Ok(None);
+        };
+        if !bt.has_rowid
+            || bt.root_page <= 0
+            || bt.has_virtual_columns
+            || amphora_engine::schema::is_system_table(&bt.name)
+            || !bt.foreign_keys.is_empty()
+            || schema.has_child_fks(&bt.name)
+            || schema.any_resolved_fks_referencing(&bt.name)
+            || !schema.get_dependent_materialized_views(&bt.name).is_empty()
+            || schema.is_materialized_view(&bt.name)
+        {
+            return Ok(None);
+        }
+        if schema.get_triggers_for_table(&bt.name).any(|trigger| {
+            matches!(
+                trigger.event,
+                engine_ast::TriggerEvent::Update | engine_ast::TriggerEvent::UpdateOf(_)
+            )
+        }) {
+            return Ok(None);
+        }
+        let Ok(table_tree) = u64::try_from(bt.root_page) else {
+            return Ok(None);
+        };
+
+        let target_col_name = target_col_ident.as_str();
+        let Some((target_logical_idx, target_col)) =
+            bt.columns().iter().enumerate().find(|(_, c)| {
+                c.name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(target_col_name))
+            })
+        else {
+            return Ok(None);
+        };
+        let Some(target_domain) = pg_col_escrow_domain(target_col) else {
+            return Ok(None);
+        };
+        let Ok(target_col_idx) = u16::try_from(bt.logical_to_physical_column(target_logical_idx))
+        else {
+            return Ok(None);
+        };
+
+        // Target column must not be referenced by any index (key, expression, or partial WHERE).
+        for idx in schema.get_indices(&bt.name) {
+            if idx.where_clause.is_some()
+                || idx
+                    .columns
+                    .iter()
+                    .any(|c| c.pos_in_table == target_logical_idx || c.expr.is_some())
+            {
+                return Ok(None);
+            }
+        }
+
+        let table_alias = upd.tbl_name.alias.as_ref().map(|a| a.as_str());
+        let Some(norm_set) =
+            normalize_pg_escrow_set_expr(&only_set.expr, &bt.name, table_alias, target_domain)
+        else {
+            return Ok(None);
+        };
+        let Some(norm_where) = strip_pg_table_qualifiers(where_expr, &bt.name, table_alias) else {
+            return Ok(None);
+        };
+
+        // Extract the single PK equality predicate `pk_col = integer_operand` from `norm_where`.
+        let Some((pk_col_name, pk_val, pk_route)) = extract_pg_escrow_pk(
+            &bt,
+            &schema,
+            target_logical_idx,
+            &norm_where,
+            param_lookup.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+
+        let mut guards: Vec<Guard<'_>> =
+            Vec::with_capacity(bt.check_constraints.len().saturating_add(1));
+        guards.push(Guard::Where(&norm_where));
+        for chk in &bt.check_constraints {
+            guards.push(Guard::Check(&chk.expr));
+        }
+        let Some(bounds) = classify_escrow_spec_bounds(
+            target_col_name,
+            pk_col_name,
+            &norm_set,
+            &guards,
+            param_lookup.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        if target_domain == IntDomain::Int4 && i32::try_from(bounds.delta).is_err() {
+            return Ok(None);
+        }
+
+        // Resolve the target row at the pinned `(base_gen, base_ts)` without recording a read key
+        // on the table row itself (recording the unique-index key only if routed through a PK index).
+        let (rowid, index_tree, row_bytes) = {
+            let guard = spec.active_overlay.lock();
+            let Some(overlay) = guard.as_ref() else {
+                return Ok(None);
+            };
+            let base_gen = overlay.base_gen();
+            let base_ts = overlay.base_ts();
+            let generation = storage.current_generation();
+            if generation.gen_id != base_gen {
+                return Ok(None);
+            }
+            let mut snap = generation.db.snapshot()?;
+            snap.start = base_ts;
+            let mut desc = Descender::new();
+            type EscrowLookupRow = (i64, Option<u64>, Vec<u8>);
+            let resolved_lookup = (|| -> Result<Option<EscrowLookupRow>, LimboError> {
+                let (rowid, index_tree) = match pk_route {
+                    PgEscrowRoute::Rowid => (pk_val, None),
+                    PgEscrowRoute::UniqueIntIndex(idx_tree) => {
+                        let key8 = rowid_key(pk_val);
+                        let idx_val = match overlay.lookup(idx_tree, &key8) {
+                            OverlayLookup::Put(bytes) => Some(bytes.to_vec()),
+                            OverlayLookup::Removed | OverlayLookup::TreeNewEmpty => None,
+                            OverlayLookup::Fallthrough => {
+                                generation.db.get(&mut desc, &snap, idx_tree, &key8)?
+                            }
+                        };
+                        let Some(idx_val) = idx_val else {
+                            return Ok(None);
+                        };
+                        let Ok(raw_rowid): Result<[u8; 8], _> = idx_val.as_slice().try_into()
+                        else {
+                            return Ok(None);
+                        };
+                        (i64::from_be_bytes(raw_rowid), Some(idx_tree))
+                    }
+                };
+                let rowid8 = rowid_key(rowid);
+                let row = match overlay.lookup(table_tree, &rowid8) {
+                    OverlayLookup::Put(bytes) => Some(bytes.to_vec()),
+                    OverlayLookup::Removed | OverlayLookup::TreeNewEmpty => None,
+                    OverlayLookup::Fallthrough => {
+                        generation.db.get(&mut desc, &snap, table_tree, &rowid8)?
+                    }
+                };
+                let Some(row) = row else {
+                    return Ok(None);
+                };
+                Ok(Some((rowid, index_tree, row)))
+            })();
+            generation.db.close_snapshot(snap);
+            match resolved_lookup? {
+                Some(found) => found,
+                None => return Ok(None),
+            }
+        };
+
+        let rowid8 = rowid_key(rowid);
+        if overflow::continues(&rowid8, &row_bytes) {
+            return Ok(None);
+        }
+        let Some(cur_val) = read_record_int_column(&row_bytes, target_col_idx)? else {
+            return Ok(None);
+        };
+        if bounds.where_min.is_some_and(|w| cur_val < w)
+            || bounds.where_max.is_some_and(|w| cur_val > w)
+        {
+            return Ok(None);
+        }
+        let Some(post_i128) = i128::from(cur_val).checked_add(i128::from(bounds.delta)) else {
+            return Ok(None);
+        };
+        let (least, greatest) = target_domain.range();
+        if post_i128 < i128::from(least) || post_i128 > i128::from(greatest) {
+            return Ok(None);
+        }
+        if bounds.min_bound.is_some_and(|m| post_i128 < i128::from(m))
+            || bounds.max_bound.is_some_and(|m| post_i128 > i128::from(m))
+        {
+            return Ok(None);
+        }
+        let Ok(post_i64) = i64::try_from(post_i128) else {
+            return Ok(None);
+        };
+        let resolved_record =
+            patch_record_int_column(&row_bytes, target_col_idx, |_| Ok(post_i64))?;
+        let Some(max_inline_bytes) = overflow::inline_len(&rowid8).map(|n| n.saturating_sub(1))
+        else {
+            return Ok(None);
+        };
+        if resolved_record.len() > max_inline_bytes {
+            return Ok(None);
+        }
+
+        let prior_step_read_or_wrote = spec.written.iter().any(|w| {
+            w.read_set
+                .read_keys
+                .iter()
+                .any(|(t, k)| *t == table_tree && k.as_slice() == rowid8.as_slice())
+                || w.read_set.read_ranges.iter().any(|r| r.tree == table_tree)
+                || w.ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        amphora_engine::storage::versioned::redo::Op::Put { tree, key, .. }
+                        | amphora_engine::storage::versioned::redo::Op::Remove { tree, key }
+                        if *tree == table_tree && key.as_slice() == rowid8.as_slice()
+                    )
+                })
+        });
+
+        if let Some(idx_tree) = index_tree {
+            let mut guard = spec.active_overlay.lock();
+            if let Some(overlay) = guard.as_mut() {
+                overlay.record_read_key(idx_tree, &rowid_key(pk_val))?;
+            }
+        }
+
+        let escrow_spec = EscrowSpec {
+            tree: table_tree,
+            key: rowid8.to_vec(),
+            col_idx: target_col_idx,
+            delta: bounds.delta,
+            domain: target_domain,
+            min_bound: bounds.min_bound,
+            max_bound: bounds.max_bound,
+            where_min: bounds.where_min,
+            where_max: bounds.where_max,
+            max_inline_bytes,
+        };
+        let eligibility = EscrowEligibility {
+            has_returning: false,
+            read_col_before: prior_step_read_or_wrote,
+            read_col_after: false,
+            has_triggers: false,
+            has_secondary_index_on_col: false,
+            has_foreign_key: false,
+            is_generated_col: false,
+            has_multi_col_check: false,
+            is_non_null_int_cell: true,
+            affected_rows: 1,
+        };
+        conn.record_speculative_escrow(escrow_spec, resolved_record, eligibility)?;
+        Ok(Some(1))
     }
 
     /// `lowered`'s engine statement, compiled for this run alone, its parameters bound.
@@ -7788,6 +8556,7 @@ impl Statements for Executor {
         if let Some(rep) = self.replica.clone() {
             self.sync_replicated_catalog();
             if self.block != Block::Failed
+                && !is_pure_tx_control(sql)
                 && (self.replicated_spec.is_none() || (self.renews_in_block() && !ends_block(sql)))
             {
                 let held = match self.lease_charge(sql.len()) {
@@ -7848,19 +8617,35 @@ impl Statements for Executor {
         if let Some(rep) = self.replica.clone() {
             self.sync_replicated_catalog();
             self.replicated_lone = None;
-            let renews = self.renews_in_block()
-                && match &message {
-                    Message::Bind { statement, .. } => self.is_select(statement),
-                    Message::Execute { portal, .. } => self
+            let needs_read_index = match &message {
+                Message::Close(_) => false,
+                Message::Parse { .. } | Message::Describe(_) => self.replicated_spec.is_none(),
+                Message::Bind { statement, .. } => {
+                    if self.is_select(statement) {
+                        self.replicated_spec.is_none() || self.renews_in_block()
+                    } else {
+                        self.replicated_spec.is_none()
+                            && !self
+                                .fetched_id(statement)
+                                .ok()
+                                .and_then(|id| self.prepared.get(id))
+                                .is_some_and(|p| {
+                                    matches!(
+                                        p.paired_kind(),
+                                        Some(PairedKind::Dml(..) | PairedKind::Txn(..))
+                                    )
+                                })
+                    }
+                }
+                Message::Execute { portal, .. } => {
+                    let runs = self
                         .portals
                         .get(portal)
-                        .is_some_and(|p| p.runs_at_execute(&self.prepared)),
-                    Message::Parse { .. } | Message::Describe(_) | Message::Close(_) => false,
-                };
-            if self.block != Block::Failed
-                && (self.replicated_spec.is_none() || renews)
-                && !matches!(message, Message::Close(_))
-            {
+                        .is_none_or(|p| p.runs_at_execute(&self.prepared));
+                    runs && (self.replicated_spec.is_none() || self.renews_in_block())
+                }
+            };
+            if self.block != Block::Failed && needs_read_index {
                 let owned = match message {
                     Message::Parse {
                         statement,

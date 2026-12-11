@@ -10,6 +10,10 @@
 //!   (next, for the restart about to come) stay strictly below the p99.9's tail of the entries
 //!   applied in the current generation. A generation ends at the restart made once it alone
 //!   covers its own spend at the quantile, so what it forgets never made a restart due;
+//!   A restart's checkpoint pass runs on the flushing thread, so it holds no step of the owner's,
+//!   but it has the drive the owner's log flushes to: what that log took meanwhile is held too;
+//! - a flush of the log waits until the owner's own log has been still, as it is never what an
+//!   answer waits for ([`Stillness`]);
 //! - the log may hold what its own file and an equal share, among the replica logs on its
 //!   filesystem, of what is free there less one snapshot's image, hold: each frame its own bytes
 //!   and the page its copy may add to the database's file ([`log_room`]).
@@ -169,6 +173,19 @@ impl Spacing {
         Ok(())
     }
 
+    /// The checkpoint pass a restart asked for ended, having held `entries`: all that the owner's
+    /// own log took or had yet to apply while the pass was writing to the drive the two share.
+    /// They count as held, and as the next restart's guess, beside what the restart held of the
+    /// owner's own steps.
+    pub(super) fn passed(&mut self, entries: u64) -> Result<(), Refusal> {
+        self.current.held = self
+            .current
+            .held
+            .checked_add(entries)
+            .ok_or_else(|| overflowed("entries held"))?;
+        self.worst.ended(entries)
+    }
+
     /// Whether a restart's hold is under way.
     #[cfg(test)]
     pub(super) fn holding(&self) -> bool {
@@ -203,6 +220,56 @@ impl Spacing {
             .checked_mul(tail)
             .ok_or_else(|| overflowed("entries applied"))?;
         Ok(spent < room)
+    }
+}
+
+/// Whether the owner's own log has been still long enough to lend its drive to the database's log.
+/// A drive serves one flush at a time, so a flush of the database's log beside the owner's makes a
+/// commit wait, and no answer waits for that flush: the owner's log keeps every entry until one
+/// covers it. Long enough is learned, in steps of the owner: none at first, a step after a flush
+/// that held entries up and twice as many after each more, half after each that held none. Only a
+/// flush asked for once the log had been still long enough teaches it: one asked for sooner, for the
+/// room it was to free, holds entries up whatever the stillness, so learning of it would have the
+/// wait double for as long as the load lasts and outlive it.
+#[derive(Debug, Default)]
+pub(super) struct Stillness {
+    /// The steps in a row that began with the owner's log still.
+    steps: u64,
+    enough: u64,
+    /// Whether the flush out was asked for once the log had been still long enough.
+    waited: bool,
+}
+
+impl Stillness {
+    /// A step began, the owner's log `still`: nothing in flight in it, and no write on its way there.
+    pub(super) fn stepped(&mut self, still: bool) {
+        self.steps = if still {
+            self.steps.saturating_add(1)
+        } else {
+            0
+        };
+    }
+
+    /// A flush of the database's log is asked for.
+    pub(super) fn asked(&mut self) {
+        self.waited = self.enough();
+    }
+
+    /// The flush asked for ended, having held `entries` of the owner's log up.
+    pub(super) fn flushed(&mut self, entries: u64) {
+        if !self.waited {
+            return;
+        }
+        // Saturating: it doubles only past a stillness that came, so never near u64's steps.
+        self.enough = if entries > 0 {
+            self.enough.saturating_mul(2).max(1)
+        } else {
+            self.enough.checked_div(2).unwrap_or(0)
+        };
+    }
+
+    pub(super) fn enough(&self) -> bool {
+        self.steps >= self.enough
     }
 }
 
@@ -266,6 +333,67 @@ mod tests {
         assert!(!spacing.due().unwrap(), "due at 10,000 applied");
         spacing.stepped(1, QUICK, 0).unwrap();
         assert!(spacing.due().unwrap(), "not due at 10,001 applied");
+    }
+
+    /// AC-T1.8.D1, T-T1.8.D3: do a restart whose checkpoint pass held 8 entries, the owner's own
+    /// steps none; expect the next due only once a thousand times its held and its worst guess
+    /// (8 + 8) are below the entries applied: at 16,001 and not at 16,000.
+    #[test]
+    fn a_checkpoint_pass_spends_the_entries_it_held() {
+        let mut spacing = Spacing::default();
+        spacing.restarted(0).unwrap();
+        spacing.stepped(0, QUICK, 0).unwrap();
+        spacing.passed(8).unwrap();
+        spacing.stepped(16_000, QUICK, 0).unwrap();
+        assert!(!spacing.due().unwrap(), "due at 16,000 applied");
+        spacing.stepped(1, QUICK, 0).unwrap();
+        assert!(spacing.due().unwrap(), "not due at 16,001 applied");
+    }
+
+    /// The still steps until `still` is enough for a flush, after one that found the log at work.
+    fn steps_until_enough(still: &mut Stillness) -> u64 {
+        still.stepped(false);
+        let mut steps = 0;
+        while !still.enough() {
+            still.stepped(true);
+            steps += 1;
+        }
+        steps
+    }
+
+    /// AC-T1.8.D2: do flushes that held entries up, then ones that held none, each asked for as the
+    /// log had been still long enough. Expect a flush at once at first, the log at work or not; one
+    /// still step after a flush that held any, and twice as many after each more; half after each
+    /// that held none, to none; and the count begun again by a step that found the log at work.
+    #[test]
+    fn a_flush_that_held_entries_asks_for_twice_the_stillness() {
+        let mut still = Stillness::default();
+        assert_eq!(steps_until_enough(&mut still), 0);
+        let mut steps = Vec::new();
+        for held in [1, 8, 3, 0, 0, 0, 0] {
+            still.asked();
+            still.flushed(held);
+            steps.push(steps_until_enough(&mut still));
+        }
+        assert_eq!(steps, [1, 2, 4, 2, 1, 0, 0]);
+    }
+
+    /// AC-T1.8.D2: a load that never lets the log be still leaves the wait as it was, so what it
+    /// leaves unflushed is flushed once it ends. Do: one flush that held entries up; then a hundred
+    /// asked for with the log at work, as its room asks for them, each holding entries up. Expect
+    /// the one still step the first asked for, before them and after.
+    #[test]
+    fn a_flush_asked_for_with_the_log_at_work_teaches_no_stillness() {
+        let mut still = Stillness::default();
+        still.asked();
+        still.flushed(1);
+        assert_eq!(steps_until_enough(&mut still), 1);
+        for _ in 0..100 {
+            still.stepped(false);
+            still.asked();
+            still.flushed(5);
+        }
+        assert_eq!(steps_until_enough(&mut still), 1);
     }
 
     /// AC-T1.8.D1, T-T1.8.D3: do a step longer than AC-T1.3.4's 15 ms applying 3 entries; expect

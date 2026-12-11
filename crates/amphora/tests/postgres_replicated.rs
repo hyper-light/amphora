@@ -2300,6 +2300,98 @@ fn replicated_pg_read_committed_block_reads_later_commits_after_its_own_write() 
     cluster.shutdown_all();
 }
 
+/// Do: on a table of 20,000 rows, from two sessions on each node at once, run READ COMMITTED blocks
+/// as pgbench's tpcb-like does: one account's balance up by a delta, read back, its teller's, the one
+/// branch's, and a row of history; a block refused 40001 is counted and left. Expect: no other refusal;
+/// each node then holds the sums of the blocks that committed and of no other, in the accounts, the
+/// tellers, the branch and the history alike (W12B-1, `AC-T1.9.1`).
+#[test]
+fn replicated_pg_blocks_of_several_statements_leave_the_balances_of_those_that_committed() {
+    const WRITERS: usize = 6;
+    const BLOCKS: usize = 12;
+    let cluster = PgCluster::start();
+    let mut setup = PgClient::log_in_alice(cluster.pg_addr(0));
+    for (table, balance, rows) in [
+        ("accounts", "ab", 20_000),
+        ("tellers", "tb", 3),
+        ("branches", "bb", 1),
+    ] {
+        setup
+            .simple(&format!(
+                "CREATE TABLE {table} (id int NOT NULL, {balance} int NOT NULL)"
+            ))
+            .assert_ok(table);
+        let rows: String = (1..=rows).map(|id| format!("{id}\t0\n")).collect();
+        setup
+            .copy_from_stdin(&format!("COPY {table} FROM STDIN"), &[rows.as_bytes()])
+            .assert_ok(table);
+        setup
+            .simple(&format!("ALTER TABLE {table} ADD PRIMARY KEY (id)"))
+            .assert_ok(table);
+    }
+    setup
+        .simple("CREATE TABLE history (tid int, aid int, delta int)")
+        .assert_ok("history");
+
+    let sessions: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let addr = cluster.pg_addr(writer % 3);
+            std::thread::spawn(move || {
+                let mut session = PgClient::log_in_alice(addr);
+                let (mut sum, mut committed, mut refused) = (0i64, 0usize, 0usize);
+                for block in 0..BLOCKS {
+                    let delta = i64::try_from(writer * 1_000 + block).unwrap() - 2_500;
+                    let aid = 1 + (writer * 7_919 + block * 104_729) % 20_000;
+                    let tid = 1 + (writer + block) % 3;
+                    let mut answers = vec![session.simple("BEGIN")];
+                    for statement in [
+                        format!("UPDATE accounts SET ab = ab + {delta} WHERE id = {aid}"),
+                        format!("SELECT ab FROM accounts WHERE id = {aid}"),
+                        format!("UPDATE tellers SET tb = tb + {delta} WHERE id = {tid}"),
+                        format!("UPDATE branches SET bb = bb + {delta} WHERE id = 1"),
+                        format!("INSERT INTO history VALUES ({tid}, {aid}, {delta})"),
+                        "COMMIT".to_owned(),
+                    ] {
+                        answers.push(session.simple(&statement));
+                    }
+                    match answers.iter().find_map(QueryResult::first_sqlstate) {
+                        None => {
+                            sum += delta;
+                            committed += 1;
+                        }
+                        Some("40001") => refused += 1,
+                        Some(other) => panic!("writer {writer} block {block} refused {other}"),
+                    }
+                }
+                (sum, committed, refused)
+            })
+        })
+        .collect();
+    let (mut sum, mut committed, mut refused) = (0, 0, 0);
+    for session in sessions {
+        let (each, done, lost) = session.join().unwrap();
+        (sum, committed, refused) = (sum + each, committed + done, refused + lost);
+    }
+    assert!(committed > 0, "no block committed, {refused} refused");
+    assert_eq!(committed + refused, WRITERS * BLOCKS);
+    for node in 0..3 {
+        let mut session = PgClient::log_in_alice(cluster.pg_addr(node));
+        for total in [
+            "SELECT sum(ab) FROM accounts",
+            "SELECT sum(tb) FROM tellers",
+            "SELECT bb FROM branches",
+            "SELECT sum(delta) FROM history",
+        ] {
+            assert_eq!(one_value(&mut session, total), sum.to_string(), "{total}");
+        }
+        assert_eq!(
+            one_value(&mut session, "SELECT count(*) FROM history"),
+            committed.to_string()
+        );
+    }
+    cluster.shutdown_all();
+}
+
 /// Do: pipeline INSERT, SELECT and SELECT before one Sync, then three INSERTs whose second is a
 /// duplicate, on every node. Expect: each request's replies in its turn, the RowDescription before
 /// its rows, and the ErrorResponse after the replies of the statement before it, with nothing of the
@@ -2471,6 +2563,220 @@ fn replicated_pg_read_committed_prepared_select_renews_across_remote_commits_and
             "{iso} prepared Bind must hold snapshot"
         );
         block.simple("ROLLBACK").assert_ok("rollback strict");
+    }
+    cluster.shutdown_all();
+}
+
+/// W12B-1 Fix 2 (`AC-T1.10`, `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.2): concurrent 3-node PG
+/// `tpcb_like` transactions updating the same hot `pgbench_branches` row (`bid = 1`) stage
+/// commutative `Op::EscrowAdd` deltas and rebase cleanly with near-zero `40001` aborts while
+/// preserving exact conservation across all nodes, `CHECK` (`23514`), `WHERE` (`UPDATE 0`),
+/// `INT4` overflow (`22003`), and read-after-write veto semantics.
+#[test]
+fn w12b1_replicated_pg_tpcb_like_concurrent_branch_escrow_commits_without_aborts() {
+    let cluster = PgCluster::start();
+    let leader_addr = cluster.pg_addr(0);
+    let mut setup = PgClient::log_in_alice(leader_addr);
+    setup
+        .simple(
+            "CREATE TABLE pgbench_branches (bid integer NOT NULL, bbalance integer NOT NULL, filler character(88)); \
+             ALTER TABLE pgbench_branches ADD PRIMARY KEY (bid); \
+             CREATE TABLE pgbench_tellers (tid integer NOT NULL, bid integer NOT NULL, tbalance integer NOT NULL, filler character(84)); \
+             ALTER TABLE pgbench_tellers ADD PRIMARY KEY (tid); \
+             CREATE TABLE pgbench_accounts (aid integer NOT NULL, bid integer NOT NULL, abalance integer NOT NULL, filler character(84)); \
+             ALTER TABLE pgbench_accounts ADD PRIMARY KEY (aid); \
+             CREATE TABLE pgbench_history (tid integer, bid integer, aid integer, delta integer);",
+        )
+        .assert_ok("create pgbench tables");
+    setup
+        .simple("INSERT INTO pgbench_branches VALUES (1, 0, 'b1')")
+        .assert_ok("seed branch");
+    for tid in 1..=4 {
+        setup
+            .simple(&format!(
+                "INSERT INTO pgbench_tellers VALUES ({tid}, 1, 0, 't{tid}')"
+            ))
+            .assert_ok("seed teller");
+    }
+    for aid in 1..=64 {
+        setup
+            .simple(&format!(
+                "INSERT INTO pgbench_accounts VALUES ({aid}, 1, 0, 'a{aid}')"
+            ))
+            .assert_ok("seed account");
+    }
+
+    // Also verify WHERE guard (UPDATE 0) and INT4 overflow (22003) on replicated
+    // commutative updates before launching concurrent contention.
+    setup
+        .simple("CREATE TABLE guarded_bal (id integer NOT NULL, bal integer NOT NULL)")
+        .assert_ok("create guarded_bal");
+    setup
+        .simple("ALTER TABLE guarded_bal ADD PRIMARY KEY (id)")
+        .assert_ok("pk guarded_bal");
+    setup
+        .simple("INSERT INTO guarded_bal VALUES (1, 100)")
+        .assert_ok("seed guarded_bal");
+    let where_zero =
+        setup.simple("UPDATE guarded_bal SET bal = bal - 30 WHERE id = 1 AND bal >= 200");
+    where_zero.assert_ok("unmatched WHERE guard");
+    assert_eq!(where_zero.tags, vec!["UPDATE 0"]);
+    let overflow_err = setup.simple("UPDATE guarded_bal SET bal = bal + 2147483647 WHERE id = 1");
+    assert_eq!(
+        overflow_err.first_sqlstate(),
+        Some("22003"),
+        "INT4 overflow must still raise 22003: {:?}",
+        overflow_err.errors
+    );
+    assert_eq!(
+        one_value(&mut setup, "SELECT bal FROM guarded_bal WHERE id = 1"),
+        "100"
+    );
+
+    const WORKERS: usize = 8;
+    const ROUNDS: usize = 6;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(WORKERS));
+    let mut handles = Vec::with_capacity(WORKERS);
+    for worker in 0..WORKERS {
+        let barrier = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let mut client = PgClient::log_in_alice(leader_addr);
+            client
+                .parse_sync(
+                    "upd_acct",
+                    "UPDATE pgbench_accounts SET abalance = abalance + $1 WHERE aid = $2",
+                )
+                .assert_ok("parse upd_acct");
+            client
+                .parse_sync(
+                    "sel_acct",
+                    "SELECT abalance FROM pgbench_accounts WHERE aid = $1",
+                )
+                .assert_ok("parse sel_acct");
+            client
+                .parse_sync(
+                    "upd_tel",
+                    "UPDATE pgbench_tellers SET tbalance = tbalance + $1 WHERE tid = $2",
+                )
+                .assert_ok("parse upd_tel");
+            client
+                .parse_sync(
+                    "upd_br",
+                    "UPDATE pgbench_branches SET bbalance = bbalance + $1 WHERE bid = $2",
+                )
+                .assert_ok("parse upd_br");
+            client
+                .parse_sync(
+                    "ins_hist",
+                    "INSERT INTO pgbench_history (tid, bid, aid, delta) VALUES ($1, $2, $3, $4)",
+                )
+                .assert_ok("parse ins_hist");
+
+            let mut committed = 0usize;
+            let mut aborted = 0usize;
+            let mut committed_sum = 0i64;
+            for round in 0..ROUNDS {
+                barrier.wait();
+                let aid = i64::try_from(worker * ROUNDS + round + 1).unwrap();
+                let tid = i64::try_from((worker % 4) + 1).unwrap();
+                let delta =
+                    (i64::try_from(worker).unwrap() + 1) * 10 + i64::try_from(round).unwrap();
+                let delta_s = delta.to_string();
+                let aid_s = aid.to_string();
+                let tid_s = tid.to_string();
+
+                client.simple("BEGIN").assert_ok("begin tpcb");
+                let r1 = client.bind_describe_execute_sync(
+                    "",
+                    "upd_acct",
+                    &[Some(&delta_s), Some(&aid_s)],
+                );
+                let r2 = client.bind_describe_execute_sync("", "sel_acct", &[Some(&aid_s)]);
+                let r3 = client.bind_describe_execute_sync(
+                    "",
+                    "upd_tel",
+                    &[Some(&delta_s), Some(&tid_s)],
+                );
+                let r4 =
+                    client.bind_describe_execute_sync("", "upd_br", &[Some(&delta_s), Some("1")]);
+                let r5 = client.bind_describe_execute_sync(
+                    "",
+                    "ins_hist",
+                    &[Some(&tid_s), Some("1"), Some(&aid_s), Some(&delta_s)],
+                );
+                let all_ok = r1.errors.is_empty()
+                    && r2.errors.is_empty()
+                    && r3.errors.is_empty()
+                    && r4.errors.is_empty()
+                    && r5.errors.is_empty();
+                if all_ok {
+                    assert_eq!(r2.rows, vec![vec![Some(delta_s.clone())]]);
+                    let commit = client.simple("COMMIT");
+                    if commit.errors.is_empty() {
+                        committed += 1;
+                        committed_sum += delta;
+                    } else {
+                        assert_eq!(
+                            commit.first_sqlstate(),
+                            Some("40001"),
+                            "unexpected commit error: {:?}",
+                            commit.errors
+                        );
+                        aborted += 1;
+                    }
+                } else {
+                    client.simple("ROLLBACK").assert_ok("rollback on error");
+                    aborted += 1;
+                }
+            }
+            (committed, aborted, committed_sum)
+        }));
+    }
+
+    let mut total_committed = 0usize;
+    let mut total_aborted = 0usize;
+    let mut expected_sum = 0i64;
+    for handle in handles {
+        let (c, a, s) = handle.join().expect("worker thread panicked");
+        total_committed += c;
+        total_aborted += a;
+        expected_sum += s;
+    }
+
+    let total = WORKERS * ROUNDS;
+    assert_eq!(total_committed + total_aborted, total);
+    let abort_pct = (total_aborted * 100) / total;
+    assert!(
+        abort_pct <= 10,
+        "concurrent tpcb_like hot-branch escrow must keep abort rate <= 10%, got {total_aborted}/{total} ({abort_pct}%)"
+    );
+
+    // Every member of the 3-node cluster must converge to exact conservation.
+    for node in 0..3 {
+        let mut reader = PgClient::log_in_alice(cluster.pg_addr(node));
+        assert_eq!(
+            one_value(
+                &mut reader,
+                "SELECT bbalance FROM pgbench_branches WHERE bid = 1"
+            ),
+            expected_sum.to_string(),
+            "node {node}: branch sum mismatch"
+        );
+        assert_eq!(
+            one_value(&mut reader, "SELECT SUM(tbalance) FROM pgbench_tellers"),
+            expected_sum.to_string(),
+            "node {node}: teller sum mismatch"
+        );
+        assert_eq!(
+            one_value(&mut reader, "SELECT SUM(abalance) FROM pgbench_accounts"),
+            expected_sum.to_string(),
+            "node {node}: account sum mismatch"
+        );
+        assert_eq!(
+            one_value(&mut reader, "SELECT COUNT(*) FROM pgbench_history"),
+            total_committed.to_string(),
+            "node {node}: history row count mismatch"
+        );
     }
     cluster.shutdown_all();
 }

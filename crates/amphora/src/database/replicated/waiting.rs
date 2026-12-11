@@ -18,6 +18,9 @@ pub(super) struct Waiting<T> {
     /// One past the arrivals as the owner last asked for a read barrier (`fence`): a submit
     /// numbered below it was waiting then, so that barrier was asked for after it came.
     fenced: u64,
+    /// One past the arrivals as the owner took its first input but a submit since that barrier
+    /// (`cut`), if it took one: a submit numbered from it on came behind that input.
+    cut: Option<u64>,
 }
 
 impl<T> Waiting<T> {
@@ -27,6 +30,7 @@ impl<T> Waiting<T> {
             deadlines: BTreeSet::new(),
             arrivals: 0,
             fenced: 0,
+            cut: None,
         }
     }
 
@@ -73,6 +77,29 @@ impl<T> Waiting<T> {
     /// of them came (replication.md, "Decision (C4)").
     pub(super) fn fence(&mut self) {
         self.fenced = self.arrivals.saturating_add(1);
+        self.cut = None;
+    }
+
+    /// The owner took an input that is no submit: the submits that come from here on stand
+    /// behind it.
+    pub(super) fn cut(&mut self) {
+        self.cut.get_or_insert(self.arrivals.saturating_add(1));
+    }
+
+    /// Whether a submit that came since the last barrier (`fence`), with no other input taken
+    /// between them, `joins`, as does every one before it in line.
+    pub(super) fn joins_late(&self, joins: impl Fn(&T) -> bool) -> bool {
+        let cut = self.cut.unwrap_or(u64::MAX);
+        self.line
+            .values()
+            .take_while(|(_, _, item)| joins(item))
+            .any(|(_, arrival, _)| (self.fenced..cut).contains(arrival))
+    }
+
+    /// The last barrier is asked for again: every submit waiting counts as fenced, up to the
+    /// first input taken since it that is none (`cut`).
+    pub(super) fn fence_late(&mut self) {
+        self.fenced = self.cut.unwrap_or_else(|| self.arrivals.saturating_add(1));
     }
 
     /// The first in line, left in it, if it was waiting as the owner last asked for a read
@@ -267,5 +294,46 @@ mod tests {
                 after.as_nanos()
             );
         }
+    }
+
+    /// CP-T1.13 (replication.md, "Decision (`W12B-1-FIX1`)"): a barrier asked again fences the late
+    /// submits up to the first other input, never past it. Do: a submit fenced, two late ones,
+    /// another input, then one more; ask whether a late one may join, where all may, and where the
+    /// first late one may not; fence them late; take them in line. The same with no submit before
+    /// the other input; then a fence of its own. Expect: one may join, and none where the first in
+    /// line may not; the first three fenced and the one behind the other input not; none may join
+    /// when all the late ones stand behind it; every one fenced by the next barrier of its own.
+    #[test]
+    fn w12b1_a_barrier_asked_again_never_fences_past_another_input() {
+        let until = Instant::now();
+        let mut waiting = Waiting::new();
+        waiting.push_back(until, "fenced");
+        waiting.fence();
+        assert!(!waiting.joins_late(|_| true), "none came late");
+        waiting.push_back(until, "late");
+        waiting.push_back(until, "later");
+        waiting.cut();
+        waiting.push_back(until, "behind");
+        waiting.cut();
+        assert!(waiting.joins_late(|_| true));
+        assert!(!waiting.joins_late(|item| *item != "late"));
+        waiting.fence_late();
+        for expected in ["fenced", "late", "later"] {
+            assert_eq!(waiting.fenced_front(), Some(&expected));
+            assert_eq!(waiting.pop_front(), Some(expected));
+        }
+        assert_eq!(waiting.fenced_front(), None);
+        assert_eq!(waiting.front(), Some(&"behind"));
+        assert!(!waiting.joins_late(|_| true), "only one behind is left");
+
+        waiting.fence();
+        waiting.cut();
+        waiting.push_back(until, "after");
+        assert!(!waiting.joins_late(|_| true));
+        waiting.fence_late();
+        assert_eq!(waiting.pop_front(), Some("behind"));
+        assert_eq!(waiting.fenced_front(), None);
+        waiting.fence();
+        assert_eq!(waiting.fenced_front(), Some(&"after"));
     }
 }
