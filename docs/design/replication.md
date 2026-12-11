@@ -2307,7 +2307,9 @@ for Paxos groups (Corbett et al., OSDI 2012, §4.1.3). Two of its parts don't ca
 design:
 - **No leases.** hyper-raft trusts no clock (`read.rs`), so a promise made outside the log (a heartbeat, a side
   transport) can't bind the next leader: a deposed leader in a minority could keep closing times a new leader writes
-  under. Here a time is known only from committed entries.
+  under. Here a time is known only from committed entries. On 2026-12-11 the person approved leases its followers
+  grant on a clock of bounded rate ("Approved, not built: leases a follower grants", below); until they are built,
+  this holds.
 - **No lag needed at the leader.** CockroachDB's target lag exists because a transaction's timestamp is taken before its
   commit. Amphora's leader prepares one transaction at a time and proposes it at once ("Resolved transactions", the
   base fence), so the order of the log is the order of time: an entry can close its own time.
@@ -4455,3 +4457,38 @@ their log (one-sided Fisher exact p = 6.4e-6). The script is `~/.astack/amphora/
   (`a_member_stopped_in_its_first_open_opens_again`);
 - a refused open of a legacy or ambiguous database that leaves a log (`replication.rs` and `sqlite_wire_versioned.rs`,
   the refusals "without mutation").
+
+## Approved, not built: leases a follower grants (2026-12-11)
+
+The person approved this on 2026-12-11 ("Option A"); it is not built. A leader may answer a linearizable read with no
+round trip while a quorum's leases hold, and a follower may answer one locally while its own does. The rules a build
+must keep, every one of them:
+
+- **The clock counts through suspend:** `hyper_rt::machine::clock::shard_clock_ns` (`CLOCK_BOOTTIME` on Linux,
+  `mach_continuous_time` on macOS, `QueryInterruptTimePrecise` on Windows), never `Instant` or a wall clock. A
+  hypervisor that stops a guest's clocks while it is paused defeats any lease on them, this one included.
+- **The leader asks, the follower grants.** Each `MsgHeartbeat` asks for a lease of at most
+  `min(learned election timeout, election_tick × TICK)` (a field appended to the heartbeat and its answer, wire flag
+  bit 7, absent decoding as no lease). A follower grants it on its own clock from when it hears the heartbeat, says what
+  it granted in its answer, and until the grant ends neither votes (but on `MsgTimeoutNow`) nor campaigns.
+- **A member that opens with a term refuses votes and campaigns** for the longest lease a leader may ask,
+  `election_tick × TICK` (200 ms), so a restart can't break a grant it no longer remembers.
+- **The leader serves 9/11 of what was granted**, counted from when it sent the heartbeat: Linux lets `adjtimex(2)`
+  slew a clock's tick by ±10 % (a `tick` outside 900000/HZ to 1100000/HZ is refused), so 9/11 on a clock up to 10 % fast
+  is never longer than the grant on one up to 10 % slow. A lease ends at once on a step-down or a newer term.
+- **A read checks, on the caller's thread,** the lease, the commit published before any message naming it leaves, and
+  the applied point.
+
+What exists to build on: hyper-raft's `LeaseRead` (`lease.rs`) already anchors each voter's lease at the leader's send
+time and counts a quorum of current-term answers, with a duration the caller configures, and needs elections on ticks,
+which Amphora's groups hold; it refuses a quorum patience above zero (`Raft::set_quorum_patience`), which Amphora sets
+(`database/patience.rs`), and it bounds a lease by no follower's promise. The build
+adds the grant (wire, follower state, vote and campaign refusals, the restart window), scales each grant by 9/11 in
+place of the configured duration, and resolves the quorum patience against the grant (a leader that waits past its
+election timeout for a quorum holds no lease after it).
+
+Card C1 of the W16 research ("SQLite reads off the session thread") was checked against the code first:
+`Client::submit` already runs every operation that writes nothing, `Database::query` among them, on the caller's thread
+past the group's read barrier (`read_index`), on the replica's local readers (one connection a hardware thread,
+`Local`); the `#[cfg(test)]` `read_linearizable` is a test's name for the same path. Two reads meet inside their
+closures while a write is held on the session worker (`replicated_reads_run_side_by_side_past_a_held_session`).

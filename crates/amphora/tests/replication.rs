@@ -665,6 +665,92 @@ fn a_member_stopped_in_its_first_open_opens_again() {
     assert!(fresh_log.exists() && dir.path().join("fresh.db-versioned").exists());
 }
 
+/// CP-T1.8 (card C1 of the W16 research; replication.md, "Approved, not built: leases a follower
+/// grants"): a replicated database's linearizable reads run on their callers' threads, side by
+/// side, and none waits for the session worker. Do: hold a write's closure on the session worker,
+/// then run two reads whose closures each wait inside for the other to arrive. Expect: both reads
+/// meet and answer the committed row while the write is held; the write then commits.
+#[test]
+fn replicated_reads_run_side_by_side_past_a_held_session() {
+    use amphora::database::{AnswerMax, Database};
+    use amphora_api::replication::ReplicaConfig;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let until = || Instant::now() + Duration::from_secs(30);
+    let hang_guard = Duration::from_secs(30);
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open_replicated(
+        &dir.path().join("reads.db"),
+        &dir.path().join("reads.raft.log"),
+        ReplicaConfig {
+            node_id: 1,
+            voters: vec![1],
+            learners: Vec::new(),
+            bootstrap: None,
+        },
+        until(),
+    )
+    .unwrap();
+    db.replica().unwrap().wait_leader(0, until()).unwrap();
+    db.call(until(), AnswerMax::fixed(), |c| {
+        c.execute_batch("CREATE TABLE seen(v INT); INSERT INTO seen VALUES (5)")?;
+        Ok(())
+    })
+    .unwrap();
+
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let writer = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            db.call(until(), AnswerMax::fixed(), move |c| {
+                entered_tx.send(())?;
+                release_rx.recv_timeout(hang_guard)?;
+                c.execute_batch("INSERT INTO seen VALUES (6)")?;
+                Ok(())
+            })
+        })
+    };
+    entered_rx
+        .recv_timeout(hang_guard)
+        .expect("the write's closure never ran on the session worker");
+
+    let reader = |arrived: mpsc::Sender<()>, partner: mpsc::Receiver<()>| {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            db.query(until(), AnswerMax::fixed(), move |c| {
+                arrived.send(())?;
+                partner.recv_timeout(hang_guard)?;
+                let v: i64 = c.query_row("SELECT max(v) FROM seen", [], |r| r.get(0usize))?;
+                anyhow::ensure!(v == 5, "a read saw {v}, not the committed 5");
+                Ok(())
+            })
+        })
+    };
+    let (a_tx, a_rx) = mpsc::channel::<()>();
+    let (b_tx, b_rx) = mpsc::channel::<()>();
+    let first = reader(a_tx, b_rx);
+    let second = reader(b_tx, a_rx);
+    first
+        .join()
+        .unwrap()
+        .expect("the first read waited on the second or on the held write");
+    second
+        .join()
+        .unwrap()
+        .expect("the second read waited on the first or on the held write");
+
+    release_tx.send(()).unwrap();
+    writer.join().unwrap().unwrap();
+    db.query(until(), AnswerMax::fixed(), |c| {
+        let v: i64 = c.query_row("SELECT max(v) FROM seen", [], |r| r.get(0usize))?;
+        assert_eq!(v, 6);
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// R2 Blocker #4 (`RAFT-V7-S2A`): `bootstrap::is_replica` and `bootstrap::inspect_source`
 /// recognize durable `gen-N/__amphora_replica` after a post-`install_snapshot`, pre-flush crash.
 #[test]
