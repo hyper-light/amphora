@@ -17,10 +17,10 @@
 use std::ops::Range;
 
 use super::morsel::{
-    civil_bucket_key, execute, execute_at, format_date_bucket, key_part, Accumulator, Aggregate,
-    DateBucketSpec, Degree, HashProbe, KeyPart, LikeFilter, LikeOperand, MachineCosts,
-    MemoryBudget, MorselError, ParallelMode, PartitionedTable, Partitioner, Pipeline, Predicate,
-    RunStats, ScanAggregate, Scattered,
+    civil_bucket_key, execute, execute_at, execute_owned, format_date_bucket, key_part,
+    Accumulator, Aggregate, DateBucketSpec, Degree, HashProbe, JitRunCtx, KeyPart, LikeFilter,
+    LikeOperand, MachineCosts, MemoryBudget, MorselError, ParallelMode, PartitionedTable,
+    Partitioner, Pipeline, Predicate, RunStats, ScanAggregate, Scattered,
 };
 use super::row_header::{locate_raw_column, RawColumn, RowHeader};
 use super::value::CompiledLike;
@@ -991,6 +991,48 @@ fn position(rowid: i64) -> Result<usize, MorselError> {
     })
 }
 
+/// Owned counterpart of [`ScanAggregate`] for `'static` pipelines executed on the persistent
+/// morsel worker pool.
+#[derive(Clone)]
+pub struct OwnedScanAggregate {
+    pub filter: Vec<Predicate>,
+    pub group_by: Vec<usize>,
+    pub aggregates: Vec<Aggregate>,
+    pub sums: crate::RealSums,
+}
+
+impl OwnedScanAggregate {
+    pub fn as_shape(&self) -> ScanAggregate<'_> {
+        ScanAggregate {
+            rows: &[],
+            filter: &self.filter,
+            group_by: &self.group_by,
+            aggregates: &self.aggregates,
+            sums: self.sums,
+        }
+    }
+}
+
+fn sums_a_real(shape: &ScanAggregate<'_>, row: &[Value]) -> Result<bool, MorselError> {
+    use super::morsel::Aggregate;
+    if shape.sums != crate::RealSums::Serial {
+        return Ok(false);
+    }
+    let real = shape.aggregates.iter().any(|aggregate| {
+        matches!(aggregate, Aggregate::Sum(at)
+            if matches!(row.get(*at), Some(Value::Numeric(crate::numeric::Numeric::Float(_)))))
+    });
+    if !real {
+        return Ok(false);
+    }
+    for term in shape.filter {
+        if !term.holds(row)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// A scan with its filter and aggregates over a table's leaves: `shape` names the filter, the
 /// grouping and the aggregates (its `rows` are not read).
 pub struct TableAggregate<'a> {
@@ -1029,7 +1071,7 @@ impl Pipeline for TableAggregate<'_> {
         let mut scanned = 0u64;
         self.table.scan_projected(leaves, &needed, |rowid, row| {
             scanned = scanned.saturating_add(1);
-            if self.sums_a_real(row)? {
+            if sums_a_real(self.shape, row)? {
                 return Err(MorselError::Unsupported {
                     kind: "a REAL to sum under RealSums::Serial",
                 });
@@ -1068,31 +1110,6 @@ impl Pipeline for TableAggregate<'_> {
 }
 
 impl TableAggregate<'_> {
-    /// Whether `row` passes the filter with a REAL for a SUM under [`crate::RealSums::Serial`]
-    /// (lane R11): SQLite's compensated sum in row order is the serial loop's to give, so the
-    /// statement goes back to it, as the body's workers send it (`no_real_outputs`). AVG and TOTAL
-    /// decline their REALs themselves outside `RealSums::Exact`; under `RowOrder` a SUM replays
-    /// the serial loop's steps.
-    fn sums_a_real(&self, row: &[Value]) -> Result<bool, MorselError> {
-        use super::morsel::Aggregate;
-        if self.shape.sums != crate::RealSums::Serial {
-            return Ok(false);
-        }
-        let real = self.shape.aggregates.iter().any(|aggregate| {
-            matches!(aggregate, Aggregate::Sum(at)
-                if matches!(row.get(*at), Some(Value::Numeric(crate::numeric::Numeric::Float(_)))))
-        });
-        if !real {
-            return Ok(false);
-        }
-        for term in self.shape.filter {
-            if !term.holds(row)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     /// The answer as the switch and the measured costs pick the degree.
     pub fn run_mode(
         &self,
@@ -1115,27 +1132,120 @@ impl TableAggregate<'_> {
     }
 }
 
+/// Owned `'static` [`TableAggregate`] executed on the persistent morsel worker pool.
+pub struct OwnedTableAggregate {
+    pub table: Arc<TableSource>,
+    pub shape: OwnedScanAggregate,
+    pub ran: std::sync::atomic::AtomicU64,
+}
+
+impl Pipeline for OwnedTableAggregate {
+    type Partial = super::morsel::AggregatePartial;
+
+    fn rows(&self) -> usize {
+        self.table.leaves()
+    }
+
+    fn empty(&self) -> Self::Partial {
+        self.shape.as_shape().empty()
+    }
+
+    fn empty_for(&self, workers: usize, budget: &MemoryBudget) -> Self::Partial {
+        self.shape.as_shape().empty_for_workers(workers, budget)
+    }
+
+    fn prepare_worker(&self, partial: &mut Self::Partial, workers: usize, budget: &MemoryBudget) {
+        self.shape
+            .as_shape()
+            .configure_partial(partial, workers, budget);
+    }
+
+    fn run(
+        &self,
+        leaves: Range<usize>,
+        partial: &mut Self::Partial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        let shape = self.shape.as_shape();
+        let needed = shape.needed_columns(self.table.columns);
+        let mut scanned = 0u64;
+        self.table.scan_projected(leaves, &needed, |rowid, row| {
+            scanned = scanned.saturating_add(1);
+            if sums_a_real(&shape, row)? {
+                return Err(MorselError::Unsupported {
+                    kind: "a REAL to sum under RealSums::Serial",
+                });
+            }
+            shape.fold(row, position(rowid)?, partial, budget)
+        })?;
+        if scanned > 0 {
+            self.ran
+                .fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn merge(
+        &self,
+        into: &mut Self::Partial,
+        from: Self::Partial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        self.shape.as_shape().merge(into, from, budget)
+    }
+
+    fn refund(&self, partial: Self::Partial, budget: &MemoryBudget) {
+        partial.refund(budget);
+    }
+
+    fn combine_all(
+        &self,
+        partials: Vec<Self::Partial>,
+        workers: usize,
+        budget: &MemoryBudget,
+    ) -> Result<Self::Partial, MorselError> {
+        self.shape
+            .as_shape()
+            .combine_partials(partials, workers, budget)
+    }
+}
+
+impl OwnedTableAggregate {
+    pub fn run_mode(
+        self,
+        mode: ParallelMode,
+        costs: &mut MachineCosts,
+        budget: &MemoryBudget,
+    ) -> Result<(Vec<Vec<Value>>, u64, RunStats), MorselError> {
+        let pipe = Arc::new(self);
+        let (partial, stats) = execute_owned(Arc::clone(&pipe), mode, costs, budget)?;
+        let scanned = pipe.ran.load(std::sync::atomic::Ordering::Relaxed);
+        let rows = pipe.shape.as_shape().finish_unordered(partial)?;
+        Ok((rows, scanned, stats))
+    }
+}
+
 /// Per-worker partial state for [`JitTableAggregate`]: its partial aggregates and lazily
 /// initialized copy-and-patch batch driver (zero shared writes across workers).
-pub struct JitMorselPartial<'a> {
+pub struct JitMorselPartial {
     aggregate: super::morsel::AggregatePartial,
-    driver: Option<Box<super::morsel::JitMorselDriver<'a>>>,
+    driver: Option<Box<super::morsel::JitMorselDriver>>,
 }
 
-/// A scan with its lowered filter/aggregates over a table's leaves executed through the shared
-/// copy-and-patch Tier-1 JIT [`super::copy_patch::Executor`] (P2-9.1).
-pub struct JitTableAggregate<'a> {
-    pub table: &'a TableSource,
-    pub shape: &'a ScanAggregate<'a>,
-    pub lowered: &'a super::morsel::LoweredScanAggregate,
-    pub executor: &'a super::copy_patch::Executor,
+/// A `'static` scan with its lowered filter/aggregates over a table's leaves executed through
+/// the shared copy-and-patch Tier-1 JIT [`super::copy_patch::Executor`] on the persistent morsel
+/// worker pool (P2-9.1).
+pub struct JitTableAggregate {
+    pub table: Arc<TableSource>,
+    pub shape: OwnedScanAggregate,
+    pub lowered: super::morsel::LoweredScanAggregate,
+    pub executor: Arc<super::copy_patch::Executor>,
     pub dialect: super::copy_patch::Dialect,
-    /// Optional row counter incremented once per morsel (matching `TableBodyAggregate::ran`).
-    pub ran: Option<&'a std::sync::atomic::AtomicU64>,
+    pub ran: std::sync::atomic::AtomicU64,
 }
 
-impl<'a> Pipeline for JitTableAggregate<'a> {
-    type Partial = JitMorselPartial<'a>;
+impl Pipeline for JitTableAggregate {
+    type Partial = JitMorselPartial;
 
     fn rows(&self) -> usize {
         self.table.leaves()
@@ -1143,20 +1253,21 @@ impl<'a> Pipeline for JitTableAggregate<'a> {
 
     fn empty(&self) -> Self::Partial {
         JitMorselPartial {
-            aggregate: self.shape.empty(),
+            aggregate: self.shape.as_shape().empty(),
             driver: None,
         }
     }
 
     fn empty_for(&self, workers: usize, budget: &MemoryBudget) -> Self::Partial {
         JitMorselPartial {
-            aggregate: self.shape.empty_for_workers(workers, budget),
+            aggregate: self.shape.as_shape().empty_for_workers(workers, budget),
             driver: None,
         }
     }
 
     fn prepare_worker(&self, partial: &mut Self::Partial, workers: usize, budget: &MemoryBudget) {
         self.shape
+            .as_shape()
             .configure_partial(&mut partial.aggregate, workers, budget);
     }
 
@@ -1166,39 +1277,35 @@ impl<'a> Pipeline for JitTableAggregate<'a> {
         partial: &mut Self::Partial,
         budget: &MemoryBudget,
     ) -> Result<(), MorselError> {
+        let shape = self.shape.as_shape();
+        let ctx = JitRunCtx {
+            lowered: &self.lowered,
+            shape: &shape,
+            executor: self.executor.as_ref(),
+            dialect: self.dialect,
+        };
         let driver = match partial.driver.as_mut() {
             Some(driver) => driver,
             None => {
-                let created = Box::new(super::morsel::JitMorselDriver::new(
-                    self.lowered,
-                    self.shape,
-                    self.executor,
-                    self.dialect,
-                )?);
+                let created = Box::new(super::morsel::JitMorselDriver::new(&self.lowered)?);
                 partial.driver.insert(created)
             }
         };
-        let checker = TableAggregate {
-            table: self.table,
-            shape: self.shape,
-            ran: None,
-        };
-        let needed = self.shape.needed_columns(self.table.columns);
+        let needed = shape.needed_columns(self.table.columns);
         let mut scanned = 0u64;
         self.table.scan_projected(leaves, &needed, |rowid, row| {
             scanned = scanned.saturating_add(1);
-            if checker.sums_a_real(row)? {
+            if sums_a_real(&shape, row)? {
                 return Err(MorselError::Unsupported {
                     kind: "a REAL to sum under RealSums::Serial",
                 });
             }
-            driver.push_row(row, position(rowid)?, &mut partial.aggregate, budget)
+            driver.push_row(&ctx, row, position(rowid)?, &mut partial.aggregate, budget)
         })?;
-        driver.flush(&mut partial.aggregate, budget)?;
-        if let Some(ran) = self.ran {
-            if scanned > 0 {
-                ran.fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
-            }
+        driver.flush(&ctx, &mut partial.aggregate, budget)?;
+        if scanned > 0 {
+            self.ran
+                .fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     }
@@ -1210,6 +1317,7 @@ impl<'a> Pipeline for JitTableAggregate<'a> {
         budget: &MemoryBudget,
     ) -> Result<(), MorselError> {
         self.shape
+            .as_shape()
             .merge(&mut into.aggregate, from.aggregate, budget)
     }
 
@@ -1233,7 +1341,10 @@ impl<'a> Pipeline for JitTableAggregate<'a> {
         for p in partials {
             aggs.push(p.aggregate);
         }
-        let aggregate = self.shape.combine_partials(aggs, workers, budget)?;
+        let aggregate = self
+            .shape
+            .as_shape()
+            .combine_partials(aggs, workers, budget)?;
         Ok(JitMorselPartial {
             aggregate,
             driver: None,
@@ -1241,26 +1352,19 @@ impl<'a> Pipeline for JitTableAggregate<'a> {
     }
 }
 
-impl JitTableAggregate<'_> {
+impl JitTableAggregate {
     /// The answer as the switch and the measured costs pick the degree.
     pub fn run_mode(
-        &self,
+        self,
         mode: ParallelMode,
         costs: &mut MachineCosts,
         budget: &MemoryBudget,
-    ) -> Result<(Vec<Vec<Value>>, RunStats), MorselError> {
-        let (partial, stats) = execute(self, mode, costs, budget)?;
-        Ok((self.shape.finish_unordered(partial.aggregate)?, stats))
-    }
-
-    /// The answer at a stated degree, its morsels counted in leaf pages.
-    pub fn run_at(
-        &self,
-        degree: Degree,
-        budget: &MemoryBudget,
-    ) -> Result<(Vec<Vec<Value>>, RunStats), MorselError> {
-        let (partial, stats) = execute_at(self, 0, degree, None, budget)?;
-        Ok((self.shape.finish_unordered(partial.aggregate)?, stats))
+    ) -> Result<(Vec<Vec<Value>>, u64, RunStats), MorselError> {
+        let pipe = Arc::new(self);
+        let (partial, stats) = execute_owned(Arc::clone(&pipe), mode, costs, budget)?;
+        let scanned = pipe.ran.load(std::sync::atomic::Ordering::Relaxed);
+        let rows = pipe.shape.as_shape().finish_unordered(partial.aggregate)?;
+        Ok((rows, scanned, stats))
     }
 }
 
@@ -2180,6 +2284,75 @@ impl TableBuild<'_> {
             .partitioner
             .fill(scattered, &offsets, mode, costs, budget)?;
         Ok((rows, table, stats))
+    }
+}
+
+/// Owned `'static` [`TableBuild`] executed on the persistent morsel worker pool.
+pub struct OwnedTableBuild {
+    pub table: Arc<TableSource>,
+    pub filter: Vec<Predicate>,
+    pub key: Vec<usize>,
+    pub partitioner: Partitioner,
+    pub keep_unkeyed: bool,
+}
+
+impl Pipeline for OwnedTableBuild {
+    type Partial = Vec<BuildRun>;
+
+    fn rows(&self) -> usize {
+        self.table.leaves()
+    }
+
+    fn empty(&self) -> Vec<BuildRun> {
+        Vec::new()
+    }
+
+    fn run(
+        &self,
+        leaves: Range<usize>,
+        partial: &mut Vec<BuildRun>,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        TableBuild {
+            table: &self.table,
+            filter: &self.filter,
+            key: &self.key,
+            partitioner: &self.partitioner,
+            keep_unkeyed: self.keep_unkeyed,
+        }
+        .run(leaves, partial, budget)
+    }
+
+    fn merge(
+        &self,
+        into: &mut Vec<BuildRun>,
+        from: Vec<BuildRun>,
+        _budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        into.try_reserve(from.len())?;
+        into.extend(from);
+        Ok(())
+    }
+}
+
+impl OwnedTableBuild {
+    pub fn run_mode(
+        self,
+        mode: ParallelMode,
+        costs: &mut MachineCosts,
+        budget: &MemoryBudget,
+    ) -> Result<(Vec<Vec<Value>>, PartitionedTable, BuildStats), MorselError> {
+        let pipe = Arc::new(self);
+        let (runs, scan) = execute_owned(Arc::clone(&pipe), mode, costs, budget)?;
+        let borrowed = TableBuild {
+            table: &pipe.table,
+            filter: &pipe.filter,
+            key: &pipe.key,
+            partitioner: &pipe.partitioner,
+            keep_unkeyed: pipe.keep_unkeyed,
+        };
+        let (rows, table, fill) = borrowed.finish(runs, mode, costs, budget)?;
+        Ok((rows, table, BuildStats { scan, fill }))
     }
 }
 
@@ -3673,16 +3846,15 @@ fn kept(out: &[Value], budget: &MemoryBudget) -> Result<Vec<Value>, MorselError>
 }
 
 /// Zero-allocation projected aggregate scan with integer `strftime(..., 'unixepoch')` date
-/// bucketing on selected `group_by` slots. Groups on packed integer bucket keys during parallel
-/// scan and formats text strings once per distinct output group on finish.
-pub struct TableDateBucketAggregate<'a> {
-    pub table: &'a TableSource,
-    pub shape: &'a ScanAggregate<'a>,
-    pub date_buckets: &'a [(usize, DateBucketSpec)],
-    pub ran: Option<&'a std::sync::atomic::AtomicU64>,
+/// bucketing on selected `group_by` slots, executed on the persistent morsel worker pool.
+pub struct TableDateBucketAggregate {
+    pub table: Arc<TableSource>,
+    pub shape: OwnedScanAggregate,
+    pub date_buckets: Vec<(usize, DateBucketSpec)>,
+    pub ran: std::sync::atomic::AtomicU64,
 }
 
-impl Pipeline for TableDateBucketAggregate<'_> {
+impl Pipeline for TableDateBucketAggregate {
     type Partial = super::morsel::AggregatePartial;
 
     fn rows(&self) -> usize {
@@ -3690,15 +3862,17 @@ impl Pipeline for TableDateBucketAggregate<'_> {
     }
 
     fn empty(&self) -> Self::Partial {
-        self.shape.empty()
+        self.shape.as_shape().empty()
     }
 
     fn empty_for(&self, workers: usize, budget: &MemoryBudget) -> Self::Partial {
-        self.shape.empty_for_workers(workers, budget)
+        self.shape.as_shape().empty_for_workers(workers, budget)
     }
 
     fn prepare_worker(&self, partial: &mut Self::Partial, workers: usize, budget: &MemoryBudget) {
-        self.shape.configure_partial(partial, workers, budget);
+        self.shape
+            .as_shape()
+            .configure_partial(partial, workers, budget);
     }
 
     fn run(
@@ -3707,7 +3881,8 @@ impl Pipeline for TableDateBucketAggregate<'_> {
         partial: &mut Self::Partial,
         budget: &MemoryBudget,
     ) -> Result<(), MorselError> {
-        let needed = self.shape.needed_columns(self.table.columns);
+        let shape = self.shape.as_shape();
+        let needed = shape.needed_columns(self.table.columns);
         let mut row: Vec<Value> = Vec::new();
         row.try_reserve_exact(self.table.columns)?;
         row.resize(self.table.columns, Value::Null);
@@ -3731,21 +3906,17 @@ impl Pipeline for TableDateBucketAggregate<'_> {
                 })?;
                 *slot = val;
             }
-            for term in self.shape.filter {
+            for term in shape.filter {
                 if !term.holds(&row)? {
                     return Ok(true);
                 }
             }
             // Transform integer timestamp column(s) into compact packed date-bucket integers.
-            for &(key_slot, spec) in self.date_buckets {
-                let &col = self
-                    .shape
-                    .group_by
-                    .get(key_slot)
-                    .ok_or(MorselError::NoColumn {
-                        column: key_slot,
-                        width: self.shape.group_by.len(),
-                    })?;
+            for &(key_slot, spec) in &self.date_buckets {
+                let &col = shape.group_by.get(key_slot).ok_or(MorselError::NoColumn {
+                    column: key_slot,
+                    width: shape.group_by.len(),
+                })?;
                 let slot = row.get_mut(col).ok_or(MorselError::NoColumn {
                     column: col,
                     width: self.table.columns,
@@ -3772,14 +3943,12 @@ impl Pipeline for TableDateBucketAggregate<'_> {
                     }
                 }
             }
-            self.shape
-                .fold_filtered(&row, position(rowid)?, partial, budget)?;
+            shape.fold_filtered(&row, position(rowid)?, partial, budget)?;
             Ok(true)
         })?;
-        if let Some(ran) = self.ran {
-            if scanned > 0 {
-                ran.fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
-            }
+        if scanned > 0 {
+            self.ran
+                .fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     }
@@ -3790,7 +3959,7 @@ impl Pipeline for TableDateBucketAggregate<'_> {
         from: Self::Partial,
         budget: &MemoryBudget,
     ) -> Result<(), MorselError> {
-        self.shape.merge(into, from, budget)
+        self.shape.as_shape().merge(into, from, budget)
     }
 
     fn refund(&self, partial: Self::Partial, budget: &MemoryBudget) {
@@ -3803,21 +3972,25 @@ impl Pipeline for TableDateBucketAggregate<'_> {
         workers: usize,
         budget: &MemoryBudget,
     ) -> Result<Self::Partial, MorselError> {
-        self.shape.combine_partials(partials, workers, budget)
+        self.shape
+            .as_shape()
+            .combine_partials(partials, workers, budget)
     }
 }
 
-impl TableDateBucketAggregate<'_> {
+impl TableDateBucketAggregate {
     pub fn run_mode(
-        &self,
+        self,
         mode: ParallelMode,
         costs: &mut MachineCosts,
         budget: &MemoryBudget,
-    ) -> Result<(Vec<Vec<Value>>, RunStats), MorselError> {
-        let (partial, stats) = execute(self, mode, costs, budget)?;
-        let mut rows = self.shape.finish_unordered(partial)?;
+    ) -> Result<(Vec<Vec<Value>>, u64, RunStats), MorselError> {
+        let pipe = Arc::new(self);
+        let (partial, stats) = execute_owned(Arc::clone(&pipe), mode, costs, budget)?;
+        let scanned = pipe.ran.load(std::sync::atomic::Ordering::Relaxed);
+        let mut rows = pipe.shape.as_shape().finish_unordered(partial)?;
         for row in &mut rows {
-            for &(key_slot, spec) in self.date_buckets {
+            for &(key_slot, spec) in &pipe.date_buckets {
                 if let Some(slot) = row.get_mut(key_slot) {
                     if let Value::Numeric(crate::numeric::Numeric::Integer(bucket)) = *slot {
                         *slot = format_date_bucket(bucket, spec.format)?;
@@ -3825,7 +3998,7 @@ impl TableDateBucketAggregate<'_> {
                 }
             }
         }
-        Ok((rows, stats))
+        Ok((rows, scanned, stats))
     }
 }
 
@@ -3923,16 +4096,17 @@ pub fn bind_like_filter(
 }
 
 /// Zero-copy parallel raw row scan (`SELECT <cols> FROM t WHERE <filter + LIKE> [LIMIT N]`),
-/// evaluating `LIKE` directly against borrowed leaf record UTF-8 slices with zero per-row heap
-/// allocation and atomic cross-worker early-exit once `want` matches are found.
-pub struct TableRawRows<'a> {
-    pub table: &'a TableSource,
-    pub filter: &'a [Predicate],
-    pub like_filters: &'a [BoundLikeFilter],
-    pub columns: &'a [usize],
+/// evaluating `LIKE` directly against borrowed leaf record UTF-8 slices on the persistent morsel
+/// worker pool with zero per-row heap allocation and atomic cross-worker early-exit once `want`
+/// matches are found.
+pub struct TableRawRows {
+    pub table: Arc<TableSource>,
+    pub filter: Vec<Predicate>,
+    pub like_filters: Vec<BoundLikeFilter>,
+    pub columns: Vec<usize>,
     pub want: Option<usize>,
     pub kept: std::sync::atomic::AtomicUsize,
-    pub ran: &'a std::sync::atomic::AtomicU64,
+    pub ran: std::sync::atomic::AtomicU64,
     pub fp_digits: crate::numeric::fp::FpDigits,
 }
 
@@ -3943,28 +4117,31 @@ pub struct RawRowsPartial {
     matchers: Vec<(usize, bool, CompiledLike)>,
 }
 
-impl TableRawRows<'_> {
+impl TableRawRows {
     pub fn run_mode(
-        &self,
+        self,
         mode: ParallelMode,
         costs: &mut MachineCosts,
         budget: &MemoryBudget,
-    ) -> Result<(Vec<Vec<Value>>, RunStats), MorselError> {
+    ) -> Result<(Vec<Vec<Value>>, u64, RunStats), MorselError> {
         if self
             .like_filters
             .iter()
             .any(|f| matches!(f, BoundLikeFilter::AlwaysFalse))
         {
-            return Ok((Vec::new(), RunStats::default()));
+            return Ok((Vec::new(), 0, RunStats::default()));
         }
-        let (mut partial, stats) = execute(self, mode, costs, budget)?;
+        let want = self.want;
+        let pipe = Arc::new(self);
+        let (mut partial, stats) = execute_owned(Arc::clone(&pipe), mode, costs, budget)?;
+        let scanned = pipe.ran.load(std::sync::atomic::Ordering::Relaxed);
         partial.runs.sort_by_key(|(first, _)| *first);
         let total = partial
             .runs
             .iter()
             .map(|(_, r)| r.len())
             .fold(0usize, usize::saturating_add);
-        let take = self.want.map_or(total, |w| w.min(total));
+        let take = want.map_or(total, |w| w.min(total));
         let mut out = Vec::new();
         out.try_reserve_exact(take)?;
         for (_, run) in partial.runs {
@@ -3974,7 +4151,7 @@ impl TableRawRows<'_> {
                 break;
             }
         }
-        Ok((out, stats))
+        Ok((out, scanned, stats))
     }
 
     fn eval_like_raw(
@@ -4027,7 +4204,7 @@ impl TableRawRows<'_> {
     }
 }
 
-impl Pipeline for TableRawRows<'_> {
+impl Pipeline for TableRawRows {
     type Partial = RawRowsPartial;
 
     fn rows(&self) -> usize {
@@ -4056,7 +4233,7 @@ impl Pipeline for TableRawRows<'_> {
             partial
                 .matchers
                 .try_reserve_exact(self.like_filters.len())?;
-            for lf in self.like_filters {
+            for lf in &self.like_filters {
                 if let BoundLikeFilter::Match {
                     column,
                     pattern,
@@ -4071,7 +4248,7 @@ impl Pipeline for TableRawRows<'_> {
             }
         }
         let mut filter_cols: Vec<usize> = Vec::new();
-        for pred in self.filter {
+        for pred in &self.filter {
             let col = match pred {
                 Predicate::Compare { column, .. }
                 | Predicate::IsNull { column }
@@ -4120,7 +4297,7 @@ impl Pipeline for TableRawRows<'_> {
                     })?;
                     *slot = val;
                 }
-                for term in self.filter {
+                for term in &self.filter {
                     if !term.holds(&filter_row)? {
                         return Ok(true);
                     }
@@ -4135,7 +4312,7 @@ impl Pipeline for TableRawRows<'_> {
             if filter_cols.is_empty() {
                 header.forget();
             }
-            for &col in self.columns {
+            for &col in &self.columns {
                 let val = if self.table.rowid_alias == Some(col) {
                     Value::from_i64(rowid)
                 } else {
@@ -4208,18 +4385,19 @@ pub enum DirectAggSource {
 
 /// Fast zero-allocation parallel inner hash-join + eager per-build-row aggregation for 2-table
 /// inner equi-joins where the build table has unique integer join keys and all `GROUP BY` keys come
-/// from the build table (e.g., star/FK dimension-fact joins).
-pub struct TableJoinDirectAggregate<'a> {
-    pub table: &'a TableSource,
-    pub probe_filter: &'a [Predicate],
+/// from the build table (e.g., star/FK dimension-fact joins), executed on the persistent morsel
+/// worker pool.
+pub struct TableJoinDirectAggregate {
+    pub table: Arc<TableSource>,
+    pub probe_filter: Vec<Predicate>,
     pub probe_key_col: usize,
-    pub probe_reals: &'a [usize],
-    pub build_rows: &'a [Vec<Value>],
-    pub build_index: &'a rustc_hash::FxHashMap<i64, u32>,
-    pub group_by_build_cols: &'a [usize],
-    pub agg_sources: &'a [DirectAggSource],
-    pub shape: &'a ScanAggregate<'a>,
-    pub ran: &'a std::sync::atomic::AtomicU64,
+    pub probe_reals: Vec<usize>,
+    pub build_rows: Vec<Vec<Value>>,
+    pub build_index: rustc_hash::FxHashMap<i64, u32>,
+    pub group_by_build_cols: Vec<usize>,
+    pub agg_sources: Vec<DirectAggSource>,
+    pub shape: OwnedScanAggregate,
+    pub ran: std::sync::atomic::AtomicU64,
 }
 
 type DirectSlot = Option<(usize, smallvec::SmallVec<[Accumulator; 4]>)>;
@@ -4305,40 +4483,44 @@ fn decode_raw_join_i64(
     }
 }
 
-impl TableJoinDirectAggregate<'_> {
+impl TableJoinDirectAggregate {
     pub fn run_mode(
-        &self,
+        self,
         mode: ParallelMode,
         costs: &mut MachineCosts,
         budget: &MemoryBudget,
-    ) -> Result<(Vec<Vec<Value>>, RunStats), MorselError> {
+    ) -> Result<(Vec<Vec<Value>>, u64, RunStats), MorselError> {
         if self.build_rows.is_empty() {
-            let empty_agg = self.shape.empty();
-            return Ok((self.shape.finish_unordered(empty_agg)?, RunStats::default()));
+            let shape = self.shape.as_shape();
+            let empty_agg = shape.empty();
+            return Ok((shape.finish_unordered(empty_agg)?, 0, RunStats::default()));
         }
-        let (partial, stats) = execute(self, mode, costs, budget)?;
-        let mut agg_partial = self.shape.empty();
+        let pipe = Arc::new(self);
+        let (partial, stats) = execute_owned(Arc::clone(&pipe), mode, costs, budget)?;
+        let matched = pipe.ran.load(std::sync::atomic::Ordering::Relaxed);
+        let shape = pipe.shape.as_shape();
+        let mut agg_partial = shape.empty();
         let mut key_vals: Vec<Value> = Vec::new();
-        key_vals.try_reserve_exact(self.group_by_build_cols.len())?;
+        key_vals.try_reserve_exact(pipe.group_by_build_cols.len())?;
         for (build_idx, slot) in partial.slots.into_iter().enumerate() {
             let Some((first_row, accs)) = slot else {
                 continue;
             };
-            let build_row = self
+            let build_row = pipe
                 .build_rows
                 .get(build_idx)
                 .ok_or(MorselError::Overflow {
                     what: "direct join build row index",
                 })?;
             key_vals.clear();
-            for &col in self.group_by_build_cols {
+            for &col in &pipe.group_by_build_cols {
                 let v = build_row.get(col).ok_or(MorselError::NoColumn {
                     column: col,
                     width: build_row.len(),
                 })?;
                 key_vals.push(v.clone());
             }
-            self.shape.merge_group_accs(
+            shape.merge_group_accs(
                 &key_vals,
                 first_row,
                 accs.into_vec(),
@@ -4347,11 +4529,11 @@ impl TableJoinDirectAggregate<'_> {
             )?;
         }
         budget.release(partial.charged);
-        Ok((self.shape.finish_unordered(agg_partial)?, stats))
+        Ok((shape.finish_unordered(agg_partial)?, matched, stats))
     }
 }
 
-impl Pipeline for TableJoinDirectAggregate<'_> {
+impl Pipeline for TableJoinDirectAggregate {
     type Partial = DirectJoinPartial;
 
     fn rows(&self) -> usize {
@@ -4379,7 +4561,7 @@ impl Pipeline for TableJoinDirectAggregate<'_> {
             partial.charged = partial.charged.saturating_add(bytes);
         }
         let mut filter_cols: Vec<usize> = Vec::new();
-        for pred in self.probe_filter {
+        for pred in &self.probe_filter {
             let col = match pred {
                 Predicate::Compare { column, .. }
                 | Predicate::IsNull { column }
@@ -4419,14 +4601,14 @@ impl Pipeline for TableJoinDirectAggregate<'_> {
                     })?;
                     *slot = val;
                 }
-                for term in self.probe_filter {
+                for term in &self.probe_filter {
                     if !term.holds(&filter_row)? {
                         return Ok(true);
                     }
                 }
             }
             let Some(join_key) =
-                decode_raw_join_i64(self.table, &mut header, payload, rowid, self.probe_key_col)?
+                decode_raw_join_i64(&self.table, &mut header, payload, rowid, self.probe_key_col)?
             else {
                 return Ok(true);
             };
@@ -4449,7 +4631,7 @@ impl Pipeline for TableJoinDirectAggregate<'_> {
                 None => {
                     let mut created: smallvec::SmallVec<[Accumulator; 4]> =
                         smallvec::SmallVec::new();
-                    for agg in self.shape.aggregates {
+                    for agg in &self.shape.aggregates {
                         created.push(Accumulator::new(*agg, self.shape.sums));
                     }
                     slot.insert((pos, created))

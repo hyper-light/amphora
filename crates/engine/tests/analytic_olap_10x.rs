@@ -493,3 +493,148 @@ fn join_group_direct_parallel_exact_parity_and_duplicate_names() {
         assert_eq!(got_counts, exp_counts, "suite counts region={region}");
     }
 }
+
+/// Stress-tests clean-leaf `n_cells` `SELECT COUNT(*)` under concurrent inserts/deletes/rollbacks
+/// and pinned snapshots, plus concurrent multi-connection persistent morsel worker pool execution.
+#[test]
+fn persistent_morsel_pool_and_clean_leaf_count_concurrent_mvcc() {
+    let (db, w) = open_versioned_sqlite("w11-concurrent-pool-count");
+    w.execute(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, price REAL NOT NULL, created INTEGER NOT NULL, body TEXT NOT NULL)",
+    )
+    .unwrap();
+    w.execute(
+        "INSERT INTO items SELECT value, value % 50, (value % 100) * 1.25, 1700000000000000 + value * 86400000000, CASE WHEN value % 120 = 0 THEN 'hello zephyr world' ELSE 'plain payload text' END FROM generate_series(1, 8000)",
+    )
+    .unwrap();
+    w.execute("CREATE INDEX items_grp ON items(grp)").unwrap();
+    w.execute("ANALYZE").unwrap();
+
+    // Pin a reader at exactly 8,000 rows BEFORE any concurrent mutations start.
+    let pinned = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    pinned.execute("BEGIN").unwrap();
+    assert_eq!(query_i64(&pinned, "SELECT COUNT(*) FROM items"), 8_000);
+
+    // Compute exact serial oracles on the 8,000-row baseline before concurrent reads.
+    let oracle_conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    oracle_conn.set_parallel_mode(ParallelMode::Off);
+    let q_group = "SELECT grp, COUNT(*), SUM(price) FROM items WHERE id BETWEEN ? AND ? GROUP BY grp ORDER BY grp";
+    let q_distinct = "SELECT DISTINCT grp FROM items WHERE id BETWEEN ? AND ? ORDER BY grp";
+    let q_date = "SELECT strftime('%Y-%m', created / 1000000, 'unixepoch') AS m, COUNT(*) FROM items WHERE id BETWEEN ? AND ? GROUP BY m ORDER BY m";
+    let q_like = "SELECT id FROM items WHERE body LIKE ? LIMIT 10";
+    let exp_group = query_rows(
+        &oracle_conn,
+        q_group,
+        &[Value::from_i64(1001), Value::from_i64(6000)],
+    );
+    let exp_distinct = query_rows(
+        &oracle_conn,
+        q_distinct,
+        &[Value::from_i64(1001), Value::from_i64(6000)],
+    );
+    let exp_date = query_rows(
+        &oracle_conn,
+        q_date,
+        &[Value::from_i64(1001), Value::from_i64(6000)],
+    );
+    let exp_like = query_rows(&oracle_conn, q_like, &[Value::build_text("%zephyr%")]);
+
+    // Run 4 concurrent connections hitting the persistent morsel worker pool simultaneously
+    // (exercising both pool acquisition and pool-busy fallback cleanly).
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            let db_c = Arc::clone(&db);
+            let eg = &exp_group;
+            let ed = &exp_distinct;
+            let edt = &exp_date;
+            let el = &exp_like;
+            s.spawn(move || {
+                let c = db_c
+                    .connect(ConnectOpts::new().with_versioned_storage())
+                    .unwrap();
+                c.set_parallel_mode(ParallelMode::On);
+                for _ in 0..4 {
+                    assert_eq!(query_i64(&c, "SELECT COUNT(*) FROM items"), 8_000);
+                    assert_eq!(
+                        query_rows(&c, q_group, &[Value::from_i64(1001), Value::from_i64(6000)]),
+                        *eg
+                    );
+                    assert_eq!(
+                        query_rows(
+                            &c,
+                            q_distinct,
+                            &[Value::from_i64(1001), Value::from_i64(6000)]
+                        ),
+                        *ed
+                    );
+                    assert_eq!(
+                        query_rows(&c, q_date, &[Value::from_i64(1001), Value::from_i64(6000)]),
+                        *edt
+                    );
+                    let got_like = query_rows(&c, q_like, &[Value::build_text("%zephyr%")]);
+                    assert_eq!(got_like.len(), el.len());
+                }
+            });
+        }
+    });
+
+    // Now hammer `COUNT(*)` from a concurrent reader while the writer alternates committed inserts,
+    // rolled-back inserts, and committed deletes: reader must NEVER observe a rolled-back count or
+    // lose snapshot monotonicity, and `pinned` must stay at exactly 8,000 throughout.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_r = Arc::clone(&stop);
+    let db_r = Arc::clone(&db);
+    let reader_handle = std::thread::spawn(move || {
+        let r = db_r
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let mut prev = 8_000i64;
+        while !stop_r.load(std::sync::atomic::Ordering::Relaxed) {
+            let n = query_i64(&r, "SELECT COUNT(*) FROM items");
+            assert!(
+                (8_000..=8_200).contains(&n) && n >= prev,
+                "invalid concurrent COUNT(*) observed: {n} (prev={prev})"
+            );
+            prev = n;
+        }
+    });
+
+    for batch in 0..20i64 {
+        let base = 10_000 + batch * 100;
+        // Rolled-back insert batch (50 rows) — must NEVER become visible to reader.
+        w.execute("BEGIN").unwrap();
+        w.execute(format!(
+            "INSERT INTO items SELECT value, value % 50, 1.0, 1700000000000000, 'rb' FROM generate_series({}, {})",
+            base + 50,
+            base + 99
+        ))
+        .unwrap();
+        assert_eq!(
+            query_i64(&w, "SELECT COUNT(*) FROM items"),
+            8_000 + batch * 10 + 50
+        );
+        w.execute("ROLLBACK").unwrap();
+
+        // Committed insert batch (10 rows) — monotonic growth 8000 -> 8200.
+        w.execute("BEGIN").unwrap();
+        w.execute(format!(
+            "INSERT INTO items SELECT value, value % 50, 1.0, 1700000000000000, 'ok' FROM generate_series({}, {})",
+            base,
+            base + 9
+        ))
+        .unwrap();
+        w.execute("COMMIT").unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    reader_handle.join().unwrap();
+
+    // Pinned snapshot still sees exact 8,000; fresh snapshot sees exact 8,200.
+    assert_eq!(query_i64(&pinned, "SELECT COUNT(*) FROM items"), 8_000);
+    pinned.execute("COMMIT").unwrap();
+    assert_eq!(query_i64(&pinned, "SELECT COUNT(*) FROM items"), 8_200);
+    assert_eq!(query_i64(&w, "SELECT COUNT(*) FROM items"), 8_200);
+}

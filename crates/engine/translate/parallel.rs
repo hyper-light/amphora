@@ -2143,9 +2143,10 @@ fn defaults(table: &BTreeTable) -> Vec<Value> {
         .collect()
 }
 
+type BucketedOutputs<'p> = (Vec<usize>, Vec<Aggregate>, Vec<usize>, Vec<&'p Expr>);
+
 /// Like [`outputs`], also recognizing `strftime(..., 'unixepoch')` date-bucket group keys and
 /// returning the resolved group expression slices for post-aggregation `ORDER BY` mapping.
-#[allow(clippy::type_complexity)]
 fn outputs_with_buckets<'p>(
     plan: &'p SelectPlan,
     column: &impl Fn(&Expr) -> Option<usize>,
@@ -2153,7 +2154,7 @@ fn outputs_with_buckets<'p>(
     case: &impl Fn(&Expr) -> Option<Case>,
     table: &BTreeTable,
     date_buckets: &mut Vec<(usize, DateBucketSpec)>,
-) -> Option<(Vec<usize>, Vec<Aggregate>, Vec<usize>, Vec<&'p Expr>)> {
+) -> Option<BucketedOutputs<'p>> {
     let mut group_by = Vec::new();
     let mut group_exprs: Vec<&'p Expr> = Vec::new();
     if let Some(group) = &plan.group_by {

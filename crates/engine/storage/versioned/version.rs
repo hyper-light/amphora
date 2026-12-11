@@ -6356,6 +6356,7 @@ impl Drop for Txn {
                                         usize::try_from(loc.open_shard).unwrap_or(0),
                                         self.id,
                                         key.as_slice(),
+                                        OpenInlineRemoval::LeftAbortedInLeaf,
                                     );
                                 });
                             }
@@ -9013,14 +9014,36 @@ struct OpenInlineEntry {
     key: ReadKey,
 }
 
+/// Outcome of removing an active [`OpenInlineEntry`] from its [`OpenInlineShard`], tracking
+/// whether the leaf still holds a committed live cell or an uncleaned aborted cell.
+#[derive(Clone, Copy)]
+enum OpenInlineRemoval {
+    RemovedFromLeaf,
+    Committed(Ts),
+    LeftAbortedInLeaf,
+}
+
+/// Snapshot of a clean [`VTree`]'s MVCC write state proving every cell across every leaf is
+/// committed and live at `snap.start` when re-verified after an optimistic leaf-header count.
+struct LiveTreeEpoch {
+    head_state: u64,
+    shard_epochs: SmallVec<[u64; 32]>,
+}
+
 /// Cache-line-isolated thread-striped shard of open inline writes (`no-shared-writes`).
 #[repr(align(128))]
 struct OpenInlineShard {
     entries: Mutex<Vec<OpenInlineEntry>>,
     count: AtomicUsize,
     /// In-flight mutating operations pinned on this thread stripe for lock-free Dekker exclusion
-    /// against [`VTree::claim_fresh_builder`].
+    /// against [`VTree::claim_fresh_builder`] and clean-leaf count verification.
     in_flight: AtomicUsize,
+    /// Monotonic counter bumped on every write entry to prevent ABA races during clean-leaf count.
+    write_epoch: AtomicU64,
+    /// Highest commit timestamp of any inline cell committed through this shard.
+    max_committed_ts: AtomicU64,
+    /// Set if an aborted transaction dropped without physically removing its inline cell.
+    dropped_aborted: AtomicBool,
 }
 
 impl OpenInlineShard {
@@ -9029,6 +9052,9 @@ impl OpenInlineShard {
             entries: Mutex::new(Vec::new()),
             count: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
+            write_epoch: AtomicU64::new(0),
+            max_committed_ts: AtomicU64::new(0),
+            dropped_aborted: AtomicBool::new(false),
         }
     }
 }
@@ -9256,9 +9282,63 @@ impl VTree {
             LimboError::InternalError("versioned storage: missing open inline shard".into())
         })?;
         shard.in_flight.fetch_add(1, Ordering::SeqCst);
+        shard.write_epoch.fetch_add(1, Ordering::SeqCst);
         let pin = VTreeWritePin { shard };
         self.check_writable_for(txn)?;
         Ok(pin)
+    }
+
+    /// Captures a clean-tree proof token when zero version heads, zero active/dropped-aborted
+    /// inline writes, zero newer commits (`> snap.start`), zero in-flight writers, and zero
+    /// graveyard entries affect `snap`, enabling O(1) leaf-header `n_cells` counting.
+    fn capture_live_tree_epoch(&self, snap: &Snapshot) -> Option<LiveTreeEpoch> {
+        if self.published_at.load(Ordering::Acquire) > snap.start
+            || self.needs_graveyard(snap.start)
+        {
+            return None;
+        }
+        let head_state = self.head_state.load(Ordering::Acquire);
+        if (head_state & HEAD_ANY_BIT) != 0 {
+            return None;
+        }
+        let mut shard_epochs = SmallVec::with_capacity(self.open_inline.len());
+        for shard in &self.open_inline {
+            let ep = shard.write_epoch.load(Ordering::Acquire);
+            if shard.in_flight.load(Ordering::SeqCst) != 0
+                || shard.count.load(Ordering::Acquire) != 0
+                || shard.dropped_aborted.load(Ordering::Acquire)
+                || shard.max_committed_ts.load(Ordering::Acquire) > snap.start
+            {
+                return None;
+            }
+            shard_epochs.push(ep);
+        }
+        Some(LiveTreeEpoch {
+            head_state,
+            shard_epochs,
+        })
+    }
+
+    /// Re-verifies that no write, head transition, inline commit/abort, or graveyard update
+    /// invalidated `captured` while leaf headers were counted.
+    fn verify_live_tree_epoch(&self, snap: &Snapshot, captured: &LiveTreeEpoch) -> bool {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.head_state.load(Ordering::Acquire) != captured.head_state
+            || self.needs_graveyard(snap.start)
+        {
+            return false;
+        }
+        for (shard, &ep) in self.open_inline.iter().zip(captured.shard_epochs.iter()) {
+            if shard.in_flight.load(Ordering::Acquire) != 0
+                || shard.count.load(Ordering::Acquire) != 0
+                || shard.dropped_aborted.load(Ordering::Acquire)
+                || shard.max_committed_ts.load(Ordering::Acquire) > snap.start
+                || shard.write_epoch.load(Ordering::Acquire) != ep
+            {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -9291,8 +9371,23 @@ impl VTree {
     }
 
     #[inline]
-    fn remove_open_inline(&self, shard_idx: usize, txn_id: u64, key: &[u8]) {
+    fn remove_open_inline(
+        &self,
+        shard_idx: usize,
+        txn_id: u64,
+        key: &[u8],
+        outcome: OpenInlineRemoval,
+    ) {
         if let Some(shard) = self.open_inline.get(shard_idx) {
+            match outcome {
+                OpenInlineRemoval::Committed(ts) => {
+                    shard.max_committed_ts.fetch_max(ts, Ordering::Release);
+                }
+                OpenInlineRemoval::LeftAbortedInLeaf => {
+                    shard.dropped_aborted.store(true, Ordering::Release);
+                }
+                OpenInlineRemoval::RemovedFromLeaf => {}
+            }
             let mut entries = shard.entries.lock();
             if let Some(pos) = entries
                 .iter()
@@ -9313,14 +9408,28 @@ impl VTree {
     fn forget_open_inline(&self, txn_id: u64, key: &[u8]) {
         for (idx, shard) in self.open_inline.iter().enumerate() {
             if shard.count.load(Ordering::Acquire) > 0 {
-                self.remove_open_inline(idx, txn_id, key);
+                self.remove_open_inline(idx, txn_id, key, OpenInlineRemoval::RemovedFromLeaf);
             }
         }
     }
 
     #[inline]
-    fn remove_all_open_inline_for_txn(&self, shard_idx: usize, txn_id: u64) {
+    fn remove_all_open_inline_for_txn(
+        &self,
+        shard_idx: usize,
+        txn_id: u64,
+        outcome: OpenInlineRemoval,
+    ) {
         if let Some(shard) = self.open_inline.get(shard_idx) {
+            match outcome {
+                OpenInlineRemoval::Committed(ts) => {
+                    shard.max_committed_ts.fetch_max(ts, Ordering::Release);
+                }
+                OpenInlineRemoval::LeftAbortedInLeaf => {
+                    shard.dropped_aborted.store(true, Ordering::Release);
+                }
+                OpenInlineRemoval::RemovedFromLeaf => {}
+            }
             let mut entries = shard.entries.lock();
             let before = entries.len();
             entries.retain(|e| e.txn_id != txn_id);
@@ -10308,6 +10417,7 @@ impl VTree {
                             return Err(e);
                         }
                     };
+                    self.mark_has_heads();
                     if let Some(w) = superseded_inline {
                         self.forget_open_inline(w, key);
                     }
@@ -10321,7 +10431,6 @@ impl VTree {
                         },
                     );
                     shard.len.store(heads.len(), Ordering::Release);
-                    self.mark_has_heads();
                 }
             }
             let flags = Flags {
@@ -11193,6 +11302,7 @@ impl VTree {
                             usize::try_from(loc.open_shard).unwrap_or(0),
                             txn.id,
                             key,
+                            OpenInlineRemoval::RemovedFromLeaf,
                         );
                     }
                 }
@@ -11397,7 +11507,12 @@ impl VTree {
                         open_shard: u32::try_from(open_shard).unwrap_or(0),
                         hint: InlineStampHint::default(),
                     }) {
-                        self.remove_open_inline(open_shard, txn.id, key);
+                        self.remove_open_inline(
+                            open_shard,
+                            txn.id,
+                            key,
+                            OpenInlineRemoval::RemovedFromLeaf,
+                        );
                         txn.undo_prepared_changed_push(noted_key);
                         return Err(e);
                     }
@@ -11452,7 +11567,12 @@ impl VTree {
             }
             Err(e) => {
                 if let Some((changed_idx, open_shard)) = inline_added {
-                    self.remove_open_inline(open_shard, txn.id, key);
+                    self.remove_open_inline(
+                        open_shard,
+                        txn.id,
+                        key,
+                        OpenInlineRemoval::RemovedFromLeaf,
+                    );
                     if txn
                         .inline_writes
                         .last()
@@ -11740,7 +11860,12 @@ impl VTree {
                                 ..InlineStampHint::default()
                             },
                         }) {
-                            self.remove_open_inline(open_shard, txn.id, key);
+                            self.remove_open_inline(
+                                open_shard,
+                                txn.id,
+                                key,
+                                OpenInlineRemoval::RemovedFromLeaf,
+                            );
                             txn.undo_prepared_changed_push(noted_key);
                             return Err(e);
                         }
@@ -12428,21 +12553,20 @@ impl VTree {
         Ok((counted, reached_hi))
     }
 
-    /// Result of [`VTree::try_count_leaf_optimistic`].
     /// Counts visible rows of one strictly interior leaf without copying payloads or latching.
-    #[allow(clippy::too_many_arguments)]
+    /// When `target.all_live` is true (verified by [`VTree::capture_live_tree_epoch`] /
+    /// [`VTree::verify_live_tree_epoch`]), returns the leaf header's 2-byte `n_cells` directly in
+    /// O(1) without scanning individual cell headers.
     fn try_count_leaf_optimistic(
         &self,
         pool: &Pool,
         clock: &Clock,
         snap: &Snapshot,
-        leaf: u64,
-        hi_exclusive: Option<&[u8]>,
-        need_high: bool,
+        target: LeafCountTarget<'_>,
         high_buf: &mut [u8; page::MAX_CELL],
     ) -> Result<Option<OptimisticLeafCount>> {
         use super::seqlock_pool::ReadRefused;
-        if self.needs_graveyard(snap.start) {
+        if !target.all_live && self.needs_graveyard(snap.start) {
             return Ok(None);
         }
         let h0 = self.head_state.load(Ordering::Acquire);
@@ -12450,15 +12574,19 @@ impl VTree {
             return Ok(None);
         }
         let cmp = self.tree.compare();
-        let read_high = need_high || hi_exclusive.is_some();
-        let res = pool.try_read_optimistic(leaf, |rs| {
+        let read_high = target.need_high || target.hi_exclusive.is_some();
+        let res = pool.try_read_optimistic(target.leaf, |rs| {
             let kind_level = rs.read_u16(0)?;
             if (kind_level & 0x00ff) != 1 {
                 return Err(ReadRefused::Changed);
             }
             let count = usize::from(rs.read_u16(2)?);
             let right_raw = rs.read_u64_le(8)?;
-            let right = (right_raw != 0).then_some(right_raw);
+            let right = if right_raw != 0 {
+                Some(right_raw)
+            } else {
+                None
+            };
 
             let high_len = if read_high {
                 let high_off = usize::from(rs.read_u16(6)?);
@@ -12477,7 +12605,7 @@ impl VTree {
                 None
             };
 
-            let stop_after = match hi_exclusive {
+            let stop_after = match target.hi_exclusive {
                 Some(hi_bytes) => {
                     let Some(hlen) = high_len else {
                         return Err(ReadRefused::Changed);
@@ -12491,6 +12619,15 @@ impl VTree {
                 }
                 None => right.is_none(),
             };
+
+            if target.all_live {
+                return Ok(OptimisticLeafCount {
+                    live: count,
+                    right,
+                    stop_after,
+                    high_len,
+                });
+            }
 
             let mut live = 0usize;
             let mut last_writer: Option<(u64, bool)> = None;
@@ -12537,7 +12674,9 @@ impl VTree {
         let Some((out, _ver)) = res else {
             return Ok(None);
         };
-        if self.head_state.load(Ordering::Acquire) != h0 || self.needs_graveyard(snap.start) {
+        if self.head_state.load(Ordering::Acquire) != h0
+            || (!target.all_live && self.needs_graveyard(snap.start))
+        {
             return Ok(None);
         }
         Ok(Some(out))
@@ -12554,6 +12693,48 @@ impl VTree {
         hi_exclusive: Option<&[u8]>,
         conn: Option<&crate::Connection>,
     ) -> Result<usize> {
+        if let Some(live_epoch) = self.capture_live_tree_epoch(snap) {
+            let total = self.count_key_range_inner(
+                pool,
+                clock,
+                snap,
+                KeyRangeCount {
+                    lo_inclusive,
+                    hi_exclusive,
+                    all_live: true,
+                },
+                conn,
+            )?;
+            if self.verify_live_tree_epoch(snap, &live_epoch) {
+                return Ok(total);
+            }
+        }
+        self.count_key_range_inner(
+            pool,
+            clock,
+            snap,
+            KeyRangeCount {
+                lo_inclusive,
+                hi_exclusive,
+                all_live: false,
+            },
+            conn,
+        )
+    }
+
+    fn count_key_range_inner(
+        &self,
+        pool: &Pool,
+        clock: &Clock,
+        snap: &Snapshot,
+        range: KeyRangeCount<'_>,
+        conn: Option<&crate::Connection>,
+    ) -> Result<usize> {
+        let KeyRangeCount {
+            lo_inclusive,
+            hi_exclusive,
+            all_live,
+        } = range;
         let cmp = self.tree.compare();
         let mut descender = Descender::new();
         let (mut leaf, initial_low) =
@@ -12599,9 +12780,12 @@ impl VTree {
                     pool,
                     clock,
                     snap,
-                    leaf,
-                    hi_exclusive,
-                    false,
+                    LeafCountTarget {
+                        leaf,
+                        hi_exclusive,
+                        need_high: false,
+                        all_live,
+                    },
                     &mut next_high_buf,
                 )? {
                     total = total.checked_add(live).ok_or(LimboError::IntegerOverflow)?;
@@ -12827,22 +13011,44 @@ impl VTree {
         let Some(leftmost_leaf) = first_leaf else {
             return vt.count_key_range(pool, clock, &snap, None, None, conn_ref.as_deref());
         };
+        let pilot_epoch = vt.capture_live_tree_epoch(&snap);
         let pilot_start = Instant::now();
         let mut pilot_high_buf = [0u8; page::MAX_CELL];
+        let fast_pilot = if let Some(ref epoch) = pilot_epoch {
+            vt.try_count_leaf_optimistic(
+                pool,
+                clock,
+                &snap,
+                LeafCountTarget {
+                    leaf: leftmost_leaf,
+                    hi_exclusive: None,
+                    need_high: true,
+                    all_live: true,
+                },
+                &mut pilot_high_buf,
+            )?
+            .filter(|_| vt.verify_live_tree_epoch(&snap, epoch))
+        } else {
+            vt.try_count_leaf_optimistic(
+                pool,
+                clock,
+                &snap,
+                LeafCountTarget {
+                    leaf: leftmost_leaf,
+                    hi_exclusive: None,
+                    need_high: true,
+                    all_live: false,
+                },
+                &mut pilot_high_buf,
+            )?
+        };
         let (pilot_count, pilot_high, pilot_done) = if let Some(OptimisticLeafCount {
             live,
             right,
             stop_after,
             high_len: hlen,
-        }) = vt.try_count_leaf_optimistic(
-            pool,
-            clock,
-            &snap,
-            leftmost_leaf,
-            None,
-            true,
-            &mut pilot_high_buf,
-        )? {
+        }) = fast_pilot
+        {
             let high_key = hlen.and_then(|l| pilot_high_buf.get(..l).map(<[u8]>::to_vec));
             (live, high_key, stop_after || right.is_none())
         } else {
@@ -12879,17 +13085,20 @@ impl VTree {
         };
 
         let remaining_leaves = total_leaves.saturating_sub(1);
-        let cpool = count_worker_pool();
-        let workers = match cpool.as_ref() {
-            Some(cp) => match crate::vdbe::morsel::choose_degree(
-                crate::vdbe::morsel::ParallelMode::On,
-                remaining_leaves,
-                pilot_nanos.max(1.0),
-                &cp.costs,
-            ) {
-                crate::vdbe::morsel::Degree::Parallel { workers, .. } => workers.get(),
-                crate::vdbe::morsel::Degree::Serial => 1,
-            },
+        let mpool = crate::vdbe::morsel::morsel_worker_pool();
+        let workers = match mpool {
+            Some(mp) => {
+                let pool_costs = mp.costs(None);
+                match crate::vdbe::morsel::choose_degree(
+                    crate::vdbe::morsel::ParallelMode::On,
+                    remaining_leaves,
+                    pilot_nanos.max(1.0),
+                    &pool_costs,
+                ) {
+                    crate::vdbe::morsel::Degree::Parallel { workers, .. } => workers.get(),
+                    crate::vdbe::morsel::Degree::Serial => 1,
+                }
+            }
             None => 1,
         };
         if workers <= 1 {
@@ -12988,14 +13197,28 @@ impl VTree {
         }
         owned_ranges.push((Some(prev_lo), None));
 
-        let parallel_sum = if let Some(cp) = cpool {
-            cp.run_batch(
-                Arc::clone(vt),
-                Arc::clone(db),
+        let parallel_sum = if let Some(mp) = mpool {
+            let batch = Arc::new(CountBatch {
+                vt: Arc::clone(vt),
+                db: Arc::clone(db),
                 snap,
-                conn.clone(),
-                owned_ranges,
-            )?
+                conn: conn.clone(),
+                ranges: owned_ranges,
+                next_range: AtomicUsize::new(0),
+                total: AtomicUsize::new(0),
+                overflowed: AtomicBool::new(false),
+                first_err: Mutex::new(None),
+            });
+            let _ = mp
+                .run_wave_with_caller(Arc::clone(&batch), workers, || batch.drain_work())
+                .map_err(|err| LimboError::InternalError(format!("parallel count: {err}")))?;
+            if let Some(err) = batch.first_err.lock().take() {
+                return Err(err);
+            }
+            if batch.overflowed.load(Ordering::Acquire) {
+                return Err(LimboError::IntegerOverflow);
+            }
+            batch.total.load(Ordering::Acquire)
         } else {
             let mut sum = 0usize;
             for (lo, hi) in &owned_ranges {
@@ -13107,7 +13330,10 @@ impl VTree {
     ) -> Result<()> {
         self.tree
             .remove_inline_writer(pool, d, leaf_page, key, txn.id)?;
-        self.remove_open_inline(open_shard, txn.id, key);
+        if let Some(shard) = self.open_inline.get(open_shard) {
+            shard.write_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        self.remove_open_inline(open_shard, txn.id, key, OpenInlineRemoval::RemovedFromLeaf);
         Ok(())
     }
 
@@ -17433,6 +17659,7 @@ impl Versioned {
                                             usize::try_from(loc.open_shard).unwrap_or(0),
                                             txn.id,
                                             key.as_slice(),
+                                            OpenInlineRemoval::Committed(ts),
                                         );
                                     }
                                     res
@@ -18172,6 +18399,7 @@ impl Versioned {
                                             usize::try_from(loc.open_shard).unwrap_or(0),
                                             txn.id,
                                             key.as_slice(),
+                                            OpenInlineRemoval::Committed(ts),
                                         );
                                     }
                                     return res;
@@ -18279,7 +18507,11 @@ impl Versioned {
                                     cur = cur.saturating_add(1);
                                 }
                                 for &shard_idx in &open_shards {
-                                    t.remove_all_open_inline_for_txn(shard_idx, txn.id);
+                                    t.remove_all_open_inline_for_txn(
+                                        shard_idx,
+                                        txn.id,
+                                        OpenInlineRemoval::Committed(ts),
+                                    );
                                 }
                                 Ok(())
                             }) {
@@ -19504,6 +19736,7 @@ impl Versioned {
                                 usize::try_from(loc.open_shard).unwrap_or(0),
                                 txn.id,
                                 key,
+                                OpenInlineRemoval::LeftAbortedInLeaf,
                             );
                         });
                     }
@@ -22980,6 +23213,21 @@ impl VersionedOverlay {
     }
 }
 
+/// Target parameters for [`VTree::try_count_leaf_optimistic`].
+struct LeafCountTarget<'a> {
+    leaf: u64,
+    hi_exclusive: Option<&'a [u8]>,
+    need_high: bool,
+    all_live: bool,
+}
+
+/// Bounds and cleanliness flag for [`VTree::count_key_range_inner`].
+struct KeyRangeCount<'a> {
+    lo_inclusive: Option<&'a [u8]>,
+    hi_exclusive: Option<&'a [u8]>,
+    all_live: bool,
+}
+
 /// Result of a lock-free seqlock count on one strictly interior leaf page.
 struct OptimisticLeafCount {
     live: usize,
@@ -22997,12 +23245,9 @@ struct CountBatch {
     conn: Weak<crate::Connection>,
     ranges: Vec<OwnedKeyRange>,
     next_range: AtomicUsize,
-    remaining: AtomicUsize,
     total: AtomicUsize,
     overflowed: AtomicBool,
     first_err: Mutex<Option<LimboError>>,
-    done_mu: std::sync::Mutex<bool>,
-    done_cv: std::sync::Condvar,
 }
 
 impl CountBatch {
@@ -23041,194 +23286,14 @@ impl CountBatch {
                 break;
             }
             self.execute_one(idx, conn.as_deref());
-            if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-                if let Ok(mut done) = self.done_mu.lock() {
-                    *done = true;
-                    self.done_cv.notify_one();
-                }
-            }
         }
     }
 }
 
-struct CountPoolState {
-    epoch: u64,
-    active: Option<Arc<CountBatch>>,
-    started: usize,
-    ping_active: bool,
-    acks: usize,
-}
-
-/// Bounded persistent worker pool (`cores - 1` threads derived from `available_parallelism`) for
-/// [`VTree::count_all`], eliminating per-query OS thread spawn/teardown overhead with zero `unsafe`.
-struct CountWorkerPool {
-    state: Arc<(std::sync::Mutex<CountPoolState>, std::sync::Condvar)>,
-    costs: crate::vdbe::morsel::MachineCosts,
-}
-
-impl CountWorkerPool {
-    fn new() -> Option<Self> {
-        let cores = std::thread::available_parallelism().ok()?;
-        let helpers = cores.get().saturating_sub(1);
-        let state = Arc::new((
-            std::sync::Mutex::new(CountPoolState {
-                epoch: 0,
-                active: None,
-                started: 0,
-                ping_active: false,
-                acks: 0,
-            }),
-            std::sync::Condvar::new(),
-        ));
-        let mut spawned = 0usize;
-        for idx in 0..helpers {
-            let shared = Arc::clone(&state);
-            let builder = std::thread::Builder::new().name(format!("amphora-cnt-{idx}"));
-            if builder
-                .spawn(move || {
-                    let (mu, cv) = &*shared;
-                    let mut seen_epoch = 0u64;
-                    if let Ok(mut guard) = mu.lock() {
-                        guard.started = guard.started.saturating_add(1);
-                        cv.notify_all();
-                    } else {
-                        return;
-                    }
-                    loop {
-                        let batch = {
-                            let Ok(mut guard) = mu.lock() else {
-                                return;
-                            };
-                            while guard.epoch == seen_epoch {
-                                match cv.wait(guard) {
-                                    Ok(next) => guard = next,
-                                    Err(_) => return,
-                                }
-                            }
-                            seen_epoch = guard.epoch;
-                            if guard.ping_active {
-                                guard.acks = guard.acks.saturating_add(1);
-                                cv.notify_all();
-                                continue;
-                            }
-                            guard.active.clone()
-                        };
-                        if let Some(batch) = batch {
-                            batch.drain_work();
-                        }
-                    }
-                })
-                .is_err()
-            {
-                break;
-            }
-            spawned = spawned.saturating_add(1);
-        }
-        // Wait for spawned helpers to park, then measure one live wakeup round-trip per helper
-        // (zero picked constants).
-        let wakeup_per_worker = if spawned > 0 {
-            let (mu, cv) = &*state;
-            if let Ok(mut guard) = mu.lock() {
-                while guard.started < spawned {
-                    match cv.wait(guard) {
-                        Ok(next) => guard = next,
-                        Err(_) => return None,
-                    }
-                }
-                let before = Instant::now();
-                guard.ping_active = true;
-                guard.epoch = guard.epoch.wrapping_add(1);
-                cv.notify_all();
-                while guard.acks < spawned {
-                    match cv.wait(guard) {
-                        Ok(next) => guard = next,
-                        Err(_) => return None,
-                    }
-                }
-                guard.ping_active = false;
-                let elapsed = before.elapsed().as_secs_f64() * 1e9;
-                (elapsed / spawned as f64).max(1.0)
-            } else {
-                1.0
-            }
-        } else {
-            1.0
-        };
-        let dispatch_counter = AtomicUsize::new(0);
-        let d0 = Instant::now();
-        dispatch_counter.fetch_add(1, Ordering::Relaxed);
-        let dispatch_nanos = (d0.elapsed().as_secs_f64() * 1e9).max(1.0);
-        let costs =
-            crate::vdbe::morsel::MachineCosts::stated(cores, wakeup_per_worker, dispatch_nanos);
-        Some(Self { state, costs })
+impl crate::vdbe::morsel::PoolTask for CountBatch {
+    fn run_worker(&self) {
+        self.drain_work();
     }
-
-    fn run_batch(
-        &self,
-        vt: Arc<VTree>,
-        db: Arc<super::durable::Database>,
-        snap: Snapshot,
-        conn: Weak<crate::Connection>,
-        ranges: Vec<OwnedKeyRange>,
-    ) -> Result<usize> {
-        let count = ranges.len();
-        if count == 0 {
-            return Ok(0);
-        }
-        let batch = Arc::new(CountBatch {
-            vt,
-            db,
-            snap,
-            conn,
-            ranges,
-            next_range: AtomicUsize::new(0),
-            remaining: AtomicUsize::new(count),
-            total: AtomicUsize::new(0),
-            overflowed: AtomicBool::new(false),
-            first_err: Mutex::new(None),
-            done_mu: std::sync::Mutex::new(false),
-            done_cv: std::sync::Condvar::new(),
-        });
-        let (mu, cv) = &*self.state;
-        let acquired = if let Ok(mut guard) = mu.lock() {
-            if guard.active.is_none() {
-                guard.active = Some(Arc::clone(&batch));
-                guard.epoch = guard.epoch.wrapping_add(1);
-                cv.notify_all();
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        batch.drain_work();
-        if acquired {
-            if let Ok(mut done) = batch.done_mu.lock() {
-                while !*done {
-                    match batch.done_cv.wait(done) {
-                        Ok(next) => done = next,
-                        Err(_) => break,
-                    }
-                }
-            }
-            if let Ok(mut guard) = mu.lock() {
-                guard.active = None;
-            }
-        }
-        if let Some(err) = batch.first_err.lock().take() {
-            return Err(err);
-        }
-        if batch.overflowed.load(Ordering::Acquire) {
-            return Err(LimboError::IntegerOverflow);
-        }
-        Ok(batch.total.load(Ordering::Acquire))
-    }
-}
-
-fn count_worker_pool() -> Option<&'static CountWorkerPool> {
-    static POOL: OnceLock<Option<CountWorkerPool>> = OnceLock::new();
-    POOL.get_or_init(CountWorkerPool::new).as_ref()
 }
 
 /// Zero-allocation B-link descent to the leaf page holding `start_key` (or leftmost leaf when
