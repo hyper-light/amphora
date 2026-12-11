@@ -2083,6 +2083,33 @@ All changes are **100% pure event-driven** (zero busy-polling, zero timers, zero
 
 Any byte of a fenced reply written to the socket before its commit `ts` is durable; unbounded `out` growth past `Use::Sessions` budget (`AC-MB.1.1`); any timer or busy-poll added to `wait_readable_or_durable`; stale plan reuse across DDL or mismatched parameter types; or any missed column-feed update for a columnar tree (including `tree_id >= 63`).
 
+## Decision (`W15B-PG-166K-AND-IDLE-GAP`): Inline 64-Bit `RequestedTypes` Mask, Cross-Session Plan-Sharing Audit, & Unpipelined Idle-Drive Flush Gap Root Cause (2026-12-11; built + audited)
+
+### What was wrong
+
+1. **4-byte `Prepared::requested_types` overcharge (`portal.rs`):** Per-session prepared-statement deduplication (`5ca1393f`) stored `Prepared::requested_types: Box<[u32]>` alongside `Analyzed::params` to distinguish typed vs untyped `Parse` requests with the same SQL. On a 1-parameter typed statement (`INT4`), that extra `Box<[u32]>` added 4 bytes to `Prepared::bytes`, causing `postgres_wire_1000x::a_kept_analysis_is_charged_with_its_statement_53200` (`13288` vs `13292`) to fail.
+2. **Unpipelined `simple_update c=32` `0.71–1.71 ms` idle-drive gap (`RESEARCH.md` vs PG 19's `0.104 ms`):** Sampling live `simple_update` (UDS and TCP) and `pipe128` (`synchronous_commit=on`) with `sample` + `libiotrace.dylib` separated the true physical mechanism from false leads:
+   - **Single-wave vs two-wave physics (`Regroup`):** PostgreSQL 19 splits 32 unpipelined clients into two alternating waves of `~16` clients (`15.7` commits/flush, `8.71 ms` latency, `3,673` UDS / `3,480` TCP TPS), so wave B arrives during wave A's flush (`0.104 ms` idle-drive gap). Amphora's `Regroup` holds to coalesce all 32 clients into one wave (`31.5–32.0` commits/flush, `5.0–5.9 ms` latency, `6.0–7.0k` UDS / `5.4–5.9k` TCP TPS — nearly `2×` PG 19). Removing `Regroup` would drop Amphora toward PG 19's two-wave throughput.
+   - **UDS vs TCP gap decomposition:** On UDS `c=32`, the `~0.71 ms` gap is `0.42 ms` transaction execution + `0.24 ms` `hold_for_returning` client arrival spread + `0.07 ms` `wake_ready` across 11 shards. On TCP `c=32`, the `~1.61 ms` gap is dominated by `1.26 ms` transaction execution + `0.15 ms` `wake_ready` across **17** active `hyper-rt` shards contending on macOS `fd_lock` (`0.57` total server cores spread across 17 threads because `SocketPlacement` in `vendor/hyper-raft/crates/hyper-rt/src/tcp/serve.rs` judges `Climb` on per-request latency rather than aggregate throughput).
+   - **Pre-allocated circular redo ring (`redo_ring.rs`) audit:** As already measured on Apple M5 Max APFS (§12 above and `docs/design/engine.md`), `F_FULLFSYNC` takes `4.0–4.3 ms` identically for append, pre-allocated first write, and in-place rewrite (`pwrite` is `7–14 µs`, file extension `< 0.4%`, `Redo::cut` runs `ftruncate(0)` off `lane.ends`), so redo file growth is not the macOS idle-drive gap cause.
+   - **`Switch::renew` lock wall on `pipe128` (`version.rs`, `switch.rs`):** Sampling `pipe128:uds:32:8:on` exposed `Executor::take_snapshot -> Switch::renew -> Clock::renew -> seal_if_dirty() -> ShardedGate::write()` consuming **`1,804 / 8,593` (`21.0%`)** of all server CPU (`1,553` exclusive write-lock samples). A lock-free `Clock::renew_at_visible` patch (plus deterministic `w4_b1a` barrier fix and `listener.rs` non-TLS short-read `try_read` skip) was prototyped and saved at `/Users/adalundhe/.astack/amphora/logging/metrics/w15b_pg_166k_idlegap_2026_12_11/w15b_renew_at_visible.patch` after wind-down prevented a second full release recompile gate.
+3. **Cross-session prepared-statement plan sharing audit (`portal.rs`):** Per-session dedup (`5ca1393f`) already reduces 32 sessions × 640 statements (`20,480`) to `96` compiled statements (`~10 MiB` of `244.4 MiB` total server RSS; `~234 MiB` is scale-10 DB pages and 18 shards). `Compiled` owns a mutable `Box<Statement>` (`VersionedCursor` / `Descender` / `FastInnerCache`) that cannot be shared concurrently across sessions without locking; sharing only immutable `Tree`/`Analyzed` would save `< 1 MiB` while introducing cross-session `Arc` refcount churn and complex `AC-MB.1.1` `Use::Sessions` accounting. Kept per-session dedup without bolting on cross-session sharing.
+
+### The decision
+
+- **Inline `RequestedTypes` (`crates/amphora/src/postgres/portal.rs`, commit `81a07c825`):** Replace `Prepared::requested_types: Box<[u32]>` with `enum RequestedTypes { Inline { len: u8, given_mask: u64 }, Boxed(Box<[u32]>) }`. For up to 64 parameters whose requested OIDs are either `0` (unspecified) or identical to the resolved `Analyzed::params[i]`, store only `len` and a 64-bit `given_mask` inline (0 extra heap bytes), falling back to `Box<[u32]>` only for `> 64` parameters or differing OIDs (e.g., `UNKNOWN` `705`).
+- **Mid-pipeline `request_durable` kick rejected:** Calling `kick_durable_flusher_through` at `out.len() >= PQ_SEND_BUFFER_SIZE` split single-client `pipe128:uds:1:1:on` mid-burst (`129.3 -> 64.8` commits/flush, `18.4k -> 5.98k` TPS) and regressed `su:tcp:32:8:on` coalescing (`31.7 -> 29.0` commits/flush); reverted cleanly.
+
+### Evidence
+
+- `postgres::portal::tests::requested_types_inline_mask_distinguishes_all_shapes_and_boxes_overflow` — PASS.
+- `cargo test --locked --release -p amphora --test postgres_wire_1000x` — **40/40 PASS** on `81a07c825` (including exact 0-byte delta on `a_kept_analysis_is_charged_with_its_statement_53200`).
+- Raw `sample` profiles, paired harness `bench_ab.py`, and saved `Clock::renew_at_visible` patch under `/Users/adalundhe/.astack/amphora/logging/metrics/w15b_pg_166k_idlegap_2026_12_11/`.
+
+### What would falsify it
+
+Any typed vs untyped `Parse` collision (including `UNKNOWN` `705` or `> 64` parameters) in `PreparedStore::by_spec`, any non-zero `Prepared::bytes` discrepancy in `a_kept_analysis_is_charged_with_its_statement_53200`, or cross-session sharing introducing hot-path `Arc`/lock contention or broken `Use::Sessions` attribution.
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

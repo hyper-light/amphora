@@ -3233,3 +3233,14 @@ acknowledged durable is missing.
 **Sources.** Karlin, Manasse, Rudolph, and Sleator (1988) 2-competitive ski-rental; Knuth (1969) / Shewchuk (1997) exact floating-point summation; Leis et al. (SIGMOD 2014) morsel-driven parallelism.
 
 **Falsified by.** Any parity mismatch against serial VDBE or DuckDB across the 41 read suite ops, any MVCC visibility mismatch under concurrent writes/savepoints/rollbacks, non-prefix unsorted `LIMIT`/`OFFSET`, peak RSS exceeding DuckDB, or `skip_scan::a_skip_scan_reads_what_a_scan_reads` flipping plans.
+
+## Wave 15A/B: Per-tree `column_tree_mask`, M5 Max `RedoRing` audit, and `Switch::renew` publish-gate profiling (2026-12-11)
+
+**Decision.**
+- **Lock-free per-tree `column_tree_mask` (`crates/engine/storage/versioned/{version.rs,durable.rs}`, `c74f9abea`):** Replaces database-wide `Database::has_columns: AtomicBool` with conservative `column_tree_mask: AtomicU64` (exact bit `0..63` for `tree < 63`, bit `63` overflow sentinel for `tree >= 63`), updated under `gate.write()` + `columns.write()`. Non-columnar table commits stay on `commit_logged_fast_in_place` without taking `Clock::lock_publish_exclusive` (`ShardedGate::write`) even after another table (e.g., `pgbench_branches`) auto-rents a column copy.
+- **Pre-allocated circular redo ring audit (`redo_ring.rs`, `redo.rs`):** On Apple M5 Max APFS, `F_FULLFSYNC` latency is `4.0–4.3 ms` identically for append, first write to pre-allocated blocks, and in-place rewrite (`pwrite` `7–14 µs`, file growth `< 0.4%`, `Redo::cut` `ftruncate(0)` off `lane.ends`). `RedoRing` remains unwired pending a quiet Linux/Windows `RWF_DSYNC`/`FILE_FLUSH_MIN_METADATA` A/B.
+- **`Switch::renew` exclusive publish-gate finding (follow-up patch saved):** Sampling durable `pipe128:uds:32:8:on` showed `Switch::renew -> Clock::renew -> seal_if_dirty() -> ShardedGate::write()` taking `21.0%` (`1,804 / 8,593` samples) of total server CPU. A lock-free `Clock::renew_at_visible` + conflict-triggered `Txn::force_seal_on_renew` patch (plus `w4_b1a` barrier fix for deterministic single-epoch 3-lane coverage) is preserved at `/Users/adalundhe/.astack/amphora/logging/metrics/w15b_pg_166k_idlegap_2026_12_11/w15b_renew_at_visible.patch` for the next lane.
+
+**Evidence.** `storage::versioned::durable::seal_settlement_tests::w15a_card4_column_tree_mask_keeps_unrelated_tables_lock_free_and_preserves_high_tree_feeds`; `diag.pipe128.uds.sample.txt` and `diag.su.tcp.active.sample.txt` under `/Users/adalundhe/.astack/amphora/logging/metrics/w15b_pg_166k_idlegap_2026_12_11/`.
+
+**Falsified by.** Any missed column-feed update on a columnar tree (including `tree_id >= 63`), any non-columnar write falling back to `Clock::lock_publish_exclusive` solely because an unrelated tree keeps a column copy, or APFS/NVMe measurements showing file growth accounting for a material fraction of flush cycle time.
