@@ -5,7 +5,7 @@ Amphora serves clients from one `hyper-rt` runtime with a shard per core. This n
 session reads and answers a pipelined burst. Code: `crates/amphora/src/postgres/listener.rs`,
 `crates/amphora/src/daemon.rs`, `crates/amphora/src/sqlite_wire/server.rs`.
 
-## 1. `amphora postgres` serves on every shard
+## 1. `amphora postgres` serves on the shards that answer soonest
 
 `amphora postgres --listen <addr> --roles <file> --database <file> [--cert <pem> --key <pem>]
 [--max-connections <n>]` keeps its flags, its `ready(addr)` callback and its TLS. What changed is
@@ -18,8 +18,25 @@ where its sessions run:
   every session shared one core.
 - **Accept.** `Listener::serve_all` calls `hyper_rt::tcp::serve`, as the daemon does: on Linux a
   `SO_REUSEPORT` listener per shard, on macOS and Windows one acceptor handing each connection to
-  the shard with the fewest open (`vendor/hyper-raft/crates/hyper-rt/src/tcp/serve.rs`, module doc).
-  A session runs on the shard it was handed to.
+  the shard with the fewest open among those that serve sockets
+  (`vendor/hyper-raft/crates/hyper-rt/src/tcp/serve.rs`, module doc). A session starts on the shard
+  it was handed to.
+- **How many shards serve sockets** is measured, one count a runtime for every address it serves
+  (`hyper_rt::tcp::SocketPlacement`). It starts at every shard and goes one shard at a time to
+  where requests are answered soonest: on macOS every call that names a descriptor takes one lock a
+  process, so point SELECTs of 32 clients are answered soonest by about four shards of 18, and
+  batches of 64 or long queries by nearly all. `Request` (`listener.rs`) tells it of each request:
+  from when the socket was ready with it (`ready_ns`, asked as the wait ends and before the read,
+  so the wait behind the shard's other sessions counts) until its answers were written. What the
+  session waited for a commit or a lock is left out: no shard hastens those.
+- **A session moves while it waits for its client** (`serve_pg_session`). Where its shard is to
+  give it up (`shed_target`), its socket, its `Session` and all else it owns (`PgConnection`) go to
+  the shard named and wait there. It moves only with nothing under way: every byte read stepped,
+  every answer sent, no commit fence left, its authentication done and `Session::can_migrate` true
+  (docs/design/postgres.md, `PG-BIG-10B`), so a transaction, a `COPY` and an open portal keep it
+  where it is. What rustls holds of a TLS session goes with it. A refused move (the target stops,
+  or its queue is full) gives the session back whole, and it waits where it was. Shared-memory
+  clients (`--pg-shm`) never move and are served on every shard: their rings name no descriptor.
 - **Admission.** `--max-connections` is one `AtomicUsize` in the shared `Listener`, taken with a
   compare-and-swap at accept and given back when the session ends, so the limit holds for the
   process, not for a shard. A connection takes its place before it authenticates, as a
@@ -39,17 +56,27 @@ where its sessions run:
   runtime and socket (the PostgreSQL integration tests). It runs the same per-connection session
   and admission (`Listener::run`); only the accept source differs.
 
+- **`amphora start`** admits a session past authentication to a core (`SessionGate::claim_core`): the
+  one it came to or, where that is full, the next that is not, since the shards that serve sockets
+  are handed more than an even share. It refuses `53300` only once every core is full or the total is.
+
 Falsified by: a run where `--max-connections n` admits more than `n` sessions across shards
 (`t_pg_2_2_all_core_sessions_spread_over_shards_and_max_connections_holds_for_the_process`), or
 where connections yet to authenticate do not hold their places
 (`t_pg_2_2_connections_yet_to_authenticate_hold_their_places_on_every_shard`), both in
-`crates/amphora/tests/postgres_listener.rs`.
+`crates/amphora/tests/postgres_listener.rs`; a session that moves and loses an answer, its prepared
+statements, an UPDATE or a byte of the budget, or one that moves inside its transaction
+(`t_pg_10_live_unix_sessions_follow_the_shards_that_serve_and_lose_nothing`,
+`crates/amphora/tests/pg_uds_and_select_fast.rs`); a daemon that refuses a session while a core has
+room (`sessions_that_all_come_to_one_core_take_the_places_of_the_others`, `daemon.rs`); or a load
+that a fixed number of shards answers faster by more than its runs spread.
 
 ## 2. The local owner socket serves on every shard
 
 `amphora start` binds its local owner socket with `sqlite_wire::server::spawn_local_listener`,
 which calls `hyper_rt::local::serve`: one acceptor hands each local connection to the shard with
-the fewest open, as TCP's hand-off does on macOS and Windows. No OS spreads one `AF_UNIX`
+the fewest open among those that serve sockets, as TCP's hand-off does on macOS and Windows; a
+session of this socket stays there. No OS spreads one `AF_UNIX`
 listener's connections over several listeners, so hand-off is the only way to use every core.
 This landed in `90d8f90d`; `daemon.rs`'s remaining `spawn_on(shard0, …)` tasks are the peer relay
 and the signal loop, not accept loops.
@@ -111,7 +138,7 @@ and `probe_versioned_paths_refuses_distinct_ambiguous_dirs_and_handles_aliases`
 
 ## 3. A PostgreSQL session reads in 8 KiB and answers once per burst
 
-`drive_pg_session` (shared by `amphora postgres` and `amphora start`) keeps a session's received
+`serve_pg_session` (shared by `amphora postgres` and `amphora start`) keeps a session's received
 bytes in an `Inbox`: `buf[head..tail]` holds what was read and not yet stepped.
 
 ```mermaid
@@ -123,6 +150,8 @@ stateDiagram-v2
   Read --> Send: try_read would block
   Send --> Park: one write of what the fences allow; idle buffers and their charge given back
   Park --> Read: socket readable
+  Park --> Moved: the shard is to give it up, nothing under way
+  Moved --> Park: on the shard named, or here again where the move is refused
   Step --> Send: out reached PQ_SEND_BUFFER_SIZE
   Step --> Send: Wait - every answer before the lock wait leaves, each once durable
   Send --> Park: Wait - the session then waits on the lock

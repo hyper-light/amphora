@@ -4797,7 +4797,20 @@ fn w4_b2a_r3_commit_txn_refusal_fence_changes_and_read_lock_parity() {
 // Fusion + WHERE pk = ANY($1) AMAC Point-Batch Execution
 // ============================================================================
 
-struct W4B2bSharedExecutor(std::rc::Rc<std::cell::RefCell<Executor>>);
+#[derive(Clone)]
+struct W4B2bSharedHandle(std::sync::Arc<std::sync::Mutex<Executor>>);
+
+impl W4B2bSharedHandle {
+    fn borrow(&self) -> std::sync::MutexGuard<'_, Executor> {
+        self.0.lock().unwrap()
+    }
+
+    fn borrow_mut(&self) -> std::sync::MutexGuard<'_, Executor> {
+        self.0.lock().unwrap()
+    }
+}
+
+struct W4B2bSharedExecutor(W4B2bSharedHandle);
 
 impl Statements for W4B2bSharedExecutor {
     fn status(&self) -> amphora::postgres::session::TxStatus {
@@ -4899,6 +4912,9 @@ impl Statements for W4B2bSharedExecutor {
     fn park(&mut self) {
         self.0.borrow_mut().park();
     }
+    fn can_migrate(&self) -> bool {
+        self.0.borrow().can_migrate()
+    }
 }
 
 const W4_B2B_PASSWORD: &str = "pencil";
@@ -4959,7 +4975,7 @@ fn w4_b2b_open_session(
     exec: Executor,
 ) -> (
     amphora::postgres::session::Session,
-    std::rc::Rc<std::cell::RefCell<Executor>>,
+    W4B2bSharedHandle,
     amphora::postgres::listener::StoredRoles,
 ) {
     use amphora::postgres::scram;
@@ -4967,8 +4983,8 @@ fn w4_b2b_open_session(
     use sha2::{Digest, Sha256};
 
     let roles = w4_b2b_roles();
-    let shared = std::rc::Rc::new(std::cell::RefCell::new(exec));
-    let shared_for_open = std::rc::Rc::clone(&shared);
+    let shared = W4B2bSharedHandle(std::sync::Arc::new(std::sync::Mutex::new(exec)));
+    let shared_for_open = shared.clone();
     let mut session = Session::new(
         Config {
             tls: None,

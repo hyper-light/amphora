@@ -303,3 +303,49 @@ fn a_local_listener_closes_and_counts_a_connection_past_its_budget() {
     })
     .unwrap();
 }
+
+/// Do (T-T1-RT-LOCAL-READ-1): on a connected pair, read without waiting while nothing came; wait for readiness and
+/// read what the other end then sent, in two reads and a third; then have the other end close, wait and read
+/// again. Expect: nothing to read, the bytes in order, nothing more, and the end.
+#[test]
+fn a_local_stream_waits_for_readiness_and_reads_without_waiting() {
+    let path = SocketPath::new("tryread");
+    let at = path.to_path_buf();
+    LocalRuntime::new(&config(1))
+        .unwrap()
+        .block_on(async move {
+            let listener = LocalListener::bind(&at, 1).unwrap();
+            let client = LocalStream::connect(&at).await.unwrap();
+            let served = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            assert_eq!(served.try_read(&mut buf).unwrap(), None);
+            hyper_rt::futures::spawn(async move {
+                client.write_all(b"unread").await.unwrap();
+                hyper_rt::futures::sleep(1_000_000).await.unwrap();
+                drop(client);
+            })
+            .unwrap();
+            let readable = || async {
+                within(HANG_NS, served.readable())
+                    .await
+                    .unwrap()
+                    .expect("ready within the hang guard")
+                    .unwrap();
+            };
+            readable().await;
+            assert_eq!(served.try_read(&mut buf).unwrap(), Some(4));
+            assert_eq!(&buf, b"unre");
+            assert_eq!(served.try_read(&mut buf).unwrap(), Some(2));
+            assert_eq!(&buf[..2], b"ad");
+            assert_eq!(served.try_read(&mut buf).unwrap(), None);
+            // Readiness may be told once more for what was read already.
+            loop {
+                readable().await;
+                match served.try_read(&mut buf).unwrap() {
+                    None => {}
+                    ended => break assert_eq!(ended, Some(0)),
+                }
+            }
+        })
+        .unwrap();
+}

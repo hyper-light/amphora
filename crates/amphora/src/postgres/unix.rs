@@ -2,8 +2,8 @@
 //! `src/include/libpq/pqcomm.h` `UNIXSOCK_PATH`).
 //!
 //! Integrated directly into `hyper-rt` via [`hyper_rt::local::serve`] so accepted Unix connections
-//! distribute across every shard of the runtime identically to TCP and execute on the single
-//! unified [`super::listener::drive_pg_session`] path (zero `unsafe`, clean non-Unix stub for
+//! are placed on the runtime's shards as TCP's are and execute on the single unified
+//! [`super::listener::serve_pg_session`] path (zero `unsafe`, clean non-Unix stub for
 //! Windows amd64/arm64 parity). [`SocketFile`] is the path a local listener binds, this one's and the
 //! shared-memory one's ([`super::shm`]).
 
@@ -39,7 +39,7 @@ mod imp {
     /// this handle bound.
     pub struct PgUnixServing {
         // Dropped in this order: the accept loop, then the path.
-        _serving: Serving<PathBuf>,
+        serving: Serving<PathBuf>,
         file: SocketFile,
     }
 
@@ -48,6 +48,12 @@ mod imp {
         #[must_use]
         pub fn socket_path(&self) -> &Path {
             self.file.path()
+        }
+
+        /// The connections open on each shard now, and how many shards serve sockets.
+        #[must_use]
+        pub fn serving(&self) -> &Serving<PathBuf> {
+            &self.serving
         }
     }
 
@@ -155,8 +161,8 @@ mod imp {
         }
     }
 
-    /// Binds `<dir>/.s.PGSQL.<port>` and serves accepted connections across every shard of
-    /// `runtime` via [`hyper_rt::local::serve`].
+    /// Binds `<dir>/.s.PGSQL.<port>` and serves accepted connections on the shards of `runtime`
+    /// via [`hyper_rt::local::serve`].
     pub fn serve_pg_unix<H, F>(
         runtime: &Runtime,
         dir: &Path,
@@ -181,7 +187,7 @@ mod imp {
                 )
             })?;
         Ok(PgUnixServing {
-            _serving: serving,
+            serving,
             file: file.bound(),
         })
     }

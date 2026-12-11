@@ -120,10 +120,10 @@ wake of `take_until` read it twice and now reads it once. A `take_until` whose f
 its bytes past the whole limit is refused `TooLarge` from that reading, never waited on, and one
 whose limit can't be read is refused `Unavailable` from it
 (`mb1_a_wait_past_the_limit_is_refused_from_one_reading_and_the_ask_again_takes_back_spare`). A
-take that succeeds reads it once, as before. A use's room reads each use's charged bytes once (`Budget::room_in`): its own, and the sum
-of the others'.
+take that succeeds reads it once, as before. What the rest of the process holds beside a use is read once
+for both its room and a grant to it (`Budget::others`).
 
-## Decision 4: inline wake peek, single-read TCP readiness, and shard-pooled receive buffer
+## Decision 4: inline wake peek, single-read socket readiness, and shard-pooled receive buffer
 
 On `crates/amphora/src/postgres/listener.rs`, a parked PostgreSQL session's `Inbox` holds a fixed
 `inline: [u8; WAKE_PEEK_BYTES]` (`128 B`, one Apple Silicon L1/L2 cache line / two 64-byte x86/ARM
@@ -132,14 +132,14 @@ returns `PQ_RECV_BUFFER_SIZE` buffers to a single-slot per-shard `thread_local!`
 8 KiB buffer per shard thread regardless of idle connection count, avoiding per-batch
 `malloc`/`memset(8192)`/`free`):
 
-- **Plaintext TCP (`PgTransport::Plain`):** awaits `TcpStream::readable()` with zero buffer held
-  while parked, then completes one `PQ_RECV_BUFFER_SIZE` (`8192 B`) `try_read` into the shard-pooled
-  buffer. Short wakes (`< 128 B` with empty `Inbox`) copy into `inline` and return the pooled buffer
+- **Plaintext TCP and Unix domain sockets (`PgTransport::Plain`, `PgTransport::Unix`):** one path,
+  `read_when_ready`, awaits `readable()` with zero buffer held while parked, then completes one
+  `PQ_RECV_BUFFER_SIZE` (`8192 B`) `try_read` into the shard-pooled buffer. Short wakes (`< 128 B` with empty `Inbox`) copy into `inline` and return the pooled buffer
   with zero heap allocation and zero budget charge; larger frames or pipelined batches (`>= 128 B`)
   charge `Use::Sessions` through per-shard credit (Decision 5) and adopt the buffer directly with
   zero copy and one `read()` syscall.
-- **Unix domain sockets and shared-memory rings (`PgTransport::Unix`, `PgTransport::Shm`):** wake
-  by reading into `inline`; `< 128 B` stays inline with zero heap allocation or budget charge, while
+- **Shared-memory rings (`PgTransport::Shm`):** wake by reading into `inline`, with no system call;
+  `< 128 B` stays inline with zero heap allocation or budget charge, while
   `>= 128 B` charges through per-shard credit (Decision 5), adopts the shard-pooled 8 KiB buffer
   without `memset(8192)`, and drains the rest via `try_read`.
 - **Refusal (`AC-MB.1.2`):** a refusal (`TooLarge` / `Unavailable`) still fires before `Inbox`
@@ -175,12 +175,24 @@ picked constants):
   clamped to live OS room).
 - **Shard-backed `Lease`.** When `Budget::lease(used)` is called on a `hyper-rt` shard thread
   (`hyper_rt::registry::current_shard().is_some()`), the `Lease` delegates directly to that shard's
-  `ShardSlot` without locking `Budget::leases` or allocating `Arc<Spare>`, migrating its live balance
-  automatically if its session moves across shards. Off-shard `Lease`s retain their existing
+  `ShardSlot` without locking `Budget::leases` or allocating `Arc<Spare>`. Its live balance follows its
+  session to another shard at the lease's first charge or give-back there, the whole of it before either
+  changes it, so none stays counted on the shard it left. Off-shard `Lease`s retain their existing
   `Arc<Spare>` path unchanged.
-- **Strict `AC-MB.1.1` / `AC-MB.1.2` invariants.**
-  - `room_in` subtracts only `own_live = held(used).min(reserved(used))` from `reading.resident`
-    (never unallocated shard credit) and counts every other use's full `reserved` bytes.
+- **What an ask is, and what it holds (`AC-MB.1.1`, `AC-MB.1.2`).** An ask is a charge for bytes not granted
+  yet: it reads the limit and the resident bytes, every time. Credit is bytes granted already, and a charge
+  within it asks nothing. So that this passes no limit, every grant holds to
+
+  `max(resident - own live, other uses' live) + other uses' credit + own reserved + granted <= limit`
+
+  - The credit counts beside the resident bytes, not under them: it is no part of them until it is spent
+    (`Budget::others`). Whoever is granted room after it was left idle was granted none of its bytes, so
+    spending it later finds its room still there.
+  - What spending it can miss is what changed since with no grant made: a limit lowered, or memory the
+    process took outside the budget. The next ask on any shard reads both, finds no room, takes every
+    shard's credit back and decides on what is left, so the budget is late by no more than its credit.
+  - A room asked for (`Budget::room`, `image_room`, `stream_room`) does not take the credit off: nothing
+    holds it, and a take of that room gets it back first.
   - On refusal with `least <= limit`, `Budget::reclaim()` drains every shard's `credit` atomically
     (serialized under cold-path `shard_reclaim: Mutex<()>` so no concurrent reclaimer observes
     `credit == 0` before its bytes leave `reserved`), drains off-shard `leases`, drains engine
@@ -192,12 +204,16 @@ picked constants):
     (`Ordering::SeqCst` paired with `PressureWaitGuard::enter`).
 
 - **Evidence.** Unit tests `mb1_shard_credit_steady_state_cycles_read_os_o_log_n`,
-  `mb1_shard_credit_reclaims_on_refusal_and_keeps_zero_while_waited_on`, and
-  `mb1_shard_credit_concurrent_reclaim_never_exceeds_limit_or_leaks` (`crates/amphora/src/memory.rs`),
+  `mb1_shard_credit_reclaims_on_refusal_and_keeps_zero_while_waited_on`,
+  `mb1_shard_credit_concurrent_reclaim_never_exceeds_limit_or_leaks`,
+  `mb1_a_grant_counts_the_credit_idle_shards_keep_beside_the_resident_bytes`,
+  `mb1_credit_that_nothing_holds_is_an_images_room` and
+  `mb1_a_lease_moved_to_another_shard_leaves_nothing_behind` (`crates/amphora/src/memory.rs`),
   end-to-end multi-shard UDS test
   `t_pg_10c_pipelined_uds_batches_take_zero_steady_os_memory_readings_and_enforce_refusal`
   (`crates/amphora/tests/pg_uds_and_select_fast.rs`), and live `proc_pidinfo` telemetry confirming
   `0.000` mach calls/batch across `p=4`, `p=8`, `p=16`, and `p=64`.
 - **What would falsify it.** Any steady-state pipelined batch taking an OS memory reading after
   warmup; a holder refused or starved while idle shard credit could cover it; shard credit retained
-  while a `take_until` waiter blocks; or `sum_u reserved[u]` exceeding the OS limit.
+  while a `take_until` waiter blocks; a grant after which the resident bytes and the credit together pass the
+  limit read for it; or bytes counted for a session that ended, on whichever shards it ran.

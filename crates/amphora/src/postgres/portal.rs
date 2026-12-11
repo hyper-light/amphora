@@ -7,10 +7,10 @@
 //! it holds until its Executes are its rows, charged to the process's budget, and no reader
 //! (docs/design/postgres.md section 2, "Portals and long reads hold no connection between fetches").
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::BTreeMap;
 use std::num::NonZero;
-use std::rc::Rc;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use amphora_engine::dialect::postgres::to_engine;
@@ -37,13 +37,14 @@ use amphora_pg_parser::gram;
 use amphora_pg_parser::tree::{LockWait, Node, NodeId, TransactionStmtKind, Tree};
 
 use super::execute::{
-    Block, ChangeSource, Executor, LeasedCharge, Ran, ScratchCharge, Stop, Undone, aborted,
-    complete, engine, refusal, refuse_reserved_amphora_names, unparsed,
+    Block, ChangeSource, Executor, HeldBytes, Ran, Running, ScopedLease, ScopedScratch,
+    ScratchCharge, Stop, Undone, aborted, complete, engine, refusal, refuse_reserved_amphora_names,
+    unparsed,
 };
 use super::extended::{FormatSpec, Object, Paired, Values, text};
 use super::session::{Flow, whole};
 use super::wire::{self, PgError, SqlState};
-use crate::memory::Charge;
+use crate::memory::{Charge, Lease};
 
 /// PostgreSQL 19 built-in integer array type OIDs (`src/include/catalog/pg_type.dat`,
 /// `crates/pg-catalog/src/data.rs`).
@@ -54,7 +55,7 @@ const PG_MAX_ARRAY_SIZE: i32 = 0x3fff_ffff / 8;
 
 /// Rows collected by `try_collect_any_point_values`, any deferred refusal, and the incremental
 /// session charge already covering those materialized rows.
-type AnyCollectedRows = (Vec<Vec<Stored>>, Option<PgError>, Option<LeasedCharge>);
+type AnyCollectedRows = (Vec<Vec<Stored>>, Option<PgError>, HeldBytes);
 
 /// Value source for one target column inside an eligible homogeneous `INSERT` pipeline.
 pub(super) enum FusedCell {
@@ -330,9 +331,7 @@ impl WireTemplatePlan {
                 | ParamBinding::CurrentTimestampLocal => 0,
             })
             .fold(0usize, usize::saturating_add);
-        std::mem::size_of::<usize>()
-            .saturating_mul(2)
-            .saturating_add(std::mem::size_of::<Self>())
+        std::mem::size_of::<Self>()
             .saturating_add(self.source.held_bytes())
             .saturating_add(std::mem::size_of_val(self.bindings.as_ref()))
             .saturating_add(bindings_extra)
@@ -515,20 +514,20 @@ impl SelectBatchScratch {
             .saturating_add(self.fmt_heap_bytes)
     }
 
-    fn clear_items(&mut self) {
+    fn clear_items(&mut self, lease: Option<&Lease>) {
         self.keys.clear();
         self.items.clear();
         self.fmt_heap_bytes = 0;
-        self.held.release_down_to(self.exact_heap_bytes());
+        self.held.release_down_to(lease, self.exact_heap_bytes());
     }
 
-    pub(super) fn clear_and_shrink(&mut self) {
+    pub(super) fn clear_and_shrink(&mut self, lease: Option<&Lease>) {
         self.keys.clear();
         self.items.clear();
         self.fmt_heap_bytes = 0;
         self.keys.shrink_to_fit();
         self.items.shrink_to_fit();
-        self.held.release_down_to(self.exact_heap_bytes());
+        self.held.release_down_to(lease, self.exact_heap_bytes());
     }
 
     /// Charges capacity + `item.formats` heap delta BEFORE growing, never dropping prior coverage.
@@ -567,7 +566,7 @@ impl SelectBatchScratch {
         if actual > self.held.charged_bytes()
             && let Err(err) = exec.ensure_scratch_charge(&mut self.held, actual)
         {
-            self.clear_and_shrink();
+            self.clear_and_shrink(exec.lease.as_ref());
             return Err(err);
         }
         self.keys.push(key);
@@ -614,10 +613,10 @@ impl TxnPlanScratch {
         self.steps.clear();
     }
 
-    pub(super) fn clear_and_shrink(&mut self) {
+    pub(super) fn clear_and_shrink(&mut self, lease: Option<&Lease>) {
         self.steps.clear();
         self.steps.shrink_to_fit();
-        self.held.release_down_to(self.exact_heap_bytes());
+        self.held.release_down_to(lease, self.exact_heap_bytes());
     }
 
     fn push_charged(&mut self, exec: &Executor, step: TxnStepRange) -> Result<(), PgError> {
@@ -631,7 +630,7 @@ impl TxnPlanScratch {
             if actual > self.held.charged_bytes()
                 && let Err(err) = exec.ensure_scratch_charge(&mut self.held, actual)
             {
-                self.clear_and_shrink();
+                self.clear_and_shrink(exec.lease.as_ref());
                 return Err(err);
             }
         }
@@ -667,10 +666,10 @@ impl AnyKeysScratch {
         self.keys.clear();
     }
 
-    pub(super) fn clear_and_shrink(&mut self) {
+    pub(super) fn clear_and_shrink(&mut self, lease: Option<&Lease>) {
         self.keys.clear();
         self.keys.shrink_to_fit();
-        self.held.release_down_to(self.exact_heap_bytes());
+        self.held.release_down_to(lease, self.exact_heap_bytes());
     }
 
     fn push_charged_capped(
@@ -692,7 +691,7 @@ impl AnyKeysScratch {
             if actual > self.held.charged_bytes()
                 && let Err(err) = exec.ensure_scratch_charge(&mut self.held, actual)
             {
-                self.clear_and_shrink();
+                self.clear_and_shrink(exec.lease.as_ref());
                 return Err(err);
             }
         }
@@ -716,98 +715,303 @@ pub(super) struct AnyPointPlan {
 
 impl AnyPointPlan {
     fn held_bytes(&self) -> usize {
-        std::mem::size_of::<usize>()
-            .saturating_mul(2)
-            .saturating_add(std::mem::size_of::<Self>())
-            .saturating_add(self.point_source.held_bytes())
+        std::mem::size_of::<Self>().saturating_add(self.point_source.held_bytes())
     }
 }
 
-/// RAII guard that clears `Executor::stored_scratch` on every exit path (normal return, fallback,
-/// or error) so decoded `Stored::Text`/`Stored::Blob` parameter payloads are never retained past
-/// binding.
-struct ClearScratchOnDrop {
-    scratch: Rc<RefCell<Vec<Stored>>>,
-}
+/// Borrowed RAII guard clearing `Executor::stored_scratch` inside `&self` scopes.
+struct StoredScratchRefGuard<'a>(&'a RefCell<Vec<Stored>>);
 
-impl ClearScratchOnDrop {
-    fn new(scratch: &Rc<RefCell<Vec<Stored>>>) -> Self {
-        Self {
-            scratch: Rc::clone(scratch),
-        }
-    }
-}
-
-impl Drop for ClearScratchOnDrop {
+impl Drop for StoredScratchRefGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
+        if let Ok(mut scratch) = self.0.try_borrow_mut() {
             scratch.clear();
         }
     }
 }
 
-/// RAII guard that clears `Executor::select_batch_scratch` items on every exit path while keeping
-/// retained `Vec` capacity persistently charged until shrunk.
-struct ClearSelectBatchOnDrop {
-    scratch: Rc<RefCell<SelectBatchScratch>>,
+/// Zero-overhead RAII guard clearing `Executor::stored_scratch` on every exit path without `Rc`.
+struct StoredScratchGuard<'a>(&'a mut Executor);
+
+impl Deref for StoredScratchGuard<'_> {
+    type Target = Executor;
+    fn deref(&self) -> &Executor {
+        self.0
+    }
 }
 
-impl ClearSelectBatchOnDrop {
-    fn new(scratch: &Rc<RefCell<SelectBatchScratch>>) -> Self {
-        Self {
-            scratch: Rc::clone(scratch),
+impl DerefMut for StoredScratchGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Executor {
+        self.0
+    }
+}
+
+impl Drop for StoredScratchGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut scratch) = self.0.stored_scratch.try_borrow_mut() {
+            scratch.clear();
         }
     }
 }
 
-impl Drop for ClearSelectBatchOnDrop {
+/// Zero-overhead RAII guard clearing `Executor::select_batch_scratch` items on every exit path.
+struct SelectBatchGuard<'a>(&'a mut Executor);
+
+impl Deref for SelectBatchGuard<'_> {
+    type Target = Executor;
+    fn deref(&self) -> &Executor {
+        self.0
+    }
+}
+
+impl DerefMut for SelectBatchGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Executor {
+        self.0
+    }
+}
+
+impl Drop for SelectBatchGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
+        if let Ok(mut scratch) = self.0.select_batch_scratch.try_borrow_mut() {
+            scratch.clear_items(self.0.lease.as_ref());
+        }
+    }
+}
+
+/// Zero-overhead RAII guard clearing `Executor::txn_plan_scratch` items on every exit path.
+struct TxnPlanGuard<'a>(&'a mut Executor);
+
+impl Deref for TxnPlanGuard<'_> {
+    type Target = Executor;
+    fn deref(&self) -> &Executor {
+        self.0
+    }
+}
+
+impl DerefMut for TxnPlanGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Executor {
+        self.0
+    }
+}
+
+impl Drop for TxnPlanGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut scratch) = self.0.txn_plan_scratch.try_borrow_mut() {
             scratch.clear_items();
         }
     }
 }
 
-/// RAII guard that clears `Executor::txn_plan_scratch` items on every exit path while keeping
-/// retained `Vec` capacity persistently charged until shrunk.
-struct ClearTxnPlanOnDrop {
-    scratch: Rc<RefCell<TxnPlanScratch>>,
-}
+/// Zero-overhead RAII guard clearing `Executor::any_keys_scratch` items on every exit path.
+struct AnyKeysGuard<'a>(&'a mut Executor);
 
-impl ClearTxnPlanOnDrop {
-    fn new(scratch: &Rc<RefCell<TxnPlanScratch>>) -> Self {
-        Self {
-            scratch: Rc::clone(scratch),
-        }
+impl Deref for AnyKeysGuard<'_> {
+    type Target = Executor;
+    fn deref(&self) -> &Executor {
+        self.0
     }
 }
 
-impl Drop for ClearTxnPlanOnDrop {
+impl DerefMut for AnyKeysGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Executor {
+        self.0
+    }
+}
+
+impl Drop for AnyKeysGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
+        if let Ok(mut scratch) = self.0.any_keys_scratch.try_borrow_mut() {
             scratch.clear_items();
         }
     }
 }
 
-/// RAII guard that clears `Executor::any_keys_scratch` items on every exit path while keeping
-/// retained `Vec` capacity persistently charged until shrunk.
-struct ClearKeysOnDrop {
-    scratch: Rc<RefCell<AnyKeysScratch>>,
-}
+/// Borrowed RAII guard clearing `Executor::any_keys_scratch` items inside `&self` methods.
+struct AnyKeysRefGuard<'a>(&'a RefCell<AnyKeysScratch>);
 
-impl ClearKeysOnDrop {
-    fn new(scratch: &Rc<RefCell<AnyKeysScratch>>) -> Self {
-        Self {
-            scratch: Rc::clone(scratch),
+impl Drop for AnyKeysRefGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut scratch) = self.0.try_borrow_mut() {
+            scratch.clear_items();
         }
     }
 }
 
-impl Drop for ClearKeysOnDrop {
-    fn drop(&mut self) {
-        if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
-            scratch.clear_items();
+/// Generation-checked handle to a [`Prepared`] statement inside [`PreparedStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct PreparedId {
+    index: u32,
+    generation: u32,
+}
+
+struct PreparedSlot {
+    generation: u32,
+    entry: Option<PreparedEntry>,
+}
+
+struct PreparedEntry {
+    prepared: Prepared,
+    /// Persistent owner count (`named`/`unnamed` table + open `Portal`s + `FusedBatch` +
+    /// suspended `Stopped` wait). Hot-path stack execution does not touch `pins`.
+    pins: Cell<u32>,
+}
+
+/// Single-owner `Send` arena storing all [`Prepared`] statements for one [`Executor`] with zero
+/// `Arc`/`Mutex` overhead and zero hot-path refcount traffic.
+#[derive(Default)]
+pub(super) struct PreparedStore {
+    slots: Vec<PreparedSlot>,
+    free: Vec<u32>,
+    unnamed: Option<PreparedId>,
+    named: BTreeMap<String, PreparedId>,
+}
+
+impl PreparedStore {
+    pub(super) fn get(&self, id: PreparedId) -> Option<&Prepared> {
+        let idx = usize::try_from(id.index).ok()?;
+        let slot = self.slots.get(idx)?;
+        if slot.generation != id.generation {
+            return None;
+        }
+        slot.entry.as_ref().map(|entry| &entry.prepared)
+    }
+
+    pub(super) fn lookup(&self, name: &str) -> Option<PreparedId> {
+        if name.is_empty() {
+            self.unnamed
+        } else {
+            self.named.get(name).copied()
+        }
+    }
+
+    pub(super) fn contains_named(&self, name: &str) -> bool {
+        self.named.contains_key(name)
+    }
+
+    fn alloc(&mut self, prepared: Prepared, lease: Option<&Lease>) -> Result<PreparedId, PgError> {
+        if let Some(index) = self.free.pop()
+            && let Ok(idx) = usize::try_from(index)
+            && let Some(slot) = self.slots.get_mut(idx)
+        {
+            let generation = slot.generation;
+            slot.entry = Some(PreparedEntry {
+                prepared,
+                pins: Cell::new(1),
+            });
+            return Ok(PreparedId { index, generation });
+        }
+        let Ok(index) = u32::try_from(self.slots.len()) else {
+            prepared.drop_and_refund(lease);
+            return Err(PgError::error(
+                SqlState::OUT_OF_MEMORY,
+                "too many prepared statements in session",
+            ));
+        };
+        self.slots.push(PreparedSlot {
+            generation: 1,
+            entry: Some(PreparedEntry {
+                prepared,
+                pins: Cell::new(1),
+            }),
+        });
+        Ok(PreparedId {
+            index,
+            generation: 1,
+        })
+    }
+
+    pub(super) fn set_unnamed(
+        &mut self,
+        prepared: Prepared,
+        lease: Option<&Lease>,
+    ) -> Result<PreparedId, PgError> {
+        self.clear_unnamed(lease);
+        let id = self.alloc(prepared, lease)?;
+        self.unnamed = Some(id);
+        Ok(id)
+    }
+
+    pub(super) fn insert_named(
+        &mut self,
+        name: String,
+        prepared: Prepared,
+        lease: Option<&Lease>,
+    ) -> Result<PreparedId, PgError> {
+        let id = self.alloc(prepared, lease)?;
+        if let Some(old) = self.named.insert(name, id) {
+            self.unpin(old, lease);
+        }
+        Ok(id)
+    }
+
+    pub(super) fn clear_unnamed(&mut self, lease: Option<&Lease>) {
+        if let Some(old) = self.unnamed.take() {
+            self.unpin(old, lease);
+        }
+    }
+
+    pub(super) fn remove_named(&mut self, name: &str, lease: Option<&Lease>) {
+        if let Some(old) = self.named.remove(name) {
+            self.unpin(old, lease);
+        }
+    }
+
+    pub(super) fn pin(&self, id: PreparedId) {
+        if let Ok(idx) = usize::try_from(id.index)
+            && let Some(slot) = self.slots.get(idx)
+            && slot.generation == id.generation
+            && let Some(entry) = slot.entry.as_ref()
+        {
+            entry.pins.set(entry.pins.get().saturating_add(1));
+        }
+    }
+
+    pub(super) fn unpin(&mut self, id: PreparedId, lease: Option<&Lease>) {
+        let Ok(idx) = usize::try_from(id.index) else {
+            return;
+        };
+        let Some(slot) = self.slots.get_mut(idx) else {
+            return;
+        };
+        if slot.generation != id.generation {
+            return;
+        }
+        let drop_now = match slot.entry.as_ref() {
+            Some(entry) => {
+                let next = entry.pins.get().saturating_sub(1);
+                entry.pins.set(next);
+                next == 0
+            }
+            None => false,
+        };
+        if drop_now {
+            let entry = slot.entry.take();
+            let next_gen = slot.generation.wrapping_add(1);
+            slot.generation = if next_gen == 0 { 1 } else { next_gen };
+            self.free.push(id.index);
+            if let Some(entry) = entry {
+                entry.prepared.drop_and_refund(lease);
+            }
+        }
+    }
+
+    pub(super) fn take_all_kept(&self) -> Vec<Compiled> {
+        let mut out = Vec::new();
+        for slot in &self.slots {
+            if let Some(entry) = slot.entry.as_ref()
+                && let Some(compiled) = entry.prepared.take_kept()
+            {
+                out.push(compiled);
+            }
+        }
+        out
+    }
+
+    pub(super) fn invalidate_all_cached(&self, lease: Option<&Lease>) {
+        for slot in &self.slots {
+            if let Some(entry) = slot.entry.as_ref() {
+                entry.prepared.invalidate_cached(lease);
+            }
         }
     }
 }
@@ -815,22 +1019,22 @@ impl Drop for ClearKeysOnDrop {
 /// A prepared statement (`CachedPlanSource`).
 pub(super) struct Prepared {
     sql: String,
-    tree: Tree,
+    tree: Arc<Tree>,
     /// Its raw statement: none for an empty query string.
     statement: Option<NodeId>,
     what: What,
     /// `$n`'s types, `$1` first.
     params: Vec<u32>,
     /// Its result's columns and pre-encoded `RowDescription` bytes: none where it gives no rows.
-    meta: Option<Rc<WireResultMeta>>,
+    meta: Option<Arc<WireResultMeta>>,
     /// Eligible plain single-row `INSERT` plan for pipeline fusion, if any.
-    pub(super) fused: Option<Rc<FusedInsertPlan>>,
+    pub(super) fused: Option<Arc<FusedInsertPlan>>,
     /// Its analysis, which each Bind reuses while the schema it was made against stands
     /// (`CachedPlanSource`'s query tree): none where it isn't an optimizable statement.
     analyzed: RefCell<Option<Analyzed>>,
     /// The engine program the last of its runs to end ran (`CachedPlan`): none until one ends.
     compiled: RefCell<Option<Compiled>>,
-    _held: Option<LeasedCharge>,
+    held: HeldBytes,
 }
 
 /// A statement's analysis and the schema generation it was made at
@@ -838,15 +1042,38 @@ pub(super) struct Prepared {
 /// schema and never repeats, so the analysis holds exactly while it is unchanged).
 struct Analyzed {
     generation: u64,
-    query: Rc<Query>,
+    query: Query,
     /// Its result's columns and pre-encoded `RowDescription` bytes as that schema has them.
-    meta: Option<Rc<WireResultMeta>>,
+    meta: Option<Arc<WireResultMeta>>,
     /// Pre-lowered zero-alloc parameter template for steady-state Bind/Execute, when eligible.
-    template: Option<Rc<WireTemplatePlan>>,
+    template: Option<WireTemplatePlan>,
     /// Pre-lowered single-key point-`SELECT` template for `WHERE pk = ANY($1)` AMAC batching.
-    any_point: Option<Rc<AnyPointPlan>>,
-    /// Declared last so `query`, `meta`, `template`, and `any_point` drop before refunding.
-    _held: Option<LeasedCharge>,
+    any_point: Option<AnyPointPlan>,
+    held: HeldBytes,
+}
+
+impl Analyzed {
+    fn drop_and_refund(mut self, lease: Option<&Lease>) {
+        let held = self.held.take();
+        drop(self);
+        held.refund(lease);
+    }
+}
+
+/// Zero-clone borrow of a [`Prepared`]'s cached [`Analyzed`] (or a transient concurrent-DDL one).
+enum AnalyzedBorrow<'a> {
+    Cached(Ref<'a, Analyzed>),
+    Transient(&'a Analyzed),
+}
+
+impl Deref for AnalyzedBorrow<'_> {
+    type Target = Analyzed;
+    fn deref(&self) -> &Analyzed {
+        match self {
+            Self::Cached(r) => r,
+            Self::Transient(a) => a,
+        }
+    }
 }
 
 /// Cache identity of a compiled [`Prepared`] program.
@@ -879,29 +1106,41 @@ enum Sent {
 /// Where a running program goes once its run ended ([`Keep::give_back`]), the generation it was
 /// compiled at, and its charge, which it carries while it runs.
 pub(super) struct Keep {
-    home: Rc<Prepared>,
+    pub(super) home: PreparedId,
     generation: u64,
     held: Option<Charge>,
 }
 
 impl Keep {
     /// The statement it gives back to; its program's charge goes with the program.
-    pub(super) fn into_home(self) -> Rc<Prepared> {
+    pub(super) fn into_home(self) -> PreparedId {
         self.home
     }
 
     /// Gives `statement`, compiled from `source`, back to the statement it came from, in place of
     /// any program kept there; a program that can't be made ready again is let go.
-    pub(super) fn give_back(self, statement: Statement, source: &StmtSource) {
-        self.give_back_boxed(Box::new(statement), source);
+    pub(super) fn give_back(
+        self,
+        store: &PreparedStore,
+        statement: Statement,
+        source: &StmtSource,
+    ) {
+        self.give_back_boxed(store, Box::new(statement), source);
     }
 
-    fn give_back_boxed(self, mut statement: Box<Statement>, source: &StmtSource) {
+    fn give_back_boxed(
+        self,
+        store: &PreparedStore,
+        mut statement: Box<Statement>,
+        source: &StmtSource,
+    ) {
         if statement.reset().is_err() {
             return;
         }
         statement.clear_bindings();
-        if let Ok(mut kept) = self.home.compiled.try_borrow_mut() {
+        if let Some(home) = store.get(self.home)
+            && let Ok(mut kept) = home.compiled.try_borrow_mut()
+        {
             *kept = Some(Compiled {
                 statement,
                 key: source.key(),
@@ -913,16 +1152,18 @@ impl Keep {
 
     /// Gives `statement`, compiled from the prepared statement's [`WireTemplatePlan`], back with
     /// zero `String` allocation.
-    pub(super) fn give_back_template(self, statement: Statement) {
-        self.give_back_template_boxed(Box::new(statement));
+    pub(super) fn give_back_template(self, store: &PreparedStore, statement: Statement) {
+        self.give_back_template_boxed(store, Box::new(statement));
     }
 
-    fn give_back_template_boxed(self, mut statement: Box<Statement>) {
+    fn give_back_template_boxed(self, store: &PreparedStore, mut statement: Box<Statement>) {
         if statement.reset().is_err() {
             return;
         }
         statement.clear_bindings();
-        if let Ok(mut kept) = self.home.compiled.try_borrow_mut() {
+        if let Some(home) = store.get(self.home)
+            && let Ok(mut kept) = home.compiled.try_borrow_mut()
+        {
             *kept = Some(Compiled {
                 statement,
                 key: CompiledKey::Template,
@@ -934,6 +1175,21 @@ impl Keep {
 }
 
 impl Prepared {
+    fn drop_and_refund(mut self, lease: Option<&Lease>) {
+        let mut total = self.held.take();
+        if let Some(mut analyzed) = self.analyzed.into_inner() {
+            total.add(analyzed.held.take());
+            drop(analyzed);
+        }
+        drop(self.compiled);
+        drop(self.tree);
+        drop(self.sql);
+        drop(self.params);
+        drop(self.meta);
+        drop(self.fused);
+        total.refund(lease);
+    }
+
     /// Its kept program, taken to run, where it was compiled from `source` at `generation`. A kept
     /// program that wasn't is let go: the generation it was compiled at never comes back, and the
     /// program this run compiles takes its place.
@@ -984,9 +1240,11 @@ impl Prepared {
 
     /// Drops cached analysis (`WireTemplatePlan`, `AnyPointPlan`, `Query`) and compiled engine
     /// `Statement` / `BridgedAst` on replicated DDL, snapshot install, or leader change (`S2b`).
-    pub(super) fn invalidate_cached(&self) {
-        if let Ok(mut analyzed) = self.analyzed.try_borrow_mut() {
-            let _ = analyzed.take();
+    pub(super) fn invalidate_cached(&self, lease: Option<&Lease>) {
+        if let Ok(mut analyzed) = self.analyzed.try_borrow_mut()
+            && let Some(old) = analyzed.take()
+        {
+            old.drop_and_refund(lease);
         }
         if let Ok(mut compiled) = self.compiled.try_borrow_mut() {
             let _ = compiled.take();
@@ -1078,22 +1336,14 @@ impl What {
 }
 
 /// A result's columns, one allocation a statement, its kept analysis and its portals share.
-type Columns = Rc<[Field]>;
-
-/// Cached analysis view returned by [`Executor::analysis_of`].
-struct AnalyzedRef {
-    query: Rc<Query>,
-    meta: Option<Rc<WireResultMeta>>,
-    template: Option<Rc<WireTemplatePlan>>,
-    any_point: Option<Rc<AnyPointPlan>>,
-}
+type Columns = Arc<[Field]>;
 
 /// A portal (src/include/utils/portal.h).
 pub(super) struct Portal {
-    meta: Option<Rc<WireResultMeta>>,
+    meta: Option<Arc<WireResultMeta>>,
     formats: FormatSpec,
     run: Run,
-    _held: Vec<LeasedCharge>,
+    held: HeldBytes,
 }
 
 /// What an Execute of a portal does.
@@ -1108,29 +1358,50 @@ enum Run {
     },
     Show(String),
     /// A statement that changes rows, lowered dynamically, and its prepared statement.
-    Change(Command, LoweredStmt, Rc<Prepared>),
+    Change(Command, LoweredStmt, PreparedId),
     /// A pre-bound `WireTemplatePlan` DML statement ready to execute without lowering.
     ChangeTemplate {
         command: Command,
         source: StmtSource,
         values: Vec<Stored>,
-        prepared: Rc<Prepared>,
+        prepared: PreparedId,
     },
     /// Materialized single-row fused `INSERT` portal (e.g., bound before a `Flush`/`Describe`).
     FusedInsert {
-        plan: Rc<FusedInsertPlan>,
+        plan: Arc<FusedInsertPlan>,
         values: Vec<Stored>,
     },
     /// Plain transaction-control command (`BEGIN`/`COMMIT`/`ROLLBACK`) with zero SQL parsing.
     Txn(TxnControl),
     /// Refuses what the planner leaves to the statement's run ([`amphora_pg_analysis::Error::runs`]).
     Refused(PgError),
-    Utility(Rc<Prepared>),
+    Utility(PreparedId),
     /// Nothing: it ran, or its transaction failed (`PORTAL_DONE`, `PORTAL_FAILED`).
     Done,
     /// A change that ran, kept as it was for its transaction's commit to be tried again
     /// ([`Executor::try_again`]).
     Ran(Box<Run>),
+}
+
+impl Run {
+    fn prepared_id(&self) -> Option<PreparedId> {
+        let mut cur = self;
+        loop {
+            match cur {
+                Self::Change(_, _, id)
+                | Self::ChangeTemplate { prepared: id, .. }
+                | Self::Utility(id) => return Some(*id),
+                Self::Ran(inner) => cur = inner,
+                Self::Empty
+                | Self::Rows { .. }
+                | Self::Show(_)
+                | Self::FusedInsert { .. }
+                | Self::Txn(_)
+                | Self::Refused(_)
+                | Self::Done => return None,
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1249,32 +1520,48 @@ impl Portal {
             meta: None,
             formats: FormatSpec::default(),
             run: Run::Done,
-            _held: Vec::new(),
+            held: HeldBytes::ZERO,
         }
     }
 
     /// A completed portal (`PORTAL_DONE`) retaining its charge until close or transaction end.
-    pub(super) fn done_with_charge(charge: Option<LeasedCharge>) -> Self {
+    pub(super) fn done_with_charge(held: HeldBytes) -> Self {
         Self {
             meta: None,
             formats: FormatSpec::default(),
             run: Run::Done,
-            _held: charge.into_iter().collect(),
+            held,
         }
     }
 
     /// A materialized fused `INSERT` portal ready to execute via normal `Execute`.
     pub(super) fn fused_insert(
-        plan: Rc<FusedInsertPlan>,
+        plan: Arc<FusedInsertPlan>,
         values: Vec<Stored>,
-        held: Vec<LeasedCharge>,
+        held: HeldBytes,
     ) -> Self {
         Self {
             meta: None,
             formats: FormatSpec::default(),
             run: Run::FusedInsert { plan, values },
-            _held: held,
+            held,
         }
+    }
+
+    /// Frees the portal's owned buffers and returns its prepared pin (if any) and charged bytes
+    /// so the caller refunds only after dropping heap memory (`AC-MB.1.2`).
+    pub(super) fn into_release(self) -> (Option<PreparedId>, HeldBytes) {
+        let Self {
+            meta,
+            formats,
+            run,
+            held,
+        } = self;
+        let unpin = run.prepared_id();
+        drop(run);
+        drop(formats);
+        drop(meta);
+        (unpin, held)
     }
 
     /// Whether it waits to be run, or to go on (`PORTAL_READY`).
@@ -1283,10 +1570,10 @@ impl Portal {
     }
 
     /// Whether it runs a statement when it is executed, not when it was bound: no transaction's end.
-    pub(super) fn runs_at_execute(&self) -> bool {
+    pub(super) fn runs_at_execute(&self, prepared: &PreparedStore) -> bool {
         match &self.run {
             Run::Change(..) | Run::ChangeTemplate { .. } | Run::FusedInsert { .. } => true,
-            Run::Utility(prepared) => !prepared.what.is_exit(),
+            Run::Utility(id) => prepared.get(*id).is_none_or(|p| !p.what.is_exit()),
             Run::Empty
             | Run::Rows { .. }
             | Run::Show(_)
@@ -1311,28 +1598,14 @@ impl Portal {
         }
     }
 
-    /// The program kept on the prepared statement it runs, taken out: none where it runs none.
-    pub(super) fn take_kept(&self) -> Option<Compiled> {
-        match &self.run {
-            Run::Change(_, _, prepared)
-            | Run::ChangeTemplate { prepared, .. }
-            | Run::Utility(prepared) => prepared.take_kept(),
-            Run::Empty
-            | Run::Rows { .. }
-            | Run::Show(_)
-            | Run::FusedInsert { .. }
-            | Run::Txn(_)
-            | Run::Refused(_)
-            | Run::Done
-            | Run::Ran(_) => None,
-        }
-    }
-
     /// Its transaction failed (`AtAbort_Portals`): its rows go, its columns stay.
-    pub(super) fn fail(&mut self) {
-        self.run = Run::Done;
+    pub(super) fn fail(&mut self) -> (Option<PreparedId>, HeldBytes) {
+        let old = std::mem::replace(&mut self.run, Run::Done);
+        let unpin = old.prepared_id();
+        drop(old);
         self.formats = FormatSpec::default();
-        self._held.clear();
+        let held = self.held.take();
+        (unpin, held)
     }
 }
 
@@ -1357,14 +1630,14 @@ impl Portals {
         self.get(name).is_some()
     }
 
-    /// Puts `portal` under `name`, in place of any portal there.
-    pub(super) fn insert(&mut self, name: &str, portal: Portal) {
+    /// Puts `portal` under `name`, returning any evicted portal so the caller frees and refunds it.
+    pub(super) fn insert(&mut self, name: &str, portal: Portal) -> Option<Portal> {
         if name.is_empty() {
-            self.unnamed = Some(portal);
+            self.unnamed.replace(portal)
         } else if let Some(slot) = self.named.get_mut(name) {
-            *slot = portal;
+            Some(std::mem::replace(slot, portal))
         } else {
-            self.named.insert(name.to_owned(), portal);
+            self.named.insert(name.to_owned(), portal)
         }
     }
 
@@ -1376,9 +1649,12 @@ impl Portals {
         }
     }
 
-    pub(super) fn clear(&mut self) {
-        self.unnamed = None;
-        self.named.clear();
+    pub(super) fn drain_into(&mut self, out: &mut Vec<Portal>) {
+        if let Some(unnamed) = self.unnamed.take() {
+            out.push(unnamed);
+        }
+        let named = std::mem::take(&mut self.named);
+        out.extend(named.into_values());
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -1556,18 +1832,15 @@ fn fields_held_bytes(fields: &[Field]) -> usize {
         )
 }
 
-/// Heap bytes a kept [`Analyzed`] is charged: its `Rc<Query>` allocation (two refcounts + `Query`
-/// and every heap buffer inside it), its [`WireResultMeta`], its [`WireTemplatePlan`], and its
-/// [`AnyPointPlan`].
+/// Heap bytes a kept [`Analyzed`] is charged: `Query` and every heap buffer inside it, its
+/// [`WireResultMeta`], its [`WireTemplatePlan`], and its [`AnyPointPlan`].
 fn analyzed_bytes(
     query: &Query,
     meta: Option<&WireResultMeta>,
     template: Option<&WireTemplatePlan>,
     any_point: Option<&AnyPointPlan>,
 ) -> usize {
-    std::mem::size_of::<usize>()
-        .saturating_mul(2)
-        .saturating_add(query_held_bytes(query))
+    query_held_bytes(query)
         .saturating_add(meta.map_or(0, WireResultMeta::held_bytes))
         .saturating_add(template.map_or(0, WireTemplatePlan::held_bytes))
         .saturating_add(any_point.map_or(0, AnyPointPlan::held_bytes))
@@ -2448,7 +2721,7 @@ impl Executor {
     ) -> Result<(), PgError> {
         self.start_command()?;
         if name.is_empty() {
-            self.unnamed = None;
+            self.prepared.clear_unnamed(self.lease.as_ref());
         }
         let (tree, statements) = gram::parse(sql.as_bytes()).map_err(unparsed)?;
         let statement = match statements.as_slice() {
@@ -2461,16 +2734,18 @@ impl Executor {
                 ));
             }
         };
-        let prepared = Rc::new(self.analyzed(name, sql, tree, statement, types)?);
+        let prepared = self.analyzed(name, sql, tree, statement, types)?;
         if name.is_empty() {
-            self.unnamed = Some(prepared);
-        } else if self.named.contains_key(name) {
+            self.prepared.set_unnamed(prepared, self.lease.as_ref())?;
+        } else if self.prepared.contains_named(name) {
+            prepared.drop_and_refund(self.lease.as_ref());
             return Err(PgError::error(
                 SqlState::DUPLICATE_PREPARED_STATEMENT,
                 format!("prepared statement \"{name}\" already exists"),
             ));
         } else {
-            self.named.insert(name.to_owned(), prepared);
+            self.prepared
+                .insert_named(name.to_owned(), prepared, self.lease.as_ref())?;
         }
         self.release_idle_lease();
         out.extend_from_slice(&wire::PARSE_COMPLETE);
@@ -2483,29 +2758,29 @@ impl Executor {
         tree: &Tree,
         query: Query,
         node: &Node,
-        meta: Option<Rc<WireResultMeta>>,
+        meta: Option<Arc<WireResultMeta>>,
     ) -> Result<Analyzed, PgError> {
         let session_a = self.analysis(Some(0));
         let session_b = self.analysis(Some(1));
-        let template = build_wire_template(tree, &query, node, &session_a, &session_b).map(Rc::new);
+        let template = build_wire_template(tree, &query, node, &session_a, &session_b);
         let any_point = if template.is_none() {
-            build_any_point_plan(&query, node, &session_a).map(Rc::new)
+            build_any_point_plan(&query, node, &session_a)
         } else {
             None
         };
         let held = self.lease_charge(analyzed_bytes(
             &query,
             meta.as_deref(),
-            template.as_deref(),
-            any_point.as_deref(),
+            template.as_ref(),
+            any_point.as_ref(),
         ))?;
         Ok(Analyzed {
             generation,
-            query: Rc::new(query),
+            query,
             meta,
             template,
             any_point,
-            _held: held,
+            held,
         })
     }
 
@@ -2537,10 +2812,10 @@ impl Executor {
                     let query = analyze(&tree, id, &self.analysis(None), types)
                         .map_err(|e| refusal(e, sql))?;
                     if query.command == Command::Select {
-                        let cols = Rc::from(fields(&query).map_err(|e| refusal(e, sql))?);
-                        meta = Some(Rc::new(WireResultMeta::from_fields(cols)?));
+                        let cols = Arc::from(fields(&query).map_err(|e| refusal(e, sql))?);
+                        meta = Some(Arc::new(WireResultMeta::from_fields(cols)?));
                     } else if query.command == Command::Insert {
-                        fused = self.analyze_fused_insert(node, &query).map(Rc::new);
+                        fused = self.analyze_fused_insert(node, &query).map(Arc::new);
                     }
                     params.clone_from(&query.params);
                     // A Bind analyzes over the types analysis gave the parameters; this analysis
@@ -2558,8 +2833,8 @@ impl Executor {
                     },
                 ) => {
                     let (name, _) = self.shown(setting)?;
-                    let cols = Rc::from([setting_field(name)]);
-                    meta = Some(Rc::new(WireResultMeta::from_fields(cols)?));
+                    let cols = Arc::from([setting_field(name)]);
+                    meta = Some(Arc::new(WireResultMeta::from_fields(cols)?));
                 }
                 _ => {}
             }
@@ -2577,7 +2852,7 @@ impl Executor {
             }
         }
         // The statement under its name, its text, its tree, and the strings in that, which are the text's.
-        let held = [
+        let held_bytes = [
             std::mem::size_of::<Prepared>(),
             name.len(),
             sql.len().saturating_mul(2),
@@ -2586,7 +2861,7 @@ impl Executor {
             meta.as_deref().map_or(0, WireResultMeta::held_bytes),
             fused.as_deref().map_or(0, FusedInsertPlan::held_bytes),
         ];
-        let held = self.lease_charge(held.into_iter().fold(0, usize::saturating_add))?;
+        let held = self.lease_scoped(held_bytes.into_iter().fold(0, usize::saturating_add))?;
         let analyzed = match pending_analyzed {
             Some((generation, query, id)) => {
                 let node = raw(&tree, id)?;
@@ -2596,7 +2871,7 @@ impl Executor {
         };
         Ok(Prepared {
             sql: sql.to_owned(),
-            tree,
+            tree: Arc::new(tree),
             statement,
             what,
             params,
@@ -2604,7 +2879,7 @@ impl Executor {
             fused,
             analyzed: RefCell::new(analyzed),
             compiled: RefCell::new(None),
-            _held: held,
+            held: held.into_held(),
         })
     }
 
@@ -2733,23 +3008,29 @@ impl Executor {
 
     /// `FetchPreparedStatement` (src/backend/commands/prepare.c), and the unnamed statement.
     pub(super) fn is_select(&self, name: &str) -> bool {
-        self.fetched(name)
-            .is_ok_and(|prepared| matches!(prepared.what, What::Optimizable(Command::Select)))
+        self.fetched_id(name)
+            .ok()
+            .and_then(|id| self.prepared.get(id))
+            .is_some_and(|prepared| matches!(prepared.what, What::Optimizable(Command::Select)))
     }
 
-    pub(super) fn fetched(&self, name: &str) -> Result<Rc<Prepared>, PgError> {
-        let found = if name.is_empty() {
-            self.unnamed.as_ref()
-        } else {
-            self.named.get(name)
-        };
-        found.map(Rc::clone).ok_or_else(|| {
+    pub(super) fn fetched_id(&self, name: &str) -> Result<PreparedId, PgError> {
+        self.prepared.lookup(name).ok_or_else(|| {
             let what = if name.is_empty() {
                 "unnamed prepared statement does not exist".to_owned()
             } else {
                 format!("prepared statement \"{name}\" does not exist")
             };
             PgError::error(SqlState::UNDEFINED_PREPARED_STATEMENT, what)
+        })
+    }
+
+    fn prepared_entry(&self, id: PreparedId) -> Result<&Prepared, PgError> {
+        self.prepared.get(id).ok_or_else(|| {
+            PgError::error(
+                SqlState::INTERNAL_ERROR,
+                "prepared statement handle is no longer valid",
+            )
         })
     }
 
@@ -2799,20 +3080,27 @@ impl Executor {
         values: Values<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), PgError> {
-        let prepared = self.fetched(statement)?;
-        let (params, result_formats) = self.bound(portal, statement, &prepared, values)?;
-        let mut defined = self.define(portal, &prepared, &params)?;
+        let prepared_id = self.fetched_id(statement)?;
+        let (params, result_formats) = self.bound(portal, statement, prepared_id, values)?;
+        let mut defined = self.define(portal, prepared_id, &params)?;
         if let Some(meta) = &defined.meta {
-            formats_fit(&result_formats, meta.fields().len())?;
+            if let Err(err) = formats_fit(&result_formats, meta.fields().len()) {
+                self.drop_portal(defined);
+                return Err(err);
+            }
             let fmt_bytes = result_formats.heap_bytes();
-            if fmt_bytes > 0
-                && let Some(charge) = self.lease_charge(fmt_bytes)?
-            {
-                defined._held.push(charge);
+            if fmt_bytes > 0 {
+                match self.lease_charge(fmt_bytes) {
+                    Ok(charge) => defined.held.add(charge),
+                    Err(err) => {
+                        self.drop_portal(defined);
+                        return Err(err);
+                    }
+                }
             }
             defined.formats = result_formats;
         }
-        self.portals.insert(portal, defined);
+        self.insert_portal(portal, defined);
         out.extend_from_slice(&wire::BIND_COMPLETE);
         Ok(())
     }
@@ -2822,10 +3110,11 @@ impl Executor {
     fn bind_header(
         &mut self,
         statement: &str,
-        prepared: &Prepared,
+        prepared_id: PreparedId,
         values: &mut Values<'_>,
     ) -> Result<(FormatSpec, usize), PgError> {
         self.start_command()?;
+        let expected = self.prepared_entry(prepared_id)?.params.len();
         let violation = |text: String| PgError::error(SqlState::PROTOCOL_VIOLATION, text);
         let formats = values.formats()?;
         let count = values.count()?;
@@ -2835,10 +3124,9 @@ impl Executor {
                 formats.given()
             )));
         }
-        if count != prepared.params.len() {
+        if count != expected {
             return Err(violation(format!(
-                "bind message supplies {count} parameters, but prepared statement \"{statement}\" requires {}",
-                prepared.params.len()
+                "bind message supplies {count} parameters, but prepared statement \"{statement}\" requires {expected}"
             )));
         }
         Ok((formats, count))
@@ -2924,13 +3212,13 @@ impl Executor {
     /// `Formats` vectors, zero `PgValue` vectors, and zero `RowDescription` re-encodes.
     pub(super) fn bind_paired_select(
         &mut self,
-        prepared: &Rc<Prepared>,
+        prepared_id: PreparedId,
         id: NodeId,
         mut unit: Paired<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), PgError> {
         let (param_formats, _count) =
-            self.bind_header(unit.statement, prepared, &mut unit.values)?;
+            self.bind_header(unit.statement, prepared_id, &mut unit.values)?;
         if self.block == Block::Failed {
             return Err(aborted());
         }
@@ -2939,38 +3227,38 @@ impl Executor {
         // Drop any prior unnamed portal first so its charge refunds into the session's `Lease`
         // spare before any new portal charge is taken.
         if kept {
-            self.portals.insert("", Portal::undefined());
+            self.insert_portal("", Portal::undefined());
         } else {
-            self.portals.remove("");
+            self.close_portal("");
         }
         self.take_snapshot()?;
 
         let generation = self.schema_generation_now()?;
-        let AnalyzedRef {
-            query,
-            meta,
-            template,
-            any_point,
-        } = {
+        let transient = {
             let session = self.analysis(Some(self.began));
-            self.analysis_of_at_gen(prepared, id, &session, generation)?
+            self.ensure_analyzed_at_gen(prepared_id, id, &session, generation)?
         };
-        self.may_run(&query)?;
-        if query.locking.is_some() {
-            return Err(PgError::error(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                "a SELECT that locks its rows is not supported through Bind",
-            ));
-        }
+        let try_any = {
+            let prepared = self.prepared_entry(prepared_id)?;
+            let analyzed = self.borrow_analyzed(prepared, &transient)?;
+            self.may_run(&analyzed.query)?;
+            if analyzed.query.locking.is_some() {
+                return Err(PgError::error(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "a SELECT that locks its rows is not supported through Bind",
+                ));
+            }
+            analyzed
+                .any_point
+                .as_ref()
+                .is_some_and(|a| a.eligible.get() != Some(false))
+        };
 
-        if let Some(any) = any_point
-            .as_ref()
-            .filter(|a| a.eligible.get() != Some(false))
+        if try_any
             && self.try_bind_paired_any_select(
                 AnySelectCtx {
-                    prepared,
-                    any,
-                    meta: &meta,
+                    prepared_id,
+                    transient: &transient,
                     param_formats: &param_formats,
                     values: values_after_header,
                     describe: unit.describe,
@@ -2990,126 +3278,151 @@ impl Executor {
             Refused(PgError),
         }
 
-        let mut fast_result: Option<(SelectProgram, FormatSpec)> = None;
-        if let Some(tpl) = template.as_ref().filter(|t| t.direct_wire_decode) {
-            let _clear_scratch = ClearScratchOnDrop::new(&self.stored_scratch);
-            let mut vals = values_after_header;
-            let (result_formats, saw_null) =
-                self.decode_wire_into_scratch("", prepared, &param_formats, &mut vals)?;
-            if !saw_null || tpl.null_safe {
-                let (statement, keep) =
-                    self.compiled_template_from_scratch_boxed_at_gen(prepared, tpl, generation)?;
-                fast_result = Some((SelectProgram::Template(statement, keep), result_formats));
-            }
-        }
-
-        let (program, formats) = match fast_result {
-            Some(ready) => ready,
-            None => {
-                let mut vals = values_after_header;
-                let (params, result_formats) =
-                    self.decode_values_after_header("", prepared, &param_formats, &mut vals)?;
-                let program = if let Some(tpl) = template
-                    .as_ref()
-                    .filter(|t| t.null_safe || params.iter().all(Option::is_some))
-                {
-                    let (statement, keep) = self.compiled_template_from_values_boxed_at_gen(
-                        prepared, tpl, &params, generation,
-                    )?;
-                    SelectProgram::Template(statement, keep)
-                } else {
-                    self.lowerings.set(self.lowerings.get().saturating_add(1));
-                    let sql = prepared.sql.as_str();
-                    let session = self.analysis(Some(self.began));
-                    match self.lower_direct(&query, &session, &params, false) {
-                        Err(error) if error.runs => SelectProgram::Refused(refusal(error, sql)),
-                        Err(error) => return Err(refusal(error, sql)),
-                        Ok(lowered) => {
-                            let (statement, keep) = self.compiled_boxed(prepared, &lowered)?;
-                            SelectProgram::Lowered(statement, keep, lowered.source)
-                        }
-                    }
-                };
-                (program, result_formats)
-            }
-        };
-
-        let columns = meta.as_deref().map_or(&[][..], WireResultMeta::fields);
-        formats_fit(&formats, columns.len())?;
-        let meta_bytes = meta.as_deref().map_or(0, WireResultMeta::held_bytes);
-        let fmt_bytes = formats.heap_bytes();
-        let held: Vec<LeasedCharge> = if kept {
-            let bytes = std::mem::size_of::<Portal>()
-                .saturating_add(meta_bytes)
-                .saturating_add(fmt_bytes);
-            self.lease_charge(bytes)?.into_iter().collect()
-        } else {
-            Vec::new()
-        };
-        // A portal the unit ends unseen is not kept, but rows it collects are charged with the
-        // portal they would be held in, as a Bind alone charges them ([`Self::define`]).
-        let unkept = if kept {
-            0
-        } else {
-            std::mem::size_of::<Portal>()
-                .saturating_add(meta_bytes)
-                .saturating_add(fmt_bytes)
-        };
         let unit_start = out.len();
-        out.extend_from_slice(&wire::BIND_COMPLETE);
-        if unit.describe {
-            self.start_command()?;
-            self.describe_meta(out, meta.as_deref(), &formats)?;
-        }
-        self.start_command()?;
-        let sent = match program {
-            SelectProgram::Template(mut statement, keep) => {
-                let sent = self.send_run(&mut statement, columns, &formats, unkept, out);
-                if matches!(sent, Sent::Run(Ok(()))) {
-                    keep.give_back_template_boxed(statement);
-                } else {
-                    drop(statement);
-                    drop(keep);
+        let (ran, kept_portal): (Result<(), PgError>, Option<Portal>) = {
+            let prepared = self.prepared_entry(prepared_id)?;
+            let analyzed = self.borrow_analyzed(prepared, &transient)?;
+
+            let mut fast_result: Option<(SelectProgram, FormatSpec)> = None;
+            if let Some(tpl) = analyzed.template.as_ref().filter(|t| t.direct_wire_decode) {
+                let _clear_scratch = StoredScratchRefGuard(&self.stored_scratch);
+                let mut vals = values_after_header;
+                let (result_formats, saw_null) =
+                    self.decode_wire_into_scratch("", prepared, &param_formats, &mut vals)?;
+                if !saw_null || tpl.null_safe {
+                    let (statement, keep) = self.compiled_template_from_scratch_boxed_at_gen(
+                        prepared_id,
+                        prepared,
+                        tpl,
+                        generation,
+                    )?;
+                    fast_result = Some((SelectProgram::Template(statement, keep), result_formats));
                 }
-                sent
             }
-            SelectProgram::Lowered(mut statement, keep, source) => {
-                let sent = self.send_run(&mut statement, columns, &formats, unkept, out);
-                if matches!(sent, Sent::Run(Ok(()))) {
-                    keep.give_back_boxed(statement, &source);
-                } else {
-                    drop(statement);
-                    drop(source);
-                    drop(keep);
+
+            let (program, formats) = match fast_result {
+                Some(ready) => ready,
+                None => {
+                    let mut vals = values_after_header;
+                    let (params, result_formats) =
+                        self.decode_values_after_header("", prepared, &param_formats, &mut vals)?;
+                    let program = if let Some(tpl) = analyzed
+                        .template
+                        .as_ref()
+                        .filter(|t| t.null_safe || params.iter().all(Option::is_some))
+                    {
+                        let (statement, keep) = self.compiled_template_from_values_boxed_at_gen(
+                            prepared_id,
+                            prepared,
+                            tpl,
+                            &params,
+                            generation,
+                        )?;
+                        SelectProgram::Template(statement, keep)
+                    } else {
+                        self.lowerings.set(self.lowerings.get().saturating_add(1));
+                        let sql = prepared.sql.as_str();
+                        let session = self.analysis(Some(self.began));
+                        match self.lower_direct(&analyzed.query, &session, &params, false) {
+                            Err(error) if error.runs => SelectProgram::Refused(refusal(error, sql)),
+                            Err(error) => return Err(refusal(error, sql)),
+                            Ok(lowered) => {
+                                let (statement, keep) =
+                                    self.compiled_boxed(prepared_id, prepared, &lowered)?;
+                                SelectProgram::Lowered(statement, keep, lowered.source)
+                            }
+                        }
+                    };
+                    (program, result_formats)
                 }
-                sent
+            };
+
+            let columns = analyzed
+                .meta
+                .as_deref()
+                .map_or(&[][..], WireResultMeta::fields);
+            formats_fit(&formats, columns.len())?;
+            let meta_bytes = analyzed
+                .meta
+                .as_deref()
+                .map_or(0, WireResultMeta::held_bytes);
+            let fmt_bytes = formats.heap_bytes();
+            let held = if kept {
+                let bytes = std::mem::size_of::<Portal>()
+                    .saturating_add(meta_bytes)
+                    .saturating_add(fmt_bytes);
+                self.lease_scoped(bytes)?
+            } else {
+                ScopedLease::empty()
+            };
+            // A portal the unit ends unseen is not kept, but rows it collects are charged with the
+            // portal they would be held in, as a Bind alone charges them ([`Self::define`]).
+            let unkept = if kept {
+                0
+            } else {
+                std::mem::size_of::<Portal>()
+                    .saturating_add(meta_bytes)
+                    .saturating_add(fmt_bytes)
+            };
+            out.extend_from_slice(&wire::BIND_COMPLETE);
+            if unit.describe {
+                self.describe_meta(out, analyzed.meta.as_deref(), &formats)?;
             }
-            SelectProgram::Refused(error) => Sent::Run(Err(error)),
-        };
-        let ran = match sent {
-            Sent::Run(ran) => ran,
-            Sent::NoRoom(error) => {
-                out.truncate(unit_start);
-                self.portals.remove("");
-                return Err(error);
+            let sent = match program {
+                SelectProgram::Template(mut statement, keep) => {
+                    let sent = self.send_run(&mut statement, columns, &formats, unkept, out);
+                    if matches!(sent, Sent::Run(Ok(()))) {
+                        keep.give_back_template_boxed(&self.prepared, statement);
+                    } else {
+                        drop(statement);
+                        drop(keep);
+                    }
+                    sent
+                }
+                SelectProgram::Lowered(mut statement, keep, source) => {
+                    let sent = self.send_run(&mut statement, columns, &formats, unkept, out);
+                    if matches!(sent, Sent::Run(Ok(()))) {
+                        keep.give_back_boxed(&self.prepared, statement, &source);
+                    } else {
+                        drop(statement);
+                        drop(source);
+                        drop(keep);
+                    }
+                    sent
+                }
+                SelectProgram::Refused(error) => Sent::Run(Err(error)),
+            };
+            match sent {
+                Sent::Run(ran) => {
+                    let kept_portal = if kept {
+                        Some(Portal {
+                            meta: analyzed.meta.clone(),
+                            formats,
+                            run: Run::Rows {
+                                rows: Vec::new().into_iter(),
+                                refused: None,
+                                tag: Tag::Select,
+                            },
+                            held: held.into_held(),
+                        })
+                    } else {
+                        None
+                    };
+                    (ran, kept_portal)
+                }
+                Sent::NoRoom(error) => {
+                    drop(held);
+                    drop(analyzed);
+                    out.truncate(unit_start);
+                    self.close_portal("");
+                    return Err(error);
+                }
             }
         };
-        if kept {
-            self.portals.insert(
-                "",
-                Portal {
-                    meta,
-                    formats,
-                    run: Run::Rows {
-                        rows: Vec::new().into_iter(),
-                        refused: None,
-                        tag: Tag::Select,
-                    },
-                    _held: held,
-                },
-            );
+        if let Some(portal) = kept_portal {
+            self.insert_portal("", portal);
         } else {
-            self.portals.remove("");
+            self.close_portal("");
         }
         if ran.is_ok() {
             self.pipelining = true;
@@ -3122,99 +3435,160 @@ impl Executor {
     /// [`Self::bind_paired_select`].
     pub(super) fn bind_paired_dml(
         &mut self,
-        prepared: &Rc<Prepared>,
+        prepared_id: PreparedId,
         command: Command,
         id: NodeId,
         mut unit: Paired<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), Stop> {
         let (param_formats, _count) =
-            self.bind_header(unit.statement, prepared, &mut unit.values)?;
+            self.bind_header(unit.statement, prepared_id, &mut unit.values)?;
         if self.block == Block::Failed {
             return Err(aborted().into());
         }
         let values_after_header = unit.values;
-        self.portals.insert("", Portal::undefined());
+        self.insert_portal("", Portal::undefined());
         self.take_snapshot()?;
 
-        let AnalyzedRef {
-            query, template, ..
-        } = {
+        let generation = self.schema_generation_now()?;
+        let transient = {
             let session = self.analysis(Some(self.began));
-            self.analysis_of(prepared, id, &session)?
+            self.ensure_analyzed_at_gen(prepared_id, id, &session, generation)?
         };
 
         let kept = !unit.portal_ends || self.block == Block::Explicit;
+        let try_direct = {
+            let prepared = self.prepared_entry(prepared_id)?;
+            let analyzed = self.borrow_analyzed(prepared, &transient)?;
+            analyzed
+                .template
+                .as_ref()
+                .is_some_and(|t| t.direct_wire_decode)
+        };
 
         // Fast zero-alloc path: direct wire decode into `stored_scratch` + cached `WireTemplatePlan`.
-        if let Some(tpl) = template.as_ref().filter(|t| t.direct_wire_decode) {
-            let _clear_scratch = ClearScratchOnDrop::new(&self.stored_scratch);
+        if try_direct {
+            let mut exec = StoredScratchGuard(self);
             let mut vals = values_after_header;
-            let (_result_formats, saw_null) =
-                self.decode_wire_into_scratch("", prepared, &param_formats, &mut vals)?;
-            if !saw_null || tpl.null_safe {
-                self.may_run_command(command)?;
-                let portal_charge = if kept {
-                    self.lease_charge(std::mem::size_of::<Portal>())?
+            let use_tpl = {
+                let prepared = exec.prepared_entry(prepared_id)?;
+                let analyzed = exec.borrow_analyzed(prepared, &transient)?;
+                let (_result_formats, saw_null) =
+                    exec.decode_wire_into_scratch("", prepared, &param_formats, &mut vals)?;
+                analyzed
+                    .template
+                    .as_ref()
+                    .is_some_and(|tpl| !saw_null || tpl.null_safe)
+            };
+            if use_tpl {
+                exec.may_run_command(command)?;
+                let mut portal_charge = if kept {
+                    exec.lease_charge(std::mem::size_of::<Portal>())?
                 } else {
-                    None
+                    HeldBytes::ZERO
                 };
                 out.extend_from_slice(&wire::BIND_COMPLETE);
                 if unit.describe {
-                    self.start_command()?;
+                    if let Err(err) = exec.start_command() {
+                        exec.refund(portal_charge);
+                        return Err(err.into());
+                    }
                     out.extend_from_slice(&wire::NO_DATA);
                 }
-                self.start_command()?;
-                self.ensure_transaction()?;
-                self.take_snapshot()?;
+                if let Err(err) = exec
+                    .start_command()
+                    .and_then(|()| exec.ensure_transaction())
+                    .and_then(|()| exec.take_snapshot())
+                {
+                    exec.refund(portal_charge);
+                    return Err(err.into());
+                }
 
-                let (mut statement, keep) = self.compiled_template_from_scratch(prepared, tpl)?;
-                let conn = self.conn()?;
+                let compiled: Result<(Statement, Keep), PgError> = (|| {
+                    let prepared = exec.prepared_entry(prepared_id)?;
+                    let analyzed = exec.borrow_analyzed(prepared, &transient)?;
+                    let tpl = analyzed.template.as_ref().ok_or_else(|| {
+                        PgError::error(SqlState::INTERNAL_ERROR, "missing wire template")
+                    })?;
+                    exec.compiled_template_from_scratch(prepared_id, prepared, tpl)
+                })();
+                let (mut statement, keep) = match compiled {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        exec.refund(portal_charge);
+                        return Err(err.into());
+                    }
+                };
+                let conn = match exec.conn() {
+                    Ok(conn) => Arc::clone(conn),
+                    Err(err) => {
+                        drop(statement);
+                        drop(keep);
+                        exec.refund(portal_charge);
+                        return Err(err.into());
+                    }
+                };
                 let in_block = !conn.get_auto_commit();
                 if in_block && let Err(err) = conn.open_statement() {
                     drop(statement);
                     drop(keep);
+                    exec.refund(portal_charge);
                     return Err(engine(err).into());
                 }
-                match self.step(&mut statement) {
+                match exec.step(&mut statement) {
                     Ok(Ran::Done(changed)) => {
-                        if in_block {
-                            conn.close_statement(false).map_err(engine)?;
+                        if in_block && let Err(err) = conn.close_statement(false) {
+                            drop(statement);
+                            drop(keep);
+                            exec.refund(portal_charge);
+                            return Err(engine(err).into());
                         }
-                        keep.give_back_template(statement);
-                        wire::complete_count(out, command_prefix(command), changed)?;
+                        keep.give_back_template(&exec.prepared, statement);
+                        if let Err(err) =
+                            wire::complete_count(out, command_prefix(command), changed)
+                        {
+                            exec.refund(portal_charge);
+                            return Err(err.into());
+                        }
                         if kept {
-                            self.portals
-                                .insert("", Portal::done_with_charge(portal_charge));
+                            exec.insert_portal("", Portal::done_with_charge(portal_charge));
                         } else {
-                            self.portals.remove("");
+                            exec.refund(portal_charge);
+                            exec.close_portal("");
                         }
-                        self.pipelining = true;
+                        exec.pipelining = true;
                         return Ok(());
                     }
                     Ok(Ran::Waits(holder)) => {
-                        let values = match self.materialize_template_from_scratch(tpl) {
-                            Ok(values) => values,
+                        let materialized = {
+                            let prepared = exec.prepared_entry(prepared_id)?;
+                            let analyzed = exec.borrow_analyzed(prepared, &transient)?;
+                            let tpl = analyzed.template.as_ref().ok_or_else(|| {
+                                PgError::error(SqlState::INTERNAL_ERROR, "missing wire template")
+                            })?;
+                            exec.materialize_template_from_scratch(tpl)
+                                .map(|values| (tpl.source.clone(), values))
+                        };
+                        let (source, values) = match materialized {
+                            Ok(pair) => pair,
                             Err(err) => {
                                 drop(statement);
                                 drop(keep);
                                 if in_block {
                                     let _ = conn.close_statement(true);
                                 }
+                                exec.refund(portal_charge);
                                 return Err(err.into());
                             }
                         };
+                        exec.prepared.pin(keep.home);
                         let running = Self::suspended_template_change(
-                            statement,
-                            command,
-                            tpl.source.clone(),
-                            values,
-                            in_block,
-                            keep,
+                            statement, command, source, values, in_block, keep,
                         );
                         if kept {
-                            self.portals
-                                .insert("", Portal::done_with_charge(portal_charge));
+                            exec.insert_portal("", Portal::done_with_charge(portal_charge));
+                        } else {
+                            exec.refund(portal_charge);
                         }
                         return Err(Stop::Wait {
                             holder,
@@ -3225,19 +3599,31 @@ impl Executor {
                     Err(error) => {
                         drop(statement);
                         drop(keep);
-                        if in_block {
-                            conn.close_statement(true).map_err(engine)?;
+                        if in_block && let Err(err) = conn.close_statement(true) {
+                            exec.refund(portal_charge);
+                            return Err(engine(err).into());
                         }
-                        let retry_values = match error {
+                        let retry_info = match error {
                             LimboError::RowTaken(Some(holder)) => {
-                                drop(portal_charge);
-                                let values = self.materialize_template_from_scratch(tpl)?;
-                                self.insert_retry_template_portal(
+                                exec.refund(portal_charge.take());
+                                let materialized = {
+                                    let prepared = exec.prepared_entry(prepared_id)?;
+                                    let analyzed = exec.borrow_analyzed(prepared, &transient)?;
+                                    let tpl = analyzed.template.as_ref().ok_or_else(|| {
+                                        PgError::error(
+                                            SqlState::INTERNAL_ERROR,
+                                            "missing wire template",
+                                        )
+                                    })?;
+                                    exec.materialize_template_from_scratch(tpl)
+                                        .map(|values| (tpl.source.clone(), values))
+                                }?;
+                                exec.insert_retry_template_portal(
                                     "",
                                     command,
-                                    tpl.source.clone(),
-                                    values,
-                                    prepared,
+                                    materialized.0,
+                                    materialized.1,
+                                    prepared_id,
                                 )?;
                                 return Err(Stop::Wait {
                                     holder,
@@ -3245,47 +3631,90 @@ impl Executor {
                                     undone: None,
                                 });
                             }
-                            LimboError::RowTaken(None) if self.needs_epq() => {
-                                Some(self.materialize_template_from_scratch(tpl)?)
+                            LimboError::RowTaken(None) if exec.needs_epq() => {
+                                let materialized = {
+                                    let prepared = exec.prepared_entry(prepared_id)?;
+                                    let analyzed = exec.borrow_analyzed(prepared, &transient)?;
+                                    let tpl = analyzed.template.as_ref().ok_or_else(|| {
+                                        PgError::error(
+                                            SqlState::INTERNAL_ERROR,
+                                            "missing wire template",
+                                        )
+                                    })?;
+                                    exec.materialize_template_from_scratch(tpl)
+                                        .map(|values| (tpl.source.clone(), values))
+                                };
+                                match materialized {
+                                    Ok(pair) => Some(pair),
+                                    Err(err) => {
+                                        exec.refund(portal_charge);
+                                        return Err(err.into());
+                                    }
+                                }
                             }
-                            other => return Err(engine(other).into()),
+                            other => {
+                                exec.refund(portal_charge);
+                                return Err(engine(other).into());
+                            }
                         };
-                        if let Some(values) = retry_values {
-                            conn.renew_snapshot().map_err(engine)?;
-                            let source = tpl.source.clone();
-                            let running = self.begin_template_change(
+                        if let Some((source, values)) = retry_info {
+                            if let Err(err) = conn.renew_snapshot() {
+                                exec.refund(portal_charge);
+                                return Err(engine(err).into());
+                            }
+                            let running = match exec.begin_template_change(
                                 command,
                                 source.clone(),
                                 values.clone(),
-                                prepared,
-                            )?;
-                            let ran = self.change(running, out);
+                                prepared_id,
+                            ) {
+                                Ok(running) => running,
+                                Err(err) => {
+                                    exec.refund(portal_charge);
+                                    return Err(err.into());
+                                }
+                            };
+                            let ran = exec.change(running, out);
                             match &ran {
                                 Err(Stop::Wait { running: None, .. }) => {
-                                    drop(portal_charge);
-                                    self.insert_retry_template_portal(
-                                        "", command, source, values, prepared,
+                                    exec.refund(portal_charge);
+                                    exec.insert_retry_template_portal(
+                                        "",
+                                        command,
+                                        source,
+                                        values,
+                                        prepared_id,
                                     )?;
                                 }
                                 Err(Stop::Wait {
-                                    running: Some(_), ..
+                                    running: Some(r), ..
                                 }) => {
+                                    if let Some(keep) = r.keep.as_ref() {
+                                        exec.prepared.pin(keep.home);
+                                    }
                                     if kept {
-                                        self.portals
-                                            .insert("", Portal::done_with_charge(portal_charge));
+                                        exec.insert_portal(
+                                            "",
+                                            Portal::done_with_charge(portal_charge),
+                                        );
+                                    } else {
+                                        exec.refund(portal_charge);
                                     }
                                 }
                                 _ => {
                                     if kept {
-                                        self.portals
-                                            .insert("", Portal::done_with_charge(portal_charge));
+                                        exec.insert_portal(
+                                            "",
+                                            Portal::done_with_charge(portal_charge),
+                                        );
                                     } else {
-                                        self.portals.remove("");
+                                        exec.refund(portal_charge);
+                                        exec.close_portal("");
                                     }
                                 }
                             }
                             if ran.is_ok() {
-                                self.pipelining = true;
+                                exec.pipelining = true;
                             }
                             return ran;
                         }
@@ -3295,125 +3724,191 @@ impl Executor {
         }
 
         // General fallback (non-direct-decode types, NULL on `!null_safe`, or non-templated DML).
-        let mut vals = values_after_header;
-        let (params, _result_formats) =
-            self.decode_values_after_header("", prepared, &param_formats, &mut vals)?;
-        self.may_run(&query)?;
+        enum GeneralDml {
+            Template(StmtSource, Vec<Stored>),
+            Lowered(LoweredStmt),
+            Refused(PgError),
+        }
+        let general = {
+            let prepared = self.prepared_entry(prepared_id)?;
+            let analyzed = self.borrow_analyzed(prepared, &transient)?;
+            let mut vals = values_after_header;
+            let (params, _result_formats) =
+                self.decode_values_after_header("", prepared, &param_formats, &mut vals)?;
+            self.may_run(&analyzed.query)?;
+            if let Some(tpl) = analyzed
+                .template
+                .as_ref()
+                .filter(|t| t.null_safe || params.iter().all(Option::is_some))
+            {
+                let source = tpl.source.clone();
+                let values = tpl.materialize_from_values(&params, self.began, &self.time_zone)?;
+                GeneralDml::Template(source, values)
+            } else {
+                self.lowerings.set(self.lowerings.get().saturating_add(1));
+                let sql_str = prepared.sql.as_str();
+                let session = self.analysis(Some(self.began));
+                match self.lower_direct(&analyzed.query, &session, &params, false) {
+                    Err(error) if error.runs => GeneralDml::Refused(refusal(error, sql_str)),
+                    Err(error) => return Err(refusal(error, sql_str).into()),
+                    Ok(lowered) => GeneralDml::Lowered(lowered),
+                }
+            }
+        };
+
         let portal_charge = if kept {
             self.lease_charge(std::mem::size_of::<Portal>())?
         } else {
-            None
+            HeldBytes::ZERO
         };
 
-        if let Some(tpl) = template
-            .as_ref()
-            .filter(|t| t.null_safe || params.iter().all(Option::is_some))
-        {
-            let source = tpl.source.clone();
-            let values = tpl.materialize_from_values(&params, self.began, &self.time_zone)?;
-            out.extend_from_slice(&wire::BIND_COMPLETE);
-            if unit.describe {
-                self.start_command()?;
-                out.extend_from_slice(&wire::NO_DATA);
-            }
-            self.start_command()?;
-            self.ensure_transaction()?;
-            self.take_snapshot()?;
-            let running =
-                self.begin_template_change(command, source.clone(), values.clone(), prepared)?;
-            let ran = self.change(running, out);
-            match &ran {
-                Err(Stop::Wait { running: None, .. }) => {
-                    drop(portal_charge);
-                    self.insert_retry_template_portal("", command, source, values, prepared)?;
-                }
-                Err(Stop::Wait {
-                    running: Some(_), ..
-                }) => {
-                    if kept {
-                        self.portals
-                            .insert("", Portal::done_with_charge(portal_charge));
-                    }
-                }
-                _ => {
-                    if kept {
-                        self.portals
-                            .insert("", Portal::done_with_charge(portal_charge));
-                    } else {
-                        self.portals.remove("");
-                    }
-                }
-            }
-            if ran.is_ok() {
-                self.pipelining = true;
-            }
-            return ran;
-        }
-
-        self.lowerings.set(self.lowerings.get().saturating_add(1));
-        let sql_str = prepared.sql.as_str();
-        let lowered = {
-            let session = self.analysis(Some(self.began));
-            match self.lower_direct(&query, &session, &params, false) {
-                Err(error) if error.runs => {
-                    out.extend_from_slice(&wire::BIND_COMPLETE);
-                    if unit.describe {
-                        self.start_command()?;
-                        out.extend_from_slice(&wire::NO_DATA);
-                    }
+        match general {
+            GeneralDml::Refused(err) => {
+                self.refund(portal_charge);
+                out.extend_from_slice(&wire::BIND_COMPLETE);
+                if unit.describe {
                     self.start_command()?;
-                    return Err(refusal(error, sql_str).into());
+                    out.extend_from_slice(&wire::NO_DATA);
                 }
-                Err(error) => return Err(refusal(error, sql_str).into()),
-                Ok(lowered) => lowered,
+                self.start_command()?;
+                Err(err.into())
             }
-        };
-        out.extend_from_slice(&wire::BIND_COMPLETE);
-        if unit.describe {
-            self.start_command()?;
-            out.extend_from_slice(&wire::NO_DATA);
-        }
-        self.start_command()?;
-        self.ensure_transaction()?;
-        self.take_snapshot()?;
-        let running = self.begin_change(command, lowered.clone(), Some(prepared))?;
-        let ran = self.change(running, out);
-        match &ran {
-            Err(Stop::Wait { running: None, .. }) => {
-                drop(portal_charge);
-                let bytes = std::mem::size_of::<Portal>().saturating_add(change_bytes(&lowered));
-                let held = self.lease_charge(bytes)?.into_iter().collect();
-                self.portals.insert(
-                    "",
-                    Portal {
-                        meta: None,
-                        formats: FormatSpec::default(),
-                        run: Run::Change(command, lowered, Rc::clone(prepared)),
-                        _held: held,
-                    },
-                );
-            }
-            Err(Stop::Wait {
-                running: Some(_), ..
-            }) => {
-                if kept {
-                    self.portals
-                        .insert("", Portal::done_with_charge(portal_charge));
+            GeneralDml::Template(source, values) => {
+                out.extend_from_slice(&wire::BIND_COMPLETE);
+                if unit.describe {
+                    if let Err(err) = self.start_command() {
+                        self.refund(portal_charge);
+                        return Err(err.into());
+                    }
+                    out.extend_from_slice(&wire::NO_DATA);
                 }
-            }
-            _ => {
-                if kept {
-                    self.portals
-                        .insert("", Portal::done_with_charge(portal_charge));
-                } else {
-                    self.portals.remove("");
+                if let Err(err) = self
+                    .start_command()
+                    .and_then(|()| self.ensure_transaction())
+                    .and_then(|()| self.take_snapshot())
+                {
+                    self.refund(portal_charge);
+                    return Err(err.into());
                 }
+                let running = match self.begin_template_change(
+                    command,
+                    source.clone(),
+                    values.clone(),
+                    prepared_id,
+                ) {
+                    Ok(running) => running,
+                    Err(err) => {
+                        self.refund(portal_charge);
+                        return Err(err.into());
+                    }
+                };
+                let ran = self.change(running, out);
+                match &ran {
+                    Err(Stop::Wait { running: None, .. }) => {
+                        self.refund(portal_charge);
+                        self.insert_retry_template_portal(
+                            "",
+                            command,
+                            source,
+                            values,
+                            prepared_id,
+                        )?;
+                    }
+                    Err(Stop::Wait {
+                        running: Some(r), ..
+                    }) => {
+                        if let Some(keep) = r.keep.as_ref() {
+                            self.prepared.pin(keep.home);
+                        }
+                        if kept {
+                            self.insert_portal("", Portal::done_with_charge(portal_charge));
+                        } else {
+                            self.refund(portal_charge);
+                        }
+                    }
+                    _ => {
+                        if kept {
+                            self.insert_portal("", Portal::done_with_charge(portal_charge));
+                        } else {
+                            self.refund(portal_charge);
+                            self.close_portal("");
+                        }
+                    }
+                }
+                if ran.is_ok() {
+                    self.pipelining = true;
+                }
+                ran
+            }
+            GeneralDml::Lowered(lowered) => {
+                out.extend_from_slice(&wire::BIND_COMPLETE);
+                if unit.describe {
+                    if let Err(err) = self.start_command() {
+                        self.refund(portal_charge);
+                        return Err(err.into());
+                    }
+                    out.extend_from_slice(&wire::NO_DATA);
+                }
+                if let Err(err) = self
+                    .start_command()
+                    .and_then(|()| self.ensure_transaction())
+                    .and_then(|()| self.take_snapshot())
+                {
+                    self.refund(portal_charge);
+                    return Err(err.into());
+                }
+                let running = match self.begin_change(command, lowered.clone(), Some(prepared_id)) {
+                    Ok(running) => running,
+                    Err(err) => {
+                        self.refund(portal_charge);
+                        return Err(err.into());
+                    }
+                };
+                let ran = self.change(running, out);
+                match &ran {
+                    Err(Stop::Wait { running: None, .. }) => {
+                        self.refund(portal_charge);
+                        let bytes =
+                            std::mem::size_of::<Portal>().saturating_add(change_bytes(&lowered));
+                        let held = self.lease_charge(bytes)?;
+                        self.prepared.pin(prepared_id);
+                        self.insert_portal(
+                            "",
+                            Portal {
+                                meta: None,
+                                formats: FormatSpec::default(),
+                                run: Run::Change(command, lowered, prepared_id),
+                                held,
+                            },
+                        );
+                    }
+                    Err(Stop::Wait {
+                        running: Some(r), ..
+                    }) => {
+                        if let Some(keep) = r.keep.as_ref() {
+                            self.prepared.pin(keep.home);
+                        }
+                        if kept {
+                            self.insert_portal("", Portal::done_with_charge(portal_charge));
+                        } else {
+                            self.refund(portal_charge);
+                        }
+                    }
+                    _ => {
+                        if kept {
+                            self.insert_portal("", Portal::done_with_charge(portal_charge));
+                        } else {
+                            self.refund(portal_charge);
+                            self.close_portal("");
+                        }
+                    }
+                }
+                if ran.is_ok() {
+                    self.pipelining = true;
+                }
+                ran
             }
         }
-        if ran.is_ok() {
-            self.pipelining = true;
-        }
-        ran
     }
 
     fn materialize_template_from_scratch(
@@ -3435,14 +3930,15 @@ impl Executor {
         command: Command,
         source: StmtSource,
         values: Vec<Stored>,
-        prepared: &Rc<Prepared>,
+        prepared_id: PreparedId,
     ) -> Result<(), PgError> {
         let bytes = std::mem::size_of::<Portal>()
             .saturating_add(name.len())
             .saturating_add(source.held_bytes())
             .saturating_add(stored_row_bytes(&values));
-        let held = self.lease_charge(bytes)?.into_iter().collect();
-        self.portals.insert(
+        let held = self.lease_charge(bytes)?;
+        self.prepared.pin(prepared_id);
+        self.insert_portal(
             name,
             Portal {
                 meta: None,
@@ -3451,9 +3947,9 @@ impl Executor {
                     command,
                     source,
                     values,
-                    prepared: Rc::clone(prepared),
+                    prepared: prepared_id,
                 },
-                _held: held,
+                held,
             },
         );
         Ok(())
@@ -3462,6 +3958,8 @@ impl Executor {
     /// Restores a retryable portal entry after a resumed DML statement hit a subsequent row-lock
     /// conflict (`RowTaken(Some)` -> `Stop::Wait { running: None, undone: Some(..) }`), so the
     /// next `resume()` can re-execute the statement from scratch without `55000` or `34000`.
+    /// Consumes the pin owned by `undone.home` (transferring it into `Portal.run`, or unpinning
+    /// on failure).
     pub(super) fn restore_undone_portal(
         &mut self,
         name: &str,
@@ -3474,48 +3972,82 @@ impl Executor {
         } = undone;
         match source {
             ChangeSource::Template { source, values } => {
-                let prepared = home.ok_or_else(|| {
-                    PgError::error(
+                let Some(prepared_id) = home else {
+                    return Err(PgError::error(
                         SqlState::INTERNAL_ERROR,
                         "missing prepared statement for template retry",
-                    )
-                })?;
-                self.insert_retry_template_portal(name, command, source, values, &prepared)
-            }
-            ChangeSource::Lowered(lowered) => {
-                let prepared = home.ok_or_else(|| {
-                    PgError::error(
-                        SqlState::INTERNAL_ERROR,
-                        "missing prepared statement for lowered retry",
-                    )
-                })?;
+                    ));
+                };
                 let bytes = std::mem::size_of::<Portal>()
                     .saturating_add(name.len())
-                    .saturating_add(change_bytes(&lowered));
-                let held = self.lease_charge(bytes)?.into_iter().collect();
-                self.portals.insert(
+                    .saturating_add(source.held_bytes())
+                    .saturating_add(stored_row_bytes(&values));
+                let held = match self.lease_charge(bytes) {
+                    Ok(held) => held,
+                    Err(err) => {
+                        self.unpin_prepared(prepared_id);
+                        return Err(err);
+                    }
+                };
+                self.insert_portal(
                     name,
                     Portal {
                         meta: None,
                         formats: FormatSpec::default(),
-                        run: Run::Change(command, lowered, prepared),
-                        _held: held,
+                        run: Run::ChangeTemplate {
+                            command,
+                            source,
+                            values,
+                            prepared: prepared_id,
+                        },
+                        held,
+                    },
+                );
+                Ok(())
+            }
+            ChangeSource::Lowered(lowered) => {
+                let Some(prepared_id) = home else {
+                    return Err(PgError::error(
+                        SqlState::INTERNAL_ERROR,
+                        "missing prepared statement for lowered retry",
+                    ));
+                };
+                let bytes = std::mem::size_of::<Portal>()
+                    .saturating_add(name.len())
+                    .saturating_add(change_bytes(&lowered));
+                let held = match self.lease_charge(bytes) {
+                    Ok(held) => held,
+                    Err(err) => {
+                        self.unpin_prepared(prepared_id);
+                        return Err(err);
+                    }
+                };
+                self.insert_portal(
+                    name,
+                    Portal {
+                        meta: None,
+                        formats: FormatSpec::default(),
+                        run: Run::Change(command, lowered, prepared_id),
+                        held,
                     },
                 );
                 Ok(())
             }
             ChangeSource::Fused { plan, values } => {
+                if let Some(id) = home {
+                    self.unpin_prepared(id);
+                }
                 let bytes = std::mem::size_of::<Portal>()
                     .saturating_add(name.len())
                     .saturating_add(stored_row_bytes(&values));
-                let held = self.lease_charge(bytes)?.into_iter().collect();
-                self.portals.insert(
+                let held = self.lease_charge(bytes)?;
+                self.insert_portal(
                     name,
                     Portal {
                         meta: None,
                         formats: FormatSpec::default(),
                         run: Run::FusedInsert { plan, values },
-                        _held: held,
+                        held,
                     },
                 );
                 Ok(())
@@ -3551,28 +4083,33 @@ impl Executor {
         }
         let _result_formats = unit.values.formats()?;
         unit.values.end()?;
-        self.portals.insert("", Portal::undefined());
+        self.insert_portal("", Portal::undefined());
         let may_keep = !unit.portal_ends
             || matches!(control, TxnControl::Begin { .. })
             || self.block == Block::Explicit;
         let portal_charge = if may_keep {
             self.lease_charge(std::mem::size_of::<Portal>())?
         } else {
-            None
+            HeldBytes::ZERO
         };
         out.extend_from_slice(&wire::BIND_COMPLETE);
         if unit.describe {
-            self.start_command()?;
+            if let Err(err) = self.start_command() {
+                self.refund(portal_charge);
+                return Err(err.into());
+            }
             out.extend_from_slice(&wire::NO_DATA);
         }
-        self.start_command()?;
+        if let Err(err) = self.start_command() {
+            self.refund(portal_charge);
+            return Err(err.into());
+        }
         let ran = self.run_txn_control_stmt(control, out);
         if self.block != Block::None && (!unit.portal_ends || self.block == Block::Explicit) {
-            self.portals
-                .insert("", Portal::done_with_charge(portal_charge));
+            self.insert_portal("", Portal::done_with_charge(portal_charge));
         } else {
-            drop(portal_charge);
-            self.portals.remove("");
+            self.refund(portal_charge);
+            self.close_portal("");
             if self.block == Block::None {
                 self.release_idle_lease();
             }
@@ -3651,7 +4188,7 @@ impl Executor {
             .iter()
             .map(|row| stored_row_bytes(row))
             .fold(unkept, usize::saturating_add);
-        let _held = match self.lease_charge(held) {
+        let _held = match self.lease_scoped(held) {
             Ok(held) => held,
             Err(error) => return Sent::NoRoom(error),
         };
@@ -3730,11 +4267,12 @@ impl Executor {
         &mut self,
         portal: &str,
         statement: &str,
-        prepared: &Prepared,
+        prepared_id: PreparedId,
         mut values: Values<'_>,
     ) -> Result<(Vec<Option<Value>>, FormatSpec), PgError> {
-        let (formats, count) = self.bind_header(statement, prepared, &mut values)?;
-        if self.block == Block::Failed && (!prepared.what.is_exit() || count != 0) {
+        let (formats, count) = self.bind_header(statement, prepared_id, &mut values)?;
+        let what = self.prepared_entry(prepared_id)?.what;
+        if self.block == Block::Failed && (!what.is_exit() || count != 0) {
             return Err(aborted());
         }
         if !portal.is_empty() && self.portals.contains_key(portal) {
@@ -3743,10 +4281,11 @@ impl Executor {
                 format!("cursor \"{portal}\" already exists"),
             ));
         }
-        self.portals.insert(portal, Portal::undefined());
-        if count > 0 || prepared.what.is_optimizable() {
+        self.insert_portal(portal, Portal::undefined());
+        if count > 0 || what.is_optimizable() {
             self.take_snapshot()?;
         }
+        let prepared = self.prepared_entry(prepared_id)?;
         self.decode_values_after_header(portal, prepared, &formats, &mut values)
     }
 
@@ -3884,39 +4423,41 @@ impl Executor {
         Ok(conn.schema_generation())
     }
 
-    /// A statement's analysis at the schema's generation now (`RevalidateCachedQuery`,
-    /// plancache.c): the one kept while the schema stands, else one made again, whose result's
-    /// columns must be the statement's, and kept in its place.
-    fn analysis_of(
+    /// Ensures `prepared`'s cached [`Analyzed`] matches the current schema generation
+    /// (`RevalidateCachedQuery`, plancache.c). Returns `Ok(None)` when the cached entry on
+    /// `prepared.analyzed` is valid (zero clone, zero atomic traffic on steady-state reads), or
+    /// `Ok(Some(transient))` only if concurrent DDL changed the schema mid-analysis.
+    fn ensure_analyzed(
         &self,
-        prepared: &Prepared,
+        prepared_id: PreparedId,
         id: NodeId,
         session: &amphora_pg_analysis::Session<'_>,
-    ) -> Result<AnalyzedRef, PgError> {
+    ) -> Result<Option<Analyzed>, PgError> {
         let generation = self.schema_generation_now()?;
-        self.analysis_of_at_gen(prepared, id, session, generation)
+        self.ensure_analyzed_at_gen(prepared_id, id, session, generation)
     }
 
-    fn analysis_of_at_gen(
+    fn ensure_analyzed_at_gen(
         &self,
-        prepared: &Prepared,
+        prepared_id: PreparedId,
         id: NodeId,
         session: &amphora_pg_analysis::Session<'_>,
         generation: u64,
-    ) -> Result<AnalyzedRef, PgError> {
+    ) -> Result<Option<Analyzed>, PgError> {
+        let prepared = self.prepared_entry(prepared_id)?;
         if let Ok(mut kept) = prepared.analyzed.try_borrow_mut() {
-            if let Some(current) = kept.as_ref().filter(|kept| kept.generation == generation) {
-                return Ok(AnalyzedRef {
-                    query: Rc::clone(&current.query),
-                    meta: current.meta.clone(),
-                    template: current.template.clone(),
-                    any_point: current.any_point.clone(),
-                });
+            if kept
+                .as_ref()
+                .is_some_and(|kept| kept.generation == generation)
+            {
+                return Ok(None);
             }
             // Schema moved (or nothing kept): drop stale analysis and refund its charge before
             // charging the replacement so old and new are never double-held and a refusal leaves
             // no stale entry cached.
-            *kept = None;
+            if let Some(old) = kept.take() {
+                old.drop_and_refund(self.lease.as_ref());
+            }
         }
         if let Ok(mut kept) = prepared.compiled.try_borrow_mut()
             && kept.as_ref().is_some_and(|c| c.generation != generation)
@@ -3929,8 +4470,8 @@ impl Executor {
             analyze(&prepared.tree, id, session, &prepared.params).map_err(|e| refusal(e, sql))?;
         let meta = match query.command {
             Command::Select => {
-                let cols = Rc::from(fields(&query).map_err(|e| refusal(e, sql))?);
-                Some(Rc::new(WireResultMeta::from_fields(cols)?))
+                let cols = Arc::from(fields(&query).map_err(|e| refusal(e, sql))?);
+                Some(Arc::new(WireResultMeta::from_fields(cols)?))
             }
             Command::Insert | Command::Update | Command::Delete => None,
         };
@@ -3945,34 +4486,55 @@ impl Executor {
         }
         let node = raw(&prepared.tree, id)?;
         if self.schema_generation_now()? == generation {
-            let built =
-                self.build_analyzed(generation, &prepared.tree, query, node, meta.clone())?;
-            let out = AnalyzedRef {
-                query: Rc::clone(&built.query),
-                meta,
-                template: built.template.clone(),
-                any_point: built.any_point.clone(),
-            };
+            let built = self.build_analyzed(generation, &prepared.tree, query, node, meta)?;
             if let Ok(mut kept) = prepared.analyzed.try_borrow_mut() {
-                *kept = Some(built);
+                if let Some(old) = kept.replace(built) {
+                    old.drop_and_refund(self.lease.as_ref());
+                }
+                return Ok(None);
             }
-            return Ok(out);
+            return Ok(Some(built));
         }
         let session_a = self.analysis(Some(0));
         let session_b = self.analysis(Some(1));
-        let template =
-            build_wire_template(&prepared.tree, &query, node, &session_a, &session_b).map(Rc::new);
+        let template = build_wire_template(&prepared.tree, &query, node, &session_a, &session_b);
         let any_point = if template.is_none() {
-            build_any_point_plan(&query, node, &session_a).map(Rc::new)
+            build_any_point_plan(&query, node, &session_a)
         } else {
             None
         };
-        Ok(AnalyzedRef {
-            query: Rc::new(query),
+        Ok(Some(Analyzed {
+            generation,
+            query,
             meta,
             template,
             any_point,
-        })
+            held: HeldBytes::ZERO,
+        }))
+    }
+
+    fn borrow_analyzed<'a>(
+        &self,
+        prepared: &'a Prepared,
+        transient: &'a Option<Analyzed>,
+    ) -> Result<AnalyzedBorrow<'a>, PgError> {
+        if let Some(transient) = transient.as_ref() {
+            return Ok(AnalyzedBorrow::Transient(transient));
+        }
+        let borrow = prepared.analyzed.try_borrow().map_err(|_| {
+            PgError::error(
+                SqlState::INTERNAL_ERROR,
+                "prepared statement analysis already borrowed",
+            )
+        })?;
+        Ref::filter_map(borrow, Option::as_ref)
+            .map(AnalyzedBorrow::Cached)
+            .map_err(|_| {
+                PgError::error(
+                    SqlState::INTERNAL_ERROR,
+                    "prepared statement analysis missing after revalidation",
+                )
+            })
     }
 
     /// Lowers `query` directly into a typed [`LoweredStmt`] via `pg_bridge` (zero SQL-string
@@ -4072,16 +4634,18 @@ impl Executor {
     /// back to `home` once its run ended.
     pub(super) fn compiled(
         &self,
-        home: &Rc<Prepared>,
+        home_id: PreparedId,
         lowered: &LoweredStmt,
     ) -> Result<(Statement, Keep), PgError> {
-        let (statement, keep) = self.compiled_boxed(home, lowered)?;
+        let home = self.prepared_entry(home_id)?;
+        let (statement, keep) = self.compiled_boxed(home_id, home, lowered)?;
         Ok((*statement, keep))
     }
 
     fn compiled_boxed(
         &self,
-        home: &Rc<Prepared>,
+        home_id: PreparedId,
+        home: &Prepared,
         lowered: &LoweredStmt,
     ) -> Result<(Box<Statement>, Keep), PgError> {
         let now = self.schema_generation_now()?;
@@ -4105,7 +4669,7 @@ impl Executor {
             return Err(engine(error));
         }
         let keep = Keep {
-            home: Rc::clone(home),
+            home: home_id,
             generation,
             held,
         };
@@ -4114,7 +4678,7 @@ impl Executor {
 
     fn take_or_prepare_template(
         &self,
-        home: &Rc<Prepared>,
+        home: &Prepared,
         source: &StmtSource,
     ) -> Result<(Statement, Option<Charge>, u64), PgError> {
         let now = self.schema_generation_now()?;
@@ -4123,7 +4687,7 @@ impl Executor {
 
     fn take_or_prepare_template_boxed_at_gen(
         &self,
-        home: &Rc<Prepared>,
+        home: &Prepared,
         source: &StmtSource,
         now: u64,
     ) -> Result<(Box<Statement>, Option<Charge>, u64), PgError> {
@@ -4141,7 +4705,7 @@ impl Executor {
 
     fn take_or_prepare_template_at_gen(
         &self,
-        home: &Rc<Prepared>,
+        home: &Prepared,
         source: &StmtSource,
         now: u64,
     ) -> Result<(Statement, Option<Charge>, u64), PgError> {
@@ -4159,7 +4723,8 @@ impl Executor {
 
     fn compiled_template_from_scratch_boxed_at_gen(
         &self,
-        home: &Rc<Prepared>,
+        home_id: PreparedId,
+        home: &Prepared,
         tpl: &WireTemplatePlan,
         now: u64,
     ) -> Result<(Box<Statement>, Keep), PgError> {
@@ -4182,7 +4747,7 @@ impl Executor {
         Ok((
             statement,
             Keep {
-                home: Rc::clone(home),
+                home: home_id,
                 generation,
                 held,
             },
@@ -4191,7 +4756,8 @@ impl Executor {
 
     fn compiled_template_from_values_boxed_at_gen(
         &self,
-        home: &Rc<Prepared>,
+        home_id: PreparedId,
+        home: &Prepared,
         tpl: &WireTemplatePlan,
         params: &[Option<Value>],
         now: u64,
@@ -4208,7 +4774,7 @@ impl Executor {
         Ok((
             statement,
             Keep {
-                home: Rc::clone(home),
+                home: home_id,
                 generation,
                 held,
             },
@@ -4217,7 +4783,8 @@ impl Executor {
 
     fn compiled_template_from_scratch_at_gen(
         &self,
-        home: &Rc<Prepared>,
+        home_id: PreparedId,
+        home: &Prepared,
         tpl: &WireTemplatePlan,
         now: u64,
     ) -> Result<(Statement, Keep), PgError> {
@@ -4240,7 +4807,7 @@ impl Executor {
         Ok((
             statement,
             Keep {
-                home: Rc::clone(home),
+                home: home_id,
                 generation,
                 held,
             },
@@ -4249,37 +4816,18 @@ impl Executor {
 
     fn compiled_template_from_scratch(
         &self,
-        home: &Rc<Prepared>,
+        home_id: PreparedId,
+        home: &Prepared,
         tpl: &WireTemplatePlan,
     ) -> Result<(Statement, Keep), PgError> {
-        let (mut statement, held, generation) = self.take_or_prepare_template(home, &tpl.source)?;
-        let bound = {
-            let scratch = self.stored_scratch.try_borrow().map_err(|_| {
-                PgError::error(
-                    SqlState::INTERNAL_ERROR,
-                    "parameter scratch buffer already borrowed",
-                )
-            })?;
-            tpl.bind_from_stored(&mut statement, &scratch, self.began, &self.time_zone)
-        };
-        if let Err(error) = bound {
-            drop(statement);
-            drop(held);
-            return Err(error);
-        }
-        Ok((
-            statement,
-            Keep {
-                home: Rc::clone(home),
-                generation,
-                held,
-            },
-        ))
+        let now = self.schema_generation_now()?;
+        self.compiled_template_from_scratch_at_gen(home_id, home, tpl, now)
     }
 
     fn compiled_template_from_values(
         &self,
-        home: &Rc<Prepared>,
+        home_id: PreparedId,
+        home: &Prepared,
         tpl: &WireTemplatePlan,
         params: &[Option<Value>],
     ) -> Result<(Statement, Keep), PgError> {
@@ -4294,7 +4842,7 @@ impl Executor {
         Ok((
             statement,
             Keep {
-                home: Rc::clone(home),
+                home: home_id,
                 generation,
                 held,
             },
@@ -4305,10 +4853,11 @@ impl Executor {
     /// pre-materialized `values`.
     pub(super) fn compiled_template_values(
         &self,
-        home: &Rc<Prepared>,
+        home_id: PreparedId,
         source: &StmtSource,
         values: &[Stored],
     ) -> Result<(Statement, Keep), PgError> {
+        let home = self.prepared_entry(home_id)?;
         let (mut statement, held, generation) = self.take_or_prepare_template(home, source)?;
         if let Err(error) = bind_stored_slice(&mut statement, values) {
             drop(statement);
@@ -4318,7 +4867,7 @@ impl Executor {
         Ok((
             statement,
             Keep {
-                home: Rc::clone(home),
+                home: home_id,
                 generation,
                 held,
             },
@@ -4329,14 +4878,13 @@ impl Executor {
     /// (`GetCachedPlan`), with its result's metadata as the schema now has it.
     fn planned(
         &self,
-        prepared: &Rc<Prepared>,
-        id: NodeId,
+        prepared: &Prepared,
+        query: &Query,
         params: &[Option<Value>],
-    ) -> Result<(Planned, Option<Rc<WireResultMeta>>), PgError> {
+    ) -> Result<Planned, PgError> {
         let sql = prepared.sql.as_str();
         let session = self.analysis(Some(self.began));
-        let AnalyzedRef { query, meta, .. } = self.analysis_of(prepared, id, &session)?;
-        self.may_run(&query)?;
+        self.may_run(query)?;
         if query.locking.is_some() {
             return Err(PgError::error(
                 SqlState::FEATURE_NOT_SUPPORTED,
@@ -4344,72 +4892,85 @@ impl Executor {
             ));
         }
         self.lowerings.set(self.lowerings.get().saturating_add(1));
-        let planned = match self.lower_direct(&query, &session, params, false) {
+        let planned = match self.lower_direct(query, &session, params, false) {
             Err(error) if error.runs => Planned::Refused(refusal(error, sql)),
             Err(error) => return Err(refusal(error, sql)),
             Ok(lowered) if query.command == Command::Select => Planned::Select(lowered),
             Ok(lowered) => Planned::Change(query.command, lowered),
         };
-        Ok((planned, meta))
+        Ok(planned)
     }
 
     /// The portal of a statement over its parameters' values (`GetCachedPlan`, `PortalStart`).
     fn define(
         &self,
         name: &str,
-        prepared: &Rc<Prepared>,
+        prepared_id: PreparedId,
         params: &[Option<Value>],
     ) -> Result<Portal, PgError> {
+        let prepared = self.prepared_entry(prepared_id)?;
         let mut held = 0usize;
-        let mut pre_charged: Option<LeasedCharge> = None;
-        let mut analyzed = None;
+        // Declared BEFORE `run` so on any `?` error, `run` drops before `pre_charged` refunds
+        // (`AC-MB.1.2`).
+        let mut pre_charged = ScopedLease::empty();
+        let mut analyzed_meta = None;
+        let mut pinned = false;
         let run = match (prepared.what, prepared.statement) {
             (What::Empty, _) | (_, None) => Run::Empty,
             (What::Show, Some(id)) => match raw(&prepared.tree, id)? {
                 Node::VariableShowStmt { name: Some(name) } => Run::Show(name.clone()),
-                _ => Run::Utility(Rc::clone(prepared)),
+                _ => {
+                    pinned = true;
+                    Run::Utility(prepared_id)
+                }
             },
             (What::Txn(control), Some(_)) => Run::Txn(control),
-            (What::Utility | What::Exit, Some(_)) => Run::Utility(Rc::clone(prepared)),
+            (What::Utility | What::Exit, Some(_)) => {
+                pinned = true;
+                Run::Utility(prepared_id)
+            }
             (What::Optimizable(_), Some(id)) => {
                 let session = self.analysis(Some(self.began));
-                let AnalyzedRef {
-                    query,
-                    meta,
-                    template,
-                    any_point,
-                } = self.analysis_of(prepared, id, &session)?;
-                self.may_run(&query)?;
-                if query.locking.is_some() {
+                let transient = self.ensure_analyzed(prepared_id, id, &session)?;
+                let analyzed = self.borrow_analyzed(prepared, &transient)?;
+                self.may_run(&analyzed.query)?;
+                if analyzed.query.locking.is_some() {
                     return Err(PgError::error(
                         SqlState::FEATURE_NOT_SUPPORTED,
                         "a SELECT that locks its rows is not supported through Bind",
                     ));
                 }
-                analyzed = Some(meta.clone());
+                analyzed_meta = Some(analyzed.meta.clone());
                 if !self.is_replicated()
-                    && let Some(any) = any_point
+                    && let Some(any) = analyzed
+                        .any_point
                         .as_ref()
                         .filter(|a| a.eligible.get() != Some(false))
-                    && let Some((rows, refused, rows_charge)) =
-                        self.try_collect_any_point_values(prepared, any, &meta, params)?
+                    && let Some((rows, refused, rows_charge)) = self.try_collect_any_point_values(
+                        prepared_id,
+                        prepared,
+                        any,
+                        &analyzed.meta,
+                        params,
+                    )?
                 {
-                    pre_charged = rows_charge;
+                    pre_charged = ScopedLease::from_held(self.lease.as_ref(), rows_charge);
                     Run::Rows {
                         rows: rows.into_iter(),
                         refused,
                         tag: Tag::Select,
                     }
-                } else if let Some(tpl) = template
+                } else if let Some(tpl) = analyzed
+                    .template
                     .as_ref()
                     .filter(|t| t.null_safe || params.iter().all(Option::is_some))
                 {
-                    if query.command == Command::Select {
+                    if analyzed.query.command == Command::Select {
                         let (mut statement, keep) =
-                            self.compiled_template_from_values(prepared, tpl, params)?;
+                            self.compiled_template_from_values(prepared_id, prepared, tpl, params)?;
                         let (rows, refused) = self.collect_select(&mut statement);
                         if refused.is_none() {
-                            keep.give_back_template(statement);
+                            keep.give_back_template(&self.prepared, statement);
                         } else {
                             drop(statement);
                             drop(keep);
@@ -4430,22 +4991,23 @@ impl Executor {
                         held = source
                             .held_bytes()
                             .saturating_add(stored_row_bytes(&values));
+                        pinned = true;
                         Run::ChangeTemplate {
-                            command: query.command,
+                            command: analyzed.query.command,
                             source,
                             values,
-                            prepared: Rc::clone(prepared),
+                            prepared: prepared_id,
                         }
                     }
                 } else {
-                    let (planned, _) = self.planned(prepared, id, params)?;
+                    let planned = self.planned(prepared, &analyzed.query, params)?;
                     match planned {
                         Planned::Refused(error) => Run::Refused(error),
                         Planned::Select(lowered) => {
-                            let (mut statement, keep) = self.compiled(prepared, &lowered)?;
+                            let (mut statement, keep) = self.compiled(prepared_id, &lowered)?;
                             let (rows, refused) = self.collect_select(&mut statement);
                             if refused.is_none() {
-                                keep.give_back(statement, &lowered.source);
+                                keep.give_back(&self.prepared, statement, &lowered.source);
                             } else {
                                 drop(statement);
                                 drop(lowered);
@@ -4463,29 +5025,32 @@ impl Executor {
                         }
                         Planned::Change(command, lowered) => {
                             held = change_bytes(&lowered);
-                            Run::Change(command, lowered, Rc::clone(prepared))
+                            pinned = true;
+                            Run::Change(command, lowered, prepared_id)
                         }
                     }
                 }
             }
         };
-        let meta = analyzed.unwrap_or_else(|| prepared.meta.clone());
+        let meta = analyzed_meta.unwrap_or_else(|| prepared.meta.clone());
         // The portal under its name, its columns, and what it runs or sends.
-        let held = [
+        let base_held = [
             std::mem::size_of::<Portal>(),
             name.len(),
             meta.as_deref().map_or(0, WireResultMeta::held_bytes),
             held,
         ];
-        let mut portal_held: Vec<LeasedCharge> = pre_charged.into_iter().collect();
-        if let Some(charge) = self.lease_charge(held.into_iter().fold(0, usize::saturating_add))? {
-            portal_held.push(charge);
+        let mut portal_held =
+            self.lease_scoped(base_held.into_iter().fold(0, usize::saturating_add))?;
+        portal_held.add(pre_charged);
+        if pinned {
+            self.prepared.pin(prepared_id);
         }
         Ok(Portal {
             meta,
             formats: FormatSpec::default(),
             run,
-            _held: portal_held,
+            held: portal_held.into_held(),
         })
     }
 
@@ -4498,33 +5063,46 @@ impl Executor {
         self.start_command()?;
         match object {
             Object::Statement(name) => {
-                let prepared = self.fetched(name)?;
-                if self.block == Block::Failed && prepared.meta.is_some() {
+                let prepared_id = self.fetched_id(name)?;
+                let (what, statement, has_meta, fallback_meta) = {
+                    let prepared = self.prepared_entry(prepared_id)?;
+                    (
+                        prepared.what,
+                        prepared.statement,
+                        prepared.meta.is_some(),
+                        prepared.meta.clone(),
+                    )
+                };
+                if self.block == Block::Failed && has_meta {
                     return Err(aborted());
                 }
-                let meta = if let (What::Optimizable(Command::Select), Some(id)) =
-                    (prepared.what, prepared.statement)
+                let meta = if let (What::Optimizable(Command::Select), Some(id)) = (what, statement)
                 {
                     if let Ok(generation) = self.schema_generation_now() {
-                        let cached = prepared.analyzed.try_borrow().ok().and_then(|kept| {
-                            kept.as_ref()
-                                .filter(|a| a.generation == generation)
-                                .and_then(|a| a.meta.clone())
+                        let cached = self.prepared.get(prepared_id).and_then(|prepared| {
+                            prepared.analyzed.try_borrow().ok().and_then(|kept| {
+                                kept.as_ref()
+                                    .filter(|a| a.generation == generation)
+                                    .and_then(|a| a.meta.clone())
+                            })
                         });
                         match cached {
                             Some(m) => Some(m),
                             None if self.block != Block::Failed => {
                                 let session = self.analysis(Some(self.began));
-                                self.analysis_of(&prepared, id, &session)?.meta
+                                let transient = self.ensure_analyzed(prepared_id, id, &session)?;
+                                let prepared = self.prepared_entry(prepared_id)?;
+                                self.borrow_analyzed(prepared, &transient)?.meta.clone()
                             }
-                            None => prepared.meta.clone(),
+                            None => fallback_meta,
                         }
                     } else {
-                        prepared.meta.clone()
+                        fallback_meta
                     }
                 } else {
-                    prepared.meta.clone()
+                    fallback_meta
                 };
+                let prepared = self.prepared_entry(prepared_id)?;
                 let count = u16::try_from(prepared.params.len()).map_err(|_| {
                     PgError::error(
                         SqlState::INTERNAL_ERROR,
@@ -4569,13 +5147,9 @@ impl Executor {
     /// Close (postgres.c:5009-5046): of a statement or portal there isn't is none.
     pub(super) fn close(&mut self, object: Object<'_>, out: &mut Vec<u8>) -> Result<(), PgError> {
         match object {
-            Object::Statement("") => self.unnamed = None,
-            Object::Statement(name) => {
-                self.named.remove(name);
-            }
-            Object::Portal(name) => {
-                self.portals.remove(name);
-            }
+            Object::Statement("") => self.prepared.clear_unnamed(self.lease.as_ref()),
+            Object::Statement(name) => self.prepared.remove_named(name, self.lease.as_ref()),
+            Object::Portal(name) => self.close_portal(name),
         }
         self.release_idle_lease();
         out.extend_from_slice(&wire::CLOSE_COMPLETE);
@@ -4596,7 +5170,10 @@ impl Executor {
                 return Ok(());
             }
             Run::Txn(TxnControl::Commit | TxnControl::Rollback) => true,
-            Run::Utility(prepared) => prepared.what.is_exit(),
+            Run::Utility(prepared_id) => self
+                .prepared
+                .get(*prepared_id)
+                .is_some_and(|p| p.what.is_exit()),
             _ => false,
         };
         self.start_command()?;
@@ -4610,9 +5187,9 @@ impl Executor {
         // A transaction's end takes its portals with it; drop the portal before releasing idle
         // lease spare bytes so its charge does not remain stuck in `Lease::spare`.
         if self.block != Block::None {
-            self.portals.insert(name, portal);
+            self.insert_portal(name, portal);
         } else {
-            drop(portal);
+            self.drop_portal(portal);
             self.release_idle_lease();
         }
         if ran.is_ok() {
@@ -4641,16 +5218,34 @@ impl Executor {
             return Ok(self.send_rows(portal, max_rows, out)?);
         }
         match std::mem::replace(&mut portal.run, Run::Done) {
-            Run::Change(command, lowered, prepared) => {
-                self.ensure_transaction()?;
-                self.take_snapshot()?;
-                let running = self.begin_change(command, lowered.clone(), Some(&prepared))?;
+            Run::Change(command, lowered, prepared_id) => {
+                let running = match self
+                    .ensure_transaction()
+                    .and_then(|()| self.take_snapshot())
+                    .and_then(|()| self.begin_change(command, lowered.clone(), Some(prepared_id)))
+                {
+                    Ok(running) => running,
+                    Err(err) => {
+                        self.unpin_prepared(prepared_id);
+                        return Err(err.into());
+                    }
+                };
                 let ran = self.change(running, out);
                 if let Err(Stop::Wait { running: None, .. }) = &ran {
                     // Undone: to be run again, whole, once the wait has ended.
-                    portal.run = Run::Change(command, lowered, prepared);
+                    portal.run = Run::Change(command, lowered, prepared_id);
+                } else if matches!(
+                    ran,
+                    Err(Stop::Wait {
+                        running: Some(_),
+                        ..
+                    })
+                ) {
+                    // Pin ownership transferred to `Stopped.running.keep`.
                 } else if ran.is_ok() && self.may_try_again() {
-                    portal.run = Run::Ran(Box::new(Run::Change(command, lowered, prepared)));
+                    portal.run = Run::Ran(Box::new(Run::Change(command, lowered, prepared_id)));
+                } else {
+                    self.unpin_prepared(prepared_id);
                 }
                 ran
             }
@@ -4658,34 +5253,57 @@ impl Executor {
                 command,
                 source,
                 values,
-                prepared,
+                prepared: prepared_id,
             } => {
-                self.ensure_transaction()?;
-                self.take_snapshot()?;
-                let running =
-                    self.begin_template_change(command, source.clone(), values.clone(), &prepared)?;
+                let running = match self
+                    .ensure_transaction()
+                    .and_then(|()| self.take_snapshot())
+                    .and_then(|()| {
+                        self.begin_template_change(
+                            command,
+                            source.clone(),
+                            values.clone(),
+                            prepared_id,
+                        )
+                    }) {
+                    Ok(running) => running,
+                    Err(err) => {
+                        self.unpin_prepared(prepared_id);
+                        return Err(err.into());
+                    }
+                };
                 let ran = self.change(running, out);
                 if let Err(Stop::Wait { running: None, .. }) = &ran {
                     portal.run = Run::ChangeTemplate {
                         command,
                         source,
                         values,
-                        prepared,
+                        prepared: prepared_id,
                     };
+                } else if matches!(
+                    ran,
+                    Err(Stop::Wait {
+                        running: Some(_),
+                        ..
+                    })
+                ) {
+                    // Pin ownership transferred to `Stopped.running.keep`.
                 } else if ran.is_ok() && self.may_try_again() {
                     portal.run = Run::Ran(Box::new(Run::ChangeTemplate {
                         command,
                         source,
                         values,
-                        prepared,
+                        prepared: prepared_id,
                     }));
+                } else {
+                    self.unpin_prepared(prepared_id);
                 }
                 ran
             }
             Run::FusedInsert { plan, values } => {
                 self.ensure_transaction()?;
                 self.take_snapshot()?;
-                let running = self.begin_fused_change(Rc::clone(&plan), values.clone())?;
+                let running = self.begin_fused_change(Arc::clone(&plan), values.clone())?;
                 let ran = self.change(running, out);
                 if let Err(Stop::Wait { running: None, .. }) = &ran {
                     portal.run = Run::FusedInsert { plan, values };
@@ -4694,10 +5312,18 @@ impl Executor {
             }
             Run::Txn(control) => self.run_txn_control_stmt(control, out),
             Run::Refused(error) => Err(error.into()),
-            Run::Utility(prepared) => match prepared.statement {
-                Some(id) => self.statement(&prepared.sql, &prepared.tree, id, out),
-                None => Ok(()),
-            },
+            Run::Utility(prepared_id) => {
+                let utility = self.prepared.get(prepared_id).and_then(|p| {
+                    p.statement
+                        .map(|id| (p.sql.clone(), Arc::clone(&p.tree), id))
+                });
+                let ran = match utility {
+                    Some((sql, tree, id)) => self.statement(&sql, &tree, id, out),
+                    None => Ok(()),
+                };
+                self.unpin_prepared(prepared_id);
+                ran
+            }
             Run::Empty | Run::Rows { .. } | Run::Show(_) | Run::Done | Run::Ran(_) => {
                 Err(PgError::error(
                     SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -4843,7 +5469,7 @@ impl Executor {
                                 match parsed {
                                     Some(k) => {
                                         if let Err(err) = keys.push_charged_capped(self, k, None) {
-                                            keys.clear_and_shrink();
+                                            keys.clear_and_shrink(self.lease.as_ref());
                                             return Err(err);
                                         }
                                     }
@@ -4856,7 +5482,7 @@ impl Executor {
                             if ok {
                                 fast_done = true;
                             } else {
-                                keys.clear_and_shrink();
+                                keys.clear_and_shrink(self.lease.as_ref());
                             }
                         }
                     }
@@ -4913,7 +5539,7 @@ impl Executor {
                                 Some(k) => {
                                     if let Err(err) = keys.push_charged_capped(self, k, Some(count))
                                     {
-                                        keys.clear_and_shrink();
+                                        keys.clear_and_shrink(self.lease.as_ref());
                                         return Err(err);
                                     }
                                 }
@@ -4927,7 +5553,7 @@ impl Executor {
                         if ok && rest.is_empty() {
                             fast_done = true;
                         } else {
-                            keys.clear_and_shrink();
+                            keys.clear_and_shrink(self.lease.as_ref());
                         }
                     }
                 }
@@ -4954,7 +5580,7 @@ impl Executor {
                         Value::Int4(v) => i64::from(v),
                         Value::Int8(v) => v,
                         _ => {
-                            keys.clear_and_shrink();
+                            keys.clear_and_shrink(self.lease.as_ref());
                             return Err(PgError::error(
                                 SqlState::INTERNAL_ERROR,
                                 "unexpected array element type in ANY($1) batch",
@@ -4962,7 +5588,7 @@ impl Executor {
                         }
                     };
                     if let Err(err) = keys.push_charged_capped(self, k, Some(max_cap)) {
-                        keys.clear_and_shrink();
+                        keys.clear_and_shrink(self.lease.as_ref());
                         return Err(err);
                     }
                 }
@@ -5112,141 +5738,174 @@ impl Executor {
         ctx: AnySelectCtx<'_>,
         out: &mut Vec<u8>,
     ) -> Result<bool, PgError> {
-        let _clear_keys = ClearKeysOnDrop::new(&self.any_keys_scratch);
-        let columns = ctx.meta.as_deref().map_or(&[][..], WireResultMeta::fields);
-        if columns.is_empty() {
-            return Ok(false);
-        }
-        let (mut statement, held, generation) = match ctx.schema_gen {
-            Some(schema_gen) => self.take_or_prepare_template_at_gen(
-                ctx.prepared,
-                &ctx.any.point_source,
-                schema_gen,
-            )?,
-            None => self.take_or_prepare_template(ctx.prepared, &ctx.any.point_source)?,
-        };
-        let keep = Keep {
-            home: Rc::clone(ctx.prepared),
-            generation,
-            held,
-        };
-        if ctx.any.eligible.get().is_none() {
-            ctx.any
-                .eligible
-                .set(Some(statement.is_point_select_batch_eligible()));
-        }
-        if ctx.any.eligible.get() != Some(true) {
-            drop(statement);
-            drop(keep);
-            return Ok(false);
-        }
-
-        let formats =
-            match self.decode_int_array_wire_into_scratch(ctx.any, ctx.param_formats, ctx.values) {
-                Ok(decoded) => decoded,
-                Err(err) => {
-                    keep.give_back_template(statement);
-                    return Err(err);
-                }
+        let mut exec = AnyKeysGuard(self);
+        let prepared_id = ctx.prepared_id;
+        let (mut statement, keep, meta, formats) = {
+            let prepared = exec.prepared_entry(prepared_id)?;
+            let analyzed = exec.borrow_analyzed(prepared, ctx.transient)?;
+            let Some(any) = analyzed.any_point.as_ref() else {
+                return Ok(false);
             };
-        if let Err(err) = formats_fit(&formats, columns.len()) {
-            keep.give_back_template(statement);
-            return Err(err);
-        }
-        if !formats.is_all_valid(columns.len()) {
-            keep.give_back_template(statement);
-            return Ok(false);
-        }
+            let Some(meta) = analyzed.meta.clone() else {
+                return Ok(false);
+            };
+            let columns = meta.fields();
+            if columns.is_empty() {
+                return Ok(false);
+            }
+            let (statement, held, generation) = match ctx.schema_gen {
+                Some(schema_gen) => {
+                    exec.take_or_prepare_template_at_gen(prepared, &any.point_source, schema_gen)?
+                }
+                None => exec.take_or_prepare_template(prepared, &any.point_source)?,
+            };
+            let keep = Keep {
+                home: prepared_id,
+                generation,
+                held,
+            };
+            if any.eligible.get().is_none() {
+                any.eligible
+                    .set(Some(statement.is_point_select_batch_eligible()));
+            }
+            if any.eligible.get() != Some(true) {
+                drop(statement);
+                drop(keep);
+                return Ok(false);
+            }
+            let formats =
+                match exec.decode_int_array_wire_into_scratch(any, ctx.param_formats, ctx.values) {
+                    Ok(decoded) => decoded,
+                    Err(err) => {
+                        keep.give_back_template(&exec.prepared, statement);
+                        return Err(err);
+                    }
+                };
+            if let Err(err) = formats_fit(&formats, columns.len()) {
+                keep.give_back_template(&exec.prepared, statement);
+                return Err(err);
+            }
+            if !formats.is_all_valid(columns.len()) {
+                keep.give_back_template(&exec.prepared, statement);
+                return Ok(false);
+            }
+            (statement, keep, meta, formats)
+        };
 
-        let meta_bytes = ctx.meta.as_deref().map_or(0, WireResultMeta::held_bytes);
+        let meta_bytes = meta.held_bytes();
         let fmt_bytes = formats.heap_bytes();
-        let kept = ctx.keep_portal && (!ctx.portal_ends || self.block == Block::Explicit);
-        let portal_held: Vec<LeasedCharge> = if kept {
+        let kept = ctx.keep_portal && (!ctx.portal_ends || exec.block == Block::Explicit);
+        let mut portal_held = if kept {
             let bytes = std::mem::size_of::<Portal>()
                 .saturating_add(meta_bytes)
                 .saturating_add(fmt_bytes);
-            match self.lease_charge(bytes) {
-                Ok(charge) => charge.into_iter().collect(),
+            match exec.lease_charge(bytes) {
+                Ok(charge) => charge,
                 Err(err) => {
-                    keep.give_back_template(statement);
+                    keep.give_back_template(&exec.prepared, statement);
                     return Err(err);
                 }
             }
         } else {
-            Vec::new()
+            HeldBytes::ZERO
         };
 
         let unit_start = out.len();
         out.extend_from_slice(&wire::BIND_COMPLETE);
-        if ctx.describe {
-            self.start_command()?;
-            self.describe_meta(out, ctx.meta.as_deref(), &formats)?;
+        let preamble: Result<(), PgError> = (|| {
+            if ctx.describe {
+                exec.start_command()?;
+                exec.describe_meta(out, Some(&meta), &formats)?;
+            }
+            exec.start_command()
+        })();
+        if let Err(err) = preamble {
+            drop(statement);
+            drop(keep);
+            exec.refund(portal_held);
+            return Err(err);
         }
-        self.start_command()?;
 
-        let keys_len;
+        let columns = meta.fields();
+        let mut keys_len = 0usize;
         let streamed = {
-            let keys = self.any_keys_scratch.try_borrow().map_err(|_| {
-                PgError::error(
+            match exec.any_keys_scratch.try_borrow() {
+                Err(_) => Err(PgError::error(
                     SqlState::INTERNAL_ERROR,
                     "array key scratch buffer already borrowed",
-                )
-            })?;
-            keys_len = keys.keys.len();
-            if keys.keys.is_empty() {
-                if self.conn()?.is_interrupted() {
-                    Err(engine(LimboError::Interrupt))
-                } else {
-                    Ok(Some(0usize))
+                )),
+                Ok(keys) => {
+                    keys_len = keys.keys.len();
+                    if keys.keys.is_empty() {
+                        match exec.conn() {
+                            Ok(conn) if conn.is_interrupted() => Err(engine(LimboError::Interrupt)),
+                            Ok(_) => Ok(Some(0usize)),
+                            Err(err) => Err(err),
+                        }
+                    } else {
+                        exec.stream_any_batch_rows(
+                            &mut statement,
+                            &keys.keys,
+                            columns,
+                            &formats,
+                            out,
+                        )
+                    }
                 }
-            } else {
-                self.stream_any_batch_rows(&mut statement, &keys.keys, columns, &formats, out)
             }
         };
 
         match streamed {
             Ok(Some(rows_sent)) => {
-                keep.give_back_template(statement);
-                wire::complete_count(
+                keep.give_back_template(&exec.prepared, statement);
+                if let Err(err) = wire::complete_count(
                     out,
                     b"SELECT ",
                     i64::try_from(rows_sent).unwrap_or(i64::MAX),
-                )?;
-                self.amac_any_batches
-                    .set(self.amac_any_batches.get().saturating_add(1));
-                self.amac_any_keys.set(
-                    self.amac_any_keys
+                ) {
+                    exec.refund(portal_held);
+                    return Err(err);
+                }
+                exec.amac_any_batches
+                    .set(exec.amac_any_batches.get().saturating_add(1));
+                exec.amac_any_keys.set(
+                    exec.amac_any_keys
                         .get()
                         .saturating_add(u64::try_from(keys_len).unwrap_or(u64::MAX)),
                 );
                 if kept {
-                    self.portals.insert(
+                    exec.insert_portal(
                         "",
                         Portal {
-                            meta: ctx.meta.clone(),
+                            meta: Some(meta),
                             formats,
                             run: Run::Rows {
                                 rows: Vec::new().into_iter(),
                                 refused: None,
                                 tag: Tag::Select,
                             },
-                            _held: portal_held,
+                            held: portal_held.take(),
                         },
                     );
-                } else if ctx.keep_portal {
-                    self.portals.remove("");
+                } else {
+                    exec.refund(portal_held);
+                    if ctx.keep_portal {
+                        exec.close_portal("");
+                    }
                 }
-                self.pipelining = true;
+                exec.pipelining = true;
                 Ok(true)
             }
             Ok(None) => {
                 out.truncate(unit_start);
-                keep.give_back_template(statement);
+                keep.give_back_template(&exec.prepared, statement);
+                exec.refund(portal_held);
                 Ok(false)
             }
             Err(err) => {
                 drop(statement);
                 drop(keep);
+                exec.refund(portal_held);
                 Err(err)
             }
         }
@@ -5257,9 +5916,10 @@ impl Executor {
     /// `lower_without_fields` if not eligible.
     fn try_collect_any_point_values(
         &self,
-        prepared: &Rc<Prepared>,
+        prepared_id: PreparedId,
+        prepared: &Prepared,
         any: &AnyPointPlan,
-        meta: &Option<Rc<WireResultMeta>>,
+        meta: &Option<Arc<WireResultMeta>>,
         params: &[Option<Value>],
     ) -> Result<Option<AnyCollectedRows>, PgError> {
         let columns = meta.as_deref().map_or(&[][..], WireResultMeta::fields);
@@ -5269,7 +5929,7 @@ impl Executor {
         let (mut statement, held, generation) =
             self.take_or_prepare_template(prepared, &any.point_source)?;
         let keep = Keep {
-            home: Rc::clone(prepared),
+            home: prepared_id,
             generation,
             held,
         };
@@ -5283,7 +5943,7 @@ impl Executor {
             return Ok(None);
         }
 
-        let _clear_keys = ClearKeysOnDrop::new(&self.any_keys_scratch);
+        let _clear_keys = AnyKeysRefGuard(&self.any_keys_scratch);
         let keys_len = {
             let mut keys = self.any_keys_scratch.try_borrow_mut().map_err(|_| {
                 PgError::error(
@@ -5299,14 +5959,14 @@ impl Executor {
                         Value::Int4(v) => i64::from(*v),
                         Value::Int8(v) => *v,
                         _ => {
-                            keys.clear_and_shrink();
-                            keep.give_back_template(statement);
+                            keys.clear_and_shrink(self.lease.as_ref());
+                            keep.give_back_template(&self.prepared, statement);
                             return Ok(None);
                         }
                     };
                     if let Err(err) = keys.push_charged_capped(self, k, Some(max_cap)) {
-                        keys.clear_and_shrink();
-                        keep.give_back_template(statement);
+                        keys.clear_and_shrink(self.lease.as_ref());
+                        keep.give_back_template(&self.prepared, statement);
                         return Err(err);
                     }
                 }
@@ -5323,17 +5983,17 @@ impl Executor {
                 return Ok(Some((
                     Vec::new(),
                     Some(engine(LimboError::Interrupt)),
-                    None,
+                    HeldBytes::ZERO,
                 )));
             }
-            keep.give_back_template(statement);
+            keep.give_back_template(&self.prepared, statement);
             self.amac_any_batches
                 .set(self.amac_any_batches.get().saturating_add(1));
-            return Ok(Some((Vec::new(), None, None)));
+            return Ok(Some((Vec::new(), None, HeldBytes::ZERO)));
         }
 
+        let mut rows_charge = ScopedScratch::new(self.lease.as_ref());
         let mut rows: Vec<Vec<Stored>> = Vec::new();
-        let mut rows_charge = ScratchCharge::default();
         let mut rows_bytes = 0usize;
         let mut current_key: Option<usize> = None;
         let mut oom_err: Option<PgError> = None;
@@ -5353,7 +6013,7 @@ impl Executor {
                 };
                 let added = std::mem::size_of::<Stored>().saturating_add(val_extra);
                 let next_bytes = rows_bytes.saturating_add(added);
-                if let Err(err) = self.ensure_scratch_charge(&mut rows_charge, next_bytes) {
+                if let Err(err) = self.ensure_scratch_charge(rows_charge.charge_mut(), next_bytes) {
                     oom_err = Some(err);
                     return Err(LimboError::InternalError("row budget exceeded".to_owned()));
                 }
@@ -5386,10 +6046,10 @@ impl Executor {
             (Err(err), None) => {
                 drop(statement);
                 drop(keep);
-                Ok(Some((rows, Some(engine(err)), rows_charge.into_leased())))
+                Ok(Some((rows, Some(engine(err)), rows_charge.into_held())))
             }
             (Ok(Some(_)), None) => {
-                keep.give_back_template(statement);
+                keep.give_back_template(&self.prepared, statement);
                 self.amac_any_batches
                     .set(self.amac_any_batches.get().saturating_add(1));
                 self.amac_any_keys.set(
@@ -5397,12 +6057,12 @@ impl Executor {
                         .get()
                         .saturating_add(u64::try_from(keys_len).unwrap_or(u64::MAX)),
                 );
-                Ok(Some((rows, None, rows_charge.into_leased())))
+                Ok(Some((rows, None, rows_charge.into_held())))
             }
             (Ok(None), None) => {
                 drop(rows);
                 drop(rows_charge);
-                keep.give_back_template(statement);
+                keep.give_back_template(&self.prepared, statement);
                 Ok(None)
             }
         }
@@ -5417,7 +6077,7 @@ impl Executor {
     /// SSI/linearizability, `PendingAck` durability fencing, and `Budget::lease` accounting.
     pub(super) fn try_bind_paired_select_amac_batch(
         &mut self,
-        prepared: &Rc<Prepared>,
+        prepared_id: PreparedId,
         id: NodeId,
         unit: &Paired<'_>,
         out: &mut Vec<u8>,
@@ -5453,77 +6113,83 @@ impl Executor {
         if second_unit.statement != unit.statement {
             return Ok(None);
         }
-        let conn = self.conn()?;
-        if !conn.get_auto_commit() {
-            return Ok(None);
+        {
+            let conn = self.conn()?;
+            if !conn.get_auto_commit() {
+                return Ok(None);
+            }
         }
-        let [key_oid] = prepared.params.as_slice() else {
-            return Ok(None);
+        let key_oid = {
+            let prepared = self.prepared_entry(prepared_id)?;
+            let [key_oid] = prepared.params.as_slice() else {
+                return Ok(None);
+            };
+            if !matches!(*key_oid, type_oid::INT4 | type_oid::INT8) {
+                return Ok(None);
+            }
+            *key_oid
         };
-        if !matches!(*key_oid, type_oid::INT4 | type_oid::INT8) {
-            return Ok(None);
-        }
         let generation = self.schema_generation_now()?;
-        let AnalyzedRef {
-            query,
-            meta,
-            template,
-            ..
-        } = {
+        let transient = {
             let session = self.analysis(Some(self.began));
-            match self.analysis_of_at_gen(prepared, id, &session, generation) {
-                Ok(analyzed) => analyzed,
+            match self.ensure_analyzed_at_gen(prepared_id, id, &session, generation) {
+                Ok(transient) => transient,
                 Err(_) => return Ok(None),
             }
         };
-        if query.locking.is_some() || self.may_run(&query).is_err() {
-            return Ok(None);
-        }
-        let Some(meta) = meta else {
-            return Ok(None);
+        let (meta, tpl_source) = {
+            let prepared = self.prepared_entry(prepared_id)?;
+            let analyzed = self.borrow_analyzed(prepared, &transient)?;
+            if analyzed.query.locking.is_some() || self.may_run(&analyzed.query).is_err() {
+                return Ok(None);
+            }
+            let Some(meta) = analyzed.meta.clone() else {
+                return Ok(None);
+            };
+            if meta.fields().is_empty() {
+                return Ok(None);
+            }
+            let Some(tpl) = analyzed.template.as_ref() else {
+                return Ok(None);
+            };
+            if !tpl.direct_wire_decode
+                || tpl.bindings.len() != 1
+                || !matches!(
+                    tpl.bindings.first(),
+                    Some(ParamBinding::DirectWire {
+                        wire_idx: 0,
+                        type_oid,
+                    }) if *type_oid == key_oid
+                )
+            {
+                return Ok(None);
+            }
+            (meta, tpl.source.clone())
         };
         let columns = meta.fields();
-        if columns.is_empty() {
-            return Ok(None);
-        }
-        let Some(tpl) = template.as_ref() else {
-            return Ok(None);
-        };
-        if !tpl.direct_wire_decode
-            || tpl.bindings.len() != 1
-            || !matches!(
-                tpl.bindings.first(),
-                Some(ParamBinding::DirectWire {
-                    wire_idx: 0,
-                    type_oid,
-                }) if *type_oid == *key_oid
-            )
-        {
-            return Ok(None);
-        }
 
         let Some((first_key, first_formats)) =
-            decode_single_int_bind(*key_oid, columns.len(), unit.values)
+            decode_single_int_bind(key_oid, columns.len(), unit.values)
         else {
             return Ok(None);
         };
 
-        let _clear_batch = ClearSelectBatchOnDrop::new(&self.select_batch_scratch);
+        let mut exec = SelectBatchGuard(self);
         let sync_per_op = first_has_sync;
         let mut last_portal_ends = unit.portal_ends;
         let mut ended_with_sync = first_has_sync;
 
         {
-            let mut scratch = self.select_batch_scratch.try_borrow_mut().map_err(|_| {
+            let mut scratch = exec.select_batch_scratch.try_borrow_mut().map_err(|_| {
                 PgError::error(
                     SqlState::INTERNAL_ERROR,
                     "select batch scratch already borrowed",
                 )
             })?;
-            scratch.clear_items();
+            scratch.clear_items(exec.lease.as_ref());
             if scratch
                 .push_charged(
-                    self,
+                    &exec,
                     first_key,
                     SelectBatchItem {
                         describe: unit.describe,
@@ -5581,14 +6247,14 @@ impl Executor {
                     (false, exec_end)
                 };
                 let Some((key, formats)) =
-                    decode_single_int_bind(*key_oid, columns.len(), next_unit.values)
+                    decode_single_int_bind(key_oid, columns.len(), next_unit.values)
                 else {
                     break;
                 };
                 // Bound scratch growth strictly by live `Budget::lease` room (zero picked cap).
                 if scratch
                     .push_charged(
-                        self,
+                        &exec,
                         key,
                         SelectBatchItem {
                             describe: next_unit.describe,
@@ -5615,14 +6281,14 @@ impl Executor {
         // Under REPEATABLE READ / SERIALIZABLE, an unsynced pipeline prefix may be followed by a
         // write that must share the same transaction snapshot and SSI read-set; only run an
         // autocommit ReadBurstGuard when the pipeline ends at Sync or under READ COMMITTED.
-        if !ended_with_sync && self.level != Level::ReadCommitted {
+        if !ended_with_sync && exec.level != Level::ReadCommitted {
             return Ok(None);
         }
 
         // Pre-charge the kept unnamed portal if the unsynced pipeline leaves it observable.
         let need_kept_portal = !ended_with_sync && !last_portal_ends;
-        let last_portal_charge: Option<Vec<LeasedCharge>> = if need_kept_portal {
-            let last_fmt_bytes = self
+        let mut last_portal_charge: Option<HeldBytes> = if need_kept_portal {
+            let last_fmt_bytes = exec
                 .select_batch_scratch
                 .try_borrow()
                 .ok()
@@ -5631,8 +6297,8 @@ impl Executor {
             let bytes = std::mem::size_of::<Portal>()
                 .saturating_add(meta.held_bytes())
                 .saturating_add(last_fmt_bytes);
-            match self.lease_charge(bytes) {
-                Ok(charge) => Some(charge.into_iter().collect()),
+            match exec.lease_charge(bytes) {
+                Ok(charge) => Some(charge),
                 Err(_) => return Ok(None),
             }
         } else {
@@ -5640,31 +6306,56 @@ impl Executor {
         };
 
         let Ok((mut statement, held, compiled_gen)) =
-            self.take_or_prepare_template_boxed_at_gen(prepared, &tpl.source, generation)
+            exec.prepared_entry(prepared_id).and_then(|prepared| {
+                exec.take_or_prepare_template_boxed_at_gen(prepared, &tpl_source, generation)
+            })
         else {
+            if let Some(charge) = last_portal_charge.take() {
+                exec.refund(charge);
+            }
             return Ok(None);
         };
         let keep = Keep {
-            home: Rc::clone(prepared),
+            home: prepared_id,
             generation: compiled_gen,
             held,
         };
         if !statement.is_point_select_batch_eligible() {
-            keep.give_back_template_boxed(statement);
+            keep.give_back_template_boxed(&exec.prepared, statement);
+            if let Some(charge) = last_portal_charge.take() {
+                exec.refund(charge);
+            }
             return Ok(None);
         }
 
-        let Some(burst) = conn.begin_read_burst().map_err(engine)? else {
-            keep.give_back_template_boxed(statement);
-            return Ok(None);
+        let burst = match exec
+            .conn()
+            .and_then(|conn| conn.begin_read_burst().map_err(engine))
+        {
+            Ok(Some(burst)) => burst,
+            Ok(None) => {
+                keep.give_back_template_boxed(&exec.prepared, statement);
+                if let Some(charge) = last_portal_charge.take() {
+                    exec.refund(charge);
+                }
+                return Ok(None);
+            }
+            Err(err) => {
+                drop(statement);
+                drop(keep);
+                if let Some(charge) = last_portal_charge.take() {
+                    exec.refund(charge);
+                }
+                return Err(err);
+            }
         };
 
         let batch_start = out.len();
-        let session = self.analysis(None);
+        let session = exec.analysis(None);
         let mut batch_len = 0usize;
         let mut last_formats_kept = FormatSpec::default();
         let stream_outcome: Result<Option<usize>, (Option<PgError>, Option<LimboError>)> =
-            match self.select_batch_scratch.try_borrow() {
+            match exec.select_batch_scratch.try_borrow() {
                 Err(_) => Err((
                     Some(PgError::error(
                         SqlState::INTERNAL_ERROR,
@@ -5708,7 +6399,7 @@ impl Executor {
                                 out.extend_from_slice(&wire::BIND_COMPLETE);
                                 if miss.describe
                                     && let Err(err) =
-                                        meta.write_row_description(self, out, &miss.formats)
+                                        meta.write_row_description(&exec, out, &miss.formats)
                                 {
                                     refused = Some(err);
                                     return Err(LimboError::InternalError(
@@ -5728,7 +6419,7 @@ impl Executor {
                                 out.extend_from_slice(&wire::BIND_COMPLETE);
                                 if item.describe
                                     && let Err(err) =
-                                        meta.write_row_description(self, out, &item.formats)
+                                        meta.write_row_description(&exec, out, &item.formats)
                                 {
                                     refused = Some(err);
                                     return Err(LimboError::InternalError(
@@ -5743,7 +6434,7 @@ impl Executor {
                             let Some(field) = columns.get(col_idx) else {
                                 return Ok(());
                             };
-                            if let Err(err) = self.write_column(
+                            if let Err(err) = exec.write_column(
                                 field,
                                 item.formats.of(col_idx),
                                 val,
@@ -5787,7 +6478,7 @@ impl Executor {
                                     out.extend_from_slice(&wire::BIND_COMPLETE);
                                     if miss.describe
                                         && let Err(err) =
-                                            meta.write_row_description(self, out, &miss.formats)
+                                            meta.write_row_description(&exec, out, &miss.formats)
                                     {
                                         flush_err = Some(err);
                                         break;
@@ -5812,35 +6503,41 @@ impl Executor {
             Ok(Some(_found)) => {
                 if let Err(err) = burst.finish() {
                     out.truncate(batch_start);
-                    keep.give_back_template_boxed(statement);
+                    keep.give_back_template_boxed(&exec.prepared, statement);
+                    if let Some(charge) = last_portal_charge.take() {
+                        exec.refund(charge);
+                    }
                     if matches!(err, LimboError::SerializationFailure) {
                         return Ok(None);
                     }
-                    return self.finish_extended_unit(Err(engine(err)), out).map(Some);
+                    return exec.finish_extended_unit(Err(engine(err)), out).map(Some);
                 }
-                keep.give_back_template_boxed(statement);
+                keep.give_back_template_boxed(&exec.prepared, statement);
                 pipeline.extra_consumed.set(cursor);
-                self.amac_select_batches
-                    .set(self.amac_select_batches.get().saturating_add(1));
-                self.amac_select_ops.set(
-                    self.amac_select_ops
+                exec.amac_select_batches
+                    .set(exec.amac_select_batches.get().saturating_add(1));
+                exec.amac_select_ops.set(
+                    exec.amac_select_ops
                         .get()
                         .saturating_add(u64::try_from(batch_len).unwrap_or(u64::MAX)),
                 );
                 if ended_with_sync {
-                    self.block = Block::None;
-                    self.pipelining = false;
-                    self.queried = false;
-                    self.portals.clear();
-                    drop(_clear_batch);
+                    if let Some(charge) = last_portal_charge.take() {
+                        exec.refund(charge);
+                    }
+                    exec.block = Block::None;
+                    exec.pipelining = false;
+                    exec.queried = false;
+                    exec.clear_portals();
+                    drop(exec);
                     self.release_idle_lease();
                 } else {
-                    self.block = Block::Started;
-                    self.pipelining = true;
-                    self.queried = true;
-                    self.began = (self.clock)();
-                    if let Some(held) = last_portal_charge {
-                        self.portals.insert(
+                    exec.block = Block::Started;
+                    exec.pipelining = true;
+                    exec.queried = true;
+                    exec.began = (exec.clock)();
+                    if let Some(held) = last_portal_charge.take() {
+                        exec.insert_portal(
                             "",
                             Portal {
                                 meta: Some(meta),
@@ -5850,11 +6547,11 @@ impl Executor {
                                     refused: None,
                                     tag: Tag::Select,
                                 },
-                                _held: held,
+                                held,
                             },
                         );
                     } else {
-                        self.portals.remove("");
+                        exec.close_portal("");
                     }
                 }
                 Ok(Some(Flow::Done))
@@ -5862,7 +6559,10 @@ impl Executor {
             Ok(None) => {
                 out.truncate(batch_start);
                 let _ = burst.finish();
-                keep.give_back_template_boxed(statement);
+                keep.give_back_template_boxed(&exec.prepared, statement);
+                if let Some(charge) = last_portal_charge.take() {
+                    exec.refund(charge);
+                }
                 Ok(None)
             }
             Err((_pg_err, Some(LimboError::Interrupt))) => {
@@ -5870,7 +6570,10 @@ impl Executor {
                 let _ = burst.finish();
                 drop(statement);
                 drop(keep);
-                self.finish_extended_unit(Err(engine(LimboError::Interrupt)), out)
+                if let Some(charge) = last_portal_charge.take() {
+                    exec.refund(charge);
+                }
+                exec.finish_extended_unit(Err(engine(LimboError::Interrupt)), out)
                     .map(Some)
             }
             Err(_) => {
@@ -5878,6 +6581,9 @@ impl Executor {
                 let _ = burst.finish();
                 drop(statement);
                 drop(keep);
+                if let Some(charge) = last_portal_charge.take() {
+                    exec.refund(charge);
+                }
                 Ok(None)
             }
         }
@@ -5919,12 +6625,12 @@ impl Executor {
         };
         let begin_end = cursor;
 
-        let _clear_plan = ClearTxnPlanOnDrop::new(&self.txn_plan_scratch);
+        let mut exec = TxnPlanGuard(self);
         let mut commit_step: Option<TxnStepRange> = None;
         let step_count: usize;
 
         {
-            let mut steps = self.txn_plan_scratch.try_borrow_mut().map_err(|_| {
+            let mut steps = exec.txn_plan_scratch.try_borrow_mut().map_err(|_| {
                 PgError::error(
                     SqlState::INTERNAL_ERROR,
                     "txn plan scratch already borrowed",
@@ -5955,7 +6661,10 @@ impl Executor {
                     }
                     _ => (false, exec_end),
                 };
-                let Ok(prep) = self.fetched(next_unit.statement) else {
+                let Ok(prep_id) = exec.fetched_id(next_unit.statement) else {
+                    return Ok(None);
+                };
+                let Some(prep) = exec.prepared.get(prep_id) else {
                     return Ok(None);
                 };
                 match prep.paired_kind() {
@@ -5979,7 +6688,7 @@ impl Executor {
                 }
                 if steps
                     .push_charged(
-                        self,
+                        &exec,
                         TxnStepRange {
                             bind_start: cursor,
                             exec_end,
@@ -6002,18 +6711,18 @@ impl Executor {
         };
 
         // 1. Execute `BEGIN` directly (0 SQL parses, 0 portal lease churn).
-        if let Err(err) = self.start_command() {
-            return self.finish_extended_unit(Err(err), out).map(Some);
+        if let Err(err) = exec.start_command() {
+            return exec.finish_extended_unit(Err(err), out).map(Some);
         }
-        self.portals.remove("");
+        exec.close_portal("");
         out.extend_from_slice(&wire::BIND_COMPLETE);
         if unit.describe {
             out.extend_from_slice(&wire::NO_DATA);
         }
-        let begin_ran = self.run_txn_control_stmt(TxnControl::Begin { start_tag }, out);
+        let begin_ran = exec.run_txn_control_stmt(TxnControl::Begin { start_tag }, out);
         if let Err(stop) = begin_ran {
-            let flow = self.executed("", Err(stop), out)?;
-            return self.launch_commit(flow, out).map(Some);
+            let flow = exec.executed("", Err(stop), out)?;
+            return exec.launch_commit(flow, out).map(Some);
         }
         if begin_has_sync {
             out.extend_from_slice(&wire::READY_FOR_QUERY_TX);
@@ -6028,7 +6737,7 @@ impl Executor {
         // once an engine transaction is open).
         for idx in 0..step_count {
             let step = {
-                let steps = self.txn_plan_scratch.try_borrow().map_err(|_| {
+                let steps = exec.txn_plan_scratch.try_borrow().map_err(|_| {
                     PgError::error(
                         SqlState::INTERNAL_ERROR,
                         "txn plan scratch already borrowed",
@@ -6049,29 +6758,34 @@ impl Executor {
             else {
                 break;
             };
-            let prepared = match self.fetched(step_unit.statement) {
-                Ok(p) => p,
+            let prepared_id = match exec.fetched_id(step_unit.statement) {
+                Ok(id) => id,
                 Err(err) => {
                     pipeline.extra_consumed.set(step.exec_end);
-                    return self.finish_extended_unit(Err(err), out).map(Some);
+                    return exec.finish_extended_unit(Err(err), out).map(Some);
                 }
             };
-            if (idx == 0 || self.level == Level::ReadCommitted)
-                && let Err(err) = self.take_snapshot()
+            if (idx == 0 || exec.level == Level::ReadCommitted)
+                && let Err(err) = exec.take_snapshot()
             {
                 pipeline.extra_consumed.set(step.exec_end);
-                return self.finish_extended_unit(Err(err), out).map(Some);
+                return exec.finish_extended_unit(Err(err), out).map(Some);
             }
-            let step_schema_gen = match self.schema_generation_now() {
+            let step_schema_gen = match exec.schema_generation_now() {
                 Ok(schema_gen) => schema_gen,
                 Err(err) => {
                     pipeline.extra_consumed.set(step.exec_end);
-                    return self.finish_extended_unit(Err(err), out).map(Some);
+                    return exec.finish_extended_unit(Err(err), out).map(Some);
                 }
             };
-            match prepared.paired_kind() {
+            let kind = exec
+                .prepared
+                .get(prepared_id)
+                .and_then(Prepared::paired_kind);
+            match kind {
                 Some(PairedKind::Select(id)) => {
-                    match self.run_txn_plan_select(&prepared, id, step_unit, step_schema_gen, out) {
+                    match exec.run_txn_plan_select(prepared_id, id, step_unit, step_schema_gen, out)
+                    {
                         Ok(()) => {
                             if step.has_sync {
                                 out.extend_from_slice(&wire::READY_FOR_QUERY_TX);
@@ -6080,13 +6794,13 @@ impl Executor {
                         }
                         Err(err) => {
                             pipeline.extra_consumed.set(step.exec_end);
-                            return self.finish_extended_unit(Err(err), out).map(Some);
+                            return exec.finish_extended_unit(Err(err), out).map(Some);
                         }
                     }
                 }
                 Some(PairedKind::Dml(command, id)) => {
-                    match self.run_txn_plan_dml(
-                        &prepared,
+                    match exec.run_txn_plan_dml(
+                        prepared_id,
                         command,
                         id,
                         step_unit,
@@ -6101,14 +6815,14 @@ impl Executor {
                         }
                         Err(stop) => {
                             pipeline.extra_consumed.set(step.exec_end);
-                            let flow = self.executed("", Err(stop), out)?;
-                            return self.launch_commit(flow, out).map(Some);
+                            let flow = exec.executed("", Err(stop), out)?;
+                            return exec.launch_commit(flow, out).map(Some);
                         }
                     }
                 }
                 _ => {
                     pipeline.extra_consumed.set(step.exec_end);
-                    return self
+                    return exec
                         .finish_extended_unit(
                             Err(PgError::error(
                                 SqlState::INTERNAL_ERROR,
@@ -6122,9 +6836,9 @@ impl Executor {
         }
 
         // Clear and shrink plan scratch BEFORE releasing its charge and running `COMMIT`.
-        drop(_clear_plan);
+        drop(exec);
         if let Ok(mut steps) = self.txn_plan_scratch.try_borrow_mut() {
-            steps.clear_and_shrink();
+            steps.clear_and_shrink(self.lease.as_ref());
         }
 
         // 3. Execute `COMMIT` directly with ONE durability fence.
@@ -6134,7 +6848,7 @@ impl Executor {
         }
         match self.run_txn_control_stmt(TxnControl::Commit, out) {
             Ok(()) => {
-                self.portals.remove("");
+                self.close_portal("");
                 self.release_idle_lease();
                 if commit_step.has_sync {
                     out.extend_from_slice(&wire::READY_FOR_QUERY_IDLE);
@@ -6164,39 +6878,39 @@ impl Executor {
     /// because the immediately following buffered step overwrites or closes `""`.
     fn run_txn_plan_select(
         &mut self,
-        prepared: &Rc<Prepared>,
+        prepared_id: PreparedId,
         id: NodeId,
         mut unit: Paired<'_>,
         schema_gen: u64,
         out: &mut Vec<u8>,
     ) -> Result<(), PgError> {
         let (param_formats, _count) =
-            self.bind_header(unit.statement, prepared, &mut unit.values)?;
+            self.bind_header(unit.statement, prepared_id, &mut unit.values)?;
         let values_after_header = unit.values;
-        let AnalyzedRef {
-            query,
-            meta,
-            template,
-            any_point,
-        } = {
+        let transient = {
             let session = self.analysis(Some(self.began));
-            self.analysis_of_at_gen(prepared, id, &session, schema_gen)?
+            self.ensure_analyzed_at_gen(prepared_id, id, &session, schema_gen)?
         };
-        self.may_run(&query)?;
-        if query.locking.is_some() {
-            return Err(PgError::error(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                "a SELECT that locks its rows is not supported through Bind",
-            ));
-        }
-        if let Some(any) = any_point
-            .as_ref()
-            .filter(|a| a.eligible.get() != Some(false))
+        let try_any = {
+            let prepared = self.prepared_entry(prepared_id)?;
+            let analyzed = self.borrow_analyzed(prepared, &transient)?;
+            self.may_run(&analyzed.query)?;
+            if analyzed.query.locking.is_some() {
+                return Err(PgError::error(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "a SELECT that locks its rows is not supported through Bind",
+                ));
+            }
+            analyzed
+                .any_point
+                .as_ref()
+                .is_some_and(|a| a.eligible.get() != Some(false))
+        };
+        if try_any
             && self.try_bind_paired_any_select(
                 AnySelectCtx {
-                    prepared,
-                    any,
-                    meta: &meta,
+                    prepared_id,
+                    transient: &transient,
                     param_formats: &param_formats,
                     values: values_after_header,
                     describe: unit.describe,
@@ -6216,15 +6930,21 @@ impl Executor {
             Refused(PgError),
         }
 
+        let prepared = self.prepared_entry(prepared_id)?;
+        let analyzed = self.borrow_analyzed(prepared, &transient)?;
         let mut fast_result: Option<(SelectProgram, FormatSpec)> = None;
-        if let Some(tpl) = template.as_ref().filter(|t| t.direct_wire_decode) {
-            let _clear_scratch = ClearScratchOnDrop::new(&self.stored_scratch);
+        if let Some(tpl) = analyzed.template.as_ref().filter(|t| t.direct_wire_decode) {
+            let _clear_scratch = StoredScratchRefGuard(&self.stored_scratch);
             let mut vals = values_after_header;
             let (result_formats, saw_null) =
                 self.decode_wire_into_scratch("", prepared, &param_formats, &mut vals)?;
             if !saw_null || tpl.null_safe {
-                let (statement, keep) =
-                    self.compiled_template_from_scratch_at_gen(prepared, tpl, schema_gen)?;
+                let (statement, keep) = self.compiled_template_from_scratch_at_gen(
+                    prepared_id,
+                    prepared,
+                    tpl,
+                    schema_gen,
+                )?;
                 fast_result = Some((SelectProgram::Template(statement, keep), result_formats));
             }
         }
@@ -6235,22 +6955,23 @@ impl Executor {
                 let mut vals = values_after_header;
                 let (params, result_formats) =
                     self.decode_values_after_header("", prepared, &param_formats, &mut vals)?;
-                let program = if let Some(tpl) = template
+                let program = if let Some(tpl) = analyzed
+                    .template
                     .as_ref()
                     .filter(|t| t.null_safe || params.iter().all(Option::is_some))
                 {
                     let (statement, keep) =
-                        self.compiled_template_from_values(prepared, tpl, &params)?;
+                        self.compiled_template_from_values(prepared_id, prepared, tpl, &params)?;
                     SelectProgram::Template(statement, keep)
                 } else {
                     self.lowerings.set(self.lowerings.get().saturating_add(1));
                     let sql = prepared.sql.as_str();
                     let session = self.analysis(Some(self.began));
-                    match self.lower_direct(&query, &session, &params, false) {
+                    match self.lower_direct(&analyzed.query, &session, &params, false) {
                         Err(error) if error.runs => SelectProgram::Refused(refusal(error, sql)),
                         Err(error) => return Err(refusal(error, sql)),
                         Ok(lowered) => {
-                            let (statement, keep) = self.compiled(prepared, &lowered)?;
+                            let (statement, keep) = self.compiled(prepared_id, &lowered)?;
                             SelectProgram::Lowered(statement, keep, lowered.source)
                         }
                     }
@@ -6259,21 +6980,29 @@ impl Executor {
             }
         };
 
-        let columns = meta.as_deref().map_or(&[][..], WireResultMeta::fields);
+        let columns = analyzed
+            .meta
+            .as_deref()
+            .map_or(&[][..], WireResultMeta::fields);
         formats_fit(&formats, columns.len())?;
         let unkept = std::mem::size_of::<Portal>()
-            .saturating_add(meta.as_deref().map_or(0, WireResultMeta::held_bytes))
+            .saturating_add(
+                analyzed
+                    .meta
+                    .as_deref()
+                    .map_or(0, WireResultMeta::held_bytes),
+            )
             .saturating_add(formats.heap_bytes());
         let unit_start = out.len();
         out.extend_from_slice(&wire::BIND_COMPLETE);
         if unit.describe {
-            self.describe_meta(out, meta.as_deref(), &formats)?;
+            self.describe_meta(out, analyzed.meta.as_deref(), &formats)?;
         }
         let sent = match program {
             SelectProgram::Template(mut statement, keep) => {
                 let sent = self.send_run(&mut statement, columns, &formats, unkept, out);
                 if matches!(sent, Sent::Run(Ok(()))) {
-                    keep.give_back_template(statement);
+                    keep.give_back_template(&self.prepared, statement);
                 } else {
                     drop(statement);
                     drop(keep);
@@ -6283,7 +7012,7 @@ impl Executor {
             SelectProgram::Lowered(mut statement, keep, source) => {
                 let sent = self.send_run(&mut statement, columns, &formats, unkept, out);
                 if matches!(sent, Sent::Run(Ok(()))) {
-                    keep.give_back(statement, &source);
+                    keep.give_back(&self.prepared, statement, &source);
                 } else {
                     drop(statement);
                     drop(source);
@@ -6308,7 +7037,7 @@ impl Executor {
     /// `Portal` churn.
     fn run_txn_plan_dml(
         &mut self,
-        prepared: &Rc<Prepared>,
+        prepared_id: PreparedId,
         command: Command,
         id: NodeId,
         mut unit: Paired<'_>,
@@ -6316,186 +7045,313 @@ impl Executor {
         out: &mut Vec<u8>,
     ) -> Result<(), Stop> {
         let (param_formats, _count) =
-            self.bind_header(unit.statement, prepared, &mut unit.values)?;
+            self.bind_header(unit.statement, prepared_id, &mut unit.values)?;
         let values_after_header = unit.values;
-        let AnalyzedRef {
-            query, template, ..
-        } = {
+        let transient = {
             let session = self.analysis(Some(self.began));
-            self.analysis_of_at_gen(prepared, id, &session, schema_gen)?
+            self.ensure_analyzed_at_gen(prepared_id, id, &session, schema_gen)?
         };
 
-        if let Some(tpl) = template.as_ref().filter(|t| t.direct_wire_decode) {
-            let _clear_scratch = ClearScratchOnDrop::new(&self.stored_scratch);
-            let mut vals = values_after_header;
-            let (_result_formats, saw_null) =
-                self.decode_wire_into_scratch("", prepared, &param_formats, &mut vals)?;
-            if !saw_null || tpl.null_safe {
-                self.may_run_command(command)?;
-                out.extend_from_slice(&wire::BIND_COMPLETE);
-                if unit.describe {
-                    out.extend_from_slice(&wire::NO_DATA);
-                }
-                let (mut statement, keep) =
-                    self.compiled_template_from_scratch_at_gen(prepared, tpl, schema_gen)?;
-                let conn = self.conn()?;
-                let in_block = !conn.get_auto_commit();
-                if in_block && let Err(err) = conn.open_statement() {
-                    drop(statement);
-                    drop(keep);
-                    return Err(engine(err).into());
-                }
-                match self.step(&mut statement) {
-                    Ok(Ran::Done(changed)) => {
-                        if in_block {
-                            conn.close_statement(false).map_err(engine)?;
-                        }
-                        keep.give_back_template(statement);
-                        wire::complete_count(out, command_prefix(command), changed)?;
-                        return Ok(());
+        let try_direct = {
+            let prepared = self.prepared_entry(prepared_id)?;
+            let analyzed = self.borrow_analyzed(prepared, &transient)?;
+            analyzed
+                .template
+                .as_ref()
+                .is_some_and(|t| t.direct_wire_decode)
+        };
+        if try_direct {
+            enum FastDmlOutcome {
+                Fallback,
+                Done,
+                Waits(u64, Box<Running>),
+                RowTakenWait {
+                    holder: u64,
+                    source: StmtSource,
+                    values: Vec<Stored>,
+                },
+                EpqRetry {
+                    source: StmtSource,
+                    values: Vec<Stored>,
+                },
+            }
+
+            let outcome = {
+                let _clear_scratch = StoredScratchRefGuard(&self.stored_scratch);
+                let prepared = self.prepared_entry(prepared_id)?;
+                let analyzed = self.borrow_analyzed(prepared, &transient)?;
+                let Some(tpl) = analyzed.template.as_ref() else {
+                    return Err(PgError::error(
+                        SqlState::INTERNAL_ERROR,
+                        "prepared statement template missing after revalidation",
+                    )
+                    .into());
+                };
+                let mut vals = values_after_header;
+                let (_result_formats, saw_null) =
+                    self.decode_wire_into_scratch("", prepared, &param_formats, &mut vals)?;
+                if !saw_null || tpl.null_safe {
+                    self.may_run_command(command)?;
+                    out.extend_from_slice(&wire::BIND_COMPLETE);
+                    if unit.describe {
+                        out.extend_from_slice(&wire::NO_DATA);
                     }
-                    Ok(Ran::Waits(holder)) => {
-                        let values = match self.materialize_template_from_scratch(tpl) {
-                            Ok(values) => values,
-                            Err(err) => {
-                                drop(statement);
-                                drop(keep);
-                                if in_block {
-                                    let _ = conn.close_statement(true);
-                                }
-                                return Err(err.into());
-                            }
-                        };
-                        let running = Self::suspended_template_change(
-                            statement,
-                            command,
-                            tpl.source.clone(),
-                            values,
-                            in_block,
-                            keep,
-                        );
-                        return Err(Stop::Wait {
-                            holder,
-                            running: Some(running),
-                            undone: None,
-                        });
-                    }
-                    Err(error) => {
+                    let (mut statement, keep) = self.compiled_template_from_scratch_at_gen(
+                        prepared_id,
+                        prepared,
+                        tpl,
+                        schema_gen,
+                    )?;
+                    let conn = self.conn()?;
+                    let in_block = !conn.get_auto_commit();
+                    if in_block && let Err(err) = conn.open_statement() {
                         drop(statement);
                         drop(keep);
-                        if in_block {
-                            conn.close_statement(true).map_err(engine)?;
+                        return Err(engine(err).into());
+                    }
+                    match self.step(&mut statement) {
+                        Ok(Ran::Done(changed)) => {
+                            if in_block {
+                                conn.close_statement(false).map_err(engine)?;
+                            }
+                            keep.give_back_template(&self.prepared, statement);
+                            wire::complete_count(out, command_prefix(command), changed)?;
+                            FastDmlOutcome::Done
                         }
-                        match error {
-                            LimboError::RowTaken(Some(holder)) => {
-                                let values = self.materialize_template_from_scratch(tpl)?;
-                                self.insert_retry_template_portal(
-                                    "",
-                                    command,
-                                    tpl.source.clone(),
-                                    values,
-                                    prepared,
-                                )?;
-                                return Err(Stop::Wait {
-                                    holder,
-                                    running: None,
-                                    undone: None,
-                                });
-                            }
-                            LimboError::RowTaken(None) if self.needs_epq() => {
-                                let values = self.materialize_template_from_scratch(tpl)?;
-                                conn.renew_snapshot().map_err(engine)?;
-                                let source = tpl.source.clone();
-                                let running = self.begin_template_change(
-                                    command,
-                                    source.clone(),
-                                    values.clone(),
-                                    prepared,
-                                )?;
-                                let ran = self.change(running, out);
-                                if let Err(Stop::Wait { running: None, .. }) = &ran {
-                                    self.insert_retry_template_portal(
-                                        "", command, source, values, prepared,
-                                    )?;
+                        Ok(Ran::Waits(holder)) => {
+                            let values = match self.materialize_template_from_scratch(tpl) {
+                                Ok(values) => values,
+                                Err(err) => {
+                                    drop(statement);
+                                    drop(keep);
+                                    if in_block {
+                                        let _ = conn.close_statement(true);
+                                    }
+                                    return Err(err.into());
                                 }
-                                return ran;
+                            };
+                            let running = Self::suspended_template_change(
+                                statement,
+                                command,
+                                tpl.source.clone(),
+                                values,
+                                in_block,
+                                keep,
+                            );
+                            FastDmlOutcome::Waits(holder, running)
+                        }
+                        Err(error) => {
+                            drop(statement);
+                            drop(keep);
+                            if in_block {
+                                conn.close_statement(true).map_err(engine)?;
                             }
-                            other => return Err(engine(other).into()),
+                            match error {
+                                LimboError::RowTaken(Some(holder)) => {
+                                    let values = self.materialize_template_from_scratch(tpl)?;
+                                    FastDmlOutcome::RowTakenWait {
+                                        holder,
+                                        source: tpl.source.clone(),
+                                        values,
+                                    }
+                                }
+                                LimboError::RowTaken(None) if self.needs_epq() => {
+                                    let values = self.materialize_template_from_scratch(tpl)?;
+                                    FastDmlOutcome::EpqRetry {
+                                        source: tpl.source.clone(),
+                                        values,
+                                    }
+                                }
+                                other => return Err(engine(other).into()),
+                            }
                         }
                     }
+                } else {
+                    FastDmlOutcome::Fallback
+                }
+            };
+
+            match outcome {
+                FastDmlOutcome::Fallback => {}
+                FastDmlOutcome::Done => return Ok(()),
+                FastDmlOutcome::Waits(holder, running) => {
+                    if let Some(keep) = &running.keep {
+                        self.prepared.pin(keep.home);
+                    }
+                    return Err(Stop::Wait {
+                        holder,
+                        running: Some(running),
+                        undone: None,
+                    });
+                }
+                FastDmlOutcome::RowTakenWait {
+                    holder,
+                    source,
+                    values,
+                } => {
+                    self.insert_retry_template_portal("", command, source, values, prepared_id)?;
+                    return Err(Stop::Wait {
+                        holder,
+                        running: None,
+                        undone: None,
+                    });
+                }
+                FastDmlOutcome::EpqRetry { source, values } => {
+                    self.conn()?.renew_snapshot().map_err(engine)?;
+                    let running = self.begin_template_change(
+                        command,
+                        source.clone(),
+                        values.clone(),
+                        prepared_id,
+                    )?;
+                    let ran = self.change(running, out);
+                    match &ran {
+                        Err(Stop::Wait { running: None, .. }) => {
+                            self.insert_retry_template_portal(
+                                "",
+                                command,
+                                source,
+                                values,
+                                prepared_id,
+                            )?;
+                        }
+                        Err(Stop::Wait {
+                            running: Some(running),
+                            ..
+                        }) => {
+                            if let Some(keep) = &running.keep {
+                                self.prepared.pin(keep.home);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return ran;
                 }
             }
         }
 
         // General fallback inside `TxnPlan` (non-direct-decode types, NULL on `!null_safe`, or
         // non-templated DML).
-        let mut vals = values_after_header;
-        let (params, _result_formats) =
-            self.decode_values_after_header("", prepared, &param_formats, &mut vals)?;
-        self.may_run(&query)?;
-        if let Some(tpl) = template
-            .as_ref()
-            .filter(|t| t.null_safe || params.iter().all(Option::is_some))
-        {
-            let source = tpl.source.clone();
-            let values = tpl.materialize_from_values(&params, self.began, &self.time_zone)?;
-            out.extend_from_slice(&wire::BIND_COMPLETE);
-            if unit.describe {
-                out.extend_from_slice(&wire::NO_DATA);
-            }
-            let running =
-                self.begin_template_change(command, source.clone(), values.clone(), prepared)?;
-            let ran = self.change(running, out);
-            if let Err(Stop::Wait { running: None, .. }) = &ran {
-                self.insert_retry_template_portal("", command, source, values, prepared)?;
-            }
-            return ran;
+        enum GeneralDmlPlan {
+            Template(StmtSource, Vec<Stored>),
+            Lowered(LoweredStmt),
+            RefusedAtRun(PgError),
         }
 
-        self.lowerings.set(self.lowerings.get().saturating_add(1));
-        let sql_str = prepared.sql.as_str();
-        let lowered = {
-            let session = self.analysis(Some(self.began));
-            match self.lower_direct(&query, &session, &params, false) {
-                Err(error) if error.runs => {
-                    out.extend_from_slice(&wire::BIND_COMPLETE);
-                    if unit.describe {
-                        out.extend_from_slice(&wire::NO_DATA);
+        let plan = {
+            let prepared = self.prepared_entry(prepared_id)?;
+            let analyzed = self.borrow_analyzed(prepared, &transient)?;
+            let mut vals = values_after_header;
+            let (params, _result_formats) =
+                self.decode_values_after_header("", prepared, &param_formats, &mut vals)?;
+            self.may_run(&analyzed.query)?;
+            if let Some(tpl) = analyzed
+                .template
+                .as_ref()
+                .filter(|t| t.null_safe || params.iter().all(Option::is_some))
+            {
+                let source = tpl.source.clone();
+                let values = tpl.materialize_from_values(&params, self.began, &self.time_zone)?;
+                GeneralDmlPlan::Template(source, values)
+            } else {
+                self.lowerings.set(self.lowerings.get().saturating_add(1));
+                let sql_str = prepared.sql.as_str();
+                let session = self.analysis(Some(self.began));
+                match self.lower_direct(&analyzed.query, &session, &params, false) {
+                    Err(error) if error.runs => {
+                        GeneralDmlPlan::RefusedAtRun(refusal(error, sql_str))
                     }
-                    return Err(refusal(error, sql_str).into());
+                    Err(error) => return Err(refusal(error, sql_str).into()),
+                    Ok(lowered) => GeneralDmlPlan::Lowered(lowered),
                 }
-                Err(error) => return Err(refusal(error, sql_str).into()),
-                Ok(lowered) => lowered,
             }
         };
-        out.extend_from_slice(&wire::BIND_COMPLETE);
-        if unit.describe {
-            out.extend_from_slice(&wire::NO_DATA);
+
+        match plan {
+            GeneralDmlPlan::Template(source, values) => {
+                out.extend_from_slice(&wire::BIND_COMPLETE);
+                if unit.describe {
+                    out.extend_from_slice(&wire::NO_DATA);
+                }
+                let running = self.begin_template_change(
+                    command,
+                    source.clone(),
+                    values.clone(),
+                    prepared_id,
+                )?;
+                let ran = self.change(running, out);
+                match &ran {
+                    Err(Stop::Wait { running: None, .. }) => {
+                        self.insert_retry_template_portal(
+                            "",
+                            command,
+                            source,
+                            values,
+                            prepared_id,
+                        )?;
+                    }
+                    Err(Stop::Wait {
+                        running: Some(running),
+                        ..
+                    }) => {
+                        if let Some(keep) = &running.keep {
+                            self.prepared.pin(keep.home);
+                        }
+                    }
+                    _ => {}
+                }
+                ran
+            }
+            GeneralDmlPlan::RefusedAtRun(error) => {
+                out.extend_from_slice(&wire::BIND_COMPLETE);
+                if unit.describe {
+                    out.extend_from_slice(&wire::NO_DATA);
+                }
+                Err(error.into())
+            }
+            GeneralDmlPlan::Lowered(lowered) => {
+                out.extend_from_slice(&wire::BIND_COMPLETE);
+                if unit.describe {
+                    out.extend_from_slice(&wire::NO_DATA);
+                }
+                let running = self.begin_change(command, lowered.clone(), Some(prepared_id))?;
+                let ran = self.change(running, out);
+                match &ran {
+                    Err(Stop::Wait { running: None, .. }) => {
+                        let bytes =
+                            std::mem::size_of::<Portal>().saturating_add(change_bytes(&lowered));
+                        let held = self.lease_charge(bytes)?;
+                        self.prepared.pin(prepared_id);
+                        self.insert_portal(
+                            "",
+                            Portal {
+                                meta: None,
+                                formats: FormatSpec::default(),
+                                run: Run::Change(command, lowered, prepared_id),
+                                held,
+                            },
+                        );
+                    }
+                    Err(Stop::Wait {
+                        running: Some(running),
+                        ..
+                    }) => {
+                        if let Some(keep) = &running.keep {
+                            self.prepared.pin(keep.home);
+                        }
+                    }
+                    _ => {}
+                }
+                ran
+            }
         }
-        let running = self.begin_change(command, lowered.clone(), Some(prepared))?;
-        let ran = self.change(running, out);
-        if let Err(Stop::Wait { running: None, .. }) = &ran {
-            let bytes = std::mem::size_of::<Portal>().saturating_add(change_bytes(&lowered));
-            let held = self.lease_charge(bytes)?.into_iter().collect();
-            self.portals.insert(
-                "",
-                Portal {
-                    meta: None,
-                    formats: FormatSpec::default(),
-                    run: Run::Change(command, lowered, Rc::clone(prepared)),
-                    _held: held,
-                },
-            );
-        }
-        ran
     }
 }
 
 /// Parameters for [`Executor::try_bind_paired_any_select`].
 struct AnySelectCtx<'a> {
-    prepared: &'a Rc<Prepared>,
-    any: &'a AnyPointPlan,
-    meta: &'a Option<Rc<WireResultMeta>>,
+    prepared_id: PreparedId,
+    transient: &'a Option<Analyzed>,
     param_formats: &'a FormatSpec,
     values: Values<'a>,
     describe: bool,

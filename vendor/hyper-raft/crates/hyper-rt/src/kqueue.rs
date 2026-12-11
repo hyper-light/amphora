@@ -1304,10 +1304,8 @@ mod tests {
         // SAFETY: zeroed rusage is a valid out-parameter, which getrusage fills for this process.
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
         // SAFETY: as above.
-        assert_eq!(
-            unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) },
-            0
-        );
+        let told = unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) };
+        assert_eq!(told, 0);
         usage.ru_nvcsw + usage.ru_nivcsw
     }
 

@@ -9,8 +9,8 @@
 //! another user cannot connect at all; the identity is the second wall.
 //!
 //! **Serving on every shard** is [`serve`]: one acceptor, on the first shard, hands each connection to the
-//! shard with the fewest open, every connection under a process-wide [`ConnectionBudget`] (as
-//! [`crate::tcp::serve`] does on macOS and Windows).
+//! shard with the fewest open among those that serve sockets ([`SocketPlacement`]), every connection under a
+//! process-wide [`ConnectionBudget`] (as [`crate::tcp::serve`] does on macOS and Windows).
 
 use std::io::{IoSlice, IoSliceMut};
 use std::path::{Path, PathBuf};
@@ -23,10 +23,9 @@ use crate::localsys;
 use crate::netsys::Io;
 use crate::readiness::ready;
 use crate::runtime::Runtime;
-use crate::sync::cell::CellRef;
 use crate::tcp::{
-    Acceptor, Admit, ConnectionBudget, ConnectionSlot, Handed, Intake, OwnedStream, Serving,
-    Shutdown, TcpStream,
+    Acceptor, Admit, ConnectionBudget, ConnectionSlot, Count, Handed, Intake, OwnedStream, Serving,
+    Shutdown, SocketPlacement, TcpStream,
 };
 use crate::tcpsys::{self, Stream};
 
@@ -156,6 +155,23 @@ impl LocalStream {
         localsys::peer(self.inner.seam().raw_handle())
     }
 
+    /// Where the connections of the path that accepted this one are served; `None` for a stream no [`serve`]
+    /// accepted.
+    pub fn placement(&self) -> Option<SocketPlacement> {
+        self.inner.placement()
+    }
+
+    /// Awaits read readiness once (or a spurious wake).
+    pub async fn readable(&self) -> Result<(), RtError> {
+        self.inner.readable().await
+    }
+
+    /// Reads into `buf` without waiting: the byte count (zero at end of stream), or `None` when nothing is
+    /// ready now.
+    pub fn try_read(&self, buf: &mut [u8]) -> Result<Option<usize>, RtError> {
+        self.inner.try_read(buf)
+    }
+
     /// Reads into `buf`, awaiting readability: the byte count, zero at end of stream.
     pub async fn read(&self, buf: &mut [u8]) -> Result<usize, RtError> {
         self.inner.read(buf).await
@@ -202,8 +218,12 @@ impl Acceptor for LocalListener {
 }
 
 impl Handed for LocalStream {
-    fn count_in(&mut self, local: CellRef) {
-        self.inner.count_in(local);
+    fn count_in(&mut self, local: Count) {
+        self.inner.count_in(local.0);
+    }
+
+    fn counted_in(&self) -> Option<Count> {
+        self.inner.counted_in().map(Count)
     }
 
     fn into_parts(self) -> (OwnedStream, Option<ConnectionSlot>) {

@@ -26,14 +26,15 @@
 //!
 //! **Accepting on every shard** is [`serve`]: a listener per shard with `SO_REUSEPORT` on Linux, and on
 //! macOS and Windows, where it does not balance or does not exist, one acceptor handing each connection to
-//! the least-loaded shard; [`crate::local::serve`] hands off a local socket's connections the same way.
+//! the least-loaded shard; [`crate::local::serve`] hands off a local socket's connections the same way. How many
+//! of the shards serve sockets is measured as they do, and their sessions move with it ([`SocketPlacement`]).
 //!
 //! TCP is host-local here: it has no simulated fabric and runs on a real runtime.
 
 mod serve;
 
-pub(crate) use serve::{Acceptor, Handed};
-pub use serve::{Serving, serve};
+pub(crate) use serve::{Acceptor, Count, Handed, Seat};
+pub use serve::{MovableStream, Serving, SocketPlacement, serve};
 
 use std::io::{IoSlice, IoSliceMut};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -373,18 +374,28 @@ impl TcpStream {
         &self.stream
     }
 
-    /// Counts the stream in its shard's `local` cell ([`serve`]), given back with its slot.
+    /// Counts the stream in its shard's `local` cell ([`serve`]), given back with its slot, and no longer in
+    /// the cell of the shard it left.
     pub(crate) fn count_in(&mut self, local: CellRef) {
         serve::counted(local);
-        match &mut self.slot {
-            Some(slot) => slot.local = Some(local),
-            None => {
-                self.slot = Some(ConnectionSlot {
-                    global: None,
-                    local: Some(local),
-                });
-            }
+        let slot = self.slot.get_or_insert(ConnectionSlot {
+            global: None,
+            local: None,
+        });
+        if let Some(left) = slot.local.replace(local) {
+            serve::moved_on(left);
         }
+    }
+
+    /// The cell the stream is counted in, if [`serve`] accepted it.
+    pub(crate) fn counted_in(&self) -> Option<CellRef> {
+        self.slot.as_ref()?.local
+    }
+
+    /// Where the connections of the address that accepted this one are served; `None` for a stream no
+    /// [`serve`] accepted.
+    pub fn placement(&self) -> Option<SocketPlacement> {
+        SocketPlacement::of(self.counted_in()?)
     }
 
     /// Adopts a socket and the budget slot it moved with.
