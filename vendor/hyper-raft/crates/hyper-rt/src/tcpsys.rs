@@ -76,6 +76,16 @@ mod imp {
             self.registration.note_ready(direction);
         }
 
+        /// Whether `direction` was found with nothing to tell since the driver was last waited on.
+        pub(crate) fn drained(&self, direction: Readiness) -> bool {
+            self.registration.drained(direction)
+        }
+
+        /// The stream's tag on the driver, its own among the sockets its process opens.
+        pub(crate) fn tag(&self) -> u64 {
+            crate::interests::socket_tag_of_gen(self.raw_id(), self.registration.generation())
+        }
+
         /// Builds a generation-tagged readiness target for `direction`, consuming any pending `EAGAIN`.
         pub(crate) fn target(&self, direction: Readiness) -> crate::readiness::Target {
             crate::readiness::Target::Socket {
@@ -562,6 +572,16 @@ mod imp {
         /// Clears any pending `EAGAIN` marker for `direction` after a non-blocking syscall made progress.
         pub(crate) fn note_ready(&self, direction: Readiness) {
             self.registration.note_ready(direction);
+        }
+
+        /// Whether `direction` was found with nothing to tell since the driver was last waited on.
+        pub(crate) fn drained(&self, direction: Readiness) -> bool {
+            self.registration.drained(direction)
+        }
+
+        /// The stream's tag on the driver, its own among the sockets its process opens.
+        pub(crate) fn tag(&self) -> u64 {
+            crate::interests::socket_tag_of_gen(self.raw_id(), self.registration.generation())
         }
 
         /// Builds a generation-tagged readiness target for `direction`.

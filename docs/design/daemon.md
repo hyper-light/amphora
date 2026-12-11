@@ -29,6 +29,21 @@ where its sessions run:
   from when the socket was ready with it (`ready_ns`, asked as the wait ends and before the read,
   so the wait behind the shard's other sessions counts) until its answers were written. What the
   session waited for a commit or a lock is left out: no shard hastens those.
+- **Why sockets are served in this process and not by helper processes.** The descriptor-table lock is
+  one a process, so processes that only read and write sockets and pass the bytes to the shards over
+  shared-memory rings would not share it. Measured with a prototype against this server (32 clients of
+  16 `pgbench` processes, M5 Max, 2026-12-11, three alternating rounds on a host other builds kept
+  busy): 646k point SELECTs a second served here, 353k to 423k through 4 to 16 helpers, and at most
+  592k with the whole server held to two shards. A request then crosses two more threads, and a ring
+  whose shard sleeps between requests costs a doorbell each way, in this process's own descriptor
+  table. The most a front end could have reached there is 1.35M, what eight processes that did no work
+  for a query answered on the same host. What would show this wrong is a front end that keeps its
+  shards awake, with one ring a helper and not one a client, and beats the direct path on a quiet host.
+- **A wake is not part of a request's time.** Counting it (the shard's estimate, for requests it slept
+  through the arrival of) took the count past the best, to one shard, and 16 processes' point SELECTs
+  over a Unix socket from 718k to 465k a second in one run of 8 s each. Left out, both TCP and Unix
+  sockets were served by about three shards wherever those runs were sampled, and three was the best
+  of 1, 2, 3, 4 and 6 fixed shards for TCP (2026-12-11, as above).
 - **A session moves while it waits for its client** (`serve_pg_session`). Where its shard is to
   give it up (`shed_target`), its socket, its `Session` and all else it owns (`PgConnection`) go to
   the shard named and wait there. It moves only with nothing under way: every byte read stepped,

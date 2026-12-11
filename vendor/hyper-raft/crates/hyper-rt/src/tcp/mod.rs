@@ -42,7 +42,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::error::RtError;
 use crate::interests::Readiness;
 use crate::netsys::{Family, Io};
-use crate::readiness::{Target, ready};
+use crate::readiness::ready;
+use crate::shard::LookTurn;
 use crate::sync::cell::{CellRef, claim};
 use crate::tcpsys::{self, Stream};
 
@@ -495,9 +496,24 @@ impl TcpStream {
         room: usize,
         mut take: impl FnMut() -> Result<Io<usize>, RtError>,
     ) -> Result<usize, RtError> {
-        let target = self.stream.target(Readiness::READ);
-        if room > 0 && matches!(target, Target::Socket { clear_epoch, .. } if clear_epoch != 0) {
-            ready(target, false).await?;
+        if room > 0 && self.stream.drained(Readiness::READ) {
+            let looked = self.look(|| {
+                Ok(match take()? {
+                    Io::Ready(n) => {
+                        self.note_read(n, room);
+                        Some(n)
+                    }
+                    Io::WouldBlock => {
+                        self.stream.note_eagain(Readiness::READ);
+                        None
+                    }
+                    Io::Interrupted | Io::Astray => None,
+                })
+            });
+            if let Some(n) = looked.await? {
+                return Ok(n);
+            }
+            self.readable().await?;
         }
         loop {
             match take()? {
@@ -514,6 +530,41 @@ impl TcpStream {
         }
     }
 
+    /// Looks for the peer's next bytes with `take`, a read of this stream that does not wait, where the shard
+    /// would look for them through its driver (docs/runtime.md §3.4, [`crate::shard::ShardContext::look_turn`]):
+    /// what it took, or `None` for the caller to await readiness.
+    ///
+    /// The driver tells only that there is something to read, which a second call then takes; this takes it with
+    /// the first. A client that waits in `select` or `poll` sleeps unless its answer is there by the time it asks,
+    /// and a client that slept waits for a core again: stock pgbench over a Unix socket was served 195k requests
+    /// a second by a server that looked this way and 133k by one that asked its kqueue, at 0.3 µs of work each
+    /// (M5 Max, 2026-12-11).
+    pub async fn look<T>(
+        &self,
+        mut take: impl FnMut() -> Result<Option<T>, RtError>,
+    ) -> Result<Option<T>, RtError> {
+        let socket = self.stream.tag();
+        let began = crate::registry::with_current(|shard| shard.begin_look(socket));
+        let Some(look) = began.flatten() else {
+            return Ok(None);
+        };
+        loop {
+            match crate::registry::with_current(|shard| shard.look_turn(look)) {
+                Some(LookTurn::Ask) => {}
+                Some(LookTurn::Yield) => {
+                    crate::futures::yield_now().await;
+                    continue;
+                }
+                Some(LookTurn::Wait) | None => return Ok(None),
+            }
+            if let Some(took) = take()? {
+                let _ = crate::registry::with_current(|shard| shard.look_found(look));
+                return Ok(Some(took));
+            }
+            std::hint::spin_loop();
+        }
+    }
+
     /// Notes a read that took `n` of the `room` bytes offered: a client's activity
     /// ([`crate::shard::ShardContext::note_activity`]) where it took any, and what it left behind. One that came back short
     /// emptied the stream (epoll(7), Q9: "if you call read(2) by asking to read a certain amount of data and
@@ -523,7 +574,8 @@ impl TcpStream {
     /// neither, and what follows the mark in the same edge is told with the next.
     fn note_read(&self, n: usize, room: usize) {
         if n > 0 {
-            let _ = crate::registry::with_current(crate::shard::ShardContext::note_activity);
+            let socket = self.stream.tag();
+            let _ = crate::registry::with_current(|shard| shard.note_served(socket));
         }
         if n > 0 && n < room {
             self.stream.note_eagain(Readiness::READ);

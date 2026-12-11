@@ -24,6 +24,7 @@ use std::task::Poll;
 use crate::cells::{CellRing, SlotTable, Stage};
 use crate::error::RtError;
 use crate::mem::Encoded;
+use crate::park_cost::{AWAKE, Looking, Spending};
 use crate::queue::LocalQueue;
 use crate::registry::{self, Entry, SlotHolder};
 use crate::task::{BoxedFuture, Outcome, TaskFuture, TaskSlot};
@@ -478,6 +479,20 @@ pub struct ShardContext {
     /// What a sleep costs the shard, its sender's kick included, in what its thread's CPU is counted in
     /// (`crate::park_cost`), published by the loop; 0 before it has measured one.
     pub(crate) blocking_cost: Cell<u64>,
+    /// The most the shard may spend looking for a client's next request before it sleeps, counted as
+    /// `blocking_cost` is and published with it: twice that cost, times the idle ratio; 0 before it has measured
+    /// a sleep. Twice is the bound spin-then-block holds a wait's CPU to [A: Karlin, Li, Manasse, Owicki,
+    /// SOSP'91]: so a look that finds its answer keeps to it and saves the request the shard's wake, and
+    /// [`Looking`] stops the looks that do not. A client that answers takes longer than the shard's own sleep
+    /// costs, having slept itself: over a Unix socket 6.3 µs at the median, where blocking cost the shard 4.4 µs
+    /// (pgbench, M5 Max, 2026-12-10). Sized by the wake's latency instead, a look was as long as the host's
+    /// scheduler queue (`crate::park_cost`).
+    pub(crate) look_window: Cell<u64>,
+    /// Whether looking before a sleep has paid: the shard's looks through its driver and its tasks' looks at
+    /// their own sockets ([`ShardContext::look_turn`]) alike.
+    pub(crate) looking: Cell<Looking>,
+    /// The socket whose client was served last, and whether the one served before it was the same.
+    served: Cell<Served>,
     /// The measured scheduler overrun, published by the loop.
     pub(crate) scheduler_overrun_ns: Cell<u64>,
     /// The timer wheel's tick: a deadline is kept on the tick after it.
@@ -511,6 +526,33 @@ impl std::fmt::Debug for ShardContext {
             .field("id", &self.id)
             .finish()
     }
+}
+
+/// The socket a shard served last, by its tag on the driver; none has the tag 0 of one that served none yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Served {
+    socket: u64,
+    /// Whether the client served before it was the same.
+    again: bool,
+}
+
+/// A task's look at its own socket for its client's next request ([`ShardContext::begin_look`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Look {
+    socket: u64,
+    began_ns: u64,
+    spending: Spending,
+}
+
+/// What a task that looks does next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LookTurn {
+    /// Asks its socket.
+    Ask,
+    /// Lets the loop go first, which something else wants.
+    Yield,
+    /// Waits for the driver's word.
+    Wait,
 }
 
 /// How a desk is sized: from the runtime's configuration.
@@ -566,6 +608,9 @@ impl ShardContext {
             now_ns: Cell::new(0),
             activity_ns: Cell::new(None),
             blocking_cost: Cell::new(0),
+            look_window: Cell::new(0),
+            looking: Cell::new(Looking::new()),
+            served: Cell::new(Served::default()),
             activity_noted: Cell::new(false),
             quantum_ns: Cell::new(1),
             due_ns: Cell::new(u64::MAX),
@@ -746,6 +791,107 @@ impl ShardContext {
     pub fn note_activity(&self) {
         self.activity_ns.set(Some(self.now_ns.get()));
         self.activity_noted.set(true);
+    }
+
+    /// [`ShardContext::note_activity`] of the client at `socket` (its tag on the driver).
+    pub(crate) fn note_served(&self, socket: u64) {
+        let again = self.served.get().socket == socket;
+        self.served.set(Served { socket, again });
+        self.note_activity();
+    }
+
+    /// Whether a task looks at `socket` for its client's next request: where the shard would look for that request
+    /// through its driver (`crate::shard_loop::Shard::spin_after_activity`), so once an activity, while looking
+    /// pays and, where the asks would slow the other shards' calls, only while this one is the one awake. And only
+    /// while the socket's client is the one the shard serves, for another's request would wait for the look to end.
+    fn looks_at(&self, socket: u64) -> bool {
+        let alone = Served {
+            socket,
+            again: true,
+        };
+        self.look_window.get() > 0
+            && !self.is_sim
+            && self.activity_ns.get().is_some()
+            && self.served.get() == alone
+            && self.looking.get().pays()
+            && AWAKE.alone(self.id)
+    }
+
+    /// A task's look at `socket`, from now on; `None` where it is not to look.
+    pub(crate) fn begin_look(&self, socket: u64) -> Option<Look> {
+        if !self.looks_at(socket) {
+            return None;
+        }
+        let began_ns = self.now_ns();
+        Some(Look {
+            socket,
+            began_ns,
+            spending: Spending::since(began_ns)?,
+        })
+    }
+
+    /// What a task that looks does next. Its look lasts as long as one of the shard's may. Cut short, it leaves the
+    /// shard to its own look, which asks for every socket.
+    pub(crate) fn look_turn(&self, look: Look) -> LookTurn {
+        if !self.looks_at(look.socket) {
+            return LookTurn::Wait;
+        }
+        let now = self.now_ns();
+        if look.spending.by(now) >= self.look_window.get() {
+            let misses = &self.live.spin_misses;
+            misses.set(misses.get().saturating_add(1));
+            self.look_ran_out(now.saturating_sub(look.began_ns));
+            self.activity_noted.set(false);
+            return LookTurn::Wait;
+        }
+        if self.wanted() {
+            LookTurn::Yield
+        } else {
+            LookTurn::Ask
+        }
+    }
+
+    /// A task's `look` found its client's next request.
+    pub(crate) fn look_found(&self, look: Look) {
+        let hits = &self.live.spin_hits;
+        hits.set(hits.get().saturating_add(1));
+        self.judge_wait(self.now_ns().saturating_sub(look.began_ns), true);
+    }
+
+    /// A look ran out, `lasted_ns` by the clock from its start, and the activity it was counted from is spent.
+    pub(crate) fn look_ran_out(&self, lasted_ns: u64) {
+        let mut looking = self.looking.get();
+        looking.ran_out(lasted_ns);
+        self.looking.set(looking);
+        self.judge_wait(u64::MAX, false);
+        self.activity_ns.set(None);
+    }
+
+    /// Judges a tracking shard's wait, whose work came `after_ns` from the activity before it, by what a look
+    /// does for it: `found` by one, or as the look it might have been. One that finds the work saves the sleep,
+    /// half of the most it may spend (`look_window`), and the wake the request would have waited for, priced at
+    /// no more than the sleep: a busy host stretches a wake past anything a look could save.
+    pub(crate) fn judge_wait(&self, after_ns: u64, found: bool) {
+        let mut looking = self.looking.get();
+        let Some(most) = self.look_lasts_ns() else {
+            return;
+        };
+        let sleep = most >> 1;
+        let saves = sleep.saturating_add(self.quantum_ns.get().min(sleep));
+        // Found by a look's last ask, the work may have come just past the most it had to spend.
+        let after_ns = if found {
+            after_ns.min(most.saturating_sub(1))
+        } else {
+            after_ns
+        };
+        looking.answered(saves, most, after_ns);
+        self.looking.set(looking);
+    }
+
+    /// How long by the clock a look lasts that spends the most it may; `None` before that is known.
+    pub(crate) fn look_lasts_ns(&self) -> Option<u64> {
+        let window = Some(self.look_window.get()).filter(|window| *window > 0)?;
+        self.looking.get().lasts_ns(window)
     }
 
     /// Marks one period of forward progress of an application loop on this shard, for an observer on any
