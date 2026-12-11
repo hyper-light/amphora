@@ -794,6 +794,9 @@ struct Control {
     // Monotonic clock shared with `ReplicaHandle::drain` so per-peer outgoing busy intervals
     // (`Outgoing::paths`, W3D-3a) are stamped on the same timebase as the owner's steps.
     clock: Clock,
+    /// The clock this member's leases are granted and judged on, by its owner and by a read on
+    /// the caller's thread alike ([`LeaseClock`]).
+    lease_clock: LeaseClock,
     started: Instant,
     snapshot_meter: SnapshotStreamMeter,
 }
@@ -2777,6 +2780,11 @@ fn room_with_redo(
 /// test shell.
 type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
+/// A member's lease clock in nanoseconds, from its shell: the machine's suspend-counting clock
+/// (`hyper_rt::machine::clock::shard_clock_ns`) for the owner thread, as replication.md's
+/// "Decision (W16A-2)" requires; the shell's own clock for a test shell, which moves it.
+type LeaseClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 /// The nanoseconds from `from` to `to` on the owner's clock, none if it went back.
 fn nanos_between(from: Instant, to: Instant) -> u64 {
     u64::try_from(to.saturating_duration_since(from).as_nanos()).unwrap_or(u64::MAX)
@@ -3503,10 +3511,10 @@ impl ReplicaHandle {
             return None;
         }
         let (point, _) = shared.published.load();
-        if shared.lease.serves(
-            hyper_rt::machine::clock::shard_clock_ns(),
-            point.applied_index,
-        ) {
+        if shared
+            .lease
+            .serves((shared.lease_clock)(), point.applied_index)
+        {
             Some(point)
         } else {
             None
@@ -3765,6 +3773,7 @@ pub(super) fn start(
         },
         changed,
         Arc::new(Instant::now),
+        Arc::new(hyper_rt::machine::clock::shard_clock_ns),
         crate::db::MachineDialect::Sqlite,
     )?;
     std::thread::Builder::new()
@@ -3781,6 +3790,7 @@ pub(crate) fn start_postgres(open: ReplicaOpen<'_>) -> Result<ReplicaHandle, Ref
         open,
         Arc::new(Changed::default()),
         Arc::new(Instant::now),
+        Arc::new(hyper_rt::machine::clock::shard_clock_ns),
         crate::db::MachineDialect::Postgres,
     )?;
     std::thread::Builder::new()
@@ -3791,7 +3801,8 @@ pub(crate) fn start_postgres(open: ReplicaOpen<'_>) -> Result<ReplicaHandle, Ref
 }
 
 /// An owner and its handle, not yet running: `start` runs it on the owner thread, and a test
-/// shell steps it itself. `clock` is its shell's; the owner starts at its first reading.
+/// shell steps it itself. `clock` is its shell's; the owner starts at its first reading, and its
+/// leases run on the same clock, so a lease ends only as its test moves that clock.
 #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 fn open(
@@ -3805,6 +3816,7 @@ fn open(
     until: Instant,
     clock: Clock,
 ) -> Result<(Client, Actor, mpsc::Receiver<Envelope>), Refusal> {
+    let lease_clock = lease_clock_of(&clock);
     open_with_dialect(
         ReplicaOpen {
             path,
@@ -3817,14 +3829,28 @@ fn open(
         },
         changed,
         clock,
+        lease_clock,
         crate::db::MachineDialect::Sqlite,
     )
+}
+
+/// A test shell's lease clock: its own clock read in nanoseconds, past the machine clock's reading
+/// at the shell's start, so a lease there ends only as its test moves that clock.
+#[cfg(test)]
+fn lease_clock_of(clock: &Clock) -> LeaseClock {
+    let (origin, opened, read) = (
+        hyper_rt::machine::clock::shard_clock_ns(),
+        clock(),
+        Arc::clone(clock),
+    );
+    Arc::new(move || origin.saturating_add(nanos_between(opened, read())))
 }
 
 fn open_with_dialect(
     open: ReplicaOpen<'_>,
     changed: Arc<Changed>,
     clock: Clock,
+    lease_clock: LeaseClock,
     dialect: crate::db::MachineDialect,
 ) -> Result<(Client, Actor, mpsc::Receiver<Envelope>), Refusal> {
     let ReplicaOpen {
@@ -3868,7 +3894,17 @@ fn open_with_dialect(
         disk: disk_switch(log_path)?,
     };
     open_on(
-        machine, log_owner, file, config, durability, policy, changed, lease, until, clock,
+        machine,
+        log_owner,
+        file,
+        config,
+        durability,
+        policy,
+        changed,
+        lease,
+        until,
+        clock,
+        lease_clock,
     )
 }
 
@@ -4286,6 +4322,7 @@ fn open_on<F: BlockFile + 'static>(
     lease: Owned,
     until: Instant,
     clock: Clock,
+    lease_clock: LeaseClock,
 ) -> Result<(Client, Actor<F>, mpsc::Receiver<Envelope>), Refusal> {
     let mut machine = machine;
     machine.state_class(&durability)?;
@@ -4417,6 +4454,7 @@ fn open_on<F: BlockFile + 'static>(
         sessions: tokens::SessionMeter::default(),
         observed: AtomicU64::new(initial_observed),
         clock: Arc::clone(&clock),
+        lease_clock,
         started: at,
         snapshot_meter: SnapshotStreamMeter::default(),
     });
@@ -5245,16 +5283,15 @@ impl<F: BlockFile + 'static> Actor<F> {
         ];
         held.into_iter().flatten().fold(tick, Instant::min)
     }
-    /// One step at its clock's reading: the input first, then a tick if one is due, the core's
-    /// work, deadlines, and what waits.
     /// The core with its lease clock read now, just before it steps, ticks or judges a read: a
     /// grant starts no earlier than the heartbeat it answers arrived, and a lease is judged at the
     /// moment a read is asked (replication.md, "Decision (W16A-2): leases a follower grants").
     fn clocked(&mut self) -> &mut Durable<F> {
-        self.replica
-            .set_lease_clock(hyper_rt::machine::clock::shard_clock_ns());
+        self.replica.set_lease_clock((self.control.lease_clock)());
         &mut self.replica
     }
+    /// One step at its clock's reading: the input first, then a tick if one is due, the core's
+    /// work, deadlines, and what waits.
     fn run_step(
         &mut self,
         input: Option<Envelope>,
@@ -15829,21 +15866,26 @@ mod tests {
             match self.owner_mut(first).clocked().campaign() {
                 // Members that opened with a term keep the window of the longest lease they may
                 // have granted (replication.md, "Decision (W16A-2)"), each from its first clock
-                // reading: every live member's starts now, and the campaign waits for that stated
-                // deadline, since no clock here moves on its own to campaign again.
+                // reading: every live member's starts now, and every clock here then moves just
+                // through that stated window, as the leases run on these clocks (`open`).
                 Err(hyper_durable::ReplicaError::Refused(hyper_raft::Error::Granted)) => {
-                    let window = self
-                        .owner(first)
-                        .replica
-                        .core()
-                        .raft
-                        .config()
-                        .lease_read
-                        .map_or(0, |lease| lease.lease_duration_ns);
+                    let window = Duration::from_nanos(
+                        self.owner(first)
+                            .replica
+                            .core()
+                            .raft
+                            .config()
+                            .lease_read
+                            .map_or(0, |lease| lease.lease_duration_ns),
+                    );
                     for (owner, _) in self.owners.iter_mut().flatten() {
                         owner.clocked();
                     }
-                    std::thread::sleep(Duration::from_nanos(window));
+                    for owner in 0..self.owners.len() {
+                        if self.owners.get(owner).is_some_and(Option::is_some) {
+                            self.advance(owner, window);
+                        }
+                    }
                     self.owner_mut(first).clocked().campaign().unwrap();
                 }
                 campaigned => campaigned.unwrap(),
@@ -16004,8 +16046,29 @@ mod tests {
                         };
                         (phase, pending.term, pending.leader, pending.until > owner.at)
                     });
+                    let stage = owner.changing.as_ref().map(|changing| match changing.stage {
+                        Stage::Barrier => "barrier".to_string(),
+                        Stage::Raising => "raising".to_string(),
+                        Stage::Proposed { index } => format!("proposed@{index}"),
+                        Stage::Applied => "applied".to_string(),
+                    });
+                    let raft = &owner.replica.core().raft;
+                    let peers: Vec<String> = raft
+                        .tracker()
+                        .iter()
+                        .map(|(id, progress)| {
+                            format!(
+                                "{id}:{:?} m{} n{} p{} full{}",
+                                progress.state,
+                                progress.matched,
+                                progress.next_index,
+                                progress.paused,
+                                progress.inflights.full()
+                            )
+                        })
+                        .collect();
                     format!(
-                        "id {} term {} leader {} leads {} applied {} committed {} last {:?} in_flight {} driving {} pending {phase:?} tail {:?} slot_deferred {} slot_left {:?} slot_holds {} flush_out {} waiting {} floor_inflight {} changing {} transferring {}",
+                        "id {} term {} leader {} leads {} applied {} committed {} last {:?} in_flight {} driving {} pending {phase:?} tail {:?} slot_deferred {} slot_left {:?} slot_holds {} flush_out {} waiting {} floor_inflight {} changing {} transferring {} stage {stage:?} paused {:?} ready {} persisted {} reads_held {} sessions_out {} peers {peers:?}",
                         owner.replica.id(),
                         owner.replica.term(),
                         owner.replica.leader(),
@@ -16024,6 +16087,11 @@ mod tests {
                         owner.floor_inflight,
                         owner.changing.is_some(),
                         owner.transferring.is_some(),
+                        owner.paused(),
+                        owner.replica.core().has_ready(),
+                        log.persisted(),
+                        raft.reads_held(),
+                        owner.sessions.out,
                     )
                 })
                 .collect();
@@ -16268,6 +16336,8 @@ mod tests {
             machine.stand_in_filesystem(0, u64::MAX);
             let base = self.base;
             let read = Arc::clone(&reading);
+            let clock: Clock = Arc::new(move || base + offset(&read));
+            let lease_clock = super::lease_clock_of(&clock);
             let (client, actor, receiver) = super::open_on(
                 machine,
                 log_owner,
@@ -16283,7 +16353,8 @@ mod tests {
                 Arc::new(Changed::default()),
                 machine_lease,
                 self.until(),
-                Arc::new(move || base + offset(&read)),
+                clock,
+                lease_clock,
             )
             .unwrap();
             (client, (self.tapped(actor), receiver))
@@ -25886,6 +25957,7 @@ mod tests {
             machine_lease,
             far(),
             Arc::new(Instant::now),
+            Arc::new(hyper_rt::machine::clock::shard_clock_ns),
         )
         .unwrap();
         // Enforce the descriptor budget (`bound == 1`): holding one active local reader MUST
