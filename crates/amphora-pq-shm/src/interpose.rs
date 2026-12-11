@@ -16,11 +16,13 @@
 
 use std::cell::Cell;
 use std::ffi::{OsStr, c_int, c_void};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use libc::{
@@ -28,15 +30,18 @@ use libc::{
     timespec, timeval,
 };
 
-use crate::adaptive::{Spending, Wait};
+use crate::adaptive::{Costs, Spending, Wait};
 use crate::clock::host_clock_ns;
+#[cfg(test)]
+use crate::discovery::resolve_candidates;
 use crate::discovery::{
-    ConnectTarget, ShmEnvConfig, parse_ipv4_loopback, parse_ipv6_loopback, resolve_candidates,
+    CandidateTrust, ConnectTarget, PG_SSL_REQUEST, ShmCandidate, ShmEnvConfig, parse_ipv4_loopback,
+    parse_ipv6_loopback, resolve_typed_candidates,
 };
 use crate::layout::{RingSide, ShmError};
 use crate::os_unix;
 use crate::real_unix;
-use crate::stream::{ParkGuard, ShmCore, ShmIoState, verify_shm_header};
+use crate::stream::{ParkGuard, ShmCore, ShmRxState, ShmTxState, verify_shm_header};
 
 /// Format: 256 descriptors per leaf page (`1 << 8`), 4096 directory entries (`1 << 12`) covering
 /// `1,048,576` fds (Linux `NR_OPEN` / macOS max open files) with zero upfront heap allocation.
@@ -49,23 +54,52 @@ const MAX_TRACKED_FDS: usize = DIR_SIZE * LEAF_SIZE;
 /// Stack inline watch limit for `poll`/`select` (larger sets spill cleanly to `Vec`).
 const INLINE_WATCHES: usize = 64;
 
+/// Entry stored in the lock-free per-fd table.
+#[derive(Clone)]
+enum FdEntry {
+    Connected(Arc<ShmFdConn>),
+    Pending(Arc<PendingConnect>),
+}
+
+impl FdEntry {
+    #[inline]
+    fn owner_pid(&self) -> libc::pid_t {
+        match self {
+            Self::Connected(c) => c.owner_pid,
+            Self::Pending(p) => p.owner_pid,
+        }
+    }
+
+    #[inline]
+    fn fork_gen(&self) -> u64 {
+        match self {
+            Self::Connected(c) => c.fork_gen,
+            Self::Pending(p) => p.fork_gen,
+        }
+    }
+}
+
 /// Cache-line-aligned per-fd holder eliminating false sharing across concurrent client threads.
 #[repr(align(128))]
 struct FdSlot {
-    /// Lightweight per-fd spin guard protecting only the `Option<Arc<ShmFdConn>>` pointer swap.
+    /// Lock-free generation tag (`0` when empty; `entry.fork_gen()` when occupied) so passthrough
+    /// lookups and forked-child `close(2)` never acquire `lock` or touch the allocator.
+    owner_gen: AtomicU64,
+    /// Lightweight per-fd spin guard protecting only the `Option<FdEntry>` pointer swap.
     /// Never held across any I/O or blocking syscall.
     lock: AtomicBool,
-    conn: std::cell::UnsafeCell<Option<Arc<ShmFdConn>>>,
+    entry: std::cell::UnsafeCell<Option<FdEntry>>,
 }
 
-// SAFETY: `conn` is accessed exclusively while holding `lock`.
+// SAFETY: `entry` is accessed exclusively while holding `lock`.
 unsafe impl Sync for FdSlot {}
 
 impl FdSlot {
     fn new() -> Self {
         Self {
+            owner_gen: AtomicU64::new(0),
             lock: AtomicBool::new(false),
-            conn: std::cell::UnsafeCell::new(None),
+            entry: std::cell::UnsafeCell::new(None),
         }
     }
 
@@ -86,27 +120,28 @@ impl FdSlot {
     }
 
     #[inline]
-    fn get_cloned(&self) -> Option<Arc<ShmFdConn>> {
+    fn get_cloned(&self) -> Option<FdEntry> {
+        if self.owner_gen.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         self.acquire();
-        // SAFETY: `self.lock` guarantees exclusive access to `self.conn`.
-        let out = unsafe { (*self.conn.get()).clone() };
+        // SAFETY: `self.lock` guarantees exclusive access to `self.entry`.
+        let out = unsafe { (*self.entry.get()).clone() };
         self.release();
         out
     }
 
     #[inline]
-    fn is_occupied(&self) -> bool {
-        self.acquire();
-        // SAFETY: `self.lock` guarantees exclusive access to `self.conn`.
-        let occupied = unsafe { (*self.conn.get()).is_some() };
-        self.release();
-        occupied
+    fn is_occupied_for_gen(&self, expected_gen: u64) -> bool {
+        self.owner_gen.load(Ordering::Acquire) == expected_gen
     }
 
-    fn replace(&self, next: Option<Arc<ShmFdConn>>) -> Option<Arc<ShmFdConn>> {
+    fn replace(&self, next: Option<FdEntry>) -> Option<FdEntry> {
+        let next_gen = next.as_ref().map_or(0, FdEntry::fork_gen);
         self.acquire();
-        // SAFETY: `self.lock` guarantees exclusive access to `self.conn`.
-        let prev = unsafe { std::mem::replace(&mut *self.conn.get(), next) };
+        // SAFETY: `self.lock` guarantees exclusive access to `self.entry`.
+        let prev = unsafe { std::mem::replace(&mut *self.entry.get(), next) };
+        self.owner_gen.store(next_gen, Ordering::Release);
         self.release();
         prev
     }
@@ -127,11 +162,34 @@ static FD_DIR: [AtomicPtr<LeafPage>; DIR_SIZE] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; DIR_SIZE];
 
 static UPGRADE_COUNT: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "linux")]
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+static FORK_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-/// Snapshot of a caller's original loopback `sockaddr` saved across TCP->SHM upgrades so
-/// `getpeername(2)` / `getsockname(2)` keep returning the expected `AF_INET`/`AF_INET6` endpoint.
+extern "C" fn after_fork_child() {
+    FORK_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+fn ensure_atfork_registered() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    let _ = ONCE.get_or_init(|| {
+        // SAFETY: `after_fork_child` only performs an async-signal-safe atomic increment.
+        let _ = unsafe { libc::pthread_atfork(None, None, Some(after_fork_child)) };
+    });
+}
+
+#[inline]
+fn current_fork_gen() -> u64 {
+    FORK_GENERATION.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn current_pid() -> libc::pid_t {
+    // SAFETY: `getpid(2)` is always safe and async-signal-safe.
+    unsafe { libc::getpid() }
+}
+
+/// Snapshot of a caller's original `sockaddr` saved across upgrades/pending handshakes so
+/// `getpeername(2)` / `getsockname(2)` and fallback `connect(2)` keep the exact target endpoint.
 #[derive(Clone, Copy)]
 struct SavedSockAddr {
     bytes: [u8; std::mem::size_of::<libc::sockaddr_storage>()],
@@ -157,6 +215,19 @@ impl SavedSockAddr {
             bytes,
             len: addrlen,
         })
+    }
+
+    fn as_sockaddr_ptr(&self) -> *const sockaddr {
+        self.bytes.as_ptr().cast::<sockaddr>()
+    }
+
+    fn family(&self) -> Option<c_int> {
+        if usize::try_from(self.len).unwrap_or(0) < std::mem::size_of::<libc::sa_family_t>() {
+            return None;
+        }
+        // SAFETY: `bytes` is zero-initialized and at least `size_of::<sa_family_t>()` bytes.
+        let sa = unsafe { &*self.as_sockaddr_ptr() };
+        Some(i32::from(sa.sa_family))
     }
 
     unsafe fn copy_to(&self, dst: *mut sockaddr, dst_len: *mut socklen_t) -> c_int {
@@ -212,9 +283,41 @@ fn lookup_slot(fd: RawFd) -> Option<&'static FdSlot> {
     Some(unsafe { &*slot_ptr })
 }
 
+enum LookupEntry {
+    None,
+    Entry(FdEntry),
+    /// Inherited parent SHM descriptor still open inside a forked child process.
+    ForeignChild,
+}
+
+#[inline]
+fn lookup_entry(fd: RawFd) -> LookupEntry {
+    let Some(slot) = lookup_slot(fd) else {
+        return LookupEntry::None;
+    };
+    let Some(entry) = slot.get_cloned() else {
+        return LookupEntry::None;
+    };
+    if entry.fork_gen() == current_fork_gen() {
+        return LookupEntry::Entry(entry);
+    }
+    // Slow path (only inside a forked child): check whether `fd` was recycled after `closefrom`.
+    if let FdEntry::Connected(ref conn) = entry
+        && let Some(saved_id) = conn.doorbell_dev_ino
+        && os_unix::fd_dev_ino(fd) != Some(saved_id)
+    {
+        let _ = slot.replace(None);
+        return LookupEntry::None;
+    }
+    LookupEntry::ForeignChild
+}
+
 #[inline]
 fn lookup_conn(fd: RawFd) -> Option<Arc<ShmFdConn>> {
-    lookup_slot(fd)?.get_cloned()
+    match lookup_entry(fd) {
+        LookupEntry::Entry(FdEntry::Connected(c)) => Some(c),
+        _ => None,
+    }
 }
 
 fn get_or_alloc_slot(fd: RawFd) -> Option<&'static FdSlot> {
@@ -261,48 +364,294 @@ fn get_or_alloc_slot(fd: RawFd) -> Option<&'static FdSlot> {
     Some(unsafe { &*slot_ptr })
 }
 
-fn register_conn(fd: RawFd, conn: Arc<ShmFdConn>) -> Option<Arc<ShmFdConn>> {
-    get_or_alloc_slot(fd).and_then(|slot| slot.replace(Some(conn)))
+fn register_entry(fd: RawFd, entry: FdEntry) -> Option<FdEntry> {
+    ensure_atfork_registered();
+    get_or_alloc_slot(fd).and_then(|slot| slot.replace(Some(entry)))
 }
 
-fn remove_conn(fd: RawFd) -> Option<Arc<ShmFdConn>> {
+fn remove_entry(fd: RawFd) -> Option<FdEntry> {
     lookup_slot(fd).and_then(|slot| slot.replace(None))
 }
 
 /// Shared connection state stored behind an `Arc` in the lock-free fd table.
 ///
-/// `core` provides lock-free atomic readiness checks and Dekker parking flags; `io` serializes
-/// ring cursor mutations without ever being held across kernel waits.
+/// `core` provides lock-free atomic readiness checks and Dekker parking flags; `tx` and `rx`
+/// serialize their independent SPSC rings separately so full-duplex blocking `recv` and concurrent
+/// `send` never block each other; `costs` is only locked for nanoseconds outside waits.
 #[repr(align(128))]
 struct ShmFdConn {
-    #[cfg(target_os = "linux")]
     conn_id: u64,
+    owner_pid: libc::pid_t,
+    fork_gen: u64,
+    doorbell_dev_ino: Option<(u64, u64)>,
     orig_peer: Option<SavedSockAddr>,
+    ssl_probed: AtomicBool,
     core: ShmCore,
-    io: Mutex<ShmIoState>,
+    tx: Mutex<ShmTxState>,
+    rx: Mutex<ShmRxState>,
+    costs: Mutex<Costs>,
 }
 
 impl ShmFdConn {
-    fn new(core: ShmCore, orig_peer: Option<SavedSockAddr>) -> Self {
+    fn new(
+        core: ShmCore,
+        orig_peer: Option<SavedSockAddr>,
+        is_loopback_tcp: bool,
+        doorbell_dev_ino: Option<(u64, u64)>,
+    ) -> Self {
         Self {
-            #[cfg(target_os = "linux")]
             conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
+            owner_pid: current_pid(),
+            fork_gen: current_fork_gen(),
+            doorbell_dev_ino,
             orig_peer,
+            ssl_probed: AtomicBool::new(!is_loopback_tcp),
             core,
-            io: Mutex::new(ShmIoState::new()),
+            tx: Mutex::new(ShmTxState::new()),
+            rx: Mutex::new(ShmRxState::new()),
+            costs: Mutex::new(Costs::new()),
         }
     }
 
-    fn lock_io(&self) -> std::sync::MutexGuard<'_, ShmIoState> {
-        match self.io.lock() {
+    fn lock_tx(&self) -> std::sync::MutexGuard<'_, ShmTxState> {
+        match self.tx.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn lock_rx(&self) -> std::sync::MutexGuard<'_, ShmRxState> {
+        match self.rx.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn lock_costs(&self) -> std::sync::MutexGuard<'_, Costs> {
+        match self.costs.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
     }
 
     fn close_if_last(conn: Arc<Self>, fd: RawFd) {
+        if current_pid() != conn.owner_pid {
+            return;
+        }
         if Arc::strong_count(&conn) == 1 {
             conn.core.close_with_fd(fd);
+        }
+    }
+}
+
+fn close_replaced_entry(prev: FdEntry, fd: RawFd) {
+    if let FdEntry::Connected(conn) = prev {
+        ShmFdConn::close_if_last(conn, fd);
+    }
+}
+
+#[derive(Clone)]
+enum PendingResult {
+    Promoted(Arc<ShmFdConn>),
+    FallbackConnected,
+    FallbackInProgress,
+    Failed(c_int),
+}
+
+struct PendingState {
+    handshake: Option<os_unix::NonBlockingHandshake>,
+    active_shm_path: Option<PathBuf>,
+    target_desc: Option<String>,
+    remaining_candidates: Vec<ShmCandidate>,
+    next_candidate: usize,
+    expected_tcp_port: Option<u16>,
+    finished: Option<PendingResult>,
+}
+
+/// Non-blocking `EINPROGRESS` SHM upgrade state machine driven by the caller's `poll` / `select` /
+/// `kevent` / `epoll` loop, honoring arbitrary `connect_timeout` deadlines.
+struct PendingConnect {
+    owner_pid: libc::pid_t,
+    fork_gen: u64,
+    orig_addr: SavedSockAddr,
+    is_loopback_tcp: bool,
+    orig_fd_flags: c_int,
+    nonblocking: AtomicBool,
+    ctrl_fd_cache: AtomicI32,
+    ctrl_connecting_cache: AtomicBool,
+    state: Mutex<PendingState>,
+}
+
+impl PendingConnect {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, PendingState> {
+        match self.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    #[inline]
+    fn ctrl_fd(&self) -> RawFd {
+        self.ctrl_fd_cache.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn is_ctrl_connecting(&self) -> bool {
+        self.ctrl_connecting_cache.load(Ordering::Acquire)
+    }
+
+    fn take_failed_errno(&self) -> Option<c_int> {
+        let mut st = self.lock_state();
+        if let Some(PendingResult::Failed(err)) = st.finished {
+            st.finished = Some(PendingResult::Failed(0));
+            return Some(err);
+        }
+        None
+    }
+
+    /// Advances the pending SHM handshake without blocking. Returns `None` while still waiting
+    /// on the server, or `Some(PendingResult)` once promoted to SHM or fallen back to real OS `connect`.
+    fn try_advance(&self, fd: RawFd) -> Option<PendingResult> {
+        let mut st = self.lock_state();
+        if let Some(ref res) = st.finished {
+            return Some(res.clone());
+        }
+        loop {
+            if let Some(hs) = st.handshake.as_mut() {
+                match hs.poll_step() {
+                    Ok(None) => {
+                        self.ctrl_connecting_cache
+                            .store(hs.is_ctrl_connecting(), Ordering::Release);
+                        return None;
+                    }
+                    Ok(Some((mapping, ctrl, ring_bytes))) => {
+                        if verify_shm_header(&mapping, ring_bytes).is_ok() {
+                            // SAFETY: `ctrl` and `fd` are both valid open descriptors.
+                            let dup_rc = unsafe { real_unix::dup2(ctrl.as_raw_fd(), fd) };
+                            drop(ctrl);
+                            if dup_rc >= 0 {
+                                if self.orig_fd_flags >= 0
+                                    && (self.orig_fd_flags & libc::FD_CLOEXEC) != 0
+                                {
+                                    // SAFETY: restoring `FD_CLOEXEC` cleared by POSIX `dup2`.
+                                    let _ = unsafe {
+                                        real_unix::fcntl_int(fd, libc::F_SETFD, libc::FD_CLOEXEC)
+                                    };
+                                }
+                                let dev_ino = os_unix::fd_dev_ino(fd);
+                                let saved_peer = if self.is_loopback_tcp {
+                                    Some(self.orig_addr)
+                                } else {
+                                    None
+                                };
+                                let core = ShmCore::new(
+                                    mapping,
+                                    os_unix::WakeChannel::from_borrowed(fd),
+                                    RingSide::Peer,
+                                    ring_bytes,
+                                    self.nonblocking.load(Ordering::Acquire),
+                                );
+                                let conn = Arc::new(ShmFdConn::new(
+                                    core,
+                                    saved_peer,
+                                    self.is_loopback_tcp,
+                                    dev_ino,
+                                ));
+                                let _ = register_entry(fd, FdEntry::Connected(Arc::clone(&conn)));
+                                UPGRADE_COUNT.fetch_add(1, Ordering::Relaxed);
+                                if debug_log_enabled()
+                                    && let Some(ref p) = st.active_shm_path
+                                {
+                                    let tdesc = st.target_desc.as_deref().unwrap_or("?");
+                                    debug_log(&format!(
+                                        "[amphora-pq-shm] upgraded fd={fd} ({tdesc}) -> {}\n",
+                                        p.display()
+                                    ));
+                                }
+                                st.handshake = None;
+                                st.active_shm_path = None;
+                                self.ctrl_fd_cache.store(-1, Ordering::Release);
+                                let res = PendingResult::Promoted(conn);
+                                st.finished = Some(res.clone());
+                                return Some(res);
+                            }
+                        }
+                        st.handshake = None;
+                        st.active_shm_path = None;
+                        self.ctrl_fd_cache.store(-1, Ordering::Release);
+                    }
+                    Err(err) => {
+                        if debug_log_enabled()
+                            && let Some(ref p) = st.active_shm_path
+                        {
+                            let tdesc = st.target_desc.as_deref().unwrap_or("?");
+                            debug_log(&format!(
+                                "[amphora-pq-shm] fallback fd={fd} ({tdesc} -> {}): {err}\n",
+                                p.display()
+                            ));
+                        }
+                        st.handshake = None;
+                        st.active_shm_path = None;
+                        self.ctrl_fd_cache.store(-1, Ordering::Release);
+                    }
+                }
+            }
+
+            if let Some(cand) = st.remaining_candidates.get(st.next_candidate).cloned() {
+                st.next_candidate = st.next_candidate.saturating_add(1);
+                let verify_owner = cand.trust != CandidateTrust::ExplicitPath;
+                let tcp_port = if cand.trust == CandidateTrust::AmbientDefaultDir {
+                    st.expected_tcp_port
+                } else {
+                    None
+                };
+                match os_unix::NonBlockingHandshake::start(&cand.path, verify_owner, tcp_port) {
+                    Ok(hs) => {
+                        self.ctrl_fd_cache
+                            .store(hs.ctrl_fd().unwrap_or(-1), Ordering::Release);
+                        self.ctrl_connecting_cache
+                            .store(hs.is_ctrl_connecting(), Ordering::Release);
+                        st.handshake = Some(hs);
+                        st.active_shm_path = Some(cand.path);
+                        continue;
+                    }
+                    Err(err) => {
+                        if debug_log_enabled() {
+                            let tdesc = st.target_desc.as_deref().unwrap_or("?");
+                            debug_log(&format!(
+                                "[amphora-pq-shm] fallback fd={fd} ({tdesc} -> {}): {err}\n",
+                                cand.path.display()
+                            ));
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // No SHM candidate succeeded: fall back cleanly to the real OS connect on untouched `fd`.
+            // SAFETY: `self.orig_addr` holds the caller's original validated `sockaddr` bytes.
+            let rc = unsafe {
+                real_unix::connect(fd, self.orig_addr.as_sockaddr_ptr(), self.orig_addr.len)
+            };
+            if rc == 0 {
+                let _ = remove_entry(fd);
+                let res = PendingResult::FallbackConnected;
+                st.finished = Some(res.clone());
+                return Some(res);
+            }
+            let code = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::ECONNREFUSED);
+            if code == libc::EINPROGRESS || code == libc::EALREADY {
+                let _ = remove_entry(fd);
+                let res = PendingResult::FallbackInProgress;
+                st.finished = Some(res.clone());
+                return Some(res);
+            }
+            // Keep `Pending` entry briefly so `getsockopt(SO_ERROR)` reports the exact connect errno.
+            let res = PendingResult::Failed(code);
+            st.finished = Some(res.clone());
+            return Some(res);
         }
     }
 }
@@ -474,20 +823,35 @@ fn pg_connect_timeout_from_env() -> Option<Duration> {
     (secs > 0).then(|| Duration::from_secs(secs))
 }
 
-fn try_upgrade_connect(
+enum UpgradeOutcome {
+    Connected,
+    InProgress,
+    Fallback,
+}
+
+fn try_upgrade_connect_blocking(
     fd: RawFd,
-    shm_path: &Path,
+    cand: &ShmCandidate,
+    expected_tcp_port: Option<u16>,
     orig_peer: Option<SavedSockAddr>,
+    is_loopback_tcp: bool,
+    orig_fd_flags: c_int,
 ) -> Result<(), ShmError> {
-    // Preserve caller's original `FD_CLOEXEC` and `O_NONBLOCK` flags configured before `connect()`.
-    // SAFETY: querying flags on caller's open socket fd.
-    let orig_fd_flags = unsafe { real_unix::fcntl_0(fd, libc::F_GETFD) };
-    // SAFETY: querying status flags on caller's open socket fd.
-    let orig_fl_flags = unsafe { real_unix::fcntl_0(fd, libc::F_GETFL) };
-    let nonblocking = orig_fl_flags >= 0 && (orig_fl_flags & libc::O_NONBLOCK) != 0;
+    let verify_owner = cand.trust != CandidateTrust::ExplicitPath;
+    if verify_owner {
+        os_unix::validate_discovered_socket_owner(&cand.path)?;
+    }
+    let tcp_port_check = if cand.trust == CandidateTrust::AmbientDefaultDir {
+        expected_tcp_port
+    } else {
+        None
+    };
 
     let timeout = pg_connect_timeout_from_env();
-    let ctrl = os_unix::connect_ctrl_blocking(shm_path, timeout)?;
+    let ctrl = os_unix::connect_ctrl_blocking(&cand.path, timeout)?;
+    if verify_owner || tcp_port_check.is_some() {
+        os_unix::verify_connected_peer_identity(ctrl.as_raw_fd(), tcp_port_check)?;
+    }
     let (mapping, ctrl, ring_bytes) = os_unix::client_handshake(ctrl, timeout)?;
     verify_shm_header(&mapping, ring_bytes)?;
 
@@ -506,19 +870,225 @@ fn try_upgrade_connect(
         let _ = unsafe { real_unix::fcntl_int(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
 
+    let dev_ino = os_unix::fd_dev_ino(fd);
     let core = ShmCore::new(
         mapping,
         os_unix::WakeChannel::from_borrowed(fd),
         RingSide::Peer,
         ring_bytes,
-        nonblocking,
+        false,
     );
-    let conn = Arc::new(ShmFdConn::new(core, orig_peer));
-    if let Some(prev) = register_conn(fd, conn) {
-        ShmFdConn::close_if_last(prev, fd);
+    let conn = Arc::new(ShmFdConn::new(core, orig_peer, is_loopback_tcp, dev_ino));
+    if let Some(prev) = register_entry(fd, FdEntry::Connected(conn)) {
+        close_replaced_entry(prev, fd);
     }
     UPGRADE_COUNT.fetch_add(1, Ordering::Relaxed);
     Ok(())
+}
+
+fn try_upgrade_connect_nonblocking(
+    fd: RawFd,
+    candidates: Vec<ShmCandidate>,
+    expected_tcp_port: Option<u16>,
+    saved_orig: SavedSockAddr,
+    is_loopback_tcp: bool,
+    orig_fd_flags: c_int,
+    target: &ConnectTarget,
+) -> UpgradeOutcome {
+    for (idx, cand) in candidates.iter().enumerate() {
+        let verify_owner = cand.trust != CandidateTrust::ExplicitPath;
+        let tcp_port_check = if cand.trust == CandidateTrust::AmbientDefaultDir {
+            expected_tcp_port
+        } else {
+            None
+        };
+        let mut hs =
+            match os_unix::NonBlockingHandshake::start(&cand.path, verify_owner, tcp_port_check) {
+                Ok(h) => h,
+                Err(err) => {
+                    if debug_log_enabled() {
+                        debug_log(&format!(
+                            "[amphora-pq-shm] fallback fd={fd} ({target:?} -> {}): {err}\n",
+                            cand.path.display()
+                        ));
+                    }
+                    continue;
+                }
+            };
+
+        // Run one immediate non-blocking step so fast servers upgrade synchronously when ready.
+        match hs.poll_step() {
+            Ok(Some((mapping, ctrl, ring_bytes))) => {
+                if verify_shm_header(&mapping, ring_bytes).is_err() {
+                    continue;
+                }
+                // SAFETY: `ctrl` and `fd` are both valid open descriptors.
+                if unsafe { real_unix::dup2(ctrl.as_raw_fd(), fd) } < 0 {
+                    continue;
+                }
+                drop(ctrl);
+                if orig_fd_flags >= 0 && (orig_fd_flags & libc::FD_CLOEXEC) != 0 {
+                    // SAFETY: restoring `FD_CLOEXEC` cleared by POSIX `dup2`.
+                    let _ = unsafe { real_unix::fcntl_int(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+                }
+                let dev_ino = os_unix::fd_dev_ino(fd);
+                let orig_peer = if is_loopback_tcp {
+                    Some(saved_orig)
+                } else {
+                    None
+                };
+                let core = ShmCore::new(
+                    mapping,
+                    os_unix::WakeChannel::from_borrowed(fd),
+                    RingSide::Peer,
+                    ring_bytes,
+                    true,
+                );
+                let conn = Arc::new(ShmFdConn::new(core, orig_peer, is_loopback_tcp, dev_ino));
+                if let Some(prev) = register_entry(fd, FdEntry::Connected(conn)) {
+                    close_replaced_entry(prev, fd);
+                }
+                UPGRADE_COUNT.fetch_add(1, Ordering::Relaxed);
+                if debug_log_enabled() {
+                    debug_log(&format!(
+                        "[amphora-pq-shm] upgraded fd={fd} ({target:?}) -> {}\n",
+                        cand.path.display()
+                    ));
+                }
+                return UpgradeOutcome::Connected;
+            }
+            Ok(None) => {
+                // Handshake not immediately available: return `EINPROGRESS` and drive via caller's
+                // `poll`/`select`/`kevent`/`epoll` loop so `connect_timeout` is honored exactly.
+                let ctrl_fd = hs.ctrl_fd().unwrap_or(-1);
+                let ctrl_conn = hs.is_ctrl_connecting();
+                let remaining = candidates
+                    .get(idx.saturating_add(1)..)
+                    .map(<[ShmCandidate]>::to_vec)
+                    .unwrap_or_default();
+                let pending = Arc::new(PendingConnect {
+                    owner_pid: current_pid(),
+                    fork_gen: current_fork_gen(),
+                    orig_addr: saved_orig,
+                    is_loopback_tcp,
+                    orig_fd_flags,
+                    nonblocking: AtomicBool::new(true),
+                    ctrl_fd_cache: AtomicI32::new(ctrl_fd),
+                    ctrl_connecting_cache: AtomicBool::new(ctrl_conn),
+                    state: Mutex::new(PendingState {
+                        handshake: Some(hs),
+                        active_shm_path: Some(cand.path.clone()),
+                        target_desc: if debug_log_enabled() {
+                            Some(format!("{target:?}"))
+                        } else {
+                            None
+                        },
+                        remaining_candidates: remaining,
+                        next_candidate: 0,
+                        expected_tcp_port,
+                        finished: None,
+                    }),
+                });
+                if let Some(prev) = register_entry(fd, FdEntry::Pending(pending)) {
+                    close_replaced_entry(prev, fd);
+                }
+                return UpgradeOutcome::InProgress;
+            }
+            Err(err) => {
+                if debug_log_enabled() {
+                    debug_log(&format!(
+                        "[amphora-pq-shm] fallback fd={fd} ({target:?} -> {}): {err}\n",
+                        cand.path.display()
+                    ));
+                }
+            }
+        }
+    }
+    UpgradeOutcome::Fallback
+}
+
+/// Probes the original loopback TCP server on a newly upgraded connection's first `SSLRequest`.
+/// If the server supports TLS (`'S'`), hot-swaps `fd` onto that live TCP socket (leaving `'S'`
+/// unread via `MSG_PEEK`) so TLS negotiation succeeds transparently over TCP.
+fn try_tls_tcp_handoff(fd: RawFd, conn: &ShmFdConn) -> bool {
+    let Some(saved) = conn.orig_peer else {
+        return false;
+    };
+    let Some(family) = saved.family() else {
+        return false;
+    };
+    // SAFETY: creating a plain TCP socket matching `saved`'s address family.
+    let raw = unsafe { libc::socket(family, libc::SOCK_STREAM, 0) };
+    if raw < 0 {
+        return false;
+    }
+    // SAFETY: `raw` is a fresh open fd owned exclusively here.
+    let tcp_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: setting `FD_CLOEXEC` on our temporary probe socket.
+    let _ = unsafe { real_unix::fcntl_int(tcp_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    // SAFETY: connecting to `saved` loopback TCP endpoint via non-interposed `connect(2)`.
+    if unsafe { real_unix::connect(tcp_fd.as_raw_fd(), saved.as_sockaddr_ptr(), saved.len) } != 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    let send_flags = libc::MSG_NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let send_flags = 0;
+    // SAFETY: sending the 8-byte `SSLRequest` packet on our live probe TCP socket.
+    let sent = unsafe {
+        real_unix::send(
+            tcp_fd.as_raw_fd(),
+            PG_SSL_REQUEST.as_ptr().cast::<c_void>(),
+            PG_SSL_REQUEST.len(),
+            send_flags,
+        )
+    };
+    if sent != isize::try_from(PG_SSL_REQUEST.len()).unwrap_or(8) {
+        return false;
+    }
+    let mut reply = [0u8; 1];
+    // SAFETY: peeking 1-byte `'S'` / `'N'` SSL reply without consuming it from the kernel buffer.
+    let got = unsafe {
+        real_unix::recv(
+            tcp_fd.as_raw_fd(),
+            reply.as_mut_ptr().cast::<c_void>(),
+            1,
+            libc::MSG_PEEK,
+        )
+    };
+    if got != 1 || reply[0] != b'S' {
+        return false;
+    }
+
+    // Server supports TLS: cleanly close the unused SHM channel BEFORE `dup2` replaces `fd`.
+    // SAFETY: querying caller's `FD_CLOEXEC` flag before `dup2`.
+    let orig_fd_flags = unsafe { real_unix::fcntl_0(fd, libc::F_GETFD) };
+    let nonblock = conn.core.nonblocking.load(Ordering::Acquire);
+    conn.core.close_with_fd(fd);
+    let _ = remove_entry(fd);
+    // SAFETY: atomically replacing `fd` with the live TCP socket holding unread `'S'`.
+    if unsafe { real_unix::dup2(tcp_fd.as_raw_fd(), fd) } < 0 {
+        return false;
+    }
+    drop(tcp_fd);
+    if orig_fd_flags >= 0 && (orig_fd_flags & libc::FD_CLOEXEC) != 0 {
+        // SAFETY: restoring `FD_CLOEXEC` cleared by POSIX `dup2`.
+        let _ = unsafe { real_unix::fcntl_int(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    if nonblock {
+        // SAFETY: querying status flags on `fd` to restore caller's `O_NONBLOCK`.
+        let fl = unsafe { real_unix::fcntl_0(fd, libc::F_GETFL) };
+        if fl >= 0 {
+            // SAFETY: restoring `O_NONBLOCK` on the swapped TCP socket.
+            let _ = unsafe { real_unix::fcntl_int(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) };
+        }
+    }
+    if debug_log_enabled() {
+        debug_log(&format!(
+            "[amphora-pq-shm] tls fallback fd={fd} -> switched to loopback TCP\n"
+        ));
+    }
+    true
 }
 
 fn map_shm_errno(err: &ShmError) -> c_int {
@@ -555,17 +1125,18 @@ fn shm_recv_common(
     let nonblock =
         conn.core.nonblocking.load(Ordering::Acquire) || (flags & libc::MSG_DONTWAIT) != 0;
 
-    let mut io = conn.lock_io();
+    let mut rx = conn.lock_rx();
+    let mut costs = &conn.costs;
     let res = if nonblock {
-        match io.try_recv_stream(&conn.core, dst, peek, fd) {
+        match rx.try_recv_stream(&conn.core, dst, peek, &mut costs, fd) {
             Ok(Some(n)) => Ok(n),
             Ok(None) => Err(ShmError::WouldBlock),
             Err(e) => Err(e),
         }
     } else {
-        io.recv_blocking(&conn.core, dst, peek, None, fd)
+        rx.recv_blocking(&conn.core, dst, peek, None, &mut costs, fd)
     };
-    drop(io);
+    drop(rx);
 
     match res {
         Ok(n) => ssize_t::try_from(n).unwrap_or(ssize_t::MAX),
@@ -592,16 +1163,29 @@ fn shm_send_common(
     }
     // SAFETY: caller passed a live readable buffer of `len` bytes.
     let src = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) };
+
+    if !conn.ssl_probed.load(Ordering::Relaxed)
+        && conn
+            .ssl_probed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        && src == PG_SSL_REQUEST
+        && try_tls_tcp_handoff(fd, conn)
+    {
+        return ssize_t::try_from(src.len()).unwrap_or(8);
+    }
+
     let nonblock =
         conn.core.nonblocking.load(Ordering::Acquire) || (flags & libc::MSG_DONTWAIT) != 0;
 
-    let mut io = conn.lock_io();
+    let mut tx = conn.lock_tx();
+    let mut costs = &conn.costs;
     let res = if nonblock {
-        io.try_send_stream(&conn.core, src, fd)
+        tx.try_send_stream(&conn.core, src, &mut costs, fd)
     } else {
-        io.send_blocking(&conn.core, src, None, fd)
+        tx.send_blocking(&conn.core, src, None, &mut costs, fd)
     };
-    drop(io);
+    drop(tx);
 
     match res {
         Ok(n) => ssize_t::try_from(n).unwrap_or(ssize_t::MAX),
@@ -833,9 +1417,9 @@ fn poll_all_shm(watches: &WatchList, timeout: Option<Duration>, out_revents: &mu
                         if out_revents.get(w.idx).copied().unwrap_or(0) != 0
                             && !w.conn.core.cached_at_max_credit.load(Ordering::Relaxed)
                         {
-                            let mut io = w.conn.lock_io();
-                            io.costs.answered(look_window, looked);
-                            w.conn.core.sync_cost_cache(&mut io.costs);
+                            let mut costs = w.conn.lock_costs();
+                            costs.answered(look_window, looked);
+                            w.conn.core.sync_cost_cache(&mut costs);
                         }
                     }
                     return found;
@@ -847,8 +1431,9 @@ fn poll_all_shm(watches: &WatchList, timeout: Option<Duration>, out_revents: &mu
             let lasted = now.saturating_sub(began_ns);
             for w in watches.iter() {
                 if w.conn.core.should_look().is_some() {
-                    let mut io = w.conn.lock_io();
-                    io.costs.looking.ran_out(lasted);
+                    let mut costs = w.conn.lock_costs();
+                    costs.looking.ran_out(lasted);
+                    w.conn.core.sync_cost_cache(&mut costs);
                 }
             }
             if deadline.is_some_and(|end| Instant::now() >= end) {
@@ -951,7 +1536,7 @@ fn poll_all_shm(watches: &WatchList, timeout: Option<Duration>, out_revents: &mu
         // Measure OS sleep CPU cost when due on the primary connection and propagate to siblings.
         let measure_sleep = watches
             .first()
-            .is_some_and(|w| w.conn.lock_io().costs.sleep.due());
+            .is_some_and(|w| w.conn.core.cached_sleep_due.load(Ordering::Relaxed));
         let cpu_before = if measure_sleep {
             crate::clock::thread_cpu_now()
         } else {
@@ -992,18 +1577,18 @@ fn poll_all_shm(watches: &WatchList, timeout: Option<Duration>, out_revents: &mu
                 }
             }
             if let Some(cost_ns) = measured_sleep {
-                let mut io = w.conn.lock_io();
-                if rev != 0 || io.costs.sleep.mean_ns().is_none() {
-                    io.costs.sleep.record(cost_ns);
+                let mut costs = w.conn.lock_costs();
+                if rev != 0 || costs.sleep.mean_ns().is_none() {
+                    costs.sleep.record(cost_ns);
                 }
                 if rev != 0 {
-                    io.costs.woke(wait_meta, w.conn.core.peer_rang());
+                    costs.woke(wait_meta, w.conn.core.peer_rang());
                 }
-                w.conn.core.sync_cost_cache(&mut io.costs);
+                w.conn.core.sync_cost_cache(&mut costs);
             } else if rev != 0 {
-                let mut io = w.conn.lock_io();
-                io.costs.woke(wait_meta, w.conn.core.peer_rang());
-                w.conn.core.sync_cost_cache(&mut io.costs);
+                let mut costs = w.conn.lock_costs();
+                costs.woke(wait_meta, w.conn.core.peer_rang());
+                w.conn.core.sync_cost_cache(&mut costs);
             }
         }
 
@@ -1195,6 +1780,198 @@ fn poll_mixed(fds: &mut [pollfd], watches: &WatchList, timeout: Option<Duration>
     }
 }
 
+struct PendingWatch {
+    idx: usize,
+    fd: RawFd,
+    orig_events: i16,
+    pending: Arc<PendingConnect>,
+}
+
+fn pending_result_revents(orig_events: i16, res: &PendingResult) -> i16 {
+    let want_in = (orig_events & (libc::POLLIN | libc::POLLRDNORM | libc::POLLPRI)) != 0;
+    let want_out = (orig_events & (libc::POLLOUT | libc::POLLWRNORM)) != 0;
+    match res {
+        PendingResult::Promoted(conn) => {
+            let mut rev: i16 = 0;
+            if want_out && conn.core.has_writable() {
+                rev |= libc::POLLOUT;
+            }
+            if want_in && conn.core.has_readable() {
+                rev |= libc::POLLIN;
+            }
+            rev
+        }
+        PendingResult::FallbackConnected => {
+            if want_out {
+                libc::POLLOUT
+            } else {
+                0
+            }
+        }
+        PendingResult::FallbackInProgress => 0,
+        PendingResult::Failed(_) => {
+            let mut rev = libc::POLLERR;
+            if want_out {
+                rev |= libc::POLLOUT;
+            }
+            if want_in {
+                rev |= libc::POLLIN;
+            }
+            rev
+        }
+    }
+}
+
+/// Polls a descriptor slice that includes at least one non-blocking `PendingConnect` SHM upgrade.
+fn poll_with_pending(
+    fds: &mut [pollfd],
+    connected: &WatchList,
+    mut pending: Vec<PendingWatch>,
+    timeout: Option<Duration>,
+) -> c_int {
+    let immediate_zero = timeout.is_some_and(|d| d.is_zero());
+    let deadline = timeout.and_then(|d| {
+        if d.is_zero() {
+            None
+        } else {
+            Instant::now().checked_add(d)
+        }
+    });
+
+    loop {
+        for p in fds.iter_mut() {
+            p.revents = 0;
+        }
+        let mut ready = 0i32;
+
+        for w in connected.iter() {
+            let rev = shm_watch_revents(w);
+            if rev != 0 {
+                if let Some(p) = fds.get_mut(w.idx) {
+                    p.revents = rev;
+                }
+                ready = ready.saturating_add(1);
+            }
+        }
+
+        let mut still_pending: Vec<PendingWatch> = Vec::with_capacity(pending.len());
+        for pw in pending.drain(..) {
+            if let Some(res) = pw.pending.try_advance(pw.fd) {
+                let rev = pending_result_revents(pw.orig_events, &res);
+                if rev != 0 {
+                    if let Some(p) = fds.get_mut(pw.idx) {
+                        p.revents = rev;
+                    }
+                    ready = ready.saturating_add(1);
+                }
+            } else {
+                still_pending.push(pw);
+            }
+        }
+        pending = still_pending;
+
+        if ready > 0 || immediate_zero {
+            return ready;
+        }
+
+        // Build kernel `pollfd` array watching `pending.ctrl_fd()`, connected doorbells, and OS fds.
+        let mut guards: Vec<ParkGuard<'_>> = Vec::with_capacity(connected.len().saturating_mul(2));
+        for w in connected.iter() {
+            if w.want_in {
+                guards.push(ParkGuard::arm(
+                    w.conn.core.mapping.atomic_u32(w.conn.core.rx.cons_parked),
+                    &w.conn.core.wake,
+                ));
+            }
+            if w.want_out {
+                guards.push(ParkGuard::arm(
+                    w.conn.core.mapping.atomic_u32(w.conn.core.tx.prod_parked),
+                    &w.conn.core.wake,
+                ));
+            }
+        }
+
+        let mut kpfds: Vec<pollfd> = fds.to_vec();
+        for w in connected.iter() {
+            if let Some(slot) = kpfds.get_mut(w.idx) {
+                slot.events = libc::POLLIN | libc::POLLHUP | libc::POLLERR;
+                slot.revents = 0;
+            }
+        }
+        for pw in &pending {
+            if let Some(slot) = kpfds.get_mut(pw.idx) {
+                let cfd = pw.pending.ctrl_fd();
+                slot.fd = cfd;
+                slot.events = if pw.pending.is_ctrl_connecting() {
+                    libc::POLLOUT | libc::POLLHUP | libc::POLLERR
+                } else {
+                    libc::POLLIN | libc::POLLHUP | libc::POLLERR
+                };
+                slot.revents = 0;
+            }
+        }
+
+        let rem_ms = duration_to_poll_ms(remaining_timeout(deadline));
+        let nfds_val = nfds_t::try_from(kpfds.len()).unwrap_or(0);
+        // SAFETY: `kpfds` is a valid live slice of `nfds_val` `pollfd` entries.
+        let rc = unsafe { real_unix::poll(kpfds.as_mut_ptr(), nfds_val, rem_ms) };
+        drop(guards);
+
+        if rc < 0 {
+            return -1;
+        }
+
+        let mut total_ready = 0i32;
+        for (idx, kp) in kpfds.iter().enumerate() {
+            if let Some(w) = connected.find_by_idx(idx) {
+                if kp.revents != 0 {
+                    if let Err(ShmError::PeerDisconnected) =
+                        os_unix::drain_wakes_raw(w.fd, &w.conn.core.wake.rung)
+                    {
+                        w.conn.core.ctrl_eof.store(true, Ordering::Release);
+                    } else if kp.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+                        && kp.revents & libc::POLLIN == 0
+                    {
+                        w.conn.core.ctrl_eof.store(true, Ordering::Release);
+                    }
+                }
+                let rev = shm_watch_revents(w);
+                if let Some(slot) = fds.get_mut(idx) {
+                    slot.revents = rev;
+                }
+                if rev != 0 {
+                    total_ready = total_ready.saturating_add(1);
+                }
+            } else if let Some(pw_pos) = pending.iter().position(|pw| pw.idx == idx) {
+                if kp.revents != 0
+                    && let Some(pw) = pending.get(pw_pos)
+                    && let Some(res) = pw.pending.try_advance(pw.fd)
+                {
+                    let rev = pending_result_revents(pw.orig_events, &res);
+                    if let Some(slot) = fds.get_mut(idx) {
+                        slot.revents = rev;
+                    }
+                    if rev != 0 {
+                        total_ready = total_ready.saturating_add(1);
+                    }
+                    pending.swap_remove(pw_pos);
+                }
+            } else if kp.revents != 0 {
+                if let Some(slot) = fds.get_mut(idx) {
+                    slot.revents = kp.revents;
+                }
+                total_ready = total_ready.saturating_add(1);
+            }
+        }
+        if total_ready > 0 {
+            return total_ready;
+        }
+        if rc == 0 || deadline.is_some_and(|end| Instant::now() >= end) {
+            return 0;
+        }
+    }
+}
+
 fn poll_impl(fds_ptr: *mut pollfd, nfds: nfds_t, timeout: Option<Duration>) -> c_int {
     let count = usize::try_from(nfds).unwrap_or(0);
     if count == 0 || fds_ptr.is_null() {
@@ -1207,27 +1984,42 @@ fn poll_impl(fds_ptr: *mut pollfd, nfds: nfds_t, timeout: Option<Duration>) -> c
 
     // Single pass: collect SHM watches on the stack with zero heap allocations for <= 64 fds.
     let mut watches = WatchList::new();
+    let mut pending: Vec<PendingWatch> = Vec::new();
     let mut non_shm_count = 0usize;
     for (idx, p) in fds.iter().enumerate() {
         if p.fd < 0 {
             continue;
         }
-        if let Some(conn) = lookup_conn(p.fd) {
-            watches.push(ShmWatch {
-                idx,
-                fd: p.fd,
-                want_in: (p.events & (libc::POLLIN | libc::POLLRDNORM | libc::POLLPRI)) != 0,
-                want_out: (p.events & (libc::POLLOUT | libc::POLLWRNORM)) != 0,
-                conn,
-            });
-        } else {
-            non_shm_count = non_shm_count.saturating_add(1);
+        match lookup_entry(p.fd) {
+            LookupEntry::Entry(FdEntry::Connected(conn)) => {
+                watches.push(ShmWatch {
+                    idx,
+                    fd: p.fd,
+                    want_in: (p.events & (libc::POLLIN | libc::POLLRDNORM | libc::POLLPRI)) != 0,
+                    want_out: (p.events & (libc::POLLOUT | libc::POLLWRNORM)) != 0,
+                    conn,
+                });
+            }
+            LookupEntry::Entry(FdEntry::Pending(pend)) => {
+                pending.push(PendingWatch {
+                    idx,
+                    fd: p.fd,
+                    orig_events: p.events,
+                    pending: pend,
+                });
+            }
+            LookupEntry::None | LookupEntry::ForeignChild => {
+                non_shm_count = non_shm_count.saturating_add(1);
+            }
         }
     }
-    if watches.is_empty() {
+    if watches.is_empty() && pending.is_empty() {
         let ms = duration_to_poll_ms(timeout);
         // SAFETY: zero SHM fds present; straight pass-through to real `poll(2)`.
         return unsafe { real_unix::poll(fds_ptr, nfds, ms) };
+    }
+    if !pending.is_empty() {
+        return poll_with_pending(fds, &watches, pending, timeout);
     }
 
     for p in fds.iter_mut() {
@@ -1388,10 +2180,45 @@ fn shm_writev_common(
     }
     // SAFETY: caller guarantees `iov` points to `cnt` valid `iovec` entries.
     let slices = unsafe { std::slice::from_raw_parts(iov, cnt) };
+
+    if !conn.ssl_probed.load(Ordering::Relaxed)
+        && conn
+            .ssl_probed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        let mut first_buf = [0u8; 8];
+        let mut filled = 0usize;
+        let mut total_iov_len = 0usize;
+        for vec in slices {
+            total_iov_len = total_iov_len.saturating_add(vec.iov_len);
+            if total_iov_len > PG_SSL_REQUEST.len() {
+                break;
+            }
+            if vec.iov_len > 0 && !vec.iov_base.is_null() {
+                // SAFETY: `vec` describes `iov_len` readable bytes.
+                let src =
+                    unsafe { std::slice::from_raw_parts(vec.iov_base.cast::<u8>(), vec.iov_len) };
+                if let Some(dst) = first_buf.get_mut(filled..filled.saturating_add(src.len())) {
+                    dst.copy_from_slice(src);
+                    filled = filled.saturating_add(src.len());
+                }
+            }
+        }
+        if total_iov_len == PG_SSL_REQUEST.len()
+            && filled == PG_SSL_REQUEST.len()
+            && first_buf == PG_SSL_REQUEST
+            && try_tls_tcp_handoff(fd, conn)
+        {
+            return ssize_t::try_from(PG_SSL_REQUEST.len()).unwrap_or(8);
+        }
+    }
+
     let nonblock =
         conn.core.nonblocking.load(Ordering::Acquire) || (flags & libc::MSG_DONTWAIT) != 0;
     let mut total = 0usize;
-    let mut io = conn.lock_io();
+    let mut tx = conn.lock_tx();
+    let mut costs = &conn.costs;
     for vec in slices {
         if vec.iov_len == 0 {
             continue;
@@ -1400,16 +2227,16 @@ fn shm_writev_common(
             if total > 0 {
                 break;
             }
-            drop(io);
+            drop(tx);
             set_errno(libc::EFAULT);
             return -1;
         }
         // SAFETY: each `iovec` describes `iov_len` readable bytes at `iov_base`.
         let src = unsafe { std::slice::from_raw_parts(vec.iov_base.cast::<u8>(), vec.iov_len) };
         let res = if nonblock {
-            io.try_send_stream(&conn.core, src, fd)
+            tx.try_send_stream(&conn.core, src, &mut costs, fd)
         } else {
-            io.send_blocking(&conn.core, src, None, fd)
+            tx.send_blocking(&conn.core, src, None, &mut costs, fd)
         };
         match res {
             Ok(n) => {
@@ -1422,7 +2249,7 @@ fn shm_writev_common(
                 if total > 0 {
                     break;
                 }
-                drop(io);
+                drop(tx);
                 set_errno(map_shm_errno(&err));
                 return -1;
             }
@@ -1451,7 +2278,8 @@ fn shm_readv_common(
     let nonblock =
         conn.core.nonblocking.load(Ordering::Acquire) || (flags & libc::MSG_DONTWAIT) != 0;
     let mut total = 0usize;
-    let mut io = conn.lock_io();
+    let mut rx = conn.lock_rx();
+    let mut costs = &conn.costs;
     for vec in slices {
         if vec.iov_len == 0 {
             continue;
@@ -1460,20 +2288,20 @@ fn shm_readv_common(
             if total > 0 {
                 break;
             }
-            drop(io);
+            drop(rx);
             set_errno(libc::EFAULT);
             return -1;
         }
         // SAFETY: each `iovec` describes `iov_len` writable bytes at `iov_base`.
         let dst = unsafe { std::slice::from_raw_parts_mut(vec.iov_base.cast::<u8>(), vec.iov_len) };
         let res = if total > 0 || nonblock {
-            match io.try_recv_stream(&conn.core, dst, peek, fd) {
+            match rx.try_recv_stream(&conn.core, dst, peek, &mut costs, fd) {
                 Ok(Some(n)) => Ok(n),
                 Ok(None) => Err(ShmError::WouldBlock),
                 Err(e) => Err(e),
             }
         } else {
-            io.recv_blocking(&conn.core, dst, peek, None, fd)
+            rx.recv_blocking(&conn.core, dst, peek, None, &mut costs, fd)
         };
         match res {
             Ok(0) => break,
@@ -1487,7 +2315,7 @@ fn shm_readv_common(
                 if total > 0 {
                     break;
                 }
-                drop(io);
+                drop(rx);
                 set_errno(map_shm_errno(&err));
                 return -1;
             }
@@ -1549,7 +2377,7 @@ fn select_with_timeout(
         return total_bits;
     }
 
-    // Mixed path (both SHM and regular OS fds): translate to `poll_mixed` and map bits back.
+    // Mixed / pending path: translate to `poll_impl`-equivalent `pollfd` wait and map bits back.
     let mut pfds: Vec<pollfd> = Vec::new();
     let mut add_pfd = |fd: RawFd, ev: i16| {
         if let Some(existing) = pfds.iter_mut().find(|p| p.fd == fd) {
@@ -1570,19 +2398,35 @@ fn select_with_timeout(
     }
 
     let mut mixed_watches = WatchList::new();
+    let mut pending_watches: Vec<PendingWatch> = Vec::new();
     for (idx, p) in pfds.iter().enumerate() {
-        if let Some(conn) = lookup_conn(p.fd) {
-            mixed_watches.push(ShmWatch {
-                idx,
-                fd: p.fd,
-                want_in: (p.events & libc::POLLIN) != 0,
-                want_out: (p.events & libc::POLLOUT) != 0,
-                conn,
-            });
+        match lookup_entry(p.fd) {
+            LookupEntry::Entry(FdEntry::Connected(conn)) => {
+                mixed_watches.push(ShmWatch {
+                    idx,
+                    fd: p.fd,
+                    want_in: (p.events & libc::POLLIN) != 0,
+                    want_out: (p.events & libc::POLLOUT) != 0,
+                    conn,
+                });
+            }
+            LookupEntry::Entry(FdEntry::Pending(pend)) => {
+                pending_watches.push(PendingWatch {
+                    idx,
+                    fd: p.fd,
+                    orig_events: p.events,
+                    pending: pend,
+                });
+            }
+            LookupEntry::None | LookupEntry::ForeignChild => {}
         }
     }
 
-    let rc = poll_mixed(&mut pfds, &mixed_watches, timeout);
+    let rc = if !pending_watches.is_empty() {
+        poll_with_pending(&mut pfds, &mixed_watches, pending_watches, timeout)
+    } else {
+        poll_mixed(&mut pfds, &mixed_watches, timeout)
+    };
     if rc < 0 {
         return -1;
     }
@@ -1620,24 +2464,34 @@ fn collect_select_watches(
     readfds: *const fd_set,
     writefds: *const fd_set,
     exceptfds: *const fd_set,
-) -> (WatchList, bool) {
+) -> (WatchList, bool, bool) {
     let mut watches = WatchList::new();
     let mut non_shm_seen = false;
+    let mut pending_seen = false;
     let mut collect_fd = |fd: RawFd, want_in: bool, want_out: bool| {
         if let Some(existing) = watches.find_by_fd_mut(fd) {
             existing.want_in |= want_in;
             existing.want_out |= want_out;
-        } else if let Some(conn) = lookup_conn(fd) {
-            let idx = watches.len();
-            watches.push(ShmWatch {
-                idx,
-                fd,
-                want_in,
-                want_out,
-                conn,
-            });
         } else {
-            non_shm_seen = true;
+            match lookup_entry(fd) {
+                LookupEntry::Entry(FdEntry::Connected(conn)) => {
+                    let idx = watches.len();
+                    watches.push(ShmWatch {
+                        idx,
+                        fd,
+                        want_in,
+                        want_out,
+                        conn,
+                    });
+                }
+                LookupEntry::Entry(FdEntry::Pending(_)) => {
+                    pending_seen = true;
+                    non_shm_seen = true;
+                }
+                LookupEntry::None | LookupEntry::ForeignChild => {
+                    non_shm_seen = true;
+                }
+            }
         }
     };
     // SAFETY: caller upholds `select(2)` `fd_set` bounds for `0..nfds_usize`.
@@ -1646,7 +2500,7 @@ fn collect_select_watches(
         for_each_set_fd(writefds, nfds_usize, |fd| collect_fd(fd, false, true));
         for_each_set_fd(exceptfds, nfds_usize, |fd| collect_fd(fd, false, false));
     }
-    (watches, non_shm_seen)
+    (watches, non_shm_seen, pending_seen)
 }
 
 fn select_impl(
@@ -1665,8 +2519,9 @@ fn select_impl(
         // SAFETY: `nfds == 0` is a pure sleep idiom; pass straight to real `select(2)`.
         return unsafe { real_unix::select(nfds, readfds, writefds, exceptfds, timeout_ptr) };
     }
-    let (watches, non_shm_seen) = collect_select_watches(nfds_usize, readfds, writefds, exceptfds);
-    if watches.is_empty() {
+    let (watches, non_shm_seen, pending_seen) =
+        collect_select_watches(nfds_usize, readfds, writefds, exceptfds);
+    if watches.is_empty() && !pending_seen {
         // SAFETY: zero SHM fds watched; straight pass-through to real `select(2)`.
         return unsafe { real_unix::select(nfds, readfds, writefds, exceptfds, timeout_ptr) };
     }
@@ -1688,13 +2543,33 @@ fn select_impl(
     )
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn amphora_is_shm_fd(fd: c_int) -> c_int {
-    c_int::from(lookup_slot(fd).is_some_and(FdSlot::is_occupied))
+/// Resolves `fd` for an I/O call: promotes a `Pending` non-blocking connect if ready, returns
+/// `Err(errno)` if still in progress or inherited by a forked child, or `Ok(None)` for regular fds.
+fn resolve_io_conn(fd: RawFd) -> Result<Option<Arc<ShmFdConn>>, c_int> {
+    match lookup_entry(fd) {
+        LookupEntry::None => Ok(None),
+        LookupEntry::ForeignChild => Err(libc::EPERM),
+        LookupEntry::Entry(FdEntry::Connected(conn)) => Ok(Some(conn)),
+        LookupEntry::Entry(FdEntry::Pending(pend)) => match pend.try_advance(fd) {
+            None => Err(libc::EAGAIN),
+            Some(PendingResult::Promoted(conn)) => Ok(Some(conn)),
+            Some(PendingResult::FallbackConnected | PendingResult::FallbackInProgress) => Ok(None),
+            Some(PendingResult::Failed(err)) => {
+                let _ = remove_entry(fd);
+                Err(if err == 0 { libc::ENOTCONN } else { err })
+            }
+        },
+    }
 }
 
-/// Interposes `connect(2)` to auto-upgrade local `.s.PGSQL.<port>` Unix sockets and loopback TCP
-/// (`127.0.0.1:<port>` / `::1:<port>`) streams to `--pg-shm` with transparent fallback.
+#[unsafe(no_mangle)]
+pub extern "C" fn amphora_is_shm_fd(fd: c_int) -> c_int {
+    let fgen = current_fork_gen();
+    c_int::from(lookup_slot(fd).is_some_and(|s| s.is_occupied_for_gen(fgen)))
+}
+
+/// Interposes `connect(2)` to auto-upgrade local `.s.PGSQL.<port>` Unix sockets and scoped loopback
+/// TCP (`127.0.0.1:<port>` / `::1:<port>`) streams to `--pg-shm` with transparent fallback.
 ///
 /// # Safety
 /// Caller must uphold POSIX `connect(2)` pointer invariants for `addr` and `addrlen`.
@@ -1709,33 +2584,87 @@ pub unsafe extern "C" fn amphora_interpose_connect(
         return unsafe { real_unix::connect(fd, addr, addrlen) };
     };
 
+    if let LookupEntry::Entry(FdEntry::Pending(pend)) = lookup_entry(fd) {
+        return match pend.try_advance(fd) {
+            None => {
+                set_errno(libc::EALREADY);
+                -1
+            }
+            Some(PendingResult::Promoted(_) | PendingResult::FallbackConnected) => 0,
+            Some(PendingResult::FallbackInProgress) => {
+                set_errno(libc::EALREADY);
+                -1
+            }
+            Some(PendingResult::Failed(err)) => {
+                let _ = remove_entry(fd);
+                set_errno(err);
+                -1
+            }
+        };
+    }
+
     if let Some(target) = parse_connect_target(addr, addrlen) {
-        let is_loopback_tcp = matches!(target, ConnectTarget::LoopbackTcp { .. });
+        let expected_tcp_port = match target {
+            ConnectTarget::LoopbackTcp { port } => Some(port),
+            ConnectTarget::UnixSocket(_) => None,
+        };
+        let is_loopback_tcp = expected_tcp_port.is_some();
         if !is_loopback_tcp || is_stream_socket(fd) {
-            let candidates = resolve_candidates(&target, &ShmEnvConfig::from_env());
-            let saved_peer = if is_loopback_tcp {
+            let candidates = resolve_typed_candidates(&target, &ShmEnvConfig::from_env());
+            if !candidates.is_empty() {
+                // SAFETY: querying flags on caller's open socket fd.
+                let orig_fd_flags = unsafe { real_unix::fcntl_0(fd, libc::F_GETFD) };
+                // SAFETY: querying status flags on caller's open socket fd.
+                let orig_fl_flags = unsafe { real_unix::fcntl_0(fd, libc::F_GETFL) };
+                let nonblocking = orig_fl_flags >= 0 && (orig_fl_flags & libc::O_NONBLOCK) != 0;
                 // SAFETY: caller upholds `connect(2)` `addr`/`addrlen` readability.
-                unsafe { SavedSockAddr::from_raw(addr, addrlen) }
-            } else {
-                None
-            };
-            for shm_path in candidates {
-                match try_upgrade_connect(fd, &shm_path, saved_peer) {
-                    Ok(()) => {
-                        if debug_log_enabled() {
-                            debug_log(&format!(
-                                "[amphora-pq-shm] upgraded fd={fd} ({target:?}) -> {}\n",
-                                shm_path.display()
-                            ));
+                let saved_orig = unsafe { SavedSockAddr::from_raw(addr, addrlen) };
+
+                if nonblocking && let Some(saved) = saved_orig {
+                    match try_upgrade_connect_nonblocking(
+                        fd,
+                        candidates,
+                        expected_tcp_port,
+                        saved,
+                        is_loopback_tcp,
+                        orig_fd_flags,
+                        &target,
+                    ) {
+                        UpgradeOutcome::Connected => return 0,
+                        UpgradeOutcome::InProgress => {
+                            set_errno(libc::EINPROGRESS);
+                            return -1;
                         }
-                        return 0;
+                        UpgradeOutcome::Fallback => {}
                     }
-                    Err(err) => {
-                        if debug_log_enabled() {
-                            debug_log(&format!(
-                                "[amphora-pq-shm] fallback fd={fd} ({target:?} -> {}): {err}\n",
-                                shm_path.display()
-                            ));
+                } else {
+                    let saved_peer = if is_loopback_tcp { saved_orig } else { None };
+                    for cand in candidates {
+                        match try_upgrade_connect_blocking(
+                            fd,
+                            &cand,
+                            expected_tcp_port,
+                            saved_peer,
+                            is_loopback_tcp,
+                            orig_fd_flags,
+                        ) {
+                            Ok(()) => {
+                                if debug_log_enabled() {
+                                    debug_log(&format!(
+                                        "[amphora-pq-shm] upgraded fd={fd} ({target:?}) -> {}\n",
+                                        cand.path.display()
+                                    ));
+                                }
+                                return 0;
+                            }
+                            Err(err) => {
+                                if debug_log_enabled() {
+                                    debug_log(&format!(
+                                        "[amphora-pq-shm] fallback fd={fd} ({target:?} -> {}): {err}\n",
+                                        cand.path.display()
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -1756,10 +2685,15 @@ pub unsafe extern "C" fn amphora_interpose_read(
     buf: *mut c_void,
     count: size_t,
 ) -> ssize_t {
-    if let Some(conn) = lookup_conn(fd)
-        && let Some(_guard) = ShimGuard::try_enter()
-    {
-        return shm_recv_common(fd, &conn, buf, count, 0);
+    if let Some(_guard) = ShimGuard::try_enter() {
+        match resolve_io_conn(fd) {
+            Ok(Some(conn)) => return shm_recv_common(fd, &conn, buf, count, 0),
+            Err(err) => {
+                set_errno(err);
+                return -1;
+            }
+            Ok(None) => {}
+        }
     }
     // SAFETY: non-SHM fd or re-entrant shim call; forward to real `read(2)`.
     unsafe { real_unix::read(fd, buf, count) }
@@ -1776,10 +2710,15 @@ pub unsafe extern "C" fn amphora_interpose_recv(
     len: size_t,
     flags: c_int,
 ) -> ssize_t {
-    if let Some(conn) = lookup_conn(fd)
-        && let Some(_guard) = ShimGuard::try_enter()
-    {
-        return shm_recv_common(fd, &conn, buf, len, flags);
+    if let Some(_guard) = ShimGuard::try_enter() {
+        match resolve_io_conn(fd) {
+            Ok(Some(conn)) => return shm_recv_common(fd, &conn, buf, len, flags),
+            Err(err) => {
+                set_errno(err);
+                return -1;
+            }
+            Ok(None) => {}
+        }
     }
     // SAFETY: non-SHM fd or re-entrant shim call; forward to real `recv(2)`.
     unsafe { real_unix::recv(fd, buf, len, flags) }
@@ -1798,15 +2737,22 @@ pub unsafe extern "C" fn amphora_interpose_recvfrom(
     src_addr: *mut sockaddr,
     addrlen: *mut socklen_t,
 ) -> ssize_t {
-    if let Some(conn) = lookup_conn(fd)
-        && let Some(_guard) = ShimGuard::try_enter()
-    {
-        let n = shm_recv_common(fd, &conn, buf, len, flags);
-        if n >= 0 && !src_addr.is_null() && !addrlen.is_null() {
-            // SAFETY: stream sockets do not populate peer address on `recvfrom`; set length 0.
-            unsafe { *addrlen = 0 };
+    if let Some(_guard) = ShimGuard::try_enter() {
+        match resolve_io_conn(fd) {
+            Ok(Some(conn)) => {
+                let n = shm_recv_common(fd, &conn, buf, len, flags);
+                if n >= 0 && !src_addr.is_null() && !addrlen.is_null() {
+                    // SAFETY: stream sockets do not populate peer address on `recvfrom`; set length 0.
+                    unsafe { *addrlen = 0 };
+                }
+                return n;
+            }
+            Err(err) => {
+                set_errno(err);
+                return -1;
+            }
+            Ok(None) => {}
         }
-        return n;
     }
     // SAFETY: non-SHM fd or re-entrant shim call; forward to real `recvfrom(2)`.
     unsafe { real_unix::recvfrom(fd, buf, len, flags, src_addr, addrlen) }
@@ -1822,10 +2768,15 @@ pub unsafe extern "C" fn amphora_interpose_write(
     buf: *const c_void,
     count: size_t,
 ) -> ssize_t {
-    if let Some(conn) = lookup_conn(fd)
-        && let Some(_guard) = ShimGuard::try_enter()
-    {
-        return shm_send_common(fd, &conn, buf, count, 0);
+    if let Some(_guard) = ShimGuard::try_enter() {
+        match resolve_io_conn(fd) {
+            Ok(Some(conn)) => return shm_send_common(fd, &conn, buf, count, 0),
+            Err(err) => {
+                set_errno(err);
+                return -1;
+            }
+            Ok(None) => {}
+        }
     }
     // SAFETY: non-SHM fd or re-entrant shim call; forward to real `write(2)`.
     unsafe { real_unix::write(fd, buf, count) }
@@ -1842,10 +2793,15 @@ pub unsafe extern "C" fn amphora_interpose_send(
     len: size_t,
     flags: c_int,
 ) -> ssize_t {
-    if let Some(conn) = lookup_conn(fd)
-        && let Some(_guard) = ShimGuard::try_enter()
-    {
-        return shm_send_common(fd, &conn, buf, len, flags);
+    if let Some(_guard) = ShimGuard::try_enter() {
+        match resolve_io_conn(fd) {
+            Ok(Some(conn)) => return shm_send_common(fd, &conn, buf, len, flags),
+            Err(err) => {
+                set_errno(err);
+                return -1;
+            }
+            Ok(None) => {}
+        }
     }
     // SAFETY: non-SHM fd or re-entrant shim call; forward to real `send(2)`.
     unsafe { real_unix::send(fd, buf, len, flags) }
@@ -1864,10 +2820,15 @@ pub unsafe extern "C" fn amphora_interpose_sendto(
     dest_addr: *const sockaddr,
     addrlen: socklen_t,
 ) -> ssize_t {
-    if let Some(conn) = lookup_conn(fd)
-        && let Some(_guard) = ShimGuard::try_enter()
-    {
-        return shm_send_common(fd, &conn, buf, len, flags);
+    if let Some(_guard) = ShimGuard::try_enter() {
+        match resolve_io_conn(fd) {
+            Ok(Some(conn)) => return shm_send_common(fd, &conn, buf, len, flags),
+            Err(err) => {
+                set_errno(err);
+                return -1;
+            }
+            Ok(None) => {}
+        }
     }
     // SAFETY: non-SHM fd or re-entrant shim call; forward to real `sendto(2)`.
     unsafe { real_unix::sendto(fd, buf, len, flags, dest_addr, addrlen) }
@@ -1883,14 +2844,21 @@ pub unsafe extern "C" fn amphora_interpose_readv(
     iov: *const iovec,
     iovcnt: c_int,
 ) -> ssize_t {
-    if let Some(conn) = lookup_conn(fd)
-        && let Some(_guard) = ShimGuard::try_enter()
-    {
-        let Ok(cnt) = usize::try_from(iovcnt) else {
-            set_errno(libc::EINVAL);
-            return -1;
-        };
-        return shm_readv_common(fd, &conn, iov, cnt, 0);
+    if let Some(_guard) = ShimGuard::try_enter() {
+        match resolve_io_conn(fd) {
+            Ok(Some(conn)) => {
+                let Ok(cnt) = usize::try_from(iovcnt) else {
+                    set_errno(libc::EINVAL);
+                    return -1;
+                };
+                return shm_readv_common(fd, &conn, iov, cnt, 0);
+            }
+            Err(err) => {
+                set_errno(err);
+                return -1;
+            }
+            Ok(None) => {}
+        }
     }
     // SAFETY: non-SHM fd or re-entrant shim call; forward to real `readv(2)`.
     unsafe { real_unix::readv(fd, iov, iovcnt) }
@@ -1906,28 +2874,35 @@ pub unsafe extern "C" fn amphora_interpose_recvmsg(
     msg: *mut msghdr,
     flags: c_int,
 ) -> ssize_t {
-    if let Some(conn) = lookup_conn(fd)
-        && let Some(_guard) = ShimGuard::try_enter()
-    {
-        if msg.is_null() {
-            set_errno(libc::EFAULT);
-            return -1;
-        }
-        // SAFETY: caller passed a live mutable `msghdr`.
-        let hdr = unsafe { &mut *msg };
-        let Some(cnt) = msghdr_iovlen_to_usize(hdr.msg_iovlen) else {
-            set_errno(libc::EMSGSIZE);
-            return -1;
-        };
-        let n = shm_readv_common(fd, &conn, hdr.msg_iov, cnt, flags);
-        if n >= 0 {
-            hdr.msg_flags = 0;
-            hdr.msg_controllen = 0;
-            if !hdr.msg_name.is_null() {
-                hdr.msg_namelen = 0;
+    if let Some(_guard) = ShimGuard::try_enter() {
+        match resolve_io_conn(fd) {
+            Ok(Some(conn)) => {
+                if msg.is_null() {
+                    set_errno(libc::EFAULT);
+                    return -1;
+                }
+                // SAFETY: caller passed a live mutable `msghdr`.
+                let hdr = unsafe { &mut *msg };
+                let Some(cnt) = msghdr_iovlen_to_usize(hdr.msg_iovlen) else {
+                    set_errno(libc::EMSGSIZE);
+                    return -1;
+                };
+                let n = shm_readv_common(fd, &conn, hdr.msg_iov, cnt, flags);
+                if n >= 0 {
+                    hdr.msg_flags = 0;
+                    hdr.msg_controllen = 0;
+                    if !hdr.msg_name.is_null() {
+                        hdr.msg_namelen = 0;
+                    }
+                }
+                return n;
             }
+            Err(err) => {
+                set_errno(err);
+                return -1;
+            }
+            Ok(None) => {}
         }
-        return n;
     }
     // SAFETY: non-SHM fd or re-entrant shim call; forward to real `recvmsg(2)`.
     unsafe { real_unix::recvmsg(fd, msg, flags) }
@@ -1946,24 +2921,31 @@ pub unsafe extern "C" fn amphora_interpose_sendmsg(
     msg: *const msghdr,
     flags: c_int,
 ) -> ssize_t {
-    if let Some(conn) = lookup_conn(fd)
-        && let Some(_guard) = ShimGuard::try_enter()
-    {
-        if msg.is_null() {
-            set_errno(libc::EFAULT);
-            return -1;
+    if let Some(_guard) = ShimGuard::try_enter() {
+        match resolve_io_conn(fd) {
+            Ok(Some(conn)) => {
+                if msg.is_null() {
+                    set_errno(libc::EFAULT);
+                    return -1;
+                }
+                // SAFETY: caller passed a live readable `msghdr`.
+                let hdr = unsafe { &*msg };
+                if msghdr_controllen_to_usize(hdr.msg_controllen) > 0 {
+                    set_errno(libc::EOPNOTSUPP);
+                    return -1;
+                }
+                let Some(cnt) = msghdr_iovlen_to_usize(hdr.msg_iovlen) else {
+                    set_errno(libc::EMSGSIZE);
+                    return -1;
+                };
+                return shm_writev_common(fd, &conn, hdr.msg_iov, cnt, flags);
+            }
+            Err(err) => {
+                set_errno(err);
+                return -1;
+            }
+            Ok(None) => {}
         }
-        // SAFETY: caller passed a live readable `msghdr`.
-        let hdr = unsafe { &*msg };
-        if msghdr_controllen_to_usize(hdr.msg_controllen) > 0 {
-            set_errno(libc::EOPNOTSUPP);
-            return -1;
-        }
-        let Some(cnt) = msghdr_iovlen_to_usize(hdr.msg_iovlen) else {
-            set_errno(libc::EMSGSIZE);
-            return -1;
-        };
-        return shm_writev_common(fd, &conn, hdr.msg_iov, cnt, flags);
     }
     // SAFETY: non-SHM fd or re-entrant shim call; forward to real `sendmsg(2)`.
     unsafe { real_unix::sendmsg(fd, msg, flags) }
@@ -1979,14 +2961,21 @@ pub unsafe extern "C" fn amphora_interpose_writev(
     iov: *const iovec,
     iovcnt: c_int,
 ) -> ssize_t {
-    if let Some(conn) = lookup_conn(fd)
-        && let Some(_guard) = ShimGuard::try_enter()
-    {
-        let Ok(cnt) = usize::try_from(iovcnt) else {
-            set_errno(libc::EINVAL);
-            return -1;
-        };
-        return shm_writev_common(fd, &conn, iov, cnt, 0);
+    if let Some(_guard) = ShimGuard::try_enter() {
+        match resolve_io_conn(fd) {
+            Ok(Some(conn)) => {
+                let Ok(cnt) = usize::try_from(iovcnt) else {
+                    set_errno(libc::EINVAL);
+                    return -1;
+                };
+                return shm_writev_common(fd, &conn, iov, cnt, 0);
+            }
+            Err(err) => {
+                set_errno(err);
+                return -1;
+            }
+            Ok(None) => {}
+        }
     }
     // SAFETY: non-SHM fd or re-entrant shim call; forward to real `writev(2)`.
     unsafe { real_unix::writev(fd, iov, iovcnt) }
@@ -2060,8 +3049,9 @@ pub unsafe extern "C" fn amphora_interpose_pselect(
         // SAFETY: `nfds == 0` is a pure sleep idiom; pass straight to real `pselect(2)`.
         return unsafe { real_unix::pselect(nfds, readfds, writefds, exceptfds, timeout, sigmask) };
     }
-    let (watches, non_shm_seen) = collect_select_watches(nfds_usize, readfds, writefds, exceptfds);
-    if watches.is_empty() {
+    let (watches, non_shm_seen, pending_seen) =
+        collect_select_watches(nfds_usize, readfds, writefds, exceptfds);
+    if watches.is_empty() && !pending_seen {
         // SAFETY: zero SHM fds watched; straight pass-through to real `pselect(2)`.
         return unsafe { real_unix::pselect(nfds, readfds, writefds, exceptfds, timeout, sigmask) };
     }
@@ -2072,7 +3062,7 @@ pub unsafe extern "C" fn amphora_interpose_pselect(
             return -1;
         }
     };
-    if sigmask.is_null() {
+    if sigmask.is_null() || pending_seen {
         return select_with_timeout(
             nfds,
             readfds,
@@ -2143,11 +3133,20 @@ pub unsafe extern "C" fn amphora_interpose_fcntl_getfl(fd: c_int) -> c_int {
     if flags < 0 {
         return flags;
     }
-    if let Some(conn) = lookup_conn(fd) {
-        if conn.core.nonblocking.load(Ordering::Acquire) {
-            return flags | libc::O_NONBLOCK;
+    match lookup_entry(fd) {
+        LookupEntry::Entry(FdEntry::Connected(conn)) => {
+            if conn.core.nonblocking.load(Ordering::Acquire) {
+                return flags | libc::O_NONBLOCK;
+            }
+            return flags & !libc::O_NONBLOCK;
         }
-        return flags & !libc::O_NONBLOCK;
+        LookupEntry::Entry(FdEntry::Pending(pend)) => {
+            if pend.nonblocking.load(Ordering::Acquire) {
+                return flags | libc::O_NONBLOCK;
+            }
+            return flags & !libc::O_NONBLOCK;
+        }
+        LookupEntry::None | LookupEntry::ForeignChild => {}
     }
     flags
 }
@@ -2158,12 +3157,21 @@ pub unsafe extern "C" fn amphora_interpose_fcntl_getfl(fd: c_int) -> c_int {
 /// `fd` must be a file descriptor passed by a POSIX `fcntl(2)` caller.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn amphora_interpose_fcntl_setfl(fd: c_int, flags: c_int) -> c_int {
-    if let Some(conn) = lookup_conn(fd) {
-        let nonblock = (flags & libc::O_NONBLOCK) != 0;
-        conn.core.nonblocking.store(nonblock, Ordering::Release);
-        // Keep the underlying doorbell socket non-blocking while honoring caller's other flags.
-        // SAFETY: updating non-`O_NONBLOCK` status flags on the underlying `ctrl` fd.
-        return unsafe { real_unix::fcntl_int(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    match lookup_entry(fd) {
+        LookupEntry::Entry(FdEntry::Connected(conn)) => {
+            let nonblock = (flags & libc::O_NONBLOCK) != 0;
+            conn.core.nonblocking.store(nonblock, Ordering::Release);
+            // Keep the underlying doorbell socket non-blocking while honoring caller's other flags.
+            // SAFETY: updating non-`O_NONBLOCK` status flags on the underlying `ctrl` fd.
+            return unsafe { real_unix::fcntl_int(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        }
+        LookupEntry::Entry(FdEntry::Pending(pend)) => {
+            let nonblock = (flags & libc::O_NONBLOCK) != 0;
+            pend.nonblocking.store(nonblock, Ordering::Release);
+            // SAFETY: updating status flags on the untouched caller socket.
+            return unsafe { real_unix::fcntl_int(fd, libc::F_SETFL, flags) };
+        }
+        LookupEntry::None | LookupEntry::ForeignChild => {}
     }
     // SAFETY: non-SHM fd; forward directly to real `fcntl(F_SETFL)`.
     unsafe { real_unix::fcntl_int(fd, libc::F_SETFL, flags) }
@@ -2182,10 +3190,10 @@ pub unsafe extern "C" fn amphora_interpose_fcntl_dupfd(
     // SAFETY: executing `F_DUPFD` / `F_DUPFD_CLOEXEC` on real fd.
     let new_fd = unsafe { real_unix::fcntl_int(fd, cmd, min_fd) };
     if new_fd >= 0
-        && let Some(conn) = lookup_conn(fd)
-        && let Some(prev) = register_conn(new_fd, conn)
+        && let LookupEntry::Entry(entry) = lookup_entry(fd)
+        && let Some(prev) = register_entry(new_fd, entry)
     {
-        ShmFdConn::close_if_last(prev, new_fd);
+        close_replaced_entry(prev, new_fd);
     }
     new_fd
 }
@@ -2196,21 +3204,35 @@ pub unsafe extern "C" fn amphora_interpose_fcntl_dupfd(
 /// `val` must be null or point to a readable `c_int`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn amphora_interpose_ioctl_fionbio(fd: c_int, val: *mut c_int) -> c_int {
-    if let Some(conn) = lookup_conn(fd) {
-        if val.is_null() {
-            set_errno(libc::EFAULT);
-            return -1;
+    match lookup_entry(fd) {
+        LookupEntry::Entry(FdEntry::Connected(conn)) => {
+            if val.is_null() {
+                set_errno(libc::EFAULT);
+                return -1;
+            }
+            // SAFETY: caller passed a live `*mut c_int` for `FIONBIO`.
+            let nonblock = unsafe { *val != 0 };
+            conn.core.nonblocking.store(nonblock, Ordering::Release);
+            return 0;
         }
-        // SAFETY: caller passed a live `*mut c_int` for `FIONBIO`.
-        let nonblock = unsafe { *val != 0 };
-        conn.core.nonblocking.store(nonblock, Ordering::Release);
-        return 0;
+        LookupEntry::Entry(FdEntry::Pending(pend)) => {
+            if val.is_null() {
+                set_errno(libc::EFAULT);
+                return -1;
+            }
+            // SAFETY: caller passed a live `*mut c_int` for `FIONBIO`.
+            let nonblock = unsafe { *val != 0 };
+            pend.nonblocking.store(nonblock, Ordering::Release);
+            // SAFETY: keep untouched socket consistent in case of OS connect fallback.
+            return unsafe { real_unix::ioctl_ptr(fd, libc::FIONBIO, val.cast()) };
+        }
+        LookupEntry::None | LookupEntry::ForeignChild => {}
     }
     // SAFETY: non-SHM fd; forward to real `ioctl(FIONBIO)`.
     unsafe { real_unix::ioctl_ptr(fd, libc::FIONBIO, val.cast()) }
 }
 
-/// Interposes `getsockopt(2)`, reporting `SO_ERROR = 0` on registered SHM sockets.
+/// Interposes `getsockopt(2)`, reporting `SO_ERROR` on registered/pending SHM sockets.
 ///
 /// # Safety
 /// Caller must uphold POSIX `getsockopt(2)` pointer invariants for `optval` and `optlen`.
@@ -2222,23 +3244,42 @@ pub unsafe extern "C" fn amphora_interpose_getsockopt(
     optval: *mut c_void,
     optlen: *mut socklen_t,
 ) -> c_int {
-    if level == libc::SOL_SOCKET
-        && optname == libc::SO_ERROR
-        && lookup_slot(fd).is_some_and(FdSlot::is_occupied)
-    {
-        if !optval.is_null() && !optlen.is_null() {
-            let need = socklen_t::try_from(std::mem::size_of::<c_int>()).unwrap_or(4);
-            // SAFETY: caller provided writable `optlen` and `optval` buffers.
-            let avail = unsafe { *optlen };
-            if avail >= need {
-                // SAFETY: `optval` has space for one `c_int`; report zero pending connect error.
-                unsafe {
-                    std::ptr::write_unaligned(optval.cast::<c_int>(), 0);
-                    *optlen = need;
+    if level == libc::SOL_SOCKET && optname == libc::SO_ERROR {
+        let report_err = |code: c_int| {
+            if !optval.is_null() && !optlen.is_null() {
+                let need = socklen_t::try_from(std::mem::size_of::<c_int>()).unwrap_or(4);
+                // SAFETY: caller provided writable `optlen` and `optval` buffers.
+                let avail = unsafe { *optlen };
+                if avail >= need {
+                    // SAFETY: `optval` has space for one `c_int`.
+                    unsafe {
+                        std::ptr::write_unaligned(optval.cast::<c_int>(), code);
+                        *optlen = need;
+                    }
                 }
             }
+            0
+        };
+        match lookup_entry(fd) {
+            LookupEntry::Entry(FdEntry::Connected(_)) => return report_err(0),
+            LookupEntry::Entry(FdEntry::Pending(pend)) => {
+                if let Some(err) = pend.take_failed_errno() {
+                    let _ = remove_entry(fd);
+                    return report_err(err);
+                }
+                match pend.try_advance(fd) {
+                    None | Some(PendingResult::Promoted(_) | PendingResult::FallbackConnected) => {
+                        return report_err(0);
+                    }
+                    Some(PendingResult::Failed(err)) => {
+                        let _ = remove_entry(fd);
+                        return report_err(err);
+                    }
+                    Some(PendingResult::FallbackInProgress) => {}
+                }
+            }
+            LookupEntry::None | LookupEntry::ForeignChild => {}
         }
-        return 0;
     }
     // SAFETY: forward other options and non-SHM fds to real `getsockopt(2)`.
     unsafe { real_unix::getsockopt(fd, level, optname, optval, optlen) }
@@ -2258,7 +3299,7 @@ pub unsafe extern "C" fn amphora_interpose_setsockopt(
     optlen: socklen_t,
 ) -> c_int {
     if (level == libc::IPPROTO_TCP || (level == libc::SOL_SOCKET && optname == libc::SO_KEEPALIVE))
-        && lookup_slot(fd).is_some_and(FdSlot::is_occupied)
+        && lookup_conn(fd).is_some()
     {
         return 0;
     }
@@ -2308,18 +3349,31 @@ pub unsafe extern "C" fn amphora_interpose_getpeername(
     unsafe { real_unix::getpeername(fd, addr, addrlen) }
 }
 
-/// Interposes `shutdown(2)`, publishing the SHM closed flag on write/duplex shutdown.
+/// Interposes `shutdown(2)`, publishing the SHM closed flag on write/duplex shutdown from the
+/// owning process only (forked children never shut down a parent's shared connection).
 ///
 /// # Safety
 /// `fd` must be a file descriptor passed by a POSIX `shutdown(2)` caller.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn amphora_interpose_shutdown(fd: c_int, how: c_int) -> c_int {
-    if let Some(conn) = lookup_conn(fd)
-        && let Some(_guard) = ShimGuard::try_enter()
-        && (how == libc::SHUT_WR || how == libc::SHUT_RDWR)
-    {
-        conn.core.close_with_fd(fd);
-        return 0;
+    if let Some(_guard) = ShimGuard::try_enter() {
+        match lookup_entry(fd) {
+            LookupEntry::ForeignChild => {
+                set_errno(libc::EPERM);
+                return -1;
+            }
+            LookupEntry::Entry(FdEntry::Connected(conn)) => {
+                if current_pid() != conn.owner_pid {
+                    set_errno(libc::EPERM);
+                    return -1;
+                }
+                if how == libc::SHUT_WR || how == libc::SHUT_RDWR {
+                    conn.core.close_with_fd(fd);
+                    return 0;
+                }
+            }
+            LookupEntry::Entry(FdEntry::Pending(_)) | LookupEntry::None => {}
+        }
     }
     // SAFETY: non-SHM fd or read-only shutdown; forward to real `shutdown(2)`.
     unsafe { real_unix::shutdown(fd, how) }
@@ -2327,22 +3381,49 @@ pub unsafe extern "C" fn amphora_interpose_shutdown(fd: c_int, how: c_int) -> c_
 
 /// Interposes `close(2)`, detaching and closing registered SHM mappings before OS close.
 ///
+/// Forked children NEVER write the shared SHM closed flag or `shutdown()` the parent's wake
+/// socket; they only unmap their own local mapping and close their own descriptor.
+///
 /// # Safety
 /// `fd` must be a file descriptor passed by a POSIX `close(2)` caller.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn amphora_interpose_close(fd: c_int) -> c_int {
     #[cfg(target_os = "linux")]
     linux_preload::clear_epfd(fd);
-    if let Some(conn) = remove_conn(fd)
-        && let Some(_guard) = ShimGuard::try_enter()
-    {
-        ShmFdConn::close_if_last(conn, fd);
+    #[cfg(target_os = "macos")]
+    macos_kqueue::clear_kq(fd);
+    if let Some(slot) = lookup_slot(fd) {
+        let cur_gen = current_fork_gen();
+        let slot_gen = slot.owner_gen.load(Ordering::Acquire);
+        if slot_gen == 0 {
+            // Empty slot; bypass spinlock completely.
+        } else if slot_gen != cur_gen {
+            // Normal `fork()` child closing an inherited descriptor: async-signal-safe path —
+            // never acquire locks, never touch allocator, never set SHM closed flag or shutdown
+            // the parent's live wake socket.
+            // SAFETY: closing only the child process's own file descriptor.
+            return unsafe { real_unix::close(fd) };
+        } else if let Some(peeked) = slot.get_cloned() {
+            let cur_pid = current_pid();
+            if cur_pid != peeked.owner_pid() {
+                // `vfork()` child (same `fork_gen`, different PID): leave shared `FD_DIR` untouched.
+                drop(peeked);
+                // SAFETY: closing only the child process's own file descriptor.
+                return unsafe { real_unix::close(fd) };
+            }
+            drop(peeked);
+            if let Some(prev) = slot.replace(None)
+                && let Some(_guard) = ShimGuard::try_enter()
+            {
+                close_replaced_entry(prev, fd);
+            }
+        }
     }
     // SAFETY: closing the real OS descriptor once.
     unsafe { real_unix::close(fd) }
 }
 
-/// Interposes `dup(2)`, sharing the registered `Arc<ShmFdConn>` across duplicated fds.
+/// Interposes `dup(2)`, sharing the registered `FdEntry` across duplicated fds.
 ///
 /// # Safety
 /// `oldfd` must be a file descriptor passed by a POSIX `dup(2)` caller.
@@ -2351,10 +3432,10 @@ pub unsafe extern "C" fn amphora_interpose_dup(oldfd: c_int) -> c_int {
     // SAFETY: delegating to real `dup(2)`.
     let newfd = unsafe { real_unix::dup(oldfd) };
     if newfd >= 0
-        && let Some(conn) = lookup_conn(oldfd)
-        && let Some(prev) = register_conn(newfd, conn)
+        && let LookupEntry::Entry(entry) = lookup_entry(oldfd)
+        && let Some(prev) = register_entry(newfd, entry)
     {
-        ShmFdConn::close_if_last(prev, newfd);
+        close_replaced_entry(prev, newfd);
     }
     newfd
 }
@@ -2371,31 +3452,1559 @@ pub unsafe extern "C" fn amphora_interpose_dup2(oldfd: c_int, newfd: c_int) -> c
     }
     #[cfg(target_os = "linux")]
     linux_preload::clear_epfd(newfd);
-    if let Some(prev) = remove_conn(newfd)
-        && let Some(_guard) = ShimGuard::try_enter()
+    #[cfg(target_os = "macos")]
+    macos_kqueue::clear_kq(newfd);
+    if let Some(slot) = lookup_slot(newfd)
+        && let Some(peeked) = slot.get_cloned()
     {
-        ShmFdConn::close_if_last(prev, newfd);
+        if current_pid() != peeked.owner_pid() {
+            if current_fork_gen() != peeked.fork_gen() {
+                let _ = slot.replace(None);
+            }
+        } else if let Some(prev) = slot.replace(None)
+            && let Some(_guard) = ShimGuard::try_enter()
+        {
+            close_replaced_entry(prev, newfd);
+        }
     }
     // SAFETY: executing real `dup2(2)`.
     let rc = unsafe { real_unix::dup2(oldfd, newfd) };
     if rc >= 0
-        && let Some(conn) = lookup_conn(oldfd)
-        && let Some(prev) = register_conn(newfd, conn)
+        && let LookupEntry::Entry(entry) = lookup_entry(oldfd)
+        && let Some(prev) = register_entry(newfd, entry)
     {
-        ShmFdConn::close_if_last(prev, newfd);
+        close_replaced_entry(prev, newfd);
     }
     rc
 }
 
+#[cfg(target_os = "macos")]
+mod macos_kqueue {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+    use crate::epoll_state::{decode_doorbell_tag, doorbell_tag};
+    use crate::kqueue_state::{
+        DoorbellAction, EV_ADD, EV_CLEAR, EV_DELETE, EV_ENABLE, EV_EOF, EV_ERROR, EVFILT_READ,
+        EVFILT_USER, EVFILT_WRITE, FiredKevent, KqueueChange, KqueueInterestSet, KqueueReadiness,
+        NOTE_TRIGGER, kqueue_wake_ident,
+    };
+
+    #[derive(Clone, Copy)]
+    struct PendingKqEntry {
+        fd: RawFd,
+        filter: i16,
+        flags: u16,
+        fflags: u32,
+        udata: u64,
+        ext: [u64; 2],
+    }
+
+    #[repr(align(128))]
+    struct KqueueSlot {
+        lock: AtomicBool,
+        state: std::cell::UnsafeCell<Option<Arc<KqueueFdState>>>,
+    }
+
+    // SAFETY: `state` is accessed exclusively while holding `lock`.
+    unsafe impl Sync for KqueueSlot {}
+
+    impl KqueueSlot {
+        fn new() -> Self {
+            Self {
+                lock: AtomicBool::new(false),
+                state: std::cell::UnsafeCell::new(None),
+            }
+        }
+
+        #[inline]
+        fn acquire(&self) {
+            while self
+                .lock
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                std::hint::spin_loop();
+            }
+        }
+
+        #[inline]
+        fn release(&self) {
+            self.lock.store(false, Ordering::Release);
+        }
+
+        fn get_cloned(&self) -> Option<Arc<KqueueFdState>> {
+            self.acquire();
+            // SAFETY: `lock` guarantees exclusive access to `state`.
+            let out = unsafe { (*self.state.get()).clone() };
+            self.release();
+            let fgen = current_fork_gen();
+            out.filter(|s| s.fork_gen == fgen)
+        }
+
+        fn get_or_insert(&self) -> Arc<KqueueFdState> {
+            let fgen = current_fork_gen();
+            self.acquire();
+            // SAFETY: `lock` guarantees exclusive access to `state`.
+            let out = unsafe {
+                let slot = &mut *self.state.get();
+                match slot {
+                    Some(existing) if existing.fork_gen == fgen => Arc::clone(existing),
+                    _ => {
+                        let fresh = Arc::new(KqueueFdState::new());
+                        *slot = Some(Arc::clone(&fresh));
+                        fresh
+                    }
+                }
+            };
+            self.release();
+            out
+        }
+
+        fn clear(&self) {
+            self.acquire();
+            // SAFETY: `lock` guarantees exclusive access to `state`.
+            let prev = unsafe { (*self.state.get()).take() };
+            self.release();
+            drop(prev);
+        }
+    }
+
+    struct KqueueLeafPage {
+        slots: [AtomicPtr<KqueueSlot>; LEAF_SIZE],
+    }
+
+    impl KqueueLeafPage {
+        fn new_boxed() -> *mut Self {
+            let slots = [const { AtomicPtr::new(std::ptr::null_mut()) }; LEAF_SIZE];
+            Box::into_raw(Box::new(Self { slots }))
+        }
+    }
+
+    static KQ_DIR: [AtomicPtr<KqueueLeafPage>; DIR_SIZE] =
+        [const { AtomicPtr::new(std::ptr::null_mut()) }; DIR_SIZE];
+
+    struct KqueueFdState {
+        fork_gen: u64,
+        has_shm: AtomicBool,
+        wake_armed: AtomicBool,
+        shm: Mutex<KqueueInterestSet>,
+        pending: Mutex<Vec<PendingKqEntry>>,
+        non_shm_count: AtomicUsize,
+    }
+
+    impl KqueueFdState {
+        fn new() -> Self {
+            Self {
+                fork_gen: current_fork_gen(),
+                has_shm: AtomicBool::new(false),
+                wake_armed: AtomicBool::new(false),
+                shm: Mutex::new(KqueueInterestSet::new(MAX_TRACKED_FDS)),
+                pending: Mutex::new(Vec::new()),
+                non_shm_count: AtomicUsize::new(0),
+            }
+        }
+
+        fn lock_shm(&self) -> std::sync::MutexGuard<'_, KqueueInterestSet> {
+            match self.shm.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            }
+        }
+
+        fn lock_pending(&self) -> std::sync::MutexGuard<'_, Vec<PendingKqEntry>> {
+            match self.pending.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            }
+        }
+
+        fn refresh_has_shm(&self) {
+            let any_shm = !self.lock_shm().is_empty();
+            let any_pending = !self.lock_pending().is_empty();
+            self.has_shm
+                .store(any_shm || any_pending, Ordering::Release);
+        }
+
+        fn trigger_wake(&self, kq: RawFd, nonce: u32, use_64: bool) {
+            let wake_id = kqueue_wake_ident(nonce);
+            let flags = if self.wake_armed.swap(true, Ordering::AcqRel) {
+                0
+            } else {
+                EV_ADD | EV_CLEAR
+            };
+            let zero = timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            if use_64 {
+                let ev = libc::kevent64_s {
+                    ident: u64::try_from(wake_id).unwrap_or(0),
+                    filter: EVFILT_USER,
+                    flags,
+                    fflags: NOTE_TRIGGER,
+                    data: 0,
+                    udata: 0,
+                    ext: [0, 0],
+                };
+                // SAFETY: submits one stack-allocated `EVFILT_USER` trigger to `kq` via `kevent64`.
+                let _ = unsafe {
+                    real_unix::kevent64(
+                        kq,
+                        &raw const ev,
+                        1,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        &raw const zero,
+                    )
+                };
+            } else {
+                let ev = libc::kevent {
+                    ident: wake_id,
+                    filter: EVFILT_USER,
+                    flags,
+                    fflags: NOTE_TRIGGER,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                };
+                // SAFETY: submits one stack-allocated `EVFILT_USER` trigger to `kq` via `kevent`.
+                let _ = unsafe {
+                    real_unix::kevent(
+                        kq,
+                        &raw const ev,
+                        1,
+                        std::ptr::null_mut(),
+                        0,
+                        &raw const zero,
+                    )
+                };
+            }
+        }
+    }
+
+    fn kq_nonce() -> u32 {
+        static NONCE: OnceLock<u32> = OnceLock::new();
+        *NONCE.get_or_init(|| {
+            let pid = std::process::id();
+            let [t0, t1, t2, t3, ..] = host_clock_ns().to_le_bytes();
+            let lo = u32::from_le_bytes([t0, t1, t2, t3]);
+            (pid ^ lo ^ 0x5B3A_91C7) | 1
+        })
+    }
+
+    #[inline]
+    const fn pending_nonce(nonce: u32) -> u32 {
+        (nonce ^ 0xA5A5_0000) | 1
+    }
+
+    fn lookup_kq_slot(kq: RawFd) -> Option<&'static KqueueSlot> {
+        let (dir_idx, leaf_idx) = fd_indices(kq)?;
+        let page_ptr = KQ_DIR.get(dir_idx)?.load(Ordering::Acquire);
+        if page_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: leaf pages installed in `KQ_DIR` live for the remainder of the process.
+        let page = unsafe { &*page_ptr };
+        let slot_ptr = page.slots.get(leaf_idx)?.load(Ordering::Acquire);
+        if slot_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `KqueueSlot` allocations live for the remainder of the process.
+        Some(unsafe { &*slot_ptr })
+    }
+
+    fn get_or_alloc_kq_slot(kq: RawFd) -> Option<&'static KqueueSlot> {
+        let (dir_idx, leaf_idx) = fd_indices(kq)?;
+        let dir_entry = KQ_DIR.get(dir_idx)?;
+        let mut page_ptr = dir_entry.load(Ordering::Acquire);
+        if page_ptr.is_null() {
+            let fresh = KqueueLeafPage::new_boxed();
+            match dir_entry.compare_exchange(
+                std::ptr::null_mut(),
+                fresh,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => page_ptr = fresh,
+                Err(existing) => {
+                    // SAFETY: `fresh` was never published; reclaim it immediately.
+                    drop(unsafe { Box::from_raw(fresh) });
+                    page_ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `page_ptr` is permanently published in `KQ_DIR`.
+        let page = unsafe { &*page_ptr };
+        let slot_entry = page.slots.get(leaf_idx)?;
+        let mut slot_ptr = slot_entry.load(Ordering::Acquire);
+        if slot_ptr.is_null() {
+            let fresh = Box::into_raw(Box::new(KqueueSlot::new()));
+            match slot_entry.compare_exchange(
+                std::ptr::null_mut(),
+                fresh,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => slot_ptr = fresh,
+                Err(existing) => {
+                    // SAFETY: `fresh` was never published; reclaim it immediately.
+                    drop(unsafe { Box::from_raw(fresh) });
+                    slot_ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `slot_ptr` is permanently published in `KqueueLeafPage`.
+        Some(unsafe { &*slot_ptr })
+    }
+
+    pub(super) fn clear_kq(fd: RawFd) {
+        if let Some(slot) = lookup_kq_slot(fd) {
+            slot.clear();
+        }
+    }
+
+    fn snapshot_kq_conn(fd: RawFd, expected_id: u64) -> Option<KqueueReadiness> {
+        let conn = lookup_conn(fd)?;
+        if conn.conn_id != expected_id {
+            return None;
+        }
+        Some(KqueueReadiness {
+            has_readable: conn.core.has_readable(),
+            has_unread_bytes: conn.core.has_unread_bytes(),
+            readable_bytes: conn.core.readable_bytes(),
+            has_writable: conn.core.has_writable(),
+            writable_bytes: conn.core.writable_bytes(),
+            peer_closed: conn.core.peer_closed(),
+            rx_tail: conn.core.rx_tail_snapshot(),
+            tx_head: conn.core.tx_head_snapshot(),
+        })
+    }
+
+    #[inline]
+    fn from_libc_kevent(ev: &libc::kevent) -> FiredKevent {
+        FiredKevent {
+            ident: u64::try_from(ev.ident).unwrap_or(0),
+            filter: ev.filter,
+            flags: ev.flags,
+            fflags: ev.fflags,
+            data: i64::try_from(ev.data).unwrap_or(i64::MAX),
+            udata: u64::try_from(ev.udata as usize).unwrap_or(0),
+            ext: [0, 0],
+        }
+    }
+
+    #[inline]
+    fn to_libc_kevent(ev: &FiredKevent) -> libc::kevent {
+        libc::kevent {
+            ident: usize::try_from(ev.ident).unwrap_or(0),
+            filter: ev.filter,
+            flags: ev.flags,
+            fflags: ev.fflags,
+            data: isize::try_from(ev.data).unwrap_or(isize::MAX),
+            udata: usize::try_from(ev.udata).unwrap_or(0) as *mut c_void,
+        }
+    }
+
+    #[inline]
+    fn from_libc_kevent64(ev: &libc::kevent64_s) -> FiredKevent {
+        FiredKevent {
+            ident: ev.ident,
+            filter: ev.filter,
+            flags: ev.flags,
+            fflags: ev.fflags,
+            data: ev.data,
+            udata: ev.udata,
+            ext: ev.ext,
+        }
+    }
+
+    #[inline]
+    fn to_libc_kevent64(ev: &FiredKevent) -> libc::kevent64_s {
+        libc::kevent64_s {
+            ident: ev.ident,
+            filter: ev.filter,
+            flags: ev.flags,
+            fflags: ev.fflags,
+            data: ev.data,
+            udata: ev.udata,
+            ext: ev.ext,
+        }
+    }
+
+    fn duration_to_timespec(dur: Duration) -> timespec {
+        timespec {
+            tv_sec: libc::time_t::try_from(dur.as_secs()).unwrap_or(libc::time_t::MAX),
+            tv_nsec: libc::c_long::from(dur.subsec_nanos()),
+        }
+    }
+
+    fn doorbell_kevent(fd: RawFd, add: bool, nonce: u32) -> FiredKevent {
+        FiredKevent {
+            ident: u64::try_from(fd).unwrap_or(0),
+            filter: EVFILT_READ,
+            flags: if add { EV_ADD | EV_ENABLE } else { EV_DELETE },
+            fflags: 0,
+            data: 0,
+            udata: doorbell_tag(nonce, fd),
+            ext: [0, 0],
+        }
+    }
+
+    fn pending_kevent(
+        ctrl_fd: RawFd,
+        orig_fd: RawFd,
+        ctrl_connecting: bool,
+        nonce: u32,
+    ) -> FiredKevent {
+        FiredKevent {
+            ident: u64::try_from(ctrl_fd).unwrap_or(0),
+            filter: if ctrl_connecting {
+                EVFILT_WRITE
+            } else {
+                EVFILT_READ
+            },
+            flags: EV_ADD | EV_ENABLE,
+            fflags: 0,
+            data: 0,
+            udata: doorbell_tag(pending_nonce(nonce), orig_fd),
+            ext: [0, 0],
+        }
+    }
+
+    fn call_real_kevent(
+        kq: RawFd,
+        changes: &[FiredKevent],
+        out: &mut [FiredKevent],
+        use_64: bool,
+        flags64: libc::c_uint,
+        timeout: Option<Duration>,
+    ) -> c_int {
+        let ts = timeout.map(duration_to_timespec);
+        let ts_ptr = ts.as_ref().map_or(std::ptr::null(), |t| &raw const *t);
+        let nchanges = c_int::try_from(changes.len()).unwrap_or(c_int::MAX);
+        let nevents = c_int::try_from(out.len()).unwrap_or(c_int::MAX);
+        if use_64 {
+            let k_changes: Vec<libc::kevent64_s> = changes.iter().map(to_libc_kevent64).collect();
+            let mut k_out: Vec<libc::kevent64_s> = vec![
+                libc::kevent64_s {
+                    ident: 0,
+                    filter: 0,
+                    flags: 0,
+                    fflags: 0,
+                    data: 0,
+                    udata: 0,
+                    ext: [0, 0],
+                };
+                out.len()
+            ];
+            let ch_ptr = if k_changes.is_empty() {
+                std::ptr::null()
+            } else {
+                k_changes.as_ptr()
+            };
+            let ev_ptr = if k_out.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                k_out.as_mut_ptr()
+            };
+            // SAFETY: slices have exact `nchanges` and `nevents` capacities.
+            let rc = unsafe {
+                real_unix::kevent64(kq, ch_ptr, nchanges, ev_ptr, nevents, flags64, ts_ptr)
+            };
+            if rc > 0 {
+                let n = usize::try_from(rc).unwrap_or(0).min(out.len());
+                for (dst, src) in out.iter_mut().take(n).zip(k_out.iter().take(n)) {
+                    *dst = from_libc_kevent64(src);
+                }
+            }
+            rc
+        } else {
+            let k_changes: Vec<libc::kevent> = changes.iter().map(to_libc_kevent).collect();
+            let mut k_out: Vec<libc::kevent> = vec![
+                libc::kevent {
+                    ident: 0,
+                    filter: 0,
+                    flags: 0,
+                    fflags: 0,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                };
+                out.len()
+            ];
+            let ch_ptr = if k_changes.is_empty() {
+                std::ptr::null()
+            } else {
+                k_changes.as_ptr()
+            };
+            let ev_ptr = if k_out.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                k_out.as_mut_ptr()
+            };
+            // SAFETY: slices have exact `nchanges` and `nevents` capacities.
+            let rc = unsafe { real_unix::kevent(kq, ch_ptr, nchanges, ev_ptr, nevents, ts_ptr) };
+            if rc > 0 {
+                let n = usize::try_from(rc).unwrap_or(0).min(out.len());
+                for (dst, src) in out.iter_mut().take(n).zip(k_out.iter().take(n)) {
+                    *dst = from_libc_kevent(src);
+                }
+            }
+            rc
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct KeventCallOpts {
+        use_64: bool,
+        flags64: libc::c_uint,
+        nonce: u32,
+        wake_id: u64,
+    }
+
+    fn promote_or_fallback_pending(
+        kq: RawFd,
+        state: &KqueueFdState,
+        orig_fd: RawFd,
+        out_events: &mut Vec<FiredKevent>,
+        max_ev: usize,
+        opts: KeventCallOpts,
+    ) {
+        let KeventCallOpts {
+            use_64,
+            flags64,
+            nonce,
+            wake_id: _,
+        } = opts;
+        let LookupEntry::Entry(FdEntry::Pending(pend)) = lookup_entry(orig_fd) else {
+            // Already promoted or closed elsewhere.
+            let mut p_guard = state.lock_pending();
+            let taken: Vec<PendingKqEntry> = p_guard
+                .iter()
+                .copied()
+                .filter(|e| e.fd == orig_fd)
+                .collect();
+            p_guard.retain(|e| e.fd != orig_fd);
+            drop(p_guard);
+            if let Some(conn) = lookup_conn(orig_fd) {
+                let mut k_changes = Vec::new();
+                let mut set = state.lock_shm();
+                for entry in taken {
+                    let outcome = set.apply_change(KqueueChange {
+                        fd: orig_fd,
+                        filter: entry.filter,
+                        conn_id: conn.conn_id,
+                        flags: entry.flags,
+                        fflags: entry.fflags,
+                        udata: entry.udata,
+                        ext: entry.ext,
+                    });
+                    if let DoorbellAction::Add(d) = outcome.doorbell {
+                        k_changes.push(doorbell_kevent(d, true, nonce));
+                    }
+                }
+                drop(set);
+                if !k_changes.is_empty() {
+                    let _ = call_real_kevent(
+                        kq,
+                        &k_changes,
+                        &mut [],
+                        use_64,
+                        flags64,
+                        Some(Duration::ZERO),
+                    );
+                }
+            }
+            state.refresh_has_shm();
+            return;
+        };
+
+        let Some(res) = pend.try_advance(orig_fd) else {
+            return;
+        };
+
+        let mut p_guard = state.lock_pending();
+        let taken: Vec<PendingKqEntry> = p_guard
+            .iter()
+            .copied()
+            .filter(|e| e.fd == orig_fd)
+            .collect();
+        p_guard.retain(|e| e.fd != orig_fd);
+        drop(p_guard);
+
+        match res {
+            PendingResult::Promoted(conn) => {
+                let mut k_changes = Vec::new();
+                let mut set = state.lock_shm();
+                for entry in taken {
+                    let outcome = set.apply_change(KqueueChange {
+                        fd: orig_fd,
+                        filter: entry.filter,
+                        conn_id: conn.conn_id,
+                        flags: entry.flags,
+                        fflags: entry.fflags,
+                        udata: entry.udata,
+                        ext: entry.ext,
+                    });
+                    if let DoorbellAction::Add(d) = outcome.doorbell {
+                        k_changes.push(doorbell_kevent(d, true, nonce));
+                    }
+                }
+                drop(set);
+                if !k_changes.is_empty() {
+                    let _ = call_real_kevent(
+                        kq,
+                        &k_changes,
+                        &mut [],
+                        use_64,
+                        flags64,
+                        Some(Duration::ZERO),
+                    );
+                }
+            }
+            PendingResult::FallbackConnected | PendingResult::FallbackInProgress => {
+                let mut k_changes = Vec::with_capacity(taken.len());
+                for entry in taken {
+                    k_changes.push(FiredKevent {
+                        ident: u64::try_from(orig_fd).unwrap_or(0),
+                        filter: entry.filter,
+                        flags: entry.flags,
+                        fflags: entry.fflags,
+                        data: 0,
+                        udata: entry.udata,
+                        ext: entry.ext,
+                    });
+                    state.non_shm_count.fetch_add(1, Ordering::AcqRel);
+                }
+                if !k_changes.is_empty() {
+                    let _ = call_real_kevent(
+                        kq,
+                        &k_changes,
+                        &mut [],
+                        use_64,
+                        flags64,
+                        Some(Duration::ZERO),
+                    );
+                }
+            }
+            PendingResult::Failed(err) => {
+                for entry in taken {
+                    if out_events.len() < max_ev {
+                        out_events.push(FiredKevent {
+                            ident: u64::try_from(orig_fd).unwrap_or(0),
+                            filter: entry.filter,
+                            flags: EV_EOF,
+                            fflags: u32::try_from(err).unwrap_or(0),
+                            data: 0,
+                            udata: entry.udata,
+                            ext: entry.ext,
+                        });
+                    }
+                }
+            }
+        }
+        state.refresh_has_shm();
+    }
+
+    fn is_internal_event(ev: &FiredKevent, nonce: u32, wake_id: u64) -> bool {
+        (ev.filter == EVFILT_USER && ev.ident == wake_id)
+            || decode_doorbell_tag(nonce, ev.udata).is_some()
+            || decode_doorbell_tag(pending_nonce(nonce), ev.udata).is_some()
+    }
+
+    fn kevent_impl(
+        kq: c_int,
+        changes: &[FiredKevent],
+        out: &mut [FiredKevent],
+        timeout: Option<Duration>,
+        use_64: bool,
+        flags64: libc::c_uint,
+    ) -> c_int {
+        let nonce = kq_nonce();
+        let wake_id = u64::try_from(kqueue_wake_ident(nonce)).unwrap_or(0);
+        let max_ev = out.len();
+
+        // Fast check: determine whether any change targets an SHM/Pending fd OR `kq` already tracks SHM.
+        let existing_state = lookup_kq_slot(kq).and_then(KqueueSlot::get_cloned);
+        let any_shm_change = changes.iter().any(|ch| {
+            if ch.filter != EVFILT_READ && ch.filter != EVFILT_WRITE {
+                return false;
+            }
+            let Ok(fd) = RawFd::try_from(ch.ident) else {
+                return false;
+            };
+            if !matches!(lookup_entry(fd), LookupEntry::None) {
+                return true;
+            }
+            existing_state.as_ref().is_some_and(|s| {
+                s.lock_shm().has_fd(fd) || s.lock_pending().iter().any(|p| p.fd == fd)
+            })
+        });
+
+        let has_existing_shm = existing_state
+            .as_ref()
+            .is_some_and(|s| s.has_shm.load(Ordering::Acquire));
+
+        if !any_shm_change && !has_existing_shm {
+            // Fast path: no SHM descriptors on this call or `kq`.
+            // Track non-SHM adds/deletes lightly only if `kq` already has a state object.
+            if let Some(ref st) = existing_state {
+                for ch in changes {
+                    if (ch.flags & EV_ADD) != 0 {
+                        st.non_shm_count.fetch_add(1, Ordering::AcqRel);
+                    } else if (ch.flags & EV_DELETE) != 0 {
+                        let _ =
+                            st.non_shm_count
+                                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                    Some(n.saturating_sub(1))
+                                });
+                    }
+                }
+            }
+            let krc = call_real_kevent(kq, changes, out, use_64, flags64, timeout);
+            if krc <= 0 {
+                return krc;
+            }
+            let klen = usize::try_from(krc).unwrap_or(0).min(max_ev);
+            let saw_internal = out
+                .get(..klen)
+                .is_some_and(|sl| sl.iter().any(|ev| is_internal_event(ev, nonce, wake_id)));
+            if !saw_internal {
+                return krc;
+            }
+            // Another thread added an SHM fd to `kq` while we were sleeping! Strip internal tags,
+            // preserve real events, and transition into the SHM collection path.
+            let mut kept: Vec<FiredKevent> = Vec::with_capacity(klen);
+            if let Some(sl) = out.get(..klen) {
+                for ev in sl {
+                    if !is_internal_event(ev, nonce, wake_id) {
+                        kept.push(*ev);
+                    }
+                }
+            }
+            if let Some(st) = lookup_kq_slot(kq).and_then(KqueueSlot::get_cloned) {
+                let mut set = st.lock_shm();
+                let rem = max_ev.saturating_sub(kept.len());
+                if rem > 0 {
+                    set.collect_ready(rem, snapshot_kq_conn, &mut kept);
+                }
+            }
+            if !kept.is_empty() {
+                let n = kept.len().min(max_ev);
+                for (dst, src) in out.iter_mut().take(n).zip(kept.iter().take(n)) {
+                    *dst = *src;
+                }
+                return c_int::try_from(n).unwrap_or(c_int::MAX);
+            }
+            // Fall through into the SHM-aware loop below with empty changelist.
+            let opts = KeventCallOpts {
+                use_64,
+                flags64,
+                nonce,
+                wake_id,
+            };
+            return kevent_shm_wait(kq, &[], out, timeout, opts);
+        }
+
+        let opts = KeventCallOpts {
+            use_64,
+            flags64,
+            nonce,
+            wake_id,
+        };
+        kevent_shm_wait(kq, changes, out, timeout, opts)
+    }
+
+    fn kevent_shm_wait(
+        kq: c_int,
+        changes: &[FiredKevent],
+        out: &mut [FiredKevent],
+        timeout: Option<Duration>,
+        opts: KeventCallOpts,
+    ) -> c_int {
+        let KeventCallOpts {
+            use_64,
+            flags64,
+            nonce,
+            wake_id,
+        } = opts;
+        let Some(slot) = get_or_alloc_kq_slot(kq) else {
+            set_errno(libc::EBADF);
+            return -1;
+        };
+        let state = slot.get_or_insert();
+        let max_ev = out.len();
+        let immediate_zero = timeout.is_some_and(|d| d.is_zero());
+        let deadline = timeout.and_then(|d| {
+            if d.is_zero() {
+                None
+            } else {
+                Instant::now().checked_add(d)
+            }
+        });
+
+        let mut kernel_changes: Vec<FiredKevent> = Vec::new();
+        let mut receipts: Vec<FiredKevent> = Vec::new();
+        let mut woke_interest = false;
+
+        // Ensure internal `EVFILT_USER` wake filter is armed once on `kq`.
+        if !state.wake_armed.swap(true, Ordering::AcqRel) {
+            kernel_changes.push(FiredKevent {
+                ident: wake_id,
+                filter: EVFILT_USER,
+                flags: EV_ADD | EV_CLEAR,
+                fflags: 0,
+                data: 0,
+                udata: 0,
+                ext: [0, 0],
+            });
+        }
+
+        // Process caller changelist, routing SHM / Pending entries to userspace state + doorbells.
+        for ch in changes {
+            let is_rw = ch.filter == EVFILT_READ || ch.filter == EVFILT_WRITE;
+            let fd_opt = if is_rw {
+                RawFd::try_from(ch.ident).ok()
+            } else {
+                None
+            };
+            let Some(fd) = fd_opt else {
+                kernel_changes.push(*ch);
+                if (ch.flags & EV_ADD) != 0 {
+                    state.non_shm_count.fetch_add(1, Ordering::AcqRel);
+                } else if (ch.flags & EV_DELETE) != 0 {
+                    let _ =
+                        state
+                            .non_shm_count
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                Some(n.saturating_sub(1))
+                            });
+                }
+                continue;
+            };
+
+            let mut entry_kind = lookup_entry(fd);
+            if let LookupEntry::Entry(FdEntry::Pending(ref pend)) = entry_kind
+                && let Some(PendingResult::Promoted(conn)) = pend.try_advance(fd)
+            {
+                entry_kind = LookupEntry::Entry(FdEntry::Connected(conn));
+            }
+
+            match entry_kind {
+                LookupEntry::Entry(FdEntry::Connected(conn)) => {
+                    let mut set = state.lock_shm();
+                    let outcome = set.apply_change(KqueueChange {
+                        fd,
+                        filter: ch.filter,
+                        conn_id: conn.conn_id,
+                        flags: ch.flags,
+                        fflags: ch.fflags,
+                        udata: ch.udata,
+                        ext: ch.ext,
+                    });
+                    drop(set);
+                    match outcome.doorbell {
+                        DoorbellAction::Add(d) => {
+                            kernel_changes.push(doorbell_kevent(d, true, nonce));
+                        }
+                        DoorbellAction::Delete(d) => {
+                            kernel_changes.push(doorbell_kevent(d, false, nonce));
+                        }
+                        DoorbellAction::None => {}
+                    }
+                    if let Some(rcpt) = outcome.receipt {
+                        receipts.push(rcpt);
+                    }
+                    woke_interest |= outcome.woke_interest;
+                }
+                LookupEntry::Entry(FdEntry::Pending(pend)) => {
+                    let mut p_guard = state.lock_pending();
+                    if (ch.flags & EV_DELETE) != 0 {
+                        p_guard.retain(|e| !(e.fd == fd && e.filter == ch.filter));
+                    } else if (ch.flags & EV_ADD) != 0 {
+                        p_guard.retain(|e| !(e.fd == fd && e.filter == ch.filter));
+                        p_guard.push(PendingKqEntry {
+                            fd,
+                            filter: ch.filter,
+                            flags: ch.flags,
+                            fflags: ch.fflags,
+                            udata: ch.udata,
+                            ext: ch.ext,
+                        });
+                        let cfd = pend.ctrl_fd();
+                        if cfd >= 0 {
+                            kernel_changes.push(pending_kevent(
+                                cfd,
+                                fd,
+                                pend.is_ctrl_connecting(),
+                                nonce,
+                            ));
+                        }
+                        woke_interest = true;
+                    }
+                    drop(p_guard);
+                }
+                LookupEntry::None | LookupEntry::ForeignChild => {
+                    // Check if this is `EV_DELETE` for a previously closed SHM fd still in our map.
+                    let removed_from_shm = if (ch.flags & EV_DELETE) != 0 {
+                        let mut set = state.lock_shm();
+                        if set.contains(fd, ch.filter) {
+                            let outcome = set.apply_change(KqueueChange {
+                                fd,
+                                filter: ch.filter,
+                                conn_id: 0,
+                                flags: ch.flags,
+                                fflags: ch.fflags,
+                                udata: ch.udata,
+                                ext: ch.ext,
+                            });
+                            if let Some(rcpt) = outcome.receipt {
+                                receipts.push(rcpt);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !removed_from_shm {
+                        kernel_changes.push(*ch);
+                        if (ch.flags & EV_ADD) != 0 {
+                            state.non_shm_count.fetch_add(1, Ordering::AcqRel);
+                        } else if (ch.flags & EV_DELETE) != 0 {
+                            let _ = state.non_shm_count.try_update(
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                                |n| Some(n.saturating_sub(1)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        state.refresh_has_shm();
+
+        // Changelist-only call (`nevents == 0`): submit kernel changes and wake any concurrent waiter.
+        if max_ev == 0 {
+            let rc = if !kernel_changes.is_empty() {
+                call_real_kevent(kq, &kernel_changes, &mut [], use_64, flags64, None)
+            } else {
+                0
+            };
+            if woke_interest {
+                state.trigger_wake(kq, nonce, use_64);
+            }
+            return rc;
+        }
+
+        // Apply kernel changes non-blockingly first, capturing any non-SHM receipts/events.
+        let mut initial_events: Vec<FiredKevent> = receipts;
+        if !kernel_changes.is_empty() {
+            let probe_cap = max_ev.max(kernel_changes.len());
+            let mut k_buf = vec![
+                FiredKevent {
+                    ident: 0,
+                    filter: 0,
+                    flags: 0,
+                    fflags: 0,
+                    data: 0,
+                    udata: 0,
+                    ext: [0, 0],
+                };
+                probe_cap
+            ];
+            let krc = call_real_kevent(
+                kq,
+                &kernel_changes,
+                &mut k_buf,
+                use_64,
+                flags64,
+                Some(Duration::ZERO),
+            );
+            if krc < 0 && initial_events.is_empty() {
+                return -1;
+            }
+            if krc > 0 {
+                let n = usize::try_from(krc).unwrap_or(0).min(k_buf.len());
+                if let Some(sl) = k_buf.get(..n) {
+                    for ev in sl {
+                        if let Some(orig_fd) = decode_doorbell_tag(pending_nonce(nonce), ev.udata) {
+                            promote_or_fallback_pending(
+                                kq,
+                                &state,
+                                orig_fd,
+                                &mut initial_events,
+                                max_ev,
+                                opts,
+                            );
+                        } else if !is_internal_event(ev, nonce, wake_id)
+                            && initial_events.len() < max_ev
+                        {
+                            initial_events.push(*ev);
+                        }
+                    }
+                }
+            }
+        }
+        if woke_interest {
+            state.trigger_wake(kq, nonce, use_64);
+        }
+
+        let mut fired: Vec<FiredKevent> = Vec::with_capacity(max_ev.min(INLINE_WATCHES));
+        let mut armed_meta: Vec<(i32, u64, bool, bool)> = Vec::new();
+        let mut k_out: Vec<FiredKevent> = Vec::new();
+
+        loop {
+            // Advance any pending handshakes registered on `kq`.
+            let pending_fds: Vec<RawFd> = state.lock_pending().iter().map(|e| e.fd).collect();
+            for pfd in pending_fds {
+                promote_or_fallback_pending(kq, &state, pfd, &mut initial_events, max_ev, opts);
+            }
+
+            fired.clear();
+            let rem_slots = max_ev.saturating_sub(initial_events.len());
+            let (shm_empty, deactivated) = {
+                let mut set = state.lock_shm();
+                let deact = if rem_slots > 0 {
+                    set.collect_ready(rem_slots, snapshot_kq_conn, &mut fired)
+                } else {
+                    Vec::new()
+                };
+                (set.is_empty(), deact)
+            };
+            if !deactivated.is_empty() {
+                let dels: Vec<FiredKevent> = deactivated
+                    .into_iter()
+                    .map(|d| doorbell_kevent(d, false, nonce))
+                    .collect();
+                let _ = call_real_kevent(kq, &dels, &mut [], use_64, flags64, Some(Duration::ZERO));
+            }
+            let pending_empty = state.lock_pending().is_empty();
+
+            if !initial_events.is_empty() || !fired.is_empty() || immediate_zero {
+                let mut written = 0usize;
+                for ev in initial_events.iter().chain(fired.iter()) {
+                    if let Some(slot) = out.get_mut(written) {
+                        *slot = *ev;
+                        written = written.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                let extra_slots = max_ev.saturating_sub(written);
+                if extra_slots > 0
+                    && kernel_changes.is_empty()
+                    && state.non_shm_count.load(Ordering::Acquire) > 0
+                {
+                    k_out.resize(
+                        extra_slots,
+                        FiredKevent {
+                            ident: 0,
+                            filter: 0,
+                            flags: 0,
+                            fflags: 0,
+                            data: 0,
+                            udata: 0,
+                            ext: [0, 0],
+                        },
+                    );
+                    let krc = call_real_kevent(
+                        kq,
+                        &[],
+                        &mut k_out,
+                        use_64,
+                        flags64,
+                        Some(Duration::ZERO),
+                    );
+                    if krc > 0 {
+                        let klen = usize::try_from(krc).unwrap_or(0).min(k_out.len());
+                        if let Some(sl) = k_out.get(..klen) {
+                            for ev in sl {
+                                if !is_internal_event(ev, nonce, wake_id)
+                                    && let Some(slot) = out.get_mut(written)
+                                {
+                                    *slot = *ev;
+                                    written = written.saturating_add(1);
+                                }
+                            }
+                        }
+                    }
+                }
+                return c_int::try_from(written).unwrap_or(c_int::MAX);
+            }
+
+            if shm_empty && pending_empty {
+                state.has_shm.store(false, Ordering::Release);
+                return call_real_kevent(
+                    kq,
+                    &[],
+                    out,
+                    use_64,
+                    flags64,
+                    remaining_timeout(deadline),
+                );
+            }
+
+            // Collect live armed SHM connections for adaptive look-while-paying + Dekker parking.
+            {
+                let set = state.lock_shm();
+                set.armed_watches(&mut armed_meta);
+            }
+            let mut conns: Vec<(RawFd, bool, bool, Arc<ShmFdConn>)> =
+                Vec::with_capacity(armed_meta.len());
+            for &(fd, cid, want_in, want_out) in &armed_meta {
+                if let Some(c) = lookup_conn(fd)
+                    && c.conn_id == cid
+                {
+                    conns.push((fd, want_in, want_out, c));
+                }
+            }
+
+            let began_ns = host_clock_ns();
+            let shm_only = pending_empty && state.non_shm_count.load(Ordering::Acquire) == 0;
+            if shm_only && !conns.is_empty() {
+                let mut look_window: u64 = 0;
+                for (_, _, _, c) in &conns {
+                    if let Some(win) = c.core.should_look() {
+                        look_window = look_window.max(win);
+                    }
+                }
+                let capped = match remaining_timeout(deadline) {
+                    Some(rem) => {
+                        let rem_ns = u64::try_from(rem.as_nanos()).unwrap_or(u64::MAX);
+                        if rem_ns == 0 {
+                            return 0;
+                        }
+                        look_window.min(rem_ns)
+                    }
+                    None => look_window,
+                };
+                if capped > 0
+                    && let Some(spending) = Spending::since(began_ns)
+                {
+                    let (mut now, mut looked) = (began_ns, 0u64);
+                    while looked < capped {
+                        let any_moved = conns.iter().any(|(_, wi, wo, c)| {
+                            (*wi && c.core.has_readable()) || (*wo && c.core.has_writable())
+                        });
+                        if any_moved {
+                            fired.clear();
+                            let deact = {
+                                let mut set = state.lock_shm();
+                                set.collect_ready(max_ev, snapshot_kq_conn, &mut fired)
+                            };
+                            if !deact.is_empty() {
+                                let dels: Vec<FiredKevent> = deact
+                                    .into_iter()
+                                    .map(|d| doorbell_kevent(d, false, nonce))
+                                    .collect();
+                                let _ = call_real_kevent(
+                                    kq,
+                                    &dels,
+                                    &mut [],
+                                    use_64,
+                                    flags64,
+                                    Some(Duration::ZERO),
+                                );
+                            }
+                            if !fired.is_empty() {
+                                for (_, _, _, c) in &conns {
+                                    if !c.core.cached_at_max_credit.load(Ordering::Relaxed) {
+                                        let mut costs = c.lock_costs();
+                                        costs.answered(look_window, looked);
+                                        c.core.sync_cost_cache(&mut costs);
+                                    }
+                                }
+                                let n = fired.len().min(max_ev);
+                                for (dst, src) in out.iter_mut().take(n).zip(fired.iter().take(n)) {
+                                    *dst = *src;
+                                }
+                                return c_int::try_from(n).unwrap_or(c_int::MAX);
+                            }
+                        }
+                        std::hint::spin_loop();
+                        now = host_clock_ns();
+                        looked = spending.by(now);
+                    }
+                    let lasted = now.saturating_sub(began_ns);
+                    for (_, _, _, c) in &conns {
+                        if c.core.should_look().is_some() {
+                            let mut costs = c.lock_costs();
+                            costs.looking.ran_out(lasted);
+                            c.core.sync_cost_cache(&mut costs);
+                        }
+                    }
+                    if deadline.is_some_and(|end| Instant::now() >= end) {
+                        return 0;
+                    }
+                }
+            }
+
+            // Drain stale doorbells before arming Dekker flags.
+            let mut eof_detected = false;
+            for (fd, _, _, c) in &conns {
+                if let Err(ShmError::PeerDisconnected) = c.core.wake.drain_if_rung(*fd) {
+                    c.core.ctrl_eof.store(true, Ordering::Release);
+                    eof_detected = true;
+                }
+            }
+            if eof_detected {
+                fired.clear();
+                {
+                    let mut set = state.lock_shm();
+                    let _ = set.collect_ready(max_ev, snapshot_kq_conn, &mut fired);
+                }
+                if !fired.is_empty() {
+                    let n = fired.len().min(max_ev);
+                    for (dst, src) in out.iter_mut().take(n).zip(fired.iter().take(n)) {
+                        *dst = *src;
+                    }
+                    return c_int::try_from(n).unwrap_or(c_int::MAX);
+                }
+            }
+
+            let wait_sleep = conns.first().and_then(|(_, _, _, c)| {
+                let win = c.core.cached_sleep_window.load(Ordering::Relaxed);
+                if win > 0 { Some(win) } else { None }
+            });
+            let wait_meta = Wait {
+                began_ns,
+                sleep: wait_sleep,
+            };
+
+            let mut guards: Vec<ParkGuard<'_>> = Vec::with_capacity(conns.len().saturating_mul(2));
+            for (_, want_in, want_out, c) in &conns {
+                if *want_in {
+                    guards.push(ParkGuard::arm(
+                        c.core.mapping.atomic_u32(c.core.rx.cons_parked),
+                        &c.core.wake,
+                    ));
+                }
+                if *want_out {
+                    guards.push(ParkGuard::arm(
+                        c.core.mapping.atomic_u32(c.core.tx.prod_parked),
+                        &c.core.wake,
+                    ));
+                }
+            }
+
+            // Dekker recheck after `SeqCst` fence: zero lost wakeups.
+            fired.clear();
+            {
+                let mut set = state.lock_shm();
+                let _ = set.collect_ready(max_ev, snapshot_kq_conn, &mut fired);
+            }
+            if !fired.is_empty() {
+                drop(guards);
+                let n = fired.len().min(max_ev);
+                for (dst, src) in out.iter_mut().take(n).zip(fired.iter().take(n)) {
+                    *dst = *src;
+                }
+                return c_int::try_from(n).unwrap_or(c_int::MAX);
+            }
+
+            k_out.resize(
+                max_ev,
+                FiredKevent {
+                    ident: 0,
+                    filter: 0,
+                    flags: 0,
+                    fflags: 0,
+                    data: 0,
+                    udata: 0,
+                    ext: [0, 0],
+                },
+            );
+            let measure_sleep = shm_only
+                && conns
+                    .first()
+                    .is_some_and(|(_, _, _, c)| c.core.cached_sleep_due.load(Ordering::Relaxed));
+            let cpu_before = if measure_sleep {
+                crate::clock::thread_cpu_now()
+            } else {
+                None
+            };
+            let krc = call_real_kevent(
+                kq,
+                &[],
+                &mut k_out,
+                use_64,
+                flags64,
+                remaining_timeout(deadline),
+            );
+            let measured_sleep = match (
+                cpu_before,
+                if measure_sleep {
+                    crate::clock::thread_cpu_now()
+                } else {
+                    None
+                },
+            ) {
+                (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+                _ => None,
+            };
+            drop(guards);
+
+            if krc < 0 {
+                return -1;
+            }
+
+            let mut written = 0usize;
+            let klen = usize::try_from(krc).unwrap_or(0).min(k_out.len());
+            if let Some(slice) = k_out.get(..klen) {
+                for ev in slice {
+                    if ev.filter == EVFILT_USER && ev.ident == wake_id {
+                        continue;
+                    }
+                    if let Some(orig_fd) = decode_doorbell_tag(pending_nonce(nonce), ev.udata) {
+                        promote_or_fallback_pending(
+                            kq,
+                            &state,
+                            orig_fd,
+                            &mut initial_events,
+                            max_ev,
+                            opts,
+                        );
+                    } else if let Some(shm_fd) = decode_doorbell_tag(nonce, ev.udata) {
+                        if let Some(c) = lookup_conn(shm_fd) {
+                            if let Err(ShmError::PeerDisconnected) =
+                                os_unix::drain_wakes_raw(shm_fd, &c.core.wake.rung)
+                            {
+                                c.core.ctrl_eof.store(true, Ordering::Release);
+                            } else if (ev.flags & (EV_EOF | EV_ERROR)) != 0 && ev.data == 0 {
+                                c.core.ctrl_eof.store(true, Ordering::Release);
+                            }
+                            let mut costs = c.lock_costs();
+                            if let Some(cost_ns) = measured_sleep {
+                                costs.sleep.record(cost_ns);
+                            }
+                            costs.woke(wait_meta, c.core.peer_rang());
+                            c.core.sync_cost_cache(&mut costs);
+                        }
+                    } else if let Some(slot) = out.get_mut(written) {
+                        *slot = *ev;
+                        written = written.saturating_add(1);
+                    }
+                }
+            }
+            if let Some(cost_ns) = measured_sleep
+                && let Some((_, _, _, first_c)) = conns.first()
+            {
+                let mut costs = first_c.lock_costs();
+                if costs.sleep.mean_ns().is_none() {
+                    costs.sleep.record(cost_ns);
+                    first_c.core.sync_cost_cache(&mut costs);
+                }
+            }
+
+            for ev in initial_events.drain(..) {
+                if let Some(slot) = out.get_mut(written) {
+                    *slot = ev;
+                    written = written.saturating_add(1);
+                }
+            }
+
+            let rem_slots = max_ev.saturating_sub(written);
+            if rem_slots > 0 {
+                fired.clear();
+                let deact = {
+                    let mut set = state.lock_shm();
+                    set.collect_ready(rem_slots, snapshot_kq_conn, &mut fired)
+                };
+                if !deact.is_empty() {
+                    let dels: Vec<FiredKevent> = deact
+                        .into_iter()
+                        .map(|d| doorbell_kevent(d, false, nonce))
+                        .collect();
+                    let _ =
+                        call_real_kevent(kq, &dels, &mut [], use_64, flags64, Some(Duration::ZERO));
+                }
+                for ev in &fired {
+                    if let Some(slot) = out.get_mut(written) {
+                        *slot = *ev;
+                        written = written.saturating_add(1);
+                    }
+                }
+            }
+            if written > 0 {
+                return c_int::try_from(written).unwrap_or(c_int::MAX);
+            }
+            if krc == 0 || deadline.is_some_and(|end| Instant::now() >= end) {
+                return 0;
+            }
+        }
+    }
+
+    /// Interposes macOS `kevent(2)` for SHM descriptors.
+    ///
+    /// # Safety
+    /// Caller must uphold BSD `kevent(2)` slice and `timespec` pointer invariants.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn amphora_interpose_kevent(
+        kq: c_int,
+        changelist: *const libc::kevent,
+        nchanges: c_int,
+        eventlist: *mut libc::kevent,
+        nevents: c_int,
+        timeout: *const timespec,
+    ) -> c_int {
+        let Some(_guard) = ShimGuard::try_enter() else {
+            // SAFETY: re-entrant shim call; forward directly to real `kevent(2)`.
+            return unsafe {
+                real_unix::kevent(kq, changelist, nchanges, eventlist, nevents, timeout)
+            };
+        };
+        let Ok(n_ch) = usize::try_from(nchanges) else {
+            set_errno(libc::EINVAL);
+            return -1;
+        };
+        let Ok(n_ev) = usize::try_from(nevents) else {
+            set_errno(libc::EINVAL);
+            return -1;
+        };
+        if (n_ch > 0 && changelist.is_null()) || (n_ev > 0 && eventlist.is_null()) {
+            set_errno(libc::EFAULT);
+            return -1;
+        }
+        let dur = match timespec_to_duration(timeout) {
+            Ok(d) => d,
+            Err(()) => {
+                set_errno(libc::EINVAL);
+                return -1;
+            }
+        };
+        let changes: Vec<FiredKevent> = if n_ch > 0 {
+            // SAFETY: caller guarantees `changelist` holds `n_ch` readable `kevent` structs.
+            unsafe { std::slice::from_raw_parts(changelist, n_ch) }
+                .iter()
+                .map(from_libc_kevent)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut out_buf = vec![
+            FiredKevent {
+                ident: 0,
+                filter: 0,
+                flags: 0,
+                fflags: 0,
+                data: 0,
+                udata: 0,
+                ext: [0, 0],
+            };
+            n_ev
+        ];
+        let rc = kevent_impl(kq, &changes, &mut out_buf, dur, false, 0);
+        if rc > 0 {
+            let count = usize::try_from(rc).unwrap_or(0).min(n_ev);
+            // SAFETY: caller guarantees `eventlist` holds `n_ev` writable `kevent` structs.
+            let dst = unsafe { std::slice::from_raw_parts_mut(eventlist, n_ev) };
+            for (slot, ev) in dst.iter_mut().take(count).zip(out_buf.iter().take(count)) {
+                *slot = to_libc_kevent(ev);
+            }
+        }
+        rc
+    }
+
+    /// Interposes macOS `kevent64(2)` for SHM descriptors.
+    ///
+    /// # Safety
+    /// Caller must uphold XNU `kevent64(2)` slice and `timespec` pointer invariants.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn amphora_interpose_kevent64(
+        kq: c_int,
+        changelist: *const libc::kevent64_s,
+        nchanges: c_int,
+        eventlist: *mut libc::kevent64_s,
+        nevents: c_int,
+        flags: libc::c_uint,
+        timeout: *const timespec,
+    ) -> c_int {
+        let Some(_guard) = ShimGuard::try_enter() else {
+            // SAFETY: re-entrant shim call; forward directly to real `kevent64(2)`.
+            return unsafe {
+                real_unix::kevent64(kq, changelist, nchanges, eventlist, nevents, flags, timeout)
+            };
+        };
+        let Ok(n_ch) = usize::try_from(nchanges) else {
+            set_errno(libc::EINVAL);
+            return -1;
+        };
+        let Ok(n_ev) = usize::try_from(nevents) else {
+            set_errno(libc::EINVAL);
+            return -1;
+        };
+        if (n_ch > 0 && changelist.is_null()) || (n_ev > 0 && eventlist.is_null()) {
+            set_errno(libc::EFAULT);
+            return -1;
+        }
+        let dur = match timespec_to_duration(timeout) {
+            Ok(d) => d,
+            Err(()) => {
+                set_errno(libc::EINVAL);
+                return -1;
+            }
+        };
+        let changes: Vec<FiredKevent> = if n_ch > 0 {
+            // SAFETY: caller guarantees `changelist` holds `n_ch` readable `kevent64_s` structs.
+            unsafe { std::slice::from_raw_parts(changelist, n_ch) }
+                .iter()
+                .map(from_libc_kevent64)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut out_buf = vec![
+            FiredKevent {
+                ident: 0,
+                filter: 0,
+                flags: 0,
+                fflags: 0,
+                data: 0,
+                udata: 0,
+                ext: [0, 0],
+            };
+            n_ev
+        ];
+        let rc = kevent_impl(kq, &changes, &mut out_buf, dur, true, flags);
+        if rc > 0 {
+            let count = usize::try_from(rc).unwrap_or(0).min(n_ev);
+            // SAFETY: caller guarantees `eventlist` holds `n_ev` writable `kevent64_s` structs.
+            let dst = unsafe { std::slice::from_raw_parts_mut(eventlist, n_ev) };
+            for (slot, ev) in dst.iter_mut().take(count).zip(out_buf.iter().take(count)) {
+                *slot = to_libc_kevent64(ev);
+            }
+        }
+        rc
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use macos_kqueue::{amphora_interpose_kevent, amphora_interpose_kevent64};
+
 #[cfg(target_os = "linux")]
 mod linux_preload {
-    use std::sync::OnceLock;
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
     use crate::epoll_state::{
-        EpollError, EpollInterestSet, FiredEvent, RingReadiness, decode_doorbell_tag, doorbell_tag,
+        EpollError, EpollInterestSet, FiredEvent, RingReadiness, WAKE_FD_SENTINEL,
+        decode_doorbell_tag, doorbell_tag, wake_tag,
     };
+
+    #[derive(Clone, Copy)]
+    struct PendingEpollEntry {
+        fd: RawFd,
+        events: u32,
+        data: u64,
+    }
+
+    #[inline]
+    const fn pending_epoll_nonce(nonce: u32) -> u32 {
+        (nonce ^ 0xA5A5_0000) | 1
+    }
 
     #[repr(align(128))]
     struct EpollSlot {
@@ -2435,17 +5044,19 @@ mod linux_preload {
             // SAFETY: `lock` guarantees exclusive access to `state`.
             let out = unsafe { (*self.state.get()).clone() };
             self.release();
-            out
+            let fgen = current_fork_gen();
+            out.filter(|s| s.fork_gen == fgen)
         }
 
         fn get_or_insert(&self) -> Arc<EpollFdState> {
+            let fgen = current_fork_gen();
             self.acquire();
             // SAFETY: `lock` guarantees exclusive access to `state`.
             let out = unsafe {
                 let slot = &mut *self.state.get();
                 match slot {
-                    Some(existing) => Arc::clone(existing),
-                    None => {
+                    Some(existing) if existing.fork_gen == fgen => Arc::clone(existing),
+                    _ => {
                         let fresh = Arc::new(EpollFdState::new());
                         *slot = Some(Arc::clone(&fresh));
                         fresh
@@ -2480,16 +5091,22 @@ mod linux_preload {
         [const { AtomicPtr::new(std::ptr::null_mut()) }; DIR_SIZE];
 
     struct EpollFdState {
+        fork_gen: u64,
         has_shm: AtomicBool,
         shm: Mutex<EpollInterestSet>,
+        pending: Mutex<Vec<PendingEpollEntry>>,
+        wake_efd: Mutex<Option<OwnedFd>>,
         non_shm_count: AtomicUsize,
     }
 
     impl EpollFdState {
         fn new() -> Self {
             Self {
+                fork_gen: current_fork_gen(),
                 has_shm: AtomicBool::new(false),
                 shm: Mutex::new(EpollInterestSet::new(MAX_TRACKED_FDS)),
+                pending: Mutex::new(Vec::new()),
+                wake_efd: Mutex::new(None),
                 non_shm_count: AtomicUsize::new(0),
             }
         }
@@ -2498,6 +5115,83 @@ mod linux_preload {
             match self.shm.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
+            }
+        }
+
+        fn lock_pending(&self) -> std::sync::MutexGuard<'_, Vec<PendingEpollEntry>> {
+            match self.pending.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            }
+        }
+
+        fn lock_wake_efd(&self) -> std::sync::MutexGuard<'_, Option<OwnedFd>> {
+            match self.wake_efd.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            }
+        }
+
+        fn refresh_has_shm(&self) {
+            let any_shm = !self.lock_shm().is_empty();
+            let any_pending = !self.lock_pending().is_empty();
+            self.has_shm
+                .store(any_shm || any_pending, Ordering::Release);
+        }
+
+        /// Lazily creates an `EFD_NONBLOCK | EFD_CLOEXEC` wakeup `eventfd` registered on `epfd`
+        /// with `wake_tag(nonce)` and increments it so any thread sleeping in `epoll_wait(epfd)`
+        /// wakes immediately to rebuild its SHM watch list.
+        fn signal_wake(&self, epfd: RawFd, nonce: u32) {
+            let mut guard = self.lock_wake_efd();
+            if guard.is_none() {
+                // SAFETY: creates a non-blocking close-on-exec Linux `eventfd`.
+                let raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+                if raw < 0 {
+                    return;
+                }
+                // SAFETY: `raw` is a fresh open descriptor exclusively owned here.
+                let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+                let mut ev = libc::epoll_event {
+                    events: crate::epoll_state::EPOLLIN,
+                    u64: wake_tag(nonce),
+                };
+                // SAFETY: registers our internal wakeup `eventfd` on `epfd`.
+                let rc = unsafe {
+                    real_unix::epoll_ctl(
+                        epfd,
+                        crate::epoll_state::EPOLL_CTL_ADD,
+                        owned.as_raw_fd(),
+                        &raw mut ev,
+                    )
+                };
+                if rc != 0 {
+                    return;
+                }
+                *guard = Some(owned);
+            }
+            if let Some(ref efd) = *guard {
+                let one = 1u64.to_ne_bytes();
+                // SAFETY: writes 8-byte `eventfd` counter increment via non-interposed `write(2)`.
+                let _ = unsafe {
+                    real_unix::write(efd.as_raw_fd(), one.as_ptr().cast::<c_void>(), one.len())
+                };
+            }
+        }
+
+        /// Drains pending cross-thread wakeup notifications BEFORE reading `EpollInterestSet`.
+        fn drain_wake(&self) {
+            let guard = self.lock_wake_efd();
+            if let Some(ref efd) = *guard {
+                let mut buf = [0u8; 8];
+                // SAFETY: drains 8-byte non-blocking `eventfd` counter via non-interposed `read(2)`.
+                let _ = unsafe {
+                    real_unix::read(
+                        efd.as_raw_fd(),
+                        buf.as_mut_ptr().cast::<c_void>(),
+                        buf.len(),
+                    )
+                };
             }
         }
     }
@@ -2614,6 +5308,124 @@ mod linux_preload {
         }
     }
 
+    fn promote_or_fallback_pending_epoll(
+        epfd: RawFd,
+        state: &EpollFdState,
+        orig_fd: RawFd,
+        nonce: u32,
+        out_events: &mut [libc::epoll_event],
+        written: &mut usize,
+    ) {
+        let LookupEntry::Entry(FdEntry::Pending(pend)) = lookup_entry(orig_fd) else {
+            let mut p_guard = state.lock_pending();
+            let entry_opt = p_guard
+                .iter()
+                .position(|e| e.fd == orig_fd)
+                .map(|i| p_guard.swap_remove(i));
+            drop(p_guard);
+            if let (Some(entry), Some(conn)) = (entry_opt, lookup_conn(orig_fd)) {
+                let mut k_ev = libc::epoll_event {
+                    events: crate::epoll_state::EPOLLIN
+                        | crate::epoll_state::EPOLLHUP
+                        | crate::epoll_state::EPOLLERR
+                        | crate::epoll_state::EPOLLRDHUP,
+                    u64: doorbell_tag(nonce, orig_fd),
+                };
+                // SAFETY: registers the promoted SHM doorbell fd on `epfd`.
+                let _ = unsafe {
+                    real_unix::epoll_ctl(
+                        epfd,
+                        crate::epoll_state::EPOLL_CTL_ADD,
+                        orig_fd,
+                        &raw mut k_ev,
+                    )
+                };
+                let _ = state.lock_shm().ctl(
+                    crate::epoll_state::EPOLL_CTL_ADD,
+                    orig_fd,
+                    conn.conn_id,
+                    entry.events,
+                    entry.data,
+                );
+            }
+            state.refresh_has_shm();
+            return;
+        };
+
+        let Some(res) = pend.try_advance(orig_fd) else {
+            return;
+        };
+        let mut p_guard = state.lock_pending();
+        let entry_opt = p_guard
+            .iter()
+            .position(|e| e.fd == orig_fd)
+            .map(|i| p_guard.swap_remove(i));
+        drop(p_guard);
+        let Some(entry) = entry_opt else {
+            state.refresh_has_shm();
+            return;
+        };
+
+        match res {
+            PendingResult::Promoted(conn) => {
+                let mut k_ev = libc::epoll_event {
+                    events: crate::epoll_state::EPOLLIN
+                        | crate::epoll_state::EPOLLHUP
+                        | crate::epoll_state::EPOLLERR
+                        | crate::epoll_state::EPOLLRDHUP,
+                    u64: doorbell_tag(nonce, orig_fd),
+                };
+                // SAFETY: registers the promoted SHM doorbell fd on `epfd`.
+                let _ = unsafe {
+                    real_unix::epoll_ctl(
+                        epfd,
+                        crate::epoll_state::EPOLL_CTL_ADD,
+                        orig_fd,
+                        &raw mut k_ev,
+                    )
+                };
+                let _ = state.lock_shm().ctl(
+                    crate::epoll_state::EPOLL_CTL_ADD,
+                    orig_fd,
+                    conn.conn_id,
+                    entry.events,
+                    entry.data,
+                );
+            }
+            PendingResult::FallbackConnected | PendingResult::FallbackInProgress => {
+                let mut k_ev = libc::epoll_event {
+                    events: entry.events,
+                    u64: entry.data,
+                };
+                // SAFETY: registers the fallen-back real socket on `epfd`.
+                let rc = unsafe {
+                    real_unix::epoll_ctl(
+                        epfd,
+                        crate::epoll_state::EPOLL_CTL_ADD,
+                        orig_fd,
+                        &raw mut k_ev,
+                    )
+                };
+                if rc == 0 {
+                    state.non_shm_count.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+            PendingResult::Failed(_) => {
+                if let Some(slot) = out_events.get_mut(*written) {
+                    slot.events = crate::epoll_state::EPOLLERR | crate::epoll_state::EPOLLOUT;
+                    slot.u64 = entry.data;
+                    *written = written.saturating_add(1);
+                }
+            }
+        }
+        state.refresh_has_shm();
+    }
+
+    fn is_internal_epoll_tag(nonce: u32, tag: u64) -> bool {
+        decode_doorbell_tag(nonce, tag).is_some()
+            || decode_doorbell_tag(pending_epoll_nonce(nonce), tag).is_some()
+    }
+
     fn epoll_wait_impl(
         epfd: c_int,
         events_ptr: *mut libc::epoll_event,
@@ -2621,19 +5433,6 @@ mod linux_preload {
         timeout_ms: c_int,
         sigmask: *const sigset_t,
     ) -> c_int {
-        let Some(state) = lookup_epfd_slot(epfd)
-            .and_then(EpollSlot::get_cloned)
-            .filter(|s| s.has_shm.load(Ordering::Acquire))
-        else {
-            return if sigmask.is_null() {
-                // SAFETY: no SHM descriptors registered on `epfd`; direct passthrough.
-                unsafe { real_unix::epoll_wait(epfd, events_ptr, maxevents, timeout_ms) }
-            } else {
-                // SAFETY: no SHM descriptors registered on `epfd`; direct passthrough.
-                unsafe { real_unix::epoll_pwait(epfd, events_ptr, maxevents, timeout_ms, sigmask) }
-            };
-        };
-
         let Ok(max_ev) = usize::try_from(maxevents) else {
             set_errno(libc::EINVAL);
             return -1;
@@ -2642,8 +5441,6 @@ mod linux_preload {
             set_errno(libc::EINVAL);
             return -1;
         }
-        // SAFETY: caller guarantees `events_ptr` holds `max_ev` writable `epoll_event` structs.
-        let out_events = unsafe { std::slice::from_raw_parts_mut(events_ptr, max_ev) };
         let nonce = epoll_nonce();
 
         let timeout = if timeout_ms < 0 {
@@ -2662,18 +5459,105 @@ mod linux_preload {
             }
         });
 
+        let mut carried_non_shm: Vec<libc::epoll_event> = Vec::new();
+        let state = match lookup_epfd_slot(epfd)
+            .and_then(EpollSlot::get_cloned)
+            .filter(|s| s.has_shm.load(Ordering::Acquire))
+        {
+            Some(s) => s,
+            None => {
+                let krc = if sigmask.is_null() {
+                    // SAFETY: no SHM descriptors registered yet; direct passthrough.
+                    unsafe { real_unix::epoll_wait(epfd, events_ptr, maxevents, timeout_ms) }
+                } else {
+                    // SAFETY: no SHM descriptors registered yet; direct passthrough.
+                    unsafe {
+                        real_unix::epoll_pwait(epfd, events_ptr, maxevents, timeout_ms, sigmask)
+                    }
+                };
+                if krc <= 0 {
+                    return krc;
+                }
+                let klen = usize::try_from(krc).unwrap_or(0).min(max_ev);
+                // SAFETY: kernel populated `klen <= max_ev` entries in `events_ptr`.
+                let returned = unsafe { std::slice::from_raw_parts(events_ptr, klen) };
+                let saw_internal = returned
+                    .iter()
+                    .any(|ev| is_internal_epoll_tag(nonce, ev.u64));
+                if !saw_internal {
+                    return krc;
+                }
+                // Another thread added an SHM fd to `epfd` while we were blocked in `epoll_wait`!
+                // Preserve any real non-SHM events and enter the SHM-aware collection loop.
+                for ev in returned {
+                    if !is_internal_epoll_tag(nonce, ev.u64) {
+                        carried_non_shm.push(*ev);
+                    }
+                }
+                match lookup_epfd_slot(epfd).and_then(EpollSlot::get_cloned) {
+                    Some(s) => s,
+                    None => {
+                        // SAFETY: write back preserved real non-SHM events.
+                        let out_events =
+                            unsafe { std::slice::from_raw_parts_mut(events_ptr, max_ev) };
+                        let mut written = 0usize;
+                        for ev in &carried_non_shm {
+                            if let Some(slot) = out_events.get_mut(written) {
+                                *slot = *ev;
+                                written = written.saturating_add(1);
+                            }
+                        }
+                        return c_int::try_from(written).unwrap_or(c_int::MAX);
+                    }
+                }
+            }
+        };
+
+        // SAFETY: caller guarantees `events_ptr` holds `max_ev` writable `epoll_event` structs.
+        let out_events = unsafe { std::slice::from_raw_parts_mut(events_ptr, max_ev) };
+
         let mut fired: Vec<FiredEvent> = Vec::with_capacity(max_ev.min(INLINE_WATCHES));
         let mut armed_meta: Vec<(i32, u64, bool, bool)> = Vec::new();
         let mut raw_kernel: Vec<libc::epoll_event> = Vec::new();
 
         loop {
+            // Drain cross-thread `epoll_ctl` wakeups BEFORE inspecting `EpollInterestSet` so any
+            // concurrent `epoll_ctl` that completed before drain is visible below, and any
+            // concurrent `epoll_ctl` after drain leaves `wake_efd` readable for kernel wakeup.
+            state.drain_wake();
+
+            let mut written = 0usize;
+            for ev in carried_non_shm.drain(..) {
+                if let Some(slot) = out_events.get_mut(written) {
+                    *slot = ev;
+                    written = written.saturating_add(1);
+                }
+            }
+
+            // Advance any pending non-blocking SHM handshakes on `epfd`.
+            let pending_fds: Vec<RawFd> = state.lock_pending().iter().map(|e| e.fd).collect();
+            for pfd in pending_fds {
+                promote_or_fallback_pending_epoll(
+                    epfd,
+                    &state,
+                    pfd,
+                    nonce,
+                    out_events,
+                    &mut written,
+                );
+            }
+
             fired.clear();
+            let rem_for_shm = max_ev.saturating_sub(written);
             let shm_empty = {
                 let mut set = state.lock_shm();
-                set.collect_ready(max_ev, snapshot_conn, &mut fired);
+                if rem_for_shm > 0 {
+                    set.collect_ready(rem_for_shm, snapshot_conn, &mut fired);
+                }
                 set.is_empty()
             };
-            if shm_empty {
+            let pending_empty = state.lock_pending().is_empty();
+            if shm_empty && pending_empty && written == 0 {
                 state.has_shm.store(false, Ordering::Release);
                 let rem = duration_to_poll_ms(remaining_timeout(deadline));
                 return if sigmask.is_null() {
@@ -2685,8 +5569,7 @@ mod linux_preload {
                 };
             }
 
-            if !fired.is_empty() || immediate_zero {
-                let mut written = 0usize;
+            if written > 0 || !fired.is_empty() || immediate_zero {
                 emit_fired(out_events, &fired, &mut written);
                 let rem_slots = max_ev.saturating_sub(written);
                 if rem_slots > 0 && state.non_shm_count.load(Ordering::Acquire) > 0 {
@@ -2702,7 +5585,7 @@ mod linux_preload {
                         let klen = usize::try_from(krc).unwrap_or(0).min(raw_kernel.len());
                         if let Some(slice) = raw_kernel.get(..klen) {
                             for ev in slice {
-                                if decode_doorbell_tag(nonce, ev.u64).is_none()
+                                if !is_internal_epoll_tag(nonce, ev.u64)
                                     && let Some(slot) = out_events.get_mut(written)
                                 {
                                     *slot = *ev;
@@ -2732,8 +5615,10 @@ mod linux_preload {
 
             // Adaptive look-while-paying when `epfd` watches only SHM descriptors.
             let began_ns = host_clock_ns();
-            let shm_only = state.non_shm_count.load(Ordering::Acquire) == 0 && sigmask.is_null();
-            if shm_only {
+            let shm_only = pending_empty
+                && state.non_shm_count.load(Ordering::Acquire) == 0
+                && sigmask.is_null();
+            if shm_only && !conns.is_empty() {
                 let mut look_window: u64 = 0;
                 for (_, _, _, c) in &conns {
                     if let Some(win) = c.core.should_look() {
@@ -2767,14 +5652,14 @@ mod linux_preload {
                             if !fired.is_empty() {
                                 for (_, _, _, c) in &conns {
                                     if !c.core.cached_at_max_credit.load(Ordering::Relaxed) {
-                                        let mut io = c.lock_io();
-                                        io.costs.answered(look_window, looked);
-                                        c.core.sync_cost_cache(&mut io.costs);
+                                        let mut costs = c.lock_costs();
+                                        costs.answered(look_window, looked);
+                                        c.core.sync_cost_cache(&mut costs);
                                     }
                                 }
-                                let mut written = 0usize;
-                                emit_fired(out_events, &fired, &mut written);
-                                return c_int::try_from(written).unwrap_or(c_int::MAX);
+                                let mut out_cursor = 0usize;
+                                emit_fired(out_events, &fired, &mut out_cursor);
+                                return c_int::try_from(out_cursor).unwrap_or(c_int::MAX);
                             }
                         }
                         std::hint::spin_loop();
@@ -2784,8 +5669,9 @@ mod linux_preload {
                     let lasted = now.saturating_sub(began_ns);
                     for (_, _, _, c) in &conns {
                         if c.core.should_look().is_some() {
-                            let mut io = c.lock_io();
-                            io.costs.looking.ran_out(lasted);
+                            let mut costs = c.lock_costs();
+                            costs.looking.ran_out(lasted);
+                            c.core.sync_cost_cache(&mut costs);
                         }
                     }
                     if deadline.is_some_and(|end| Instant::now() >= end) {
@@ -2809,9 +5695,9 @@ mod linux_preload {
                     set.collect_ready(max_ev, snapshot_conn, &mut fired);
                 }
                 if !fired.is_empty() {
-                    let mut written = 0usize;
-                    emit_fired(out_events, &fired, &mut written);
-                    return c_int::try_from(written).unwrap_or(c_int::MAX);
+                    let mut out_cursor = 0usize;
+                    emit_fired(out_events, &fired, &mut out_cursor);
+                    return c_int::try_from(out_cursor).unwrap_or(c_int::MAX);
                 }
             }
 
@@ -2848,9 +5734,9 @@ mod linux_preload {
             }
             if !fired.is_empty() {
                 drop(guards);
-                let mut written = 0usize;
-                emit_fired(out_events, &fired, &mut written);
-                return c_int::try_from(written).unwrap_or(c_int::MAX);
+                let mut out_cursor = 0usize;
+                emit_fired(out_events, &fired, &mut out_cursor);
+                return c_int::try_from(out_cursor).unwrap_or(c_int::MAX);
             }
 
             raw_kernel.resize(max_ev, libc::epoll_event { events: 0, u64: 0 });
@@ -2858,7 +5744,7 @@ mod linux_preload {
             let measure_sleep = shm_only
                 && conns
                     .first()
-                    .is_some_and(|(_, _, _, c)| c.lock_io().costs.sleep.due());
+                    .is_some_and(|(_, _, _, c)| c.core.cached_sleep_due.load(Ordering::Relaxed));
             let cpu_before = if measure_sleep {
                 crate::clock::thread_cpu_now()
             } else {
@@ -2896,12 +5782,23 @@ mod linux_preload {
                 return -1;
             }
 
-            let mut written = 0usize;
+            let mut out_written = 0usize;
             let klen = usize::try_from(krc).unwrap_or(0).min(raw_kernel.len());
             if let Some(slice) = raw_kernel.get(..klen) {
                 for ev in slice {
-                    if let Some(shm_fd) = decode_doorbell_tag(nonce, ev.u64) {
-                        if let Some(c) = lookup_conn(shm_fd) {
+                    if let Some(orig_fd) = decode_doorbell_tag(pending_epoll_nonce(nonce), ev.u64) {
+                        promote_or_fallback_pending_epoll(
+                            epfd,
+                            &state,
+                            orig_fd,
+                            nonce,
+                            out_events,
+                            &mut out_written,
+                        );
+                    } else if let Some(shm_fd) = decode_doorbell_tag(nonce, ev.u64) {
+                        if shm_fd == WAKE_FD_SENTINEL {
+                            state.drain_wake();
+                        } else if let Some(c) = lookup_conn(shm_fd) {
                             if let Err(ShmError::PeerDisconnected) =
                                 os_unix::drain_wakes_raw(shm_fd, &c.core.wake.rung)
                             {
@@ -2915,40 +5812,40 @@ mod linux_preload {
                             {
                                 c.core.ctrl_eof.store(true, Ordering::Release);
                             }
-                            let mut io = c.lock_io();
+                            let mut costs = c.lock_costs();
                             if let Some(cost_ns) = measured_sleep {
-                                io.costs.sleep.record(cost_ns);
+                                costs.sleep.record(cost_ns);
                             }
-                            io.costs.woke(wait_meta, c.core.peer_rang());
-                            c.core.sync_cost_cache(&mut io.costs);
+                            costs.woke(wait_meta, c.core.peer_rang());
+                            c.core.sync_cost_cache(&mut costs);
                         }
-                    } else if let Some(slot) = out_events.get_mut(written) {
+                    } else if let Some(slot) = out_events.get_mut(out_written) {
                         *slot = *ev;
-                        written = written.saturating_add(1);
+                        out_written = out_written.saturating_add(1);
                     }
                 }
             }
             if let Some(cost_ns) = measured_sleep
                 && let Some((_, _, _, first_c)) = conns.first()
             {
-                let mut io = first_c.lock_io();
-                if io.costs.sleep.mean_ns().is_none() {
-                    io.costs.sleep.record(cost_ns);
-                    first_c.core.sync_cost_cache(&mut io.costs);
+                let mut costs = first_c.lock_costs();
+                if costs.sleep.mean_ns().is_none() {
+                    costs.sleep.record(cost_ns);
+                    first_c.core.sync_cost_cache(&mut costs);
                 }
             }
 
-            let rem_slots = max_ev.saturating_sub(written);
+            let rem_slots = max_ev.saturating_sub(out_written);
             if rem_slots > 0 {
                 fired.clear();
                 {
                     let mut set = state.lock_shm();
                     set.collect_ready(rem_slots, snapshot_conn, &mut fired);
                 }
-                emit_fired(out_events, &fired, &mut written);
+                emit_fired(out_events, &fired, &mut out_written);
             }
-            if written > 0 {
-                return c_int::try_from(written).unwrap_or(c_int::MAX);
+            if out_written > 0 {
+                return c_int::try_from(out_written).unwrap_or(c_int::MAX);
             }
             if krc == 0 || deadline.is_some_and(|end| Instant::now() >= end) {
                 return 0;
@@ -3117,20 +6014,25 @@ mod linux_preload {
             // SAFETY: re-entrant shim call; forward to real `epoll_ctl(2)`.
             return unsafe { real_unix::epoll_ctl(epfd, op, fd, event) };
         };
-        if let Some(conn) = lookup_conn(fd) {
+        let mut entry = lookup_entry(fd);
+        if let LookupEntry::Entry(FdEntry::Pending(ref pend)) = entry
+            && let Some(PendingResult::Promoted(conn)) = pend.try_advance(fd)
+        {
+            entry = LookupEntry::Entry(FdEntry::Connected(conn));
+        }
+
+        if let LookupEntry::Entry(FdEntry::Connected(conn)) = entry {
             let Some(slot) = get_or_alloc_epfd_slot(epfd) else {
                 set_errno(libc::EBADF);
                 return -1;
             };
             let state = slot.get_or_insert();
+            let nonce = epoll_nonce();
             if op == crate::epoll_state::EPOLL_CTL_DEL {
                 let mut set = state.lock_shm();
                 let removed = set.remove_fd(fd);
-                let empty = set.is_empty();
                 drop(set);
-                if empty {
-                    state.has_shm.store(false, Ordering::Release);
-                }
+                state.refresh_has_shm();
                 // SAFETY: removing doorbell fd from real kernel `epfd`.
                 let rc = unsafe { real_unix::epoll_ctl(epfd, op, fd, event) };
                 if rc == 0 || removed {
@@ -3149,7 +6051,7 @@ mod linux_preload {
                     | crate::epoll_state::EPOLLHUP
                     | crate::epoll_state::EPOLLERR
                     | crate::epoll_state::EPOLLRDHUP,
-                u64: doorbell_tag(epoll_nonce(), fd),
+                u64: doorbell_tag(nonce, fd),
             };
             // SAFETY: registering/updating the underlying kernel doorbell socket on `epfd`.
             let rc = unsafe { real_unix::epoll_ctl(epfd, op, fd, &raw mut k_ev) };
@@ -3173,7 +6075,73 @@ mod linux_preload {
                 set_errno(epoll_err_to_errno(err));
                 return -1;
             }
+            drop(set);
             state.has_shm.store(true, Ordering::Release);
+            // Wake any thread currently blocked in `epoll_wait(epfd)` so it inspects the new/
+            // modified SHM descriptor and arms Dekker parking on its rings (`epoll_wait(2)`).
+            state.signal_wake(epfd, nonce);
+            return 0;
+        }
+        if let LookupEntry::Entry(FdEntry::Pending(pend)) = entry {
+            let Some(slot) = get_or_alloc_epfd_slot(epfd) else {
+                set_errno(libc::EBADF);
+                return -1;
+            };
+            let state = slot.get_or_insert();
+            let nonce = epoll_nonce();
+            let cfd = pend.ctrl_fd();
+            if op == crate::epoll_state::EPOLL_CTL_DEL {
+                let mut p_guard = state.lock_pending();
+                let before = p_guard.len();
+                p_guard.retain(|e| e.fd != fd);
+                let removed = p_guard.len() < before;
+                drop(p_guard);
+                state.refresh_has_shm();
+                if cfd >= 0 {
+                    // SAFETY: removing pending control socket from `epfd`.
+                    let _ = unsafe { real_unix::epoll_ctl(epfd, op, cfd, std::ptr::null_mut()) };
+                }
+                if removed {
+                    return 0;
+                }
+                set_errno(libc::ENOENT);
+                return -1;
+            }
+            if event.is_null() {
+                set_errno(libc::EFAULT);
+                return -1;
+            }
+            // SAFETY: caller passed a live `epoll_event`.
+            let user_ev = unsafe { *event };
+            let mut k_ev = libc::epoll_event {
+                events: if pend.is_ctrl_connecting() {
+                    crate::epoll_state::EPOLLOUT
+                        | crate::epoll_state::EPOLLHUP
+                        | crate::epoll_state::EPOLLERR
+                } else {
+                    crate::epoll_state::EPOLLIN
+                        | crate::epoll_state::EPOLLHUP
+                        | crate::epoll_state::EPOLLERR
+                },
+                u64: doorbell_tag(pending_epoll_nonce(nonce), fd),
+            };
+            if cfd >= 0 {
+                // SAFETY: registering/updating the pending control socket on `epfd`.
+                let rc = unsafe { real_unix::epoll_ctl(epfd, op, cfd, &raw mut k_ev) };
+                if rc != 0 {
+                    return rc;
+                }
+            }
+            let mut p_guard = state.lock_pending();
+            p_guard.retain(|e| e.fd != fd);
+            p_guard.push(PendingEpollEntry {
+                fd,
+                events: user_ev.events,
+                data: user_ev.u64,
+            });
+            drop(p_guard);
+            state.has_shm.store(true, Ordering::Release);
+            state.signal_wake(epfd, nonce);
             return 0;
         }
         // Non-SHM fd: forward to kernel and keep `non_shm_count` accurate even if added before any
@@ -3240,7 +6208,8 @@ mod linux_preload {
     }
 
     fn dispatch_shm_fcntl(fd: c_int, cmd: c_int, arg: usize) -> Option<c_int> {
-        if !lookup_slot(fd).is_some_and(FdSlot::is_occupied) {
+        let fgen = current_fork_gen();
+        if !lookup_slot(fd).is_some_and(|s| s.is_occupied_for_gen(fgen)) {
             return None;
         }
         if cmd == libc::F_GETFL {
@@ -3271,7 +6240,8 @@ mod linux_preload {
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn ioctl(fd: c_int, req: real_unix::IoctlReq, arg: *mut c_void) -> c_int {
-        if req == libc::FIONBIO && lookup_slot(fd).is_some_and(FdSlot::is_occupied) {
+        let fgen = current_fork_gen();
+        if req == libc::FIONBIO && lookup_slot(fd).is_some_and(|s| s.is_occupied_for_gen(fgen)) {
             // SAFETY: caller passed `int *` for `FIONBIO`.
             return unsafe { amphora_interpose_ioctl_fionbio(fd, arg.cast::<c_int>()) };
         }
@@ -3354,18 +6324,26 @@ mod linux_preload {
             return unsafe { real_unix::dup3(oldfd, newfd, flags) };
         }
         clear_epfd(newfd);
-        if let Some(prev) = remove_conn(newfd)
-            && let Some(_guard) = ShimGuard::try_enter()
+        if let Some(slot) = lookup_slot(newfd)
+            && let Some(peeked) = slot.get_cloned()
         {
-            ShmFdConn::close_if_last(prev, newfd);
+            if current_pid() != peeked.owner_pid() {
+                if current_fork_gen() != peeked.fork_gen() {
+                    let _ = slot.replace(None);
+                }
+            } else if let Some(prev) = slot.replace(None)
+                && let Some(_guard) = ShimGuard::try_enter()
+            {
+                close_replaced_entry(prev, newfd);
+            }
         }
         // SAFETY: executing real Linux `dup3(2)`.
         let rc = unsafe { real_unix::dup3(oldfd, newfd, flags) };
         if rc >= 0
-            && let Some(conn) = lookup_conn(oldfd)
-            && let Some(prev) = register_conn(newfd, conn)
+            && let LookupEntry::Entry(entry) = lookup_entry(oldfd)
+            && let Some(prev) = register_entry(newfd, entry)
         {
-            ShmFdConn::close_if_last(prev, newfd);
+            close_replaced_entry(prev, newfd);
         }
         rc
     }
@@ -3391,7 +6369,8 @@ mod linux_preload {
             nbytes: size_t,
             buflen: size_t,
         ) -> ssize_t {
-            if lookup_slot(fd).is_some_and(FdSlot::is_occupied) {
+            let fgen = current_fork_gen();
+            if lookup_slot(fd).is_some_and(|s| s.is_occupied_for_gen(fgen)) {
                 if validate_fortify_bytes(nbytes, buflen).is_err() {
                     real_unix::chk_fail();
                 }
@@ -3410,7 +6389,8 @@ mod linux_preload {
             buflen: size_t,
             flags: c_int,
         ) -> ssize_t {
-            if lookup_slot(fd).is_some_and(FdSlot::is_occupied) {
+            let fgen = current_fork_gen();
+            if lookup_slot(fd).is_some_and(|s| s.is_occupied_for_gen(fgen)) {
                 if validate_fortify_bytes(len, buflen).is_err() {
                     real_unix::chk_fail();
                 }
@@ -3431,7 +6411,8 @@ mod linux_preload {
             src_addr: *mut sockaddr,
             addrlen: *mut socklen_t,
         ) -> ssize_t {
-            if lookup_slot(fd).is_some_and(FdSlot::is_occupied) {
+            let fgen = current_fork_gen();
+            if lookup_slot(fd).is_some_and(|s| s.is_occupied_for_gen(fgen)) {
                 if validate_fortify_bytes(len, buflen).is_err() {
                     real_unix::chk_fail();
                 }

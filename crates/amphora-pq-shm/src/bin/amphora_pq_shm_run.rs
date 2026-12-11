@@ -10,8 +10,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use amphora_pq_shm::launcher::{
-    LauncherAction, LauncherConfig, USAGE, parse_launcher_args, platform_lib_filename,
-    resolve_shim_library,
+    LauncherAction, LauncherConfig, USAGE, infer_pg_args, parse_launcher_args,
+    platform_lib_filename, resolve_shim_library,
 };
 
 fn write_stderr(msg: &str) {
@@ -43,11 +43,22 @@ fn exec_with_shim(cfg: &LauncherConfig, lib_path: &Path) -> ExitCode {
     let merged = prepend_colon_list(existing.as_deref(), lib_path.as_os_str());
     cmd.env(preload_var, merged);
 
+    let inferred = infer_pg_args(&cfg.command, &cfg.args);
     if let Some(shm) = &cfg.shm_path {
         cmd.env("AMPHORA_PG_SHM", shm);
     }
     if let Some(dir) = &cfg.shm_dir {
         cmd.env("AMPHORA_PG_SHM_DIR", dir);
+    }
+    if let Some(port) = cfg.pg_port {
+        cmd.env("AMPHORA_PG_PORT", port.to_string());
+    } else if std::env::var_os("AMPHORA_PG_PORT").is_none()
+        && let Some(port) = inferred.port
+    {
+        cmd.env("AMPHORA_PG_PORT", port.to_string());
+    }
+    if inferred.require_tls {
+        cmd.env("AMPHORA_PG_SHM_TLS_REQUIRED", "1");
     }
     if cfg.log {
         cmd.env("AMPHORA_PG_SHM_LOG", "1");
@@ -91,6 +102,7 @@ fn exec_with_shim(cfg: &LauncherConfig, lib_path: &Path) -> ExitCode {
     }
 
     // Inherit launcher overrides cleanly into the child process environment.
+    let inferred = infer_pg_args(&cfg.command, &cfg.args);
     // SAFETY: single-threaded CLI main before spawning the child process.
     unsafe {
         if let Some(shm) = &cfg.shm_path {
@@ -98,6 +110,16 @@ fn exec_with_shim(cfg: &LauncherConfig, lib_path: &Path) -> ExitCode {
         }
         if let Some(dir) = &cfg.shm_dir {
             std::env::set_var("AMPHORA_PG_SHM_DIR", dir);
+        }
+        if let Some(port) = cfg.pg_port {
+            std::env::set_var("AMPHORA_PG_PORT", port.to_string());
+        } else if std::env::var_os("AMPHORA_PG_PORT").is_none()
+            && let Some(port) = inferred.port
+        {
+            std::env::set_var("AMPHORA_PG_PORT", port.to_string());
+        }
+        if inferred.require_tls {
+            std::env::set_var("AMPHORA_PG_SHM_TLS_REQUIRED", "1");
         }
         if cfg.log {
             std::env::set_var("AMPHORA_PG_SHM_LOG", "1");
