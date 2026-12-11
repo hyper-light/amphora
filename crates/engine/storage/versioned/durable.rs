@@ -6490,7 +6490,8 @@ impl Database {
     /// every later reader is shown it ([`Self::record_unflushed_external`]), and the flusher makes
     /// it durable behind it. Redo waiting for a flush is bounded as all of it is, by the twice the
     /// live data at which [`Self::checkpoint_when_due`] holds a commit back.
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn flush_behind(self: &Arc<Self>, ts: Ts) {
         self.record_unflushed_external(ts);
         self.kick_durable_flusher_through(ts);

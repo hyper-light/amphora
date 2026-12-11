@@ -3754,7 +3754,8 @@ impl Switch {
 
     /// A commit at `ts` made here under `mode`: its acknowledgement depends on it, and the
     /// connection owes its durability until a flush covers it. At `Async` the acknowledgement
-    /// leaves first and the flusher owes it instead.
+    /// leaves first and the flusher owes it instead ([`VDatabase::flush_behind`], out of line so
+    /// the commits that wait carry none of it).
     #[inline]
     fn committed_on(&self, db: &Arc<VDatabase>, mode: SyncMode, ts: Ts) {
         self.last_commit_ts.store(ts, Ordering::Release);
@@ -3766,11 +3767,12 @@ impl Switch {
         self.owes.fetch_max(ts, Ordering::Release);
     }
 
-    /// What is answered here shows commits up to `ts`, some not yet durable: it depends on them,
-    /// or, at `Async`, it leaves before they are durable and every later reader is shown them.
+    /// What is answered here under `mode` shows commits up to `ts`, some not yet durable: it depends
+    /// on them, or, at `Async`, it leaves before they are durable and every later reader is shown
+    /// them.
     #[inline]
-    fn show_undurable_on(&self, db: &VDatabase, ts: Ts) {
-        if self.sync_mode() == SyncMode::Async {
+    fn show_undurable_on(&self, db: &VDatabase, mode: SyncMode, ts: Ts) {
+        if mode == SyncMode::Async {
             db.record_unflushed_external(ts);
         } else {
             self.depend_on(ts);
@@ -3787,15 +3789,16 @@ impl Switch {
         }
     }
 
-    /// A read at snapshot `start` on a specific pinned `db`: what it answers may show any commit
-    /// up to `start`, so it depends on `start` while that is past `db.durable_published()`.
+    /// A read under `mode` at snapshot `start` on a specific pinned `db`: what it answers may show
+    /// any commit up to `start`, so it depends on `start` while that is past
+    /// `db.durable_published()`.
     #[inline]
-    fn read_at_on(&self, db: &VDatabase, start: Ts) {
+    fn read_at_on(&self, db: &VDatabase, mode: SyncMode, start: Ts) {
         // Only this method writes the field, and only upward: a read at a snapshot no newer than
         // the last one's leaves it as it is, without the read-modify-write.
         self.record_durable_read_at(start);
         if start > db.durable_published() {
-            self.show_undurable_on(db, start);
+            self.show_undurable_on(db, mode, start);
         }
     }
 
@@ -3804,17 +3807,18 @@ impl Switch {
     #[inline]
     pub(crate) fn read_at(&self, start: Ts) {
         let gen = self.gen.read();
-        self.read_at_on(&gen.db, start);
+        self.read_at_on(&gen.db, self.sync_mode(), start);
     }
 
     #[inline]
     fn settle_external_read_on(&self, gen: &Generation, start: Ts) -> Result<()> {
         let db = &gen.db;
-        if self.sync_mode() == SyncMode::Off {
+        let mode = self.sync_mode();
+        if mode == SyncMode::Off {
             db.record_unflushed_external(start);
         }
         self.settle_read_ts_on(gen, start)?;
-        self.read_at_on(db, start);
+        self.read_at_on(db, mode, start);
         Ok(())
     }
 
@@ -3834,12 +3838,13 @@ impl Switch {
         let gen = self.current_gen();
         let db = &gen.db;
         let newest = db.newest();
-        if self.sync_mode() == SyncMode::Off {
+        let mode = self.sync_mode();
+        if mode == SyncMode::Off {
             db.record_unflushed_external(newest);
         }
         self.settle_read_ts_on(&gen, newest)?;
         if newest > db.durable_published() {
-            self.show_undurable_on(db, newest);
+            self.show_undurable_on(db, mode, newest);
         }
         Ok(())
     }
@@ -3859,12 +3864,12 @@ impl Switch {
             return;
         }
         if nc <= db.v.clock.published() {
-            self.show_undurable_on(db, nc);
+            self.show_undurable_on(db, self.sync_mode(), nc);
             return;
         }
         let newest = db.newest();
         if newest > db.durable_published() {
-            self.show_undurable_on(db, newest);
+            self.show_undurable_on(db, self.sync_mode(), newest);
         }
     }
 
@@ -4454,7 +4459,7 @@ impl Switch {
             txn.start
         };
         self.settle_read_ts_on(&gen, start)?;
-        self.read_at_on(db, start);
+        self.read_at_on(db, mode, start);
         Ok(())
     }
 
@@ -4700,7 +4705,7 @@ impl Switch {
         let db = &gen.db;
         if mode == SyncMode::Full {
             if let Some((slot, snap, ssi_seq_before)) = self.pin_safe_durable_on(&gen, is_ssi)? {
-                self.read_at_on(db, snap.start);
+                self.read_at_on(db, mode, snap.start);
                 return Ok(OwnSnapshot {
                     gen,
                     snap,
@@ -4719,7 +4724,7 @@ impl Switch {
             db.close_snapshot(snap);
             return Err(e);
         }
-        self.read_at_on(db, snap.start);
+        self.read_at_on(db, mode, snap.start);
         Ok(OwnSnapshot {
             gen,
             snap,
@@ -5011,10 +5016,11 @@ impl Switch {
                                 ));
                             }
                         }
-                        if self.sync_mode() == SyncMode::Off {
+                        let mode = self.sync_mode();
+                        if mode == SyncMode::Off {
                             db.record_unflushed_external(seen);
                         }
-                        self.read_at_on(db, seen);
+                        self.read_at_on(db, mode, seen);
                     }
                 }
                 return Ok(txn);
@@ -5192,7 +5198,7 @@ impl Switch {
             self.settle_read_unlocked_on(gen, state, start)?;
         }
         if matches!(state.tx, ActiveTx::None) && self.db_gen.load(Ordering::Acquire) == gen.gen_id {
-            self.read_at_on(&gen.db, start);
+            self.read_at_on(&gen.db, self.sync_mode(), start);
             Ok(())
         } else {
             Err(LimboError::TxError(
@@ -5400,7 +5406,7 @@ impl Switch {
                         ssi_seq_before,
                     },
                 };
-                self.read_at_on(db, snap.start);
+                self.read_at_on(db, SyncMode::Full, snap.start);
                 return Ok(Access::Read(snap));
             }
         }
@@ -5571,7 +5577,7 @@ impl Switch {
             if mode == SyncMode::Off {
                 pinned_db.record_unflushed_external(snap.start);
             }
-            self.read_at_on(pinned_db, snap.start);
+            self.read_at_on(pinned_db, mode, snap.start);
         }
         Ok(outcome)
     }
@@ -5727,7 +5733,7 @@ impl Switch {
         if mode == SyncMode::Off {
             db.record_unflushed_external(ts);
         }
-        self.read_at_on(db, ts);
+        self.read_at_on(db, mode, ts);
     }
 
     /// Resolves (or lazily opens for statement #1 of an explicit `BEGIN`) the active
@@ -6000,10 +6006,11 @@ impl Switch {
                 return Err(err);
             }
         }
-        if self.sync_mode() == SyncMode::Off {
+        let mode = self.sync_mode();
+        if mode == SyncMode::Off {
             pinned_gen.db.record_unflushed_external(prep.seen);
         }
-        self.read_at_on(&pinned_gen.db, prep.seen);
+        self.read_at_on(&pinned_gen.db, mode, prep.seen);
         Ok((outcome, prep.opened_txn))
     }
 
@@ -6170,7 +6177,7 @@ impl Switch {
                         if mode == SyncMode::Off {
                             pinned_db.record_unflushed_external(snap.start);
                         }
-                        self.read_at_on(pinned_db, snap.start);
+                        self.read_at_on(pinned_db, mode, snap.start);
                     }
                 }
                 on_row(key_idx, key, rowid, record_bytes)
@@ -6190,7 +6197,7 @@ impl Switch {
                 if mode == SyncMode::Off {
                     pinned_db.record_unflushed_external(snap.start);
                 }
-                self.read_at_on(pinned_db, snap.start);
+                self.read_at_on(pinned_db, mode, snap.start);
             }
         }
         Ok(BatchPointOutcome::Served { found })
@@ -7250,7 +7257,7 @@ impl Switch {
         if !safe {
             return Ok(None);
         }
-        self.read_at_on(&burst.gen.db, snap.start);
+        self.read_at_on(&burst.gen.db, mode, snap.start);
         Ok(Some(burst))
     }
 
@@ -8061,7 +8068,7 @@ impl Switch {
                     .shared_txn()
                     .and_then(|txn| txn.lock().as_ref().map(Txn::max_seen_ts));
                 if let Some(seen) = seen {
-                    self.read_at_on(&gen_ref.db, seen);
+                    self.read_at_on(&gen_ref.db, self.sync_mode(), seen);
                 }
                 let txn_target = match state.statements.pop() {
                     Some((sp, mark)) if rollback => {
@@ -8701,7 +8708,7 @@ impl Switch {
                             }
                             Ok((None, scratch)) => {
                                 returned_scratch = scratch;
-                                self.read_at_on(db, seen_ts);
+                                self.read_at_on(db, mode, seen_ts);
                                 if mode == SyncMode::Off {
                                     db.record_unflushed_external(seen_ts);
                                 } else if durable && self.owes.load(Ordering::Acquire) != 0 {
@@ -9781,7 +9788,7 @@ impl Switch {
                     if let Some(scratch) = scratch {
                         *self.scratch.lock() = Some(scratch);
                     }
-                    self.read_at_on(db, meta.seen);
+                    self.read_at_on(db, meta.mode, meta.seen);
                     if meta.mode == SyncMode::Off {
                         db.record_unflushed_external(meta.seen);
                     } else if durable && self.owes.load(Ordering::Acquire) != 0 {
