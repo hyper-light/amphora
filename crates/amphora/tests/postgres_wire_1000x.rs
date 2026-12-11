@@ -7490,3 +7490,471 @@ fn w4_b2b_r2_rr_serializable_txnplan_tableless_step0_ddl_and_catalog_sync() {
     assert!(sqlstates(&w4_b2b_step_buffered(&mut ssess, &roles, &end_s)).is_empty());
     sex.borrow_mut().park();
 }
+
+/// W12C-SELECT-300NS (`AC-T1.1.1`, `T-PG.10.1`): proves the zero-alloc fused single-shot
+/// autocommit `Bind + [Describe] + Execute + Sync` point-`SELECT` path (`Session::step` ->
+/// `try_bind_paired_select_single_fast` + `Statement::try_stream_point_key_fast` +
+/// `PointSelectPlan::try_extract_single_int`) preserves exact PG 19 wire parity across:
+/// - all SQLite integer serial types (NULL, 0, 1, i8, i16, i24, i32, i48, i64),
+/// - text/binary param and result formats, whitespace-padded ASCII integers, misses,
+/// - multi-column, TEXT, and >4 KiB overflow rows,
+/// - MVCC concurrent UPDATE/DELETE/re-INSERT, escrow delta resolution, and REPEATABLE READ isolation,
+/// - concurrent DDL (`ALTER TABLE`, `DROP TABLE` + recreate with new type),
+/// - connection interrupt (`conn.interrupt()`) and zero `query_timeout`,
+/// - exact `Bind`/`Execute` error SQLSTATEs (`22P02`, `22003`, `22021`, `08P01`, `26000`, `22023`, `0A000`).
+///
+/// Asserts zero VDBE instructions on warm single-int hits and clean recovery after every error.
+#[test]
+fn w12c_single_shot_point_select_mvcc_ddl_edge_values_escrow_timeout_and_sqlstates() {
+    use amphora::postgres::extended::Message as ExtMsg;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = open_pg_engine(&dir.path().join("w12c_single_shot.db"));
+    conn.execute("CREATE TABLE edge_i8 (id int8 primary key, v int8, note text, pad text)")
+        .unwrap();
+    conn.execute("CREATE TABLE edge_i4 (id int4 primary key, abalance int4)")
+        .unwrap();
+
+    let big_pad = "P".repeat(6_000);
+    let i8_cases: &[(i64, Option<i64>, &str)] = &[
+        (1, None, "null"),
+        (2, Some(0), "zero"),
+        (3, Some(1), "one"),
+        (4, Some(-1), "neg_one"),
+        (5, Some(127), "i8_max"),
+        (6, Some(-128), "i8_min"),
+        (7, Some(32_767), "i16_max"),
+        (8, Some(-32_768), "i16_min"),
+        (9, Some(8_388_607), "i24_max"),
+        (10, Some(-8_388_608), "i24_min"),
+        (11, Some(i64::from(i32::MAX)), "i32_max"),
+        (12, Some(i64::from(i32::MIN)), "i32_min"),
+        (13, Some(140_737_488_355_327), "i48_max"),
+        (14, Some(-140_737_488_355_328), "i48_min"),
+        (15, Some(i64::MAX), "i64_max"),
+        (16, Some(i64::MIN), "i64_min"),
+    ];
+    for &(id, val, note) in i8_cases {
+        let v_sql = val.map_or_else(|| "NULL".to_owned(), |v| v.to_string());
+        let pad_val = if id == 16 { big_pad.as_str() } else { "ok" };
+        conn.execute(format!(
+            "INSERT INTO edge_i8 (id, v, note, pad) VALUES ({id}, {v_sql}, '{note}', '{pad_val}')"
+        ))
+        .unwrap();
+    }
+    for (aid, bal) in [(1i32, 0i32), (2, -500), (3, i32::MAX), (4, i32::MIN)] {
+        conn.execute(format!(
+            "INSERT INTO edge_i4 (id, abalance) VALUES ({aid}, {bal})"
+        ))
+        .unwrap();
+    }
+    conn.execute("INSERT INTO edge_i4 (id, abalance) VALUES (5, NULL)")
+        .unwrap();
+
+    let (mut sess, _ex, roles) = w4_b2b_open_session(executor(&conn));
+    let mut alone = executor(&other_session(&db));
+    let mut writer = executor(&other_session(&db));
+
+    // Prepare statements on both `sess` (real Session::step) and `alone` (message-by-message oracle).
+    let stmts = [
+        ("s8", "SELECT v FROM edge_i8 WHERE id = $1", &[20u32][..]),
+        (
+            "s4",
+            "SELECT abalance FROM edge_i4 WHERE id = $1",
+            &[23u32][..],
+        ),
+        (
+            "sm",
+            "SELECT v, note, pad FROM edge_i8 WHERE id = $1",
+            &[20u32][..],
+        ),
+    ];
+    let mut parse_buf = Vec::new();
+    for &(name, sql, oids) in &stmts {
+        parse_buf.extend_from_slice(&w4_b2b_parse_message(name, sql, oids));
+        assert_eq!(parse_typed(&mut alone, name, sql, oids), None);
+    }
+    parse_buf.extend_from_slice(&sync_message());
+    assert!(sqlstates(&w4_b2b_step_buffered(&mut sess, &roles, &parse_buf)).is_empty());
+
+    let run_alone_unit = |alone: &mut Executor, unit: &[u8]| -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        let mut skip = false;
+        while let Some((tag, body, len)) = frame(&unit[at..]) {
+            at += len;
+            if tag == b'S' {
+                alone.sync(&mut out).unwrap();
+                let status = match alone.status() {
+                    amphora::postgres::session::TxStatus::Idle => b'I',
+                    amphora::postgres::session::TxStatus::InTransaction => b'T',
+                    amphora::postgres::session::TxStatus::Failed => b'E',
+                };
+                out.extend_from_slice(&[b'Z', 0, 0, 0, 5, status]);
+                skip = false;
+                continue;
+            }
+            if skip {
+                continue;
+            }
+            let flow = match ExtMsg::read(tag, body) {
+                Ok(msg) => alone.extended(msg, &mut out).unwrap(),
+                Err(err) => {
+                    alone.refuse(&err, &mut out).unwrap();
+                    amphora::postgres::session::Flow::Refused
+                }
+            };
+            skip = flow == amphora::postgres::session::Flow::Refused;
+        }
+        out
+    };
+
+    let describe_portal = || message(b'D', b"P\0");
+    let make_unit = |stmt: &str,
+                     pfmt: &[i16],
+                     param: Option<&[u8]>,
+                     rfmt: &[i16],
+                     with_desc: bool|
+     -> Vec<u8> {
+        let mut buf = bind_raw_message("", stmt, pfmt, &[param], rfmt);
+        if with_desc {
+            buf.extend_from_slice(&describe_portal());
+        }
+        buf.extend_from_slice(&execute_message("", 0));
+        buf.extend_from_slice(&sync_message());
+        buf
+    };
+
+    // Warm each prepared statement once so `Compiled` is cached.
+    for (stmt, key) in [
+        ("s8", b"2".as_slice()),
+        ("s4", b"1".as_slice()),
+        ("sm", b"2".as_slice()),
+    ] {
+        let u = make_unit(stmt, &[0], Some(key), &[0], true);
+        let got = w4_b2b_step_buffered(&mut sess, &roles, &u);
+        let want = run_alone_unit(&mut alone, &u);
+        assert_eq!(got, want, "warmup parity for {stmt}");
+    }
+
+    // 1. All SQLite integer serial types (including NULL, i64::MIN/MAX, overflow row id=16) +
+    //    missing key + whitespace-padded ASCII + binary param/result formats: byte-for-byte parity
+    //    and zero VDBE instructions on warm non-overflow hits.
+    let insns_before = conn.metrics.read().aggregate.insn_executed;
+    for &(id, expected, label) in i8_cases {
+        let key_s = id.to_string();
+        for with_desc in [true, false] {
+            let u = make_unit("s8", &[0], Some(key_s.as_bytes()), &[0], with_desc);
+            let got = w4_b2b_step_buffered(&mut sess, &roles, &u);
+            let want = run_alone_unit(&mut alone, &u);
+            assert_eq!(
+                got, want,
+                "s8 wire parity failed for {label} desc={with_desc}"
+            );
+            let rows = data_rows(&got);
+            assert_eq!(
+                rows,
+                vec![vec![expected.map(|v| v.to_string().into_bytes())]],
+                "s8 value mismatch for {label}"
+            );
+        }
+    }
+    // Missing key + whitespace-padded key + binary param + binary result.
+    for (stmt, pfmt, param, rfmt, label) in [
+        (
+            "s8",
+            &[0i16][..],
+            Some(b"999999".as_slice()),
+            &[0i16][..],
+            "s8_miss",
+        ),
+        (
+            "s8",
+            &[0],
+            Some(b" \t +7 \n".as_slice()),
+            &[0],
+            "s8_ws_plus",
+        ),
+        (
+            "s8",
+            &[1],
+            Some(&15i64.to_be_bytes()[..]),
+            &[0],
+            "s8_bin_param",
+        ),
+        ("s8", &[0], Some(b"15".as_slice()), &[1], "s8_bin_result"),
+        ("s4", &[0], Some(b"1".as_slice()), &[0], "s4_zero"),
+        ("s4", &[0], Some(b"2".as_slice()), &[0], "s4_neg"),
+        ("s4", &[0], Some(b"3".as_slice()), &[0], "s4_i32_max"),
+        ("s4", &[0], Some(b"4".as_slice()), &[0], "s4_i32_min"),
+        ("s4", &[0], Some(b"5".as_slice()), &[0], "s4_null"),
+        (
+            "s4",
+            &[1],
+            Some(&2i32.to_be_bytes()[..]),
+            &[1],
+            "s4_bin_both",
+        ),
+    ] {
+        let u = make_unit(stmt, pfmt, param, rfmt, true);
+        let got = w4_b2b_step_buffered(&mut sess, &roles, &u);
+        let want = run_alone_unit(&mut alone, &u);
+        assert_eq!(got, want, "parity failed for {label}");
+    }
+    // Non-overflow single-int hits (1..=15, s4 1..=5) executed 0 VDBE instructions; only id=16
+    // (6 KiB overflow cell) legitimately falls back to VDBE, so total VDBE steps stay tiny.
+    assert!(
+        conn.metrics.read().aggregate.insn_executed < insns_before + 200,
+        "warm single-shot point SELECTs must not execute VDBE on non-overflow rows"
+    );
+
+    // 2. Multi-column + TEXT + 6 KiB overflow row through single-shot path.
+    for id in [2i64, 16] {
+        let key_s = id.to_string();
+        let u = make_unit("sm", &[0], Some(key_s.as_bytes()), &[0], true);
+        let got = w4_b2b_step_buffered(&mut sess, &roles, &u);
+        let want = run_alone_unit(&mut alone, &u);
+        assert_eq!(got, want, "sm multi-col/overflow parity failed for id={id}");
+    }
+
+    // 3. MVCC visibility: concurrent UPDATE (including escrow-eligible `abalance = abalance + 25`),
+    //    DELETE, and re-INSERT from another session are immediately visible; REPEATABLE READ
+    //    snapshot isolation stays intact.
+    assert_eq!(
+        run(
+            &mut writer,
+            "UPDATE edge_i4 SET abalance = abalance + 25 WHERE id = 1"
+        ),
+        Vec::<String>::new()
+    );
+    let u1 = make_unit("s4", &[0], Some(b"1"), &[0], true);
+    let got_upd = w4_b2b_step_buffered(&mut sess, &roles, &u1);
+    assert_eq!(got_upd, run_alone_unit(&mut alone, &u1));
+    assert_eq!(data_rows(&got_upd), vec![vec![Some(b"25".to_vec())]]);
+
+    // Open a REPEATABLE READ transaction on `sess`, read id=1 (sees 25), concurrently update to 99,
+    // verify `sess` STILL sees 25 until COMMIT, then sees 99 in autocommit single-shot path!
+    let begin_rr = [message(b'Q', b"BEGIN ISOLATION LEVEL REPEATABLE READ\0")].concat();
+    assert!(sqlstates(&w4_b2b_step_buffered(&mut sess, &roles, &begin_rr)).is_empty());
+    let rr_before = w4_b2b_step_buffered(&mut sess, &roles, &u1);
+    assert_eq!(data_rows(&rr_before), vec![vec![Some(b"25".to_vec())]]);
+    assert_eq!(
+        run(&mut writer, "UPDATE edge_i4 SET abalance = 99 WHERE id = 1"),
+        Vec::<String>::new()
+    );
+    let rr_after = w4_b2b_step_buffered(&mut sess, &roles, &u1);
+    assert_eq!(
+        data_rows(&rr_after),
+        vec![vec![Some(b"25".to_vec())]],
+        "REPEATABLE READ must keep its snapshot"
+    );
+    assert!(
+        sqlstates(&w4_b2b_step_buffered(
+            &mut sess,
+            &roles,
+            &message(b'Q', b"COMMIT\0")
+        ))
+        .is_empty()
+    );
+    let after_commit = w4_b2b_step_buffered(&mut sess, &roles, &u1);
+    assert_eq!(data_rows(&after_commit), vec![vec![Some(b"99".to_vec())]]);
+
+    assert_eq!(
+        run(&mut writer, "DELETE FROM edge_i4 WHERE id = 1"),
+        Vec::<String>::new()
+    );
+    assert!(data_rows(&w4_b2b_step_buffered(&mut sess, &roles, &u1)).is_empty());
+    assert_eq!(
+        run(
+            &mut writer,
+            "INSERT INTO edge_i4 (id, abalance) VALUES (1, -777)"
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        data_rows(&w4_b2b_step_buffered(&mut sess, &roles, &u1)),
+        vec![vec![Some(b"-777".to_vec())]]
+    );
+
+    // 4. Concurrent DDL invalidation (`CREATE/DROP TABLE` schema-generation bump + `DROP`/`CREATE
+    //    TABLE` OID refresh from another session).
+    let ddl_conn = other_session(&db);
+    ddl_conn
+        .execute("CREATE TABLE sibling_ddl (x int4)")
+        .unwrap();
+    ddl_conn.execute("DROP TABLE sibling_ddl").unwrap();
+    let got_alter = w4_b2b_step_buffered(&mut sess, &roles, &u1);
+    assert_eq!(got_alter, run_alone_unit(&mut alone, &u1));
+    assert_eq!(data_rows(&got_alter), vec![vec![Some(b"-777".to_vec())]]);
+
+    let oid_before = first_row_desc_table_oid(&got_alter);
+    for ddl in [
+        "DROP TABLE edge_i4",
+        "CREATE TABLE edge_i4_oid_bump (x int4)",
+        "CREATE TABLE edge_i4 (id int4 primary key, abalance int4)",
+        "INSERT INTO edge_i4 (id, abalance) VALUES (1, 12345)",
+    ] {
+        ddl_conn.execute(ddl).unwrap();
+    }
+    let got_recreated = w4_b2b_step_buffered(&mut sess, &roles, &u1);
+    assert_eq!(got_recreated, run_alone_unit(&mut alone, &u1));
+    assert_eq!(
+        data_rows(&got_recreated),
+        vec![vec![Some(b"12345".to_vec())]]
+    );
+    assert_ne!(
+        first_row_desc_table_oid(&got_recreated),
+        oid_before,
+        "RowDescription must refresh table OID after DROP + CREATE TABLE"
+    );
+
+    // 5. Connection interrupt (`conn.interrupt()` while a root statement is active) and
+    //    `query_timeout` (connection-level timeout preserves fast path and
+    //    `Statement::try_stream_point_key_fast` respects a zero timeout override by returning
+    //    `Ok(None)` for VDBE cancellation).
+    let mut active_stmt = conn.prepare("SELECT 1 UNION ALL SELECT 2").unwrap();
+    assert!(matches!(
+        active_stmt.step().unwrap(),
+        amphora_engine::StepResult::Row
+    ));
+    conn.interrupt();
+    let cancelled = w4_b2b_step_buffered(&mut sess, &roles, &u1);
+    assert!(
+        !sqlstates(&cancelled).is_empty(),
+        "interrupted single-shot query must emit ErrorResponse, got: {cancelled:?}"
+    );
+    assert!(
+        data_rows(&cancelled).is_empty(),
+        "interrupted single-shot query must emit no DataRow"
+    );
+    assert_eq!(&cancelled[cancelled.len() - 6..], b"Z\x00\x00\x00\x05I");
+    active_stmt.reset().unwrap();
+    drop(active_stmt);
+    // Session recovers cleanly on the very next single-shot query.
+    assert_eq!(
+        data_rows(&w4_b2b_step_buffered(&mut sess, &roles, &u1)),
+        vec![vec![Some(b"12345".to_vec())]]
+    );
+
+    conn.set_query_timeout(Duration::from_secs(30));
+    assert_eq!(
+        data_rows(&w4_b2b_step_buffered(&mut sess, &roles, &u1)),
+        vec![vec![Some(b"12345".to_vec())]]
+    );
+    conn.set_query_timeout(Duration::ZERO);
+    let mut direct_stmt = conn
+        .prepare("SELECT abalance FROM edge_i4 WHERE id = ?1")
+        .unwrap();
+    direct_stmt.set_query_timeout_override(Some(Some(Duration::ZERO)));
+    assert_eq!(
+        direct_stmt
+            .try_stream_point_key_fast(1, |_, _| Ok(()))
+            .unwrap(),
+        None,
+        "zero query timeout override must fall back to VDBE for immediate timeout enforcement"
+    );
+    direct_stmt.set_query_timeout_override(None);
+    let mut seen_direct = None;
+    assert_eq!(
+        direct_stmt
+            .try_stream_point_key_fast(1, |col, val| {
+                if col == 0 {
+                    seen_direct = Some(val.to_owned().unwrap());
+                }
+                Ok(())
+            })
+            .unwrap(),
+        Some(true)
+    );
+    assert_eq!(seen_direct, Some(amphora_engine::Value::from_i64(12345)));
+
+    // 6. Exact Bind/Execute error SQLSTATEs and NULL bind parameter parity.
+    let null_unit = make_unit("s4", &[0], None, &[0], true);
+    let got_null = w4_b2b_step_buffered(&mut sess, &roles, &null_unit);
+    assert_eq!(got_null, run_alone_unit(&mut alone, &null_unit));
+    assert!(data_rows(&got_null).is_empty());
+
+    let error_cases: &[(&str, Vec<u8>, &str)] = &[
+        (
+            "malformed_int4",
+            make_unit("s4", &[0], Some(b"abc"), &[0], true),
+            "22P02",
+        ),
+        (
+            "empty_int4",
+            make_unit("s4", &[0], Some(b""), &[0], true),
+            "22P02",
+        ),
+        (
+            "int4_overflow",
+            make_unit("s4", &[0], Some(b"2147483648"), &[0], true),
+            "22003",
+        ),
+        (
+            "int4_underflow",
+            make_unit("s4", &[0], Some(b"-2147483649"), &[0], true),
+            "22003",
+        ),
+        (
+            "int8_overflow",
+            make_unit("s8", &[0], Some(b"9223372036854775808"), &[0], true),
+            "22003",
+        ),
+        (
+            "invalid_utf8",
+            make_unit("s4", &[0], Some(&[0xff, 0xfe]), &[0], true),
+            "22021",
+        ),
+        (
+            "embedded_nul",
+            make_unit("s4", &[0], Some(b"1\0"), &[0], true),
+            "22021",
+        ),
+        (
+            "bad_format_code",
+            make_unit("s4", &[0], Some(b"1"), &[2], true),
+            "22023",
+        ),
+        (
+            "undefined_stmt",
+            make_unit("no_such_stmt", &[0], Some(b"1"), &[0], true),
+            "26000",
+        ),
+        (
+            "wrong_param_count",
+            [
+                bind_raw_message("", "s4", &[0], &[Some(b"1"), Some(b"2")], &[0]),
+                execute_message("", 0),
+                sync_message(),
+            ]
+            .concat(),
+            "08P01",
+        ),
+    ];
+    for (label, unit, want_state) in error_cases {
+        let got = w4_b2b_step_buffered(&mut sess, &roles, unit);
+        let want = run_alone_unit(&mut alone, unit);
+        assert_eq!(
+            sqlstates(&got),
+            vec![(*want_state).to_owned()],
+            "SQLSTATE mismatch for {label}"
+        );
+        assert_eq!(got, want, "error wire bytes mismatch for {label}");
+        assert_eq!(&got[got.len() - 6..], b"Z\x00\x00\x00\x05I");
+    }
+
+    // Final healthy read after all error cases proves zero state corruption.
+    assert_eq!(
+        data_rows(&w4_b2b_step_buffered(&mut sess, &roles, &u1)),
+        vec![vec![Some(b"12345".to_vec())]]
+    );
+
+    // Column type change on another session must invalidate the cached fast path with `0A000`.
+    ddl_conn
+        .execute("ALTER TABLE edge_i4 ALTER COLUMN abalance TO abalance text")
+        .unwrap();
+    let got_retyped = w4_b2b_step_buffered(&mut sess, &roles, &u1);
+    assert_eq!(sqlstates(&got_retyped), vec!["0A000".to_owned()]);
+    assert_eq!(got_retyped, run_alone_unit(&mut alone, &u1));
+}

@@ -474,13 +474,32 @@ fn take_ready(socket: &impl Socket) -> Result<Option<WakeRead>, RtError> {
     Ok(read?.map(|_| WakeRead::Eof))
 }
 
-/// What `socket`'s client sends next: looked for while looking pays ([`TcpStream::look`]), then waited for with
-/// no buffer held.
+/// What `socket`'s client sends next: looked for while looking pays ([`TcpStream::look`]),
+/// reusing one shard-pooled receive buffer across the non-blocking look spins and returning it
+/// before awaiting readiness so a parked socket holds zero heap bytes (`AC-MB.1.2`).
 async fn read_when_ready(
     socket: &impl Socket,
     request: &mut Request,
 ) -> Result<WakeRead, TlsIoError> {
-    let looked = socket.look(|| take_ready(socket)).await;
+    // Hoist the shard receive buffer across the active `look` spins (eliminating per-spin TLS
+    // churn) and return it immediately if the look runs out before parking on `readable().await`.
+    let mut look_buf = Some(take_shard_recv_buf());
+    let looked = socket
+        .look(|| {
+            let Some(buf) = look_buf.as_mut() else {
+                return Ok(None);
+            };
+            match socket.try_read(buf) {
+                Ok(Some(n)) if n > 0 => Ok(look_buf.take().map(|b| WakeRead::Buf(b, n))),
+                Ok(Some(_)) => Ok(Some(WakeRead::Eof)),
+                Ok(None) => Ok(None),
+                Err(err) => Err(err),
+            }
+        })
+        .await;
+    if let Some(buf) = look_buf.take() {
+        return_shard_recv_buf(buf);
+    }
     if let Some(read) = looked.map_err(TlsIoError::Socket)? {
         request.found();
         return Ok(read);
@@ -542,6 +561,10 @@ thread_local! {
     /// avoid per-batch `malloc`/`memset(8192)`/`free` while parked sessions hold zero heap bytes
     /// (`AC-MB.1.2`).
     static SHARD_RECV_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// One reusable `PQ_SEND_BUFFER_SIZE` send buffer per shard thread so active sessions avoid
+    /// per-query `malloc`/`realloc`/`free` on `out` while parked sessions hold zero heap bytes
+    /// (`AC-MB.1.2`).
+    static SHARD_SEND_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 fn take_shard_recv_buf() -> Vec<u8> {
@@ -565,6 +588,33 @@ fn return_shard_recv_buf(buf: Vec<u8>) {
     SHARD_RECV_BUF.with(|slot| {
         if let Ok(mut cached) = slot.try_borrow_mut()
             && cached.is_empty()
+        {
+            *cached = buf;
+        }
+    });
+}
+
+fn take_shard_send_buf() -> Vec<u8> {
+    let pooled = SHARD_SEND_BUF.with(|slot| match slot.try_borrow_mut() {
+        Ok(mut buf) if buf.capacity() == PQ_SEND_BUFFER_SIZE => std::mem::take(&mut *buf),
+        _ => Vec::new(),
+    });
+    if pooled.capacity() == PQ_SEND_BUFFER_SIZE {
+        return pooled;
+    }
+    let mut buf = Vec::new();
+    buf.reserve_exact(PQ_SEND_BUFFER_SIZE);
+    buf
+}
+
+fn return_shard_send_buf(mut buf: Vec<u8>) {
+    buf.clear();
+    if buf.capacity() != PQ_SEND_BUFFER_SIZE {
+        return;
+    }
+    SHARD_SEND_BUF.with(|slot| {
+        if let Ok(mut cached) = slot.try_borrow_mut()
+            && cached.capacity() == 0
         {
             *cached = buf;
         }
@@ -1586,7 +1636,7 @@ async fn drive_pg_session(
             }
         }
         if out.capacity() == 0 && !inbox.is_empty() {
-            out.reserve(wire::EXTENDED_SINGLE_ROW_MIN_BYTES);
+            out = take_shard_send_buf();
         }
         let (at, mark) = (out.len(), session.mark());
         let step = match drive {
@@ -1599,8 +1649,25 @@ async fn drive_pg_session(
         if let Some(ts) = session.fence(mark) {
             fences.wait(at, ts);
         }
-        fences.answered(&out, at);
         inbox.consume(step.consumed);
+        let ready = session.is_ready();
+        // When `inbox` is empty after a `Continue` in `Phase::Ready`, the next frame header is
+        // always 5 bytes (1-byte type + 4-byte length, PG v3 `pqcomm.c:1218`), so enter the
+        // flush-and-await arm directly without an extra dummy `Session::step(&[])` round-trip.
+        let effective_next = match step.next {
+            Next::Continue if inbox.is_empty() && ready => Next::Need(5),
+            other => other,
+        };
+        let immediate_clean_flush = fences.waits.is_empty()
+            && inbox.is_empty()
+            && last_read_short
+            && !out.is_empty()
+            && ready
+            && matches!(effective_next, Next::Need(_))
+            && out.len() < PQ_SEND_BUFFER_SIZE;
+        if !immediate_clean_flush {
+            fences.answered(&out, at);
+        }
         // PostgreSQL sends when its send buffer fills (`PQ_SEND_BUFFER_SIZE`, REL_19_0
         // src/backend/libpq/pqcomm.c) and otherwise before it waits for the client; so does this.
         if out.len() >= PQ_SEND_BUFFER_SIZE
@@ -1608,7 +1675,7 @@ async fn drive_pg_session(
         {
             send(conn, &mut out, &mut fences, session).await?;
         }
-        if auth_timer.is_some() && session.is_ready() {
+        if auth_timer.is_some() && ready {
             auth_timer = None;
         }
         if policy.require_tls
@@ -1628,7 +1695,7 @@ async fn drive_pg_session(
             }
             return Err(Ended::Logged(err));
         }
-        match step.next {
+        match effective_next {
             Next::Continue => {}
             Next::Flush => {
                 if let Some(conn) = transport.as_mut() {
@@ -1720,7 +1787,15 @@ async fn drive_pg_session(
                 // What was answered goes out in one write before the session waits, and a session
                 // that waits holds no buffer it is not using.
                 let whole = inbox.is_empty() && !out.is_empty();
-                send(conn, &mut out, &mut fences, session).await?;
+                if fences.waits.is_empty() {
+                    if !out.is_empty() {
+                        conn.write(&out).await.map_err(map_tls_err)?;
+                        out.clear();
+                        fences.cycle = 0;
+                    }
+                } else {
+                    send(conn, &mut out, &mut fences, session).await?;
+                }
                 request.over(whole, std::mem::take(&mut fences.waited_ns));
                 park(&mut inbox, &mut held, &mut out, conn, session);
                 drive = Drive::Await(total);
@@ -1741,7 +1816,7 @@ async fn drive_pg_session(
                 }
             }
             Next::StartTls | Next::StartDirectTls => {
-                let direct = matches!(step.next, Next::StartDirectTls);
+                let direct = matches!(effective_next, Next::StartDirectTls);
                 let Some(material) = tls_material.as_ref() else {
                     return Err(Ended::Tls(
                         "TLS requested without server credentials".to_owned(),
@@ -1963,7 +2038,7 @@ fn park(
         drop(held.take());
     }
     if out.is_empty() {
-        *out = Vec::new();
+        return_shard_send_buf(std::mem::take(out));
     }
     conn.release();
     session.park();
@@ -2136,10 +2211,14 @@ async fn send_ready(
             .map_err(map_tls_err)?;
         if ready == out.len() {
             out.clear();
+            fences.sent(ready);
+            if fences.waits.is_empty() {
+                fences.cycle = 0;
+            }
         } else {
             out.drain(..ready);
+            fences.sent(ready);
         }
-        fences.sent(ready);
     }
     Ok(())
 }

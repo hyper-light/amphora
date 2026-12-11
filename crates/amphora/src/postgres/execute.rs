@@ -2339,6 +2339,14 @@ pub struct Executor {
     /// via RAII guard, persistently charged for exact capacity, and shrunk to zero when idle or
     /// under budget pressure).
     pub(super) any_keys_scratch: RefCell<AnyKeysScratch>,
+    /// True once any `ScratchCharge`-backed scratch buffer (`select_batch_scratch`,
+    /// `txn_plan_scratch`, `any_keys_scratch`) has grown past 0 capacity, letting idle clean reads
+    /// skip all three `RefCell` borrows on every `park()`.
+    scratch_allocated: Cell<bool>,
+    /// Monotonic last-observed durable fence on `self.storage`, letting read-only autocommit steps
+    /// avoid reading the shared `storage.durable_fence()` atomic while their dependency is already
+    /// known durable in the same storage generation.
+    durable_known: Cell<DurableFence>,
     /// Bounded commit pool that offloads blocking commits off the event loop when attached; none
     /// when the connection's commits are deferred to its storage's group-commit flusher.
     committer: Option<Committer>,
@@ -2564,6 +2572,8 @@ impl Executor {
             select_batch_scratch: RefCell::new(SelectBatchScratch::default()),
             txn_plan_scratch: RefCell::new(TxnPlanScratch::default()),
             any_keys_scratch: RefCell::new(AnyKeysScratch::default()),
+            scratch_allocated: Cell::new(false),
+            durable_known: Cell::new(DurableFence::ZERO),
             committer: None,
             storage,
             coalescer: None,
@@ -2859,27 +2869,43 @@ impl Executor {
     /// zero capacity before releasing its persistent charge. Returns `true` iff any charged
     /// allocation was reclaimed (zero-work no-op on steady-state paths whose scratch capacity is 0).
     pub(super) fn shrink_empty_scratch(&self) -> bool {
+        if !self.scratch_allocated.get() {
+            return false;
+        }
         let mut reclaimed = false;
-        if let Ok(mut scratch) = self.select_batch_scratch.try_borrow_mut()
-            && scratch.is_empty()
-            && scratch.has_allocation()
-        {
-            scratch.clear_and_shrink(self.lease.as_ref());
-            reclaimed = true;
+        let mut any_remaining = false;
+        if let Ok(mut scratch) = self.select_batch_scratch.try_borrow_mut() {
+            if scratch.is_empty() && scratch.has_allocation() {
+                scratch.clear_and_shrink(self.lease.as_ref());
+                reclaimed = true;
+            } else if scratch.has_allocation() {
+                any_remaining = true;
+            }
+        } else {
+            any_remaining = true;
         }
-        if let Ok(mut scratch) = self.txn_plan_scratch.try_borrow_mut()
-            && scratch.is_empty()
-            && scratch.has_allocation()
-        {
-            scratch.clear_and_shrink(self.lease.as_ref());
-            reclaimed = true;
+        if let Ok(mut scratch) = self.txn_plan_scratch.try_borrow_mut() {
+            if scratch.is_empty() && scratch.has_allocation() {
+                scratch.clear_and_shrink(self.lease.as_ref());
+                reclaimed = true;
+            } else if scratch.has_allocation() {
+                any_remaining = true;
+            }
+        } else {
+            any_remaining = true;
         }
-        if let Ok(mut scratch) = self.any_keys_scratch.try_borrow_mut()
-            && scratch.is_empty()
-            && scratch.has_allocation()
-        {
-            scratch.clear_and_shrink(self.lease.as_ref());
-            reclaimed = true;
+        if let Ok(mut scratch) = self.any_keys_scratch.try_borrow_mut() {
+            if scratch.is_empty() && scratch.has_allocation() {
+                scratch.clear_and_shrink(self.lease.as_ref());
+                reclaimed = true;
+            } else if scratch.has_allocation() {
+                any_remaining = true;
+            }
+        } else {
+            any_remaining = true;
+        }
+        if !any_remaining {
+            self.scratch_allocated.set(false);
         }
         reclaimed
     }
@@ -3163,10 +3189,16 @@ impl Executor {
         charge: &mut ScratchCharge,
         needed: usize,
     ) -> Result<(), PgError> {
+        if needed > 0 {
+            self.scratch_allocated.set(true);
+        }
         if charge.ensure(self.lease.as_ref(), needed).is_ok() {
             return Ok(());
         }
         if self.shrink_empty_scratch() {
+            if needed > 0 {
+                self.scratch_allocated.set(true);
+            }
             charge.ensure(self.lease.as_ref(), needed)
         } else {
             let delta = needed.saturating_sub(charge.charged_bytes());
@@ -3193,6 +3225,11 @@ impl Executor {
     #[inline]
     pub(super) fn is_replicated(&self) -> bool {
         self.replica.is_some()
+    }
+
+    #[inline]
+    pub(super) fn has_fused(&self) -> bool {
+        self.fused.is_some()
     }
 
     #[inline]
@@ -3688,7 +3725,13 @@ impl Executor {
             }
             return Ok(());
         }
-        self.conn()?.renew_snapshot().map_err(engine)
+        let conn = self.conn()?;
+        if conn.get_auto_commit() {
+            // Outside an open engine transaction, `Switch::renew` has no `shared_txn` to renew;
+            // schema movement is picked up lock-free by `schema_generation_now()`.
+            return Ok(());
+        }
+        conn.renew_snapshot().map_err(engine)
     }
 
     fn at_level(mut self, level: Level) -> Self {
@@ -7679,11 +7722,19 @@ impl Statements for Executor {
         }
         let (conn, storage) = (self.conn.as_ref()?, self.storage.as_ref()?);
         let needed = conn.last_dependency_fence();
-        if needed.ts > 0 && (needed > mark || needed > storage.durable_fence()) {
-            Some(needed)
-        } else {
-            None
+        if needed.ts == 0 {
+            return None;
         }
+        if needed > mark {
+            return Some(needed);
+        }
+        let known = self.durable_known.get();
+        if needed.gen_id == known.gen_id && needed.ts <= known.ts {
+            return None;
+        }
+        let durable = storage.durable_fence();
+        self.durable_known.set(durable);
+        if needed > durable { Some(needed) } else { None }
     }
 
     fn durable(&self) -> DurableFence {
@@ -7894,7 +7945,7 @@ impl Statements for Executor {
         {
             return Ok(None);
         }
-        let Ok(prepared_id) = self.fetched_id(unit.statement) else {
+        let Some(prepared_id) = self.prepared.lookup_cached(unit.statement) else {
             return Ok(None);
         };
         let (has_fused, kind) = {
@@ -7913,12 +7964,20 @@ impl Statements for Executor {
         };
         match kind {
             PairedKind::Select(id) => {
-                if self.block == Block::None
-                    && unit.pipeline.is_some()
-                    && let Some(flow) =
-                        self.try_bind_paired_select_amac_batch(prepared_id, id, &unit, out)?
-                {
-                    return Ok(Some(flow));
+                if self.block == Block::None {
+                    if let Some(pipeline) = unit.pipeline.as_ref()
+                        && pipeline.rest.len() > unit.sync_len
+                        && let Some(flow) =
+                            self.try_bind_paired_select_amac_batch(prepared_id, id, &unit, out)?
+                    {
+                        return Ok(Some(flow));
+                    }
+                    if unit.sync_len > 0
+                        && let Some(flow) =
+                            self.try_bind_paired_select_single_fast(prepared_id, &unit, out)?
+                    {
+                        return Ok(Some(flow));
+                    }
                 }
                 let done = self.bind_paired_select(prepared_id, id, unit, out);
                 self.finish_extended_unit(done, out).map(Some)

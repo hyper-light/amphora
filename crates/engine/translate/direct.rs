@@ -493,6 +493,123 @@ impl PointSelectPlan {
         }
         Ok(())
     }
+}
+
+/// Fast zero-copy reader for an integer or SQL `NULL` column at `target_col` inside a SQLite 3
+/// record whose header size and preceding serial types fit in single-byte varints (`< 0x80`).
+/// Returns `Some(Some(v))` for an integer, `Some(None)` for SQL `NULL`, or `None` for any
+/// multi-byte varint, non-integer column, out-of-range column, or malformed/truncated record so
+/// callers fall back cleanly to [`ValueIterator`].
+#[inline]
+pub(crate) fn read_record_col_int_fast(
+    record_bytes: &[u8],
+    target_col: usize,
+) -> Option<Option<i64>> {
+    let &hdr_byte = record_bytes.first()?;
+    if hdr_byte == 0 || hdr_byte >= 0x80 {
+        return None;
+    }
+    let hdr_size = usize::from(hdr_byte);
+    if hdr_size > record_bytes.len() {
+        return None;
+    }
+    let serial_types = record_bytes.get(1..hdr_size)?;
+    let mut body_off = hdr_size;
+    let mut col = 0usize;
+    for &st in serial_types {
+        if st >= 0x80 {
+            return None;
+        }
+        if col == target_col {
+            return match st {
+                0 => Some(None),
+                8 => Some(Some(0)),
+                9 => Some(Some(1)),
+                1 => {
+                    let &b0 = record_bytes.get(body_off)?;
+                    Some(Some(i64::from(b0.cast_signed())))
+                }
+                2 => {
+                    let end = body_off.checked_add(2)?;
+                    let bytes: [u8; 2] = record_bytes.get(body_off..end)?.try_into().ok()?;
+                    Some(Some(i64::from(i16::from_be_bytes(bytes))))
+                }
+                3 => {
+                    let end = body_off.checked_add(3)?;
+                    let [b0, b1, b2]: [u8; 3] = record_bytes.get(body_off..end)?.try_into().ok()?;
+                    let sign = if b0 & 0x80 != 0 { 0xffu8 } else { 0 };
+                    Some(Some(i64::from(i32::from_be_bytes([sign, b0, b1, b2]))))
+                }
+                4 => {
+                    let end = body_off.checked_add(4)?;
+                    let bytes: [u8; 4] = record_bytes.get(body_off..end)?.try_into().ok()?;
+                    Some(Some(i64::from(i32::from_be_bytes(bytes))))
+                }
+                5 => {
+                    let end = body_off.checked_add(6)?;
+                    let [b0, b1, b2, b3, b4, b5]: [u8; 6] =
+                        record_bytes.get(body_off..end)?.try_into().ok()?;
+                    let sign = if b0 & 0x80 != 0 { 0xffu8 } else { 0 };
+                    Some(Some(i64::from_be_bytes([
+                        sign, sign, b0, b1, b2, b3, b4, b5,
+                    ])))
+                }
+                6 => {
+                    let end = body_off.checked_add(8)?;
+                    let bytes: [u8; 8] = record_bytes.get(body_off..end)?.try_into().ok()?;
+                    Some(Some(i64::from_be_bytes(bytes)))
+                }
+                _ => None,
+            };
+        }
+        let width = match st {
+            0 | 8 | 9 => 0usize,
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            4 => 4,
+            5 => 6,
+            6 | 7 => 8,
+            10 | 11 => return None,
+            n => usize::from(n.saturating_sub(12)) >> 1,
+        };
+        body_off = body_off.checked_add(width)?;
+        col = col.checked_add(1)?;
+    }
+    None
+}
+
+impl PointSelectPlan {
+    /// Fast zero-copy extractor for a single-column integer/NULL output (without REAL affinity),
+    /// skipping both `fast_point_row` copying and [`ValueIterator`] decoding when applicable.
+    #[inline]
+    pub(crate) fn try_extract_single_int(
+        &self,
+        key: i64,
+        rowid: i64,
+        record_bytes: &[u8],
+        escrow_overrides: &[(u16, i64)],
+    ) -> Option<Option<i64>> {
+        let [result] = self.results.as_ref() else {
+            return None;
+        };
+        if result.real_affinity {
+            return None;
+        }
+        match &result.source {
+            PointOutputSource::RowId => Some(Some(rowid)),
+            PointOutputSource::IndexKey => Some(Some(key)),
+            PointOutputSource::Column { column, .. } => {
+                if let Some((_, val)) = escrow_overrides
+                    .iter()
+                    .find(|&&(col_idx, _)| usize::from(col_idx) == *column)
+                {
+                    return Some(Some(*val));
+                }
+                read_record_col_int_fast(record_bytes, *column)
+            }
+        }
+    }
 
     /// Hands `visit` each result column of the row in result order, borrowed from `record_bytes`
     /// (or overridden from `escrow_overrides`) with zero heap allocations.
@@ -504,6 +621,12 @@ impl PointSelectPlan {
         escrow_overrides: &[(u16, i64)],
         mut visit: impl FnMut(usize, ValueRef<'_>) -> Result<()>,
     ) -> Result<()> {
+        if let Some(val_opt) =
+            self.try_extract_single_int(key, rowid, record_bytes, escrow_overrides)
+        {
+            let value = val_opt.map_or(ValueRef::Null, |v| ValueRef::Numeric(Numeric::Integer(v)));
+            return visit(0, value);
+        }
         let mut iter: Option<(ValueIterator<'_>, usize)> = None;
         for (index, result) in self.results.iter().enumerate() {
             let value = match &result.source {

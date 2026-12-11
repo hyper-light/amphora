@@ -131,8 +131,8 @@ enum Phase {
         exchange: ScramServer,
     },
     /// Ready for queries, COPY, row-lock waits, or off-thread commits.
+    /// Startup metadata lives in [`Session::startup`] so steady-state steps never copy `Startup`.
     Ready {
-        startup: Startup,
         skip_to_sync: bool,
         activity: Activity,
     },
@@ -315,6 +315,9 @@ pub struct Session {
     config: Config,
     seed: Seed,
     phase: Phase,
+    /// Authenticated startup settings once [`Phase::Ready`] is entered (kept outside `Phase` so
+    /// steady-state [`Self::step`] never moves `Startup` out and back).
+    startup: Option<Box<Startup>>,
     /// Why the server can't take this session, answered once its StartupMessage is read.
     refused: Option<PgError>,
     open: Option<Open>,
@@ -578,6 +581,7 @@ impl Session {
                 ssl_done: false,
                 gss_done: false,
             },
+            startup: None,
             refused: None,
             open: None,
             statements: None,
@@ -610,9 +614,8 @@ impl Session {
     #[must_use]
     pub fn startup(&self) -> Option<&Startup> {
         match &self.phase {
-            Phase::SaslInitial { startup, .. }
-            | Phase::SaslFinal { startup, .. }
-            | Phase::Ready { startup, .. } => Some(startup),
+            Phase::SaslInitial { startup, .. } | Phase::SaslFinal { startup, .. } => Some(startup),
+            Phase::Ready { .. } => self.startup.as_deref(),
             Phase::Opening { .. } | Phase::Closed => None,
         }
     }
@@ -668,6 +671,13 @@ impl Session {
         out: &mut Vec<u8>,
     ) -> Result<Step, PgError> {
         self.skipped = false;
+        if let Phase::Ready {
+            skip_to_sync,
+            activity,
+        } = self.phase
+        {
+            return self.ready(skip_to_sync, activity, input, out);
+        }
         let phase = std::mem::replace(&mut self.phase, Phase::Closed);
         // Each arm puts the phase back when the connection goes on; one that ends it leaves Closed.
         match phase {
@@ -687,10 +697,9 @@ impl Session {
                 exchange,
             } => self.sasl_final(startup, superuser, exchange, input, out),
             Phase::Ready {
-                startup,
                 skip_to_sync,
                 activity,
-            } => self.ready(startup, skip_to_sync, activity, input, out),
+            } => self.ready(skip_to_sync, activity, input, out),
             Phase::Closed => Ok(Step {
                 consumed: 0,
                 next: Next::Close,
@@ -983,8 +992,8 @@ impl Session {
             out.extend_from_slice(key);
         })?;
         ready_for_query(out, self.tx_status())?;
+        self.startup = Some(Box::new(startup));
         self.phase = Phase::Ready {
-            startup,
             skip_to_sync: false,
             activity: Activity::Idle,
         };
@@ -1086,36 +1095,36 @@ impl Session {
     }
 
     /// Flushes any buffered pipelined work before answering a malformed frame or legacy
-    /// FunctionCall. Returns `Err(Step { consumed: 0, next })` when flushing fails, suspends, or
+    /// FunctionCall. Returns `Some(Step { consumed: 0, next })` when flushing fails, suspends, or
     /// closes the connection, leaving the incoming frame unconsumed for `skip_to_sync` or `resume`.
     fn flush_before_barrier(
         &mut self,
-        startup: Startup,
         skip: &mut bool,
         next_activity: &mut Activity,
         out: &mut Vec<u8>,
-    ) -> Result<Result<Startup, Step>, PgError> {
+    ) -> Result<Option<Step>, PgError> {
         let Some(statements) = &mut self.statements else {
-            return Ok(Ok(startup));
+            return Ok(None);
         };
         let flow = statements.flush(out)?;
         if flow == Flow::Done {
-            return Ok(Ok(startup));
+            return Ok(None);
         }
         let next = self.settle(Origin::Execute, flow, skip, next_activity, out)?;
-        if next != Next::Close {
+        if next == Next::Close {
+            self.phase = Phase::Closed;
+            self.startup = None;
+        } else {
             self.phase = Phase::Ready {
-                startup,
                 skip_to_sync: *skip,
                 activity: *next_activity,
             };
         }
-        Ok(Err(Step { consumed: 0, next }))
+        Ok(Some(Step { consumed: 0, next }))
     }
 
     fn ready(
         &mut self,
-        mut startup: Startup,
         skip_to_sync: bool,
         activity: Activity,
         input: &[u8],
@@ -1124,46 +1133,35 @@ impl Session {
         self.skipped = skip_to_sync;
         match activity {
             Activity::Waiting(_) => {
-                self.phase = Phase::Ready {
-                    startup,
-                    skip_to_sync,
-                    activity,
-                };
                 return Ok(Step {
                     consumed: 0,
                     next: Next::Wait,
                 });
             }
             Activity::Committing(_) => {
-                self.phase = Phase::Ready {
-                    startup,
-                    skip_to_sync,
-                    activity,
-                };
                 return Ok(Step {
                     consumed: 0,
                     next: Next::WaitCommit,
                 });
             }
             Activity::CopyIn { extended } => {
-                return self.copy_frame(startup, extended, input, out);
+                return self.copy_frame(extended, input, out);
             }
             Activity::Idle => {}
         }
         let (tag, body, len) = match wire::message_frame(input, ready_limit) {
             Ok(Frame::Whole { tag, body, len }) => (tag.unwrap_or_default(), body, len),
             Ok(Frame::Need(total)) => {
-                self.phase = Phase::Ready {
-                    startup,
-                    skip_to_sync,
-                    activity: Activity::Idle,
-                };
                 return Ok(Step {
                     consumed: 0,
                     next: Next::Need(total),
                 });
             }
-            Err(error) => return fatal(out, 0, &error),
+            Err(error) => {
+                self.phase = Phase::Closed;
+                self.startup = None;
+                return fatal(out, 0, &error);
+            }
         };
         let mut skip = skip_to_sync;
         let mut next_activity = Activity::Idle;
@@ -1181,9 +1179,11 @@ impl Session {
                 let consumed = consumed_base.saturating_add(extra_consumed.get());
                 let next =
                     self.settle(Origin::Execute, flow, &mut skip, &mut next_activity, out)?;
-                if next != Next::Close {
+                if next == Next::Close {
+                    self.phase = Phase::Closed;
+                    self.startup = None;
+                } else {
                     self.phase = Phase::Ready {
-                        startup,
                         skip_to_sync: skip,
                         activity: next_activity,
                     };
@@ -1195,6 +1195,8 @@ impl Session {
             // Terminate and Sync end a skip to Sync; everything else waits it out
             // (`postgres.c:420-443`, `:4839`).
             b'X' => {
+                self.phase = Phase::Closed;
+                self.startup = None;
                 return Ok(Step {
                     consumed: len,
                     next: Next::Close,
@@ -1205,7 +1207,11 @@ impl Session {
                 let mut reader = Reader::new(body);
                 let sql = match reader.cstr().and_then(|sql| reader.end().map(|()| sql)) {
                     Ok(sql) => sql,
-                    Err(error) => return fatal(out, len, &error),
+                    Err(error) => {
+                        self.phase = Phase::Closed;
+                        self.startup = None;
+                        return fatal(out, len, &error);
+                    }
                 };
                 let flow = match text(sql) {
                     Ok(sql) => match &mut self.statements {
@@ -1220,15 +1226,11 @@ impl Session {
                         }
                     },
                     Err(error) => {
-                        startup = match self.flush_before_barrier(
-                            startup,
-                            &mut skip,
-                            &mut next_activity,
-                            out,
-                        )? {
-                            Ok(startup) => startup,
-                            Err(step) => return Ok(step),
-                        };
+                        if let Some(step) =
+                            self.flush_before_barrier(&mut skip, &mut next_activity, out)?
+                        {
+                            return Ok(step);
+                        }
                         match &mut self.statements {
                             Some(statements) => statements.refuse_flow(&error, Flow::Done, out)?,
                             None => {
@@ -1241,11 +1243,9 @@ impl Session {
                 next = self.settle(Origin::Query, flow, &mut skip, &mut next_activity, out)?;
             }
             b'F' => {
-                startup =
-                    match self.flush_before_barrier(startup, &mut skip, &mut next_activity, out)? {
-                        Ok(startup) => startup,
-                        Err(step) => return Ok(step),
-                    };
+                if let Some(step) = self.flush_before_barrier(&mut skip, &mut next_activity, out)? {
+                    return Ok(step);
+                }
                 wire::error_response(out, &not_yet())?;
                 ready_for_query(out, self.tx_status())?;
             }
@@ -1259,15 +1259,11 @@ impl Session {
                         }
                     },
                     Err(error) => {
-                        startup = match self.flush_before_barrier(
-                            startup,
-                            &mut skip,
-                            &mut next_activity,
-                            out,
-                        )? {
-                            Ok(startup) => startup,
-                            Err(step) => return Ok(step),
-                        };
+                        if let Some(step) =
+                            self.flush_before_barrier(&mut skip, &mut next_activity, out)?
+                        {
+                            return Ok(step);
+                        }
                         match &mut self.statements {
                             Some(statements) => {
                                 statements.refuse_flow(&error, Flow::Refused, out)?
@@ -1288,15 +1284,11 @@ impl Session {
                         None => Flow::Done,
                     },
                     Err(error) => {
-                        startup = match self.flush_before_barrier(
-                            startup,
-                            &mut skip,
-                            &mut next_activity,
-                            out,
-                        )? {
-                            Ok(startup) => startup,
-                            Err(step) => return Ok(step),
-                        };
+                        if let Some(step) =
+                            self.flush_before_barrier(&mut skip, &mut next_activity, out)?
+                        {
+                            return Ok(step);
+                        }
                         let error = error.of_statement();
                         match &mut self.statements {
                             Some(statements) => statements.refuse_flow(&error, Flow::Done, out)?,
@@ -1318,15 +1310,11 @@ impl Session {
                     next = self.settle(Origin::Flush, flow, &mut skip, &mut next_activity, out)?;
                 }
                 Err(error) => {
-                    startup = match self.flush_before_barrier(
-                        startup,
-                        &mut skip,
-                        &mut next_activity,
-                        out,
-                    )? {
-                        Ok(startup) => startup,
-                        Err(step) => return Ok(step),
-                    };
+                    if let Some(step) =
+                        self.flush_before_barrier(&mut skip, &mut next_activity, out)?
+                    {
+                        return Ok(step);
+                    }
                     let error = error.of_statement();
                     let flow = match &mut self.statements {
                         Some(statements) => statements.refuse_flow(&error, Flow::Refused, out)?,
@@ -1341,9 +1329,11 @@ impl Session {
             // Copy messages outside a COPY, which PostgreSQL also ignores (`postgres.c:5098-5108`).
             _ => {}
         }
-        if next != Next::Close {
+        if next == Next::Close {
+            self.phase = Phase::Closed;
+            self.startup = None;
+        } else {
             self.phase = Phase::Ready {
-                startup,
                 skip_to_sync: skip,
                 activity: next_activity,
             };
@@ -1360,7 +1350,6 @@ impl Session {
     /// CopyDone and CopyFail are its data's, Flush and Sync are ignored, and another type loses the protocol's sync.
     fn copy_frame(
         &mut self,
-        startup: Startup,
         extended: bool,
         input: &[u8],
         out: &mut Vec<u8>,
@@ -1371,6 +1360,8 @@ impl Session {
                 format!("unexpected message type 0x{tag:02X} during COPY from stdin"),
             );
             wire::error_response(out, &error)?;
+            self.phase = Phase::Closed;
+            self.startup = None;
             return fatal(
                 out,
                 input.len(),
@@ -1383,17 +1374,16 @@ impl Session {
         let (tag, body, len) = match wire::message_frame(input, ready_limit) {
             Ok(Frame::Whole { tag, body, len }) => (tag.unwrap_or_default(), body, len),
             Ok(Frame::Need(total)) => {
-                self.phase = Phase::Ready {
-                    startup,
-                    skip_to_sync: false,
-                    activity: Activity::CopyIn { extended },
-                };
                 return Ok(Step {
                     consumed: 0,
                     next: Next::Need(total),
                 });
             }
-            Err(error) => return fatal(out, 0, &error),
+            Err(error) => {
+                self.phase = Phase::Closed;
+                self.startup = None;
+                return fatal(out, 0, &error);
+            }
         };
         let reason;
         let message = match tag {
@@ -1403,17 +1393,16 @@ impl Session {
                 reason = Reader::new(body).cstr().and_then(text);
                 match &reason {
                     Ok(reason) => Some(Copy::Fail(reason)),
-                    Err(error) => return fatal(out, len, error),
+                    Err(error) => {
+                        self.phase = Phase::Closed;
+                        self.startup = None;
+                        return fatal(out, len, error);
+                    }
                 }
             }
             _ => None,
         };
         let Some(message) = message else {
-            self.phase = Phase::Ready {
-                startup,
-                skip_to_sync: false,
-                activity: Activity::CopyIn { extended },
-            };
             return Ok(Step {
                 consumed: len,
                 next: Next::Continue,
@@ -1431,9 +1420,11 @@ impl Session {
         let mut skip = false;
         let mut next_activity = Activity::CopyIn { extended };
         let next = self.settle(origin, flow, &mut skip, &mut next_activity, out)?;
-        if next != Next::Close {
+        if next == Next::Close {
+            self.phase = Phase::Closed;
+            self.startup = None;
+        } else {
             self.phase = Phase::Ready {
-                startup,
                 skip_to_sync: skip,
                 activity: next_activity,
             };
@@ -1507,16 +1498,13 @@ impl Session {
 
     /// Goes on with the Query or the Execute a row-lock wait stopped.
     pub fn resume(&mut self, out: &mut Vec<u8>) -> Result<Step, PgError> {
-        let phase = std::mem::replace(&mut self.phase, Phase::Closed);
         let Phase::Ready {
-            startup,
             mut skip_to_sync,
             activity: Activity::Waiting(origin),
-        } = phase
+        } = self.phase
         else {
             // [`Session::refuse_held`] already ended the wait and answered its cycle.
             self.skipped = true;
-            self.phase = phase;
             return Ok(Step {
                 consumed: 0,
                 next: Next::Continue,
@@ -1529,9 +1517,11 @@ impl Session {
         };
         let mut next_activity = Activity::Idle;
         let next = self.settle(origin, flow, &mut skip_to_sync, &mut next_activity, out)?;
-        if next != Next::Close {
+        if next == Next::Close {
+            self.phase = Phase::Closed;
+            self.startup = None;
+        } else {
             self.phase = Phase::Ready {
-                startup,
                 skip_to_sync,
                 activity: next_activity,
             };
@@ -1745,14 +1735,11 @@ impl Session {
     /// statements in a multi-statement Query.
     pub fn finish_commit(&mut self, out: &mut Vec<u8>) -> Result<Step, PgError> {
         self.skipped = false;
-        let phase = std::mem::replace(&mut self.phase, Phase::Closed);
         let Phase::Ready {
-            startup,
             mut skip_to_sync,
             activity: Activity::Committing(origin),
-        } = phase
+        } = self.phase
         else {
-            self.phase = phase;
             return Ok(Step {
                 consumed: 0,
                 next: Next::Continue,
@@ -1764,9 +1751,11 @@ impl Session {
         };
         let mut next_activity = Activity::Idle;
         let next = self.settle(origin, flow, &mut skip_to_sync, &mut next_activity, out)?;
-        if next != Next::Close {
+        if next == Next::Close {
+            self.phase = Phase::Closed;
+            self.startup = None;
+        } else {
             self.phase = Phase::Ready {
-                startup,
                 skip_to_sync,
                 activity: next_activity,
             };
@@ -2171,15 +2160,15 @@ mod tests {
             },
         );
         session.statements = Some(Box::new(statements));
+        session.startup = Some(Box::new(Startup {
+            version: PROTOCOL_3_2,
+            user: "ada".to_owned(),
+            database: "ada".to_owned(),
+            application_name: String::new(),
+            client_encoding: "UTF8",
+            options: Vec::new(),
+        }));
         session.phase = Phase::Ready {
-            startup: Startup {
-                version: PROTOCOL_3_2,
-                user: "ada".to_owned(),
-                database: "ada".to_owned(),
-                application_name: String::new(),
-                client_encoding: "UTF8",
-                options: Vec::new(),
-            },
             skip_to_sync: false,
             activity: Activity::Idle,
         };

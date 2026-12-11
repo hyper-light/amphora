@@ -375,22 +375,32 @@ pub(super) const COMPLETE_SELECT_0: [u8; 14] = [
 pub(super) const COMPLETE_SELECT_1: [u8; 14] = [
     b'C', 0, 0, 0, 13, b'S', b'E', b'L', b'E', b'C', b'T', b' ', b'1', 0,
 ];
-/// Exact wire size of one single-column extended-protocol `SELECT` reply carrying a 64-bit
-/// decimal integer (`BindComplete` + 7-byte `DataRow` header + 4-byte column length + 20-byte
-/// `i64::MIN` decimal + `CommandComplete` `SELECT 1` + `ReadyForQuery`), used to size a fresh
-/// output buffer in one allocation rather than repeated `Vec` growths.
-pub(super) const EXTENDED_SINGLE_ROW_MIN_BYTES: usize =
-    BIND_COMPLETE.len() + 7 + 4 + 20 + COMPLETE_SELECT_1.len() + READY_FOR_QUERY_IDLE.len();
+pub(super) const COMPLETE_SELECT_0_AND_RFQ: [u8; 20] = [
+    b'C', 0, 0, 0, 13, b'S', b'E', b'L', b'E', b'C', b'T', b' ', b'0', 0, b'Z', 0, 0, 0, 5, b'I',
+];
+pub(super) const COMPLETE_SELECT_1_AND_RFQ: [u8; 20] = [
+    b'C', 0, 0, 0, 13, b'S', b'E', b'L', b'E', b'C', b'T', b' ', b'1', 0, b'Z', 0, 0, 0, 5, b'I',
+];
+/// Single-column `DataRow` (`'D'`) carrying one SQL `NULL` (`len = -1`).
+pub(super) const DATA_ROW_SINGLE_NULL: [u8; 11] = [b'D', 0, 0, 0, 10, 0, 1, 0xff, 0xff, 0xff, 0xff];
 
-/// Writes `value` in base 10 into `out` without allocating or invoking `std::fmt`.
-pub(super) fn write_i64_decimal(out: &mut Vec<u8>, value: i64) {
+/// Formats `value` in base 10 into `buf` from the back, returning the start offset of the formatted
+/// slice (including leading `'-'` for negative values).
+#[inline]
+fn format_i64_decimal_into(buf: &mut [u8; 20], value: i64) -> usize {
+    if (0..10).contains(&value) {
+        let digit = u8::try_from(value).unwrap_or(0);
+        if let Some(slot) = buf.get_mut(19) {
+            *slot = b'0'.saturating_add(digit);
+        }
+        return 19;
+    }
     const DIGITS: &[u8; 200] = b"\
         0001020304050607080910111213141516171819\
         2021222324252627282930313233343536373839\
         4041424344454647484950515253545556575859\
         6061626364656667686970717273747576777879\
         8081828384858687888990919293949596979899";
-    let mut buf = [0u8; 20];
     let mut mag = value.unsigned_abs();
     let mut at = buf.len();
     while mag >= 100 {
@@ -423,10 +433,46 @@ pub(super) fn write_i64_decimal(out: &mut Vec<u8>, value: i64) {
         }
     }
     if value < 0 {
-        out.push(b'-');
+        at = at.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(at) {
+            *slot = b'-';
+        }
     }
+    at
+}
+
+/// Writes `value` in base 10 into `out` without allocating or invoking `std::fmt`.
+pub(super) fn write_i64_decimal(out: &mut Vec<u8>, value: i64) {
+    let mut buf = [0u8; 20];
+    let at = format_i64_decimal_into(&mut buf, value);
     if let Some(digits) = buf.get(at..) {
         out.extend_from_slice(digits);
+    }
+}
+
+/// Appends a complete single-column text `DataRow` for `value`, followed by `CommandComplete`
+/// (`SELECT 1`) and (when `with_sync`) `ReadyForQuery` (`'I'`), in one contiguous copy.
+#[inline]
+pub(super) fn write_single_i64_text_row(out: &mut Vec<u8>, value: i64, with_sync: bool) {
+    let mut digits = [0u8; 20];
+    let start = format_i64_decimal_into(&mut digits, value);
+    let text = digits.get(start..).unwrap_or_default();
+    let text_len = text.len();
+    let [c0, c1, c2, c3] = i32::try_from(text_len).unwrap_or(0).to_be_bytes();
+    let [r0, r1, r2, r3] = i32::try_from(text_len.saturating_add(10))
+        .unwrap_or(10)
+        .to_be_bytes();
+    let header = [b'D', r0, r1, r2, r3, 0, 1, c0, c1, c2, c3];
+    // Max size: 11 (DataRow header + col len) + 20 (i64::MIN digits) + 20 (COMPLETE_SELECT_1_AND_RFQ) = 51.
+    out.reserve(51);
+    out.extend_from_slice(&header);
+    for &b in text {
+        out.push(b);
+    }
+    if with_sync {
+        out.extend_from_slice(&COMPLETE_SELECT_1_AND_RFQ);
+    } else {
+        out.extend_from_slice(&COMPLETE_SELECT_1);
     }
 }
 
