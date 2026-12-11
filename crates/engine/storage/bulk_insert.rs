@@ -12079,7 +12079,9 @@ pub(crate) fn exec_fresh_index_direct(
         return Ok(false);
     }
 
-    // Preserve full-table SSI validation (`execute.rs:change_schema`) in O(1) memory.
+    // Enforce precision validation before recording the full-table scan so `keep_read` is never
+    // skipped under Snapshot isolation and any concurrent table write refuses the build (`40001`).
+    txn.validate_fully();
     db.v.keep_read(txn, table_tree, None, None)?;
     let _summary = session.finish_and_stage(txn)?;
     Ok(true)
@@ -12230,6 +12232,11 @@ pub struct FreshCopySession {
     total_rows: u64,
     next_rowid: i64,
     spilled_to_live: bool,
+    /// Catalog timestamp observed when `try_begin_fresh_copy` inspected the table's schema and
+    /// index list: any concurrent DDL advancing `catalog.changed_at > schema_seen` refuses COPY.
+    schema_seen: u64,
+    /// Storage generation pinned when `try_begin_fresh_copy` validated the table's schema.
+    schema_gen: u64,
     owned_fresh: Option<(
         Arc<crate::storage::versioned::switch::Generation>,
         crate::storage::versioned::version::OwnedFreshTreeSession,
@@ -12245,31 +12252,49 @@ impl Drop for FreshCopySession {
     }
 }
 
+/// Initial schema and target metadata captured when `Connection::try_begin_fresh_copy` opens a
+/// [`FreshCopySession`].
+pub(crate) struct FreshCopyInit {
+    pub(crate) table_name: String,
+    pub(crate) root_page: i64,
+    pub(crate) tree: u64,
+    pub(crate) columns: Vec<BulkColumnSpec>,
+    pub(crate) input_width: usize,
+    pub(crate) initially_empty: bool,
+    pub(crate) schema_seen: u64,
+    pub(crate) schema_gen: u64,
+}
+
 impl FreshCopySession {
-    pub(crate) fn new(
-        conn: Arc<Connection>,
-        table_name: String,
-        root_page: i64,
-        tree: u64,
-        columns: Vec<BulkColumnSpec>,
-        input_width: usize,
-        initially_empty: bool,
-    ) -> Self {
+    pub(crate) fn new(conn: Arc<Connection>, init: FreshCopyInit) -> Self {
         Self {
             conn,
-            table_name,
-            root_page,
-            tree,
-            columns,
-            input_width,
+            table_name: init.table_name,
+            root_page: init.root_page,
+            tree: init.tree,
+            columns: init.columns,
+            input_width: init.input_width,
             packed: Vec::new(),
             row_count: 0,
             total_rows: 0,
             next_rowid: 1,
-            spilled_to_live: !initially_empty,
+            spilled_to_live: !init.initially_empty,
+            schema_seen: init.schema_seen,
+            schema_gen: init.schema_gen,
             owned_fresh: None,
             scratch_owned: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn check_schema_current(
+        &self,
+        gen: &crate::storage::versioned::switch::Generation,
+    ) -> Result<()> {
+        if gen.gen_id != self.schema_gen || gen.db.v.catalog_changed_at() > self.schema_seen {
+            return Err(LimboError::SchemaConflict);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -12635,16 +12660,16 @@ impl FreshCopySession {
             if let Some(switch) = self.conn.main_versioned() {
                 if !switch.is_speculative() {
                     if self.owned_fresh.is_none() {
-                        if switch.txn_id().is_none() {
-                            switch.pager_read_begins();
-                        }
+                        let gen = switch.pinned_generation();
+                        self.check_schema_current(&gen)?;
                         let pager = self.conn.get_pager();
                         let _write_guard = switch.cursor(self.root_page, None, pager)?;
                         self.mark_conn_write_tx();
-                        let gen = switch.pinned_generation();
                         if let Reading::Txn(shared_txn) = switch.reading(false)? {
                             let mut guard = shared_txn.lock();
                             if let Some(txn) = guard.as_mut() {
+                                txn.schema_seen_by(self.schema_seen);
+                                self.check_schema_current(&gen)?;
                                 if let Ok(session) =
                                     gen.db.v.begin_owned_fresh_tree_build(txn, self.tree)
                                 {
@@ -12653,7 +12678,15 @@ impl FreshCopySession {
                             }
                         }
                     }
+                    let (schema_gen, schema_seen) = (self.schema_gen, self.schema_seen);
                     if let Some((gen, session)) = self.owned_fresh.as_mut() {
+                        if gen.gen_id != schema_gen || gen.db.v.catalog_changed_at() > schema_seen {
+                            session.abort(&gen.db.v);
+                            self.owned_fresh = None;
+                            self.packed = Vec::new();
+                            self.row_count = 0;
+                            return Err(LimboError::SchemaConflict);
+                        }
                         let mut pos = 0usize;
                         let mut last_pages = session.allocated_page_count();
                         while pos < self.packed.len() {
@@ -12720,6 +12753,12 @@ impl FreshCopySession {
                             "versioned storage: no transaction for fresh copy demotion".into(),
                         ));
                     };
+                    txn.schema_seen_by(self.schema_seen);
+                    if let Err(err) = self.check_schema_current(&gen) {
+                        let mut session = session;
+                        session.abort(&gen.db.v);
+                        return Err(err);
+                    }
                     let prior_max = self.next_rowid.saturating_sub(1);
                     if prior_max > 0 {
                         gen.db.v.observe_rowid_for_txn(txn, self.tree, prior_max)?;
@@ -12747,11 +12786,12 @@ impl FreshCopySession {
                 "fresh copy missing versioned switch".into(),
             ));
         };
-        if switch.txn_id().is_none() {
-            switch.pager_read_begins();
-        }
+        let gen = switch.pinned_generation();
+        self.check_schema_current(&gen)?;
         let pager = self.conn.get_pager();
         let mut cursor = switch.cursor(self.root_page, None, pager)?;
+        switch.constrain_txn_schema_seen(self.schema_seen);
+        self.check_schema_current(&gen)?;
         self.mark_conn_write_tx();
         let count_usize =
             usize::try_from(self.row_count).map_err(|_| LimboError::IntegerOverflow)?;
@@ -12872,6 +12912,12 @@ impl FreshCopySession {
                             "versioned storage: no transaction for fresh copy".into(),
                         ));
                     };
+                    txn.schema_seen_by(self.schema_seen);
+                    if let Err(err) = self.check_schema_current(&gen) {
+                        let mut session = session;
+                        session.abort(&gen.db.v);
+                        return Err(err);
+                    }
                     let max_rowid =
                         i64::try_from(self.total_rows).map_err(|_| LimboError::IntegerOverflow)?;
                     gen.db.v.observe_rowid_for_txn(txn, self.tree, max_rowid)?;
@@ -12900,12 +12946,10 @@ impl FreshCopySession {
         if !self.spilled_to_live {
             if let Some(switch) = self.conn.main_versioned() {
                 if !switch.is_speculative() {
-                    if switch.txn_id().is_none() {
-                        switch.pager_read_begins();
-                    }
+                    let gen = switch.pinned_generation();
+                    self.check_schema_current(&gen)?;
                     let pager = self.conn.get_pager();
                     let _write_guard = switch.cursor(self.root_page, None, pager)?;
-                    let gen = switch.pinned_generation();
                     let db = &gen.db;
                     if let Reading::Txn(shared_txn) = switch.reading(false)? {
                         let built = {
@@ -12915,6 +12959,8 @@ impl FreshCopySession {
                                     "versioned storage: no transaction for fresh copy".into(),
                                 ));
                             };
+                            txn.schema_seen_by(self.schema_seen);
+                            self.check_schema_current(&gen)?;
                             match db.begin_fresh_tree_build(txn, self.tree) {
                                 Ok(mut session) => {
                                     let mut d = Descender::new();

@@ -3996,10 +3996,9 @@ impl Executor {
     fn change_schema(&self, sql: &str) -> Result<(), PgError> {
         // A transaction the statement begins, and one already open.
         let conn = self.conn()?;
-        conn.set_isolation(Level::Serializable);
         conn.validate_fully();
         let result = conn.execute(sql).map_err(engine);
-        conn.set_isolation(self.level);
+        conn.clear_pending_validate_fully();
         result
     }
 
