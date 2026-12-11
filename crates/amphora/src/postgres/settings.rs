@@ -1,7 +1,9 @@
-//! The settings a wait for a row obeys, `deadlock_timeout` and `lock_timeout`, and the level a
-//! transaction begins at, `default_transaction_isolation` (REL_19_0
-//! src/backend/utils/misc/guc_parameters.dat), their values read and shown as guc.c's `parse_int`,
-//! `parse_enum` and `ShowGUCOption` do, and the values a transaction that rolls back undoes.
+//! The settings a wait for a row obeys, `deadlock_timeout` and `lock_timeout`, the level a
+//! transaction begins at, `default_transaction_isolation`, and what a commit waits for before it is
+//! acknowledged, `synchronous_commit` (REL_19_0 src/backend/utils/misc/guc_parameters.dat), their
+//! values read and shown as guc.c's `parse_int`, `parse_enum` and `ShowGUCOption` do, given by the
+//! startup packet as `process_startup_options` takes them, and the values a transaction that rolls
+//! back undoes.
 
 use std::time::Duration;
 
@@ -10,21 +12,48 @@ use amphora_engine::storage::versioned::switch::Level;
 use super::session::WaitLimits;
 use super::wire::{PgError, SqlState};
 
-/// A session's values: the timeouts in milliseconds.
+/// What a commit waits for before it is acknowledged (REL_19_0 src/include/access/xact.h,
+/// `SyncCommitLevel`). Only `Off` waits for nothing. Every other value waits until the commit is
+/// durable here, which is all 19 waits for with no synchronous standby; in a replicated cluster
+/// every value waits for the commit's quorum, which decides the commit itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Settings {
+pub enum SynchronousCommit {
+    Off,
+    Local,
+    RemoteWrite,
+    On,
+    RemoteApply,
+}
+
+/// The timeouts in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Values {
     deadlock_timeout: i32,
     lock_timeout: i32,
     default_transaction_isolation: Level,
+    synchronous_commit: SynchronousCommit,
+}
+
+/// A session's values, and those it started with, which RESET and SET TO DEFAULT go back to
+/// (guc.c's `reset_val`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    now: Values,
+    startup: Values,
 }
 
 /// The values 19 boots with.
 impl Default for Settings {
     fn default() -> Self {
-        Self {
+        let boot = Values {
             deadlock_timeout: 1000,
             lock_timeout: 0,
             default_transaction_isolation: Level::ReadCommitted,
+            synchronous_commit: SynchronousCommit::On,
+        };
+        Self {
+            now: boot,
+            startup: boot,
         }
     }
 }
@@ -42,15 +71,19 @@ enum Kind {
     /// A `GUC_UNIT_MS` integer: its least value (the greatest is `INT_MAX`).
     Milliseconds {
         least: i32,
-        value: fn(&mut Settings) -> &mut i32,
+        value: fn(&mut Values) -> &mut i32,
     },
     /// An isolation level, one of [`LEVELS`].
     Isolation {
-        value: fn(&mut Settings) -> &mut Level,
+        value: fn(&mut Values) -> &mut Level,
+    },
+    /// One of [`SYNCHRONOUS_COMMITS`], by any of its spellings.
+    Commit {
+        value: fn(&mut Values) -> &mut SynchronousCommit,
     },
 }
 
-const SETTINGS: [Setting; 3] = [
+const SETTINGS: [Setting; 4] = [
     Setting {
         name: "deadlock_timeout",
         superuser: true,
@@ -74,6 +107,13 @@ const SETTINGS: [Setting; 3] = [
             value: |s| &mut s.default_transaction_isolation,
         },
     },
+    Setting {
+        name: "synchronous_commit",
+        superuser: false,
+        kind: Kind::Commit {
+            value: |s| &mut s.synchronous_commit,
+        },
+    },
 ];
 
 /// The levels in `isolation_level_options`' order (REL_19_0 src/backend/utils/misc/guc_tables.c),
@@ -83,6 +123,26 @@ const LEVELS: [Level; 4] = [
     Level::RepeatableRead,
     Level::ReadCommitted,
     Level::ReadUncommitted,
+];
+
+/// `synchronous_commit_options` (guc_tables.c), in its order: the names a refused value's hint
+/// lists, and SHOW answers.
+const SYNCHRONOUS_COMMITS: [(&str, SynchronousCommit); 5] = [
+    ("local", SynchronousCommit::Local),
+    ("remote_write", SynchronousCommit::RemoteWrite),
+    ("remote_apply", SynchronousCommit::RemoteApply),
+    ("on", SynchronousCommit::On),
+    ("off", SynchronousCommit::Off),
+];
+
+/// The spellings of on and off it takes besides, which no hint lists (its `hidden` entries).
+const SYNCHRONOUS_COMMIT_SPELLINGS: [(&str, SynchronousCommit); 6] = [
+    ("true", SynchronousCommit::On),
+    ("false", SynchronousCommit::Off),
+    ("yes", SynchronousCommit::On),
+    ("no", SynchronousCommit::Off),
+    ("1", SynchronousCommit::On),
+    ("0", SynchronousCommit::Off),
 ];
 
 /// The name 19 gives `level`.
@@ -116,6 +176,27 @@ const UNITS: [(&str, f64); 6] = [
 ];
 
 impl Settings {
+    /// The values a session starts with: those 19 boots with, as the startup packet's `options`
+    /// switches and then its other parameters set them (`process_startup_options`, REL_19_0
+    /// src/backend/utils/init/postinit.c). A setting Amphora doesn't have is left to who reads it.
+    pub fn at_startup(parameters: &[(String, String)], superuser: bool) -> Result<Self, PgError> {
+        let mut given = Vec::new();
+        let (options, named): (Vec<_>, Vec<_>) =
+            parameters.iter().partition(|(name, _)| name == "options");
+        for (_, switches) in options {
+            given.extend(switched(switches)?);
+        }
+        given.extend(named.into_iter().cloned());
+        let mut settings = Self::default();
+        for (name, value) in given {
+            if Self::has(&name) {
+                settings = settings.with(&name, Some(&value), superuser)?;
+            }
+        }
+        settings.startup = settings.now;
+        Ok(settings)
+    }
+
     fn setting(name: &str) -> Option<&'static Setting> {
         SETTINGS.iter().find(|s| s.name.eq_ignore_ascii_case(name))
     }
@@ -135,7 +216,7 @@ impl Settings {
         })
     }
 
-    /// These with `name` as `value` has it, none for what 19 boots with.
+    /// These with `name` as `value` has it, none for what the session started with.
     pub fn with(
         mut self,
         name: &str,
@@ -149,21 +230,27 @@ impl Settings {
                 format!("permission denied to set parameter \"{}\"", setting.name),
             ));
         }
-        let mut boot = Self::default();
+        let Self { now, startup } = &mut self;
         match setting.kind {
             Kind::Milliseconds {
                 least,
                 value: field,
             } => {
-                *field(&mut self) = match value {
+                *field(now) = match value {
                     Some(text) => milliseconds(setting.name, least, text)?,
-                    None => *field(&mut boot),
+                    None => *field(startup),
                 };
             }
             Kind::Isolation { value: field } => {
-                *field(&mut self) = match value {
+                *field(now) = match value {
                     Some(text) => isolation(setting.name, text)?,
-                    None => *field(&mut boot),
+                    None => *field(startup),
+                };
+            }
+            Kind::Commit { value: field } => {
+                *field(now) = match value {
+                    Some(text) => synchronous_commit(setting.name, text)?,
+                    None => *field(startup),
                 };
             }
         }
@@ -171,12 +258,12 @@ impl Settings {
     }
 
     /// `name`'s canonical name and its value as SHOW gives it: a time in the largest unit that holds
-    /// it exactly (`convert_int_from_base_unit`), a level by its name.
+    /// it exactly (`convert_int_from_base_unit`), a level or a commit's wait by its name.
     pub fn show(mut self, name: &str) -> Result<(&'static str, String), PgError> {
         let setting = Self::known(name)?;
         let shown = match setting.kind {
             Kind::Milliseconds { value, .. } => {
-                let value = *value(&mut self);
+                let value = *value(&mut self.now);
                 UNITS
                     .iter()
                     .filter(|(_, size)| *size >= 1.0)
@@ -186,7 +273,14 @@ impl Settings {
                         |(unit, size)| format!("{}{unit}", f64::from(value) / size),
                     )
             }
-            Kind::Isolation { value } => level_name(*value(&mut self)).to_owned(),
+            Kind::Isolation { value } => level_name(*value(&mut self.now)).to_owned(),
+            Kind::Commit { value } => {
+                let commit = *value(&mut self.now);
+                SYNCHRONOUS_COMMITS
+                    .iter()
+                    .find(|(_, named)| *named == commit)
+                    .map_or_else(String::new, |(name, _)| (*name).to_owned())
+            }
         };
         Ok((setting.name, shown))
     }
@@ -194,7 +288,13 @@ impl Settings {
     /// The level a transaction begins at when it names none (`DefaultXactIsoLevel`).
     #[must_use]
     pub fn default_isolation(self) -> Level {
-        self.default_transaction_isolation
+        self.now.default_transaction_isolation
+    }
+
+    /// Whether a commit is acknowledged before it is durable (`synchronous_commit = off`).
+    #[must_use]
+    pub fn commits_asynchronously(self) -> bool {
+        self.now.synchronous_commit == SynchronousCommit::Off
     }
 
     /// The deadlines of a wait that begins now.
@@ -202,8 +302,8 @@ impl Settings {
     pub fn wait_limits(self) -> WaitLimits {
         let span = |ms: i32| Duration::from_millis(u64::try_from(ms).unwrap_or(0));
         WaitLimits {
-            deadlock: span(self.deadlock_timeout),
-            lock: (self.lock_timeout > 0).then(|| span(self.lock_timeout)),
+            deadlock: span(self.now.deadlock_timeout),
+            lock: (self.now.lock_timeout > 0).then(|| span(self.now.lock_timeout)),
         }
     }
 }
@@ -256,14 +356,111 @@ fn milliseconds(name: &str, least: i32, text: &str) -> Result<i32, PgError> {
 
 /// `parse_enum` of a level (guc.c): one of [`LEVELS`] by name, or `22023` with the names it takes.
 fn isolation(name: &str, text: &str) -> Result<Level, PgError> {
-    level_named(text).ok_or_else(|| {
-        let names: Vec<&str> = LEVELS.into_iter().map(level_name).collect();
-        PgError::error(
-            SqlState::new("22023"),
-            format!("invalid value for parameter \"{name}\": \"{text}\""),
-        )
-        .with_hint(format!("Available values: {}.", names.join(", ")))
-    })
+    level_named(text).ok_or_else(|| no_such_value(name, text, LEVELS.into_iter().map(level_name)))
+}
+
+/// `parse_enum` of what a commit waits for, its case folded.
+fn synchronous_commit(name: &str, text: &str) -> Result<SynchronousCommit, PgError> {
+    SYNCHRONOUS_COMMITS
+        .iter()
+        .chain(&SYNCHRONOUS_COMMIT_SPELLINGS)
+        .find(|(spelled, _)| spelled.eq_ignore_ascii_case(text))
+        .map(|(_, commit)| *commit)
+        .ok_or_else(|| {
+            no_such_value(
+                name,
+                text,
+                SYNCHRONOUS_COMMITS.iter().map(|(name, _)| *name),
+            )
+        })
+}
+
+/// The refusal of an enumerated setting's value it has no name for, with the names it takes.
+fn no_such_value<'a>(name: &str, text: &str, names: impl Iterator<Item = &'a str>) -> PgError {
+    let names: Vec<&str> = names.collect();
+    PgError::error(
+        SqlState::new("22023"),
+        format!("invalid value for parameter \"{name}\": \"{text}\""),
+    )
+    .with_hint(format!("Available values: {}.", names.join(", ")))
+}
+
+/// The switches a server takes, each letter a `:` follows one with an argument
+/// (`process_postgres_switches`, REL_19_0 src/backend/tcop/postgres.c).
+const SWITCHES: &str = "B:bC:c:D:d:EeFf:h:ijk:lN:nOPp:r:S:sTt:v:W:-:";
+
+/// Whether the switch `letter` takes an argument: none for a letter that is no switch.
+fn takes_argument(letter: char) -> Option<bool> {
+    let (_, after) = SWITCHES.split_once(letter).filter(|_| letter != ':')?;
+    Some(after.starts_with(':'))
+}
+
+/// The settings the switches of a startup packet's `options` give, in order: each `-c name=value` and
+/// `--name=value`, a `-` of the name an `_` (`ParseLongOption`). The other switches are read past,
+/// with their arguments, as `pg_getopt` reads them (src/port/pg_getopt_ctx.c); what is no switch is
+/// refused `42601`.
+fn switched(options: &str) -> Result<Vec<(String, String)>, PgError> {
+    let invalid = |text: String| PgError::error(SqlState::SYNTAX_ERROR, text);
+    let misplaced = |word: &str| {
+        invalid(format!(
+            "invalid command-line argument for server process: {word}"
+        ))
+    };
+    let mut words = split_options(options).into_iter();
+    let mut given = Vec::new();
+    while let Some(word) = words.next() {
+        let Some(letters) = word.strip_prefix('-').filter(|l| !l.is_empty()) else {
+            return Err(misplaced(&word));
+        };
+        if letters == "-" {
+            return match words.next() {
+                Some(word) => Err(misplaced(&word)),
+                None => Ok(given),
+            };
+        }
+        let mut rest = letters.chars();
+        while let Some(letter) = rest.next() {
+            if !takes_argument(letter).ok_or_else(|| misplaced(&word))? {
+                continue;
+            }
+            let attached = rest.as_str();
+            let argument = if attached.is_empty() {
+                words.next().ok_or_else(|| misplaced(&word))?
+            } else {
+                attached.to_owned()
+            };
+            if matches!(letter, 'c' | '-') {
+                let Some((name, value)) = argument.split_once('=') else {
+                    let switch = if letter == 'c' { "-c " } else { "--" };
+                    return Err(invalid(format!("{switch}{argument} requires a value")));
+                };
+                given.push((name.replace('-', "_"), value.to_owned()));
+            }
+            break;
+        }
+    }
+    Ok(given)
+}
+
+/// The words of `options`, split at each space a `\` doesn't escape (`pg_split_opts`, REL_19_0
+/// src/backend/utils/init/postinit.c).
+fn split_options(options: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut escaped = false;
+    for c in options.chars() {
+        if c.is_ascii_whitespace() && !escaped {
+            words.extend(word.take());
+        } else if c == '\\' && !escaped {
+            escaped = true;
+            word.get_or_insert_default();
+        } else {
+            escaped = false;
+            word.get_or_insert_default().push(c);
+        }
+    }
+    words.extend(word);
+    words
 }
 
 /// A session's value that a transaction may change: what it is now, what it becomes if the transaction

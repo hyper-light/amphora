@@ -492,6 +492,46 @@ fn a_flush_the_disk_refuses_refuses_every_commit_that_waited_on_it() {
     assert_eq!(client.integers("SELECT count(*) FROM made"), [kept]);
 }
 
+/// AC-T1.1.1. Do: commit at `synchronous_commit = off`, have the disk refuse every write, commit at
+/// `on` until one is refused, then commit at `off` again. Expect: that commit refused `58030` with no
+/// CommandComplete, though none at `off` waits for a flush; reopened, the database holds the first
+/// and not the last.
+#[test]
+fn a_flush_the_disk_refused_refuses_the_next_commit_at_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("refused_off.db");
+    let mut server = Process::start(&path);
+    let mut on = Client::connect(server.addr);
+    on.run("CREATE TABLE made(id int NOT NULL, v int)");
+    let mut off = Client::connect(server.addr);
+    off.run("SET synchronous_commit = off");
+    off.run("INSERT INTO made(id, v) VALUES (1, 0)");
+    // Its answer is durable, and the commit before it with it.
+    on.run("INSERT INTO made(id, v) VALUES (2, 0)");
+    server.refuse();
+    let refused = |answer: &[Message]| {
+        answer
+            .iter()
+            .find(|(tag, _)| *tag == b'E')
+            .map(|(_, body)| sqlstate(body))
+    };
+    while refused(&on.query("INSERT INTO made(id, v) VALUES (3, 0)").unwrap()).is_none() {}
+    let answer = off.query("INSERT INTO made(id, v) VALUES (4, 0)").unwrap();
+    assert_eq!(refused(&answer).as_deref(), Some("58030"), "{answer:?}");
+    assert!(answer.iter().all(|(tag, _)| *tag != b'C'), "{answer:?}");
+    server.kill();
+    let server = Server::start(&path);
+    let mut client = Client::connect(server.addr);
+    assert_eq!(
+        client.integers("SELECT count(*) FROM made WHERE id = 1"),
+        [1]
+    );
+    assert_eq!(
+        client.integers("SELECT count(*) FROM made WHERE id = 4"),
+        [0]
+    );
+}
+
 /// AC-T1.1.1, T-PG.10.1. Do: from twenty-four sessions at once, commit over and over, a third by
 /// UPDATE, a third by BEGIN, UPDATE and COMMIT, a third by coalesced INSERT, each counting the
 /// commits ReadyForQuery acknowledged; once every one has some, kill the server (`SIGKILL`) and

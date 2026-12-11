@@ -240,8 +240,8 @@ pub trait Statements: Send {
         self.refuse(error, out)?;
         Ok(flow_on_done)
     }
-    /// The newest commit fence this session made, taken before a message so [`Statements::fence`]
-    /// sees the commits the message made.
+    /// The newest commit this session's answers depend on, taken before a message so
+    /// [`Statements::fence`] sees the commits the message made or read.
     fn mark(&self) -> DurableFence;
     /// The commit fence the answers written since `mark` was taken wait on to be durable before
     /// they may leave (a commit made since, or one they read or were refused by): none when they
@@ -1539,7 +1539,7 @@ impl Session {
         Ok(Step { consumed: 0, next })
     }
 
-    /// The newest commit fence the session made ([`Statements::mark`]).
+    /// The newest commit the session's answers depend on ([`Statements::mark`]).
     #[must_use]
     pub fn mark(&self) -> DurableFence {
         self.statements
