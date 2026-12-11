@@ -2053,6 +2053,10 @@ impl DurableFlusher {
                         && (now_errored != errored
                             || db.v.clock.durable_published() > woken_through);
                     let more_work = unwoken || (!now_errored && self.owes_flush(&db));
+                    // A hold set since the top of the loop parks there, or the test that set it waits
+                    // on a sleeping flusher for good.
+                    #[cfg(test)]
+                    let more_work = more_work || work.held;
                     if more_work {
                         self.sleeping.store(false, Ordering::Release);
                         (false, false)
@@ -2066,7 +2070,10 @@ impl DurableFlusher {
                     } else {
                         self.work_cv.wait(&mut work);
                         self.sleeping.store(false, Ordering::Release);
-                        (work.stop, true)
+                        // A stop may end the sleep with a commit asked for since it began, one
+                        // acknowledged before it is durable among them: the next pass flushes it
+                        // before it sees the stop.
+                        (false, true)
                     }
                 }
             };
@@ -6477,6 +6484,16 @@ impl Database {
         let flusher = self.durable_flusher();
         flusher.request(self, target_ts);
         flusher.kick_if_sleeping();
+    }
+
+    /// Commit `ts` is acknowledged before it is durable (PostgreSQL's `synchronous_commit = off`):
+    /// every later reader is shown it ([`Self::record_unflushed_external`]), and the flusher makes
+    /// it durable behind it. Redo waiting for a flush is bounded as all of it is, by the twice the
+    /// live data at which [`Self::checkpoint_when_due`] holds a commit back.
+    #[inline]
+    pub(crate) fn flush_behind(self: &Arc<Self>, ts: Ts) {
+        self.record_unflushed_external(ts);
+        self.kick_durable_flusher_through(ts);
     }
 
     /// The built-in group-commit flusher's counters; all zero before it starts.
@@ -13279,6 +13296,46 @@ mod tests {
         let ts = commit_row(db, key);
         assert!(db.v.clock.durable_published() < ts);
         ts
+    }
+
+    /// AC-T1.1.1, T-T1.3.1: with the flusher held, commit a row acknowledged before it is durable.
+    /// Expect it owed to later readers and not durable; on release, durable with no waiter.
+    #[test]
+    fn a_commit_flushed_behind_becomes_durable_with_nobody_waiting() {
+        let disk = Arc::new(Simulated::new(5, 2).unwrap());
+        let db = Arc::new(Database::open(disk, 2_000, 1, cmp).unwrap());
+        let flusher = held_flusher(&db);
+        let ts = commit_row(&db, b"behind");
+        db.flush_behind(ts);
+        assert_eq!(db.unflushed_external_ts(), ts);
+        assert!(db.v.clock.durable_published() < ts);
+        assert!(!flusher.has_waiters());
+        let mut advances = db.subscribe_durable_advance();
+        release_flusher(&flusher);
+        assert!(advances.wait_through(ts).unwrap() >= ts);
+    }
+
+    /// AC-T1.1.1, T-T1.3.1: once the flusher sleeps, commit a row and ask for its flush without
+    /// waking the flusher, as a stop that comes between the two finds it, then stop it. Expect the
+    /// commit durable: a clean close loses nothing acknowledged before it was.
+    #[test]
+    fn a_stop_flushes_what_was_asked_for_while_the_flusher_slept() {
+        let disk = Arc::new(Simulated::new(5, 2).unwrap());
+        let db = Arc::new(Database::open(disk, 2_000, 1, cmp).unwrap());
+        let flusher = Arc::clone(db.durable_flusher());
+        loop {
+            let asleep = flusher.work.lock();
+            if flusher.sleeping.load(Ordering::SeqCst) {
+                break;
+            }
+            drop(asleep);
+            std::thread::yield_now();
+        }
+        let ts = undurable_commit(&db, b"late");
+        flusher.request(&db, ts);
+        assert!(db.v.clock.durable_published() < ts);
+        db.stop_durable_flusher();
+        assert!(db.v.clock.durable_published() >= ts);
     }
 
     /// T-T1.3.1: 32 threads each commit 16 rows without durability and wait for each with a
