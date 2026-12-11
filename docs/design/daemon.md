@@ -167,8 +167,9 @@ and the signal loop, not accept loops.
   canonical versioned directory), emits deduplicated sibling `postgres.db` notices across both raw
   and resolved parent directories, and fails closed without mutating disk or creating an archive on
   distinct ambiguous `-versioned` directories, metadata errors, or dangling `-versioned` links.
-- **On-demand off-loop worker pool.** `DbExecutorPool` (used for Raft peer record forwarding,
-  store `Q` calls, and control `C` commands) spawns zero OS threads at startup and creates workers
+- **On-demand off-loop worker pool.** `DbExecutorPool` (used for store `Q` calls and control `C`
+  commands; a peer's Raft records are queued on the shard that reads them, since a worker that holds
+  a write waits for those very records: replication.md, "Decision (`W15A`)") spawns zero OS threads at startup and creates workers
   only when a job arrives with no idle worker available, up to `shard_count`. An idle or
   wire-serving standalone versioned daemon therefore allocates zero worker threads or stacks.
   Worker threads wrap each job in `std::panic::catch_unwind` so a panicking job always decrements
@@ -178,7 +179,8 @@ and the signal loop, not accept loops.
   growth failure is logged and the job queues onto them.
 
 Falsified by: `local_owner_sessions_are_served_on_more_than_one_shard`,
-`members_start_again_on_the_folders_they_left` and
+`members_start_again_on_the_folders_they_left`,
+`writers_past_a_members_workers_hold_back_none_of_the_records_that_commit_them` and
 `fresh_standalone_amphora_start_defaults_to_versioned_engine`
 (`crates/amphora/tests/daemon_lifecycle.rs`),
 `versioned_dir_created_before_state_db_and_interrupted_first_start_resumes_versioned`,

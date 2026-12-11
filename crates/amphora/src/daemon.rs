@@ -2409,17 +2409,18 @@ async fn run_peer_records_loop(
             Ok(None) => break Ok(()),
             Err(err) => break Err(err),
         };
-        let replica_clone = replica.clone();
-        let deadline = ctx.deadline;
-        let Ok(rx) = ctx.pool.run_async(move || {
-            let until = Instant::now()
-                .checked_add(deadline)
-                .unwrap_or_else(Instant::now);
-            let _ = replica_clone.receive(from, bytes, until);
-        }) else {
-            continue;
-        };
-        let _ = rx.await;
+        let until = Instant::now()
+            .checked_add(ctx.deadline)
+            .unwrap_or_else(Instant::now);
+        // A record that can't be queued ends the link, so that its peer sees the connection close:
+        // dropped here, it would be lost with no one told.
+        let queued = with_deadline(ctx.deadline, replica.queue_record(from, bytes, until))
+            .await
+            .unwrap_or(Err(Refusal::Timeout));
+        if let Err(refusal) = queued {
+            tracing::warn!(target: TARGET, event = "peer_record_refused", from, error = %refusal);
+            break Err(refusal.into());
+        }
     };
     drop(_link_guard);
     res

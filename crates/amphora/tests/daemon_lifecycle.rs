@@ -2886,6 +2886,83 @@ fn members_start_again_on_the_folders_they_left() {
     }
 }
 
+/// CP-T1.8, docs/design/daemon.md section 2: the records that commit a member's writes need none of
+/// the workers those writes wait on. Do: three members of two workers each; sixteen connections to
+/// their leader, each writing eight rows one after another. Expect: every write answered, and every
+/// row there.
+#[test]
+fn writers_past_a_members_workers_hold_back_none_of_the_records_that_commit_them() {
+    const WRITERS: i64 = 16;
+    const ROWS: i64 = 8;
+    let dir = tempfile::tempdir().unwrap();
+    let members: Vec<serve::Member> = (1..=3)
+        .map(|node| {
+            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            serve::Member {
+                node,
+                addr: free.local_addr().unwrap().to_string(),
+            }
+        })
+        .collect();
+    let nodes: Vec<Daemon> = members
+        .iter()
+        .map(|member| {
+            let mut spec = base_spec(&dir.path().join(format!("member-{}", member.node)));
+            spec.pg_listen = None;
+            spec.local_owner = None;
+            spec.metrics_listen = None;
+            spec.native_listen = Some(member.addr.parse().unwrap());
+            spec.cluster = ClusterMode::Replicated {
+                node_id: member.node,
+                voters: vec![1, 2, 3],
+                peers: members.clone(),
+                region: None,
+                durability: amphora_api::replication::Durability::Persisted,
+                quorum_guard: false,
+            };
+            Daemon::start(spec).unwrap()
+        })
+        .collect();
+    let leader = nodes[0]
+        .database()
+        .replica()
+        .unwrap()
+        .wait_leader(0, until())
+        .unwrap()
+        .leader;
+    let addr = &members[usize::try_from(leader).unwrap() - 1].addr;
+    let keys = Keys::plain(secret_bytes());
+    let connect = || SqlClient::connect(addr, &keys, Duration::from_secs(60)).unwrap();
+    connect()
+        .write(vec![st(
+            "CREATE TABLE kept (id INTEGER PRIMARY KEY)",
+            vec![],
+        )])
+        .unwrap();
+    std::thread::scope(|scope| {
+        for writer in 0..WRITERS {
+            let mut client = connect();
+            scope.spawn(move || {
+                for row in 0..ROWS {
+                    client
+                        .write(vec![st(
+                            "INSERT INTO kept VALUES (?1)",
+                            vec![Value::Integer(writer * ROWS + row)],
+                        )])
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let table = connect()
+        .read(st("SELECT count(*) FROM kept", vec![]))
+        .unwrap();
+    assert_eq!(table.rows, vec![vec![Value::Integer(WRITERS * ROWS)]]);
+    for node in nodes {
+        node.shutdown().unwrap();
+    }
+}
+
 // =============================================================================
 // Wave-2 P2: Crash-Consistent Checksummed Backup & Restore of Versioned `postgres.db`
 // =============================================================================
