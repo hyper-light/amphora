@@ -137,18 +137,29 @@ impl MachineCosts {
             worker_start: MeanNanos::default(),
             dispatch: MeanNanos::default(),
         };
+        let helpers = cores.get().saturating_sub(1).max(1);
         let before = Instant::now();
-        let began = std::thread::scope(|scope| {
-            let handle = std::thread::Builder::new()
-                .spawn_scoped(scope, Instant::now)
-                .map_err(MorselError::Spawn)?;
-            handle
-                .join()
-                .map_err(|_| MorselError::WorkerLost { worker: 1 })
+        std::thread::scope(|scope| -> Result<(), MorselError> {
+            let mut handles = Vec::new();
+            handles.try_reserve_exact(helpers)?;
+            for _ in 0..helpers {
+                let handle = std::thread::Builder::new()
+                    .spawn_scoped(scope, || {})
+                    .map_err(MorselError::Spawn)?;
+                handles.push(handle);
+            }
+            for (idx, handle) in handles.into_iter().enumerate() {
+                handle.join().map_err(|_| MorselError::WorkerLost {
+                    worker: idx.saturating_add(1),
+                })?;
+            }
+            Ok(())
         })?;
+        // Measure contended multi-thread scoped lifecycle (spawn + join + stack teardown) per
+        // helper so `choose_degree` prices OS thread overhead accurately without picked constants.
         costs
             .worker_start
-            .record(nanos(began.saturating_duration_since(before)));
+            .record(nanos(before.elapsed()) / helpers as f64);
         let next = AtomicUsize::new(0);
         let before = Instant::now();
         next.fetch_add(1, Ordering::Relaxed);
@@ -598,19 +609,23 @@ fn execute_at_with_seed<P: Pipeline>(
             if let Err(error) = ran {
                 stop.store(true, Ordering::Relaxed);
                 pipeline.refund(partial, budget);
+                let now = Instant::now();
                 return WorkerResult {
                     partial: Err(error),
                     claim_nanos,
                     claims,
-                    began: Instant::now(),
+                    began: now,
+                    finished: now,
                 };
             }
         }
+        let now = Instant::now();
         WorkerResult {
             partial: Ok(partial),
             claim_nanos,
             claims,
-            began: Instant::now(),
+            began: now,
+            finished: now,
         }
     };
     let work = &work;
@@ -625,6 +640,7 @@ fn execute_at_with_seed<P: Pipeline>(
                 let began = Instant::now();
                 let mut result = work(pipeline.empty_for(workers, budget));
                 result.began = began;
+                result.finished = Instant::now();
                 result
             });
             match spawned {
@@ -648,9 +664,16 @@ fn execute_at_with_seed<P: Pipeline>(
         results.push(mine);
         let mut lost = None;
         for (worker, (spawned_at, handle)) in handles.into_iter().enumerate() {
+            let join_start = Instant::now();
             match handle.join() {
                 Ok(result) => {
-                    starts.push(nanos(result.began.saturating_duration_since(spawned_at)));
+                    let teardown =
+                        Instant::now().saturating_duration_since(result.finished.max(join_start));
+                    let lifecycle = result
+                        .began
+                        .saturating_duration_since(spawned_at)
+                        .saturating_add(teardown);
+                    starts.push(nanos(lifecycle));
                     results.push(result);
                 }
                 Err(_) => lost = Some(worker.saturating_add(1)),
@@ -735,6 +758,7 @@ struct WorkerResult<T> {
     claim_nanos: f64,
     claims: u64,
     began: Instant,
+    finished: Instant,
 }
 
 /// A REAL sum kept exact until its one rounding: the non-overlapping partials of Shewchuk's
@@ -1018,6 +1042,120 @@ fn column(row: &[Value], column: usize) -> Result<&Value, MorselError> {
     })
 }
 
+/// Format supported by zero-allocation integer `strftime(..., 'unixepoch')` grouping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateBucketFormat {
+    /// `strftime('%Y', ..., 'unixepoch')` -> `"YYYY"`, bucket key is `year`.
+    Year,
+    /// `strftime('%Y-%m', ..., 'unixepoch')` -> `"YYYY-MM"`, bucket key is `year * 12 + (month - 1)`.
+    YearMonth,
+    /// `strftime('%Y-%m-%d', ..., 'unixepoch')` -> `"YYYY-MM-DD"`, bucket key is `days` since epoch.
+    YearMonthDay,
+}
+
+/// Specification for transforming an integer timestamp column into a zero-alloc date bucket key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DateBucketSpec {
+    pub format: DateBucketFormat,
+    /// Positive integer divisor applied with SQLite truncating integer division (`col / divisor`).
+    pub divisor: i64,
+}
+
+/// Inclusive Unix-second bounds matching SQLite's proleptic Gregorian years `0000-01-01 00:00:00`
+/// through `9999-12-31 23:59:59` (`JD 1721059.5 .. 5373484.5`).
+const UNIX_SECS_YEAR_0000: i64 = -62_167_219_200;
+const UNIX_SECS_YEAR_9999_END: i64 = 253_402_300_799;
+
+/// Converts Unix epoch seconds into a packed sortable integer date-bucket key using Howard
+/// Hinnant's exact civil-from-days algorithm (`chrono`-free, zero allocations). Returns `None`
+/// outside `0000-01-01..=9999-12-31` so callers fall back identically to `exec_strftime`.
+#[inline]
+pub(crate) fn civil_bucket_key(unix_secs: i64, format: DateBucketFormat) -> Option<i64> {
+    if !(UNIX_SECS_YEAR_0000..=UNIX_SECS_YEAR_9999_END).contains(&unix_secs) {
+        return None;
+    }
+    let days = unix_secs.div_euclid(86_400);
+    if matches!(format, DateBucketFormat::YearMonthDay) {
+        return Some(days);
+    }
+    let (year, month, _) = civil_from_days(days)?;
+    match format {
+        DateBucketFormat::Year => Some(year),
+        DateBucketFormat::YearMonth => year
+            .checked_mul(12)
+            .and_then(|ym| ym.checked_add(month.checked_sub(1)?)),
+        DateBucketFormat::YearMonthDay => Some(days),
+    }
+}
+
+#[inline]
+fn civil_from_days(days: i64) -> Option<(i64, i64, i64)> {
+    let z = days.checked_add(719_468)?;
+    let era = z.div_euclid(146_097);
+    let doe = z.checked_sub(era.checked_mul(146_097)?)?;
+    let yoe = doe
+        .checked_sub(doe.checked_div(1_460)?)?
+        .checked_add(doe.checked_div(36_524)?)?
+        .checked_sub(doe.checked_div(146_096)?)?
+        .checked_div(365)?;
+    let y = yoe.checked_add(era.checked_mul(400)?)?;
+    let doy = doe.checked_sub(
+        yoe.checked_mul(365)?
+            .checked_add(yoe.checked_div(4)?)?
+            .checked_sub(yoe.checked_div(100)?)?,
+    )?;
+    let mp = doy.checked_mul(5)?.checked_add(2)?.checked_div(153)?;
+    let day = doy
+        .checked_sub(mp.checked_mul(153)?.checked_add(2)?.checked_div(5)?)?
+        .checked_add(1)?;
+    let month = if mp < 10 {
+        mp.checked_add(3)?
+    } else {
+        mp.checked_sub(9)?
+    };
+    let year = if month <= 2 { y.checked_add(1)? } else { y };
+    Some((year, month, day))
+}
+
+/// Formats a packed integer bucket key produced by [`civil_bucket_key`] back to SQLite `strftime`
+/// text (called once per distinct output group).
+pub(crate) fn format_date_bucket(
+    bucket_key: i64,
+    format: DateBucketFormat,
+) -> Result<Value, MorselError> {
+    match format {
+        DateBucketFormat::Year => Ok(Value::build_text(format!("{bucket_key:04}"))),
+        DateBucketFormat::YearMonth => {
+            let year = bucket_key.div_euclid(12);
+            let month = bucket_key.rem_euclid(12).saturating_add(1);
+            Ok(Value::build_text(format!("{year:04}-{month:02}")))
+        }
+        DateBucketFormat::YearMonthDay => {
+            let (year, month, day) = civil_from_days(bucket_key).ok_or(MorselError::Overflow {
+                what: "a date bucket key",
+            })?;
+            Ok(Value::build_text(format!("{year:04}-{month:02}-{day:02}")))
+        }
+    }
+}
+
+/// Operand source for a raw-scan `LIKE` pattern or `ESCAPE` clause.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LikeOperand {
+    Literal(String),
+    Parameter(NonZeroUsize),
+}
+
+/// `column [NOT] LIKE pattern [ESCAPE escape]` evaluated directly on raw record slices in
+/// [`crate::vdbe::morsel_scan::TableRawRows`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LikeFilter {
+    pub column: usize,
+    pub pattern: LikeOperand,
+    pub escape: Option<LikeOperand>,
+    pub negated: bool,
+}
+
 /// A comparison of a column with a constant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CmpOp {
@@ -1266,7 +1404,7 @@ pub enum Arm {
 pub(crate) const DOUBLE_EXACT: u128 = 1 << 53;
 
 #[derive(Clone, Debug)]
-enum Accumulator {
+pub(crate) enum Accumulator {
     Count(u64),
     /// Integers summed in 128 bits (no overflow before 2^64 rows), REALs exactly; `seen` is false
     /// while only NULLs have come. `pos_bound` and `neg_bound` upper-bound the sum of positive
@@ -1305,7 +1443,7 @@ enum Accumulator {
 }
 
 impl Accumulator {
-    fn new(aggregate: Aggregate, sums: RealSums) -> Self {
+    pub(crate) fn new(aggregate: Aggregate, sums: RealSums) -> Self {
         use crate::function::AggFunc;
         match aggregate {
             Aggregate::Sum(_) | Aggregate::Avg(_) | Aggregate::Total(_)
@@ -1349,7 +1487,7 @@ impl Accumulator {
         }
     }
 
-    fn step(
+    pub(crate) fn step(
         &mut self,
         aggregate: Aggregate,
         row: &[Value],
@@ -1476,7 +1614,7 @@ impl Accumulator {
         Ok(())
     }
 
-    fn merge(&mut self, other: Accumulator) -> Result<(), MorselError> {
+    pub(crate) fn merge(&mut self, other: Accumulator) -> Result<(), MorselError> {
         match (self, other) {
             (Accumulator::Ordered { inputs, .. }, Accumulator::Ordered { inputs: more, .. }) => {
                 inputs.try_reserve(more.len())?;
@@ -2816,6 +2954,107 @@ impl ScanAggregate<'_> {
             partial.l2_cap_bytes = cfg.l2_cap_bytes;
             partial.radix_partitions = cfg.radix_partitions;
         }
+    }
+
+    /// Returns sorted unique column indices referenced by `filter`, `group_by`, and `aggregates`
+    /// so scanners decode only needed columns and skip unreferenced payloads.
+    pub(crate) fn needed_columns(&self, width: usize) -> Vec<usize> {
+        let mut cols: Vec<usize> = Vec::new();
+        for pred in self.filter {
+            let col = match pred {
+                Predicate::Compare { column, .. }
+                | Predicate::IsNull { column }
+                | Predicate::NotNull { column }
+                | Predicate::Parameter { column, .. } => *column,
+            };
+            if col < width {
+                cols.push(col);
+            }
+        }
+        for &col in self.group_by {
+            if col < width {
+                cols.push(col);
+            }
+        }
+        for agg in self.aggregates {
+            match agg {
+                Aggregate::CountStar => {}
+                Aggregate::Count(c)
+                | Aggregate::Sum(c)
+                | Aggregate::Avg(c)
+                | Aggregate::Total(c)
+                | Aggregate::Min(c)
+                | Aggregate::Max(c) => {
+                    if *c < width {
+                        cols.push(*c);
+                    }
+                }
+                Aggregate::SumCase(case) => {
+                    match case.when {
+                        When::Truthy(c) | When::Compare { column: c, .. } if c < width => {
+                            cols.push(c);
+                        }
+                        _ => {}
+                    }
+                    if let Arm::Column(c) = case.then {
+                        if c < width {
+                            cols.push(c);
+                        }
+                    }
+                    if let Arm::Column(c) = case.otherwise {
+                        if c < width {
+                            cols.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        cols.sort_unstable();
+        cols.dedup();
+        cols
+    }
+
+    /// Merges one pre-aggregated group (`key_vals` + `accs`) into `partial`, combining matching
+    /// group keys identically to [`ScanAggregate::merge`].
+    pub(crate) fn merge_group_accs(
+        &self,
+        key_vals: &[Value],
+        first_row: usize,
+        accs: Vec<Accumulator>,
+        partial: &mut AggregatePartial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        let mut key_refs: smallvec::SmallVec<[KeyPartRef<'_>; 4]> = smallvec::SmallVec::new();
+        for val in key_vals {
+            key_refs.push(key_part_ref(val));
+        }
+        let hash = hash_key_refs(&key_refs);
+        let group_idx = match partial.table.find(hash, &key_refs)? {
+            Some(idx) => {
+                if let Some(group) = partial.table.groups.get_mut(idx) {
+                    if first_row < group.first_row {
+                        group.first_row = first_row;
+                        let dst_reps = partial.table.rep_slice_mut(idx)?;
+                        for (dst, src) in dst_reps.iter_mut().zip(key_vals.iter()) {
+                            *dst = src.try_clone().map_err(|_| MorselError::Alloc)?;
+                        }
+                    }
+                }
+                idx
+            }
+            None => {
+                // Create a synthetic row containing `key_vals` aligned to `self.group_by` slots.
+                // Callers pass `key_vals` in `self.group_by` order (i.e., `group_by == 0..key_vals.len()`).
+                partial
+                    .table
+                    .insert_new_from_row(hash, &key_refs, key_vals, self, first_row, budget)?
+            }
+        };
+        let dst_accs = partial.table.accs_mut(group_idx)?;
+        for (dst, src) in dst_accs.iter_mut().zip(accs) {
+            dst.merge(src)?;
+        }
+        Ok(())
     }
 
     /// Finalizes all groups into output rows without sorting (`O(groups)`), used when callers

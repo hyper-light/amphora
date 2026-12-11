@@ -17,21 +17,22 @@
 use std::ops::Range;
 
 use super::morsel::{
-    execute, execute_at, key_part, Degree, HashProbe, KeyPart, MachineCosts, MemoryBudget,
-    MorselError, ParallelMode, PartitionedTable, Partitioner, Pipeline, Predicate, RunStats,
-    ScanAggregate, Scattered,
+    civil_bucket_key, execute, execute_at, format_date_bucket, key_part, Accumulator, Aggregate,
+    DateBucketSpec, Degree, HashProbe, KeyPart, LikeFilter, LikeOperand, MachineCosts,
+    MemoryBudget, MorselError, ParallelMode, PartitionedTable, Partitioner, Pipeline, Predicate,
+    RunStats, ScanAggregate, Scattered,
 };
+use super::row_header::{locate_raw_column, RawColumn, RowHeader};
+use super::value::CompiledLike;
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::storage::pager::{PageRef, Pager};
 use crate::storage::sqlite3_ondisk::PageType;
 use crate::storage::versioned::blink::Descender;
-use crate::storage::versioned::columns_path::{
-    scan_versioned_rowid_range, versioned_rowid_dividers,
-};
+use crate::storage::versioned::columns_path::versioned_rowid_dividers;
 use crate::storage::versioned::cursor::rowid_key;
 use crate::storage::versioned::durable::Database as VDatabase;
 use crate::storage::versioned::switch::tree_of;
-use crate::storage::versioned::version::Snapshot;
+use crate::storage::versioned::version::{scan_versioned_rowid_range_raw, Snapshot};
 use crate::sync::Arc;
 use crate::types::{
     AsValueRef, IOResult, ImmutableRecordRef, KeyInfo, SeekKey, SeekOp, SeekResult, Value,
@@ -715,11 +716,12 @@ impl TableSource {
         self.scan_while(leaves, |rowid, row| each(rowid, row).map(|()| true))
     }
 
-    /// As [`TableSource::scan`], stopping after the row for which `each` says false.
-    pub fn scan_while(
+    /// Zero-allocation raw-payload scan over leaves `leaves`, handing `(rowid, raw_record_payload)`
+    /// directly to `each` without decoding unreferenced columns; stops once `each` returns `false`.
+    pub fn scan_raw_while(
         &self,
         leaves: Range<usize>,
-        mut each: impl FnMut(i64, &[Value]) -> Result<bool, MorselError>,
+        mut each: impl FnMut(i64, &[u8]) -> Result<bool, MorselError>,
     ) -> Result<(), MorselError> {
         if leaves.start >= leaves.end {
             return Ok(());
@@ -736,8 +738,6 @@ impl TableSource {
         let upper = *self.upper.get(last).ok_or(MorselError::Overflow {
             what: "a morsel's leaves",
         })?;
-        let mut row: Vec<Value> = Vec::new();
-        row.try_reserve_exact(self.columns)?;
         match &self.backing {
             TableBacking::Pager { pager, root } => {
                 pager.note_bulk_scan(self.upper.len());
@@ -765,24 +765,32 @@ impl TableSource {
                 if !positioned {
                     return Ok(());
                 }
+                let mut payload_buf: Vec<u8> = Vec::new();
                 while let Some(rowid) = io.block(|| cursor.rowid()).map_err(storage)? {
                     if upper.is_some_and(|bound| rowid > bound) {
                         break;
                     }
-                    let values = io
+                    payload_buf.clear();
+                    let found = io
                         .block(|| {
                             Ok(match cursor.record()? {
                                 IOResult::Done(Some(record)) => {
-                                    IOResult::Done(Some(record.get_values_owned()?))
+                                    let p = record.get_payload();
+                                    payload_buf
+                                        .try_reserve(p.len())
+                                        .map_err(|_| crate::LimboError::OutOfMemory)?;
+                                    payload_buf.extend_from_slice(p);
+                                    IOResult::Done(true)
                                 }
-                                IOResult::Done(None) => IOResult::Done(None),
+                                IOResult::Done(None) => IOResult::Done(false),
                                 IOResult::IO(wait) => IOResult::IO(wait),
                             })
                         })
-                        .map_err(storage)?
-                        .ok_or(MorselError::Corrupt("a row has no record"))?;
-                    self.populate_row(rowid, values, &mut row)?;
-                    if !each(rowid, &row)? {
+                        .map_err(storage)?;
+                    if !found {
+                        return Err(MorselError::Corrupt("a row has no record"));
+                    }
+                    if !each(rowid, &payload_buf)? {
                         break;
                     }
                     io.block(|| cursor.next()).map_err(storage)?;
@@ -791,13 +799,8 @@ impl TableSource {
             }
             TableBacking::Versioned { db, snap, tree } => {
                 let mut callback_err: Option<MorselError> = None;
-                scan_versioned_rowid_range(db, snap, *tree, lower, upper, |rowid, payload| {
-                    let values = ImmutableRecordRef::from_bin_record(payload).get_values_owned()?;
-                    if let Err(err) = self.populate_row(rowid, values, &mut row) {
-                        callback_err = Some(err);
-                        return Ok(false);
-                    }
-                    match each(rowid, &row) {
+                scan_versioned_rowid_range_raw(db, snap, *tree, lower, upper, |rowid, payload| {
+                    match each(rowid, payload) {
                         Ok(cont) => Ok(cont),
                         Err(err) => {
                             callback_err = Some(err);
@@ -812,6 +815,86 @@ impl TableSource {
                 Ok(())
             }
         }
+    }
+
+    /// Reads only columns listed in `needed_cols` of leaves `leaves` directly from raw record
+    /// payloads into a reused `Vec<Value>` (other slots stay `Value::Null`), skipping unreferenced
+    /// text/blob payloads completely.
+    pub fn scan_projected(
+        &self,
+        leaves: Range<usize>,
+        needed_cols: &[usize],
+        mut each: impl FnMut(i64, &[Value]) -> Result<(), MorselError>,
+    ) -> Result<(), MorselError> {
+        let mut row: Vec<Value> = Vec::new();
+        row.try_reserve_exact(self.columns)?;
+        row.resize(self.columns, Value::Null);
+        let mut header = RowHeader::new(self.columns);
+        let mut reg = crate::vdbe::Register::Value(Value::Null);
+        self.scan_raw_while(leaves, |rowid, payload| {
+            header.forget();
+            for &col in needed_cols {
+                let val =
+                    self.decode_col_from_header(&mut header, payload, rowid, col, &mut reg)?;
+                let slot = row.get_mut(col).ok_or(MorselError::NoColumn {
+                    column: col,
+                    width: self.columns,
+                })?;
+                *slot = val;
+            }
+            each(rowid, &row)?;
+            Ok(true)
+        })
+    }
+
+    /// Decodes a single column `col` from `payload` using `header`, applying rowid alias, default
+    /// padding, and REAL widening identically to [`TableSource::populate_row`].
+    #[inline]
+    fn decode_col_from_header(
+        &self,
+        header: &mut RowHeader,
+        payload: &[u8],
+        rowid: i64,
+        col: usize,
+        reg: &mut crate::vdbe::Register,
+    ) -> Result<Value, MorselError> {
+        if self.rowid_alias == Some(col) {
+            return Ok(Value::from_i64(rowid));
+        }
+        let mut val = if header
+            .column_into_register(payload, col, reg)
+            .map_err(storage)?
+        {
+            match std::mem::replace(reg, crate::vdbe::Register::Value(Value::Null)) {
+                crate::vdbe::Register::Value(v) => v,
+                _ => Value::Null,
+            }
+        } else {
+            self.defaults.get(col).cloned().unwrap_or(Value::Null)
+        };
+        if self.reals.contains(&col) {
+            if let Value::Numeric(crate::numeric::Numeric::Integer(i)) = val {
+                val = Value::from_f64(i as f64);
+            }
+        }
+        Ok(val)
+    }
+
+    /// As [`TableSource::scan`], stopping after the row for which `each` says false.
+    pub fn scan_while(
+        &self,
+        leaves: Range<usize>,
+        mut each: impl FnMut(i64, &[Value]) -> Result<bool, MorselError>,
+    ) -> Result<(), MorselError> {
+        let mut row: Vec<Value> = Vec::new();
+        row.try_reserve_exact(self.columns)?;
+        self.scan_raw_while(leaves, |rowid, payload| {
+            let values = ImmutableRecordRef::from_bin_record(payload)
+                .get_values_owned()
+                .map_err(storage)?;
+            self.populate_row(rowid, values, &mut row)?;
+            each(rowid, &row)
+        })
     }
 
     /// A cursor of the caller's own on the table, for [`TableSource::seek_row`] (lane qs6-16).
@@ -942,8 +1025,9 @@ impl Pipeline for TableAggregate<'_> {
         partial: &mut Self::Partial,
         budget: &MemoryBudget,
     ) -> Result<(), MorselError> {
+        let needed = self.shape.needed_columns(self.table.columns);
         let mut scanned = 0u64;
-        self.table.scan(leaves, |rowid, row| {
+        self.table.scan_projected(leaves, &needed, |rowid, row| {
             scanned = scanned.saturating_add(1);
             if self.sums_a_real(row)? {
                 return Err(MorselError::Unsupported {
@@ -1099,8 +1183,9 @@ impl<'a> Pipeline for JitTableAggregate<'a> {
             shape: self.shape,
             ran: None,
         };
+        let needed = self.shape.needed_columns(self.table.columns);
         let mut scanned = 0u64;
-        self.table.scan(leaves, |rowid, row| {
+        self.table.scan_projected(leaves, &needed, |rowid, row| {
             scanned = scanned.saturating_add(1);
             if checker.sums_a_real(row)? {
                 return Err(MorselError::Unsupported {
@@ -3585,6 +3670,906 @@ fn kept_charged(out: &[Value], budget: &MemoryBudget) -> Result<(Vec<Value>, usi
 /// the statement's budget.
 fn kept(out: &[Value], budget: &MemoryBudget) -> Result<Vec<Value>, MorselError> {
     kept_charged(out, budget).map(|(row, _)| row)
+}
+
+/// Zero-allocation projected aggregate scan with integer `strftime(..., 'unixepoch')` date
+/// bucketing on selected `group_by` slots. Groups on packed integer bucket keys during parallel
+/// scan and formats text strings once per distinct output group on finish.
+pub struct TableDateBucketAggregate<'a> {
+    pub table: &'a TableSource,
+    pub shape: &'a ScanAggregate<'a>,
+    pub date_buckets: &'a [(usize, DateBucketSpec)],
+    pub ran: Option<&'a std::sync::atomic::AtomicU64>,
+}
+
+impl Pipeline for TableDateBucketAggregate<'_> {
+    type Partial = super::morsel::AggregatePartial;
+
+    fn rows(&self) -> usize {
+        self.table.leaves()
+    }
+
+    fn empty(&self) -> Self::Partial {
+        self.shape.empty()
+    }
+
+    fn empty_for(&self, workers: usize, budget: &MemoryBudget) -> Self::Partial {
+        self.shape.empty_for_workers(workers, budget)
+    }
+
+    fn prepare_worker(&self, partial: &mut Self::Partial, workers: usize, budget: &MemoryBudget) {
+        self.shape.configure_partial(partial, workers, budget);
+    }
+
+    fn run(
+        &self,
+        leaves: Range<usize>,
+        partial: &mut Self::Partial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        let needed = self.shape.needed_columns(self.table.columns);
+        let mut row: Vec<Value> = Vec::new();
+        row.try_reserve_exact(self.table.columns)?;
+        row.resize(self.table.columns, Value::Null);
+        let mut header = RowHeader::new(self.table.columns);
+        let mut reg = crate::vdbe::Register::Value(Value::Null);
+        let mut scanned = 0u64;
+        self.table.scan_raw_while(leaves, |rowid, payload| {
+            scanned = scanned.saturating_add(1);
+            header.forget();
+            for &col in &needed {
+                let val = self.table.decode_col_from_header(
+                    &mut header,
+                    payload,
+                    rowid,
+                    col,
+                    &mut reg,
+                )?;
+                let slot = row.get_mut(col).ok_or(MorselError::NoColumn {
+                    column: col,
+                    width: self.table.columns,
+                })?;
+                *slot = val;
+            }
+            for term in self.shape.filter {
+                if !term.holds(&row)? {
+                    return Ok(true);
+                }
+            }
+            // Transform integer timestamp column(s) into compact packed date-bucket integers.
+            for &(key_slot, spec) in self.date_buckets {
+                let &col = self
+                    .shape
+                    .group_by
+                    .get(key_slot)
+                    .ok_or(MorselError::NoColumn {
+                        column: key_slot,
+                        width: self.shape.group_by.len(),
+                    })?;
+                let slot = row.get_mut(col).ok_or(MorselError::NoColumn {
+                    column: col,
+                    width: self.table.columns,
+                })?;
+                match *slot {
+                    Value::Null => {}
+                    Value::Numeric(crate::numeric::Numeric::Integer(v)) => {
+                        let secs = v
+                            .checked_div(spec.divisor)
+                            .ok_or(MorselError::Unsupported {
+                                kind: "date bucket division overflow",
+                            })?;
+                        let bucket = civil_bucket_key(secs, spec.format).ok_or(
+                            MorselError::Unsupported {
+                                kind: "date bucket outside 0000..9999",
+                            },
+                        )?;
+                        *slot = Value::from_i64(bucket);
+                    }
+                    _ => {
+                        return Err(MorselError::Unsupported {
+                            kind: "non-integer timestamp in date bucket",
+                        });
+                    }
+                }
+            }
+            self.shape
+                .fold_filtered(&row, position(rowid)?, partial, budget)?;
+            Ok(true)
+        })?;
+        if let Some(ran) = self.ran {
+            if scanned > 0 {
+                ran.fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    fn merge(
+        &self,
+        into: &mut Self::Partial,
+        from: Self::Partial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        self.shape.merge(into, from, budget)
+    }
+
+    fn refund(&self, partial: Self::Partial, budget: &MemoryBudget) {
+        partial.refund(budget);
+    }
+
+    fn combine_all(
+        &self,
+        partials: Vec<Self::Partial>,
+        workers: usize,
+        budget: &MemoryBudget,
+    ) -> Result<Self::Partial, MorselError> {
+        self.shape.combine_partials(partials, workers, budget)
+    }
+}
+
+impl TableDateBucketAggregate<'_> {
+    pub fn run_mode(
+        &self,
+        mode: ParallelMode,
+        costs: &mut MachineCosts,
+        budget: &MemoryBudget,
+    ) -> Result<(Vec<Vec<Value>>, RunStats), MorselError> {
+        let (partial, stats) = execute(self, mode, costs, budget)?;
+        let mut rows = self.shape.finish_unordered(partial)?;
+        for row in &mut rows {
+            for &(key_slot, spec) in self.date_buckets {
+                if let Some(slot) = row.get_mut(key_slot) {
+                    if let Value::Numeric(crate::numeric::Numeric::Integer(bucket)) = *slot {
+                        *slot = format_date_bucket(bucket, spec.format)?;
+                    }
+                }
+            }
+        }
+        Ok((rows, stats))
+    }
+}
+
+/// Resolved runtime specification for a single raw-scan `LIKE` filter.
+#[derive(Clone, Debug)]
+pub enum BoundLikeFilter {
+    /// Pattern or escape bound to `NULL`: `WHERE` condition is always false (`NULL`).
+    AlwaysFalse,
+    Match {
+        column: usize,
+        pattern: String,
+        escape: Option<char>,
+        negated: bool,
+    },
+}
+
+/// Resolves a [`LikeFilter`] against statement parameters once before workers launch.
+pub fn bind_like_filter(
+    filter: &LikeFilter,
+    parameters: &[Value],
+    fp_digits: crate::numeric::fp::FpDigits,
+) -> Result<BoundLikeFilter, MorselError> {
+    let resolve_val = |op: &LikeOperand| -> Value {
+        match op {
+            LikeOperand::Literal(s) => Value::build_text(s.clone()),
+            LikeOperand::Parameter(idx) => idx
+                .get()
+                .checked_sub(1)
+                .and_then(|at| parameters.get(at))
+                .cloned()
+                .unwrap_or(Value::Null),
+        }
+    };
+    let pat_val = resolve_val(&filter.pattern);
+    if matches!(pat_val, Value::Blob(_)) {
+        return Err(MorselError::Unsupported {
+            kind: "BLOB pattern in parallel LIKE",
+        });
+    }
+    if matches!(pat_val, Value::Null) {
+        return Ok(BoundLikeFilter::AlwaysFalse);
+    }
+    let pattern = match pat_val {
+        Value::Text(t) => t.as_str().to_owned(),
+        other => match other
+            .exec_cast("TEXT", fp_digits)
+            .map_err(|_| MorselError::Alloc)?
+        {
+            Value::Text(t) => t.as_str().to_owned(),
+            _ => return Ok(BoundLikeFilter::AlwaysFalse),
+        },
+    };
+    let escape = match &filter.escape {
+        None => None,
+        Some(esc_op) => {
+            let esc_val = resolve_val(esc_op);
+            if matches!(esc_val, Value::Blob(_)) {
+                return Err(MorselError::Unsupported {
+                    kind: "BLOB escape in parallel LIKE",
+                });
+            }
+            if matches!(esc_val, Value::Null) {
+                return Ok(BoundLikeFilter::AlwaysFalse);
+            }
+            let esc_str = match esc_val {
+                Value::Text(t) => t.as_str().to_owned(),
+                other => match other
+                    .exec_cast("TEXT", fp_digits)
+                    .map_err(|_| MorselError::Alloc)?
+                {
+                    Value::Text(t) => t.as_str().to_owned(),
+                    _ => return Ok(BoundLikeFilter::AlwaysFalse),
+                },
+            };
+            let mut chars = esc_str.chars();
+            let c = chars.next();
+            if c.is_none() || chars.next().is_some() {
+                // Decline to serial VDBE so SQLite/PG raises its exact ESCAPE constraint error.
+                return Err(MorselError::Unsupported {
+                    kind: "invalid ESCAPE length",
+                });
+            }
+            c
+        }
+    };
+    // Validate pattern complexity upfront before launching workers.
+    let _ = CompiledLike::compile_owned(pattern.clone(), escape)
+        .map_err(|err| MorselError::Body(Box::new(err)))?;
+    Ok(BoundLikeFilter::Match {
+        column: filter.column,
+        pattern,
+        escape,
+        negated: filter.negated,
+    })
+}
+
+/// Zero-copy parallel raw row scan (`SELECT <cols> FROM t WHERE <filter + LIKE> [LIMIT N]`),
+/// evaluating `LIKE` directly against borrowed leaf record UTF-8 slices with zero per-row heap
+/// allocation and atomic cross-worker early-exit once `want` matches are found.
+pub struct TableRawRows<'a> {
+    pub table: &'a TableSource,
+    pub filter: &'a [Predicate],
+    pub like_filters: &'a [BoundLikeFilter],
+    pub columns: &'a [usize],
+    pub want: Option<usize>,
+    pub kept: std::sync::atomic::AtomicUsize,
+    pub ran: &'a std::sync::atomic::AtomicU64,
+    pub fp_digits: crate::numeric::fp::FpDigits,
+}
+
+#[derive(Default)]
+pub struct RawRowsPartial {
+    runs: Vec<(usize, Vec<Vec<Value>>)>,
+    charged: usize,
+    matchers: Vec<(usize, bool, CompiledLike)>,
+}
+
+impl TableRawRows<'_> {
+    pub fn run_mode(
+        &self,
+        mode: ParallelMode,
+        costs: &mut MachineCosts,
+        budget: &MemoryBudget,
+    ) -> Result<(Vec<Vec<Value>>, RunStats), MorselError> {
+        if self
+            .like_filters
+            .iter()
+            .any(|f| matches!(f, BoundLikeFilter::AlwaysFalse))
+        {
+            return Ok((Vec::new(), RunStats::default()));
+        }
+        let (mut partial, stats) = execute(self, mode, costs, budget)?;
+        partial.runs.sort_by_key(|(first, _)| *first);
+        let total = partial
+            .runs
+            .iter()
+            .map(|(_, r)| r.len())
+            .fold(0usize, usize::saturating_add);
+        let take = self.want.map_or(total, |w| w.min(total));
+        let mut out = Vec::new();
+        out.try_reserve_exact(take)?;
+        for (_, run) in partial.runs {
+            let room = take.saturating_sub(out.len());
+            out.extend(run.into_iter().take(room));
+            if out.len() >= take {
+                break;
+            }
+        }
+        Ok((out, stats))
+    }
+
+    fn eval_like_raw(
+        &self,
+        payload: &[u8],
+        rowid: i64,
+        col: usize,
+        negated: bool,
+        compiled: &mut CompiledLike,
+    ) -> Result<bool, MorselError> {
+        let raw = if self.table.rowid_alias == Some(col) {
+            let s = rowid.to_string();
+            return Ok(compiled.matches_str(&s) ^ negated);
+        } else {
+            locate_raw_column(payload, col).map_err(storage)?
+        };
+        match raw {
+            RawColumn::Text(bytes) => {
+                Ok(compiled.matches_raw_text(bytes).map_err(storage)? ^ negated)
+            }
+            RawColumn::Null => Ok(false),
+            RawColumn::Blob => Ok(negated),
+            RawColumn::PastEnd => match self.table.defaults.get(col) {
+                None | Some(Value::Null) => Ok(false),
+                Some(Value::Blob(_)) => Ok(negated),
+                Some(Value::Text(t)) => Ok(compiled.matches_str(t.as_str()) ^ negated),
+                Some(other) => match other
+                    .exec_cast("TEXT", self.fp_digits)
+                    .map_err(|_| MorselError::Alloc)?
+                {
+                    Value::Text(t) => Ok(compiled.matches_str(t.as_str()) ^ negated),
+                    _ => Ok(false),
+                },
+            },
+            RawColumn::Numeric { serial_type, data } => {
+                let mut slice = data;
+                let mut tmp = crate::vdbe::Register::Value(Value::Null);
+                crate::vdbe::decode_serial_type_into_register(serial_type, &mut slice, &mut tmp)
+                    .map_err(storage)?;
+                match tmp
+                    .get_value()
+                    .exec_cast("TEXT", self.fp_digits)
+                    .map_err(|_| MorselError::Alloc)?
+                {
+                    Value::Text(t) => Ok(compiled.matches_str(t.as_str()) ^ negated),
+                    _ => Ok(false),
+                }
+            }
+        }
+    }
+}
+
+impl Pipeline for TableRawRows<'_> {
+    type Partial = RawRowsPartial;
+
+    fn rows(&self) -> usize {
+        self.table.leaves()
+    }
+
+    fn empty(&self) -> Self::Partial {
+        RawRowsPartial::default()
+    }
+
+    fn done(&self) -> bool {
+        self.want
+            .is_some_and(|w| self.kept.load(std::sync::atomic::Ordering::Relaxed) >= w)
+    }
+
+    fn run(
+        &self,
+        leaves: Range<usize>,
+        partial: &mut Self::Partial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        if self.done() {
+            return Ok(());
+        }
+        if partial.matchers.is_empty() && !self.like_filters.is_empty() {
+            partial
+                .matchers
+                .try_reserve_exact(self.like_filters.len())?;
+            for lf in self.like_filters {
+                if let BoundLikeFilter::Match {
+                    column,
+                    pattern,
+                    escape,
+                    negated,
+                } = lf
+                {
+                    let compiled = CompiledLike::compile_owned(pattern.clone(), *escape)
+                        .map_err(|err| MorselError::Body(Box::new(err)))?;
+                    partial.matchers.push((*column, *negated, compiled));
+                }
+            }
+        }
+        let mut filter_cols: Vec<usize> = Vec::new();
+        for pred in self.filter {
+            let col = match pred {
+                Predicate::Compare { column, .. }
+                | Predicate::IsNull { column }
+                | Predicate::NotNull { column }
+                | Predicate::Parameter { column, .. } => *column,
+            };
+            if col < self.table.columns {
+                filter_cols.push(col);
+            }
+        }
+        filter_cols.sort_unstable();
+        filter_cols.dedup();
+
+        let first = leaves.start;
+        let mut found: Vec<Vec<Value>> = Vec::new();
+        let mut local_charged = 0usize;
+        let mut scanned = 0u64;
+        let mut filter_row: Vec<Value> = Vec::new();
+        if !filter_cols.is_empty() {
+            filter_row.try_reserve_exact(self.table.columns)?;
+            filter_row.resize(self.table.columns, Value::Null);
+        }
+        let mut header = RowHeader::new(self.table.columns);
+        let mut reg = crate::vdbe::Register::Value(Value::Null);
+        let mut out_row: Vec<Value> = Vec::new();
+        out_row.try_reserve_exact(self.columns.len())?;
+
+        let res = self.table.scan_raw_while(leaves, |rowid, payload| {
+            if self.done() {
+                return Ok(false);
+            }
+            scanned = scanned.saturating_add(1);
+            if !filter_cols.is_empty() {
+                header.forget();
+                for &col in &filter_cols {
+                    let val = self.table.decode_col_from_header(
+                        &mut header,
+                        payload,
+                        rowid,
+                        col,
+                        &mut reg,
+                    )?;
+                    let slot = filter_row.get_mut(col).ok_or(MorselError::NoColumn {
+                        column: col,
+                        width: self.table.columns,
+                    })?;
+                    *slot = val;
+                }
+                for term in self.filter {
+                    if !term.holds(&filter_row)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            for (col, negated, compiled) in &mut partial.matchers {
+                if !self.eval_like_raw(payload, rowid, *col, *negated, compiled)? {
+                    return Ok(true);
+                }
+            }
+            out_row.clear();
+            if filter_cols.is_empty() {
+                header.forget();
+            }
+            for &col in self.columns {
+                let val = if self.table.rowid_alias == Some(col) {
+                    Value::from_i64(rowid)
+                } else {
+                    self.table
+                        .decode_col_from_header(&mut header, payload, rowid, col, &mut reg)?
+                };
+                out_row.push(val);
+            }
+            found.try_reserve(1)?;
+            let (owned, bytes) = kept_charged(&out_row, budget)?;
+            local_charged = local_charged.saturating_add(bytes);
+            found.push(owned);
+            let prev = self.kept.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(self.want.is_none_or(|w| prev.saturating_add(1) < w))
+        });
+        if res.is_ok() {
+            if scanned > 0 {
+                self.ran
+                    .fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
+            }
+        } else {
+            budget.release(local_charged);
+        }
+        res?;
+        if let Err(err) = partial.runs.try_reserve(1) {
+            budget.release(local_charged);
+            return Err(err.into());
+        }
+        partial.charged = partial.charged.saturating_add(local_charged);
+        partial.runs.push((first, found));
+        Ok(())
+    }
+
+    fn merge(
+        &self,
+        into: &mut Self::Partial,
+        from: Self::Partial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        if let Err(err) = into.runs.try_reserve(from.runs.len()) {
+            self.refund(from, budget);
+            return Err(err.into());
+        }
+        into.runs.extend(from.runs);
+        into.charged = into.charged.saturating_add(from.charged);
+        Ok(())
+    }
+
+    fn refund(&self, partial: Self::Partial, budget: &MemoryBudget) {
+        budget.release(partial.charged);
+    }
+}
+
+/// Direct aggregate input source for [`TableJoinDirectAggregate`].
+#[derive(Clone, Copy, Debug)]
+pub enum DirectAggSource {
+    CountStar,
+    /// Aggregate over probe table column (`agg` uses slot 0 over the decoded single-column slice).
+    ProbeCol {
+        agg: Aggregate,
+        probe_col: usize,
+        probe_rowid: bool,
+    },
+    /// Aggregate over build table column (`agg` uses slot 0 over the build row value).
+    BuildCol {
+        agg: Aggregate,
+        build_col: usize,
+    },
+}
+
+/// Fast zero-allocation parallel inner hash-join + eager per-build-row aggregation for 2-table
+/// inner equi-joins where the build table has unique integer join keys and all `GROUP BY` keys come
+/// from the build table (e.g., star/FK dimension-fact joins).
+pub struct TableJoinDirectAggregate<'a> {
+    pub table: &'a TableSource,
+    pub probe_filter: &'a [Predicate],
+    pub probe_key_col: usize,
+    pub probe_reals: &'a [usize],
+    pub build_rows: &'a [Vec<Value>],
+    pub build_index: &'a rustc_hash::FxHashMap<i64, u32>,
+    pub group_by_build_cols: &'a [usize],
+    pub agg_sources: &'a [DirectAggSource],
+    pub shape: &'a ScanAggregate<'a>,
+    pub ran: &'a std::sync::atomic::AtomicU64,
+}
+
+type DirectSlot = Option<(usize, smallvec::SmallVec<[Accumulator; 4]>)>;
+
+#[derive(Default)]
+pub struct DirectJoinPartial {
+    slots: Vec<DirectSlot>,
+    charged: usize,
+}
+
+/// Extracts an integer join key directly from raw SQLite record bytes (matching `key_part`
+/// semantics: integer serial types 1..=6, 8, 9 or integral REAL serial type 7).
+#[inline]
+fn decode_raw_join_i64(
+    table: &TableSource,
+    header: &mut RowHeader,
+    payload: &[u8],
+    rowid: i64,
+    col: usize,
+) -> Result<Option<i64>, MorselError> {
+    if table.rowid_alias == Some(col) {
+        return Ok(Some(rowid));
+    }
+    match header.raw_column(payload, col).map_err(storage)? {
+        RawColumn::Numeric { serial_type, data } => match serial_type {
+            8 => Ok(Some(0)),
+            9 => Ok(Some(1)),
+            1 => Ok(data.first().map(|&b| i64::from(b as i8))),
+            2 => {
+                let b: [u8; 2] = data
+                    .try_into()
+                    .map_err(|_| MorselError::Corrupt("truncated i16"))?;
+                Ok(Some(i64::from(i16::from_be_bytes(b))))
+            }
+            3 => {
+                let [b0, b1, b2]: [u8; 3] = data
+                    .try_into()
+                    .map_err(|_| MorselError::Corrupt("truncated i24"))?;
+                let sign = if (b0 & 0x80) != 0 { 0xff } else { 0x00 };
+                Ok(Some(i64::from(i32::from_be_bytes([sign, b0, b1, b2]))))
+            }
+            4 => {
+                let b: [u8; 4] = data
+                    .try_into()
+                    .map_err(|_| MorselError::Corrupt("truncated i32"))?;
+                Ok(Some(i64::from(i32::from_be_bytes(b))))
+            }
+            5 => {
+                let [b0, b1, b2, b3, b4, b5]: [u8; 6] = data
+                    .try_into()
+                    .map_err(|_| MorselError::Corrupt("truncated i48"))?;
+                let sign = if (b0 & 0x80) != 0 { 0xff } else { 0x00 };
+                Ok(Some(i64::from_be_bytes([
+                    sign, sign, b0, b1, b2, b3, b4, b5,
+                ])))
+            }
+            6 => {
+                let b: [u8; 8] = data
+                    .try_into()
+                    .map_err(|_| MorselError::Corrupt("truncated i64"))?;
+                Ok(Some(i64::from_be_bytes(b)))
+            }
+            7 => {
+                let b: [u8; 8] = data
+                    .try_into()
+                    .map_err(|_| MorselError::Corrupt("truncated f64"))?;
+                let f = f64::from_be_bytes(b);
+                match key_part(&Value::from_f64(f)) {
+                    KeyPart::Int(i) => Ok(Some(i)),
+                    _ => Ok(None),
+                }
+            }
+            _ => Ok(None),
+        },
+        RawColumn::PastEnd => match table.defaults.get(col) {
+            Some(v) => match key_part(v) {
+                KeyPart::Int(i) => Ok(Some(i)),
+                _ => Ok(None),
+            },
+            None => Ok(None),
+        },
+        RawColumn::Null | RawColumn::Text(_) | RawColumn::Blob => Ok(None),
+    }
+}
+
+impl TableJoinDirectAggregate<'_> {
+    pub fn run_mode(
+        &self,
+        mode: ParallelMode,
+        costs: &mut MachineCosts,
+        budget: &MemoryBudget,
+    ) -> Result<(Vec<Vec<Value>>, RunStats), MorselError> {
+        if self.build_rows.is_empty() {
+            let empty_agg = self.shape.empty();
+            return Ok((self.shape.finish_unordered(empty_agg)?, RunStats::default()));
+        }
+        let (partial, stats) = execute(self, mode, costs, budget)?;
+        let mut agg_partial = self.shape.empty();
+        let mut key_vals: Vec<Value> = Vec::new();
+        key_vals.try_reserve_exact(self.group_by_build_cols.len())?;
+        for (build_idx, slot) in partial.slots.into_iter().enumerate() {
+            let Some((first_row, accs)) = slot else {
+                continue;
+            };
+            let build_row = self
+                .build_rows
+                .get(build_idx)
+                .ok_or(MorselError::Overflow {
+                    what: "direct join build row index",
+                })?;
+            key_vals.clear();
+            for &col in self.group_by_build_cols {
+                let v = build_row.get(col).ok_or(MorselError::NoColumn {
+                    column: col,
+                    width: build_row.len(),
+                })?;
+                key_vals.push(v.clone());
+            }
+            self.shape.merge_group_accs(
+                &key_vals,
+                first_row,
+                accs.into_vec(),
+                &mut agg_partial,
+                budget,
+            )?;
+        }
+        budget.release(partial.charged);
+        Ok((self.shape.finish_unordered(agg_partial)?, stats))
+    }
+}
+
+impl Pipeline for TableJoinDirectAggregate<'_> {
+    type Partial = DirectJoinPartial;
+
+    fn rows(&self) -> usize {
+        self.table.leaves()
+    }
+
+    fn empty(&self) -> Self::Partial {
+        DirectJoinPartial::default()
+    }
+
+    fn run(
+        &self,
+        leaves: Range<usize>,
+        partial: &mut Self::Partial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        if partial.slots.is_empty() && !self.build_rows.is_empty() {
+            let bytes = std::mem::size_of::<DirectSlot>().saturating_mul(self.build_rows.len());
+            budget.charge(bytes)?;
+            if let Err(err) = partial.slots.try_reserve_exact(self.build_rows.len()) {
+                budget.release(bytes);
+                return Err(err.into());
+            }
+            partial.slots.resize_with(self.build_rows.len(), || None);
+            partial.charged = partial.charged.saturating_add(bytes);
+        }
+        let mut filter_cols: Vec<usize> = Vec::new();
+        for pred in self.probe_filter {
+            let col = match pred {
+                Predicate::Compare { column, .. }
+                | Predicate::IsNull { column }
+                | Predicate::NotNull { column }
+                | Predicate::Parameter { column, .. } => *column,
+            };
+            if col < self.table.columns {
+                filter_cols.push(col);
+            }
+        }
+        filter_cols.sort_unstable();
+        filter_cols.dedup();
+
+        let mut filter_row: Vec<Value> = Vec::new();
+        if !filter_cols.is_empty() {
+            filter_row.try_reserve_exact(self.table.columns)?;
+            filter_row.resize(self.table.columns, Value::Null);
+        }
+        let mut header = RowHeader::new(self.table.columns);
+        let mut reg = crate::vdbe::Register::Value(Value::Null);
+        let mut matched = 0u64;
+
+        let res = self.table.scan_raw_while(leaves, |rowid, payload| {
+            header.forget();
+            if !filter_cols.is_empty() {
+                for &col in &filter_cols {
+                    let val = self.table.decode_col_from_header(
+                        &mut header,
+                        payload,
+                        rowid,
+                        col,
+                        &mut reg,
+                    )?;
+                    let slot = filter_row.get_mut(col).ok_or(MorselError::NoColumn {
+                        column: col,
+                        width: self.table.columns,
+                    })?;
+                    *slot = val;
+                }
+                for term in self.probe_filter {
+                    if !term.holds(&filter_row)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            let Some(join_key) =
+                decode_raw_join_i64(self.table, &mut header, payload, rowid, self.probe_key_col)?
+            else {
+                return Ok(true);
+            };
+            let Some(&build_idx_u32) = self.build_index.get(&join_key) else {
+                return Ok(true);
+            };
+            let build_idx = usize::try_from(build_idx_u32).map_err(|_| MorselError::Overflow {
+                what: "direct join build index",
+            })?;
+            matched = matched.saturating_add(1);
+            let pos = position(rowid)?;
+            let slot = partial
+                .slots
+                .get_mut(build_idx)
+                .ok_or(MorselError::Overflow {
+                    what: "direct join slot index",
+                })?;
+            let (first_row, accs) = match slot {
+                Some(entry) => entry,
+                None => {
+                    let mut created: smallvec::SmallVec<[Accumulator; 4]> =
+                        smallvec::SmallVec::new();
+                    for agg in self.shape.aggregates {
+                        created.push(Accumulator::new(*agg, self.shape.sums));
+                    }
+                    slot.insert((pos, created))
+                }
+            };
+            if pos < *first_row {
+                *first_row = pos;
+            }
+            for (acc, src) in accs.iter_mut().zip(self.agg_sources.iter()) {
+                match *src {
+                    DirectAggSource::CountStar => {
+                        acc.step(Aggregate::CountStar, &[], pos, budget)?;
+                    }
+                    DirectAggSource::ProbeCol {
+                        agg,
+                        probe_col,
+                        probe_rowid,
+                    } => {
+                        let mut val = if probe_rowid {
+                            Value::from_i64(rowid)
+                        } else {
+                            self.table.decode_col_from_header(
+                                &mut header,
+                                payload,
+                                rowid,
+                                probe_col,
+                                &mut reg,
+                            )?
+                        };
+                        if !probe_rowid && self.probe_reals.contains(&probe_col) {
+                            if let Value::Numeric(crate::numeric::Numeric::Integer(i)) = val {
+                                val = Value::from_f64(i as f64);
+                            }
+                        }
+                        acc.step(agg, std::slice::from_ref(&val), pos, budget)?;
+                    }
+                    DirectAggSource::BuildCol { agg, build_col } => {
+                        let build_row =
+                            self.build_rows
+                                .get(build_idx)
+                                .ok_or(MorselError::Overflow {
+                                    what: "direct join build row",
+                                })?;
+                        let val = build_row.get(build_col).ok_or(MorselError::NoColumn {
+                            column: build_col,
+                            width: build_row.len(),
+                        })?;
+                        acc.step(agg, std::slice::from_ref(val), pos, budget)?;
+                    }
+                }
+            }
+            Ok(true)
+        });
+        if res.is_ok() && matched > 0 {
+            self.ran
+                .fetch_add(matched, std::sync::atomic::Ordering::Relaxed);
+        }
+        res
+    }
+
+    fn merge(
+        &self,
+        into: &mut Self::Partial,
+        from: Self::Partial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        if into.slots.is_empty() {
+            *into = from;
+            return Ok(());
+        }
+        for (dst, src) in into.slots.iter_mut().zip(from.slots) {
+            let Some((src_first, src_accs)) = src else {
+                continue;
+            };
+            match dst {
+                None => *dst = Some((src_first, src_accs)),
+                Some((dst_first, dst_accs)) => {
+                    if src_first < *dst_first {
+                        *dst_first = src_first;
+                    }
+                    for (d, s) in dst_accs.iter_mut().zip(src_accs) {
+                        d.merge(s)?;
+                    }
+                }
+            }
+        }
+        budget.release(from.charged);
+        Ok(())
+    }
+
+    fn refund(&self, partial: Self::Partial, budget: &MemoryBudget) {
+        budget.release(partial.charged);
+    }
+}
+
+/// Builds a compact unique-integer join index `key -> build_row_idx` for [`TableJoinDirectAggregate`].
+/// Returns `None` if any build key is non-integer, NULL, or duplicated (caller falls back to
+/// general [`TableJoinAggregate`]).
+pub fn try_build_unique_i64_index(
+    build_rows: &[Vec<Value>],
+    build_key_col: usize,
+) -> Result<Option<rustc_hash::FxHashMap<i64, u32>>, MorselError> {
+    let mut map: rustc_hash::FxHashMap<i64, u32> = rustc_hash::FxHashMap::default();
+    map.try_reserve(build_rows.len())?;
+    for (idx, row) in build_rows.iter().enumerate() {
+        let val = row.get(build_key_col).ok_or(MorselError::NoColumn {
+            column: build_key_col,
+            width: row.len(),
+        })?;
+        let KeyPart::Int(k) = key_part(val) else {
+            return Ok(None);
+        };
+        let idx_u32 = u32::try_from(idx).map_err(|_| MorselError::Overflow {
+            what: "direct join build row index",
+        })?;
+        if map.insert(k, idx_u32).is_some() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(map))
 }
 
 #[cfg(test)]

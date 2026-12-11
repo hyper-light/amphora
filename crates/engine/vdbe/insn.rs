@@ -693,7 +693,30 @@ pub struct MorselAggregateData {
     /// An outer join of two tables (lane qs6-12): the probe is the table the join may pad with
     /// NULLs, its one link the table whose every row appears.
     pub outer: Option<MorselOuter>,
+    /// Optional zero-allocation integer date-bucketing applied to `group_by` slots
+    /// (`(slot_in_group_by, DateBucketSpec)`) before hashing and formatted once per group on finish.
+    pub date_buckets: Vec<(usize, crate::vdbe::morsel::DateBucketSpec)>,
+    /// Optional post-aggregation ordering (`(slot_in_pipeline_row, KeyInfo)`) applied in
+    /// `morsel_rows` (e.g. `ORDER BY COUNT(*) DESC LIMIT 10` or `ORDER BY m`). Empty means default
+    /// `group_order`.
+    pub result_order: Vec<(usize, crate::types::KeyInfo)>,
+    /// Optional bounded `limit + offset` cap for post-aggregation `result_order` when no `HAVING`
+    /// filter remains, letting `morsel_rows` run O(G) partial selection instead of sorting all groups.
+    pub result_top_n: Option<usize>,
+    /// Optional zero-copy raw projected row scan (`SELECT <cols> FROM t WHERE <filter + LIKE> [LIMIT N]`).
+    pub raw_rows: Option<MorselRawRows>,
     pub target_pc_serial: BranchOffset,
+}
+
+/// Zero-copy raw projected row scan specification for [`MorselAggregateData::raw_rows`].
+#[derive(Debug, Clone)]
+pub struct MorselRawRows {
+    /// Table column indices to project in output order (`rowid_alias` yields rowid directly).
+    pub columns: Vec<usize>,
+    /// Raw-slice `LIKE` filters evaluated via `CompiledLike::matches_raw_text` without allocating text.
+    pub like_filters: Vec<crate::vdbe::morsel::LikeFilter>,
+    /// Optional `limit + offset` cap for atomic cross-morsel early exit (unsorted scans only).
+    pub want: Option<u64>,
 }
 
 /// Amphora (QT.6, lane qs6-12): which rows an outer join keeps that match nothing. Each worker

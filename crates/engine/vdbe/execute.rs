@@ -25072,9 +25072,10 @@ pub fn op_morsel_aggregate(
         Predicate, ScanAggregate,
     };
     use crate::vdbe::morsel_scan::{
-        no_real_outputs, JitTableAggregate, JoinStage, SeekLink, TableAggregate,
-        TableBodyAggregate, TableBodyRows, TableBuild, TableChain, TableJoinAggregate,
-        TableJoinRows, TableOuterJoin, TableSource,
+        bind_like_filter, no_real_outputs, try_build_unique_i64_index, DirectAggSource,
+        JitTableAggregate, JoinStage, SeekLink, TableAggregate, TableBodyAggregate, TableBodyRows,
+        TableBuild, TableChain, TableDateBucketAggregate, TableJoinAggregate,
+        TableJoinDirectAggregate, TableJoinRows, TableOuterJoin, TableRawRows, TableSource,
     };
     load_insn!(MorselAggregate { data }, insn);
     let refused = |error: MorselError| -> Box<LimboError> {
@@ -25152,10 +25153,11 @@ pub fn op_morsel_aggregate(
     // Versioned storage: try column copy first for declared COLUMNAR tables; when the copy
     // declines (or the table is a row table / join), run optimistic, latch-fallback B-link morsels
     // if parallel mode is enabled, otherwise fall back to the serial VDBE loop.
-    let limit_declined = data
+    let limit_declined = (data
         .body
         .as_ref()
         .is_some_and(|body| body.rows && body.want.is_some())
+        || data.raw_rows.as_ref().is_some_and(|raw| raw.want.is_some()))
         && !connection.parallel_limit();
     let mut versioned_timed: Option<crate::storage::versioned::columns_sql::RowsTimed> = None;
     let mut versioned_run_start: Option<std::time::Instant> = None;
@@ -25179,14 +25181,21 @@ pub fn op_morsel_aggregate(
                 crate::schema::Table::BTree(b) if b.root_page == data.root_page && b.columnar
             )
         });
-        let handed = crate::storage::versioned::columns_sql::aggregate(
-            switch,
-            data,
-            program,
-            state,
-            pager,
-            is_columnar,
-        )?;
+        let handed = if data.raw_rows.is_none()
+            && data.date_buckets.is_empty()
+            && (is_columnar || data.joins.is_empty())
+        {
+            crate::storage::versioned::columns_sql::aggregate(
+                switch,
+                data,
+                program,
+                state,
+                pager,
+                is_columnar,
+            )?
+        } else {
+            Handed::Rows(None)
+        };
         match handed {
             Handed::Copy(rows, scanned) => {
                 state.record_rows_read(scanned);
@@ -25317,6 +25326,52 @@ pub fn op_morsel_aggregate(
         table.restrict(lower, upper);
         let budget = MemoryBudget::new(pager.statement_memory_budget());
         if data.joins.is_empty() {
+            if let Some(raw_rows) = &data.raw_rows {
+                table.read_reals(&data.reals)?;
+                let mut bound_likes = Vec::new();
+                bound_likes.try_reserve_exact(raw_rows.like_filters.len())?;
+                for lf in &raw_rows.like_filters {
+                    bound_likes.push(bind_like_filter(
+                        lf,
+                        &state.parameters,
+                        connection.fp_digits(),
+                    )?);
+                }
+                let pipeline = TableRawRows {
+                    table: &table,
+                    filter: &data.filter,
+                    like_filters: &bound_likes,
+                    columns: &raw_rows.columns,
+                    want: raw_rows
+                        .want
+                        .map(|w| usize::try_from(w).unwrap_or(usize::MAX)),
+                    kept: std::sync::atomic::AtomicUsize::new(0),
+                    ran: &connection.morsel_body_rows,
+                    fp_digits: connection.fp_digits(),
+                };
+                return pipeline
+                    .run_mode(connection.parallel_mode(), &mut costs, &budget)
+                    .map(|(rows, _)| (rows, true));
+            }
+            if !data.date_buckets.is_empty() {
+                table.read_reals(&data.reals)?;
+                let shape = ScanAggregate {
+                    rows: &[],
+                    filter: &data.filter,
+                    group_by: &data.group_by,
+                    aggregates: &data.aggregates,
+                    sums: connection.real_sums(),
+                };
+                let pipeline = TableDateBucketAggregate {
+                    table: &table,
+                    shape: &shape,
+                    date_buckets: &data.date_buckets,
+                    ran: Some(&simple_scanned),
+                };
+                return pipeline
+                    .run_mode(connection.parallel_mode(), &mut costs, &budget)
+                    .map(|(rows, _)| (rows, false));
+            }
             let simple_agg =
                 data.body.is_none() || data.body.as_ref().is_some_and(|b| b.simple && !b.rows);
             if simple_agg {
@@ -25349,48 +25404,53 @@ pub fn op_morsel_aggregate(
                 }
             }
             // A copy of the serial loop's body, run per row by each worker (lane qs6-7).
+            // When `simple_agg` holds (`data.filter`, `data.group_by`, and `data.aggregates`
+            // express the entire query), skip the per-row VDBE body interpreter and run zero-alloc
+            // projected `TableAggregate` directly below.
             if let Some(body) = &data.body {
-                let shape = ScanAggregate {
-                    rows: &[],
-                    filter: &[],
-                    group_by: &body.group_by,
-                    aggregates: &body.aggregates,
-                    sums: connection.real_sums(),
-                };
-                let no_real = no_real_outputs(body, connection.real_sums())?;
-                let pipeline = TableBodyAggregate {
-                    table: &table,
-                    body,
-                    program,
-                    pager,
-                    registers: &registers,
-                    parameters: &parameters,
-                    shape: &shape,
-                    ran: &connection.morsel_body_rows,
-                    direct: None,
-                    no_real: &no_real,
-                };
-                // A scan's rows: kept in leaf order, the result columns as they stand (lane qs6-8).
-                if body.rows {
-                    let rows = TableBodyRows {
-                        body: &pipeline,
-                        want: body
-                            .want
-                            .map(|want| usize::try_from(want).unwrap_or(usize::MAX)),
-                        kept: std::sync::atomic::AtomicUsize::new(0),
-                        // Under an ORDER BY each worker sorts its morsels' rows (lane qs6-17).
-                        order: data
-                            .joined_rows
-                            .as_ref()
-                            .map_or(&[][..], |rows| rows.order.as_slice()),
+                if !simple_agg {
+                    let shape = ScanAggregate {
+                        rows: &[],
+                        filter: &[],
+                        group_by: &body.group_by,
+                        aggregates: &body.aggregates,
+                        sums: connection.real_sums(),
                     };
-                    return rows
+                    let no_real = no_real_outputs(body, connection.real_sums())?;
+                    let pipeline = TableBodyAggregate {
+                        table: &table,
+                        body,
+                        program,
+                        pager,
+                        registers: &registers,
+                        parameters: &parameters,
+                        shape: &shape,
+                        ran: &connection.morsel_body_rows,
+                        direct: None,
+                        no_real: &no_real,
+                    };
+                    // A scan's rows: kept in leaf order, the result columns as they stand (lane qs6-8).
+                    if body.rows {
+                        let rows = TableBodyRows {
+                            body: &pipeline,
+                            want: body
+                                .want
+                                .map(|want| usize::try_from(want).unwrap_or(usize::MAX)),
+                            kept: std::sync::atomic::AtomicUsize::new(0),
+                            // Under an ORDER BY each worker sorts its morsels' rows (lane qs6-17).
+                            order: data
+                                .joined_rows
+                                .as_ref()
+                                .map_or(&[][..], |rows| rows.order.as_slice()),
+                        };
+                        return rows
+                            .run_mode(connection.parallel_mode(), &mut costs, &budget)
+                            .map(|(rows, _)| (rows, true));
+                    }
+                    return pipeline
                         .run_mode(connection.parallel_mode(), &mut costs, &budget)
-                        .map(|(rows, _)| (rows, true));
+                        .map(|(rows, _)| (rows, false));
                 }
-                return pipeline
-                    .run_mode(connection.parallel_mode(), &mut costs, &budget)
-                    .map(|(rows, _)| (rows, false));
             }
             table.read_reals(&data.reals)?;
             let shape = ScanAggregate {
@@ -25642,6 +25702,137 @@ pub fn op_morsel_aggregate(
             }
             return Ok((out, true));
         }
+        // Direct zero-allocation fast path for 2-table inner equi-join + GROUP BY where all group
+        // keys come from the build table and the build join key is a unique integer (e.g. PK/FK).
+        if let (Some(direct_map), None, [stage], [join_data]) =
+            (direct, data.outer, stages.as_slice(), data.joins.as_slice())
+        {
+            let probe_cols = data.columns;
+            // Every output listed in `no_real` (e.g. GROUP BY keys or MIN/MAX inputs; SUM/AVG/TOTAL
+            // are already removed by `no_real_outputs` under Exact/RowOrder) must come from the
+            // materialized build side and hold zero runtime REAL values so exact integer-vs-real
+            // SQLite semantics are preserved.
+            let no_real_ok = no_real.iter().all(|&out_idx| {
+                let Some(Some(joined_col)) = direct_map.get(out_idx).copied() else {
+                    return false;
+                };
+                if joined_col < probe_cols {
+                    return false;
+                }
+                let build_col = joined_col.saturating_sub(probe_cols);
+                stage.rows.iter().all(|row| {
+                    !matches!(
+                        row.get(build_col),
+                        Some(Value::Numeric(crate::Numeric::Float(_)))
+                    )
+                })
+            });
+            if stage.seek.is_none()
+                && join_data.probe_key.len() == 1
+                && join_data.build_key.len() == 1
+                && no_real_ok
+            {
+                if let (Some(&probe_key_col), Some(&build_key_col)) =
+                    (join_data.probe_key.first(), join_data.build_key.first())
+                {
+                    let mut group_by_build_cols = Vec::new();
+                    let mut all_groups_from_build = true;
+                    for &gb_out_idx in &body.group_by {
+                        match direct_map.get(gb_out_idx).copied().flatten() {
+                            Some(joined_col) if joined_col >= probe_cols => {
+                                group_by_build_cols.push(joined_col.saturating_sub(probe_cols));
+                            }
+                            _ => {
+                                all_groups_from_build = false;
+                                break;
+                            }
+                        }
+                    }
+                    let mut agg_sources = Vec::new();
+                    let mut all_aggs_direct = all_groups_from_build;
+                    if all_aggs_direct {
+                        use crate::vdbe::morsel::Aggregate;
+                        for &agg in &body.aggregates {
+                            let mapped = match agg {
+                                Aggregate::CountStar => Some(DirectAggSource::CountStar),
+                                Aggregate::Count(out_idx)
+                                | Aggregate::Sum(out_idx)
+                                | Aggregate::Avg(out_idx)
+                                | Aggregate::Total(out_idx)
+                                | Aggregate::Min(out_idx)
+                                | Aggregate::Max(out_idx) => {
+                                    let zero_agg = match agg {
+                                        Aggregate::Count(_) => Aggregate::Count(0),
+                                        Aggregate::Sum(_) => Aggregate::Sum(0),
+                                        Aggregate::Avg(_) => Aggregate::Avg(0),
+                                        Aggregate::Total(_) => Aggregate::Total(0),
+                                        Aggregate::Min(_) => Aggregate::Min(0),
+                                        Aggregate::Max(_) => Aggregate::Max(0),
+                                        other => other,
+                                    };
+                                    match direct_map.get(out_idx).copied() {
+                                        Some(None) => Some(DirectAggSource::ProbeCol {
+                                            agg: zero_agg,
+                                            probe_col: 0,
+                                            probe_rowid: true,
+                                        }),
+                                        Some(Some(joined_col)) if joined_col < probe_cols => {
+                                            Some(DirectAggSource::ProbeCol {
+                                                agg: zero_agg,
+                                                probe_col: joined_col,
+                                                probe_rowid: false,
+                                            })
+                                        }
+                                        Some(Some(joined_col)) => Some(DirectAggSource::BuildCol {
+                                            agg: zero_agg,
+                                            build_col: joined_col.saturating_sub(probe_cols),
+                                        }),
+                                        None => None,
+                                    }
+                                }
+                                Aggregate::SumCase(_) => None,
+                            };
+                            match mapped {
+                                Some(src) => agg_sources.push(src),
+                                None => {
+                                    all_aggs_direct = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if all_aggs_direct {
+                        if let Some(build_index) =
+                            try_build_unique_i64_index(&stage.rows, build_key_col)?
+                        {
+                            let gb_slots: Vec<usize> = (0..group_by_build_cols.len()).collect();
+                            let direct_shape = ScanAggregate {
+                                rows: &[],
+                                filter: &[],
+                                group_by: &gb_slots,
+                                aggregates: &body.aggregates,
+                                sums: connection.real_sums(),
+                            };
+                            let pipeline = TableJoinDirectAggregate {
+                                table: &table,
+                                probe_filter: &data.filter,
+                                probe_key_col,
+                                probe_reals: &data.reals,
+                                build_rows: &stage.rows,
+                                build_index: &build_index,
+                                group_by_build_cols: &group_by_build_cols,
+                                agg_sources: &agg_sources,
+                                shape: &direct_shape,
+                                ran: &connection.morsel_join_direct_rows,
+                            };
+                            return pipeline
+                                .run_mode(mode, &mut costs, &budget)
+                                .map(|(rows, _)| (rows, false));
+                        }
+                    }
+                }
+            }
+        }
         let pipeline = TableJoinAggregate {
             table: &table,
             probe_filter: &data.filter,
@@ -25771,9 +25962,9 @@ fn morsel_rows(
             "parallel aggregate: {error}"
         )))
     };
-    // Groups in the order the serial GROUP BY gives them: by their key values as SQLite orders
-    // them (the pipeline's own key order puts kinds apart), each in its direction.
-    rows.sort_by(|a, b| {
+    // Groups in the order requested by post-aggregation ORDER BY (if any) or GROUP BY keys,
+    // using O(G) partial selection when a bounded Top-N limit applies without HAVING.
+    let cmp_group_keys = |a: &Vec<Value>, b: &Vec<Value>| -> std::cmp::Ordering {
         a.iter()
             .zip(b)
             .zip(&data.group_order)
@@ -25782,7 +25973,32 @@ fn morsel_rows(
             })
             .find(|order| order.is_ne())
             .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    };
+    if !data.result_order.is_empty() {
+        let cmp_result = |a: &Vec<Value>, b: &Vec<Value>| -> std::cmp::Ordering {
+            for (at, key) in &data.result_order {
+                let ord = match (a.get(*at), b.get(*at)) {
+                    (Some(x), Some(y)) => {
+                        crate::types::cmp_in_column(&x.as_value_ref(), &y.as_value_ref(), key)
+                    }
+                    _ => std::cmp::Ordering::Equal,
+                };
+                if ord.is_ne() {
+                    return ord;
+                }
+            }
+            cmp_group_keys(a, b)
+        };
+        if let Some(top_n) = data.result_top_n {
+            if top_n > 0 && top_n < rows.len() {
+                rows.select_nth_unstable_by(top_n, cmp_result);
+                rows.truncate(top_n);
+            }
+        }
+        rows.sort_by(cmp_result);
+    } else {
+        rows.sort_by(cmp_group_keys);
+    }
     let mut out = Vec::new();
     out.try_reserve_exact(rows.len())
         .map_err(|_| Box::new(LimboError::OutOfMemory))?;

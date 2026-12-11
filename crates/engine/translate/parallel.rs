@@ -42,11 +42,15 @@ use crate::types::{KeyInfo, SeekOp, Value};
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::{
-    Insn, MorselAggregateData, MorselBody, MorselJoinData, MorselKeeps, MorselOuter, MorselRows,
+    Insn, MorselAggregateData, MorselBody, MorselJoinData, MorselKeeps, MorselOuter, MorselRawRows,
+    MorselRows,
 };
-use crate::vdbe::morsel::{Aggregate, Arm, Case, CmpOp, Predicate, When};
+use crate::vdbe::morsel::{
+    Aggregate, Arm, Case, CmpOp, DateBucketFormat, DateBucketSpec, LikeFilter, LikeOperand,
+    Predicate, When,
+};
 use amphora_engine_parser::ast::{
-    Expr, Literal, Operator, SortOrder, TableInternalId, UnaryOperator,
+    Expr, LikeOperator, Literal, Operator, SortOrder, TableInternalId, UnaryOperator,
 };
 
 /// The labels the hook's code jumps to: the serial loop it falls back to, and the statement's end.
@@ -93,14 +97,20 @@ pub(crate) fn emit_morsel_hook(
         crate::translate::emitter::MorselHookFor::Copies
             | crate::translate::emitter::MorselHookFor::Versioned
     ) && has_columnar_single_table(plan);
-    let simple = shape(plan, count_for_copy);
+    let simple = shape(plan, count_for_copy, &window);
+    let raw_rows = if simple.is_none() {
+        shape_raw_rows(plan, &window)
+    } else {
+        None
+    };
     let is_simple = simple.is_some();
     // Whether a table the planner reads by a seek may be a link; how it is read (a hash table,
     // or a seek per joined row) is the executor's (lane qs6-16).
     let searched_links = resolver.searched_links() != crate::SearchedLinks::Off;
-    let (data, looped) = match (body_plan(plan), simple) {
-        (looped, Some(data)) => (data, looped),
-        (Some(looped), None) => {
+    let (data, looped) = match (raw_rows, body_plan(plan), simple) {
+        (Some(data), _, _) => (data, None),
+        (None, looped, Some(data)) => (data, looped),
+        (None, Some(looped), None) => {
             let data = MorselAggregateData {
                 root_page: looped.table.root_page,
                 columns: looped.table.columns().len(),
@@ -118,6 +128,10 @@ pub(crate) fn emit_morsel_hook(
                 joined_rows: looped.sorted.clone(),
                 body: None,
                 outer: None,
+                date_buckets: Vec::new(),
+                result_order: Vec::new(),
+                result_top_n: None,
+                raw_rows: None,
                 target_pc_serial: crate::vdbe::BranchOffset::Placeholder,
             };
             (data, Some(looped))
@@ -126,12 +140,14 @@ pub(crate) fn emit_morsel_hook(
         // one, `shape_chain` the kept one, as the connection's switch says.
         // A table the planner reads by a seek is a hash link when the switch says so (lane
         // qs6-16).
-        (None, None) => match shape_join(plan, resolver.outer_probe(), searched_links)
-            .or_else(|| shape_chain(plan, resolver.outer_probe(), searched_links))
-        {
-            Some((data, looped)) => (data, Some(looped)),
-            None => return Ok(None),
-        },
+        (None, None, None) => {
+            match shape_join(plan, resolver.outer_probe(), searched_links, &window)
+                .or_else(|| shape_chain(plan, resolver.outer_probe(), searched_links))
+            {
+                Some((data, looped)) => (data, Some(looped)),
+                None => return Ok(None),
+            }
+        }
     };
     // On the versioned storage the hook is the column copy's, which only a table declared
     // COLUMNAR keeps (docs/design/columnar.md, decision 1, item 1).
@@ -226,6 +242,15 @@ pub(crate) fn emit_morsel_hook(
             if !looped.order_key_info.is_empty() {
                 group_order.clone_from(&looped.order_key_info);
             }
+        } else if !data.group_by.is_empty() {
+            group_order = vec![
+                KeyInfo {
+                    sort_order: SortOrder::Asc,
+                    collation: CollationSeq::Binary,
+                    nulls_order: None,
+                };
+                data.group_by.len()
+            ];
         }
     }
     program.emit_insn(Insn::MorselAggregate {
@@ -1280,10 +1305,294 @@ fn window(plan: &SelectPlan) -> Option<Window> {
     Some(Window { limit, offset })
 }
 
-/// The simple shape: one table's filter, groups and aggregates. `count`: a whole table's
-/// COUNT(*) qualifies too ([`plain`]).
-fn shape(plan: &SelectPlan, count: bool) -> Option<MorselAggregateData> {
-    if !plain(plan, count) {
+/// Matches `strftime('%Y' | '%Y-%m' | '%Y-%m-%d', col [/ positive_int_lit], 'unixepoch')`
+/// against an INTEGER column of `table`, returning `(column_idx, DateBucketSpec)`.
+fn date_bucket_expr(
+    expr: &Expr,
+    column: &impl Fn(&Expr) -> Option<usize>,
+    table: &BTreeTable,
+) -> Option<(usize, DateBucketSpec)> {
+    let Expr::FunctionCall {
+        name,
+        distinctness: None,
+        args,
+        filter_over,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    if filter_over.filter_clause.is_some()
+        || filter_over.over_clause.is_some()
+        || !name.as_str().eq_ignore_ascii_case("strftime")
+    {
+        return None;
+    }
+    let [fmt_expr, ts_expr, mod_expr] = args.as_slice() else {
+        return None;
+    };
+    let Value::Text(fmt_text) = literal(fmt_expr)? else {
+        return None;
+    };
+    let format = match fmt_text.as_str() {
+        "%Y" => DateBucketFormat::Year,
+        "%Y-%m" => DateBucketFormat::YearMonth,
+        "%Y-%m-%d" => DateBucketFormat::YearMonthDay,
+        _ => return None,
+    };
+    let Value::Text(mod_text) = literal(mod_expr)? else {
+        return None;
+    };
+    if !mod_text.as_str().eq_ignore_ascii_case("unixepoch") {
+        return None;
+    }
+    let (col_idx, divisor) = match ts_expr.as_ref() {
+        Expr::Binary(lhs, Operator::Divide, rhs) => {
+            let d = integer(rhs)?;
+            if d <= 0 {
+                return None;
+            }
+            (column(lhs)?, d)
+        }
+        other => (column(other)?, 1),
+    };
+    let col = table.columns().get(col_idx)?;
+    if col.affinity() != Affinity::Integer {
+        return None;
+    }
+    Some((col_idx, DateBucketSpec { format, divisor }))
+}
+
+/// Computes post-aggregation `result_order` mapping each `plan.order_by` expression to its slot in
+/// the pipeline's `(group_by..., aggregates...)` row. Returns `None` if any `ORDER BY` term cannot
+/// be evaluated over those slots under BINARY collation.
+fn agg_result_order(
+    plan: &SelectPlan,
+    group_exprs: &[&Expr],
+    result_map: &[usize],
+) -> Option<Vec<(usize, KeyInfo)>> {
+    if plan.order_by.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    let keys = group_exprs.len();
+    for (expr, sort, nulls) in &plan.order_by {
+        if matches!(expr.as_ref(), Expr::Collate(..)) {
+            return None;
+        }
+        let slot = if let Some(at) = group_exprs.iter().position(|g| **g == **expr) {
+            at
+        } else if let Some(at) = plan
+            .aggregates
+            .iter()
+            .position(|a| a.original_expr == **expr)
+        {
+            keys.checked_add(at)?
+        } else {
+            let rc_idx = plan.result_columns.iter().position(|r| r.expr == **expr)?;
+            *result_map.get(rc_idx)?
+        };
+        out.push((
+            slot,
+            KeyInfo {
+                sort_order: *sort,
+                collation: CollationSeq::Binary,
+                nulls_order: *nulls,
+            },
+        ));
+    }
+    Some(out)
+}
+
+/// Extracts a `LikeOperand` from a string literal or bound `?` parameter.
+fn like_operand(expr: &Expr) -> Option<LikeOperand> {
+    match expr {
+        Expr::Literal(Literal::String(quoted)) => {
+            let inner = quoted.strip_prefix('\'')?.strip_suffix('\'')?;
+            Some(LikeOperand::Literal(inner.replace("''", "'")))
+        }
+        Expr::Variable(v) => Some(LikeOperand::Parameter(std::num::NonZeroUsize::new(
+            usize::try_from(v.index.get()).ok()?,
+        )?)),
+        _ => None,
+    }
+}
+
+/// Extracts a raw-scan `LikeFilter` from `col [NOT] LIKE <lit|param> [ESCAPE <lit|param>]`.
+/// Rejects REAL-affinity LHS columns (which widen integers to `"1.0"` before casting to TEXT).
+fn like_filter_expr(
+    expr: &Expr,
+    table_id: TableInternalId,
+    table: &BTreeTable,
+) -> Option<LikeFilter> {
+    let Expr::Like {
+        lhs,
+        not,
+        op: LikeOperator::Like,
+        rhs,
+        escape,
+    } = expr
+    else {
+        return None;
+    };
+    let column = match lhs.as_ref() {
+        Expr::Column {
+            table: t, column, ..
+        } if *t == table_id => *column,
+        _ => return None,
+    };
+    let col = table.columns().get(column)?;
+    if matches!(col.affinity(), Affinity::Real)
+        || !matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset)
+    {
+        return None;
+    }
+    let pattern = like_operand(rhs)?;
+    let escape = match escape {
+        None => None,
+        Some(esc) => Some(like_operand(esc)?),
+    };
+    Some(LikeFilter {
+        column,
+        pattern,
+        escape,
+        negated: *not,
+    })
+}
+
+/// Zero-copy raw projected row scan (`SELECT <plain cols/rowid> FROM t WHERE <predicates + LIKE>
+/// [LIMIT N]`, unsorted). Fires only when at least one `LIKE` filter is present (keeping existing
+/// non-LIKE row scans on their established pipelines).
+fn shape_raw_rows(plan: &SelectPlan, window: &Window) -> Option<MorselAggregateData> {
+    if !plain_rows(plan) || !plan.order_by.is_empty() {
+        return None;
+    }
+    let [joined] = plan.table_references.joined_tables() else {
+        return None;
+    };
+    let table = stored(joined)?;
+    let mut filter = match &joined.op {
+        Operation::Scan(Scan::BTreeTable {
+            index: None,
+            iter_dir: IterationDirection::Forwards,
+        }) => Vec::new(),
+        Operation::Search(Search::Seek {
+            index: None,
+            seek_def,
+        }) => rowid_bounds(seek_def, rowid_alias(table)?)?,
+        _ => return None,
+    };
+    let columns = table.columns();
+    let id = joined.internal_id;
+    let rowid_col = rowid_alias(table);
+    let column = |expr: &Expr| -> Option<usize> {
+        let col_idx = match expr {
+            Expr::Column {
+                table: t, column, ..
+            } if *t == id => *column,
+            Expr::RowId { table: t, .. } if *t == id => rowid_col?,
+            _ => return None,
+        };
+        let col = columns.get(col_idx)?;
+        let plain = matches!(
+            col.affinity(),
+            Affinity::Integer | Affinity::Real | Affinity::Text | Affinity::Blob | Affinity::None
+        ) && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset);
+        if plain {
+            Some(col_idx)
+        } else {
+            None
+        }
+    };
+    let compared = |expr: &Expr| -> Option<usize> {
+        let col_idx = match expr {
+            Expr::Column {
+                table: t, column, ..
+            } if *t == id => *column,
+            Expr::RowId { table: t, .. } if *t == id => rowid_col?,
+            _ => return None,
+        };
+        let col = columns.get(col_idx)?;
+        if matches!(
+            col.affinity(),
+            Affinity::Integer | Affinity::Real | Affinity::Text
+        ) && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset)
+        {
+            Some(col_idx)
+        } else {
+            None
+        }
+    };
+    let mut like_filters = Vec::new();
+    for term in &plan.where_clause {
+        if term.consumed {
+            continue;
+        }
+        if let Some(lf) = like_filter_expr(&term.expr, id, table) {
+            like_filters.push(lf);
+            continue;
+        }
+        if !push_where_predicates(
+            &term.expr,
+            &column,
+            &compared,
+            table,
+            &plan.table_references,
+            &mut filter,
+        ) {
+            return None;
+        }
+    }
+    if like_filters.is_empty() {
+        return None;
+    }
+    let mut proj_cols = Vec::new();
+    for rc in &plan.result_columns {
+        proj_cols.push(column(&rc.expr)?);
+    }
+    let want = window
+        .limit
+        .map(|limit| limit.saturating_add(window.offset))
+        .and_then(|w| u64::try_from(w).ok());
+    Some(MorselAggregateData {
+        root_page: table.root_page,
+        columns: columns.len(),
+        rowid_alias: rowid_col,
+        reals: reals(table),
+        defaults: defaults(table),
+        rowid_range: (None, None),
+        filter,
+        group_by: Vec::new(),
+        group_order: Vec::new(),
+        aggregates: Vec::new(),
+        result_map: Vec::new(),
+        joins: Vec::new(),
+        joined_rows: None,
+        body: None,
+        outer: None,
+        date_buckets: Vec::new(),
+        result_order: Vec::new(),
+        result_top_n: None,
+        raw_rows: Some(MorselRawRows {
+            columns: proj_cols,
+            like_filters,
+            want,
+        }),
+        target_pc_serial: crate::vdbe::BranchOffset::Placeholder,
+    })
+}
+
+/// The simple shape: one table's filter, groups (including `SELECT DISTINCT` and zero-alloc
+/// `strftime(..., 'unixepoch')` date buckets) and aggregates, with optional `ORDER BY` + `LIMIT`.
+/// `count`: a whole table's COUNT(*) qualifies too ([`plain`]).
+fn shape(plan: &SelectPlan, count: bool, window: &Window) -> Option<MorselAggregateData> {
+    let is_distinct = matches!(plan.distinctness, Distinctness::Distinct { .. })
+        && plan.aggregates.is_empty()
+        && plan.group_by.is_none()
+        && !plan.result_columns.is_empty()
+        && plan.result_columns.iter().all(|r| !r.contains_aggregates)
+        && plain_any_allow_distinct(plan, false);
+    if !is_distinct && !plain_agg_ordered(plan, count) {
         return None;
     }
     let [joined] = plan.table_references.joined_tables() else {
@@ -1295,6 +1604,7 @@ fn shape(plan: &SelectPlan, count: bool) -> Option<MorselAggregateData> {
         Operation::Scan(Scan::BTreeTable {
             index: Some(idx), ..
         }) if count
+            && !is_distinct
             && matches!(plan.simple_aggregate, Some(SimpleAggregate::Count))
             && idx.where_clause.is_none()
             && idx.index_method.is_none()
@@ -1310,25 +1620,24 @@ fn shape(plan: &SelectPlan, count: bool) -> Option<MorselAggregateData> {
     };
     let columns = table.columns();
     let id = joined.internal_id;
+    let rowid_col = rowid_alias(table);
     // A column the hook reads: of this table, stored as written (including REAL, whose stored
     // integers widen via `MorselAggregateData::reals`), compared bytewise/numerically.
     let column = |expr: &Expr| -> Option<usize> {
-        let Expr::Column {
-            table: t, column, ..
-        } = expr
-        else {
-            return None;
+        let col_idx = match expr {
+            Expr::Column {
+                table: t, column, ..
+            } if *t == id => *column,
+            Expr::RowId { table: t, .. } if *t == id => rowid_col?,
+            _ => return None,
         };
-        if *t != id {
-            return None;
-        }
-        let col = columns.get(*column)?;
+        let col = columns.get(col_idx)?;
         let plain = matches!(
             col.affinity(),
             Affinity::Integer | Affinity::Real | Affinity::Text | Affinity::Blob | Affinity::None
         ) && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset);
         if plain {
-            Some(*column)
+            Some(col_idx)
         } else {
             None
         }
@@ -1337,21 +1646,20 @@ fn shape(plan: &SelectPlan, count: bool) -> Option<MorselAggregateData> {
     // copy and the morsels read as the serial loop does (`MorselAggregateData::reals`), compared
     // bytewise under BINARY collation.
     let compared = |expr: &Expr| -> Option<usize> {
-        let Expr::Column {
-            table: t, column, ..
-        } = expr
-        else {
-            return None;
+        let col_idx = match expr {
+            Expr::Column {
+                table: t, column, ..
+            } if *t == id => *column,
+            Expr::RowId { table: t, .. } if *t == id => rowid_col?,
+            _ => return None,
         };
-        let col = columns.get(*column)?;
-        if *t == id
-            && matches!(
-                col.affinity(),
-                Affinity::Integer | Affinity::Real | Affinity::Text
-            )
-            && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset)
+        let col = columns.get(col_idx)?;
+        if matches!(
+            col.affinity(),
+            Affinity::Integer | Affinity::Real | Affinity::Text
+        ) && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset)
         {
-            Some(*column)
+            Some(col_idx)
         } else {
             None
         }
@@ -1429,11 +1737,48 @@ fn shape(plan: &SelectPlan, count: bool) -> Option<MorselAggregateData> {
             otherwise: arm(otherwise)?,
         })
     };
-    let (group_by, aggregates, result_map) = outputs(plan, &column, &summed, &case)?;
+    let mut date_buckets = Vec::new();
+    let (group_by, aggregates, result_map, group_exprs): (
+        Vec<usize>,
+        Vec<Aggregate>,
+        Vec<usize>,
+        Vec<&Expr>,
+    ) = if is_distinct {
+        let mut gb = Vec::new();
+        let mut rmap = Vec::new();
+        let mut gexprs = Vec::new();
+        for (slot, rc) in plan.result_columns.iter().enumerate() {
+            if let Some(col_idx) = column(&rc.expr) {
+                gb.push(col_idx);
+            } else if let Some((col_idx, spec)) = date_bucket_expr(&rc.expr, &column, table) {
+                gb.push(col_idx);
+                date_buckets.push((slot, spec));
+            } else {
+                return None;
+            }
+            rmap.push(slot);
+            gexprs.push(&rc.expr);
+        }
+        (gb, Vec::new(), rmap, gexprs)
+    } else {
+        let (gb, aggs, rmap, gexprs) =
+            outputs_with_buckets(plan, &column, &summed, &case, table, &mut date_buckets)?;
+        (gb, aggs, rmap, gexprs)
+    };
+    let result_order = agg_result_order(plan, &group_exprs, &result_map)?;
+    let has_having = plan.group_by.as_ref().is_some_and(|g| g.having.is_some());
+    let result_top_n = if !result_order.is_empty() && !has_having {
+        window
+            .limit
+            .map(|lim| lim.saturating_add(window.offset))
+            .and_then(|n| usize::try_from(n).ok())
+    } else {
+        None
+    };
     Some(MorselAggregateData {
         root_page: table.root_page,
         columns: columns.len(),
-        rowid_alias: rowid_alias(table),
+        rowid_alias: rowid_col,
         reals: reals(table),
         defaults: defaults(table),
         rowid_range: (None, None),
@@ -1446,6 +1791,10 @@ fn shape(plan: &SelectPlan, count: bool) -> Option<MorselAggregateData> {
         joined_rows: None,
         body: None,
         outer: None,
+        date_buckets,
+        result_order,
+        result_top_n,
+        raw_rows: None,
         target_pc_serial: crate::vdbe::BranchOffset::Placeholder,
     })
 }
@@ -1696,6 +2045,12 @@ fn literal(expr: &Expr) -> Option<Value> {
     }
 }
 
+/// Like [`plain`], additionally permitting post-aggregation `ORDER BY` + `LIMIT`/`OFFSET`
+/// handled in `morsel_rows` (`agg_result_order`) and the hook's `LIMIT`/`OFFSET` instructions.
+fn plain_agg_ordered(plan: &SelectPlan, count: bool) -> bool {
+    !plan.aggregates.is_empty() && plain_any(plan, count)
+}
+
 /// The checks every shape shares: a top-level SELECT whose rows are its aggregates' groups, with
 /// none of what the pipelines don't run (ORDER BY, LIMIT, DISTINCT, windows, subqueries).
 /// `count`: a whole table's COUNT(*) (`SimpleAggregate::Count`) qualifies, for the column copies,
@@ -1719,9 +2074,8 @@ fn plain_rows(plan: &SelectPlan) -> bool {
         && plain_any(plan, false)
 }
 
-/// What every shape refuses: DISTINCT, windows, subqueries, rows not returned, and a simple
-/// aggregate's own fast path, but for a COUNT(*) `count` takes.
-fn plain_any(plan: &SelectPlan, count: bool) -> bool {
+/// Like [`plain_any`], allowing `Distinctness::Distinct` when handled as zero-aggregate grouping.
+fn plain_any_allow_distinct(plan: &SelectPlan, count: bool) -> bool {
     let simple = match &plan.simple_aggregate {
         None => false,
         Some(SimpleAggregate::Count) => !count,
@@ -1729,12 +2083,17 @@ fn plain_any(plan: &SelectPlan, count: bool) -> bool {
     };
     !(plan.contains_constant_false_condition
         || !matches!(plan.query_destination, QueryDestination::ResultRows)
-        || !matches!(plan.distinctness, Distinctness::NonDistinct)
         || !plan.values.is_empty()
         || plan.window.is_some()
         || !plan.non_from_clause_subqueries.is_empty()
         || simple
         || !plan.table_references.outer_query_refs().is_empty())
+}
+
+/// What every shape refuses: DISTINCT, windows, subqueries, rows not returned, and a simple
+/// aggregate's own fast path, but for a COUNT(*) `count` takes.
+fn plain_any(plan: &SelectPlan, count: bool) -> bool {
+    matches!(plan.distinctness, Distinctness::NonDistinct) && plain_any_allow_distinct(plan, count)
 }
 
 /// A rowid table whose rows the morsels read as stored, no generated column. A row written
@@ -1782,6 +2141,85 @@ fn defaults(table: &BTreeTable) -> Vec<Value> {
         .iter()
         .map(|c| folded(c).unwrap_or(Value::Null))
         .collect()
+}
+
+/// Like [`outputs`], also recognizing `strftime(..., 'unixepoch')` date-bucket group keys and
+/// returning the resolved group expression slices for post-aggregation `ORDER BY` mapping.
+#[allow(clippy::type_complexity)]
+fn outputs_with_buckets<'p>(
+    plan: &'p SelectPlan,
+    column: &impl Fn(&Expr) -> Option<usize>,
+    summed: &impl Fn(&Expr) -> Option<usize>,
+    case: &impl Fn(&Expr) -> Option<Case>,
+    table: &BTreeTable,
+    date_buckets: &mut Vec<(usize, DateBucketSpec)>,
+) -> Option<(Vec<usize>, Vec<Aggregate>, Vec<usize>, Vec<&'p Expr>)> {
+    let mut group_by = Vec::new();
+    let mut group_exprs: Vec<&'p Expr> = Vec::new();
+    if let Some(group) = &plan.group_by {
+        if group.having.is_some() {
+            return None;
+        }
+        for (slot, expr) in group.exprs.iter().enumerate() {
+            if let Some(col_idx) = column(expr) {
+                group_by.push(col_idx);
+            } else if let Some((col_idx, spec)) = date_bucket_expr(expr, column, table) {
+                group_by.push(col_idx);
+                date_buckets.push((slot, spec));
+            } else {
+                return None;
+            }
+            group_exprs.push(expr);
+        }
+    }
+    let mut aggregates = Vec::new();
+    for aggregate in &plan.aggregates {
+        if aggregate.filter_expr.is_some()
+            || !matches!(aggregate.distinctness, Distinctness::NonDistinct)
+        {
+            return None;
+        }
+        aggregates.push(match (&aggregate.func, aggregate.args.as_slice()) {
+            (AggFunc::Count0, []) => Aggregate::CountStar,
+            (AggFunc::Count, [arg]) => Aggregate::Count(column(arg)?),
+            (AggFunc::Sum, [arg]) => match summed(arg) {
+                Some(at) => Aggregate::Sum(at),
+                None => Aggregate::SumCase(case(arg)?),
+            },
+            (AggFunc::Avg, [arg]) => Aggregate::Avg(summed(arg)?),
+            (AggFunc::Min, [arg]) => Aggregate::Min(column(arg)?),
+            (AggFunc::Max, [arg]) => Aggregate::Max(column(arg)?),
+            _ => return None,
+        });
+    }
+    let mut result_map = Vec::new();
+    for result in &plan.result_columns {
+        let at = if !result.contains_aggregates {
+            group_exprs
+                .iter()
+                .position(|g| **g == result.expr)
+                .or_else(|| {
+                    group_by
+                        .iter()
+                        .position(|g| Some(*g) == column(&result.expr))
+                        .filter(|slot| !date_buckets.iter().any(|(b, _)| b == slot))
+                })
+        } else {
+            None
+        };
+        let at = match at {
+            Some(at) => at,
+            None => {
+                let found = plan
+                    .aggregates
+                    .iter()
+                    .position(|a| a.original_expr == result.expr)?;
+                group_by.len().checked_add(found)?
+            }
+        };
+        result_map.push(at);
+    }
+    Some((group_by, aggregates, result_map, group_exprs))
 }
 
 /// The GROUP BY keys, the aggregates and each result column's place in the pipeline's row (the
@@ -1875,22 +2313,44 @@ fn searched_by_seek(op: &Operation, at: usize, searched_links: bool) -> bool {
 /// MIN, a MAX or a group's key values take on a tie (the serial loop's order of a probe row's
 /// matches is its hash tables') cannot change the answer, since only an INTEGER and a REAL can
 /// compare equal and differ: a REAL in such a place sends the statement to the serial loop.
-fn shape_join(
-    plan: &SelectPlan,
+/// Whether the first table of an inner aggregate join is accessed via a non-unique secondary index
+/// range/equality scan (never a 1-row PK `RowidEq` or unique-index `eq_only` lookup) that can be
+/// inverted into a small dimension build table while streaming the larger fact table in parallel.
+fn non_unique_outer_seek(op: &Operation, at: usize, rows_mode: bool, searched_links: bool) -> bool {
+    if !searched_links || rows_mode || at != 0 {
+        return false;
+    }
+    match op {
+        Operation::Search(Search::Seek {
+            index: Some(idx),
+            seek_def,
+        }) => !(idx.unique && matches!(seek_def.start.op, SeekOp::GE { eq_only: true })),
+        _ => false,
+    }
+}
+
+fn shape_join<'p>(
+    plan: &'p SelectPlan,
     probe: crate::OuterJoinProbe,
     searched_links: bool,
-) -> Option<(MorselAggregateData, BodyPlan<'_>)> {
+    window: &Window,
+) -> Option<(MorselAggregateData, BodyPlan<'p>)> {
     // A join with no aggregates returns its rows (QT.6): the workers' runs merge in order.
     let rows_mode = plan.aggregates.is_empty();
+    let joined = plan.table_references.joined_tables();
+    if joined.len() < 2 {
+        return None;
+    }
+    if !plan.table_references.predicate_transfer().is_empty() {
+        return None;
+    }
     if !(if rows_mode {
         plain_rows(plan)
+    } else if joined.len() == 2 {
+        plain_agg_ordered(plan, false)
     } else {
         plain(plan, false)
     }) {
-        return None;
-    }
-    let joined = plan.table_references.joined_tables();
-    if joined.len() < 2 {
         return None;
     }
     let mut built = Vec::new();
@@ -1940,6 +2400,8 @@ fn shape_join(
                 built.push(op.build_table_idx)
             }
             op if searched_by_seek(op, at, searched_links) => searched.push(at),
+            op if joined.len() == 2 && non_unique_outer_seek(op, at, rows_mode, searched_links) => {
+            }
             _ => return None,
         }
         tables.push(stored(table)?);
@@ -1959,7 +2421,8 @@ fn shape_join(
     // once and a build row too, so the order is the serial loop's to the row.
     // The table an outer join pads with NULLs: the probe of two tables', the last link of more.
     let padded_at = outer.map(|(at, _)| at);
-    let (probe_at, outer) = match outer {
+    let mut inverted_inner = false;
+    let (mut probe_at, outer) = match outer {
         None => {
             if built.is_empty() && searched.is_empty() {
                 return None;
@@ -2080,6 +2543,25 @@ fn shape_join(
             None => residual.push(&term.expr),
         }
     }
+    // For an inner 2-table nested-loop index-searched aggregate join (`built.is_empty()`),
+    // orient the probe on the foreign-key / unfiltered fact side and build the hash table on the
+    // primary-key / filtered dimension side (e.g., build `owners WHERE region = ?`, probe `items`).
+    if outer.is_none() && !rows_mode && built.is_empty() && tables.len() == 2 && !edges.is_empty() {
+        let score = |at: usize| -> (bool, bool, usize) {
+            let alias = tables.get(at).and_then(|t| rowid_alias(t));
+            let joined_on_pk = alias.is_some_and(|pk| {
+                edges
+                    .iter()
+                    .any(|&(l, r)| (l.0 == at && l.1 == pk) || (r.0 == at && r.1 == pk))
+            });
+            let unfiltered = filters.get(at).is_some_and(Vec::is_empty);
+            (!joined_on_pk, unfiltered, at)
+        };
+        if score(1) > score(0) {
+            probe_at = 1;
+            inverted_inner = true;
+        }
+    }
     // The chain: each table's place in the joined row once it is joined.
     let mut offsets: Vec<Option<usize>> = tables.iter().map(|_| None).collect();
     *offsets.get_mut(probe_at)? = Some(0);
@@ -2129,7 +2611,7 @@ fn shape_join(
             probe_key,
             build_key,
             keeps: MorselKeeps::default(),
-            searched: searched.contains(&next),
+            searched: !inverted_inner && searched.contains(&next),
         });
     }
     // The body's row: each table's columns at its place in the chain, the probe's rowid its own,
@@ -2153,23 +2635,51 @@ fn shape_join(
             outs,
             group_by,
             aggregates,
+            sums,
             result_map,
             agg_filters,
-            ..
         },
         no_real,
         joined_rows,
         order_key_info,
     ) = join_outputs(plan, &tables, &side)?;
+    let result_order = if rows_mode {
+        Vec::new()
+    } else {
+        let group_exprs: Vec<&Expr> = plan
+            .group_by
+            .as_ref()
+            .map(|g| g.exprs.iter().collect())
+            .unwrap_or_default();
+        agg_result_order(plan, &group_exprs, &result_map)?
+    };
+    let has_having = plan.group_by.as_ref().is_some_and(|g| g.having.is_some());
+    let result_top_n = if !rows_mode && !result_order.is_empty() && !has_having {
+        window
+            .limit
+            .map(|lim| lim.saturating_add(window.offset))
+            .and_then(|n| usize::try_from(n).ok())
+    } else {
+        None
+    };
     body_reads(&on_terms, &places)?;
     body_reads(&residual, &places)?;
-    body_reads(&outs, &places)?;
+    // Allow REAL columns in SUM/AVG/TOTAL inputs (exact Shewchuk summation is order-independent
+    // under RealSums::Exact, while RealSums::Serial falls back via `no_real`), keeping strict
+    // `body_reads` for GROUP BY keys, MIN, MAX, and non-aggregate outputs.
+    for (at, expr) in outs.iter().enumerate() {
+        if tables.len() == 2 && sums.contains(&at) {
+            body_reads_numeric(&[*expr], &places, true)?;
+        } else {
+            body_reads(&[*expr], &places)?;
+        }
+    }
     body_reads(&filter_exprs(&agg_filters), &places)?;
     let data = MorselAggregateData {
         root_page: probe_table.root_page,
         columns: probe_table.columns().len(),
         rowid_alias: rowid_alias(probe_table),
-        reals: Vec::new(),
+        reals: reals(probe_table),
         defaults: defaults(probe_table),
         rowid_range: *ranges.get(probe_at)?,
         filter: std::mem::take(filters.get_mut(probe_at)?),
@@ -2181,6 +2691,10 @@ fn shape_join(
         joined_rows,
         body: None,
         outer,
+        date_buckets: Vec::new(),
+        result_order,
+        result_top_n,
+        raw_rows: None,
         target_pc_serial: crate::vdbe::BranchOffset::Placeholder,
     };
     let looped = BodyPlan {
@@ -2596,6 +3110,10 @@ fn shape_chain(
         joined_rows,
         body: None,
         outer: Some(MorselOuter::Chain),
+        date_buckets: Vec::new(),
+        result_order: Vec::new(),
+        result_top_n: None,
+        raw_rows: None,
         target_pc_serial: crate::vdbe::BranchOffset::Placeholder,
     };
     let looped = BodyPlan {
