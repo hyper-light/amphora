@@ -4286,33 +4286,46 @@ Each was a switch in one throwaway binary, measured against the others in turn:
 
 Three nodes on one host and one NVMe drive (M5 Max, loopback, `F_FULLFSYNC`), `amphora-bench --repl commit --system
 amphora-procs --route leader --batch 1 --text-bytes 100`, a fresh cluster a cell, arms in turn, 2026-12-11. `main` is
-`f5580f74`. Other work ran on the host (load 6 to 8), so these are checks and not a CLAUDE.md section 7 record; each arm
-met the same load, and the change was the faster in every round of every cell. Medians, over six rounds of 3 s at 8
-`persisted` writers and three of 2 s elsewhere; raw records, traces and drivers are in the `w12b1_fix1_2026_12_11`
-metrics.
+`f5580f74`. Other work ran on the host (load 6 to 7), so these are checks and not a CLAUDE.md section 7 record; each arm
+met the same load, and the change was the faster in every round of every cell. Medians, over five rounds of 3 s at 8
+`persisted` writers and two of 2 s elsewhere; raw records and drivers are in the `w12b1_finish_2026_12_11` metrics, the
+flush traces in `w12b1_fix1_2026_12_11`.
 
 | class:writers | `main` writes/s | this, writes/s | `main` p50 / p99 ms | this, p50 / p99 ms |
 |---|---|---|---|---|
-| persisted:1 | 23.5 | 39.5 | 42.5 / 60.4 | 26.4 / 42.0 |
-| persisted:8 | 177.5 | 295.0 (least 258.7) | 43.5 / 71.4 | 26.2 / 45.1 (most 52.7) |
-| persisted:32 | 332.5 | 1,056 | 89.1 / 172.0 | 28.9 / 52.2 |
-| persisted:128 | 390 | 3,669 | 380.9 / 524.3 | 32.5 / 49.7 |
-| replicated:1 | 41.0 | 99.5 | 24.1 / 50.2 | 9.5 / 36.4 |
-| replicated:8 | 205 | 588 | 36.4 / 80.9 | 13.8 / 34.3 |
-| replicated:32 | 336 | 2,037 | 92.2 / 172.0 | 15.2 / 46.1 |
-| replicated:128 | 384 | 6,080 | 360.4 / 639.0 | 21.8 / 44.0 |
+| persisted:1 | 23.2 | 39.0 | 42.0 / 68.7 | 24.7 / 38.4 |
+| persisted:8 | 173.0 | 283.0 (least 263.0) | 45.1 / 74.8 | 26.1 / 65.0 (most 96.3) |
+| persisted:32 | 341.0 | 896 | 95.2 / 186.4 | 32.2 / 82.7 |
+| persisted:128 | 363 | 3,616 | 389.1 / 565.2 | 33.8 / 51.7 |
+| replicated:1 | 38.5 | 93.8 | 25.2 / 52.8 | 8.2 / 36.1 |
+| replicated:8 | 201.5 | 572.5 | 36.6 / 83.5 | 13.9 / 43.5 |
+| replicated:32 | 347 | 1,627 | 93.2 / 155.6 | 19.0 / 53.2 |
+| replicated:128 | 344 | 4,660 | 315.4 / 671.8 | 27.0 / 66.5 |
+
+The same build under PostgreSQL 19's `pgbench -M prepared` at the leader (`repl_ab.py pg`, two rounds of 3 s, load 6 to
+9), transactions a second, `main` then this: `tpcb_like` 4.7 to 39.8 at one client, 1.8 (66% refused) to 81.0 at 8, 0.7
+to 129.1 at 32, 0.4 to 289.0 at 64; `simple_update` 4.6 to 39.5, 6.3 to 74.7, 6.4 to 214.9 and 5.1 to 341.6. None of
+this build's 7,702 transactions was refused.
+
+Keeping a batch from reaching past another input costs something at few writers: 230 writes/s with that rule against 261
+without it at 8 `persisted` writers, 459 against 488 at 8 `replicated`, and no difference to see at 32 (switches in one
+binary, two rounds of 2 s, load 11). Those runs asked the barrier again if a writer was still to come as it was first
+asked. The rule built, whether one came back behind it, was not run beside them.
 
 - The trace of `main` at `persisted:8`: 19.3 waves a second, each costing every member one entries frame (24 KiB), one
   commit-alone frame (12 KiB) and one flush of the database's log. Of `6ce5f085`: 47 raft log flushes a second a member
   in frames of 12 to 20 KiB, and on the leader 5.3 checkpoints a second.
 - Tests: `w12b1_writes_behind_a_barrier_in_flight_join_its_writes_batch`,
+  `w12b1_a_barrier_asked_again_never_fences_past_another_input`,
+  `c4_a_write_that_came_after_its_batchs_barrier_was_asked_waits_for_its_own` (a quiet log, then writers coming back),
   `w12b1_after_a_flush_that_held_a_write_the_next_waits_for_a_still_log`,
   `w12b1_a_checkpoint_pass_that_held_a_write_spaces_the_next`, `a_flush_that_held_entries_asks_for_twice_the_stillness`,
-  `a_checkpoint_pass_spends_the_entries_it_held`.
+  `a_flush_asked_for_with_the_log_at_work_teaches_no_stillness`, `a_checkpoint_pass_spends_the_entries_it_held`.
 
 ### Falsified by
 
 - a write in a batch that crossed no barrier asked after it came, or a barrier asked more than twice for one batch;
+- a batch that holds writes from both sides of an input that is no submit;
 - applied bytes the database's log does not hold flushed that pass an append's bytes with no flush out;
 - a flush that held entries up followed by one in the step that applies the next write;
 - a backlog (`amphora_replica_flush_backlog_entries`) that stays once writes stop;
