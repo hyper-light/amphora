@@ -15,9 +15,9 @@ use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Networking::WinSock::{
     AF_UNIX, FIONBIO, INVALID_SOCKET, POLLERR, POLLHUP, POLLRDNORM, POLLWRNORM, SD_SEND, SO_ERROR,
     SOCK_STREAM, SOCKADDR, SOCKADDR_UN, SOCKET, SOCKET_ERROR, SOL_SOCKET, WSADATA, WSAEINPROGRESS,
-    WSAEWOULDBLOCK, WSAGetLastError, WSAPOLLFD, WSAPoll, WSAStartup, connect as ws_connect,
-    getsockopt as ws_getsockopt, ioctlsocket, recv as ws_recv, send as ws_send,
-    shutdown as ws_shutdown, socket as ws_socket,
+    WSAEVENT, WSAEWOULDBLOCK, WSAGetLastError, WSAPOLLFD, WSAPoll, WSASetEvent, WSAStartup,
+    connect as ws_connect, getsockopt as ws_getsockopt, ioctlsocket, recv as ws_recv,
+    send as ws_send, shutdown as ws_shutdown, socket as ws_socket,
 };
 use windows_sys::Win32::System::Memory::{
     FILE_MAP_ALL_ACCESS, MEM_MAPPED, MEMORY_BASIC_INFORMATION, MapViewOfFile, OpenFileMappingW,
@@ -26,6 +26,7 @@ use windows_sys::Win32::System::Memory::{
 
 use crate::layout::{HANDSHAKE_BYTES, ShmError, WINDOWS_HANDSHAKE_ACK, decode_handshake};
 use crate::mapping::Mapping;
+use crate::wait_mux::{ExtPollerGuard, ExtWakerSignal, ParkDir, PollEvent, WaitMux};
 
 /// Shape: one cache line of 1-byte doorbells drained per `recv`.
 const BELLS: usize = 64;
@@ -305,11 +306,59 @@ pub fn client_handshake(
     Ok((mapping, ctrl, ring_bytes))
 }
 
-/// Windows paired `AF_UNIX` doorbell channel.
+/// Non-blocking Windows wakeup target for a concurrently parked external multiplexer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WinExtWaker {
+    WsaEvent(WSAEVENT),
+}
+
+impl ExtWakerSignal for WinExtWaker {
+    fn signal(self) {
+        match self {
+            Self::WsaEvent(ev) => {
+                if ev != 0 {
+                    // SAFETY: `ev` is a live caller `WSAEVENT` kept registered until `ExtPollerGuard` drops.
+                    let _ = unsafe { WSASetEvent(ev) };
+                }
+            }
+        }
+    }
+}
+
+fn drain_wakes_raw(sock: SOCKET, rung: &AtomicU32) -> Result<usize, ShmError> {
+    let mut total = 0usize;
+    let mut buf = [0u8; BELLS];
+    let len = i32::try_from(buf.len()).unwrap_or(0);
+    loop {
+        // SAFETY: non-blocking doorbell drain on our open socket.
+        let n = unsafe { ws_recv(sock, buf.as_mut_ptr(), len, 0) };
+        if n == 0 {
+            return Err(ShmError::PeerDisconnected);
+        }
+        if n == SOCKET_ERROR {
+            // SAFETY: pure thread-local Winsock error read.
+            let code = unsafe { WSAGetLastError() };
+            if code == WSAEWOULDBLOCK {
+                break;
+            }
+            return Err(ShmError::PeerDisconnected);
+        }
+        let got = usize::try_from(n).unwrap_or(0);
+        total = total.saturating_add(got);
+        if got < buf.len() {
+            break;
+        }
+    }
+    rung.store(0, Ordering::Relaxed);
+    Ok(total)
+}
+
+/// Windows paired `AF_UNIX` doorbell channel with concurrent-waiter coordination.
 #[derive(Debug)]
 pub struct WakeChannel {
     ctrl: OwnedSocket,
     pub rung: AtomicU32,
+    wait: WaitMux<WinExtWaker>,
 }
 
 impl WakeChannel {
@@ -318,6 +367,7 @@ impl WakeChannel {
         Self {
             ctrl,
             rung: AtomicU32::new(0),
+            wait: WaitMux::new(),
         }
     }
 
@@ -333,59 +383,77 @@ impl WakeChannel {
     }
 
     #[inline]
-    pub fn rang(&self) {
-        self.rung.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
     pub fn wake(&self) {
         let byte = [1u8; 1];
         // SAFETY: non-blocking 1-byte doorbell write on our open Winsock `AF_UNIX` socket.
         let _ = unsafe { ws_send(raw_socket(&self.ctrl), byte.as_ptr(), 1, 0) };
     }
 
-    pub fn drain_wakes(&self) -> Result<(), ShmError> {
-        let mut buf = [0u8; BELLS];
-        let len = i32::try_from(buf.len()).unwrap_or(0);
-        loop {
-            // SAFETY: non-blocking doorbell drain on our open socket.
-            let n = unsafe { ws_recv(raw_socket(&self.ctrl), buf.as_mut_ptr(), len, 0) };
-            if n == 0 {
-                return Err(ShmError::PeerDisconnected);
-            }
-            if n == SOCKET_ERROR {
-                // SAFETY: pure thread-local Winsock error read.
-                let code = unsafe { WSAGetLastError() };
-                if code == WSAEWOULDBLOCK {
-                    self.rung.store(0, Ordering::Relaxed);
-                    return Ok(());
-                }
-                return Err(ShmError::PeerDisconnected);
-            }
-        }
+    #[inline]
+    pub(crate) fn arm_park(&self, dir: ParkDir, flag: Option<&AtomicU32>) -> u64 {
+        self.wait.arm_park(dir, flag)
     }
 
+    #[inline]
+    pub(crate) fn disarm_park(&self, dir: ParkDir, flag: Option<&AtomicU32>) {
+        self.wait.disarm_park(dir, flag, &self.rung);
+    }
+
+    #[inline]
     pub fn drain_if_rung(&self) -> Result<(), ShmError> {
-        if self.rung.load(Ordering::Relaxed) > 0 {
-            self.drain_wakes()?;
-        }
-        Ok(())
+        let sock = raw_socket(&self.ctrl);
+        self.wait
+            .drain_if_rung(&self.rung, || drain_wakes_raw(sock, &self.rung))
     }
 
-    pub fn wait_blocking(&self, timeout: Option<Duration>) -> Result<bool, ShmError> {
-        let revents = poll_socket(
-            raw_socket(&self.ctrl),
-            POLLRDNORM | POLLHUP | POLLERR,
+    #[inline]
+    pub(crate) fn wait_blocking_since(
+        &self,
+        timeout: Option<Duration>,
+        start_epoch: u64,
+    ) -> Result<bool, ShmError> {
+        let sock = raw_socket(&self.ctrl);
+        self.wait.wait_blocking_since(
+            start_epoch,
             timeout,
-        )?;
-        if revents == 0 {
-            return Ok(false);
-        }
-        self.drain_wakes()?;
-        if revents & (POLLHUP | POLLERR) != 0 && revents & POLLRDNORM == 0 {
-            return Err(ShmError::PeerDisconnected);
-        }
-        Ok(true)
+            |rem| {
+                let revents = poll_socket(sock, POLLRDNORM | POLLHUP | POLLERR, rem)?;
+                if revents == 0 {
+                    Ok(PollEvent::Timeout)
+                } else if revents & (POLLHUP | POLLERR) != 0 && revents & POLLRDNORM == 0 {
+                    Ok(PollEvent::HupOnly)
+                } else {
+                    Ok(PollEvent::Readable)
+                }
+            },
+            || drain_wakes_raw(sock, &self.rung),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn try_enter_ext_uncontended(&self) -> Option<ExtPollerGuard<'_, WinExtWaker>> {
+        self.wait.try_enter_ext_uncontended()
+    }
+
+    #[inline]
+    pub(crate) fn enter_ext(&self, waker: Option<WinExtWaker>) -> ExtPollerGuard<'_, WinExtWaker> {
+        self.wait.enter_ext(waker)
+    }
+
+    #[inline]
+    pub(crate) fn drain_wakes_ext(
+        &self,
+        my_waker_id: Option<u64>,
+        hup_only: bool,
+    ) -> Result<bool, ShmError> {
+        let sock = raw_socket(&self.ctrl);
+        self.wait
+            .drain_wakes_ext(my_waker_id, hup_only, || drain_wakes_raw(sock, &self.rung))
+    }
+
+    #[inline]
+    pub(crate) fn notify_local(&self) {
+        self.wait.notify_local();
     }
 
     pub fn shutdown(&self) {

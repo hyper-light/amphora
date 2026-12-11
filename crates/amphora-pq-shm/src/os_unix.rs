@@ -15,6 +15,7 @@ use crate::layout::{HANDSHAKE_BYTES, ShmError, decode_handshake};
 use crate::layout::{encode_handshake, validate_capacity};
 use crate::mapping::Mapping;
 use crate::real_unix;
+use crate::wait_mux::{ExtPollerGuard, ExtWakerSignal, ParkDir, PollEvent, WaitMux};
 
 /// Shape: one cache line of 1-byte doorbells drained per `recv(MSG_DONTWAIT)`.
 const BELLS: usize = 64;
@@ -764,9 +765,169 @@ pub fn wake_raw(ctrl_fd: RawFd) {
     let _ = unsafe { real_unix::send(ctrl_fd, byte.as_ptr().cast::<libc::c_void>(), 1, flags) };
 }
 
+/// Non-blocking OS wakeup target for a concurrently parked Unix external multiplexer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnixExtWaker {
+    #[cfg(target_os = "macos")]
+    Kqueue {
+        kq: RawFd,
+        wake_id: u64,
+        use_64: bool,
+    },
+    #[cfg(target_os = "linux")]
+    EventFd(RawFd),
+    #[cfg(not(target_os = "linux"))]
+    PipeWrite(RawFd),
+}
+
+impl ExtWakerSignal for UnixExtWaker {
+    fn signal(self) {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Kqueue {
+                kq,
+                wake_id,
+                use_64,
+            } => {
+                let zero = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                if use_64 {
+                    let ev = libc::kevent64_s {
+                        ident: wake_id,
+                        filter: libc::EVFILT_USER,
+                        flags: 0,
+                        fflags: libc::NOTE_TRIGGER,
+                        data: 0,
+                        udata: 0,
+                        ext: [0, 0],
+                    };
+                    // SAFETY: submits a single non-blocking `EVFILT_USER` trigger to live `kq`.
+                    let _ = unsafe {
+                        real_unix::kevent64(
+                            kq,
+                            &raw const ev,
+                            1,
+                            std::ptr::null_mut(),
+                            0,
+                            0,
+                            &raw const zero,
+                        )
+                    };
+                } else {
+                    let ev = libc::kevent {
+                        ident: usize::try_from(wake_id).unwrap_or(0),
+                        filter: libc::EVFILT_USER,
+                        flags: 0,
+                        fflags: libc::NOTE_TRIGGER,
+                        data: 0,
+                        udata: std::ptr::null_mut(),
+                    };
+                    // SAFETY: submits a single non-blocking `EVFILT_USER` trigger to live `kq`.
+                    let _ = unsafe {
+                        real_unix::kevent(
+                            kq,
+                            &raw const ev,
+                            1,
+                            std::ptr::null_mut(),
+                            0,
+                            &raw const zero,
+                        )
+                    };
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Self::EventFd(fd) => {
+                let one = 1u64.to_ne_bytes();
+                // SAFETY: non-blocking 8-byte write to live `EFD_NONBLOCK` `eventfd`.
+                let _ =
+                    unsafe { real_unix::write(fd, one.as_ptr().cast::<libc::c_void>(), one.len()) };
+            }
+            #[cfg(not(target_os = "linux"))]
+            Self::PipeWrite(fd) => {
+                let byte = [1u8; 1];
+                // SAFETY: non-blocking 1-byte write to live `O_NONBLOCK` pipe write end.
+                let _ = unsafe {
+                    real_unix::write(fd, byte.as_ptr().cast::<libc::c_void>(), byte.len())
+                };
+            }
+        }
+    }
+}
+
+/// On-demand local wake descriptor allocated ONLY when a multi-fd `poll`/`select` collides with
+/// an already-parked poller on the same SHM connection, closed immediately when the wait ends.
+pub(crate) struct LocalWakeFd {
+    read_fd: OwnedFd,
+    #[cfg(not(target_os = "linux"))]
+    write_fd: OwnedFd,
+}
+
+impl LocalWakeFd {
+    pub(crate) fn new() -> Result<Self, ShmError> {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: creates a non-blocking close-on-exec Linux `eventfd`.
+            let raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+            if raw < 0 {
+                return Err(last_os("eventfd"));
+            }
+            // SAFETY: fresh open descriptor exclusively owned here.
+            let read_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            Ok(Self { read_fd })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut fds = [-1 as RawFd; 2];
+            // SAFETY: `fds` is a live 2-element `c_int` array populated by `pipe(2)`.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(last_os("pipe"));
+            }
+            // SAFETY: both descriptors were newly created by `pipe(2)`.
+            let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            // SAFETY: both descriptors were newly created by `pipe(2)`.
+            let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
+                // SAFETY: setting `FD_CLOEXEC` on our private wake pipe end.
+                if unsafe { real_unix::fcntl_int(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+                    return Err(last_os("fcntl(F_SETFD)"));
+                }
+                // SAFETY: reading flags on our private wake pipe end.
+                let fl = unsafe { real_unix::fcntl_0(fd, libc::F_GETFL) };
+                if fl < 0 {
+                    return Err(last_os("fcntl(F_GETFL)"));
+                }
+                // SAFETY: setting `O_NONBLOCK` on our private wake pipe end.
+                if unsafe { real_unix::fcntl_int(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) } != 0 {
+                    return Err(last_os("fcntl(F_SETFL)"));
+                }
+            }
+            Ok(Self { read_fd, write_fd })
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_fd(&self) -> RawFd {
+        self.read_fd.as_raw_fd()
+    }
+
+    #[inline]
+    pub(crate) fn waker(&self) -> UnixExtWaker {
+        #[cfg(target_os = "linux")]
+        {
+            UnixExtWaker::EventFd(self.read_fd.as_raw_fd())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            UnixExtWaker::PipeWrite(self.write_fd.as_raw_fd())
+        }
+    }
+}
+
 /// Drains pending doorbell bytes non-blockingly from `ctrl_fd`. Returns `Err(PeerDisconnected)` on
 /// EOF or hard socket error.
-pub fn drain_wakes_raw(ctrl_fd: RawFd, rung: &AtomicU32) -> Result<usize, ShmError> {
+fn drain_wakes_raw(ctrl_fd: RawFd, rung: &AtomicU32) -> Result<usize, ShmError> {
     let mut total = 0usize;
     let mut bells = [0u8; BELLS];
     loop {
@@ -803,27 +964,6 @@ pub fn drain_wakes_raw(ctrl_fd: RawFd, rung: &AtomicU32) -> Result<usize, ShmErr
     Ok(total)
 }
 
-/// Waits for a doorbell byte or peer EOF on `ctrl_fd`. Returns `Ok(true)` if woken, `Ok(false)` on
-/// timeout, or `Err(PeerDisconnected)` if the peer closed or crashed.
-pub fn wait_doorbell_raw(
-    ctrl_fd: RawFd,
-    rung: &AtomicU32,
-    timeout: Option<Duration>,
-) -> Result<bool, ShmError> {
-    let events = libc::POLLIN | libc::POLLHUP | libc::POLLERR;
-    let revents = poll_one_fd(ctrl_fd, events, timeout)?;
-    if revents == 0 {
-        return Ok(false);
-    }
-    let _ = drain_wakes_raw(ctrl_fd, rung)?;
-    if revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
-        && revents & libc::POLLIN == 0
-    {
-        return Err(ShmError::PeerDisconnected);
-    }
-    Ok(true)
-}
-
 /// Shuts down the write half of `ctrl_fd` so a parked peer sees EOF promptly.
 pub fn shutdown_write_raw(ctrl_fd: RawFd) {
     // SAFETY: shuts down write half on our open control socket.
@@ -831,12 +971,14 @@ pub fn shutdown_write_raw(ctrl_fd: RawFd) {
 }
 
 /// Controls ownership of the Unix doorbell fd (owned in standalone `ShmClient` / C API; borrowed
-/// from the process fd table in the `dup2`-based interposer so `close(fd)` closes it once).
+/// from the process fd table in the `dup2`-based interposer so `close(fd)` closes it once) and
+/// coordinates concurrent local waiters so no doorbell wake is ever stolen.
 #[derive(Debug)]
 pub struct WakeChannel {
     fd: RawFd,
     owned: bool,
     pub rung: AtomicU32,
+    wait: WaitMux<UnixExtWaker>,
 }
 
 impl WakeChannel {
@@ -847,6 +989,7 @@ impl WakeChannel {
             fd: raw,
             owned: true,
             rung: AtomicU32::new(0),
+            wait: WaitMux::new(),
         }
     }
 
@@ -857,6 +1000,7 @@ impl WakeChannel {
             fd,
             owned: false,
             rung: AtomicU32::new(0),
+            wait: WaitMux::new(),
         }
     }
 
@@ -867,26 +1011,80 @@ impl WakeChannel {
     }
 
     #[inline]
-    pub fn rang(&self) {
-        self.rung.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
     pub fn wake_on(&self, fd: RawFd) {
         wake_raw(fd);
     }
 
     #[inline]
-    pub fn drain_if_rung(&self, fd: RawFd) -> Result<(), ShmError> {
-        if self.rung.load(Ordering::Relaxed) > 0 {
-            let _ = drain_wakes_raw(fd, &self.rung)?;
-        }
-        Ok(())
+    pub(crate) fn arm_park(&self, dir: ParkDir, flag: Option<&AtomicU32>) -> u64 {
+        self.wait.arm_park(dir, flag)
     }
 
     #[inline]
-    pub fn wait_blocking(&self, fd: RawFd, timeout: Option<Duration>) -> Result<bool, ShmError> {
-        wait_doorbell_raw(fd, &self.rung, timeout)
+    pub(crate) fn disarm_park(&self, dir: ParkDir, flag: Option<&AtomicU32>) {
+        self.wait.disarm_park(dir, flag, &self.rung);
+    }
+
+    #[inline]
+    pub fn drain_if_rung(&self, fd: RawFd) -> Result<(), ShmError> {
+        self.wait
+            .drain_if_rung(&self.rung, || drain_wakes_raw(fd, &self.rung))
+    }
+
+    #[inline]
+    pub(crate) fn wait_blocking_since(
+        &self,
+        fd: RawFd,
+        timeout: Option<Duration>,
+        start_epoch: u64,
+    ) -> Result<bool, ShmError> {
+        let events = libc::POLLIN | libc::POLLHUP | libc::POLLERR;
+        self.wait.wait_blocking_since(
+            start_epoch,
+            timeout,
+            |rem| {
+                let revents = poll_one_fd(fd, events, rem)?;
+                if revents == 0 {
+                    Ok(PollEvent::Timeout)
+                } else if revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+                    && revents & libc::POLLIN == 0
+                {
+                    Ok(PollEvent::HupOnly)
+                } else {
+                    Ok(PollEvent::Readable)
+                }
+            },
+            || drain_wakes_raw(fd, &self.rung),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn try_enter_ext_uncontended(&self) -> Option<ExtPollerGuard<'_, UnixExtWaker>> {
+        self.wait.try_enter_ext_uncontended()
+    }
+
+    #[inline]
+    pub(crate) fn enter_ext(
+        &self,
+        waker: Option<UnixExtWaker>,
+    ) -> ExtPollerGuard<'_, UnixExtWaker> {
+        self.wait.enter_ext(waker)
+    }
+
+    #[inline]
+    pub(crate) fn drain_wakes_ext(
+        &self,
+        fd: RawFd,
+        my_waker_id: Option<u64>,
+        hup_only: bool,
+    ) -> Result<bool, ShmError> {
+        self.wait
+            .drain_wakes_ext(my_waker_id, hup_only, || drain_wakes_raw(fd, &self.rung))
+    }
+
+    #[inline]
+    pub(crate) fn notify_local(&self) {
+        self.wait.notify_local();
     }
 
     #[inline]

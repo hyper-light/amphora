@@ -23,34 +23,47 @@ use crate::mapping::Mapping;
 use crate::os_unix as os;
 #[cfg(windows)]
 use crate::os_win as os;
+pub(crate) use crate::wait_mux::ParkDir;
 
 /// Minimum wire bytes for a 1-byte frame (`align_up_8(8 + 1) = 16`), used for `POLLOUT` checks.
 const MIN_FRAME_WIRE_BYTES: usize = 16;
 
-/// Dekker parking announcement guard: stores `1` (`Release`) + `SeqCst` fence on arm, withdraws
-/// (`swap(0, AcqRel)`) on drop and increments `wake.rung` if the peer already claimed it.
+/// Reference-counted Dekker parking announcement guard: records `start_epoch`, increments the
+/// per-direction local waiter count, stores `1` (`Release`) + `SeqCst` fence on arm, and withdraws
+/// (`swap(0, AcqRel)`) when the last local waiter for that direction drops.
 pub(crate) struct ParkGuard<'a> {
+    dir: ParkDir,
     flag: Option<&'a AtomicU32>,
     wake: &'a os::WakeChannel,
+    start_epoch: u64,
 }
 
 impl<'a> ParkGuard<'a> {
     #[inline]
-    pub(crate) fn arm(flag: Option<&'a AtomicU32>, wake: &'a os::WakeChannel) -> Self {
-        if let Some(f) = flag {
-            f.store(1, Ordering::Release);
-            fence(Ordering::SeqCst);
+    pub(crate) fn arm(
+        dir: ParkDir,
+        flag: Option<&'a AtomicU32>,
+        wake: &'a os::WakeChannel,
+    ) -> Self {
+        let start_epoch = wake.arm_park(dir, flag);
+        Self {
+            dir,
+            flag,
+            wake,
+            start_epoch,
         }
-        Self { flag, wake }
+    }
+
+    #[inline]
+    pub(crate) const fn start_epoch(&self) -> u64 {
+        self.start_epoch
     }
 }
 
 impl Drop for ParkGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        if self.flag.is_some_and(|f| f.swap(0, Ordering::AcqRel) == 0) {
-            self.wake.rang();
-        }
+        self.wake.disarm_park(self.dir, self.flag);
     }
 }
 
@@ -324,6 +337,7 @@ impl ShmCore {
             self.wake.wake();
             self.wake.shutdown();
         }
+        self.wake.notify_local();
     }
 
     pub(crate) fn close(&self) {
@@ -704,8 +718,11 @@ impl ShmTxState {
 
             let measure_sleep = core.cached_sleep_due.load(Ordering::Relaxed);
             let (waited, measured_dt) = {
-                let _guard =
-                    ParkGuard::arm(core.mapping.atomic_u32(core.tx.prod_parked), &core.wake);
+                let guard = ParkGuard::arm(
+                    ParkDir::Tx,
+                    core.mapping.atomic_u32(core.tx.prod_parked),
+                    &core.wake,
+                );
                 if core.has_writable() {
                     continue;
                 }
@@ -729,9 +746,11 @@ impl ShmTxState {
                     None
                 };
                 #[cfg(unix)]
-                let r = core.wake.wait_blocking(ctrl_fd, rem);
+                let r = core
+                    .wake
+                    .wait_blocking_since(ctrl_fd, rem, guard.start_epoch());
                 #[cfg(windows)]
-                let r = core.wake.wait_blocking(rem);
+                let r = core.wake.wait_blocking_since(rem, guard.start_epoch());
                 let dt = match (
                     before,
                     if measure_sleep {
@@ -1099,8 +1118,11 @@ impl ShmRxState {
 
             let measure_sleep = core.cached_sleep_due.load(Ordering::Relaxed);
             let (waited, measured_dt) = {
-                let _guard =
-                    ParkGuard::arm(core.mapping.atomic_u32(core.rx.cons_parked), &core.wake);
+                let guard = ParkGuard::arm(
+                    ParkDir::Rx,
+                    core.mapping.atomic_u32(core.rx.cons_parked),
+                    &core.wake,
+                );
                 if core.has_readable() {
                     continue;
                 }
@@ -1120,9 +1142,11 @@ impl ShmRxState {
                     None
                 };
                 #[cfg(unix)]
-                let r = core.wake.wait_blocking(ctrl_fd, rem);
+                let r = core
+                    .wake
+                    .wait_blocking_since(ctrl_fd, rem, guard.start_epoch());
                 #[cfg(windows)]
-                let r = core.wake.wait_blocking(rem);
+                let r = core.wake.wait_blocking_since(rem, guard.start_epoch());
                 let dt = match (
                     before,
                     if measure_sleep {

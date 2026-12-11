@@ -41,7 +41,8 @@ use crate::discovery::{
 use crate::layout::{RingSide, ShmError};
 use crate::os_unix;
 use crate::real_unix;
-use crate::stream::{ParkGuard, ShmCore, ShmRxState, ShmTxState, verify_shm_header};
+use crate::stream::{ParkDir, ParkGuard, ShmCore, ShmRxState, ShmTxState, verify_shm_header};
+use crate::wait_mux::ExtPollerGuard;
 
 /// Format: 256 descriptors per leaf page (`1 << 8`), 4096 directory entries (`1 << 12`) covering
 /// `1,048,576` fds (Linux `NR_OPEN` / macOS max open files) with zero upfront heap allocation.
@@ -1347,6 +1348,51 @@ fn remaining_timeout(deadline: Option<Instant>) -> Option<Duration> {
     deadline.map(|end| end.saturating_duration_since(Instant::now()))
 }
 
+/// Registers external-poller guards for a multi-fd `poll`/`select` wait, allocating a temporary
+/// local wake descriptor only when colliding with an already-parked poller on the same channel.
+struct PollExtScope<'a> {
+    // Field order guarantees every `ExtPollerGuard` unregisters under `WaitMux` before
+    // `local_wake` closes its descriptor.
+    guards: Vec<ExtPollerGuard<'a, os_unix::UnixExtWaker>>,
+    local_wake: Option<os_unix::LocalWakeFd>,
+}
+
+impl<'a> PollExtScope<'a> {
+    fn enter(watches: &'a WatchList) -> Self {
+        let mut local_wake: Option<os_unix::LocalWakeFd> = None;
+        let mut guards = Vec::with_capacity(watches.len());
+        for w in watches.iter() {
+            if let Some(g) = w.conn.core.wake.try_enter_ext_uncontended() {
+                guards.push(g);
+            } else {
+                let waker = if let Some(ref lw) = local_wake {
+                    Some(lw.waker())
+                } else if let Ok(lw) = os_unix::LocalWakeFd::new() {
+                    let wk = lw.waker();
+                    local_wake = Some(lw);
+                    Some(wk)
+                } else {
+                    None
+                };
+                guards.push(w.conn.core.wake.enter_ext(waker));
+            }
+        }
+        Self { guards, local_wake }
+    }
+
+    #[inline]
+    fn wake_read_fd(&self) -> Option<RawFd> {
+        self.local_wake.as_ref().map(os_unix::LocalWakeFd::read_fd)
+    }
+
+    #[inline]
+    fn waker_id(&self, watch_pos: usize) -> Option<u64> {
+        self.guards
+            .get(watch_pos)
+            .and_then(ExtPollerGuard::waker_id)
+    }
+}
+
 /// Evaluates an all-SHM watch list in user space (instant ring check -> adaptive look-while-paying
 /// spin -> Dekker `ParkGuard` + kernel `poll` on doorbell fds). Writes `revents` into `out_revents`
 /// (indexed by `watch.idx`) and returns the number of ready entries (or `-1` on OS error).
@@ -1469,17 +1515,122 @@ fn poll_all_shm(watches: &WatchList, timeout: Option<Duration>, out_revents: &mu
             sleep: wait_sleep,
         };
 
-        // Arm Dekker ParkGuards on every watched ring, then recheck rings before sleeping.
-        let mut guards: Vec<ParkGuard<'_>> = Vec::with_capacity(watches.len().saturating_mul(2));
-        for w in watches.iter() {
+        // Single-SHM fast path: share the Leader-Follower `WaitMux` coordinator directly with
+        // concurrent `send_blocking` / `recv_blocking` threads (zero extra FDs, zero stolen bells).
+        if watches.len() == 1
+            && let Some(w) = watches.first()
+        {
+            let mut guards: Vec<ParkGuard<'_>> = Vec::with_capacity(2);
             if w.want_in {
                 guards.push(ParkGuard::arm(
+                    ParkDir::Rx,
                     w.conn.core.mapping.atomic_u32(w.conn.core.rx.cons_parked),
                     &w.conn.core.wake,
                 ));
             }
             if w.want_out {
                 guards.push(ParkGuard::arm(
+                    ParkDir::Tx,
+                    w.conn.core.mapping.atomic_u32(w.conn.core.tx.prod_parked),
+                    &w.conn.core.wake,
+                ));
+            }
+            let start_epoch = if let Some(first) = guards.first() {
+                first.start_epoch()
+            } else {
+                let g = ParkGuard::arm(ParkDir::Rx, None, &w.conn.core.wake);
+                let ep = g.start_epoch();
+                guards.push(g);
+                ep
+            };
+
+            let rev_now = shm_watch_revents(w);
+            if rev_now != 0 {
+                drop(guards);
+                if let Some(slot) = out_revents.get_mut(w.idx) {
+                    *slot = rev_now;
+                }
+                return 1;
+            }
+
+            let measure_sleep = w.conn.core.cached_sleep_due.load(Ordering::Relaxed);
+            let cpu_before = if measure_sleep {
+                crate::clock::thread_cpu_now()
+            } else {
+                None
+            };
+            let wait_res = w.conn.core.wake.wait_blocking_since(
+                w.fd,
+                remaining_timeout(deadline),
+                start_epoch,
+            );
+            let measured_sleep = match (
+                cpu_before,
+                if measure_sleep {
+                    crate::clock::thread_cpu_now()
+                } else {
+                    None
+                },
+            ) {
+                (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+                _ => None,
+            };
+            drop(guards);
+
+            let woken = match wait_res {
+                Ok(woken) => woken,
+                Err(ShmError::PeerDisconnected) => {
+                    w.conn.core.ctrl_eof.store(true, Ordering::Release);
+                    true
+                }
+                Err(err) => {
+                    set_errno(map_shm_errno(&err));
+                    return -1;
+                }
+            };
+
+            if let Some(cost_ns) = measured_sleep {
+                let mut costs = w.conn.lock_costs();
+                if woken || costs.sleep.mean_ns().is_none() {
+                    costs.sleep.record(cost_ns);
+                }
+                if woken {
+                    costs.woke(wait_meta, w.conn.core.peer_rang());
+                }
+                w.conn.core.sync_cost_cache(&mut costs);
+            } else if woken {
+                let mut costs = w.conn.lock_costs();
+                costs.woke(wait_meta, w.conn.core.peer_rang());
+                w.conn.core.sync_cost_cache(&mut costs);
+            }
+
+            let rev_after = shm_watch_revents(w);
+            if rev_after != 0 {
+                if let Some(slot) = out_revents.get_mut(w.idx) {
+                    *slot = rev_after;
+                }
+                return 1;
+            }
+            if !woken || deadline.is_some_and(|end| Instant::now() >= end) {
+                return 0;
+            }
+            continue;
+        }
+
+        // Multi-SHM path: register external poller guards, arm Dekker ParkGuards, and recheck.
+        let ext_scope = PollExtScope::enter(watches);
+        let mut guards: Vec<ParkGuard<'_>> = Vec::with_capacity(watches.len().saturating_mul(2));
+        for w in watches.iter() {
+            if w.want_in {
+                guards.push(ParkGuard::arm(
+                    ParkDir::Rx,
+                    w.conn.core.mapping.atomic_u32(w.conn.core.rx.cons_parked),
+                    &w.conn.core.wake,
+                ));
+            }
+            if w.want_out {
+                guards.push(ParkGuard::arm(
+                    ParkDir::Tx,
                     w.conn.core.mapping.atomic_u32(w.conn.core.tx.prod_parked),
                     &w.conn.core.wake,
                 ));
@@ -1502,20 +1653,22 @@ fn poll_all_shm(watches: &WatchList, timeout: Option<Duration>, out_revents: &mu
         }
 
         // Build doorbell pollfd list (stack-allocated up to `INLINE_WATCHES`).
+        let extra_wake = usize::from(ext_scope.wake_read_fd().is_some());
+        let total_pfds = watches.len().saturating_add(extra_wake);
         let mut stack_pfds = [pollfd {
             fd: -1,
             events: 0,
             revents: 0,
         }; INLINE_WATCHES];
         let mut heap_pfds: Vec<pollfd> = Vec::new();
-        let pfds: &mut [pollfd] = if watches.len() <= INLINE_WATCHES {
-            match stack_pfds.get_mut(..watches.len()) {
+        let pfds: &mut [pollfd] = if total_pfds <= INLINE_WATCHES {
+            match stack_pfds.get_mut(..total_pfds) {
                 Some(s) => s,
                 None => return -1,
             }
         } else {
             heap_pfds.resize(
-                watches.len(),
+                total_pfds,
                 pollfd {
                     fd: -1,
                     events: 0,
@@ -1527,6 +1680,13 @@ fn poll_all_shm(watches: &WatchList, timeout: Option<Duration>, out_revents: &mu
         for (slot, w) in pfds.iter_mut().zip(watches.iter()) {
             slot.fd = w.fd;
             slot.events = libc::POLLIN | libc::POLLHUP | libc::POLLERR;
+            slot.revents = 0;
+        }
+        if let Some(wfd) = ext_scope.wake_read_fd()
+            && let Some(slot) = pfds.get_mut(watches.len())
+        {
+            slot.fd = wfd;
+            slot.events = libc::POLLIN;
             slot.revents = 0;
         }
 
@@ -1563,17 +1723,23 @@ fn poll_all_shm(watches: &WatchList, timeout: Option<Duration>, out_revents: &mu
         }
 
         // Drain woken doorbells, detect peer crash/EOF, and update adaptive wait costs.
-        for (pfd, w) in pfds.iter().zip(watches.iter()) {
+        let mut deferred_to_leader = false;
+        for (watch_pos, (pfd, w)) in pfds.iter().zip(watches.iter()).enumerate() {
             let rev = pfd.revents;
             if rev != 0 {
-                if let Err(ShmError::PeerDisconnected) =
-                    os_unix::drain_wakes_raw(w.fd, &w.conn.core.wake.rung)
-                {
-                    w.conn.core.ctrl_eof.store(true, Ordering::Release);
-                } else if rev & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
-                    && rev & libc::POLLIN == 0
-                {
-                    w.conn.core.ctrl_eof.store(true, Ordering::Release);
+                let hup_only = rev & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+                    && rev & libc::POLLIN == 0;
+                match w.conn.core.wake.drain_wakes_ext(
+                    w.fd,
+                    ext_scope.waker_id(watch_pos),
+                    hup_only,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => deferred_to_leader = true,
+                    Err(ShmError::PeerDisconnected) => {
+                        w.conn.core.ctrl_eof.store(true, Ordering::Release);
+                    }
+                    Err(_) => {}
                 }
             }
             if let Some(cost_ns) = measured_sleep {
@@ -1591,6 +1757,7 @@ fn poll_all_shm(watches: &WatchList, timeout: Option<Duration>, out_revents: &mu
                 w.conn.core.sync_cost_cache(&mut costs);
             }
         }
+        drop(ext_scope);
 
         let mut woken_ready = 0i32;
         for w in watches.iter() {
@@ -1607,6 +1774,9 @@ fn poll_all_shm(watches: &WatchList, timeout: Option<Duration>, out_revents: &mu
         }
         if rc == 0 || deadline.is_some_and(|end| Instant::now() >= end) {
             return 0;
+        }
+        if deferred_to_leader {
+            std::thread::yield_now();
         }
         // Stale doorbell byte woke us while ring is still empty and timeout remains; loop cleanly.
     }
@@ -1701,16 +1871,19 @@ fn poll_mixed(fds: &mut [pollfd], watches: &WatchList, timeout: Option<Duration>
             return eof_ready;
         }
 
+        let ext_scope = PollExtScope::enter(watches);
         let mut guards: Vec<ParkGuard<'_>> = Vec::with_capacity(watches.len().saturating_mul(2));
         for w in watches.iter() {
             if w.want_in {
                 guards.push(ParkGuard::arm(
+                    ParkDir::Rx,
                     w.conn.core.mapping.atomic_u32(w.conn.core.rx.cons_parked),
                     &w.conn.core.wake,
                 ));
             }
             if w.want_out {
                 guards.push(ParkGuard::arm(
+                    ParkDir::Tx,
                     w.conn.core.mapping.atomic_u32(w.conn.core.tx.prod_parked),
                     &w.conn.core.wake,
                 ));
@@ -1739,9 +1912,26 @@ fn poll_mixed(fds: &mut [pollfd], watches: &WatchList, timeout: Option<Duration>
             }
         }
         let rem_ms = duration_to_poll_ms(remaining_timeout(deadline));
-        let nfds_val = nfds_t::try_from(fds.len()).unwrap_or(0);
-        // SAFETY: `fds` is a valid live slice of `nfds_val` `pollfd` entries.
-        let rc = unsafe { real_unix::poll(fds.as_mut_ptr(), nfds_val, rem_ms) };
+        let rc = if let Some(wfd) = ext_scope.wake_read_fd() {
+            let mut kpfds: Vec<pollfd> = Vec::with_capacity(fds.len().saturating_add(1));
+            kpfds.extend_from_slice(fds);
+            kpfds.push(pollfd {
+                fd: wfd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            let nfds_val = nfds_t::try_from(kpfds.len()).unwrap_or(0);
+            // SAFETY: `kpfds` is a valid live slice of `nfds_val` `pollfd` entries.
+            let r = unsafe { real_unix::poll(kpfds.as_mut_ptr(), nfds_val, rem_ms) };
+            for (dst, src) in fds.iter_mut().zip(kpfds.iter()) {
+                dst.revents = src.revents;
+            }
+            r
+        } else {
+            let nfds_val = nfds_t::try_from(fds.len()).unwrap_or(0);
+            // SAFETY: `fds` is a valid live slice of `nfds_val` `pollfd` entries.
+            unsafe { real_unix::poll(fds.as_mut_ptr(), nfds_val, rem_ms) }
+        };
         for (p, &orig) in fds.iter_mut().zip(orig_events.iter()) {
             p.events = orig;
         }
@@ -1751,20 +1941,32 @@ fn poll_mixed(fds: &mut [pollfd], watches: &WatchList, timeout: Option<Duration>
             return -1;
         }
 
+        let mut deferred_to_leader = false;
         let mut total_ready = 0i32;
-        for (idx, p) in fds.iter_mut().enumerate() {
-            if let Some(w) = watches.find_by_idx(idx) {
-                if p.revents != 0 {
-                    if let Err(ShmError::PeerDisconnected) =
-                        os_unix::drain_wakes_raw(w.fd, &w.conn.core.wake.rung)
-                    {
-                        w.conn.core.ctrl_eof.store(true, Ordering::Release);
-                    } else if p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
-                        && p.revents & libc::POLLIN == 0
-                    {
+        for (watch_pos, w) in watches.iter().enumerate() {
+            if let Some(p) = fds.get(w.idx)
+                && p.revents != 0
+            {
+                let hup_only = p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+                    && p.revents & libc::POLLIN == 0;
+                match w.conn.core.wake.drain_wakes_ext(
+                    w.fd,
+                    ext_scope.waker_id(watch_pos),
+                    hup_only,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => deferred_to_leader = true,
+                    Err(ShmError::PeerDisconnected) => {
                         w.conn.core.ctrl_eof.store(true, Ordering::Release);
                     }
+                    Err(_) => {}
                 }
+            }
+        }
+        drop(ext_scope);
+
+        for (idx, p) in fds.iter_mut().enumerate() {
+            if let Some(w) = watches.find_by_idx(idx) {
                 p.revents = shm_watch_revents(w);
             }
             if p.revents != 0 {
@@ -1776,6 +1978,9 @@ fn poll_mixed(fds: &mut [pollfd], watches: &WatchList, timeout: Option<Duration>
         }
         if rc == 0 || deadline.is_some_and(|end| Instant::now() >= end) {
             return 0;
+        }
+        if deferred_to_leader {
+            std::thread::yield_now();
         }
     }
 }
@@ -1875,16 +2080,19 @@ fn poll_with_pending(
         }
 
         // Build kernel `pollfd` array watching `pending.ctrl_fd()`, connected doorbells, and OS fds.
+        let ext_scope = PollExtScope::enter(connected);
         let mut guards: Vec<ParkGuard<'_>> = Vec::with_capacity(connected.len().saturating_mul(2));
         for w in connected.iter() {
             if w.want_in {
                 guards.push(ParkGuard::arm(
+                    ParkDir::Rx,
                     w.conn.core.mapping.atomic_u32(w.conn.core.rx.cons_parked),
                     &w.conn.core.wake,
                 ));
             }
             if w.want_out {
                 guards.push(ParkGuard::arm(
+                    ParkDir::Tx,
                     w.conn.core.mapping.atomic_u32(w.conn.core.tx.prod_parked),
                     &w.conn.core.wake,
                 ));
@@ -1910,6 +2118,13 @@ fn poll_with_pending(
                 slot.revents = 0;
             }
         }
+        if let Some(wfd) = ext_scope.wake_read_fd() {
+            kpfds.push(pollfd {
+                fd: wfd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
 
         let rem_ms = duration_to_poll_ms(remaining_timeout(deadline));
         let nfds_val = nfds_t::try_from(kpfds.len()).unwrap_or(0);
@@ -1921,20 +2136,32 @@ fn poll_with_pending(
             return -1;
         }
 
-        let mut total_ready = 0i32;
-        for (idx, kp) in kpfds.iter().enumerate() {
-            if let Some(w) = connected.find_by_idx(idx) {
-                if kp.revents != 0 {
-                    if let Err(ShmError::PeerDisconnected) =
-                        os_unix::drain_wakes_raw(w.fd, &w.conn.core.wake.rung)
-                    {
-                        w.conn.core.ctrl_eof.store(true, Ordering::Release);
-                    } else if kp.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
-                        && kp.revents & libc::POLLIN == 0
-                    {
+        let mut deferred_to_leader = false;
+        for (watch_pos, w) in connected.iter().enumerate() {
+            if let Some(kp) = kpfds.get(w.idx)
+                && kp.revents != 0
+            {
+                let hup_only = kp.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+                    && kp.revents & libc::POLLIN == 0;
+                match w.conn.core.wake.drain_wakes_ext(
+                    w.fd,
+                    ext_scope.waker_id(watch_pos),
+                    hup_only,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => deferred_to_leader = true,
+                    Err(ShmError::PeerDisconnected) => {
                         w.conn.core.ctrl_eof.store(true, Ordering::Release);
                     }
+                    Err(_) => {}
                 }
+            }
+        }
+        drop(ext_scope);
+
+        let mut total_ready = 0i32;
+        for (idx, kp) in kpfds.iter().take(fds.len()).enumerate() {
+            if let Some(w) = connected.find_by_idx(idx) {
                 let rev = shm_watch_revents(w);
                 if let Some(slot) = fds.get_mut(idx) {
                     slot.revents = rev;
@@ -1968,6 +2195,9 @@ fn poll_with_pending(
         }
         if rc == 0 || deadline.is_some_and(|end| Instant::now() >= end) {
             return 0;
+        }
+        if deferred_to_leader {
+            std::thread::yield_now();
         }
     }
 }
@@ -3092,33 +3322,59 @@ pub unsafe extern "C" fn amphora_interpose_pselect(
             non_shm_seen,
         );
     }
+    let mut ext_guards: Vec<ExtPollerGuard<'_, os_unix::UnixExtWaker>> =
+        Vec::with_capacity(watches.len());
+    for w in watches.iter() {
+        if let Some(g) = w.conn.core.wake.try_enter_ext_uncontended() {
+            ext_guards.push(g);
+        } else {
+            ext_guards.push(w.conn.core.wake.enter_ext(None));
+        }
+    }
     let mut guards: Vec<ParkGuard<'_>> = Vec::with_capacity(watches.len().saturating_mul(2));
     for w in watches.iter() {
         if w.want_in {
             guards.push(ParkGuard::arm(
+                ParkDir::Rx,
                 w.conn.core.mapping.atomic_u32(w.conn.core.rx.cons_parked),
                 &w.conn.core.wake,
             ));
         }
         if w.want_out {
             guards.push(ParkGuard::arm(
+                ParkDir::Tx,
                 w.conn.core.mapping.atomic_u32(w.conn.core.tx.prod_parked),
                 &w.conn.core.wake,
             ));
         }
     }
+    if watches.iter().any(|w| shm_watch_revents(w) != 0) {
+        drop(guards);
+        drop(ext_guards);
+        return select_with_timeout(
+            nfds,
+            readfds,
+            writefds,
+            exceptfds,
+            Some(Duration::ZERO),
+            &watches,
+            non_shm_seen,
+        );
+    }
     // SAFETY: kernel `pselect` handles atomic `sigmask`; doorbell fds wake on peer ring activity.
     let rc = unsafe { real_unix::pselect(nfds, readfds, writefds, exceptfds, timeout, sigmask) };
     drop(guards);
     if rc > 0 {
-        for w in watches.iter() {
+        for (watch_pos, w) in watches.iter().enumerate() {
+            let wid = ext_guards.get(watch_pos).and_then(ExtPollerGuard::waker_id);
             if let Err(ShmError::PeerDisconnected) =
-                os_unix::drain_wakes_raw(w.fd, &w.conn.core.wake.rung)
+                w.conn.core.wake.drain_wakes_ext(w.fd, wid, false)
             {
                 w.conn.core.ctrl_eof.store(true, Ordering::Release);
             }
         }
     }
+    drop(ext_guards);
     rc
 }
 
@@ -4674,16 +4930,29 @@ mod macos_kqueue {
                 sleep: wait_sleep,
             };
 
+            let kq_waker = os_unix::UnixExtWaker::Kqueue {
+                kq,
+                wake_id,
+                use_64,
+            };
+            let mut ext_guards: Vec<(RawFd, ExtPollerGuard<'_, os_unix::UnixExtWaker>)> =
+                Vec::with_capacity(conns.len());
+            for (fd, _, _, c) in &conns {
+                ext_guards.push((*fd, c.core.wake.enter_ext(Some(kq_waker))));
+            }
+
             let mut guards: Vec<ParkGuard<'_>> = Vec::with_capacity(conns.len().saturating_mul(2));
             for (_, want_in, want_out, c) in &conns {
                 if *want_in {
                     guards.push(ParkGuard::arm(
+                        ParkDir::Rx,
                         c.core.mapping.atomic_u32(c.core.rx.cons_parked),
                         &c.core.wake,
                     ));
                 }
                 if *want_out {
                     guards.push(ParkGuard::arm(
+                        ParkDir::Tx,
                         c.core.mapping.atomic_u32(c.core.tx.prod_parked),
                         &c.core.wake,
                     ));
@@ -4698,6 +4967,7 @@ mod macos_kqueue {
             }
             if !fired.is_empty() {
                 drop(guards);
+                drop(ext_guards);
                 let n = fired.len().min(max_ev);
                 for (dst, src) in out.iter_mut().take(n).zip(fired.iter().take(n)) {
                     *dst = *src;
@@ -4748,9 +5018,11 @@ mod macos_kqueue {
             drop(guards);
 
             if krc < 0 {
+                drop(ext_guards);
                 return -1;
             }
 
+            let mut deferred_to_leader = false;
             let mut written = 0usize;
             let klen = usize::try_from(krc).unwrap_or(0).min(k_out.len());
             if let Some(slice) = k_out.get(..klen) {
@@ -4769,12 +5041,18 @@ mod macos_kqueue {
                         );
                     } else if let Some(shm_fd) = decode_doorbell_tag(nonce, ev.udata) {
                         if let Some(c) = lookup_conn(shm_fd) {
-                            if let Err(ShmError::PeerDisconnected) =
-                                os_unix::drain_wakes_raw(shm_fd, &c.core.wake.rung)
-                            {
-                                c.core.ctrl_eof.store(true, Ordering::Release);
-                            } else if (ev.flags & (EV_EOF | EV_ERROR)) != 0 && ev.data == 0 {
-                                c.core.ctrl_eof.store(true, Ordering::Release);
+                            let wid = ext_guards
+                                .iter()
+                                .find(|(f, _)| *f == shm_fd)
+                                .and_then(|(_, g)| g.waker_id());
+                            let hup_only = (ev.flags & (EV_EOF | EV_ERROR)) != 0 && ev.data == 0;
+                            match c.core.wake.drain_wakes_ext(shm_fd, wid, hup_only) {
+                                Ok(true) => {}
+                                Ok(false) => deferred_to_leader = true,
+                                Err(ShmError::PeerDisconnected) => {
+                                    c.core.ctrl_eof.store(true, Ordering::Release);
+                                }
+                                Err(_) => {}
                             }
                             let mut costs = c.lock_costs();
                             if let Some(cost_ns) = measured_sleep {
@@ -4789,6 +5067,7 @@ mod macos_kqueue {
                     }
                 }
             }
+            drop(ext_guards);
             if let Some(cost_ns) = measured_sleep
                 && let Some((_, _, _, first_c)) = conns.first()
             {
@@ -4833,6 +5112,9 @@ mod macos_kqueue {
             }
             if krc == 0 || deadline.is_some_and(|end| Instant::now() >= end) {
                 return 0;
+            }
+            if deferred_to_leader {
+                std::thread::yield_now();
             }
         }
     }
@@ -5139,16 +5421,15 @@ mod linux_preload {
                 .store(any_shm || any_pending, Ordering::Release);
         }
 
-        /// Lazily creates an `EFD_NONBLOCK | EFD_CLOEXEC` wakeup `eventfd` registered on `epfd`
-        /// with `wake_tag(nonce)` and increments it so any thread sleeping in `epoll_wait(epfd)`
-        /// wakes immediately to rebuild its SHM watch list.
-        fn signal_wake(&self, epfd: RawFd, nonce: u32) {
+        /// Ensures the per-`epfd` wakeup `eventfd` exists and is registered on `epfd`, returning
+        /// its raw descriptor (owned by `self.wake_efd` for the lifetime of `Arc<EpollFdState>`).
+        fn ensure_wake_efd(&self, epfd: RawFd, nonce: u32) -> Option<RawFd> {
             let mut guard = self.lock_wake_efd();
             if guard.is_none() {
                 // SAFETY: creates a non-blocking close-on-exec Linux `eventfd`.
                 let raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
                 if raw < 0 {
-                    return;
+                    return None;
                 }
                 // SAFETY: `raw` is a fresh open descriptor exclusively owned here.
                 let owned = unsafe { OwnedFd::from_raw_fd(raw) };
@@ -5166,16 +5447,21 @@ mod linux_preload {
                     )
                 };
                 if rc != 0 {
-                    return;
+                    return None;
                 }
                 *guard = Some(owned);
             }
-            if let Some(ref efd) = *guard {
+            guard.as_ref().map(AsRawFd::as_raw_fd)
+        }
+
+        /// Lazily creates an `EFD_NONBLOCK | EFD_CLOEXEC` wakeup `eventfd` registered on `epfd`
+        /// with `wake_tag(nonce)` and increments it so any thread sleeping in `epoll_wait(epfd)`
+        /// wakes immediately to rebuild its SHM watch list.
+        fn signal_wake(&self, epfd: RawFd, nonce: u32) {
+            if let Some(efd) = self.ensure_wake_efd(epfd, nonce) {
                 let one = 1u64.to_ne_bytes();
                 // SAFETY: writes 8-byte `eventfd` counter increment via non-interposed `write(2)`.
-                let _ = unsafe {
-                    real_unix::write(efd.as_raw_fd(), one.as_ptr().cast::<c_void>(), one.len())
-                };
+                let _ = unsafe { real_unix::write(efd, one.as_ptr().cast::<c_void>(), one.len()) };
             }
         }
 
@@ -5710,16 +5996,33 @@ mod linux_preload {
                 sleep: wait_sleep,
             };
 
+            let mut ext_guards: Vec<(RawFd, ExtPollerGuard<'_, os_unix::UnixExtWaker>)> =
+                Vec::with_capacity(conns.len());
+            let mut wake_efd_raw: Option<RawFd> = None;
+            for (fd, _, _, c) in &conns {
+                if let Some(g) = c.core.wake.try_enter_ext_uncontended() {
+                    ext_guards.push((*fd, g));
+                } else {
+                    if wake_efd_raw.is_none() {
+                        wake_efd_raw = state.ensure_wake_efd(epfd, nonce);
+                    }
+                    let waker = wake_efd_raw.map(os_unix::UnixExtWaker::EventFd);
+                    ext_guards.push((*fd, c.core.wake.enter_ext(waker)));
+                }
+            }
+
             let mut guards: Vec<ParkGuard<'_>> = Vec::with_capacity(conns.len().saturating_mul(2));
             for (_, want_in, want_out, c) in &conns {
                 if *want_in {
                     guards.push(ParkGuard::arm(
+                        ParkDir::Rx,
                         c.core.mapping.atomic_u32(c.core.rx.cons_parked),
                         &c.core.wake,
                     ));
                 }
                 if *want_out {
                     guards.push(ParkGuard::arm(
+                        ParkDir::Tx,
                         c.core.mapping.atomic_u32(c.core.tx.prod_parked),
                         &c.core.wake,
                     ));
@@ -5734,6 +6037,7 @@ mod linux_preload {
             }
             if !fired.is_empty() {
                 drop(guards);
+                drop(ext_guards);
                 let mut out_cursor = 0usize;
                 emit_fired(out_events, &fired, &mut out_cursor);
                 return c_int::try_from(out_cursor).unwrap_or(c_int::MAX);
@@ -5779,9 +6083,11 @@ mod linux_preload {
             drop(guards);
 
             if krc < 0 {
+                drop(ext_guards);
                 return -1;
             }
 
+            let mut deferred_to_leader = false;
             let mut out_written = 0usize;
             let klen = usize::try_from(krc).unwrap_or(0).min(raw_kernel.len());
             if let Some(slice) = raw_kernel.get(..klen) {
@@ -5799,18 +6105,23 @@ mod linux_preload {
                         if shm_fd == WAKE_FD_SENTINEL {
                             state.drain_wake();
                         } else if let Some(c) = lookup_conn(shm_fd) {
-                            if let Err(ShmError::PeerDisconnected) =
-                                os_unix::drain_wakes_raw(shm_fd, &c.core.wake.rung)
-                            {
-                                c.core.ctrl_eof.store(true, Ordering::Release);
-                            } else if (ev.events
+                            let wid = ext_guards
+                                .iter()
+                                .find(|(f, _)| *f == shm_fd)
+                                .and_then(|(_, g)| g.waker_id());
+                            let hup_only = (ev.events
                                 & (crate::epoll_state::EPOLLHUP
                                     | crate::epoll_state::EPOLLERR
                                     | crate::epoll_state::EPOLLRDHUP))
                                 != 0
-                                && (ev.events & crate::epoll_state::EPOLLIN) == 0
-                            {
-                                c.core.ctrl_eof.store(true, Ordering::Release);
+                                && (ev.events & crate::epoll_state::EPOLLIN) == 0;
+                            match c.core.wake.drain_wakes_ext(shm_fd, wid, hup_only) {
+                                Ok(true) => {}
+                                Ok(false) => deferred_to_leader = true,
+                                Err(ShmError::PeerDisconnected) => {
+                                    c.core.ctrl_eof.store(true, Ordering::Release);
+                                }
+                                Err(_) => {}
                             }
                             let mut costs = c.lock_costs();
                             if let Some(cost_ns) = measured_sleep {
@@ -5825,6 +6136,7 @@ mod linux_preload {
                     }
                 }
             }
+            drop(ext_guards);
             if let Some(cost_ns) = measured_sleep
                 && let Some((_, _, _, first_c)) = conns.first()
             {
@@ -5849,6 +6161,9 @@ mod linux_preload {
             }
             if krc == 0 || deadline.is_some_and(|end| Instant::now() >= end) {
                 return 0;
+            }
+            if deferred_to_leader {
+                std::thread::yield_now();
             }
         }
     }

@@ -42,6 +42,7 @@ pub mod pe_iat;
 #[cfg(unix)]
 mod real_unix;
 pub mod stream;
+mod wait_mux;
 
 pub use layout::{MAX_RING_BYTES, MIN_RING_BYTES, RingSide, SHM_MAGIC, SHM_VERSION, ShmError};
 pub use stream::ShmClient;
@@ -50,7 +51,6 @@ pub use stream::ShmClient;
 mod tests {
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
-    #[cfg(unix)]
     use std::sync::atomic::Ordering;
     #[cfg(unix)]
     use std::time::Duration;
@@ -2368,6 +2368,533 @@ mod tests {
         srv.join().unwrap();
     }
 
+    #[test]
+    fn wait_mux_leader_follower_arm_race_and_eof_semantics() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
+
+        use crate::wait_mux::{ExtWakerSignal, ParkDir, PollEvent, WaitMux};
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct TestWaker(usize);
+
+        static EXT_SIGNALS: AtomicUsize = AtomicUsize::new(0);
+        impl ExtWakerSignal for TestWaker {
+            fn signal(self) {
+                EXT_SIGNALS.fetch_add(self.0, Ordering::AcqRel);
+            }
+        }
+
+        let mux: Arc<WaitMux<TestWaker>> = Arc::new(WaitMux::new());
+        let rx_flag = AtomicU32::new(0);
+        let tx_flag = AtomicU32::new(0);
+        let rung = AtomicU32::new(0);
+
+        // 1. Arm-vs-drain race window: if another thread drains after `arm_park` captured
+        // `start_epoch`, `wait_blocking_since` must return `Ok(true)` immediately without polling.
+        let tx_epoch = mux.arm_park(ParkDir::Tx, Some(&tx_flag));
+        let ext = mux.try_enter_ext_uncontended().unwrap();
+        assert_eq!(
+            mux.drain_wakes_ext(ext.waker_id(), false, || Ok(1)),
+            Ok(true)
+        );
+        drop(ext);
+        let polled = AtomicBool::new(false);
+        let res = mux.wait_blocking_since(
+            tx_epoch,
+            Some(std::time::Duration::from_millis(200)),
+            |_| {
+                polled.store(true, Ordering::Release);
+                Ok(PollEvent::Timeout)
+            },
+            || Ok(0),
+        );
+        assert_eq!(res, Ok(true));
+        assert!(!polled.load(Ordering::Acquire));
+        mux.disarm_park(ParkDir::Tx, Some(&tx_flag), &rung);
+
+        // 2. Reference-counted Dekker flag: two local RX waiters arming `rx_flag` must not clear
+        // `rx_flag` until BOTH disarm.
+        let _ep1 = mux.arm_park(ParkDir::Rx, Some(&rx_flag));
+        let _ep2 = mux.arm_park(ParkDir::Rx, Some(&rx_flag));
+        assert_eq!(rx_flag.load(Ordering::Acquire), 1);
+        mux.disarm_park(ParkDir::Rx, Some(&rx_flag), &rung);
+        assert_eq!(rx_flag.load(Ordering::Acquire), 1);
+        mux.disarm_park(ParkDir::Rx, Some(&rx_flag), &rung);
+        assert_eq!(rx_flag.load(Ordering::Acquire), 0);
+
+        // 3. Leader waking an external multiplexer (`ExtWaker`) and a Follower on `cvar`, AND
+        // `drain_if_rung` refusing to steal while Leader is polling.
+        EXT_SIGNALS.store(0, Ordering::Release);
+        let mux_f = Arc::clone(&mux);
+        let leader_in_poll = Arc::new(AtomicBool::new(false));
+        let release_leader = Arc::new(AtomicBool::new(false));
+        let lip = Arc::clone(&leader_in_poll);
+        let rl = Arc::clone(&release_leader);
+
+        let rx_epoch = mux.arm_park(ParkDir::Rx, Some(&rx_flag));
+        let leader = std::thread::spawn(move || {
+            mux_f.wait_blocking_since(
+                rx_epoch,
+                Some(std::time::Duration::from_secs(2)),
+                |_| {
+                    lip.store(true, Ordering::Release);
+                    while !rl.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    Ok(PollEvent::Readable)
+                },
+                || Ok(1),
+            )
+        });
+        while !leader_in_poll.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+
+        // `drain_if_rung` must NOT call `drain` while Leader is actively polling.
+        rung.store(1, Ordering::Release);
+        let stole = AtomicBool::new(false);
+        assert_eq!(
+            mux.drain_if_rung(&rung, || {
+                stole.store(true, Ordering::Release);
+                Ok(1)
+            }),
+            Ok(())
+        );
+        assert!(!stole.load(Ordering::Acquire));
+
+        // External multiplexer entering while Leader is active registers `TestWaker(1)` and
+        // defers draining to Leader (`Ok(false)`).
+        assert!(mux.try_enter_ext_uncontended().is_none());
+        let ext_guard = mux.enter_ext(Some(TestWaker(1)));
+        assert_eq!(
+            mux.drain_wakes_ext(ext_guard.waker_id(), false, || Ok(1)),
+            Ok(false)
+        );
+
+        // Follower thread parks on `cvar`, then releasing Leader wakes BOTH Follower and `TestWaker`.
+        let mux_w = Arc::clone(&mux);
+        let tx_ep = mux.arm_park(ParkDir::Tx, Some(&tx_flag));
+        let follower = std::thread::spawn(move || {
+            mux_w.wait_blocking_since(
+                tx_ep,
+                Some(std::time::Duration::from_secs(2)),
+                |_| panic!("follower must not poll while leader is active"),
+                || Ok(0),
+            )
+        });
+        // Give follower a moment to park on cvar, then release leader.
+        std::thread::yield_now();
+        release_leader.store(true, Ordering::Release);
+
+        assert_eq!(leader.join().unwrap(), Ok(true));
+        assert_eq!(follower.join().unwrap(), Ok(true));
+        assert!(EXT_SIGNALS.load(Ordering::Acquire) >= 1);
+        drop(ext_guard);
+        mux.disarm_park(ParkDir::Rx, Some(&rx_flag), &rung);
+        mux.disarm_park(ParkDir::Tx, Some(&tx_flag), &rung);
+
+        // 4. EOF broadcast: once Leader observes `PeerDisconnected`, subsequent/concurrent waiters
+        // observe `Err(PeerDisconnected)` immediately.
+        let eof_ep = mux.arm_park(ParkDir::Rx, Some(&rx_flag));
+        assert_eq!(
+            mux.wait_blocking_since(
+                eof_ep,
+                Some(std::time::Duration::from_secs(1)),
+                |_| Ok(PollEvent::HupOnly),
+                || Err(ShmError::PeerDisconnected),
+            ),
+            Err(ShmError::PeerDisconnected)
+        );
+        assert_eq!(
+            mux.wait_blocking_since(
+                eof_ep,
+                Some(std::time::Duration::from_secs(1)),
+                |_| Ok(PollEvent::Timeout),
+                || Ok(0),
+            ),
+            Err(ShmError::PeerDisconnected)
+        );
+        mux.disarm_park(ParkDir::Rx, Some(&rx_flag), &rung);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_send_and_recv_blocking_zero_lost_wakeups_on_single_doorbell() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        use crate::adaptive::Costs;
+        use crate::stream::{ShmCore, ShmRxState, ShmTxState, init_shm_header};
+
+        let ((map_srv, wake_srv), (map_cli, wake_cli)) =
+            crate::os_unix::test_support::create_pair(4096, |m| init_shm_header(m, 4096)).unwrap();
+        let srv_core = Arc::new(ShmCore::new(
+            map_srv,
+            wake_srv,
+            RingSide::Creator,
+            4096,
+            false,
+        ));
+        let cli_core = Arc::new(ShmCore::new(map_cli, wake_cli, RingSide::Peer, 4096, false));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_done = Arc::new(AtomicBool::new(false));
+        let rounds = 2000usize;
+        let writer_progress = Arc::new(AtomicUsize::new(0));
+
+        // Thread R: continuously blocks in `recv_blocking` while the server sends zero RX data,
+        // mirroring `pq_shm_two_waiters_one_bell.c` on the real `ShmCore` + `ShmRxState`.
+        let r_core = Arc::clone(&cli_core);
+        let r_stop = Arc::clone(&stop);
+        let reader = std::thread::spawn(move || {
+            let mut rx = ShmRxState::new();
+            let mut costs = Costs::new();
+            let mut buf = [0u8; 64];
+            let fd = r_core.wake.raw_fd();
+            while !r_stop.load(Ordering::Acquire) {
+                match rx.recv_blocking(
+                    &r_core,
+                    &mut buf,
+                    false,
+                    Some(Duration::from_millis(500)),
+                    &mut costs,
+                    fd,
+                ) {
+                    Ok(0) | Err(ShmError::PeerDisconnected) => break,
+                    Ok(_) => {}
+                    Err(ShmError::WouldBlock) => {}
+                    Err(e) => panic!("unexpected reader error: {e}"),
+                }
+            }
+        });
+
+        // Thread W: fills the 4 KiB TX ring and blocks in `send_blocking` waiting for the server
+        // to drain TX room. A 500 ms timeout (`WouldBlock`) proves a lost wakeup.
+        let w_core = Arc::clone(&cli_core);
+        let w_progress = Arc::clone(&writer_progress);
+        let w_done = Arc::clone(&writer_done);
+        let writer = std::thread::spawn(move || {
+            let mut tx = ShmTxState::new();
+            let mut costs = Costs::new();
+            let fd = w_core.wake.raw_fd();
+            let prefill = [0xABu8; 512];
+            while tx
+                .try_send_stream(&w_core, &prefill, &mut costs, fd)
+                .is_ok()
+            {}
+            for i in 0..rounds {
+                let mut payload = [0u8; 512];
+                payload[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+                let res = tx.send_blocking(
+                    &w_core,
+                    &payload,
+                    Some(Duration::from_millis(500)),
+                    &mut costs,
+                    fd,
+                );
+                match res {
+                    Ok(n) => assert_eq!(n, payload.len()),
+                    Err(e) => {
+                        w_done.store(true, Ordering::Release);
+                        panic!(
+                            "lost wakeup on iteration {i}/{rounds}: send_blocking failed with {e:?}"
+                        );
+                    }
+                }
+                w_progress.fetch_add(1, Ordering::Release);
+            }
+            w_done.store(true, Ordering::Release);
+        });
+
+        // Server thread: waits until BOTH client `cons_parked` (RX) and `prod_parked` (TX) are
+        // armed, then drains one frame from TX (swapping `prod_parked` 1 -> 0 and ringing ONE bell).
+        let mut srv_rx = ShmRxState::new();
+        let mut srv_costs = Costs::new();
+        let srv_fd = srv_core.wake.raw_fd();
+        let cons_parked = srv_core
+            .mapping
+            .atomic_u32(srv_core.tx.cons_parked)
+            .unwrap();
+        let prod_parked = srv_core
+            .mapping
+            .atomic_u32(srv_core.rx.prod_parked)
+            .unwrap();
+        let mut sink = [0u8; 512];
+
+        let mut drained_frames = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !writer_done.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "server watchdog expired at progress {}/{rounds}",
+                writer_progress.load(Ordering::Acquire)
+            );
+            let sync_start = std::time::Instant::now();
+            while (cons_parked.load(Ordering::Acquire) == 0
+                || prod_parked.load(Ordering::Acquire) == 0)
+                && !writer_done.load(Ordering::Acquire)
+                && sync_start.elapsed() < Duration::from_millis(2)
+            {
+                std::thread::yield_now();
+            }
+            if let Ok(Some(n)) =
+                srv_rx.try_recv_stream(&srv_core, &mut sink, false, &mut srv_costs, srv_fd)
+            {
+                if n > 0 {
+                    drained_frames += 1;
+                }
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(writer_progress.load(Ordering::Acquire), rounds);
+        assert!(drained_frames >= rounds);
+
+        stop.store(true, Ordering::Release);
+        srv_core.close();
+        writer.join().unwrap();
+        reader.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interposer_full_duplex_ring_stalls_poll_and_fork_zero_fd_leaks() {
+        let _lock = INTERPOSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        use crate::adaptive::Costs;
+        use crate::interpose::{
+            amphora_interpose_close, amphora_interpose_connect, amphora_interpose_poll,
+            amphora_interpose_recv, amphora_interpose_send, amphora_is_shm_fd,
+        };
+        use crate::os_unix::test_support::{accept_one, bind_listener, send_server_handshake};
+        use crate::stream::{ShmCore, ShmRxState, ShmTxState, init_shm_header};
+
+        let dir = tempfile::tempdir().unwrap();
+        let uds_path = dir.path().join(".s.PGSQL.15447");
+        let shm_path = dir.path().join(".s.PGSQL.15447.shm");
+        let shm_listener = bind_listener(&shm_path).unwrap();
+
+        let total_chunks = 1500usize;
+        let chunk_len = 512usize;
+        let total_bytes = total_chunks * chunk_len;
+
+        // Full-duplex server echoing on its own split TX/RX threads over a 4 KiB ring so both
+        // directions stall continuously and contend on the single doorbell.
+        let srv = std::thread::spawn(move || {
+            let ctrl = accept_one(&shm_listener).unwrap();
+            let mapping = send_server_handshake(&ctrl, 4096, |m| init_shm_header(m, 4096)).unwrap();
+            let core = Arc::new(ShmCore::new(
+                mapping,
+                crate::os_unix::WakeChannel::from_owned(ctrl),
+                RingSide::Creator,
+                4096,
+                false,
+            ));
+            let core_tx = Arc::clone(&core);
+            let srv_sender = std::thread::spawn(move || {
+                let mut tx = ShmTxState::new();
+                let mut costs = Costs::new();
+                let fd = core_tx.wake.raw_fd();
+                for i in 0..total_chunks {
+                    let b = (i & 0xFF) as u8;
+                    let buf = [b; 512];
+                    let n = tx
+                        .send_blocking(&core_tx, &buf, Some(Duration::from_secs(5)), &mut costs, fd)
+                        .unwrap();
+                    assert_eq!(n, buf.len());
+                }
+            });
+            let mut rx = ShmRxState::new();
+            let mut costs = Costs::new();
+            let fd = core.wake.raw_fd();
+            let mut received = 0usize;
+            let mut rbuf = [0u8; 512];
+            while received < total_bytes {
+                let n = rx
+                    .recv_blocking(
+                        &core,
+                        &mut rbuf,
+                        false,
+                        Some(Duration::from_secs(5)),
+                        &mut costs,
+                        fd,
+                    )
+                    .unwrap();
+                assert!(n > 0);
+                for (off, &byte) in rbuf[..n].iter().enumerate() {
+                    let expected = (((received + off) / chunk_len) & 0xFF) as u8;
+                    assert_eq!(byte, expected);
+                }
+                received += n;
+            }
+            srv_sender.join().unwrap();
+            core.close();
+        });
+
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let uds_bytes = uds_path.to_str().unwrap().as_bytes();
+        for (dst, &b) in addr.sun_path.iter_mut().zip(uds_bytes.iter()) {
+            *dst = b as libc::c_char;
+        }
+        let addrlen = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + uds_bytes.len() + 1)
+            as libc::socklen_t;
+
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(fd >= 0);
+        assert_eq!(
+            unsafe { amphora_interpose_connect(fd, (&raw const addr).cast(), addrlen) },
+            0
+        );
+        assert_eq!(amphora_is_shm_fd(fd), 1);
+
+        // Concurrent interposed reader (`poll` + `recv` + mixed `poll` with OS pipe) + writer (`send`).
+        let reader_done = Arc::new(AtomicBool::new(false));
+        let rd_flag = Arc::clone(&reader_done);
+        let reader = std::thread::spawn(move || {
+            let mut dummy_pipe = [-1i32; 2];
+            assert_eq!(unsafe { libc::pipe(dummy_pipe.as_mut_ptr()) }, 0);
+            let mut got = 0usize;
+            let mut buf = [0u8; 512];
+            let mut iter = 0usize;
+            while got < total_bytes {
+                // Alternate direct blocking recv, 1-fd poll, and mixed poll (SHM + OS pipe).
+                if iter % 3 == 1 {
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { amphora_interpose_poll(&raw mut pfd, 1, 5000) };
+                    assert_eq!(rc, 1, "1-fd poll lost wakeup at byte {got}/{total_bytes}");
+                } else if iter % 3 == 2 {
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: dummy_pipe[0],
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let rc = unsafe { amphora_interpose_poll(pfds.as_mut_ptr(), 2, 5000) };
+                    assert_eq!(rc, 1, "mixed poll lost wakeup at byte {got}/{total_bytes}");
+                }
+                let n =
+                    unsafe { amphora_interpose_recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+                assert!(n > 0, "unexpected recv result {n} at {got}/{total_bytes}");
+                let nu = usize::try_from(n).unwrap();
+                for (off, &byte) in buf[..nu].iter().enumerate() {
+                    let expected = (((got + off) / chunk_len) & 0xFF) as u8;
+                    assert_eq!(byte, expected);
+                }
+                got += nu;
+                iter += 1;
+            }
+            unsafe {
+                libc::close(dummy_pipe[0]);
+                libc::close(dummy_pipe[1]);
+            }
+            rd_flag.store(true, Ordering::Release);
+        });
+
+        for i in 0..total_chunks {
+            let b = (i & 0xFF) as u8;
+            let buf = [b; 512];
+            let sent = unsafe { amphora_interpose_send(fd, buf.as_ptr().cast(), buf.len(), 0) };
+            assert_eq!(sent, 512);
+        }
+
+        reader.join().unwrap();
+        assert!(reader_done.load(Ordering::Acquire));
+        assert_eq!(unsafe { amphora_interpose_close(fd) }, 0);
+        srv.join().unwrap();
+
+        // Isolated single-process child checks exact open-FD accounting across concurrent
+        // `send_blocking` + `recv_blocking` and `Drop` (proving 0 extra wake FDs and 0 FD leaks).
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let count_open_fds = || -> usize {
+                let mut open = 0usize;
+                for f in 0..512 {
+                    if unsafe { libc::fcntl(f, libc::F_GETFD) } != -1 {
+                        open += 1;
+                    }
+                }
+                open
+            };
+            let before = count_open_fds();
+            let pair =
+                crate::os_unix::test_support::create_pair(4096, |m| init_shm_header(m, 4096));
+            let Ok(((map_a, wake_a), (map_b, wake_b))) = pair else {
+                unsafe { libc::_exit(10) };
+            };
+            // Exactly 2 FDs added (the pair of `ctrl_fd` doorbells), zero extra wake pipes.
+            let during_open = count_open_fds();
+            let core_a = Arc::new(ShmCore::new(map_a, wake_a, RingSide::Creator, 4096, false));
+            let core_b = Arc::new(ShmCore::new(map_b, wake_b, RingSide::Peer, 4096, false));
+
+            let b_r = Arc::clone(&core_b);
+            let b_w = Arc::clone(&core_b);
+            let r_th = std::thread::spawn(move || {
+                let mut rx = ShmRxState::new();
+                let mut costs = Costs::new();
+                let mut buf = [0u8; 64];
+                let _ = rx.recv_blocking(
+                    &b_r,
+                    &mut buf,
+                    false,
+                    Some(Duration::from_millis(50)),
+                    &mut costs,
+                    b_r.wake.raw_fd(),
+                );
+            });
+            let w_th = std::thread::spawn(move || {
+                let mut tx = ShmTxState::new();
+                let mut costs = Costs::new();
+                let fill = [7u8; 512];
+                while tx
+                    .try_send_stream(&b_w, &fill, &mut costs, b_w.wake.raw_fd())
+                    .is_ok()
+                {}
+                let _ = tx.send_blocking(
+                    &b_w,
+                    &fill,
+                    Some(Duration::from_millis(50)),
+                    &mut costs,
+                    b_w.wake.raw_fd(),
+                );
+            });
+            let during_park = count_open_fds();
+            let _ = r_th.join();
+            let _ = w_th.join();
+            core_a.close();
+            core_b.close();
+            drop(core_a);
+            drop(core_b);
+            let after = count_open_fds();
+            let ok = during_open == before + 2 && during_park == before + 2 && after == before;
+            unsafe { libc::_exit(if ok { 0 } else { 11 }) };
+        }
+        let mut status: libc::c_int = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            0,
+            "FD leak or extra wake FD detected"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn nonblocking_connect_einprogress_honors_timeout_and_completes_on_accept() {
@@ -2696,6 +3223,168 @@ mod tests {
 
         assert_eq!(unsafe { amphora_interpose_close(kq64) }, 0);
         assert_eq!(unsafe { amphora_interpose_close(kq) }, 0);
+        assert_eq!(unsafe { amphora_interpose_close(fd) }, 0);
+        srv.join().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_kevent_concurrent_with_stalled_send_blocking_zero_lost_wakeups() {
+        let _lock = INTERPOSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use std::sync::Arc;
+
+        use crate::adaptive::Costs;
+        use crate::interpose::{
+            amphora_interpose_close, amphora_interpose_connect, amphora_interpose_kevent,
+            amphora_interpose_recv, amphora_interpose_send, amphora_is_shm_fd,
+        };
+        use crate::os_unix::test_support::{accept_one, bind_listener, send_server_handshake};
+        use crate::stream::{ShmCore, ShmRxState, ShmTxState, init_shm_header};
+
+        let dir = tempfile::tempdir().unwrap();
+        let uds_path = dir.path().join(".s.PGSQL.15448");
+        let shm_path = dir.path().join(".s.PGSQL.15448.shm");
+        let shm_listener = bind_listener(&shm_path).unwrap();
+
+        let chunks = 600usize;
+        let chunk_len = 512usize;
+        let total_bytes = chunks * chunk_len;
+
+        let srv = std::thread::spawn(move || {
+            let ctrl = accept_one(&shm_listener).unwrap();
+            let mapping = send_server_handshake(&ctrl, 4096, |m| init_shm_header(m, 4096)).unwrap();
+            let core = Arc::new(ShmCore::new(
+                mapping,
+                crate::os_unix::WakeChannel::from_owned(ctrl),
+                RingSide::Creator,
+                4096,
+                false,
+            ));
+            let core_tx = Arc::clone(&core);
+            let sender = std::thread::spawn(move || {
+                let mut tx = ShmTxState::new();
+                let mut costs = Costs::new();
+                let fd = core_tx.wake.raw_fd();
+                for i in 0..chunks {
+                    let buf = [(i & 0xFF) as u8; 512];
+                    let n = tx
+                        .send_blocking(&core_tx, &buf, Some(Duration::from_secs(5)), &mut costs, fd)
+                        .unwrap();
+                    assert_eq!(n, buf.len());
+                }
+            });
+            let mut rx = ShmRxState::new();
+            let mut costs = Costs::new();
+            let fd = core.wake.raw_fd();
+            let mut received = 0usize;
+            let mut buf = [0u8; 512];
+            while received < total_bytes {
+                let n = rx
+                    .recv_blocking(
+                        &core,
+                        &mut buf,
+                        false,
+                        Some(Duration::from_secs(5)),
+                        &mut costs,
+                        fd,
+                    )
+                    .unwrap();
+                assert!(n > 0);
+                received += n;
+            }
+            sender.join().unwrap();
+            core.close();
+        });
+
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let uds_bytes = uds_path.to_str().unwrap().as_bytes();
+        for (dst, &b) in addr.sun_path.iter_mut().zip(uds_bytes.iter()) {
+            *dst = b as libc::c_char;
+        }
+        let addrlen = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + uds_bytes.len() + 1)
+            as libc::socklen_t;
+
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(fd >= 0);
+        assert_eq!(
+            unsafe { amphora_interpose_connect(fd, (&raw const addr).cast(), addrlen) },
+            0
+        );
+        assert_eq!(amphora_is_shm_fd(fd), 1);
+
+        let reader = std::thread::spawn(move || {
+            let kq = unsafe { libc::kqueue() };
+            assert!(kq >= 0);
+            let add_ev = libc::kevent {
+                ident: usize::try_from(fd).unwrap(),
+                filter: libc::EVFILT_READ,
+                flags: libc::EV_ADD | libc::EV_ENABLE,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            let ts5 = libc::timespec {
+                tv_sec: 5,
+                tv_nsec: 0,
+            };
+            let mut out_ev: libc::kevent = unsafe { std::mem::zeroed() };
+            let n0 = unsafe {
+                amphora_interpose_kevent(
+                    kq,
+                    &raw const add_ev,
+                    1,
+                    &raw mut out_ev,
+                    1,
+                    &raw const ts5,
+                )
+            };
+            assert_eq!(n0, 1);
+
+            let mut got = 0usize;
+            let mut buf = [0u8; 512];
+            while got < total_bytes {
+                let n = unsafe {
+                    amphora_interpose_recv(
+                        fd,
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if n > 0 {
+                    let nu = usize::try_from(n).unwrap();
+                    for (off, &byte) in buf[..nu].iter().enumerate() {
+                        let expected = (((got + off) / chunk_len) & 0xFF) as u8;
+                        assert_eq!(byte, expected);
+                    }
+                    got += nu;
+                    continue;
+                }
+                let krc = unsafe {
+                    amphora_interpose_kevent(
+                        kq,
+                        std::ptr::null(),
+                        0,
+                        &raw mut out_ev,
+                        1,
+                        &raw const ts5,
+                    )
+                };
+                assert_eq!(krc, 1, "kevent lost wakeup at byte {got}/{total_bytes}");
+            }
+            assert_eq!(unsafe { amphora_interpose_close(kq) }, 0);
+        });
+
+        for i in 0..chunks {
+            let buf = [(i & 0xFF) as u8; 512];
+            let sent = unsafe { amphora_interpose_send(fd, buf.as_ptr().cast(), buf.len(), 0) };
+            assert_eq!(sent, 512);
+        }
+
+        reader.join().unwrap();
         assert_eq!(unsafe { amphora_interpose_close(fd) }, 0);
         srv.join().unwrap();
     }
