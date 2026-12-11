@@ -20,6 +20,7 @@ use std::sync::{Arc, mpsc};
 
 use amphora_api::{self as api, Refusal};
 use amphora_engine::Value;
+use amphora_engine::storage::versioned::cursor::rowid_key;
 #[cfg(test)]
 use amphora_engine::storage::versioned::disk::Disk as VersionedDisk;
 use amphora_engine::storage::versioned::durable::{
@@ -36,6 +37,7 @@ use amphora_engine::storage::versioned::txn_arena::HeaderDelta;
 use amphora_engine::storage::versioned::version::{
     ResolvedCommit, Snapshot as VersionedSnapshot, VersionedOverlay,
 };
+use amphora_engine::types::ImmutableRecord;
 use hyper_durable::{EntryRef, Fatal, Point, StateMachine};
 use hyper_raft::proto::{ConfChangeV2, ConfState};
 use hyper_raft::wire::Record;
@@ -1378,6 +1380,15 @@ pub struct Applied {
     pub result: Result<(), Refusal>,
 }
 
+/// Cached root tree IDs for the three single-row (`id = 1`) replica bookkeeping tables updated on
+/// every ordinary apply (`__amphora_replica`, `__amphora_closed`, `__amphora_pitr_state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MetaRoots {
+    replica: u64,
+    closed: u64,
+    pitr_state: u64,
+}
+
 /// Owned exclusively by one hyper-durable Replica. Runs 100% on `Versioned` storage.
 pub struct Machine {
     db: Db,
@@ -1401,6 +1412,10 @@ pub struct Machine {
     /// This member's ID.
     node: u64,
     configuration: ConfState,
+    /// Cached wire encoding of `configuration` so ordinary applies skip re-encoding it.
+    conf_encoded: Vec<u8>,
+    /// Cached root tree IDs for direct metadata `Op::Put` on ordinary applies.
+    meta_roots: Option<MetaRoots>,
     baseline: bootstrap::Baseline,
     /// The group's closed time at the last entry applied (`None` before first stamped entry).
     time: Option<u64>,
@@ -1955,6 +1970,78 @@ fn failed(e: impl std::fmt::Display) -> Fatal {
 
 fn text(n: u64) -> Value {
     Value::from_text(n.to_string())
+}
+
+fn encode_conf_state(configuration: &ConfState) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    configuration.encode(&mut bytes);
+    bytes
+}
+
+fn load_meta_roots(db: &Db) -> Option<MetaRoots> {
+    Some(MetaRoots {
+        replica: u64::from(db.root_page("__amphora_replica").ok()?),
+        closed: u64::from(db.root_page("__amphora_closed").ok()?),
+        pitr_state: u64::from(db.root_page("__amphora_pitr_state").ok()?),
+    })
+}
+
+fn direct_meta_ops(
+    roots: MetaRoots,
+    at: Point,
+    conf_encoded: &[u8],
+    write_closed_time: Option<u64>,
+    write_pitr: Option<closed::PitrState>,
+    out: &mut Vec<Op>,
+) -> Result<(), Fatal> {
+    let key = rowid_key(1).to_vec();
+    let replica_vals = [
+        Value::from_i64(1),
+        text(at.index),
+        text(at.term),
+        Value::from_blob(conf_encoded.to_vec()),
+    ];
+    let replica_rec =
+        ImmutableRecord::from_values(&replica_vals, replica_vals.len()).map_err(failed)?;
+    out.push(Op::Put {
+        tree: roots.replica,
+        key: key.clone(),
+        value: replica_rec.get_payload().to_vec(),
+    });
+    if let Some(time) = write_closed_time {
+        let micros = i64::try_from(time).map_err(failed)?;
+        let closed_vals = [Value::from_i64(1), Value::from_i64(micros)];
+        let closed_rec =
+            ImmutableRecord::from_values(&closed_vals, closed_vals.len()).map_err(failed)?;
+        out.push(Op::Put {
+            tree: roots.closed,
+            key: key.clone(),
+            value: closed_rec.get_payload().to_vec(),
+        });
+    }
+    if let Some(next_pitr) = write_pitr {
+        let closed_index = i64::try_from(next_pitr.closed_index).map_err(failed)?;
+        let closed_sec = match next_pitr.closed_sec {
+            Some(sec) => Value::from_i64(i64::try_from(sec).map_err(failed)?),
+            None => Value::Null,
+        };
+        let observed_causal_sec = i64::try_from(next_pitr.observed_causal_sec).map_err(failed)?;
+        let last_data_index = i64::try_from(next_pitr.last_data_index).map_err(failed)?;
+        let pitr_vals = [
+            Value::from_i64(1),
+            Value::from_i64(closed_index),
+            closed_sec,
+            Value::from_i64(observed_causal_sec),
+            Value::from_i64(last_data_index),
+        ];
+        let pitr_rec = ImmutableRecord::from_values(&pitr_vals, pitr_vals.len()).map_err(failed)?;
+        out.push(Op::Put {
+            tree: roots.pitr_state,
+            key,
+            value: pitr_rec.get_payload().to_vec(),
+        });
+    }
+    Ok(())
 }
 
 fn marker(db: &mut Db, point: Point, configuration: &ConfState) -> anyhow::Result<()> {
@@ -2523,6 +2610,8 @@ impl Machine {
         };
         storage.set_applied_read_point(initial_rp);
         let published = Arc::new(PublishedReadPoint::new(initial_rp, time.is_some()));
+        let conf_encoded = encode_conf_state(&configuration);
+        let meta_roots = load_meta_roots(&db);
         Ok(Self {
             db,
             storage,
@@ -2537,6 +2626,8 @@ impl Machine {
             replicated,
             node: node_id,
             configuration,
+            conf_encoded,
+            meta_roots,
             baseline,
             time,
             pitr_state,
@@ -3116,6 +3207,7 @@ impl Machine {
         self.opened_bytes = installed_bytes;
         self.last_installed_meta = Some(restored);
         self.take_configuration(configuration);
+        self.meta_roots = load_meta_roots(&self.db);
         self.configuration_at = at.index;
         self.baseline.completed();
         self.class = validated.class;
@@ -3507,6 +3599,18 @@ impl Machine {
         );
         combined.extend_from_slice(user_ops);
         combined.extend(meta_commit.ops);
+        self.commit_resolved_ops(at, &mut combined, configuration, flush, next_time, true)
+    }
+
+    fn commit_resolved_ops(
+        &mut self,
+        at: Point,
+        combined: &mut Vec<Op>,
+        configuration: &ConfState,
+        flush: bool,
+        next_time: Option<u64>,
+        publish: bool,
+    ) -> Result<u64, Fatal> {
         let touches_schema = combined.iter().any(|op| {
             matches!(
                 op,
@@ -3519,7 +3623,7 @@ impl Machine {
         if touches_schema {
             let cur_cookie = self.storage.schema_cookie();
             let mut max_cookie = cur_cookie;
-            for op in &combined {
+            for op in combined.iter() {
                 if let Op::Put { tree, key, value } = op
                     && *tree == amphora_engine::storage::versioned::redo::HEADER_DELTA_TREE
                     && let Ok(delta) =
@@ -3550,7 +3654,7 @@ impl Machine {
         };
         let outcome = self
             .storage
-            .apply_resolved_with_raft_index(&combined, durability, Some(at.index))
+            .apply_resolved_with_raft_index(combined, durability, Some(at.index))
             .map_err(failed)?;
         if outcome.schema_or_header_changed {
             self.db.clear_statement_cache().map_err(failed)?;
@@ -3560,6 +3664,9 @@ impl Machine {
                     .refresh_schema_from_versioned(false)
                     .map_err(failed)?;
                 self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            if touches_schema {
+                self.meta_roots = load_meta_roots(&self.db);
             }
         }
         if flush {
@@ -3604,7 +3711,9 @@ impl Machine {
         self.point = at;
         self.take_configuration(configuration);
         self.time = next_time;
-        self.publish_read_point(outcome.ts);
+        if publish || outcome.schema_or_header_changed {
+            self.publish_read_point(outcome.ts);
+        }
         #[cfg(test)]
         self.record_digest(at.index)?;
         Ok(outcome.ts)
@@ -3615,6 +3724,7 @@ impl Machine {
     fn take_configuration(&mut self, configuration: &ConfState) {
         if self.configuration != *configuration {
             self.configuration = configuration.clone();
+            self.conf_encoded = encode_conf_state(&self.configuration);
             self.db.share_rowids(self.node, configuration);
         }
     }
@@ -3864,10 +3974,14 @@ fn validate_staged_snapshot_generation(
     checked
 }
 
-impl StateMachine for Machine {
-    type Answer = Applied;
-
-    fn apply(&mut self, entry: &EntryRef<'_>, answers: &mut Vec<Applied>) -> Result<(), Fatal> {
+impl Machine {
+    fn apply_entry_inner(
+        &mut self,
+        entry: &EntryRef<'_>,
+        answers: &mut Vec<Applied>,
+        buf: &mut Vec<Op>,
+        publish: bool,
+    ) -> Result<Option<u64>, Fatal> {
         if entry.index <= self.point.index {
             return Err(failed("a committed entry was applied twice"));
         }
@@ -3947,6 +4061,7 @@ impl StateMachine for Machine {
                 self.record_lifted(next);
                 self.pitr_state = closed::pitr_load_state(&self.db).map_err(failed)?;
                 self.pitr_history = closed::pitr_load_history(&self.db).map_err(failed)?;
+                self.meta_roots = load_meta_roots(&self.db);
                 self.publish_read_point(self.storage.latest_sealed());
                 answers.push(Applied {
                     index: entry.index,
@@ -3954,7 +4069,7 @@ impl StateMachine for Machine {
                     context: entry.context.to_vec(),
                     result: Ok(()),
                 });
-                return Ok(());
+                return Ok(None);
             }
         }
 
@@ -3975,7 +4090,7 @@ impl StateMachine for Machine {
                 self.members.fetch_max(stated, Ordering::AcqRel);
             }
             self.record_lifted(next);
-            return Ok(());
+            return Ok(None);
         }
 
         // 3. Replicated durability class entry.
@@ -4002,7 +4117,8 @@ impl StateMachine for Machine {
                 })?;
             }
             self.record_lifted(next);
-            return self.hold_to_class();
+            self.hold_to_class()?;
+            return Ok(None);
         }
 
         // 4. Strictly-monotonic quorum-committed `PitrClose` (`amphora.pitr.v2\0`, §1.5).
@@ -4058,7 +4174,7 @@ impl StateMachine for Machine {
                     ))
                 },
             });
-            return Ok(());
+            return Ok(None);
         }
 
         // 4b. Monotonic PostgreSQL `pg_next_oid` floor raise after aborted DDL (`S2b`).
@@ -4092,7 +4208,7 @@ impl StateMachine for Machine {
                 context: entry.context.to_vec(),
                 result: Ok(()),
             });
-            return Ok(());
+            return Ok(None);
         }
 
         // 5. Ordinary resolved `.v2` delta (or empty Raft election no-op).
@@ -4138,19 +4254,39 @@ impl StateMachine for Machine {
         }
 
         let configuration = self.configuration.clone();
-        self.advance_with(at, &user_ops, &configuration, false, next.time, |db| {
-            closed::record(db, before, next.time)?;
-            if pitr_dirty {
-                closed::pitr_save_state(db, next_pitr)?;
-            }
-            if let Some(txn) = lock {
-                let time = next.time.ok_or_else(|| {
-                    anyhow::anyhow!("a replicated lock delta requires a closed time")
-                })?;
-                crate::xgroup::sql::keep_lock_stamp(db, txn, time)?;
-            }
-            Ok(())
-        })?;
+        let deferred_ts = if lock.is_none()
+            && let Some(roots) = self.meta_roots
+        {
+            buf.clear();
+            buf.reserve(user_ops.len().saturating_add(4));
+            buf.extend(user_ops);
+            direct_meta_ops(
+                roots,
+                at,
+                &self.conf_encoded,
+                next.time.filter(|&time| before != Some(time)),
+                if pitr_dirty { Some(next_pitr) } else { None },
+                buf,
+            )?;
+            let ts =
+                self.commit_resolved_ops(at, buf, &configuration, false, next.time, publish)?;
+            if publish { None } else { Some(ts) }
+        } else {
+            self.advance_with(at, &user_ops, &configuration, false, next.time, |db| {
+                closed::record(db, before, next.time)?;
+                if pitr_dirty {
+                    closed::pitr_save_state(db, next_pitr)?;
+                }
+                if let Some(txn) = lock {
+                    let time = next.time.ok_or_else(|| {
+                        anyhow::anyhow!("a replicated lock delta requires a closed time")
+                    })?;
+                    crate::xgroup::sql::keep_lock_stamp(db, txn, time)?;
+                }
+                Ok(())
+            })?;
+            None
+        };
         self.pitr_state = next_pitr;
         if applied_data && at.term > self.last_data_term {
             self.prev_term_data_index = before_last_data_index;
@@ -4164,6 +4300,42 @@ impl StateMachine for Machine {
                 context: entry.context.to_vec(),
                 result,
             });
+        }
+        Ok(deferred_ts)
+    }
+}
+
+impl StateMachine for Machine {
+    type Answer = Applied;
+
+    fn apply(&mut self, entry: &EntryRef<'_>, answers: &mut Vec<Applied>) -> Result<(), Fatal> {
+        let mut buf = Vec::new();
+        let _ = self.apply_entry_inner(entry, answers, &mut buf, true)?;
+        Ok(())
+    }
+
+    fn apply_batch(
+        &mut self,
+        entries: &[EntryRef<'_>],
+        answers: &mut Vec<Applied>,
+    ) -> Result<(), Fatal> {
+        let mut buf = Vec::new();
+        let mut unpublished_ts: Option<u64> = None;
+        let last_idx = entries.len().saturating_sub(1);
+        for (idx, entry) in entries.iter().enumerate() {
+            let publish = idx == last_idx;
+            match self.apply_entry_inner(entry, answers, &mut buf, publish) {
+                Ok(ts) => unpublished_ts = ts,
+                Err(err) => {
+                    if let Some(ts) = unpublished_ts {
+                        self.publish_read_point(ts);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        if let Some(ts) = unpublished_ts {
+            self.publish_read_point(ts);
         }
         Ok(())
     }
@@ -5832,5 +6004,192 @@ mod batch_tests {
                 .unwrap();
             assert_eq!(after_dup, "post-seed-delta", "crash_op {crash_op}");
         }
+    }
+
+    #[test]
+    fn w12b1_direct_meta_ops_and_apply_batch_preserve_rows_metadata_and_pitr_cuts() {
+        let dir = tempfile::tempdir().unwrap();
+        let ref_path = dir.path().join("ref.db");
+        let batch_path = dir.path().join("batch.db");
+        let initial = ConfState {
+            voters: vec![1, 2, 3],
+            ..ConfState::default()
+        };
+        let open_disk =
+            |path: &std::path::Path| -> Machine { Machine::open(path, initial.clone()).unwrap() };
+
+        let mut ref_m = open_disk(&ref_path);
+        let (p1, ()) = ref_m
+            .prepare(|c| {
+                c.execute_batch("CREATE TABLE items(id INTEGER PRIMARY KEY, v TEXT)")?;
+                c.execute_batch("INSERT INTO items VALUES (1, 'a')")?;
+                Ok(())
+            })
+            .unwrap();
+        let e1 = closed::stamp(1_001_000_000, &p1.encode().unwrap());
+        ref_m
+            .apply(
+                &EntryRef {
+                    index: 1,
+                    term: 1,
+                    kind: hyper_raft::proto::EntryType::EntryNormal,
+                    context: b"e1",
+                    data: &e1,
+                },
+                &mut Vec::new(),
+            )
+            .unwrap();
+
+        let (p2, ()) = ref_m
+            .prepare(|c| {
+                c.execute_batch("INSERT INTO items VALUES (2, 'b')")?;
+                Ok(())
+            })
+            .unwrap();
+        let e2 = closed::stamp(1_002_000_000, &p2.encode().unwrap());
+        ref_m
+            .apply(
+                &EntryRef {
+                    index: 2,
+                    term: 1,
+                    kind: hyper_raft::proto::EntryType::EntryNormal,
+                    context: b"e2",
+                    data: &e2,
+                },
+                &mut Vec::new(),
+            )
+            .unwrap();
+
+        let (p3, ()) = ref_m
+            .prepare(|c| {
+                c.execute_batch("INSERT INTO items VALUES (3, 'c')")?;
+                Ok(())
+            })
+            .unwrap();
+        let e3 = closed::stamp(1_003_000_000, &p3.encode().unwrap());
+        let pitr_close = closed::PitrClose {
+            up_to_index: 2,
+            closed_sec: 1002,
+            unknown_from: None,
+        };
+        let e4 = closed::stamp(1_004_000_000, &closed::pitr_entry(pitr_close).unwrap());
+
+        // Compare direct_meta_ops bytes against SQL-generated metadata ops for the exact same state.
+        let roots = ref_m.meta_roots.expect("meta roots must be cached");
+        let pitr_state = closed::PitrState {
+            closed_index: 2,
+            closed_sec: Some(1002),
+            observed_causal_sec: 1002,
+            last_data_index: 2,
+        };
+        let mut direct_ops = Vec::new();
+        direct_meta_ops(
+            roots,
+            Point { index: 9, term: 2 },
+            &ref_m.conf_encoded,
+            Some(1_009_000_000),
+            Some(pitr_state),
+            &mut direct_ops,
+        )
+        .unwrap();
+        assert_eq!(direct_ops.len(), 3);
+        let conf_snapshot = ref_m.configuration.clone();
+        let before_time = ref_m.time;
+        let (_, sql_resolved, _, _) = ref_m
+            .db
+            .prepare_speculative(None, |c| {
+                marker(c, Point { index: 9, term: 2 }, &conf_snapshot)?;
+                closed::record(c, before_time, Some(1_009_000_000))?;
+                closed::pitr_save_state(c, pitr_state)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(direct_ops, sql_resolved.ops);
+
+        // Apply all 4 entries in a single StateMachine::apply_batch call on a fresh machine.
+        let mut batch_m = open_disk(&batch_path);
+        let batch_entries = [
+            EntryRef {
+                index: 1,
+                term: 1,
+                kind: hyper_raft::proto::EntryType::EntryNormal,
+                context: b"e1",
+                data: &e1,
+            },
+            EntryRef {
+                index: 2,
+                term: 1,
+                kind: hyper_raft::proto::EntryType::EntryNormal,
+                context: b"e2",
+                data: &e2,
+            },
+            EntryRef {
+                index: 3,
+                term: 1,
+                kind: hyper_raft::proto::EntryType::EntryNormal,
+                context: b"e3",
+                data: &e3,
+            },
+            EntryRef {
+                index: 4,
+                term: 1,
+                kind: hyper_raft::proto::EntryType::EntryNormal,
+                context: b"e4",
+                data: &e4,
+            },
+        ];
+        let mut answers = Vec::new();
+        batch_m.apply_batch(&batch_entries, &mut answers).unwrap();
+        assert_eq!(batch_m.applied(), Point { index: 4, term: 1 });
+        assert_eq!(batch_m.closed(), Some(1_004_000_000));
+        assert_eq!(batch_m.pitr_history(), &[pitr_close]);
+        let all_rows: Vec<(i64, String)> = batch_m
+            .read(|c| {
+                let mut out = Vec::new();
+                let mut stmt = c.prepare("SELECT id, v FROM items ORDER BY id")?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    out.push((r.get(0usize)?, r.get(1usize)?));
+                }
+                Ok(out)
+            })
+            .unwrap();
+        assert_eq!(
+            all_rows,
+            vec![(1, "a".into()), (2, "b".into()), (3, "c".into())]
+        );
+
+        // Flush, reopen at mid-batch RecoveryCut::RaftIndex(2), and verify exact prefix cut!
+        batch_m.flush_durable().unwrap();
+        drop(batch_m);
+        let reopened = open_disk(&batch_path);
+        assert_eq!(reopened.applied(), Point { index: 4, term: 1 });
+        assert_eq!(reopened.closed(), Some(1_004_000_000));
+        assert_eq!(reopened.pitr_history(), &[pitr_close]);
+        drop(reopened);
+
+        let cut_storage = VersionedStorage::open_recovering_through(
+            batch_path.to_str().unwrap(),
+            false,
+            None,
+            None,
+            amphora_engine::storage::versioned::redo::RecoveryCut::RaftIndex(2),
+            None,
+        )
+        .unwrap();
+        drop(cut_storage);
+        let cut_db = Db::open_versioned(&batch_path).unwrap();
+        let mut cut_rows = Vec::new();
+        cut_db
+            .query_owned("SELECT id, v FROM items ORDER BY id", [], |r| {
+                cut_rows.push((r.get::<i64>(0)?, r.get::<String>(1)?));
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(
+            cut_rows,
+            vec![(1, "a".into()), (2, "b".into())],
+            "apply_batch must preserve exact per-entry raft_index for middle-of-batch PITR cuts"
+        );
     }
 }

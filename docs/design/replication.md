@@ -4092,3 +4092,41 @@ After `RAFT-V7-S2A` moved follower validation onto disk-backed `gen-<N+1>/`, thr
 - a restarted node refused its own native or PG port on Unix while its stopped predecessor's connections sit in `TIME_WAIT`;
 - any `__amphora_*` metadata table appearing in `pg_class`/`pg_attribute` or consuming `pg_next_oid`;
 - any regression to standalone PG 19 (`postgres_wire_1000x`, `pg_olap_joins`, `lib postgres::`) or SQLite/Records replication (`replication`, `sqlite_wire_versioned`).
+
+## Decision (`W12B-1`): O(1) redo accounting, direct metadata `apply_batch`, coalesced `ReadIndex`, and batch-rebased `ProposePgPrepared` (2026-12-11; built)
+
+### What was wrong
+
+Live 3-node loopback `sample` profiles on `52f453d9` showed four avoidable walls inside the Raft replication Actor and state machine:
+1. **`Actor::flush` (`storage_redo_bytes`) consumed 42.0% of total `amphora.replica` samples (88% of active Actor time):** `storage_redo_bytes()` called `storage.inspect_redo_segments()` on every `Actor::run_step()`, reading every redo segment from disk behind the `Files::len` mutex (blocked by concurrent `F_FULLFSYNC`), verifying XXHash3, and LZ4-decompressing all frames just to sum byte lengths.
+2. **Per-entry SQL/VDBE metadata updates inside `Machine::apply`:** every applied Raft entry executed three SQL `INSERT OR REPLACE` statements (`__amphora_replica`, `__amphora_closed`, `__amphora_pitr_state`) through `prepare_speculative`, invoking `SpeculativeCursor::refresh_speculative_rows()` and publishing the read point per entry rather than per committed batch.
+3. **Uncoalesced `Input::ReadIndex` and redundant PG extended-protocol `ReadIndex` round-trips:** concurrent `ReadIndex` callers each launched a separate Raft `MsgHeartbeat` round, and `postgres/execute.rs` issued `ReadIndex` on pure `BEGIN`/`COMMIT`/`ROLLBACK` and on both `Bind` and `Execute` of prepared DML.
+4. **One-at-a-time `Input::ProposePgPrepared`:** concurrent PG commits popped individually into separate `propose_stamped` Raft log flushes (`F_FULLFSYNC`) and re-read the Raft log per commit during OCC rebase.
+
+### The decision
+
+- **O(lanes) `storage_redo_bytes` + cached `Flushing` byte counter (`crates/amphora/src/database/replicated.rs`):** `storage_redo_bytes()` now sums `disk.len(File::Redo { lane, turn })` over active redo lanes via `storage.active_disk()` without reading, hashing, or decompressing frames, and `Flushing` refreshes the cached total off-thread after each flush/checkpoint so `Actor::flush()` runs lock-free on the hot path.
+- **Direct `Op::Put` metadata encoding + `StateMachine::apply_batch` (`crates/amphora/src/replication.rs`):** `Machine` caches `MetaRoots { replica, closed, pitr_state }` and `conf_encoded` (refreshed on open/seed/install/configuration/schema change) and encodes the three single-row (`id = 1`) metadata updates directly via `rowid_key(1)` + `ImmutableRecord::from_values` (byte-for-byte identical to SQL `INSERT OR REPLACE`). `StateMachine::apply_batch` reuses one `Vec<Op>` buffer, preserves exact per-entry `raft_index = Some(at.index)` for PITR `RecoveryCut::RaftIndex`, and publishes `publish_read_point` once at batch end.
+- **Coalesced `Input::ReadIndex` + trimmed PG non-reading barriers (`crates/amphora/src/database/replicated.rs`, `crates/amphora/src/postgres/execute.rs`):** `read_index_waiters` maps one Raft read context to `Vec<ReadIndexWaiter>`, draining consecutive ready `ReadIndex` inputs onto one quorum heartbeat round (preserving strict linearizability because the heartbeat starts after every coalesced waiter arrived). `postgres/execute.rs` skips `ReadIndex` for pure single-statement transaction control (`BEGIN`/`COMMIT`/`ROLLBACK`), `Bind` of prepared `PairedKind::Dml | PairedKind::Txn`, and `Execute` of portals with `!runs_at_execute`.
+- **Natural group-committed `Input::ProposePgPrepared` with single-pass incremental rebase (`crates/amphora/src/database/replicated.rs`):** leader `ProposePgPrepared` starts immediately with zero wait when idle (`!leader_log_busy()`) and accumulates FIFO in `waiting` while the leader Raft log flushes. `propose_pg_batch` drains ready PG commits up to `BatchRoom`, loads intervening Raft log entries at most once per batch, incrementally rebases disjoint writes against both log and in-batch staged deltas, preserves atomic `spent_pg_next_oid` floors on conflict, and submits the entire wave in one `propose_entries` call (`1` Raft flush + `1` `MsgAppend`).
+- **Actor drain claim cache (`crates/amphora/src/database/replicated.rs`):** caches passing `claim_refused` validations across identical `application` claims within one `Actor::drain()` pass at the same applied snapshot.
+
+### Evidence
+
+- Deterministic unit tests:
+  - `replication::batch_tests::w12b1_direct_meta_ops_and_apply_batch_preserve_rows_metadata_and_pitr_cuts`
+  - `database::replicated::tests::w12b1_storage_redo_bytes_matches_inspect_redo_segments_sum`
+  - `database::replicated::tests::w12b1_read_index_coalesces_concurrent_waiters_into_one_raft_round`
+  - `database::replicated::tests::w12b1_pg_prepared_batch_coalesces_disjoint_rebase_and_detects_conflict`
+- Live 3-node loopback profile (`sample` + `amphora-bench` + `pgbench -M prepared`):
+  - `amphora.replica` active `Actor::flush` (`storage_redo_bytes`) samples dropped from `591/1,407` (`42.0%`) to `0/1,423` (`0.0%`; Actor thread `95.6%–97.8%` idle in `Bell::wait`).
+  - `amphora-procs-replicated leader w=1`: `32.50 -> 51.75 w/s` (`+59.2%`, p50 `29.18 -> 21.25 ms`); `w=8`: `169.50 -> 224.25 w/s` (`+32.3%`).
+  - 3-node PG `point_upsert` (`ins_bench`) `c=32`: `103.24 -> 175.53 TPS` (`+70.0%`, latency `310.0 -> 182.3 ms`); `c=1`: `26.37 -> 30.69 TPS` (`+16.4%`).
+- Remaining cross-lane ceiling (out-of-scope `crates/engine` & `crates/amphora/src/memory.rs`): `sample` confirms `72.5%` of `amphora.replica.session` and `~99%` of PG `simple_update` time now sits in `VersionedCursor::refresh_speculative_rows()` (O(N) full B-tree scan on every `op_new_rowid` / `op_no_conflict`) and per-row `StorageMemory::take()` (`task_info` + `__getrlimit` syscalls).
+
+### Falsified by
+
+- `direct_meta_ops` producing bytes differing from SQL `marker` + `closed::record` + `closed::pitr_save_state` or losing mid-batch `RecoveryCut::RaftIndex` precision;
+- `storage_redo_bytes` diverging from `inspect_redo_segments()` total byte length;
+- any coalesced `ReadIndex` waiter observing a pre-arrival snapshot or missing timeout/fencing/shutdown replies;
+- any batched `ProposePgPrepared` committing a conflicting write, dropping a `spent_pg_next_oid` floor, or stalling an idle leader (`c=1`).

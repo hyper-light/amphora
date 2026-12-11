@@ -169,6 +169,24 @@ fn ends_block(sql: &str) -> bool {
         .any(|word| words.eq_ignore_ascii_case(word))
 }
 
+fn is_pure_tx_control(sql: &str) -> bool {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.contains(';') {
+        return false;
+    }
+    if ends_block(trimmed) {
+        return true;
+    }
+    [
+        "begin",
+        "begin work",
+        "begin transaction",
+        "start transaction",
+    ]
+    .iter()
+    .any(|word| trimmed.eq_ignore_ascii_case(word))
+}
+
 /// The bytes a resolved row operation holds.
 fn op_bytes(op: &amphora_engine::storage::versioned::redo::Op) -> usize {
     use amphora_engine::storage::versioned::redo::Op;
@@ -7691,6 +7709,7 @@ impl Statements for Executor {
         if let Some(rep) = self.replica.clone() {
             self.sync_replicated_catalog();
             if self.block != Block::Failed
+                && !is_pure_tx_control(sql)
                 && (self.replicated_spec.is_none() || (self.renews_in_block() && !ends_block(sql)))
             {
                 let held = match self.lease_charge(sql.len()) {
@@ -7751,19 +7770,35 @@ impl Statements for Executor {
         if let Some(rep) = self.replica.clone() {
             self.sync_replicated_catalog();
             self.replicated_lone = None;
-            let renews = self.renews_in_block()
-                && match &message {
-                    Message::Bind { statement, .. } => self.is_select(statement),
-                    Message::Execute { portal, .. } => self
+            let needs_read_index = match &message {
+                Message::Close(_) => false,
+                Message::Parse { .. } | Message::Describe(_) => self.replicated_spec.is_none(),
+                Message::Bind { statement, .. } => {
+                    if self.is_select(statement) {
+                        self.replicated_spec.is_none() || self.renews_in_block()
+                    } else {
+                        self.replicated_spec.is_none()
+                            && !self
+                                .fetched_id(statement)
+                                .ok()
+                                .and_then(|id| self.prepared.get(id))
+                                .is_some_and(|p| {
+                                    matches!(
+                                        p.paired_kind(),
+                                        Some(PairedKind::Dml(..) | PairedKind::Txn(..))
+                                    )
+                                })
+                    }
+                }
+                Message::Execute { portal, .. } => {
+                    let runs = self
                         .portals
                         .get(portal)
-                        .is_some_and(|p| p.runs_at_execute(&self.prepared)),
-                    Message::Parse { .. } | Message::Describe(_) | Message::Close(_) => false,
-                };
-            if self.block != Block::Failed
-                && (self.replicated_spec.is_none() || renews)
-                && !matches!(message, Message::Close(_))
-            {
+                        .is_none_or(|p| p.runs_at_execute(&self.prepared));
+                    runs && (self.replicated_spec.is_none() || self.renews_in_block())
+                }
+            };
+            if self.block != Block::Failed && needs_read_index {
                 let owned = match message {
                     Message::Parse {
                         statement,
