@@ -19,7 +19,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::alloc::TryClone;
@@ -910,15 +910,29 @@ impl Drop for WaveExitGuard<'_> {
     }
 }
 
+const SLOT_IDLE: u8 = 0;
+const SLOT_ASSIGNED: u8 = 1;
+
 #[repr(align(128))]
 struct HelperSlot {
+    state: AtomicU8,
     target_epoch: AtomicU64,
     parked: AtomicBool,
+    wave: arc_swap::ArcSwapOption<PoolWave>,
     thread: std::sync::OnceLock<std::thread::Thread>,
 }
 
+struct SlotReleaseGuard<'a> {
+    slot: &'a HelperSlot,
+}
+
+impl Drop for SlotReleaseGuard<'_> {
+    fn drop(&mut self) {
+        self.slot.state.store(SLOT_IDLE, Ordering::Release);
+    }
+}
+
 struct PoolShared {
-    active_wave: arc_swap::ArcSwapOption<PoolWave>,
     slots: Vec<HelperSlot>,
     ready_count: AtomicUsize,
     ping_acks: AtomicUsize,
@@ -928,23 +942,13 @@ struct PoolShared {
     spin_budget_iters: AtomicUsize,
 }
 
-struct DispatchGuard<'a> {
-    pool: &'a MorselWorkerPool,
-}
-
-impl Drop for DispatchGuard<'_> {
-    fn drop(&mut self) {
-        self.pool.shared.active_wave.store(None);
-        self.pool.dispatch_busy.store(false, Ordering::Release);
-    }
-}
-
 /// Lazily spawned lock-free persistent `'static` worker pool (`cores - 1` helper threads derived
 /// from `available_parallelism()`, zero picked constants, zero `unsafe`, zero shared mutexes).
-/// Idle workers sleep in `std::thread::park()` (0% idle CPU) and wake via targeted `Thread::unpark`.
+/// Each helper owns an independent 128-byte-aligned slot so concurrent queries claim disjoint
+/// helpers without serializing behind a global dispatch lock.
 pub(crate) struct MorselWorkerPool {
     shared: std::sync::Arc<PoolShared>,
-    dispatch_busy: AtomicBool,
+    next_slot: AtomicUsize,
     epoch: AtomicU64,
     cores: NonZeroUsize,
     helpers: usize,
@@ -961,13 +965,14 @@ impl MorselWorkerPool {
         slots.try_reserve_exact(helpers).ok()?;
         for _ in 0..helpers {
             slots.push(HelperSlot {
+                state: AtomicU8::new(SLOT_IDLE),
                 target_epoch: AtomicU64::new(0),
                 parked: AtomicBool::new(false),
+                wave: arc_swap::ArcSwapOption::empty(),
                 thread: std::sync::OnceLock::new(),
             });
         }
         let shared = std::sync::Arc::new(PoolShared {
-            active_wave: arc_swap::ArcSwapOption::empty(),
             slots,
             ready_count: AtomicUsize::new(0),
             ping_acks: AtomicUsize::new(0),
@@ -1017,15 +1022,13 @@ impl MorselWorkerPool {
                             }
                             continue;
                         }
-                        let wave_guard = pool_shared.active_wave.load();
-                        let Some(wave_ref) = wave_guard.as_ref() else {
+                        let _release = SlotReleaseGuard { slot };
+                        let Some(wave) = slot.wave.swap(None) else {
                             continue;
                         };
-                        if wave_ref.epoch != next {
+                        if wave.epoch != next {
                             continue;
                         }
-                        let wave = std::sync::Arc::clone(wave_ref);
-                        drop(wave_guard);
                         if let Some(helper_slot) = wave.try_enter() {
                             let mut exit = WaveExitGuard {
                                 wave: &wave,
@@ -1113,23 +1116,41 @@ impl MorselWorkerPool {
         let dispatch_nanos = (nanos(d0.elapsed()) / samples as f64).max(1.0);
         let mut pool = Self {
             shared,
-            dispatch_busy: AtomicBool::new(false),
-            epoch: AtomicU64::new(1),
+            next_slot: AtomicUsize::new(0),
+            epoch: AtomicU64::new(2),
             cores,
             helpers: spawned,
             wakeup_nanos,
             warm_worker_nanos: wakeup_nanos,
             dispatch_nanos,
         };
-        // Measure one real warm no-op wave round-trip waiting for every helper to enter and exit
-        // so `choose_degree` prices actual pool dispatch + barrier teardown per helper (never a
-        // caller-only early close or raw L1 `fetch_add`).
+        // First run a warmup wave to bring helpers out of `park()` (from the `spin_budget == 0`
+        // init ping) into their active ski-rental spin loop, then time one real warm no-op wave
+        // round-trip so `warm_worker_nanos` reflects warm dispatch rather than cold kernel unpark.
         if spawned > 0 {
+            let wait_budget = spin_budget_iters.max(spawned);
+            let warmup = std::sync::Arc::new(NoopPoolTask {
+                entered: AtomicUsize::new(0),
+            });
+            let warmup_wait = std::sync::Arc::clone(&warmup);
+            let _ = pool.try_dispatch_wave(warmup, spawned.saturating_add(1), || {
+                let mut spun = 0usize;
+                while warmup_wait.entered.load(Ordering::Acquire) < spawned && spun < wait_budget {
+                    std::hint::spin_loop();
+                    spun = spun.saturating_add(1);
+                }
+            });
+            for slot in pool.shared.slots.iter().take(spawned) {
+                let mut spun = 0usize;
+                while slot.state.load(Ordering::Acquire) != SLOT_IDLE && spun < wait_budget {
+                    std::hint::spin_loop();
+                    spun = spun.saturating_add(1);
+                }
+            }
             let noop = std::sync::Arc::new(NoopPoolTask {
                 entered: AtomicUsize::new(0),
             });
             let noop_wait = std::sync::Arc::clone(&noop);
-            let wait_budget = spin_budget_iters.max(spawned);
             let w0 = Instant::now();
             if let Ok(Some(((), participated))) =
                 pool.try_dispatch_wave(noop, spawned.saturating_add(1), || {
@@ -1153,21 +1174,25 @@ impl MorselWorkerPool {
         let start = if self.helpers == 0 {
             self.dispatch_nanos
         } else {
-            let parked = self
-                .shared
-                .slots
-                .iter()
-                .take(self.helpers)
-                .filter(|s| s.parked.load(Ordering::Relaxed))
-                .count();
-            if parked == 0 {
-                self.warm_worker_nanos
-            } else if parked >= self.helpers {
+            let mut warm_idle = 0usize;
+            let mut parked_idle = 0usize;
+            for slot in self.shared.slots.iter().take(self.helpers) {
+                if slot.state.load(Ordering::Relaxed) == SLOT_IDLE {
+                    if slot.parked.load(Ordering::Relaxed) {
+                        parked_idle = parked_idle.saturating_add(1);
+                    } else {
+                        warm_idle = warm_idle.saturating_add(1);
+                    }
+                }
+            }
+            let idle = warm_idle.saturating_add(parked_idle);
+            if idle == 0 || warm_idle == 0 {
                 self.wakeup_nanos
+            } else if parked_idle == 0 {
+                self.warm_worker_nanos
             } else {
-                let warm = self.helpers.saturating_sub(parked);
-                (warm as f64 * self.warm_worker_nanos + parked as f64 * self.wakeup_nanos)
-                    / self.helpers as f64
+                (warm_idle as f64 * self.warm_worker_nanos + parked_idle as f64 * self.wakeup_nanos)
+                    / idle as f64
             }
         };
         let mut costs = MachineCosts::stated(self.cores, start, self.dispatch_nanos);
@@ -1176,8 +1201,9 @@ impl MorselWorkerPool {
     }
 
     /// Tries to dispatch `task` across up to `workers` threads (including the caller running
-    /// `caller_work`) using zero mutexes and targeted per-helper unparks. Returns `Ok(None)`
-    /// without running `caller_work` if another wave currently owns the pool.
+    /// `caller_work`) by claiming up to `workers - 1` idle helper slots lock-freely with zero
+    /// global dispatch lock. Returns `Ok(None)` without running `caller_work` only if every helper
+    /// slot is currently busy on another wave.
     pub(crate) fn try_dispatch_wave<T: PoolTask, R>(
         &self,
         task: std::sync::Arc<T>,
@@ -1188,18 +1214,9 @@ impl MorselWorkerPool {
         if want_helpers == 0 {
             return Ok(Some((caller_work(), 1)));
         }
-        if self
-            .dispatch_busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            return Ok(None);
-        }
-        let _guard = DispatchGuard { pool: self };
-        let mut next_epoch = self.epoch.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        if next_epoch <= 1 {
-            next_epoch = 2;
-            self.epoch.store(2, Ordering::Relaxed);
+        let mut next_epoch = self.epoch.fetch_add(1, Ordering::Relaxed);
+        while next_epoch <= 1 {
+            next_epoch = self.epoch.fetch_add(1, Ordering::Relaxed);
         }
         let task: std::sync::Arc<dyn PoolTask> = task;
         let wave = std::sync::Arc::new(PoolWave::new(
@@ -1208,19 +1225,47 @@ impl MorselWorkerPool {
             want_helpers,
             std::thread::current(),
         ));
-        self.shared
-            .active_wave
-            .store(Some(std::sync::Arc::clone(&wave)));
-        for slot in self.shared.slots.iter().take(want_helpers) {
-            slot.target_epoch.store(next_epoch, Ordering::SeqCst);
-            if slot.parked.load(Ordering::SeqCst) {
-                if let Some(t) = slot.thread.get() {
-                    t.unpark();
+        let start = self
+            .next_slot
+            .fetch_add(want_helpers, Ordering::Relaxed)
+            .checked_rem(self.helpers)
+            .unwrap_or(0);
+        let mut claimed = 0usize;
+        for offset in 0..self.helpers {
+            if claimed >= want_helpers {
+                break;
+            }
+            let idx = start
+                .wrapping_add(offset)
+                .checked_rem(self.helpers)
+                .unwrap_or(0);
+            let Some(slot) = self.shared.slots.get(idx) else {
+                continue;
+            };
+            if slot
+                .state
+                .compare_exchange(
+                    SLOT_IDLE,
+                    SLOT_ASSIGNED,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                slot.wave.store(Some(std::sync::Arc::clone(&wave)));
+                slot.target_epoch.store(next_epoch, Ordering::SeqCst);
+                if slot.parked.load(Ordering::SeqCst) {
+                    if let Some(t) = slot.thread.get() {
+                        t.unpark();
+                    }
                 }
+                claimed = claimed.saturating_add(1);
             }
         }
+        if claimed == 0 {
+            return Ok(None);
+        }
         let out = caller_work();
-        self.shared.active_wave.store(None);
         let spin_budget = self.shared.spin_budget_iters.load(Ordering::Acquire);
         let participated = wave.close_and_wait(spin_budget)?;
         Ok(Some((out, participated)))
