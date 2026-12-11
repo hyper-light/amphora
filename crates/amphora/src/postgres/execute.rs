@@ -9,7 +9,6 @@ use std::cell::{Cell, RefCell, RefMut};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::num::NonZero;
-use std::rc::{Rc, Weak as RcWeak};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
@@ -48,8 +47,8 @@ use super::copy::{CopyIn, Then};
 use super::extended::{FormatSpec, Message, Object, Paired, Values};
 use super::portal::{
     AnyKeysScratch, Compiled, FusedInsertPlan, Keep, LoweredStmt, PairedKind, Portal, Portals,
-    Prepared, RowLockStmt, SelectBatchScratch, StmtSource, TxnControl, TxnPlanScratch,
-    bind_lowered, collect, setting_field, stored_row_bytes,
+    PreparedId, PreparedStore, RowLockStmt, SelectBatchScratch, StmtSource, TxnControl,
+    TxnPlanScratch, bind_lowered, collect, setting_field, stored_row_bytes,
 };
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
 use super::settings::{Settings, Transactional, level_name, level_named};
@@ -72,7 +71,7 @@ pub(crate) struct PgReplica {
 }
 
 /// Active speculative Raft write capture pinned on a PG [`Executor`] session.
-/// `_held` is declared LAST so `written` frees before refunding `Memory::Budget` on drop.
+/// `held` is refunded only after `written` and `overlay` drop.
 struct ReplicatedSpec {
     /// The snapshot of the first statement that wrote: its commit is checked against every commit
     /// since.
@@ -89,7 +88,7 @@ struct ReplicatedSpec {
     /// Whether it changed the catalog: its statements then read one snapshot from there on, and its
     /// commit is checked for all it read since, as [`Executor::change_schema`] has it.
     changed_catalog: bool,
-    _held: Vec<LeasedCharge>,
+    held: HeldBytes,
 }
 
 /// A READ COMMITTED transaction the server began for one Query or one Execute, whose replies are
@@ -1275,16 +1274,87 @@ impl Catalog {
     }
 }
 
-/// Owned bytes charged against a session's [`Lease`] (`Use::Sessions`), returned to the lease
-/// on drop with zero global atomic traffic in steady state (`AC-MB.1.2`).
-pub(super) struct LeasedCharge {
-    lease: Rc<Lease>,
+/// Byte count charged against the owning [`Executor`]'s [`Lease`] (`Use::Sessions`, `AC-MB.1.2`).
+///
+/// Linear move-only value (no `Copy`/`Clone`, `Send` with zero locks or refcounts). Must be
+/// refunded via [`Self::refund`] after its backing allocation drops; any balance still held when
+/// the [`Executor`] drops is reclaimed automatically by [`Lease::drop`].
+#[derive(Default, Debug)]
+#[must_use = "leased bytes must be refunded to the session Lease after freeing backing memory"]
+pub(super) struct HeldBytes(u64);
+
+impl HeldBytes {
+    pub(super) const ZERO: Self = Self(0);
+
+    #[must_use]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub(super) fn add(&mut self, other: Self) {
+        self.0 = self.0.saturating_add(other.0);
+    }
+
+    pub(super) fn take(&mut self) -> Self {
+        let bytes = self.0;
+        self.0 = 0;
+        Self(bytes)
+    }
+
+    pub(super) fn refund(self, lease: Option<&Lease>) {
+        if self.0 > 0
+            && let Some(lease) = lease
+        {
+            lease.give(self.0);
+        }
+    }
+}
+
+/// RAII stack guard holding bytes charged against a session's [`Lease`] until either refunded on
+/// drop (including every `?` error path) or transferred into a session-owned container via
+/// [`Self::into_held`].
+pub(super) struct ScopedLease<'a> {
+    lease: Option<&'a Lease>,
     bytes: u64,
 }
 
-impl Drop for LeasedCharge {
+impl<'a> ScopedLease<'a> {
+    pub(super) fn empty() -> Self {
+        Self {
+            lease: None,
+            bytes: 0,
+        }
+    }
+
+    pub(super) fn from_held(lease: Option<&'a Lease>, held: HeldBytes) -> Self {
+        Self {
+            lease,
+            bytes: held.0,
+        }
+    }
+
+    pub(super) fn add(&mut self, mut other: Self) {
+        if self.lease.is_none() {
+            self.lease = other.lease;
+        }
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        other.bytes = 0;
+    }
+
+    pub(super) fn into_held(mut self) -> HeldBytes {
+        let bytes = self.bytes;
+        self.bytes = 0;
+        HeldBytes(bytes)
+    }
+}
+
+impl Drop for ScopedLease<'_> {
     fn drop(&mut self) {
-        self.lease.give(self.bytes);
+        if self.bytes > 0
+            && let Some(lease) = self.lease
+        {
+            lease.give(self.bytes);
+        }
     }
 }
 
@@ -1294,22 +1364,16 @@ impl Drop for LeasedCharge {
 /// existing coverage on growth failure) and reduces coverage only after backing capacity shrinks.
 #[derive(Default)]
 pub(super) struct ScratchCharge {
-    held: Option<LeasedCharge>,
+    bytes: u64,
 }
 
 impl ScratchCharge {
     pub(super) fn charged_bytes(&self) -> usize {
-        self.held
-            .as_ref()
-            .map_or(0, |h| usize::try_from(h.bytes).unwrap_or(usize::MAX))
+        usize::try_from(self.bytes).unwrap_or(usize::MAX)
     }
 
     /// Charges only `needed - current` against `lease`, leaving prior coverage intact on refusal.
-    pub(super) fn ensure(
-        &mut self,
-        lease: Option<&Rc<Lease>>,
-        needed: usize,
-    ) -> Result<(), PgError> {
+    pub(super) fn ensure(&mut self, lease: Option<&Lease>, needed: usize) -> Result<(), PgError> {
         let Some(lease) = lease else {
             return Ok(());
         };
@@ -1323,35 +1387,56 @@ impl ScratchCharge {
             return Err(PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
                 .with_detail(format!("Failed on request of size {delta}.")));
         }
-        match &mut self.held {
-            Some(held) => held.bytes = held.bytes.saturating_add(asked),
-            None => {
-                self.held = Some(LeasedCharge {
-                    lease: Rc::clone(lease),
-                    bytes: asked,
-                });
-            }
-        }
+        self.bytes = self.bytes.saturating_add(asked);
         Ok(())
     }
 
     /// Refunds coverage down to `actual_bytes` after backing buffers have already been shrunk.
-    pub(super) fn release_down_to(&mut self, actual_bytes: usize) {
-        let Some(held) = self.held.as_mut() else {
-            return;
-        };
+    pub(super) fn release_down_to(&mut self, lease: Option<&Lease>, actual_bytes: usize) {
         let target = u64::try_from(actual_bytes).unwrap_or(u64::MAX);
-        if target == 0 {
-            self.held = None;
-        } else if target < held.bytes {
-            let freed = held.bytes.saturating_sub(target);
-            held.lease.give(freed);
-            held.bytes = target;
+        if target < self.bytes {
+            let freed = self.bytes.saturating_sub(target);
+            if let Some(lease) = lease {
+                lease.give(freed);
+            }
+            self.bytes = target;
         }
     }
 
-    pub(super) fn into_leased(mut self) -> Option<LeasedCharge> {
-        self.held.take()
+    pub(super) fn take_held(&mut self) -> HeldBytes {
+        let bytes = self.bytes;
+        self.bytes = 0;
+        HeldBytes(bytes)
+    }
+}
+
+/// Stack-local RAII wrapper around [`ScratchCharge`] for temporary row collection that refunds
+/// automatically on early return or converts to [`HeldBytes`] on handoff.
+pub(super) struct ScopedScratch<'a> {
+    lease: Option<&'a Lease>,
+    charge: ScratchCharge,
+}
+
+impl<'a> ScopedScratch<'a> {
+    pub(super) fn new(lease: Option<&'a Lease>) -> Self {
+        Self {
+            lease,
+            charge: ScratchCharge::default(),
+        }
+    }
+
+    pub(super) fn charge_mut(&mut self) -> &mut ScratchCharge {
+        &mut self.charge
+    }
+
+    pub(super) fn into_held(mut self) -> HeldBytes {
+        self.charge.take_held()
+    }
+}
+
+impl Drop for ScopedScratch<'_> {
+    fn drop(&mut self) {
+        self.charge.take_held().refund(self.lease);
     }
 }
 
@@ -1974,7 +2059,7 @@ enum AfterCommit {
     QueryEnd {
         query: Query,
         deferred: Vec<u8>,
-        _held: Option<LeasedCharge>,
+        held: HeldBytes,
     },
     /// Waiting for the Raft `ReadIndex` a refused READ COMMITTED transaction runs again at, and the
     /// refusal it answers if it can't.
@@ -1991,17 +2076,14 @@ enum AfterCommit {
     /// Coalesced single-statement Extended Query autocommit `INSERT` + `Sync`.
     CoalesceSync {
         batch: Box<FusedBatch>,
-        row_portal: Option<(String, Option<LeasedCharge>)>,
+        row_portal: Option<(String, HeldBytes)>,
     },
     /// Simple Query waiting for Raft `ReadIndex` before execution.
-    ReplicatedSimpleQuery {
-        sql: String,
-        _held: Option<LeasedCharge>,
-    },
+    ReplicatedSimpleQuery { sql: String, held: HeldBytes },
     /// Extended Query message waiting for Raft `ReadIndex` before execution.
     ReplicatedExtended {
         msg: Box<OwnedExtendedMessage>,
-        _held: Option<LeasedCharge>,
+        held: HeldBytes,
     },
     /// Explicit `ROLLBACK` waiting for aborted-DDL `spent_pg_next_oid` Raft quorum durability.
     ReplicatedRollback {
@@ -2023,7 +2105,7 @@ struct Committing {
 struct FusedRow {
     values: Vec<Value>,
     /// `None` for the unnamed portal `""`; `Some((name, charge))` for a single-use named portal.
-    portal: Option<(String, Option<LeasedCharge>)>,
+    portal: Option<(String, HeldBytes)>,
 }
 
 impl AsRef<[Value]> for FusedRow {
@@ -2038,21 +2120,20 @@ struct PendingBound {
     portal: String,
     values: Vec<Value>,
     bytes: usize,
-    portal_charge: Option<LeasedCharge>,
+    portal_charge: HeldBytes,
 }
 
 /// Buffered homogeneous `INSERT` pipeline on one [`Executor`].
-/// `held` is declared LAST so row buffers are freed before refunding `Memory::Budget` on drop.
 struct FusedBatch {
-    prepared: Rc<Prepared>,
-    plan: Rc<FusedInsertPlan>,
+    prepared: PreparedId,
+    plan: Arc<FusedInsertPlan>,
     rows: Vec<FusedRow>,
     bound: Option<PendingBound>,
     named_portals: BTreeSet<String>,
     bytes: usize,
     charged: usize,
     fallback_charge: Option<Charge>,
-    held: Vec<LeasedCharge>,
+    held: HeldBytes,
 }
 
 enum OwnedObject {
@@ -2071,52 +2152,50 @@ impl OwnedObject {
 
 /// Barrier message that triggered flushing a [`FusedBatch`] and must run once the suspended
 /// sequential replay completes with `Flow::Done`.
-/// `_held` fields are declared LAST so owned buffers drop before refunding `Memory::Budget`.
 enum DeferredBarrier {
     None,
     Sync,
     SimpleQuery {
         sql: String,
-        _held: Option<LeasedCharge>,
+        held: HeldBytes,
     },
     Parse {
         statement: String,
         sql: String,
         types: Vec<u32>,
-        _held: Option<LeasedCharge>,
+        held: HeldBytes,
     },
     Bind {
         portal: String,
         statement: String,
         raw_values: Vec<u8>,
-        _held: Option<LeasedCharge>,
+        held: HeldBytes,
     },
     Execute {
         portal: String,
         max_rows: i32,
-        _held: Option<LeasedCharge>,
+        held: HeldBytes,
     },
     Describe {
         object: OwnedObject,
-        _held: Option<LeasedCharge>,
+        held: HeldBytes,
     },
     Close {
         object: OwnedObject,
-        _held: Option<LeasedCharge>,
+        held: HeldBytes,
     },
 }
 
 /// Remaining rows of a fused batch being replayed sequentially after `bulk_insert_rows` hit an
 /// error or `RowTaken` lock wait.
-/// `held` is declared LAST so row buffers drop before refunding `Memory::Budget`.
 struct FusedReplay {
-    plan: Rc<FusedInsertPlan>,
+    plan: Arc<FusedInsertPlan>,
     remaining: VecDeque<FusedRow>,
     front_bind_emitted: bool,
     bound: Option<PendingBound>,
     after: DeferredBarrier,
     fallback_charge: Option<Charge>,
-    held: Vec<LeasedCharge>,
+    held: HeldBytes,
 }
 
 enum FlushOutcome {
@@ -2140,7 +2219,7 @@ fn fused_row_bytes(plan: &FusedInsertPlan, values: &[Value]) -> usize {
 /// Per-session schema-version-keyed cache avoiding repeat SQL catalog queries on Extended `Sync`
 /// coalescing; invalidated automatically whenever `conn.current_schema().schema_version` changes.
 struct CachedExtendedCoalesce {
-    plan: RcWeak<FusedInsertPlan>,
+    plan: Weak<FusedInsertPlan>,
     key: WaveKey,
     staging: TableStaging,
 }
@@ -2166,12 +2245,12 @@ enum SpeculativeFinish {
 }
 
 /// Budget-charged deferred wire buffer held until Raft quorum commits in implicit replicated
-/// cycles. `held` is declared LAST so bytes free before refunding `Memory::Budget` on drop.
+/// cycles.
 #[derive(Default)]
 struct ReplicatedDeferredOut {
     bytes: Vec<u8>,
     charged: usize,
-    held: Vec<LeasedCharge>,
+    held: HeldBytes,
 }
 
 impl ReplicatedDeferredOut {
@@ -2179,16 +2258,16 @@ impl ReplicatedDeferredOut {
         self.bytes.is_empty()
     }
 
-    fn clear(&mut self) {
+    fn clear(&mut self, lease: Option<&Lease>) {
         self.bytes.clear();
         self.bytes.shrink_to_fit();
-        self.held.clear();
+        self.held.take().refund(lease);
         self.charged = 0;
     }
 
-    fn take(&mut self) -> Vec<u8> {
+    fn take(&mut self, lease: Option<&Lease>) -> Vec<u8> {
         let taken = std::mem::take(&mut self.bytes);
-        self.held.clear();
+        self.held.take().refund(lease);
         self.charged = 0;
         taken
     }
@@ -2203,7 +2282,7 @@ pub struct Executor {
     path: SearchPath,
     pub(super) time_zone: TimeZone,
     default_gucs: bool,
-    pub(super) clock: Box<dyn Fn() -> i64>,
+    pub(super) clock: Box<dyn Fn() -> i64 + Send>,
     pub(super) block: Block,
     /// The open transaction's start (`GetCurrentTransactionStartTimestamp`).
     pub(super) began: i64,
@@ -2226,9 +2305,8 @@ pub struct Executor {
     process_id: i32,
     superuser: bool,
     settings: Transactional<Settings>,
-    /// The prepared statements, and the unnamed one.
-    pub(super) named: BTreeMap<String, Rc<Prepared>>,
-    pub(super) unnamed: Option<Rc<Prepared>>,
+    /// The prepared statements (named, unnamed, and portal-pinned).
+    pub(super) prepared: PreparedStore,
     /// The transaction's portals.
     pub(super) portals: Portals,
     /// Whether an Execute has run since the last Sync (`XACT_FLAGS_PIPELINING`).
@@ -2239,22 +2317,22 @@ pub struct Executor {
     budget: Option<Arc<Budget>>,
     /// Per-connection [`Lease`] over `budget` (`Use::Sessions`, `AC-MB.1.2`), serving per-message
     /// charges with zero global atomic traffic in steady state and releasing spare bytes when idle.
-    pub(super) lease: Option<Rc<Lease>>,
+    pub(super) lease: Option<Lease>,
     /// Reusable per-Bind engine parameter buffer (zero alloc on warm `WireTemplate` hits;
     /// cleared immediately after each Bind and shrunk when idle).
-    pub(super) stored_scratch: Rc<RefCell<Vec<Value>>>,
+    pub(super) stored_scratch: RefCell<Vec<Value>>,
     /// Reusable scratch for per-session buffered point-`SELECT` AMAC pipeline batching (cleared on
     /// every exit via RAII guard, persistently charged for exact capacity, and shrunk to zero when
     /// idle or under budget pressure).
-    pub(super) select_batch_scratch: Rc<RefCell<SelectBatchScratch>>,
+    pub(super) select_batch_scratch: RefCell<SelectBatchScratch>,
     /// Reusable scratch for complete-buffered `TxnPlan` step offsets (cleared on every exit via
     /// RAII guard, persistently charged for exact capacity, and shrunk to zero when idle or under
     /// budget pressure).
-    pub(super) txn_plan_scratch: Rc<RefCell<TxnPlanScratch>>,
+    pub(super) txn_plan_scratch: RefCell<TxnPlanScratch>,
     /// Reusable scratch for `WHERE pk = ANY($1)` deduplicated integer keys (cleared on every exit
     /// via RAII guard, persistently charged for exact capacity, and shrunk to zero when idle or
     /// under budget pressure).
-    pub(super) any_keys_scratch: Rc<RefCell<AnyKeysScratch>>,
+    pub(super) any_keys_scratch: RefCell<AnyKeysScratch>,
     /// Bounded commit pool that offloads blocking commits off the event loop when attached; none
     /// when the connection's commits are deferred to its storage's group-commit flusher.
     committer: Option<Committer>,
@@ -2352,7 +2430,7 @@ pub(super) enum ChangeSource {
         values: Vec<Value>,
     },
     Fused {
-        plan: Rc<FusedInsertPlan>,
+        plan: Arc<FusedInsertPlan>,
         values: Vec<Value>,
     },
 }
@@ -2366,7 +2444,7 @@ pub(super) struct Running {
     in_block: bool,
     /// The prepared statement its program goes back to once it ran to its end: none for a
     /// program compiled for this run alone.
-    keep: Option<Keep>,
+    pub(super) keep: Option<Keep>,
 }
 
 /// A statement that changes rows, ended partway to run again: what it runs, and the prepared
@@ -2374,7 +2452,7 @@ pub(super) struct Running {
 pub(super) struct Undone {
     pub(super) command: Command,
     pub(super) source: ChangeSource,
-    pub(super) home: Option<Rc<Prepared>>,
+    pub(super) home: Option<PreparedId>,
 }
 
 /// Why a statement didn't complete: a refusal, a row another session's open transaction changed,
@@ -2435,7 +2513,7 @@ impl Executor {
         conn: Arc<Connection>,
         role: &str,
         time_zone: TimeZone,
-        clock: Box<dyn Fn() -> i64>,
+        clock: Box<dyn Fn() -> i64 + Send>,
     ) -> Self {
         conn.set_foreign_keys_enabled(true);
         let catalog = Catalog {
@@ -2468,17 +2546,16 @@ impl Executor {
             process_id: 0,
             superuser: false,
             settings: Transactional::default(),
-            named: BTreeMap::new(),
-            unnamed: None,
+            prepared: PreparedStore::default(),
             portals: Portals::default(),
             pipelining: false,
             fused: None,
             budget: None,
             lease: None,
-            stored_scratch: Rc::new(RefCell::new(Vec::new())),
-            select_batch_scratch: Rc::new(RefCell::new(SelectBatchScratch::default())),
-            txn_plan_scratch: Rc::new(RefCell::new(TxnPlanScratch::default())),
-            any_keys_scratch: Rc::new(RefCell::new(AnyKeysScratch::default())),
+            stored_scratch: RefCell::new(Vec::new()),
+            select_batch_scratch: RefCell::new(SelectBatchScratch::default()),
+            txn_plan_scratch: RefCell::new(TxnPlanScratch::default()),
+            any_keys_scratch: RefCell::new(AnyKeysScratch::default()),
             committer: None,
             storage,
             coalescer: None,
@@ -2536,33 +2613,39 @@ impl Executor {
     /// Drops the backend engine connection and session state without touching torn connection state
     /// after a commit worker unwind.
     fn retire(&mut self) {
-        self.fused = None;
+        self.clear_fused();
         self.block = Block::None;
         self.queried = false;
-        self.portals.clear();
+        self.clear_portals();
         self.fresh.clear();
         self.settings.rollback();
-        self.stopped = None;
+        if let Some(stopped) = self.stopped.take() {
+            self.drop_stopped(stopped);
+        }
         self.copying = None;
-        self.committing = None;
+        if let Some(committing) = self.committing.take() {
+            self.drop_committing(committing);
+        }
         self.coalesce_cache = CoalesceSessionCache::default();
         self.catalog.answers = RefCell::default();
         self.catalog.conn = None;
-        for prepared in self.unnamed.iter().chain(self.named.values()) {
-            drop(prepared.take_kept());
-        }
+        drop(self.prepared.take_all_kept());
         if let Ok(mut scratch) = self.stored_scratch.try_borrow_mut() {
             scratch.clear();
             scratch.shrink_to_fit();
         }
         if let Ok(mut scratch) = self.select_batch_scratch.try_borrow_mut() {
-            scratch.clear_and_shrink();
+            scratch.clear_and_shrink(self.lease.as_ref());
         }
         if let Ok(mut scratch) = self.txn_plan_scratch.try_borrow_mut() {
-            scratch.clear_and_shrink();
+            scratch.clear_and_shrink(self.lease.as_ref());
         }
         if let Ok(mut scratch) = self.any_keys_scratch.try_borrow_mut() {
-            scratch.clear_and_shrink();
+            scratch.clear_and_shrink(self.lease.as_ref());
+        }
+        self.replicated_deferred_out.clear(self.lease.as_ref());
+        if let Some(spec) = self.replicated_spec.take() {
+            self.drop_replicated_spec(spec);
         }
         self.release_idle_lease();
         self.conn = None;
@@ -2574,7 +2657,7 @@ impl Executor {
         // What was kept before, uncharged (the search path's schemas, read as it was made), goes.
         self.catalog.answers = RefCell::default();
         self.catalog.budget = Some(Arc::clone(&budget));
-        let lease = Rc::new(budget.lease(Use::Sessions));
+        let lease = budget.lease(Use::Sessions);
         self.budget = Some(budget);
         self.lease = Some(lease);
         self
@@ -2732,32 +2815,38 @@ impl Executor {
             && scratch.is_empty()
             && scratch.has_allocation()
         {
-            scratch.clear_and_shrink();
+            scratch.clear_and_shrink(self.lease.as_ref());
             reclaimed = true;
         }
         if let Ok(mut scratch) = self.txn_plan_scratch.try_borrow_mut()
             && scratch.is_empty()
             && scratch.has_allocation()
         {
-            scratch.clear_and_shrink();
+            scratch.clear_and_shrink(self.lease.as_ref());
             reclaimed = true;
         }
         if let Ok(mut scratch) = self.any_keys_scratch.try_borrow_mut()
             && scratch.is_empty()
             && scratch.has_allocation()
         {
-            scratch.clear_and_shrink();
+            scratch.clear_and_shrink(self.lease.as_ref());
             reclaimed = true;
         }
         reclaimed
     }
 
-    /// `bytes` of the session's charged from the per-connection [`Lease`] (`AC-MB.1.2`), taking
-    /// spare bytes with zero global atomic traffic in steady state, reclaiming empty scratch
-    /// allocations on budget pressure, and refusing `53200` on OOM.
-    pub(super) fn lease_charge(&self, bytes: usize) -> Result<Option<LeasedCharge>, PgError> {
-        let Some(lease) = &self.lease else {
-            return Ok(None);
+    /// Refunds `held` bytes back into this session's [`Lease`]. Call only after freeing the
+    /// corresponding heap allocation (`AC-MB.1.2`).
+    pub(super) fn refund(&self, held: HeldBytes) {
+        held.refund(self.lease.as_ref());
+    }
+
+    /// `bytes` of the session's charged from the per-connection [`Lease`] (`AC-MB.1.2`) as a
+    /// stack-scoped RAII guard that auto-refunds on early `?` return unless committed with
+    /// [`ScopedLease::into_held`].
+    pub(super) fn lease_scoped(&self, bytes: usize) -> Result<ScopedLease<'_>, PgError> {
+        let Some(lease) = self.lease.as_ref() else {
+            return Ok(ScopedLease::empty());
         };
         let asked = u64::try_from(bytes).unwrap_or(u64::MAX);
         if lease.hold(asked).is_err()
@@ -2766,10 +2855,256 @@ impl Executor {
             return Err(PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
                 .with_detail(format!("Failed on request of size {bytes}.")));
         }
-        Ok(Some(LeasedCharge {
-            lease: Rc::clone(lease),
+        Ok(ScopedLease {
+            lease: Some(lease),
             bytes: asked,
-        }))
+        })
+    }
+
+    /// `bytes` of the session's charged from the per-connection [`Lease`] (`AC-MB.1.2`), taking
+    /// spare bytes with zero global atomic traffic in steady state, reclaiming empty scratch
+    /// allocations on budget pressure, and refusing `53200` on OOM.
+    pub(super) fn lease_charge(&self, bytes: usize) -> Result<HeldBytes, PgError> {
+        self.lease_scoped(bytes).map(ScopedLease::into_held)
+    }
+
+    pub(super) fn drop_portal(&mut self, portal: Portal) {
+        let (unpin, held) = portal.into_release();
+        self.refund(held);
+        if let Some(id) = unpin {
+            self.prepared.unpin(id, self.lease.as_ref());
+        }
+    }
+
+    pub(super) fn insert_portal(&mut self, name: &str, portal: Portal) {
+        if let Some(old) = self.portals.insert(name, portal) {
+            self.drop_portal(old);
+        }
+    }
+
+    pub(super) fn close_portal(&mut self, name: &str) {
+        if let Some(old) = self.portals.remove(name) {
+            self.drop_portal(old);
+        }
+    }
+
+    pub(super) fn clear_portals(&mut self) {
+        let mut drained = Vec::new();
+        self.portals.drain_into(&mut drained);
+        for portal in drained {
+            self.drop_portal(portal);
+        }
+    }
+
+    fn fail_portals(&mut self) {
+        let mut to_release = Vec::new();
+        for portal in self.portals.values_mut() {
+            to_release.push(portal.fail());
+        }
+        for (unpin, held) in to_release {
+            self.refund(held);
+            if let Some(id) = unpin {
+                self.prepared.unpin(id, self.lease.as_ref());
+            }
+        }
+    }
+
+    pub(super) fn unpin_prepared(&mut self, id: PreparedId) {
+        self.prepared.unpin(id, self.lease.as_ref());
+    }
+
+    fn drop_pending_bound(&self, pending: PendingBound) {
+        let PendingBound {
+            portal,
+            values,
+            portal_charge,
+            ..
+        } = pending;
+        drop(values);
+        drop(portal);
+        self.refund(portal_charge);
+    }
+
+    fn drop_fused(&mut self, batch: FusedBatch) {
+        let FusedBatch {
+            prepared,
+            plan,
+            rows,
+            bound,
+            named_portals,
+            fallback_charge,
+            mut held,
+            ..
+        } = batch;
+        for row in rows {
+            let FusedRow { values, portal } = row;
+            drop(values);
+            if let Some((name, charge)) = portal {
+                drop(name);
+                held.add(charge);
+            }
+        }
+        if let Some(pending) = bound {
+            let PendingBound {
+                portal,
+                values,
+                portal_charge,
+                ..
+            } = pending;
+            drop(values);
+            drop(portal);
+            held.add(portal_charge);
+        }
+        drop(named_portals);
+        drop(plan);
+        drop(fallback_charge);
+        self.refund(held);
+        self.prepared.unpin(prepared, self.lease.as_ref());
+    }
+
+    fn clear_fused(&mut self) {
+        if let Some(batch) = self.fused.take() {
+            self.drop_fused(batch);
+        }
+    }
+
+    fn drop_deferred_barrier(&self, barrier: DeferredBarrier) {
+        let held = match barrier {
+            DeferredBarrier::None | DeferredBarrier::Sync => HeldBytes::ZERO,
+            DeferredBarrier::SimpleQuery { sql, held } => {
+                drop(sql);
+                held
+            }
+            DeferredBarrier::Parse {
+                statement,
+                sql,
+                types,
+                held,
+            } => {
+                drop(statement);
+                drop(sql);
+                drop(types);
+                held
+            }
+            DeferredBarrier::Bind {
+                portal,
+                statement,
+                raw_values,
+                held,
+            } => {
+                drop(portal);
+                drop(statement);
+                drop(raw_values);
+                held
+            }
+            DeferredBarrier::Execute { portal, held, .. } => {
+                drop(portal);
+                held
+            }
+            DeferredBarrier::Describe { object, held }
+            | DeferredBarrier::Close { object, held } => {
+                drop(object);
+                held
+            }
+        };
+        self.refund(held);
+    }
+
+    fn drop_fused_replay(&self, replay: Box<FusedReplay>) {
+        let FusedReplay {
+            plan,
+            remaining,
+            bound,
+            after,
+            fallback_charge,
+            mut held,
+            ..
+        } = *replay;
+        for row in remaining {
+            let FusedRow { values, portal } = row;
+            drop(values);
+            if let Some((name, charge)) = portal {
+                drop(name);
+                held.add(charge);
+            }
+        }
+        if let Some(pending) = bound {
+            self.drop_pending_bound(pending);
+        }
+        drop(plan);
+        drop(fallback_charge);
+        self.drop_deferred_barrier(after);
+        self.refund(held);
+    }
+
+    fn drop_stopped(&mut self, stopped: Stopped) {
+        let Stopped { work, running, .. } = stopped;
+        let unpin = running
+            .as_ref()
+            .and_then(|r| r.keep.as_ref().map(|k| k.home));
+        drop(running);
+        match work {
+            Work::Query(query) => drop(query),
+            Work::Execute(name) => drop(name),
+            Work::FusedReplay(replay) => self.drop_fused_replay(replay),
+        }
+        if let Some(id) = unpin {
+            self.prepared.unpin(id, self.lease.as_ref());
+        }
+    }
+
+    fn drop_after_commit(&mut self, then: AfterCommit) {
+        match then {
+            AfterCommit::QueryEnd {
+                query,
+                deferred,
+                held,
+            } => {
+                drop(query);
+                drop(deferred);
+                self.refund(held);
+            }
+            AfterCommit::CoalesceSync { batch, row_portal } => {
+                if let Some((name, charge)) = row_portal {
+                    drop(name);
+                    self.refund(charge);
+                }
+                self.drop_fused(*batch);
+            }
+            AfterCommit::ReplicatedSimpleQuery { sql, held } => {
+                drop(sql);
+                self.refund(held);
+            }
+            AfterCommit::ReplicatedExtended { msg, held } => {
+                drop(msg);
+                self.refund(held);
+            }
+            AfterCommit::QueryStatement { .. }
+            | AfterCommit::ReplicatedAgain { .. }
+            | AfterCommit::Execute { .. }
+            | AfterCommit::Sync
+            | AfterCommit::CoalesceQuery { .. }
+            | AfterCommit::ReplicatedRollback { .. }
+            | AfterCommit::ReplicatedRefused { .. } => {}
+        }
+    }
+
+    fn drop_committing(&mut self, committing: Box<Committing>) {
+        let Committing { state, then } = *committing;
+        drop(state);
+        self.drop_after_commit(then);
+    }
+
+    fn drop_replicated_spec(&self, spec: ReplicatedSpec) {
+        let ReplicatedSpec {
+            written,
+            overlay,
+            held,
+            ..
+        } = spec;
+        drop(written);
+        drop(overlay);
+        self.refund(held);
     }
 
     /// Ensures `charge` covers `needed` bytes against this session's [`Lease`], reclaiming any
@@ -2843,7 +3178,7 @@ impl Executor {
         }
         let mut len = self.replicated_deferred_out.bytes.len();
         let mut charged = self.replicated_deferred_out.charged;
-        let mut held = std::mem::take(&mut self.replicated_deferred_out.held);
+        let mut held = self.replicated_deferred_out.held.take();
         let res = self.reserve_session_bytes(&mut held, &mut len, &mut charged, data.len());
         self.replicated_deferred_out.held = held;
         self.replicated_deferred_out.charged = charged;
@@ -2885,15 +3220,10 @@ impl Executor {
         self.replicated_catalog_epoch = epoch;
         self.replicated_storage_gen = gen_id;
         self.catalog.invalidate();
-        if let Some(unnamed) = &self.unnamed {
-            unnamed.invalidate_cached();
-        }
-        for prepared in self.named.values() {
-            prepared.invalidate_cached();
-        }
+        self.prepared.invalidate_all_cached(self.lease.as_ref());
         self.coalesce_cache = CoalesceSessionCache::default();
         if self.block == Block::None {
-            self.portals.clear();
+            self.clear_portals();
         }
     }
 
@@ -2952,7 +3282,7 @@ impl Executor {
             written: Vec::new(),
             overlay: None,
             changed_catalog: false,
-            _held: Vec::new(),
+            held: HeldBytes::ZERO,
         });
         Ok(())
     }
@@ -3022,7 +3352,13 @@ impl Executor {
                 .iter()
                 .map(op_bytes)
                 .fold(0, usize::saturating_add);
-            spec._held.extend(self.lease_charge(bytes)?);
+            match self.lease_charge(bytes) {
+                Ok(charge) => spec.held.add(charge),
+                Err(err) => {
+                    self.drop_replicated_spec(spec);
+                    return Err(err);
+                }
+            }
             spec.written.push(Written {
                 base_index: spec.read_index,
                 read_set: self.checked_reads(&spec, &resolved, &schema),
@@ -3030,8 +3366,15 @@ impl Executor {
             });
             spec.overlay = Some(resolved.overlay);
         }
-        let (at, orig_schema_cookie, _) = self.open_capture(spec.overlay.as_ref())?;
+        let (at, orig_schema_cookie, _) = match self.open_capture(spec.overlay.as_ref()) {
+            Ok(opened) => opened,
+            Err(err) => {
+                self.drop_replicated_spec(spec);
+                return Err(err);
+            }
+        };
         if at.gen_id != spec.read_gen {
+            self.drop_replicated_spec(spec);
             if let Err(error) = conn.abort_speculative() {
                 tracing::warn!(target: "amphora.postgres.execute", event = "abort_speculative_failed", %error);
             }
@@ -3097,12 +3440,13 @@ impl Executor {
     /// [`SpeculativeFinish::Failed`] with any spent `pg_next_oid` so aborted DDL OIDs are always
     /// replicated to Raft quorum before replying.
     fn finish_replicated_speculative(&mut self) -> SpeculativeFinish {
-        let Some(spec) = self.replicated_spec.take() else {
+        let Some(mut spec) = self.replicated_spec.take() else {
             return SpeculativeFinish::ReadOnly;
         };
         let conn = match self.conn() {
             Ok(conn) => Arc::clone(conn),
             Err(error) => {
+                self.drop_replicated_spec(spec);
                 return SpeculativeFinish::Failed {
                     error,
                     spent_oid: None,
@@ -3113,8 +3457,9 @@ impl Executor {
             .storage
             .as_ref()
             .map_or(0, |s| s.header_metadata().pg_next_oid);
+        let initial_pg_next_oid = spec.initial_pg_next_oid;
         let compute_spent = |spent: u32| -> Option<u32> {
-            if spent > spec.initial_pg_next_oid && spent > committed_oid {
+            if spent > initial_pg_next_oid && spent > committed_oid {
                 Some(spent)
             } else {
                 None
@@ -3126,6 +3471,7 @@ impl Executor {
         let mut resolved = match conn.finish_speculative() {
             Ok(resolved) => resolved,
             Err(err) => {
+                self.drop_replicated_spec(spec);
                 let spent = match conn.abort_speculative() {
                     Ok(spent) => spent,
                     Err(abort_err) => {
@@ -3146,6 +3492,7 @@ impl Executor {
         if let Err(e) =
             crate::db::Db::append_missing_made_tree_orders(&speculative_schema, &mut resolved.ops)
         {
+            self.drop_replicated_spec(spec);
             let dialect_oid = conn.dialect().current_next_oid();
             return SpeculativeFinish::Failed {
                 error: internal(&format!(
@@ -3157,15 +3504,20 @@ impl Executor {
         let dialect_oid = conn.dialect().current_next_oid();
         let spent_oid = compute_spent(dialect_oid).unwrap_or(0);
         if resolved.ops.is_empty() && spec.written.is_empty() && spent_oid == 0 {
+            self.drop_replicated_spec(spec);
             return SpeculativeFinish::ReadOnly;
         }
         let read_set = self.checked_reads(&spec, &resolved, &speculative_schema);
-        match ReplicatedPrepared::from_resolved_pg(
+        let held = spec.held.take();
+        let res = ReplicatedPrepared::from_resolved_pg(
             spec.base,
             spec.orig_schema_cookie,
             spec.written,
             (spec.read_index, resolved, read_set),
-        ) {
+        );
+        drop(spec.overlay);
+        self.refund(held);
+        match res {
             Ok(prepared) => SpeculativeFinish::Prepared {
                 prepared,
                 spent_oid,
@@ -3182,6 +3534,8 @@ impl Executor {
     /// storage's committed `pg_next_oid` floor.
     fn abort_replicated_speculative(&mut self) -> Option<u32> {
         let spec = self.replicated_spec.take()?;
+        let initial_pg_next_oid = spec.initial_pg_next_oid;
+        self.drop_replicated_spec(spec);
         let conn = self.conn.as_ref()?;
         let spent = match conn.abort_speculative() {
             Ok(spent) => spent,
@@ -3194,7 +3548,7 @@ impl Executor {
             .storage
             .as_ref()
             .map_or(0, |s| s.header_metadata().pg_next_oid);
-        if spent > spec.initial_pg_next_oid && spent > committed {
+        if spent > initial_pg_next_oid && spent > committed {
             Some(spent)
         } else {
             None
@@ -3722,24 +4076,28 @@ impl Executor {
                 self.run_txn_control(TxnOp::Begin).map_err(engine)?;
             }
         }
-        let locked = self.locked(lowered, lock)?;
-        if self.block == Block::None {
-            // Its snapshot ends with the statement's own transaction: the next BEGIN names modes
-            // as before any query.
-            self.queried = false;
-            if self.replica.is_some() {
-                let _ = self.abort_replicated_speculative();
-            } else {
-                self.run_txn_control(TxnOp::Rollback).map_err(engine)?;
+        let LockedRows { rows, held } = self.locked(lowered, lock)?;
+        let res = (|| -> Result<i64, Stop> {
+            if self.block == Block::None {
+                // Its snapshot ends with the statement's own transaction: the next BEGIN names modes
+                // as before any query.
+                self.queried = false;
+                if self.replica.is_some() {
+                    let _ = self.abort_replicated_speculative();
+                } else {
+                    self.run_txn_control(TxnOp::Rollback).map_err(engine)?;
+                }
             }
-        }
-        let text = FormatSpec::default();
-        self.write_row_description(out, &lowered.fields, &text)?;
-        for row in &locked.rows {
-            self.data_row(&lowered.fields, &text, row, out)?;
-        }
-        let count = i64::try_from(locked.rows.len()).unwrap_or(i64::MAX);
-        drop(locked);
+            let text = FormatSpec::default();
+            self.write_row_description(out, &lowered.fields, &text)?;
+            for row in &rows {
+                self.data_row(&lowered.fields, &text, row, out)?;
+            }
+            Ok(i64::try_from(rows.len()).unwrap_or(i64::MAX))
+        })();
+        drop(rows);
+        self.refund(held);
+        let count = res?;
         self.release_idle_lease();
         Ok(wire::complete_count(out, b"SELECT ", count)?)
     }
@@ -3754,14 +4112,14 @@ impl Executor {
         if limit == Some(0) {
             return Ok(LockedRows {
                 rows: Vec::new(),
-                _held: Vec::new(),
+                held: HeldBytes::ZERO,
             });
         }
         loop {
             let mut statement = self.prepared(lowered).map_err(engine)?;
             // Declared before `rows` so an early return frees the rows before refunding their
             // charge (`CLAUDE.md §2`).
-            let mut held = Vec::new();
+            let mut held = ScopedLease::empty();
             let mut rows = Vec::new();
             let mut buffered = 0usize;
             let mut charged = 0usize;
@@ -3777,7 +4135,7 @@ impl Executor {
                     Took::Row(row) => {
                         let row_bytes = std::mem::size_of::<Vec<Value>>()
                             .saturating_add(stored_row_bytes(&row));
-                        self.reserve_session_bytes(
+                        self.reserve_scoped_session_bytes(
                             &mut held,
                             &mut buffered,
                             &mut charged,
@@ -3810,7 +4168,10 @@ impl Executor {
                 self.conn()?.renew_snapshot().map_err(engine)?;
                 continue;
             }
-            return Ok(LockedRows { rows, _held: held });
+            return Ok(LockedRows {
+                rows,
+                held: held.into_held(),
+            });
         }
     }
 
@@ -3906,7 +4267,7 @@ impl Executor {
         &self,
         command: Command,
         lowered: LoweredStmt,
-        home: Option<&Rc<Prepared>>,
+        home: Option<PreparedId>,
     ) -> Result<Box<Running>, PgError> {
         self.begin_change_source(command, ChangeSource::Lowered(lowered), home)
     }
@@ -3917,7 +4278,7 @@ impl Executor {
         command: Command,
         source: StmtSource,
         values: Vec<Value>,
-        home: &Rc<Prepared>,
+        home: PreparedId,
     ) -> Result<Box<Running>, PgError> {
         self.begin_change_source(
             command,
@@ -3948,7 +4309,7 @@ impl Executor {
     /// A pre-decoded single-row fused `INSERT`, ready to run through [`Self::change`].
     pub(super) fn begin_fused_change(
         &self,
-        plan: Rc<FusedInsertPlan>,
+        plan: Arc<FusedInsertPlan>,
         values: Vec<Value>,
     ) -> Result<Box<Running>, PgError> {
         self.begin_change_source(Command::Insert, ChangeSource::Fused { plan, values }, None)
@@ -3958,7 +4319,7 @@ impl Executor {
         &self,
         command: Command,
         source: ChangeSource,
-        home: Option<&Rc<Prepared>>,
+        home: Option<PreparedId>,
     ) -> Result<Box<Running>, PgError> {
         let conn = self.conn()?;
         let in_block = self.in_active_txn();
@@ -4046,10 +4407,10 @@ impl Executor {
                     } = *running;
                     match (keep, source) {
                         (Some(keep), ChangeSource::Lowered(lowered)) => {
-                            keep.give_back(statement, &lowered.source);
+                            keep.give_back(&self.prepared, statement, &lowered.source);
                         }
                         (Some(keep), ChangeSource::Template { .. }) => {
-                            keep.give_back_template(statement);
+                            keep.give_back_template(&self.prepared, statement);
                         }
                         _ => {}
                     }
@@ -4099,7 +4460,7 @@ impl Executor {
                         home,
                     } = undone;
                     conn.renew_snapshot().map_err(engine)?;
-                    running = self.begin_change_source(command, source, home.as_ref())?;
+                    running = self.begin_change_source(command, source, home)?;
                 }
                 error => return Err(engine(error).into()),
             }
@@ -4528,10 +4889,10 @@ impl Executor {
     /// Like [`Self::end`], returning `Some(spent_pg_next_oid)` if an aborted replicated DDL
     /// transaction consumed `pg_next_oid` above the storage's committed floor.
     fn end_returning_oid(&mut self) -> Option<u32> {
-        self.fused = None;
+        self.clear_fused();
         self.block = Block::None;
         self.queried = false;
-        self.portals.clear();
+        self.clear_portals();
         self.fresh.clear();
         self.replicated_rp = None;
         self.replicated_lone = None;
@@ -4544,13 +4905,13 @@ impl Executor {
             scratch.shrink_to_fit();
         }
         if let Ok(mut scratch) = self.select_batch_scratch.try_borrow_mut() {
-            scratch.clear_and_shrink();
+            scratch.clear_and_shrink(self.lease.as_ref());
         }
         if let Ok(mut scratch) = self.txn_plan_scratch.try_borrow_mut() {
-            scratch.clear_and_shrink();
+            scratch.clear_and_shrink(self.lease.as_ref());
         }
         if let Ok(mut scratch) = self.any_keys_scratch.try_borrow_mut() {
-            scratch.clear_and_shrink();
+            scratch.clear_and_shrink(self.lease.as_ref());
         }
         self.release_idle_lease();
         spent_oid
@@ -4591,23 +4952,33 @@ impl Executor {
     fn refuse_transition(&mut self, _error: &PgError) -> Result<Option<u32>, PgError> {
         // A statement stopped on a lock and refused before it resumed waits no more, and
         // [`Statements::resume`] finds nothing to go on with.
-        if let Some(Stopped { running, .. }) = self.stopped.take() {
+        if let Some(Stopped { work, running, .. }) = self.stopped.take() {
             self.stop_waiting();
             self.wait_refused = None;
+            let unpin = running
+                .as_ref()
+                .and_then(|r| r.keep.as_ref().map(|k| k.home));
             if let Some(running) = running {
-                self.undo(running)?;
+                let undone_res = self.undo(running);
+                if let Work::FusedReplay(replay) = work {
+                    self.drop_fused_replay(replay);
+                }
+                if let Some(id) = unpin {
+                    self.unpin_prepared(id);
+                }
+                undone_res?;
+            } else if let Work::FusedReplay(replay) = work {
+                self.drop_fused_replay(replay);
             }
         }
-        self.fused = None;
+        self.clear_fused();
         self.copying = None;
         let spent_oid = match self.block {
             Block::None | Block::Started | Block::Implicit => self.end_returning_oid(),
             Block::Explicit | Block::Failed => {
                 self.block = Block::Failed;
                 self.replicated_rp = None;
-                for portal in self.portals.values_mut() {
-                    portal.fail();
-                }
+                self.fail_portals();
                 let spent = self.abandon_returning_oid();
                 self.release_idle_lease();
                 spent
@@ -4678,7 +5049,7 @@ impl Executor {
                         self.block = Block::Implicit;
                     }
                     // exec_simple_query runs each statement in the unnamed portal.
-                    self.portals.remove("");
+                    self.close_portal("");
                     self.statement(&query.sql, &query.tree, id, out)?;
                 }
             }
@@ -4704,7 +5075,7 @@ impl Executor {
         let defer_implicit =
             self.replica.is_some() && !matches!(self.block, Block::Explicit | Block::Failed);
         let mut staged = if defer_implicit {
-            self.replicated_deferred_out.take()
+            self.replicated_deferred_out.take(self.lease.as_ref())
         } else {
             Vec::new()
         };
@@ -4769,7 +5140,7 @@ impl Executor {
                     then: AfterCommit::QueryEnd {
                         query,
                         deferred: staged,
-                        _held: held,
+                        held,
                     },
                 }));
                 Ok(Flow::Committing)
@@ -4989,64 +5360,96 @@ impl Executor {
     ) -> Result<Flow, PgError> {
         match then {
             // Its CommandComplete follows its commit (`exec_simple_query`), so none of it is sent.
-            AfterCommit::QueryEnd { .. } => self.replicated_deferred_out.clear(),
+            AfterCommit::QueryEnd {
+                query,
+                deferred,
+                held,
+            } => {
+                drop(query);
+                drop(deferred);
+                self.refund(held);
+                self.replicated_deferred_out.clear(self.lease.as_ref());
+                let end_oid = self.end_returning_oid();
+                let spent_oid = match (extra_spent_oid, end_oid) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                self.finish_failed_commit(error, Flow::Done, spent_oid, out)
+            }
             AfterCommit::ReplicatedAgain { refused, .. } => {
                 self.end();
                 wire::error_response(out, &refused)?;
-                return Ok(Flow::Done);
+                Ok(Flow::Done)
             }
-            AfterCommit::ReplicatedSimpleQuery { .. } => {
-                return self.refuse_or_replicate_oid(&error, Flow::Done, out);
+            AfterCommit::ReplicatedSimpleQuery { sql, held } => {
+                drop(sql);
+                self.refund(held);
+                self.refuse_or_replicate_oid(&error, Flow::Done, out)
             }
-            AfterCommit::ReplicatedExtended { .. } => {
-                return self.refuse_or_replicate_oid(&error, Flow::Refused, out);
+            AfterCommit::ReplicatedExtended { msg, held } => {
+                drop(msg);
+                self.refund(held);
+                self.refuse_or_replicate_oid(&error, Flow::Refused, out)
             }
             AfterCommit::CoalesceSync { batch, row_portal } => {
-                drop(row_portal);
-                drop(batch);
+                if let Some((name, charge)) = row_portal {
+                    drop(name);
+                    self.refund(charge);
+                }
+                self.drop_fused(*batch);
                 self.end();
                 wire::message(out, b'2', |_| {})?;
                 wire::error_response(out, &error)?;
-                return Ok(Flow::Done);
+                Ok(Flow::Done)
             }
             AfterCommit::ReplicatedRollback { from_execute, .. } => {
                 self.end();
                 wire::error_response(out, &error)?;
-                return Ok(if from_execute {
+                Ok(if from_execute {
                     Flow::Refused
                 } else {
                     Flow::Done
-                });
+                })
             }
             AfterCommit::ReplicatedRefused { flow_on_done, .. } => {
                 wire::error_response(out, &error)?;
-                return Ok(flow_on_done);
+                Ok(flow_on_done)
             }
-            _ => {}
+            other => {
+                let (mapped_error, flow_on_done) = match other {
+                    AfterCommit::QueryStatement { keyed_index, .. } => {
+                        (map_utility_error(error, keyed_index.as_deref()), Flow::Done)
+                    }
+                    AfterCommit::Sync | AfterCommit::CoalesceQuery { .. } => (error, Flow::Done),
+                    AfterCommit::Execute { keyed_index, .. } => (
+                        map_utility_error(error, keyed_index.as_deref()),
+                        Flow::Refused,
+                    ),
+                    AfterCommit::QueryEnd { .. }
+                    | AfterCommit::CoalesceSync { .. }
+                    | AfterCommit::ReplicatedSimpleQuery { .. }
+                    | AfterCommit::ReplicatedExtended { .. }
+                    | AfterCommit::ReplicatedRollback { .. }
+                    | AfterCommit::ReplicatedAgain { .. }
+                    | AfterCommit::ReplicatedRefused { .. } => (error, Flow::Done),
+                };
+                let end_oid = self.end_returning_oid();
+                let spent_oid = match (extra_spent_oid, end_oid) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                self.finish_failed_commit(mapped_error, flow_on_done, spent_oid, out)
+            }
         }
-        let (mapped_error, flow_on_done) = match then {
-            AfterCommit::QueryStatement { keyed_index, .. } => {
-                (map_utility_error(error, keyed_index.as_deref()), Flow::Done)
-            }
-            AfterCommit::QueryEnd { .. }
-            | AfterCommit::Sync
-            | AfterCommit::CoalesceQuery { .. } => (error, Flow::Done),
-            AfterCommit::Execute { keyed_index, .. } => (
-                map_utility_error(error, keyed_index.as_deref()),
-                Flow::Refused,
-            ),
-            AfterCommit::CoalesceSync { .. }
-            | AfterCommit::ReplicatedSimpleQuery { .. }
-            | AfterCommit::ReplicatedExtended { .. }
-            | AfterCommit::ReplicatedRollback { .. }
-            | AfterCommit::ReplicatedAgain { .. }
-            | AfterCommit::ReplicatedRefused { .. } => (error, Flow::Done),
-        };
-        let end_oid = self.end_returning_oid();
-        let spent_oid = match (extra_spent_oid, end_oid) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
+    }
+
+    fn finish_failed_commit(
+        &mut self,
+        mapped_error: PgError,
+        flow_on_done: Flow,
+        spent_oid: Option<u32>,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
         if let (Some(spent), Some(rep)) = (spent_oid, self.replica.clone()) {
             match rep
                 .handle
@@ -5096,7 +5499,7 @@ impl Executor {
             AfterCommit::QueryStatement { .. }
             | AfterCommit::QueryEnd { .. }
             | AfterCommit::Sync
-            | AfterCommit::Execute { .. } => self.replicated_deferred_out.take(),
+            | AfterCommit::Execute { .. } => self.replicated_deferred_out.take(self.lease.as_ref()),
             _ => Vec::new(),
         };
         match then {
@@ -5108,15 +5511,13 @@ impl Executor {
                 query.at = query.at.saturating_add(1);
                 self.run_query(query, None, out)
             }
-            AfterCommit::QueryEnd {
-                deferred, _held, ..
-            } => {
+            AfterCommit::QueryEnd { deferred, held, .. } => {
                 self.settings.commit();
                 self.end();
                 out.extend_from_slice(&staged);
                 out.extend_from_slice(&deferred);
                 drop(deferred);
-                drop(_held);
+                self.refund(held);
                 Ok(Flow::Done)
             }
             AfterCommit::Sync => {
@@ -5140,23 +5541,28 @@ impl Executor {
                 Ok(Flow::Done)
             }
             AfterCommit::CoalesceSync { batch, row_portal } => {
-                drop(row_portal);
-                drop(batch);
+                if let Some((name, charge)) = row_portal {
+                    drop(name);
+                    self.refund(charge);
+                }
+                self.drop_fused(*batch);
                 self.settings.commit();
                 self.end();
                 wire::message(out, b'2', |_| {})?;
                 complete(out, "INSERT 0 1")?;
                 Ok(Flow::Done)
             }
-            AfterCommit::ReplicatedSimpleQuery { sql, _held } => {
-                let flow = self.run_simple_query_body(&sql, out)?;
+            AfterCommit::ReplicatedSimpleQuery { sql, held } => {
+                let flow = self.run_simple_query_body(&sql, out);
                 drop(sql);
-                drop(_held);
+                self.refund(held);
+                let flow = flow?;
                 self.launch_commit(flow, out)
             }
-            AfterCommit::ReplicatedExtended { msg, _held } => {
-                let flow = self.dispatch_owned_extended(*msg, out)?;
-                drop(_held);
+            AfterCommit::ReplicatedExtended { msg, held } => {
+                let flow = self.dispatch_owned_extended(*msg, out);
+                self.refund(held);
+                let flow = flow?;
                 self.launch_commit(flow, out)
             }
             AfterCommit::ReplicatedAgain { again, .. } => self.start_again(again, out),
@@ -5204,7 +5610,7 @@ impl Executor {
     /// Reserves `Use::Sessions` budget room for buffered rows via the session's [`Lease`].
     fn reserve_session_bytes(
         &self,
-        held: &mut Vec<LeasedCharge>,
+        held: &mut HeldBytes,
         bytes: &mut usize,
         charged: &mut usize,
         added_bytes: usize,
@@ -5217,9 +5623,7 @@ impl Executor {
         let deficit = needed.saturating_sub(*charged);
         let grant = deficit.max(*charged);
         if let Ok(charge) = self.lease_charge(grant) {
-            if let Some(charge) = charge {
-                held.push(charge);
-            }
+            held.add(charge);
             *charged = charged.saturating_add(grant);
             *bytes = needed;
             return Ok(());
@@ -5227,9 +5631,40 @@ impl Executor {
         if grant > deficit
             && let Ok(charge) = self.lease_charge(deficit)
         {
-            if let Some(charge) = charge {
-                held.push(charge);
-            }
+            held.add(charge);
+            *charged = charged.saturating_add(deficit);
+            *bytes = needed;
+            return Ok(());
+        }
+        Err(PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
+            .with_detail(format!("Failed on request of size {deficit}.")))
+    }
+
+    /// Scoped RAII variant of [`Self::reserve_session_bytes`] for stack-local row collection.
+    fn reserve_scoped_session_bytes<'a>(
+        &'a self,
+        held: &mut ScopedLease<'a>,
+        bytes: &mut usize,
+        charged: &mut usize,
+        added_bytes: usize,
+    ) -> Result<(), PgError> {
+        let needed = bytes.saturating_add(added_bytes);
+        if needed <= *charged {
+            *bytes = needed;
+            return Ok(());
+        }
+        let deficit = needed.saturating_sub(*charged);
+        let grant = deficit.max(*charged);
+        if let Ok(charge) = self.lease_scoped(grant) {
+            held.add(charge);
+            *charged = charged.saturating_add(grant);
+            *bytes = needed;
+            return Ok(());
+        }
+        if grant > deficit
+            && let Ok(charge) = self.lease_scoped(deficit)
+        {
+            held.add(charge);
             *charged = charged.saturating_add(deficit);
             *bytes = needed;
             return Ok(());
@@ -5240,16 +5675,20 @@ impl Executor {
 
     /// Records a completed fused row's portal in `self.portals` when inside an active block so
     /// subsequent `Describe`/`Close`/duplicate-`Bind` messages match PostgreSQL 19 verbatim.
-    fn record_fused_portal(&mut self, portal: Option<(String, Option<LeasedCharge>)>) {
+    fn record_fused_portal(&mut self, portal: Option<(String, HeldBytes)>) {
         if self.block == Block::None {
+            if let Some((name, charge)) = portal {
+                drop(name);
+                self.refund(charge);
+            }
             return;
         }
         match portal {
             None => {
-                self.portals.insert("", Portal::undefined());
+                self.insert_portal("", Portal::undefined());
             }
             Some((name, charge)) => {
-                self.portals.insert(&name, Portal::done_with_charge(charge));
+                self.insert_portal(&name, Portal::done_with_charge(charge));
             }
         }
     }
@@ -5257,9 +5696,9 @@ impl Executor {
     /// Materializes a pending unexecuted `Bind` into `self.portals` and emits its `BindComplete`.
     fn materialize_pending_bound(
         &mut self,
-        plan: Rc<FusedInsertPlan>,
+        plan: Arc<FusedInsertPlan>,
         pending: PendingBound,
-        mut carried_held: Vec<LeasedCharge>,
+        mut carried_held: HeldBytes,
         out: &mut Vec<u8>,
     ) -> Result<(), PgError> {
         let PendingBound {
@@ -5270,27 +5709,31 @@ impl Executor {
         } = pending;
         if self.block != Block::None {
             if carried_held.is_empty() {
-                let extra_bytes = if portal_charge.is_some() {
+                let extra_bytes = if !portal_charge.is_empty() {
                     bytes
                 } else {
                     std::mem::size_of::<Portal>()
                         .saturating_add(portal.len())
                         .saturating_add(bytes)
                 };
-                if let Some(charge) = self.lease_charge(extra_bytes)? {
-                    carried_held.push(charge);
+                match self.lease_charge(extra_bytes) {
+                    Ok(charge) => carried_held.add(charge),
+                    Err(err) => {
+                        drop(values);
+                        drop(portal);
+                        self.refund(portal_charge);
+                        self.refund(carried_held);
+                        return Err(err);
+                    }
                 }
             }
-            if let Some(charge) = portal_charge {
-                carried_held.push(charge);
-            }
-            self.portals
-                .insert(&portal, Portal::fused_insert(plan, values, carried_held));
+            carried_held.add(portal_charge);
+            self.insert_portal(&portal, Portal::fused_insert(plan, values, carried_held));
         } else {
             drop(values);
             drop(portal);
-            drop(portal_charge);
-            drop(carried_held);
+            self.refund(portal_charge);
+            self.refund(carried_held);
         }
         out.extend_from_slice(&wire::BIND_COMPLETE);
         Ok(())
@@ -5304,6 +5747,7 @@ impl Executor {
         };
         if batch.rows.is_empty() {
             let FusedBatch {
+                prepared,
                 plan,
                 bound,
                 fallback_charge,
@@ -5315,19 +5759,20 @@ impl Executor {
             drop(rows);
             drop(named_portals);
             drop(fallback_charge);
+            self.unpin_prepared(prepared);
             if let Some(pending) = bound {
                 if let Err(error) = self.materialize_pending_bound(plan, pending, held, out) {
                     self.refused(&error, out)?;
                     return Ok(FlushOutcome::Refused);
                 }
             } else {
-                drop(held);
+                self.refund(held);
             }
             return Ok(FlushOutcome::Done);
         }
 
         let Some(conn) = self.conn.as_ref().map(Arc::clone) else {
-            drop(batch);
+            self.drop_fused(batch);
             wire::error_response(out, &retired_connection_error())?;
             return Ok(FlushOutcome::Fatal);
         };
@@ -5363,12 +5808,26 @@ impl Executor {
         };
         match bulk {
             Some(Ok(_)) => {
+                let mut write_err = None;
                 for row in batch.rows.drain(..) {
-                    wire::message(out, b'2', |_| {})?;
-                    complete(out, "INSERT 0 1")?;
+                    if let Err(err) =
+                        wire::message(out, b'2', |_| {}).and_then(|()| complete(out, "INSERT 0 1"))
+                    {
+                        if let Some((name, charge)) = row.portal {
+                            drop(name);
+                            self.refund(charge);
+                        }
+                        write_err = Some(err);
+                        break;
+                    }
                     self.record_fused_portal(row.portal);
                 }
+                if let Some(err) = write_err {
+                    self.drop_fused(batch);
+                    return Err(err);
+                }
                 let FusedBatch {
+                    prepared,
                     plan,
                     rows,
                     bound,
@@ -5377,14 +5836,15 @@ impl Executor {
                     held,
                     ..
                 } = batch;
-                // Free-before-refund: release row allocations before dropping `Budget` charges.
+                // Free-before-refund: release row allocations before refunding `Budget` charges.
                 drop(rows);
                 drop(named_portals);
                 drop(fallback_charge);
-                drop(held);
+                self.refund(held);
+                self.unpin_prepared(prepared);
                 if let Some(pending) = bound
                     && let Err(error) =
-                        self.materialize_pending_bound(plan, pending, Vec::new(), out)
+                        self.materialize_pending_bound(plan, pending, HeldBytes::ZERO, out)
                 {
                     self.refused(&error, out)?;
                     return Ok(FlushOutcome::Refused);
@@ -5396,6 +5856,7 @@ impl Executor {
                 // failed (preserving row 0's `BindComplete`), or `bulk_insert_rows` rolled back its
                 // statement savepoint on error or `RowTaken`.
                 let FusedBatch {
+                    prepared,
                     plan,
                     rows,
                     bound,
@@ -5405,6 +5866,7 @@ impl Executor {
                     ..
                 } = batch;
                 drop(named_portals);
+                self.unpin_prepared(prepared);
                 let replay = Box::new(FusedReplay {
                     plan,
                     remaining: VecDeque::from(rows),
@@ -5441,7 +5903,12 @@ impl Executor {
             if let Some(in_progress) = running.take() {
                 match self.change(in_progress, out) {
                     Ok(()) => {
-                        replay.remaining.pop_front();
+                        if let Some(row) = replay.remaining.pop_front()
+                            && let Some((name, charge)) = row.portal
+                        {
+                            drop(name);
+                            self.refund(charge);
+                        }
                         replay.front_bind_emitted = false;
                         continue;
                     }
@@ -5455,7 +5922,7 @@ impl Executor {
                         });
                     }
                     Err(Stop::Refused(error)) => {
-                        drop(replay);
+                        self.drop_fused_replay(replay);
                         self.refused(&error, out)?;
                         return Ok(ReplayOutcome::Refused);
                     }
@@ -5465,14 +5932,17 @@ impl Executor {
                         | Stop::CommitEnd
                         | Stop::ReplicatedOidFloor { .. },
                     ) => {
-                        drop(replay);
+                        self.drop_fused_replay(replay);
                         self.refused(&internal("unexpected stop during fused replay"), out)?;
                         return Ok(ReplayOutcome::Refused);
                     }
                 }
             }
             if !replay.front_bind_emitted {
-                wire::message(out, b'2', |_| {})?;
+                if let Err(err) = wire::message(out, b'2', |_| {}) {
+                    self.drop_fused_replay(replay);
+                    return Err(err);
+                }
                 let portal = replay
                     .remaining
                     .front_mut()
@@ -5487,12 +5957,17 @@ impl Executor {
             let ran = (|| -> Result<(), Stop> {
                 self.ensure_transaction()?;
                 self.take_snapshot()?;
-                let stmt = self.begin_fused_change(Rc::clone(&replay.plan), values)?;
+                let stmt = self.begin_fused_change(Arc::clone(&replay.plan), values)?;
                 self.change(stmt, out)
             })();
             match ran {
                 Ok(()) => {
-                    replay.remaining.pop_front();
+                    if let Some(row) = replay.remaining.pop_front()
+                        && let Some((name, charge)) = row.portal
+                    {
+                        drop(name);
+                        self.refund(charge);
+                    }
                     replay.front_bind_emitted = false;
                 }
                 Err(Stop::Wait {
@@ -5505,7 +5980,7 @@ impl Executor {
                     });
                 }
                 Err(Stop::Refused(error)) => {
-                    drop(replay);
+                    self.drop_fused_replay(replay);
                     self.refused(&error, out)?;
                     return Ok(ReplayOutcome::Refused);
                 }
@@ -5515,7 +5990,7 @@ impl Executor {
                     | Stop::CommitEnd
                     | Stop::ReplicatedOidFloor { .. },
                 ) => {
-                    drop(replay);
+                    self.drop_fused_replay(replay);
                     self.refused(&internal("unexpected stop during fused replay"), out)?;
                     return Ok(ReplayOutcome::Refused);
                 }
@@ -5532,11 +6007,11 @@ impl Executor {
         } = *replay;
         drop(remaining);
         drop(fallback_charge);
-        drop(held);
+        self.refund(held);
         if let Some(pending) = bound
-            && let Err(error) = self.materialize_pending_bound(plan, pending, Vec::new(), out)
+            && let Err(error) = self.materialize_pending_bound(plan, pending, HeldBytes::ZERO, out)
         {
-            drop(after);
+            self.drop_deferred_barrier(after);
             self.refused(&error, out)?;
             return Ok(ReplayOutcome::Refused);
         }
@@ -5563,9 +6038,12 @@ impl Executor {
             }
             Err(error) => {
                 if let Some(running) = running {
-                    self.undo(running)?;
+                    let undone_res = self.undo(running);
+                    self.drop_fused_replay(replay);
+                    undone_res?;
+                } else {
+                    self.drop_fused_replay(replay);
                 }
-                drop(replay);
                 self.refused(&error, out)?;
                 Ok(Flow::Refused)
             }
@@ -5587,7 +6065,7 @@ impl Executor {
             portal: portal.to_owned(),
             statement: statement.to_owned(),
             raw_values: raw.to_vec(),
-            _held: held,
+            held,
         })
     }
 
@@ -5599,10 +6077,10 @@ impl Executor {
         match after {
             DeferredBarrier::None => Ok(Flow::Done),
             DeferredBarrier::Sync => self.finish_sync(out),
-            DeferredBarrier::SimpleQuery { sql, _held } => {
+            DeferredBarrier::SimpleQuery { sql, held } => {
                 let res = self.run_simple_query_body(&sql, out);
                 drop(sql);
-                drop(_held);
+                self.refund(held);
                 self.release_idle_lease();
                 res
             }
@@ -5610,13 +6088,13 @@ impl Executor {
                 statement,
                 sql,
                 types,
-                _held,
+                held,
             } => {
                 let res = self.parse(&statement, &sql, &types, out);
                 drop(statement);
                 drop(sql);
                 drop(types);
-                drop(_held);
+                self.refund(held);
                 let flow = self.finish_extended_unit(res, out);
                 self.release_idle_lease();
                 flow
@@ -5625,13 +6103,13 @@ impl Executor {
                 portal,
                 statement,
                 raw_values,
-                _held,
+                held,
             } => {
                 let res = self.bind(&portal, &statement, Values::from_bytes(&raw_values), out);
                 drop(portal);
                 drop(statement);
                 drop(raw_values);
-                drop(_held);
+                self.refund(held);
                 let flow = self.finish_extended_unit(res, out);
                 self.release_idle_lease();
                 flow
@@ -5639,27 +6117,27 @@ impl Executor {
             DeferredBarrier::Execute {
                 portal,
                 max_rows,
-                _held,
+                held,
             } => {
                 let ran = self.execute(&portal, max_rows, out);
                 let flow = self.executed(&portal, ran, out);
                 drop(portal);
-                drop(_held);
+                self.refund(held);
                 self.release_idle_lease();
                 flow
             }
-            DeferredBarrier::Describe { object, _held } => {
+            DeferredBarrier::Describe { object, held } => {
                 let res = self.describe(object.as_ref(), out);
                 drop(object);
-                drop(_held);
+                self.refund(held);
                 let flow = self.finish_extended_unit(res, out);
                 self.release_idle_lease();
                 flow
             }
-            DeferredBarrier::Close { object, _held } => {
+            DeferredBarrier::Close { object, held } => {
                 let res = self.close(object.as_ref(), out);
                 drop(object);
-                drop(_held);
+                self.refund(held);
                 let flow = self.finish_extended_unit(res, out);
                 self.release_idle_lease();
                 flow
@@ -5680,7 +6158,7 @@ impl Executor {
 
     fn run_simple_query_body(&mut self, sql: &str, out: &mut Vec<u8>) -> Result<Flow, PgError> {
         // drop_unnamed_stmt (postgres.c:1067), and the transaction of messages no Sync has ended.
-        self.unnamed = None;
+        self.prepared.clear_unnamed(self.lease.as_ref());
         if self.block == Block::Started {
             self.start_command()?;
         }
@@ -5818,7 +6296,7 @@ impl Executor {
                 foreign_keys_enabled: conn.foreign_keys_enabled(),
             },
         );
-        self.portals.remove("");
+        self.close_portal("");
         let Some(coalescer) = self.coalescer.as_ref() else {
             return Ok(Err(query));
         };
@@ -5858,7 +6336,7 @@ impl Executor {
         if batch.rows.len() != 1 || batch.bound.is_some() {
             return Ok(None);
         }
-        let plan = Rc::clone(&batch.plan);
+        let plan = Arc::clone(&batch.plan);
         let Some(conn) = self.conn.as_ref().map(Arc::clone) else {
             return Ok(None);
         };
@@ -5874,7 +6352,10 @@ impl Executor {
         let cache_hit = self.coalesce_cache.extended.as_ref().is_some_and(|cached| {
             cached.staging.schema_version == cur_schema_version
                 && cached.key.foreign_keys_enabled == fk_enabled
-                && cached.plan.upgrade().is_some_and(|p| Rc::ptr_eq(&p, &plan))
+                && cached
+                    .plan
+                    .upgrade()
+                    .is_some_and(|p| Arc::ptr_eq(&p, &plan))
         });
 
         if !cache_hit {
@@ -5917,7 +6398,7 @@ impl Executor {
                 },
             );
             self.coalesce_cache.extended = Some(CachedExtendedCoalesce {
-                plan: Rc::downgrade(&plan),
+                plan: Arc::downgrade(&plan),
                 key,
                 staging,
             });
@@ -5933,7 +6414,7 @@ impl Executor {
         // Release the session-side `Use::Sessions` staging charge before taking `Use::Queues` so
         // tight memory budgets never double-charge a queued row.
         batch.fallback_charge = None;
-        batch.held.clear();
+        self.refund(batch.held.take());
         batch.bytes = 0;
         batch.charged = 0;
         self.release_idle_lease();
@@ -5960,8 +6441,11 @@ impl Executor {
                 Ok(Some(Flow::Committing))
             }
             Err(error) => {
-                drop(portal);
-                drop(batch);
+                if let Some((name, charge)) = portal {
+                    drop(name);
+                    self.refund(charge);
+                }
+                self.drop_fused(batch);
                 wire::message(out, b'2', |_| {})?;
                 self.refused(&error, out)?;
                 Ok(Some(Flow::Done))
@@ -5992,8 +6476,11 @@ impl Executor {
                         Ok(Flow::Done)
                     }
                     AfterCommit::CoalesceSync { batch, row_portal } => {
-                        drop(row_portal);
-                        drop(batch);
+                        if let Some((name, charge)) = row_portal {
+                            drop(name);
+                            self.refund(charge);
+                        }
+                        self.drop_fused(*batch);
                         self.settings.commit();
                         self.end();
                         wire::message(out, b'2', |_| {})?;
@@ -6012,8 +6499,11 @@ impl Executor {
                         Ok(Flow::Done)
                     }
                     AfterCommit::CoalesceSync { batch, row_portal } => {
-                        drop(row_portal);
-                        drop(batch);
+                        if let Some((name, charge)) = row_portal {
+                            drop(name);
+                            self.refund(charge);
+                        }
+                        self.drop_fused(*batch);
                         self.end();
                         wire::message(out, b'2', |_| {})?;
                         wire::error_response(out, &error)?;
@@ -6031,8 +6521,11 @@ impl Executor {
                         Ok(Flow::Done)
                     }
                     AfterCommit::CoalesceSync { batch, row_portal } => {
-                        drop(row_portal);
-                        drop(batch);
+                        if let Some((name, charge)) = row_portal {
+                            drop(name);
+                            self.refund(charge);
+                        }
+                        self.drop_fused(*batch);
                         self.end();
                         wire::message(out, b'2', |_| {})?;
                         complete(out, "INSERT 0 1")?;
@@ -6084,7 +6577,7 @@ impl Executor {
                 }
             },
             CoalesceOutcome::WorkerUnwound => {
-                drop(then);
+                self.drop_after_commit(then);
                 drop(charge);
                 self.retire();
                 wire::error_response(out, &retired_connection_error())?;
@@ -6112,7 +6605,7 @@ impl Executor {
                 return self.launch_commit(Flow::Committing, out);
             }
             if !self.replicated_deferred_out.is_empty() {
-                let deferred = self.replicated_deferred_out.take();
+                let deferred = self.replicated_deferred_out.take(self.lease.as_ref());
                 out.extend_from_slice(&deferred);
             }
             if let Err(error) = self.commit_block() {
@@ -6221,7 +6714,7 @@ impl Executor {
             }
         }
         if !self.replicated_deferred_out.is_empty() {
-            let mut ordered = self.replicated_deferred_out.take();
+            let mut ordered = self.replicated_deferred_out.take(self.lease.as_ref());
             ordered.extend_from_slice(out.get(sent..).unwrap_or_default());
             out.truncate(sent);
             out.extend_from_slice(&ordered);
@@ -6252,7 +6745,7 @@ impl Executor {
             AfterCommit::QueryEnd {
                 mut query,
                 mut deferred,
-                _held,
+                held,
             } => match query.began {
                 Some(began) if open(&mut query.until) => {
                     deferred.truncate(began.answered);
@@ -6260,16 +6753,18 @@ impl Executor {
                         return Err(Box::new(AfterCommit::QueryEnd {
                             query,
                             deferred,
-                            _held,
+                            held,
                         }));
                     }
+                    drop(deferred);
+                    self.refund(held);
                     query.at = began.at;
                     Ok(Again::Query(query))
                 }
                 _ => Err(Box::new(AfterCommit::QueryEnd {
                     query,
                     deferred,
-                    _held,
+                    held,
                 })),
             },
             AfterCommit::Sync => {
@@ -6334,11 +6829,11 @@ impl Executor {
                 self.run_query(query, None, out)
             }
             Again::Execute(lone) => {
-                self.replicated_deferred_out.clear();
+                self.replicated_deferred_out.clear(self.lease.as_ref());
                 let ready = match self.portals.remove(&lone.portal) {
                     Some(mut portal) => {
                         let ready = portal.rewind();
-                        self.portals.insert(&lone.portal, portal);
+                        self.insert_portal(&lone.portal, portal);
                         ready
                     }
                     None => false,
@@ -6406,14 +6901,12 @@ impl Executor {
                             .len()
                             .saturating_add(sql.len())
                             .saturating_add(std::mem::size_of_val(types.as_slice()));
-                        let barrier =
-                            self.lease_charge(bytes)
-                                .map(|_held| DeferredBarrier::Parse {
-                                    statement: statement.to_owned(),
-                                    sql: sql.to_owned(),
-                                    types,
-                                    _held,
-                                });
+                        let barrier = self.lease_charge(bytes).map(|held| DeferredBarrier::Parse {
+                            statement: statement.to_owned(),
+                            sql: sql.to_owned(),
+                            types,
+                            held,
+                        });
                         return self.suspend_fused(holder, replay, running, barrier, out);
                     }
                 }
@@ -6440,9 +6933,9 @@ impl Executor {
                         };
                         let barrier =
                             self.lease_charge(bytes)
-                                .map(|_held| DeferredBarrier::Describe {
+                                .map(|held| DeferredBarrier::Describe {
                                     object: owned,
-                                    _held,
+                                    held,
                                 });
                         return self.suspend_fused(holder, replay, running, barrier, out);
                     }
@@ -6468,12 +6961,10 @@ impl Executor {
                                 (OwnedObject::Portal(name.to_owned()), name.len())
                             }
                         };
-                        let barrier =
-                            self.lease_charge(bytes)
-                                .map(|_held| DeferredBarrier::Close {
-                                    object: owned,
-                                    _held,
-                                });
+                        let barrier = self.lease_charge(bytes).map(|held| DeferredBarrier::Close {
+                            object: owned,
+                            held,
+                        });
                         return self.suspend_fused(holder, replay, running, barrier, out);
                     }
                 }
@@ -6496,14 +6987,15 @@ impl Executor {
         let candidate = if self.block == Block::Failed || self.read_only || self.replica.is_some() {
             None
         } else {
-            self.fetched(statement).ok().and_then(|prepared| {
-                let plan = prepared.fused.as_ref().map(Rc::clone)?;
+            self.fetched_id(statement).ok().and_then(|prepared_id| {
+                let prepared = self.prepared.get(prepared_id)?;
+                let plan = prepared.fused.as_ref().map(Arc::clone)?;
                 let schema_ok = self.conn_opt().is_some_and(|conn| {
                     conn.maybe_update_schema();
                     conn.schema_version() == plan.schema_version
                 });
                 if schema_ok {
-                    Some((prepared, plan))
+                    Some((prepared_id, plan))
                 } else {
                     None
                 }
@@ -6513,9 +7005,9 @@ impl Executor {
         let must_flush = match (&self.fused, &candidate) {
             (None, _) => false,
             (Some(_), None) => true,
-            (Some(batch), Some((prepared, _))) => {
+            (Some(batch), Some((prepared_id, _))) => {
                 batch.bound.is_some()
-                    || !Rc::ptr_eq(&batch.prepared, prepared)
+                    || batch.prepared != *prepared_id
                     || (!portal.is_empty()
                         && (self.portals.contains_key(portal)
                             || batch.named_portals.contains(portal)))
@@ -6537,37 +7029,43 @@ impl Executor {
             }
         }
 
-        let Some((prepared, plan)) =
+        let Some((prepared_id, plan)) =
             candidate.filter(|_| portal.is_empty() || !self.portals.contains_key(portal))
         else {
             let done = self.bind(portal, statement, Values::from_bytes(raw), out);
             return self.finish_extended_unit(done, out);
         };
 
-        let row_values =
-            match self.decode_fused_bind(&prepared, &plan, portal, Values::from_bytes(raw)) {
-                Ok(row) => row,
-                Err(_) => {
-                    // Flush any previously buffered rows FIRST so earlier Executes emit their
-                    // `BindComplete + CommandComplete` (or earlier error) before this Bind fails.
-                    match self.flush_fused(out)? {
-                        FlushOutcome::Done => {
-                            let done = self.bind(portal, statement, Values::from_bytes(raw), out);
-                            return self.finish_extended_unit(done, out);
-                        }
-                        FlushOutcome::Refused => return Ok(Flow::Refused),
-                        FlushOutcome::Fatal => return Ok(Flow::Fatal),
-                        FlushOutcome::Waiting {
-                            holder,
-                            replay,
-                            running,
-                        } => {
-                            let barrier = self.defer_bind(portal, statement, raw);
-                            return self.suspend_fused(holder, replay, running, barrier, out);
-                        }
+        let decoded = self
+            .prepared
+            .get(prepared_id)
+            .ok_or_else(|| internal("prepared statement disappeared during fused bind"))
+            .and_then(|prepared| {
+                self.decode_fused_bind(prepared, &plan, portal, Values::from_bytes(raw))
+            });
+        let row_values = match decoded {
+            Ok(row) => row,
+            Err(_) => {
+                // Flush any previously buffered rows FIRST so earlier Executes emit their
+                // `BindComplete + CommandComplete` (or earlier error) before this Bind fails.
+                match self.flush_fused(out)? {
+                    FlushOutcome::Done => {
+                        let done = self.bind(portal, statement, Values::from_bytes(raw), out);
+                        return self.finish_extended_unit(done, out);
+                    }
+                    FlushOutcome::Refused => return Ok(Flow::Refused),
+                    FlushOutcome::Fatal => return Ok(Flow::Fatal),
+                    FlushOutcome::Waiting {
+                        holder,
+                        replay,
+                        running,
+                    } => {
+                        let barrier = self.defer_bind(portal, statement, raw);
+                        return self.suspend_fused(holder, replay, running, barrier, out);
                     }
                 }
-            };
+            }
+        };
 
         let pending_bytes = stored_row_bytes(&row_values);
         let row_size = fused_row_bytes(&plan, &row_values);
@@ -6577,7 +7075,7 @@ impl Executor {
             std::mem::size_of::<Portal>().saturating_add(portal.len())
         };
 
-        let mut portal_charge = None;
+        let mut portal_charge = HeldBytes::ZERO;
         if let Some(mut batch) = self.fused.take() {
             let reserved = self
                 .reserve_fused_bytes(&mut batch, row_size)
@@ -6585,7 +7083,7 @@ impl Executor {
                     if portal_size > 0 {
                         self.lease_charge(portal_size)
                     } else {
-                        Ok(None)
+                        Ok(HeldBytes::ZERO)
                     }
                 });
             match reserved {
@@ -6611,7 +7109,7 @@ impl Executor {
                 }
                 Err(_) => {
                     drop(row_values);
-                    drop(batch);
+                    self.drop_fused(batch);
                     let done = self.bind(portal, statement, Values::from_bytes(raw), out);
                     return self.finish_extended_unit(done, out);
                 }
@@ -6630,7 +7128,7 @@ impl Executor {
                     Ok(charge) => portal_charge = charge,
                     Err(_) => {
                         drop(row_values);
-                        drop(batch_charge);
+                        self.refund(batch_charge);
                         let done = self.bind(portal, statement, Values::from_bytes(raw), out);
                         return self.finish_extended_unit(done, out);
                     }
@@ -6638,16 +7136,17 @@ impl Executor {
             }
             if let Err(error) = self.start_command().and_then(|()| self.take_snapshot()) {
                 drop(row_values);
-                drop(batch_charge);
-                drop(portal_charge);
+                self.refund(batch_charge);
+                self.refund(portal_charge);
                 self.refused(&error, out)?;
                 return Ok(Flow::Refused);
             }
             if portal.is_empty() {
-                self.portals.remove("");
+                self.close_portal("");
             }
+            self.prepared.pin(prepared_id);
             self.fused = Some(FusedBatch {
-                prepared,
+                prepared: prepared_id,
                 plan,
                 rows: Vec::new(),
                 bound: Some(PendingBound {
@@ -6660,7 +7159,7 @@ impl Executor {
                 bytes: initial,
                 charged: initial,
                 fallback_charge: None,
-                held: batch_charge.into_iter().collect(),
+                held: batch_charge,
             });
             return Ok(Flow::Done);
         }
@@ -6669,7 +7168,7 @@ impl Executor {
             // Never discard prior deferred rows without emitting their replies: flush first, then
             // handle this Bind via the standard non-fused path.
             drop(row_values);
-            drop(portal_charge);
+            self.refund(portal_charge);
             return match self.flush_fused(out)? {
                 FlushOutcome::Done => {
                     let done = self.bind(portal, statement, Values::from_bytes(raw), out);
@@ -6688,7 +7187,7 @@ impl Executor {
             };
         }
         if portal.is_empty() {
-            self.portals.remove("");
+            self.close_portal("");
         }
         if let Some(batch) = self.fused.as_mut() {
             batch.bound = Some(PendingBound {
@@ -6720,6 +7219,7 @@ impl Executor {
             && let Some(pending) = batch.bound.take()
         {
             let row_portal = if pending.portal.is_empty() {
+                pending.portal_charge.refund(self.lease.as_ref());
                 None
             } else {
                 batch.named_portals.insert(pending.portal.clone());
@@ -6743,10 +7243,10 @@ impl Executor {
             } => {
                 let barrier =
                     self.lease_charge(portal.len())
-                        .map(|_held| DeferredBarrier::Execute {
+                        .map(|held| DeferredBarrier::Execute {
                             portal: portal.to_owned(),
                             max_rows,
-                            _held,
+                            held,
                         });
                 return self.suspend_fused(holder, replay, running, barrier, out);
             }
@@ -6781,7 +7281,7 @@ enum ReplayOutcome {
 /// backend exits, REL_19_0 src/backend/access/transam/xact.c).
 impl Drop for Executor {
     fn drop(&mut self) {
-        self.fused = None;
+        self.clear_fused();
         if let Some(committing) = self.committing.take() {
             // While a commit is in flight on a worker thread, the worker owns `conn` until its
             // commit (and rollback on error) completes; dropping `committing` marks the slot
@@ -6791,17 +7291,12 @@ impl Drop for Executor {
                     // The programs kept on `conn` go with the commit, let go by the worker
                     // once it has ended, never beside it on this thread: those of its prepared
                     // statements, and of those only an open portal still holds.
-                    pending.held = self
-                        .unnamed
-                        .iter()
-                        .chain(self.named.values())
-                        .filter_map(|prepared| prepared.take_kept())
-                        .chain(self.portals.values().filter_map(Portal::take_kept))
-                        .collect();
+                    pending.held = self.prepared.take_all_kept();
                     drop(pending);
+                    self.drop_after_commit(committing.then);
                     self.block = Block::None;
                     self.queried = false;
-                    self.portals.clear();
+                    self.clear_portals();
                     self.fresh.clear();
                     self.settings.rollback();
                     return;
@@ -6810,23 +7305,19 @@ impl Drop for Executor {
                     if let Some(coalescer) = &self.coalescer {
                         coalescer.abandon(ticket);
                     }
-                    drop(committing);
+                    self.drop_committing(committing);
                 }
                 CommitState::Queued
                 | CommitState::RaftReadIndex { .. }
                 | CommitState::RaftCommit { .. }
                 | CommitState::RaftOidFloor { .. } => {
-                    drop(committing);
+                    self.drop_committing(committing);
                 }
             }
         }
         self.stop_waiting();
-        if let Some(Stopped {
-            running: Some(running),
-            ..
-        }) = self.stopped.take()
-        {
-            drop(running.statement);
+        if let Some(stopped) = self.stopped.take() {
+            self.drop_stopped(stopped);
         }
         if let (Some(spent), Some(rep)) = (self.end_returning_oid(), self.replica.as_ref()) {
             let _ = rep
@@ -7065,18 +7556,27 @@ impl Executor {
                     let held = match self.lease_charge(staged_len) {
                         Ok(held) => held,
                         Err(error) => {
-                            self.committing = None;
+                            if let Some(committing) = self.committing.take() {
+                                self.drop_committing(committing);
+                            }
                             drop(staged);
                             return self.refuse_or_replicate_oid(&error, Flow::Done, out);
                         }
                     };
                     if let Some(committing) = self.committing.as_deref_mut()
                         && let AfterCommit::QueryEnd {
-                            deferred, _held, ..
+                            deferred,
+                            held: slot_held,
+                            ..
                         } = &mut committing.then
                     {
                         *deferred = staged;
-                        *_held = held;
+                        let old = slot_held.take();
+                        *slot_held = held;
+                        self.refund(old);
+                    } else {
+                        drop(staged);
+                        self.refund(held);
                     }
                 } else {
                     out.extend_from_slice(&staged);
@@ -7207,13 +7707,13 @@ impl Statements for Executor {
                             },
                             then: AfterCommit::ReplicatedSimpleQuery {
                                 sql: sql.to_owned(),
-                                _held: held,
+                                held,
                             },
                         }));
                         return Ok(Flow::Committing);
                     }
                     Err(refusal) => {
-                        drop(held);
+                        self.refund(held);
                         let mapped = refusal_to_pg_error(refusal);
                         return self.refuse_or_replicate_oid(&mapped, Flow::Done, out);
                     }
@@ -7231,9 +7731,9 @@ impl Statements for Executor {
             } => {
                 let barrier =
                     self.lease_charge(sql.len())
-                        .map(|_held| DeferredBarrier::SimpleQuery {
+                        .map(|held| DeferredBarrier::SimpleQuery {
                             sql: sql.to_owned(),
-                            _held,
+                            held,
                         });
                 return self.suspend_fused(holder, replay, running, barrier, out);
             }
@@ -7258,7 +7758,7 @@ impl Statements for Executor {
                     Message::Execute { portal, .. } => self
                         .portals
                         .get(portal)
-                        .is_some_and(Portal::runs_at_execute),
+                        .is_some_and(|p| p.runs_at_execute(&self.prepared)),
                     Message::Parse { .. } | Message::Describe(_) | Message::Close(_) => false,
                 };
             if self.block != Block::Failed
@@ -7317,14 +7817,14 @@ impl Statements for Executor {
                             },
                             then: AfterCommit::ReplicatedExtended {
                                 msg: Box::new(owned),
-                                _held: held,
+                                held,
                             },
                         }));
                         return Ok(Flow::Committing);
                     }
                     Err(refusal) => {
                         drop(owned);
-                        drop(held);
+                        self.refund(held);
                         let mapped = refusal_to_pg_error(refusal);
                         return self.refuse_or_replicate_oid(&mapped, Flow::Refused, out);
                     }
@@ -7349,15 +7849,21 @@ impl Statements for Executor {
         {
             return Ok(None);
         }
-        let Ok(prepared) = self.fetched(unit.statement) else {
+        let Ok(prepared_id) = self.fetched_id(unit.statement) else {
             return Ok(None);
+        };
+        let (has_fused, kind) = {
+            let Some(prepared) = self.prepared.get(prepared_id) else {
+                return Ok(None);
+            };
+            (prepared.fused.is_some(), prepared.paired_kind())
         };
         // Preserve multi-row `FusedBatch` / `Coalescer` pipelining for `Bind+Execute` INSERTs
         // without `Describe`; libpq's `Bind+Describe+Execute` runs through the unified `WireTemplate`.
-        if prepared.fused.is_some() && !unit.describe {
+        if has_fused && !unit.describe {
             return Ok(None);
         }
-        let Some(kind) = prepared.paired_kind() else {
+        let Some(kind) = kind else {
             return Ok(None);
         };
         match kind {
@@ -7365,15 +7871,15 @@ impl Statements for Executor {
                 if self.block == Block::None
                     && unit.pipeline.is_some()
                     && let Some(flow) =
-                        self.try_bind_paired_select_amac_batch(&prepared, id, &unit, out)?
+                        self.try_bind_paired_select_amac_batch(prepared_id, id, &unit, out)?
                 {
                     return Ok(Some(flow));
                 }
-                let done = self.bind_paired_select(&prepared, id, unit, out);
+                let done = self.bind_paired_select(prepared_id, id, unit, out);
                 self.finish_extended_unit(done, out).map(Some)
             }
             PairedKind::Dml(command, id) => {
-                let ran = self.bind_paired_dml(&prepared, command, id, unit, out);
+                let ran = self.bind_paired_dml(prepared_id, command, id, unit, out);
                 let flow = self.executed("", ran, out)?;
                 self.launch_commit(flow, out).map(Some)
             }
@@ -7402,7 +7908,7 @@ impl Statements for Executor {
         let hold_uncommitted_implicit = self.replicated_spec.is_some()
             && matches!(self.block, Block::Started | Block::Implicit);
         if !hold_uncommitted_implicit && !self.replicated_deferred_out.is_empty() {
-            let deferred = self.replicated_deferred_out.take();
+            let deferred = self.replicated_deferred_out.take(self.lease.as_ref());
             out.extend_from_slice(&deferred);
         }
         self.replicated_rp = None;
@@ -7546,35 +8052,64 @@ impl Statements for Executor {
             if let Some(conn) = &self.conn {
                 conn.record_versioned_refusal();
             }
-            if let Some(running) = running {
-                self.undo(running)?;
-            }
+            let unpin = running
+                .as_ref()
+                .and_then(|r| r.keep.as_ref().map(|k| k.home));
+            let undo_res = running.map_or(Ok(()), |r| self.undo(r).map(|_| ()));
             let flow = match work {
                 Work::Query(_) => Flow::Done,
-                Work::Execute(_) | Work::FusedReplay(_) => Flow::Refused,
+                Work::Execute(_) => Flow::Refused,
+                Work::FusedReplay(replay) => {
+                    self.drop_fused_replay(replay);
+                    Flow::Refused
+                }
             };
-            drop(work);
+            if let Some(id) = unpin {
+                self.unpin_prepared(id);
+            }
+            undo_res?;
             return self.refuse_or_replicate_oid(&error, flow, out);
         }
         let flow = match work {
             Work::Query(query) => self.run_query(query, running, out)?,
             Work::Execute(name) => {
                 let ran = match running {
-                    Some(running) => match self.change(running, out) {
-                        Err(Stop::Wait {
-                            holder,
-                            running: None,
-                            undone: Some(undone),
-                        }) => match self.restore_undone_portal(&name, *undone) {
-                            Ok(()) => Err(Stop::Wait {
+                    Some(running) => {
+                        let pinned_home = running.keep.as_ref().map(|k| k.home);
+                        match self.change(running, out) {
+                            Err(Stop::Wait {
+                                holder,
+                                running: Some(running),
+                                undone,
+                            }) => Err(Stop::Wait {
+                                holder,
+                                running: Some(running),
+                                undone,
+                            }),
+                            Err(Stop::Wait {
                                 holder,
                                 running: None,
-                                undone: None,
-                            }),
-                            Err(error) => Err(error.into()),
-                        },
-                        other => other,
-                    },
+                                undone: Some(undone),
+                            }) => {
+                                // `restore_undone_portal` transfers `undone.home`'s pin into
+                                // `Portal.run` (and unpins on failure).
+                                match self.restore_undone_portal(&name, *undone) {
+                                    Ok(()) => Err(Stop::Wait {
+                                        holder,
+                                        running: None,
+                                        undone: None,
+                                    }),
+                                    Err(error) => Err(error.into()),
+                                }
+                            }
+                            other => {
+                                if let Some(id) = pinned_home {
+                                    self.unpin_prepared(id);
+                                }
+                                other
+                            }
+                        }
+                    }
                     None => self.execute(&name, 0, out),
                 };
                 if ran.is_ok() {
@@ -7647,6 +8182,32 @@ impl Statements for Executor {
 
     fn park(&mut self) {
         self.release_idle_lease();
+    }
+
+    fn can_migrate(&self) -> bool {
+        if self.block != Block::None
+            || !self.portals.is_empty()
+            || self.fused.is_some()
+            || self.committing.is_some()
+            || self.copying.is_some()
+            || self.stopped.is_some()
+            || self.wait_refused.is_some()
+            || self.replicated_spec.is_some()
+            || self.replicated_rp.is_some()
+            || !self.replicated_deferred_out.is_empty()
+            || self.replicated_lone.is_some()
+        {
+            return false;
+        }
+        let Some(conn) = self.conn.as_ref() else {
+            return false;
+        };
+        if !conn.get_auto_commit() {
+            return false;
+        }
+        let mark = self.mark();
+        let durable = self.durable();
+        (mark.ts == 0 || mark <= durable) && self.fence(mark).is_none()
     }
 }
 
@@ -7877,7 +8438,7 @@ fn next_locked_rowid(statement: &mut Statement) -> Result<Option<i64>, LimboErro
 /// budget stays charged until the rows are written to the wire and dropped.
 struct LockedRows {
     rows: Vec<Vec<Value>>,
-    _held: Vec<LeasedCharge>,
+    held: HeldBytes,
 }
 
 /// What a row's lock came to.
@@ -7919,6 +8480,11 @@ fn no_transaction(out: &mut Vec<u8>) -> Result<(), PgError> {
     let text = "there is no transaction in progress";
     wire::notice_response(out, "WARNING", "25P01", text)
 }
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<Executor>();
+};
 
 fn unsupported(what: &str) -> PgError {
     refusal(Error::unsupported(what), "")
