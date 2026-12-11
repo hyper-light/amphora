@@ -1522,12 +1522,15 @@ async fn drive_pg_session(
     // The charge for what `inbox` holds: exactly its length, taken from the shard's lockless
     // credit before it grows (zero `Arc` refcount churn and zero OS calls in steady state).
     let mut held: Option<ShardCharge<'_>> = None;
+    // Charge for fenced pipeline replies buffered past the shard-pooled `PQ_SEND_BUFFER_SIZE`
+    // (`AC-MB.1.1`); dropped as soon as `out` drains (`AC-MB.1.2`).
+    let mut out_held: Option<ShardCharge<'_>> = None;
     let mut auth_timer = policy
         .auth_deadline
         .filter(|_| !session.is_ready())
         .map(|d| Box::pin(sleep(nanos(d))));
     let mut last_read_short = false;
-    loop {
+    'session: loop {
         if let Drive::Await(total) = drive {
             let Some(conn) = transport.as_mut() else {
                 return Err(Ended::Tls("missing transport".to_owned()));
@@ -1669,11 +1672,24 @@ async fn drive_pg_session(
             fences.answered(&out, at);
         }
         // PostgreSQL sends when its send buffer fills (`PQ_SEND_BUFFER_SIZE`, REL_19_0
-        // src/backend/libpq/pqcomm.c) and otherwise before it waits for the client; so does this.
+        // src/backend/libpq/pqcomm.c). Flush any unfenced or already-durable prefix immediately;
+        // when remaining bytes wait on an in-flight durability flush, keep reading the pipeline
+        // under the process memory budget (`AC-MB.1.1`) instead of stalling on disk, waiting on
+        // the flush only if the budget refuses further growth.
         if out.len() >= PQ_SEND_BUFFER_SIZE
             && let Some(conn) = transport.as_mut()
         {
-            send(conn, &mut out, &mut fences, session).await?;
+            send_ready(conn, &mut out, &mut fences, session).await?;
+            if out.is_empty() {
+                release_oversized_out(&mut out, &mut out_held, &mut fences);
+            } else if out.len() >= PQ_SEND_BUFFER_SIZE {
+                let needed = out_budget_bytes(&out, &fences);
+                let room = !policy.charge_frames || charge_out(budget, &mut out_held, needed);
+                if !room {
+                    send(conn, &mut out, &mut fences, session).await?;
+                    release_oversized_out(&mut out, &mut out_held, &mut fences);
+                }
+            }
         }
         if auth_timer.is_some() && ready {
             auth_timer = None;
@@ -1700,6 +1716,7 @@ async fn drive_pg_session(
             Next::Flush => {
                 if let Some(conn) = transport.as_mut() {
                     send(conn, &mut out, &mut fences, session).await?;
+                    release_oversized_out(&mut out, &mut out_held, &mut fences);
                 }
             }
             // The end of the transaction it waits for wakes this task (docs/design/postgres.md
@@ -1710,7 +1727,15 @@ async fn drive_pg_session(
             Next::Wait => {
                 if let Some(conn) = transport.as_mut() {
                     send(conn, &mut out, &mut fences, session).await?;
-                    park(&mut inbox, &mut held, &mut out, conn, session);
+                    park(
+                        &mut inbox,
+                        &mut held,
+                        &mut out,
+                        &mut out_held,
+                        &mut fences,
+                        conn,
+                        session,
+                    );
                 }
                 fences
                     .waited(waited_out(session))
@@ -1723,7 +1748,15 @@ async fn drive_pg_session(
             // client, so what was answered before it waits for the burst's one write.
             Next::WaitCommit => {
                 if let Some(conn) = transport.as_mut() {
-                    park(&mut inbox, &mut held, &mut out, conn, session);
+                    park(
+                        &mut inbox,
+                        &mut held,
+                        &mut out,
+                        &mut out_held,
+                        &mut fences,
+                        conn,
+                        session,
+                    );
                 }
                 fences.waited(commit_done(session)).await;
                 drive = Drive::FinishCommit;
@@ -1733,9 +1766,14 @@ async fn drive_pg_session(
                     return Err(Ended::Tls("missing transport".to_owned()));
                 };
                 // A read shorter than the room it had took all the client had sent: once that is
-                // answered the answers leave and the session waits, where asking again would only find
-                // the socket empty. With nothing answered the client may still be sending, and is asked.
-                let answered = inbox.is_empty() && !out.is_empty() && last_read_short;
+                // answered with no fenced commits waiting, the answers leave and the session waits,
+                // where asking again would only find the socket empty. While fenced commits wait on
+                // durability, always drain the socket non-blocking first so TLS/pipelined bytes
+                // arrive into the same flush wave before arming the event-driven wait.
+                let answered = fences.waits.is_empty()
+                    && inbox.is_empty()
+                    && !out.is_empty()
+                    && last_read_short;
                 if !answered {
                     // Each read takes at least what PostgreSQL's one read takes
                     // (`PQ_RECV_BUFFER_SIZE`), so the frames a client sent together are stepped from
@@ -1772,7 +1810,7 @@ async fn drive_pg_session(
                         Ok(Some(n)) => {
                             last_read_short = n < spare_len;
                             inbox.filled(n);
-                            continue;
+                            continue 'session;
                         }
                         Ok(None) => {}
                         Err(error) => {
@@ -1785,19 +1823,173 @@ async fn drive_pg_session(
                     }
                 }
                 // What was answered goes out in one write before the session waits, and a session
-                // that waits holds no buffer it is not using.
+                // that waits holds no buffer it is not using. When replies are fenced on an
+                // in-flight durability flush, race OS socket readiness against earliest fence
+                // durability (pure event-driven, zero polling) so incoming pipeline bytes join
+                // the same flush wave.
                 let whole = inbox.is_empty() && !out.is_empty();
                 if fences.waits.is_empty() {
                     if !out.is_empty() {
                         conn.write(&out).await.map_err(map_tls_err)?;
                         out.clear();
                         fences.cycle = 0;
+                        release_oversized_out(&mut out, &mut out_held, &mut fences);
                     }
                 } else {
-                    send(conn, &mut out, &mut fences, session).await?;
+                    let mut read_more = false;
+                    loop {
+                        send_ready(conn, &mut out, &mut fences, session).await?;
+                        if out.is_empty() {
+                            release_oversized_out(&mut out, &mut out_held, &mut fences);
+                            break;
+                        }
+                        let Some(ts) = fences.holding(out.len()) else {
+                            break;
+                        };
+                        let room = if out.len() >= PQ_SEND_BUFFER_SIZE {
+                            !policy.charge_frames
+                                || charge_out(
+                                    budget,
+                                    &mut out_held,
+                                    out_budget_bytes(&out, &fences),
+                                )
+                        } else {
+                            true
+                        };
+                        if !room {
+                            send(conn, &mut out, &mut fences, session).await?;
+                            release_oversized_out(&mut out, &mut out_held, &mut fences);
+                            break;
+                        }
+                        if inbox.is_empty() {
+                            inbox.release();
+                            drop(held.take());
+                        }
+                        let mut shm_peek = [0u8; WAKE_PEEK_BYTES];
+                        match wait_readable_or_durable(
+                            conn,
+                            &mut shm_peek,
+                            &mut fences,
+                            session,
+                            ts,
+                        )
+                        .await?
+                        {
+                            FenceWait::Durable(Ok(())) => {
+                                fences.durable(ts);
+                            }
+                            FenceWait::Durable(Err(error)) => {
+                                fences = Fences::default();
+                                session
+                                    .refuse_held(&mut out, &error)
+                                    .map_err(Ended::Unwritable)?;
+                            }
+                            FenceWait::Eof => {
+                                let partial = !inbox.is_empty();
+                                if send(conn, &mut out, &mut fences, session).await.is_ok() {
+                                    let _ = conn.shutdown(0).await;
+                                }
+                                return Err(Ended::PeerClosed { partial });
+                            }
+                            FenceWait::Peek(n) => {
+                                if inbox.is_empty() && n < WAKE_PEEK_BYTES {
+                                    inbox.fill_inline_from(shm_peek.get(..n).unwrap_or_default());
+                                    last_read_short = true;
+                                } else {
+                                    let target = total.max(inbox.len().saturating_add(n));
+                                    let len = inbox.wanted(target, PQ_RECV_BUFFER_SIZE);
+                                    if policy.charge_frames
+                                        && let Err((charge, refusal)) =
+                                            charge_inbox(budget, &mut held, len)
+                                    {
+                                        let unread =
+                                            total.saturating_sub(inbox.len().saturating_add(n));
+                                        inbox.release();
+                                        let refused = Refused {
+                                            charge,
+                                            unread,
+                                            refusal,
+                                        };
+                                        return Err(refuse_frame(
+                                            conn,
+                                            &mut out,
+                                            &mut fences,
+                                            session,
+                                            refused,
+                                        )
+                                        .await);
+                                    }
+                                    inbox.make_room(len, target, PQ_RECV_BUFFER_SIZE);
+                                    inbox.append_bytes(shm_peek.get(..n).unwrap_or_default());
+                                    last_read_short = n < WAKE_PEEK_BYTES;
+                                }
+                                read_more = true;
+                                break;
+                            }
+                            FenceWait::Readable => {
+                                let len = inbox.wanted(total, PQ_RECV_BUFFER_SIZE);
+                                if policy.charge_frames
+                                    && let Err((charge, refusal)) =
+                                        charge_inbox(budget, &mut held, len)
+                                {
+                                    let unread = total.saturating_sub(inbox.len());
+                                    inbox.release();
+                                    let refused = Refused {
+                                        charge,
+                                        unread,
+                                        refusal,
+                                    };
+                                    return Err(refuse_frame(
+                                        conn,
+                                        &mut out,
+                                        &mut fences,
+                                        session,
+                                        refused,
+                                    )
+                                    .await);
+                                }
+                                inbox.make_room(len, total, PQ_RECV_BUFFER_SIZE);
+                                let spare_len = inbox.spare().len();
+                                match conn.try_read(inbox.spare()) {
+                                    Ok(Some(0)) => {
+                                        let partial = !inbox.is_empty();
+                                        if send(conn, &mut out, &mut fences, session).await.is_ok()
+                                        {
+                                            let _ = conn.shutdown(0).await;
+                                        }
+                                        return Err(Ended::PeerClosed { partial });
+                                    }
+                                    Ok(Some(n)) => {
+                                        last_read_short = n < spare_len;
+                                        inbox.filled(n);
+                                        read_more = true;
+                                        break;
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        if let PgTransport::Tls(tls) = conn {
+                                            let _ = tls.flush_tls().await;
+                                        }
+                                        return Err(map_tls_err(error));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if read_more {
+                        continue 'session;
+                    }
                 }
                 request.over(whole, std::mem::take(&mut fences.waited_ns));
-                park(&mut inbox, &mut held, &mut out, conn, session);
+                park(
+                    &mut inbox,
+                    &mut held,
+                    &mut out,
+                    &mut out_held,
+                    &mut fences,
+                    conn,
+                    session,
+                );
                 drive = Drive::Await(total);
                 if inbox.is_empty()
                     && fences.waits.is_empty()
@@ -2023,6 +2215,147 @@ async fn refuse_frame(
     Ended::Refused(refused.refusal)
 }
 
+/// Charges `bytes` for fenced pipeline replies buffered past `PQ_SEND_BUFFER_SIZE` (`AC-MB.1.1`).
+/// Preserves the prior charge if expansion is refused so the caller can drain `out` cleanly.
+fn charge_out<'a>(budget: &'a Budget, held: &mut Option<ShardCharge<'a>>, bytes: usize) -> bool {
+    if bytes == 0 {
+        drop(held.take());
+        return true;
+    }
+    let charge = u64::try_from(bytes).unwrap_or(u64::MAX);
+    if held.as_ref().is_some_and(|c| c.bytes() >= charge) {
+        return true;
+    }
+    let prev = held.take();
+    let prev_bytes = prev.as_ref().map_or(0, ShardCharge::bytes);
+    drop(prev);
+    match budget.take_sharded_borrowed(Use::Sessions, charge) {
+        Ok(taken) => {
+            *held = Some(taken);
+            true
+        }
+        Err(_) => {
+            if prev_bytes > 0 {
+                *held = budget.take_sharded_borrowed(Use::Sessions, prev_bytes).ok();
+            }
+            false
+        }
+    }
+}
+
+/// Heap bytes to reserve in `Use::Sessions` for `out` (covering both current allocation and the
+/// next doubling step) plus `fences.waits`.
+fn out_budget_bytes(out: &Vec<u8>, fences: &Fences) -> usize {
+    out.capacity()
+        .max(out.len().saturating_mul(2))
+        .saturating_add(fences.heap_bytes())
+}
+
+/// Releases any oversized output buffer and its `Use::Sessions` charge once `out` drains
+/// (`AC-MB.1.2`), keeping parked sessions at zero heap bytes.
+fn release_oversized_out(
+    out: &mut Vec<u8>,
+    out_held: &mut Option<ShardCharge<'_>>,
+    fences: &mut Fences,
+) {
+    if out.is_empty() {
+        if out.capacity() > PQ_SEND_BUFFER_SIZE {
+            *out = Vec::new();
+        }
+        if fences.waits.is_empty() && out_held.is_some() {
+            fences.waits = VecDeque::new();
+        }
+        drop(out_held.take());
+    }
+}
+
+/// Outcome of racing incoming client readability against earliest durability fence completion.
+enum FenceWait {
+    Durable(Result<(), PgError>),
+    Readable,
+    Peek(usize),
+    Eof,
+}
+
+/// Pure event-driven select waking on whichever finishes first: durability of `ts` (via
+/// [`Session::poll_durable`]) or incoming bytes on `conn` (via OS readiness / SHM wakeup).
+/// Zero timers and zero polling loops.
+async fn wait_readable_or_durable(
+    conn: &mut PgTransport,
+    shm_peek: &mut [u8],
+    fences: &mut Fences,
+    session: &mut Session,
+    ts: DurableFence,
+) -> Result<FenceWait, Ended> {
+    if let PgTransport::Tls(tls) = conn {
+        tls.flush_tls().await.map_err(map_tls_err)?;
+    }
+    let began = now_ns();
+    let outcome = match conn {
+        PgTransport::Plain(stream) => {
+            let mut ready = std::pin::pin!(stream.readable());
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(res) = session.poll_durable(ts, cx) {
+                    return Poll::Ready(Ok(FenceWait::Durable(res)));
+                }
+                match ready.as_mut().poll(cx) {
+                    Poll::Ready(Ok(())) => Poll::Ready(Ok(FenceWait::Readable)),
+                    Poll::Ready(Err(err)) => Poll::Ready(Err(Ended::Socket(err))),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await
+        }
+        #[cfg(unix)]
+        PgTransport::Unix(local) => {
+            let mut ready = std::pin::pin!(local.readable());
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(res) = session.poll_durable(ts, cx) {
+                    return Poll::Ready(Ok(FenceWait::Durable(res)));
+                }
+                match ready.as_mut().poll(cx) {
+                    Poll::Ready(Ok(())) => Poll::Ready(Ok(FenceWait::Readable)),
+                    Poll::Ready(Err(err)) => Poll::Ready(Err(Ended::Socket(err))),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await
+        }
+        PgTransport::Tls(tls) => {
+            let mut ready = std::pin::pin!(tls.stream.readable());
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(res) = session.poll_durable(ts, cx) {
+                    return Poll::Ready(Ok(FenceWait::Durable(res)));
+                }
+                match ready.as_mut().poll(cx) {
+                    Poll::Ready(Ok(())) => Poll::Ready(Ok(FenceWait::Readable)),
+                    Poll::Ready(Err(err)) => Poll::Ready(Err(Ended::Socket(err))),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await
+        }
+        PgTransport::Shm(shm) => {
+            let mut read = std::pin::pin!(shm.read(shm_peek));
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(res) = session.poll_durable(ts, cx) {
+                    return Poll::Ready(Ok(FenceWait::Durable(res)));
+                }
+                match read.as_mut().poll(cx) {
+                    Poll::Ready(Ok(0)) => Poll::Ready(Ok(FenceWait::Eof)),
+                    Poll::Ready(Ok(n)) => Poll::Ready(Ok(FenceWait::Peek(n))),
+                    Poll::Ready(Err(err)) => Poll::Ready(Err(Ended::Ring(err))),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await
+        }
+    };
+    let took = now_ns().saturating_sub(began);
+    fences.waited_ns = fences.waited_ns.saturating_add(took);
+    outcome
+}
+
 /// A session about to wait holds no buffer it is not using (AC-MB.1.2): the receive buffer and
 /// its charge go back when no frame is begun, the send buffers when every answer has left, and any
 /// spare leased session bytes return to the shared budget.
@@ -2030,6 +2363,8 @@ fn park(
     inbox: &mut Inbox,
     held: &mut Option<ShardCharge<'_>>,
     out: &mut Vec<u8>,
+    out_held: &mut Option<ShardCharge<'_>>,
+    fences: &mut Fences,
     conn: &mut PgTransport,
     session: &mut Session,
 ) {
@@ -2038,6 +2373,7 @@ fn park(
         drop(held.take());
     }
     if out.is_empty() {
+        release_oversized_out(out, out_held, fences);
         return_shard_send_buf(std::mem::take(out));
     }
     conn.release();
@@ -2143,6 +2479,12 @@ impl Fences {
             fence.at = fence.at.saturating_sub(sent);
         }
         self.cycle = self.cycle.saturating_sub(sent);
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.waits
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Fence>())
     }
 }
 
@@ -2668,5 +3010,680 @@ mod tests {
                 .any(|w| w == b"gen2-fences"),
             "next PG query after equal-cookie swap must return gen2-fences"
         );
+    }
+
+    mod card1_pipeline_tests {
+        use super::*;
+        use crate::memory::{Budget, Reading, Readings};
+        use crate::postgres::extended::{Message as ExtMessage, Paired};
+        use crate::postgres::session::{Copy, Flow, Role, Statements, TxStatus, WaitLimits};
+        use hyper_rt::RuntimeConfig;
+        use std::io::ErrorKind;
+        use std::net::TcpStream as StdTcpStream;
+        use std::sync::{Condvar, Mutex};
+        use std::task::{Context, Poll, Waker};
+        use std::time::Instant;
+
+        fn push_cmd_complete(out: &mut Vec<u8>, tag: &str) {
+            let mut body = tag.as_bytes().to_vec();
+            body.push(0);
+            out.extend_from_slice(&message(b'C', &body));
+        }
+
+        fn b64_encode(input: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in input.chunks(3) {
+                let b0 = u32::from(chunk[0]);
+                let b1 = if chunk.len() > 1 {
+                    u32::from(chunk[1])
+                } else {
+                    0
+                };
+                let b2 = if chunk.len() > 2 {
+                    u32::from(chunk[2])
+                } else {
+                    0
+                };
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(char::from(TABLE[((n >> 18) & 63) as usize]));
+                out.push(char::from(TABLE[((n >> 12) & 63) as usize]));
+                if chunk.len() > 1 {
+                    out.push(char::from(TABLE[((n >> 6) & 63) as usize]));
+                } else {
+                    out.push('=');
+                }
+                if chunk.len() > 2 {
+                    out.push(char::from(TABLE[(n & 63) as usize]));
+                } else {
+                    out.push('=');
+                }
+            }
+            out
+        }
+
+        fn b64_decode(input: &str) -> Vec<u8> {
+            fn val(b: u8) -> u8 {
+                match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => 0,
+                }
+            }
+            let mut out = Vec::new();
+            for chunk in input.as_bytes().chunks(4) {
+                let n = (u32::from(val(chunk[0])) << 18)
+                    | (u32::from(val(chunk[1])) << 12)
+                    | (u32::from(val(chunk[2])) << 6)
+                    | u32::from(val(chunk[3]));
+                out.push(((n >> 16) & 0xff) as u8);
+                if chunk[2] != b'=' {
+                    out.push(((n >> 8) & 0xff) as u8);
+                }
+                if chunk[3] != b'=' {
+                    out.push((n & 0xff) as u8);
+                }
+            }
+            out
+        }
+
+        fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+            let mut block = salt.to_vec();
+            block.extend_from_slice(&1u32.to_be_bytes());
+            let mut u = hmac_sha256(password, &block);
+            let mut out = u;
+            for _ in 1..iterations {
+                u = hmac_sha256(password, &u);
+                for (o, x) in out.iter_mut().zip(u) {
+                    *o ^= x;
+                }
+            }
+            out
+        }
+
+        struct FixedLimit(u64);
+        impl Readings for FixedLimit {
+            fn read(&self) -> Reading {
+                Reading {
+                    limit: Some(self.0),
+                    resident: None,
+                }
+            }
+        }
+
+        fn test_runtime_config() -> RuntimeConfig {
+            RuntimeConfig {
+                shards: 1,
+                tasks_per_shard: 64,
+                timers_per_shard: 64,
+                interests_per_shard: 64,
+                ring_entries: 64,
+                step_budget_ns: 1_000_000_000,
+                timer_tick_ns: 100_000,
+                batch: 64,
+                pin: false,
+                cores: Vec::new(),
+                page_bytes: 4096,
+                spin_ns: 0,
+                wake_tracking: None,
+                latency_objective_ns: None,
+            }
+        }
+
+        struct StubControl {
+            executed: AtomicU64,
+            durable: AtomicU64,
+            failed: std::sync::atomic::AtomicBool,
+            wakers: Mutex<Vec<Waker>>,
+            exec_mu: Mutex<u64>,
+            exec_cv: Condvar,
+        }
+
+        impl StubControl {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    executed: AtomicU64::new(0),
+                    durable: AtomicU64::new(0),
+                    failed: std::sync::atomic::AtomicBool::new(false),
+                    wakers: Mutex::new(Vec::new()),
+                    exec_mu: Mutex::new(0),
+                    exec_cv: Condvar::new(),
+                })
+            }
+
+            fn record_executed(&self) -> u64 {
+                let n = self.executed.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut g = self.exec_mu.lock().unwrap();
+                *g = n;
+                self.exec_cv.notify_all();
+                n
+            }
+
+            fn wait_executed(&self, target: u64, timeout: Duration) -> u64 {
+                let deadline = Instant::now() + timeout;
+                let mut g = self.exec_mu.lock().unwrap();
+                while *g < target {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (next, res) = self.exec_cv.wait_timeout(g, rem).unwrap();
+                    g = next;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+                *g
+            }
+
+            fn release_durable(&self, up_to: u64) {
+                self.durable.fetch_max(up_to, Ordering::SeqCst);
+                let wakers = std::mem::take(&mut *self.wakers.lock().unwrap());
+                for w in wakers {
+                    w.wake();
+                }
+            }
+
+            fn fail_flush(&self) {
+                self.failed.store(true, Ordering::SeqCst);
+                let wakers = std::mem::take(&mut *self.wakers.lock().unwrap());
+                for w in wakers {
+                    w.wake();
+                }
+            }
+        }
+
+        struct FencedStub {
+            ctrl: Arc<StubControl>,
+            last_fence: u64,
+        }
+
+        impl Statements for FencedStub {
+            fn simple_query(&mut self, sql: &str, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+                if sql.starts_with("READ") {
+                    push_cmd_complete(out, "READ 1");
+                    return Ok(Flow::Done);
+                }
+                let seq = self.ctrl.record_executed();
+                self.last_fence = seq;
+                // ~160-byte reply matching pgbench -N transaction reply size so 52+ writes > 8 KiB.
+                let tag = format!("WRITE {seq:04} {:0>135}", 0);
+                push_cmd_complete(out, &tag);
+                Ok(Flow::Done)
+            }
+
+            fn extended(
+                &mut self,
+                _msg: ExtMessage<'_>,
+                _out: &mut Vec<u8>,
+            ) -> Result<Flow, PgError> {
+                Ok(Flow::Done)
+            }
+
+            fn bind_execute(
+                &mut self,
+                _paired: Paired<'_>,
+                _out: &mut Vec<u8>,
+            ) -> Result<Option<Flow>, PgError> {
+                Ok(None)
+            }
+
+            fn copy(&mut self, _copy: Copy<'_>, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
+                Ok(Flow::Done)
+            }
+
+            fn flush(&mut self, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
+                Ok(Flow::Done)
+            }
+
+            fn sync(&mut self, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
+                Ok(Flow::Done)
+            }
+
+            fn status(&self) -> TxStatus {
+                TxStatus::Idle
+            }
+
+            fn wait_limits(&self) -> WaitLimits {
+                WaitLimits {
+                    deadlock: Duration::from_secs(1),
+                    lock: None,
+                }
+            }
+
+            fn poll_wait(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
+                Poll::Ready(())
+            }
+
+            fn check_deadlock(&mut self) -> bool {
+                false
+            }
+
+            fn lock_timed_out(&mut self) {}
+
+            fn resume(&mut self, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
+                Ok(Flow::Done)
+            }
+
+            fn poll_commit(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
+                Poll::Ready(())
+            }
+
+            fn finish_commit(&mut self, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
+                Ok(Flow::Done)
+            }
+
+            fn refuse(&mut self, error: &PgError, out: &mut Vec<u8>) -> Result<(), PgError> {
+                wire::error_response(out, error)
+            }
+
+            fn mark(&self) -> DurableFence {
+                DurableFence::new(0, self.last_fence)
+            }
+
+            fn fence(&self, mark: DurableFence) -> Option<DurableFence> {
+                (self.last_fence > mark.ts).then(|| DurableFence::new(0, self.last_fence))
+            }
+
+            fn durable(&self) -> DurableFence {
+                DurableFence::new(0, self.ctrl.durable.load(Ordering::SeqCst))
+            }
+
+            fn poll_durable(
+                &mut self,
+                fence: DurableFence,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), PgError>> {
+                if self.ctrl.failed.load(Ordering::SeqCst) {
+                    return Poll::Ready(Err(PgError::error(
+                        SqlState::IO_ERROR,
+                        "injected durability flush failure",
+                    )));
+                }
+                if self.ctrl.durable.load(Ordering::SeqCst) >= fence.ts {
+                    return Poll::Ready(Ok(()));
+                }
+                self.ctrl.wakers.lock().unwrap().push(cx.waker().clone());
+                if self.ctrl.failed.load(Ordering::SeqCst) {
+                    return Poll::Ready(Err(PgError::error(
+                        SqlState::IO_ERROR,
+                        "injected durability flush failure",
+                    )));
+                }
+                if self.ctrl.durable.load(Ordering::SeqCst) >= fence.ts {
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending
+            }
+        }
+
+        fn scram_roles_and_secret() -> Arc<StoredRoles> {
+            let salt = [0x42u8; 16];
+            let secret = ScramSecret::derive(b"secret", &salt, 4096).unwrap();
+            let mut map = BTreeMap::new();
+            map.insert(
+                "ada".to_owned(),
+                Role {
+                    secret,
+                    superuser: true,
+                },
+            );
+            Arc::new(StoredRoles(map))
+        }
+
+        fn auth_client(addr: SocketAddr) -> StdTcpStream {
+            let mut stream = StdTcpStream::connect(addr).unwrap();
+            stream.set_nodelay(true).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+
+            let mut body = Vec::new();
+            body.extend_from_slice(&196_608u32.to_be_bytes());
+            body.extend_from_slice(b"user\0ada\0database\0ada\0\0");
+            let mut startup = Vec::new();
+            startup.extend_from_slice(&u32::try_from(body.len() + 4).unwrap().to_be_bytes());
+            startup.extend_from_slice(&body);
+            stream.write_all(&startup).unwrap();
+
+            let (tag, payload) = recv_msg(&mut stream);
+            assert_eq!(tag, b'R');
+            assert_eq!(&payload[..4], &10u32.to_be_bytes());
+
+            let nonce = "card1clientnonce";
+            let bare = format!("n=ada,r={nonce}");
+            let first_msg = format!("n,,{bare}");
+            let mut init = Vec::new();
+            init.extend_from_slice(b"SCRAM-SHA-256\0");
+            init.extend_from_slice(&i32::try_from(first_msg.len()).unwrap().to_be_bytes());
+            init.extend_from_slice(first_msg.as_bytes());
+            stream.write_all(&message(b'p', &init)).unwrap();
+
+            let (tag, payload) = recv_msg(&mut stream);
+            assert_eq!(tag, b'R');
+            assert_eq!(&payload[..4], &11u32.to_be_bytes());
+            let server_first = std::str::from_utf8(&payload[4..]).unwrap();
+            let server_nonce = server_first
+                .split(',')
+                .find_map(|p| p.strip_prefix("r="))
+                .unwrap();
+            let salt_b64 = server_first
+                .split(',')
+                .find_map(|p| p.strip_prefix("s="))
+                .unwrap();
+            let iters: u32 = server_first
+                .split(',')
+                .find_map(|p| p.strip_prefix("i="))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let salted = pbkdf2_sha256(b"secret", &b64_decode(salt_b64), iters);
+            let without_proof = format!("c=biws,r={server_nonce}");
+            let auth_msg = format!("{bare},{server_first},{without_proof}");
+            let client_key = hmac_sha256(&salted, b"Client Key");
+            let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+            let client_sig = hmac_sha256(&stored_key, auth_msg.as_bytes());
+            let mut proof = [0u8; 32];
+            for i in 0..32 {
+                proof[i] = client_key[i] ^ client_sig[i];
+            }
+            let proof_b64 = b64_encode(&proof);
+            let final_msg = format!("{without_proof},p={proof_b64}");
+            stream
+                .write_all(&message(b'p', final_msg.as_bytes()))
+                .unwrap();
+
+            loop {
+                let (tag, _) = recv_msg(&mut stream);
+                if tag == b'Z' {
+                    break;
+                }
+            }
+            stream
+        }
+
+        fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+            let mut block = [0u8; 64];
+            if key.len() > 64 {
+                let hashed: [u8; 32] = Sha256::digest(key).into();
+                block[..32].copy_from_slice(&hashed);
+            } else {
+                block[..key.len()].copy_from_slice(key);
+            }
+            let mut ipad = [0x36u8; 64];
+            let mut opad = [0x5cu8; 64];
+            for i in 0..64 {
+                ipad[i] ^= block[i];
+                opad[i] ^= block[i];
+            }
+            let mut inner = Sha256::new();
+            inner.update(ipad);
+            inner.update(data);
+            let inner_hash: [u8; 32] = inner.finalize().into();
+            let mut outer = Sha256::new();
+            outer.update(opad);
+            outer.update(inner_hash);
+            outer.finalize().into()
+        }
+
+        fn recv_msg(stream: &mut StdTcpStream) -> (u8, Vec<u8>) {
+            let mut hdr = [0u8; 5];
+            stream.read_exact(&mut hdr).unwrap();
+            let len =
+                usize::try_from(u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]])).unwrap() - 4;
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).unwrap();
+            (hdr[0], body)
+        }
+
+        fn query_msg(sql: &str) -> Vec<u8> {
+            let mut body = sql.as_bytes().to_vec();
+            body.push(0);
+            message(b'Q', &body)
+        }
+
+        fn spawn_stub_server(ctrl: Arc<StubControl>, budget: Arc<Budget>) -> (Runtime, SocketAddr) {
+            let roles = scram_roles_and_secret();
+            let runtime = Runtime::start(&test_runtime_config()).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let shard = runtime.shard_ids()[0];
+            runtime
+                .spawn_on(shard, async move {
+                    let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                    let tcp = TcpListener::bind(bind_addr, 16).unwrap();
+                    let addr = tcp.local_addr().unwrap();
+                    tx.send(addr).unwrap();
+                    let stream = tcp.accept().await.unwrap();
+                    let ctrl_open = Arc::clone(&ctrl);
+                    let session = Session::new(
+                        Config {
+                            tls: None,
+                            time_zone: "UTC".to_owned(),
+                            mock_nonce: [7u8; 32],
+                        },
+                        Seed {
+                            process_id: 42,
+                            cancel_key: [3u8; 32],
+                            scram_nonce: [5u8; scram::RAW_NONCE_LEN],
+                        },
+                    )
+                    .with_database(Box::new(move |_| {
+                        Ok(Box::new(FencedStub {
+                            ctrl: ctrl_open,
+                            last_fence: 0,
+                        }))
+                    }));
+                    let conn = PgConnection {
+                        session,
+                        roles,
+                        budget,
+                        policy: PgSessionPolicy {
+                            charge_frames: true,
+                            require_tls: false,
+                            auth_deadline: None,
+                        },
+                        tls_material: None,
+                        peer: None,
+                        _admitted: None,
+                    };
+                    hyper_rt::futures::spawn_detached(async move {
+                        serve_pg_session(PgTransport::Plain(stream), conn).await;
+                    })
+                    .unwrap();
+                })
+                .unwrap();
+            let addr = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            (runtime, addr)
+        }
+
+        /// Card 1 red-first: pipelining > PQ_SEND_BUFFER_SIZE (8 KiB) of fenced writes while
+        /// durability flush is held MUST keep reading and staging subsequent pipelined commits
+        /// without blocking, emit ZERO bytes before durability, charge buffered output to
+        /// `Use::Sessions`, and deliver every reply in exact wire order once durable.
+        #[test]
+        fn fenced_pipeline_past_send_buffer_keeps_reading_and_emits_zero_bytes_until_durable() {
+            let ctrl = StubControl::new();
+            let budget = Budget::new(Box::new(FixedLimit(64 * 1024 * 1024)));
+            let (runtime, addr) = spawn_stub_server(Arc::clone(&ctrl), Arc::clone(&budget));
+            let mut client = auth_client(addr);
+
+            // Batch 1: 70 writes (~11.6 KiB replies > 8 KiB PQ_SEND_BUFFER_SIZE).
+            let mut batch1 = Vec::new();
+            for i in 1..=70 {
+                batch1.extend_from_slice(&query_msg(&format!("WRITE {i}")));
+            }
+            client.write_all(&batch1).unwrap();
+            assert_eq!(
+                ctrl.wait_executed(70, Duration::from_secs(2)),
+                70,
+                "server must execute all 70 writes past 8 KiB without blocking on flush"
+            );
+
+            // Batch 2 arrives separately while the flush is still in flight (pure event-driven race).
+            let mut batch2 = Vec::new();
+            for i in 71..=100 {
+                batch2.extend_from_slice(&query_msg(&format!("WRITE {i}")));
+            }
+            client.write_all(&batch2).unwrap();
+            assert_eq!(
+                ctrl.wait_executed(100, Duration::from_secs(2)),
+                100,
+                "server must wake on incoming pipeline bytes while awaiting durability flush"
+            );
+
+            // Critical durability invariant: ZERO bytes emitted before durability!
+            client.set_nonblocking(true).unwrap();
+            let mut probe = [0u8; 16];
+            let err = client
+                .read(&mut probe)
+                .expect_err("zero bytes may leave before durability flush completes");
+            assert_eq!(err.kind(), ErrorKind::WouldBlock);
+            client.set_nonblocking(false).unwrap();
+
+            // AC-MB.1.1: buffered fenced replies past 8 KiB must be charged to Use::Sessions.
+            assert!(
+                budget.held(Use::Sessions) >= 16_000,
+                "expected fenced pipeline output charged to Use::Sessions, got {}",
+                budget.held(Use::Sessions)
+            );
+
+            // Release durability and verify all 100 replies arrive in exact wire order.
+            ctrl.release_durable(100);
+            for seq in 1..=100u64 {
+                let (tag, body) = recv_msg(&mut client);
+                assert_eq!(tag, b'C');
+                let text = std::str::from_utf8(&body[..body.len() - 1]).unwrap();
+                assert!(
+                    text.starts_with(&format!("WRITE {seq:04} ")),
+                    "out-of-order reply at {seq}: {text}"
+                );
+                let (rfq, rfq_body) = recv_msg(&mut client);
+                assert_eq!(rfq, b'Z');
+                assert_eq!(rfq_body, b"I");
+            }
+
+            // AC-MB.1.2: once drained and parked, session releases oversized output buffer & charge.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while budget.held(Use::Sessions) != 0 && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                budget.held(Use::Sessions),
+                0,
+                "parked session must release pipeline output charge"
+            );
+
+            drop(client);
+            runtime.shutdown().unwrap();
+        }
+
+        /// Card 1 backpressure: under a tight memory budget, buffered fenced replies wait on the
+        /// in-flight flush instead of fatally killing the session with 53200 OOM.
+        #[test]
+        fn fenced_pipeline_under_tight_budget_waits_for_flush_instead_of_oom() {
+            let ctrl = StubControl::new();
+            // Room for 8 KiB inbox + ~24 KiB output, far smaller than 300 writes (~50 KiB).
+            let budget = Budget::new(Box::new(FixedLimit(36 * 1024)));
+            let (runtime, addr) = spawn_stub_server(Arc::clone(&ctrl), Arc::clone(&budget));
+            let mut client = auth_client(addr);
+
+            let mut all = Vec::new();
+            for i in 1..=300 {
+                all.extend_from_slice(&query_msg(&format!("WRITE {i}")));
+            }
+            let writer_stream = client.try_clone().unwrap();
+            let writer = std::thread::spawn(move || {
+                let mut s = writer_stream;
+                s.write_all(&all).unwrap();
+            });
+
+            // Wait until at least one wave (> 49 writes) is staged, then release durability in waves.
+            assert!(
+                ctrl.wait_executed(50, Duration::from_secs(2)) >= 50,
+                "tight budget should still stage a wave before backpressure"
+            );
+            ctrl.release_durable(300);
+            writer.join().unwrap();
+
+            for seq in 1..=300u64 {
+                let (tag, body) = recv_msg(&mut client);
+                assert_eq!(tag, b'C', "must not OOM-abort under tight budget at {seq}");
+                let text = std::str::from_utf8(&body[..body.len() - 1]).unwrap();
+                assert!(text.starts_with(&format!("WRITE {seq:04} ")));
+                let (rfq, rfq_body) = recv_msg(&mut client);
+                assert_eq!(rfq, b'Z');
+                assert_eq!(rfq_body, b"I");
+            }
+            drop(client);
+            runtime.shutdown().unwrap();
+        }
+
+        /// Card 1 durability + failure: an unfenced read before > 8 KiB of fenced writes flushes
+        /// immediately, zero fenced bytes leave before durability, and a flush error refuses all
+        /// held writes with 58030 without acknowledging any.
+        #[test]
+        fn fenced_pipeline_past_send_buffer_flushes_unfenced_prefix_and_refuses_on_flush_error() {
+            let ctrl = StubControl::new();
+            let budget = Budget::new(Box::new(FixedLimit(64 * 1024 * 1024)));
+            let (runtime, addr) = spawn_stub_server(Arc::clone(&ctrl), Arc::clone(&budget));
+            let mut client = auth_client(addr);
+
+            let mut wire_bytes = query_msg("READ");
+            for i in 1..=80 {
+                wire_bytes.extend_from_slice(&query_msg(&format!("WRITE {i}")));
+            }
+            client.write_all(&wire_bytes).unwrap();
+
+            // The unfenced READ prefix leaves immediately even while all 80 writes wait on flush.
+            let (tag, body) = recv_msg(&mut client);
+            assert_eq!(tag, b'C');
+            assert_eq!(&body, b"READ 1\0");
+            let (rfq, rfq_body) = recv_msg(&mut client);
+            assert_eq!(rfq, b'Z');
+            assert_eq!(rfq_body, b"I");
+
+            // All 80 writes execute without blocking on the 8 KiB boundary.
+            assert_eq!(ctrl.wait_executed(80, Duration::from_secs(2)), 80);
+
+            // Zero bytes of the 80 fenced writes have left.
+            client.set_nonblocking(true).unwrap();
+            let mut probe = [0u8; 16];
+            let err = client
+                .read(&mut probe)
+                .expect_err("zero fenced bytes may leave before flush");
+            assert_eq!(err.kind(), ErrorKind::WouldBlock);
+            client.set_nonblocking(false).unwrap();
+
+            // Inject flush failure -> ErrorResponse 58030 and zero acknowledged WRITE CommandCompletes.
+            ctrl.fail_flush();
+            let mut saw_error = false;
+            let mut rfq_count = 0usize;
+            while rfq_count < 80 {
+                let (tag, body) = recv_msg(&mut client);
+                assert_ne!(
+                    tag, b'C',
+                    "failed flush must never emit CommandComplete for a fenced write"
+                );
+                if tag == b'E' {
+                    assert!(
+                        body.windows(b"58030".len()).any(|w| w == b"58030"),
+                        "expected SQLSTATE 58030 in ErrorResponse"
+                    );
+                    saw_error = true;
+                } else if tag == b'Z' {
+                    rfq_count += 1;
+                }
+            }
+            assert!(saw_error, "expected 58030 ErrorResponse on flush failure");
+
+            drop(client);
+            runtime.shutdown().unwrap();
+        }
     }
 }
