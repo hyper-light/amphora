@@ -1,0 +1,702 @@
+Subject: hyper-rt: a stream looks for its client's next request by reading itself
+Why: A shard that serves one client asked its driver whether the client's next request had come and then read it, two system calls; a client that waits in select or poll sleeps unless its answer is there when it asks. A session now looks with the read itself, by the shard's own rule of when looking pays (PG-BIG-12).
+
+diff --git a/crates/hyper-rt/src/local.rs b/crates/hyper-rt/src/local.rs
+index 1d8df40588d0e81265cb31e3305e6c6a0901018c..65416a353d8fffc33c4fa9d33d34bec02a16e011 100644
+--- a/crates/hyper-rt/src/local.rs
++++ b/crates/hyper-rt/src/local.rs
+@@ -172,6 +172,15 @@ impl LocalStream {
+         self.inner.try_read(buf)
+     }
+ 
++    /// Looks for the peer's next bytes with `take`, a read of this stream that does not wait, before the caller
++    /// awaits readiness ([`TcpStream::look`]).
++    pub async fn look<T>(
++        &self,
++        take: impl FnMut() -> Result<Option<T>, RtError>,
++    ) -> Result<Option<T>, RtError> {
++        self.inner.look(take).await
++    }
++
+     /// Reads into `buf`, awaiting readability: the byte count, zero at end of stream.
+     pub async fn read(&self, buf: &mut [u8]) -> Result<usize, RtError> {
+         self.inner.read(buf).await
+diff --git a/crates/hyper-rt/src/shard.rs b/crates/hyper-rt/src/shard.rs
+index 4956cef4171889aaf8ea7bab8b2eb1669e740988..5e3758a6e8ddad91d39b35c8cfb35569f9a23e56 100644
+--- a/crates/hyper-rt/src/shard.rs
++++ b/crates/hyper-rt/src/shard.rs
+@@ -24,6 +24,7 @@ use std::task::Poll;
+ use crate::cells::{CellRing, SlotTable, Stage};
+ use crate::error::RtError;
+ use crate::mem::Encoded;
++use crate::park_cost::{AWAKE, Looking, Spending};
+ use crate::queue::LocalQueue;
+ use crate::registry::{self, Entry, SlotHolder};
+ use crate::task::{BoxedFuture, Outcome, TaskFuture, TaskSlot};
+@@ -478,6 +479,20 @@ pub struct ShardContext {
+     /// What a sleep costs the shard, its sender's kick included, in what its thread's CPU is counted in
+     /// (`crate::park_cost`), published by the loop; 0 before it has measured one.
+     pub(crate) blocking_cost: Cell<u64>,
++    /// The most the shard may spend looking for a client's next request before it sleeps, counted as
++    /// `blocking_cost` is and published with it: twice that cost, times the idle ratio; 0 before it has measured
++    /// a sleep. Twice is the bound spin-then-block holds a wait's CPU to [A: Karlin, Li, Manasse, Owicki,
++    /// SOSP'91]: so a look that finds its answer keeps to it and saves the request the shard's wake, and
++    /// [`Looking`] stops the looks that do not. A client that answers takes longer than the shard's own sleep
++    /// costs, having slept itself: over a Unix socket 6.3 µs at the median, where blocking cost the shard 4.4 µs
++    /// (pgbench, M5 Max, 2026-12-10). Sized by the wake's latency instead, a look was as long as the host's
++    /// scheduler queue (`crate::park_cost`).
++    pub(crate) look_window: Cell<u64>,
++    /// Whether looking before a sleep has paid: the shard's looks through its driver and its tasks' looks at
++    /// their own sockets ([`ShardContext::look_turn`]) alike.
++    pub(crate) looking: Cell<Looking>,
++    /// The socket whose client was served last, and whether the one served before it was the same.
++    served: Cell<Served>,
+     /// The measured scheduler overrun, published by the loop.
+     pub(crate) scheduler_overrun_ns: Cell<u64>,
+     /// The timer wheel's tick: a deadline is kept on the tick after it.
+@@ -513,6 +528,33 @@ impl std::fmt::Debug for ShardContext {
+     }
+ }
+ 
++/// The socket a shard served last, by its tag on the driver; none has the tag 0 of one that served none yet.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++struct Served {
++    socket: u64,
++    /// Whether the client served before it was the same.
++    again: bool,
++}
++
++/// A task's look at its own socket for its client's next request ([`ShardContext::begin_look`]).
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct Look {
++    socket: u64,
++    began_ns: u64,
++    spending: Spending,
++}
++
++/// What a task that looks does next.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum LookTurn {
++    /// Asks its socket.
++    Ask,
++    /// Lets the loop go first, which something else wants.
++    Yield,
++    /// Waits for the driver's word.
++    Wait,
++}
++
+ /// How a desk is sized: from the runtime's configuration.
+ pub(crate) struct DeskShape {
+     pub(crate) tasks: usize,
+@@ -566,6 +608,9 @@ impl ShardContext {
+             now_ns: Cell::new(0),
+             activity_ns: Cell::new(None),
+             blocking_cost: Cell::new(0),
++            look_window: Cell::new(0),
++            looking: Cell::new(Looking::new()),
++            served: Cell::new(Served::default()),
+             activity_noted: Cell::new(false),
+             quantum_ns: Cell::new(1),
+             due_ns: Cell::new(u64::MAX),
+@@ -748,6 +793,107 @@ impl ShardContext {
+         self.activity_noted.set(true);
+     }
+ 
++    /// [`ShardContext::note_activity`] of the client at `socket` (its tag on the driver).
++    pub(crate) fn note_served(&self, socket: u64) {
++        let again = self.served.get().socket == socket;
++        self.served.set(Served { socket, again });
++        self.note_activity();
++    }
++
++    /// Whether a task looks at `socket` for its client's next request: where the shard would look for that request
++    /// through its driver (`crate::shard_loop::Shard::spin_after_activity`), so once an activity, while looking
++    /// pays and, where the asks would slow the other shards' calls, only while this one is the one awake. And only
++    /// while the socket's client is the one the shard serves, for another's request would wait for the look to end.
++    fn looks_at(&self, socket: u64) -> bool {
++        let alone = Served {
++            socket,
++            again: true,
++        };
++        self.look_window.get() > 0
++            && !self.is_sim
++            && self.activity_ns.get().is_some()
++            && self.served.get() == alone
++            && self.looking.get().pays()
++            && AWAKE.alone(self.id)
++    }
++
++    /// A task's look at `socket`, from now on; `None` where it is not to look.
++    pub(crate) fn begin_look(&self, socket: u64) -> Option<Look> {
++        if !self.looks_at(socket) {
++            return None;
++        }
++        let began_ns = self.now_ns();
++        Some(Look {
++            socket,
++            began_ns,
++            spending: Spending::since(began_ns)?,
++        })
++    }
++
++    /// What a task that looks does next. Its look lasts as long as one of the shard's may. Cut short, it leaves the
++    /// shard to its own look, which asks for every socket.
++    pub(crate) fn look_turn(&self, look: Look) -> LookTurn {
++        if !self.looks_at(look.socket) {
++            return LookTurn::Wait;
++        }
++        let now = self.now_ns();
++        if look.spending.by(now) >= self.look_window.get() {
++            let misses = &self.live.spin_misses;
++            misses.set(misses.get().saturating_add(1));
++            self.look_ran_out(now.saturating_sub(look.began_ns));
++            self.activity_noted.set(false);
++            return LookTurn::Wait;
++        }
++        if self.wanted() {
++            LookTurn::Yield
++        } else {
++            LookTurn::Ask
++        }
++    }
++
++    /// A task's `look` found its client's next request.
++    pub(crate) fn look_found(&self, look: Look) {
++        let hits = &self.live.spin_hits;
++        hits.set(hits.get().saturating_add(1));
++        self.judge_wait(self.now_ns().saturating_sub(look.began_ns), true);
++    }
++
++    /// A look ran out, `lasted_ns` by the clock from its start, and the activity it was counted from is spent.
++    pub(crate) fn look_ran_out(&self, lasted_ns: u64) {
++        let mut looking = self.looking.get();
++        looking.ran_out(lasted_ns);
++        self.looking.set(looking);
++        self.judge_wait(u64::MAX, false);
++        self.activity_ns.set(None);
++    }
++
++    /// Judges a tracking shard's wait, whose work came `after_ns` from the activity before it, by what a look
++    /// does for it: `found` by one, or as the look it might have been. One that finds the work saves the sleep,
++    /// half of the most it may spend (`look_window`), and the wake the request would have waited for, priced at
++    /// no more than the sleep: a busy host stretches a wake past anything a look could save.
++    pub(crate) fn judge_wait(&self, after_ns: u64, found: bool) {
++        let mut looking = self.looking.get();
++        let Some(most) = self.look_lasts_ns() else {
++            return;
++        };
++        let sleep = most >> 1;
++        let saves = sleep.saturating_add(self.quantum_ns.get().min(sleep));
++        // Found by a look's last ask, the work may have come just past the most it had to spend.
++        let after_ns = if found {
++            after_ns.min(most.saturating_sub(1))
++        } else {
++            after_ns
++        };
++        looking.answered(saves, most, after_ns);
++        self.looking.set(looking);
++    }
++
++    /// How long by the clock a look lasts that spends the most it may; `None` before that is known.
++    pub(crate) fn look_lasts_ns(&self) -> Option<u64> {
++        let window = Some(self.look_window.get()).filter(|window| *window > 0)?;
++        self.looking.get().lasts_ns(window)
++    }
++
+     /// Marks one period of forward progress of an application loop on this shard, for an observer on any
+     /// thread (`registry::Pulse::progress`).
+     pub fn beat_progress(&self) {
+diff --git a/crates/hyper-rt/src/shard_loop.rs b/crates/hyper-rt/src/shard_loop.rs
+index 3e2ced2c3229ca5a875f882f7babc21743dbb0f0..ac8034419f4eb53217c1021a4d797fe0ff73bda2 100644
+--- a/crates/hyper-rt/src/shard_loop.rs
++++ b/crates/hyper-rt/src/shard_loop.rs
+@@ -27,7 +27,7 @@ use crate::error::RtError;
+ use crate::interests::{self, Interests};
+ use crate::machine::wake::WakeTrack;
+ use crate::mem::Encoded;
+-use crate::park_cost::{AWAKE, Looking, ParkCost, Spending};
++use crate::park_cost::{AWAKE, ParkCost, Spending};
+ use crate::parking::{Parked, Woken};
+ use crate::registry::{self, Entry};
+ use crate::runtime::RuntimeConfig;
+@@ -291,8 +291,6 @@ struct Core {
+     /// shard may spend looking before it sleeps. Learned only while the wake is tracked on a real clock.
+     park_cost: ParkCost,
+     kick_cost: ParkCost,
+-    /// Whether looking before a sleep has paid, on a tracking shard.
+-    looking: Looking,
+     /// The parking word's kick sums last folded into `kick_cost`.
+     kicks_seen: (u64, u64),
+     idle_ratio: u64,
+@@ -455,7 +453,6 @@ impl Shard {
+             }),
+             park_cost: ParkCost::new(),
+             kick_cost: ParkCost::new(),
+-            looking: Looking::new(),
+             kicks_seen: (0, 0),
+             idle_ratio: config
+                 .wake_tracking
+@@ -584,18 +581,6 @@ impl Shard {
+             .map_or(quantum, |objective| objective.min(quantum).max(1))
+     }
+ 
+-    /// The most a tracking shard spends looking before it sleeps: twice what blocking costs it, times the idle
+-    /// ratio; `None` before its first measured park. Twice is the bound spin-then-block holds a wait's CPU to
+-    /// [A: Karlin, Li, Manasse, Owicki, SOSP'91]: so a look that finds its answer keeps to it and saves the
+-    /// request the shard's wake, and [`Looking`] stops the looks that do not. A client that answers takes longer
+-    /// than the shard's own sleep costs, having slept itself: over a Unix socket 6.3 µs at the median, where
+-    /// blocking cost the shard 4.4 µs (pgbench, M5 Max, 2026-12-10). Sized by the wake's latency instead, a look
+-    /// was as long as the host's scheduler queue (`crate::park_cost`).
+-    fn look_window(&self) -> Option<u64> {
+-        let twice = self.blocking_cost()?.saturating_mul(2);
+-        Some(twice.saturating_mul(self.core.idle_ratio))
+-    }
+-
+     /// What one park/wake cycle costs in CPU, the shard's park and its sender's kick, once a park has been
+     /// measured.
+     fn blocking_cost(&self) -> Option<u64> {
+@@ -1132,9 +1117,10 @@ impl Shard {
+ 
+     /// Looks for work before the shard parks, where a client's activity went before; true when some arrived or a
+     /// timer fell due. A shard with a configured spin looks until it ends, counted from the activity. A tracking
+-    /// shard looks once an activity, while looking pays ([`Looking`]), for what it may spend
+-    /// ([`Shard::look_window`]) and, where its asks would slow the others' calls, only while it is the one awake
+-    /// ([`AWAKE`]): one that parks for company's sake is judged as any that slept.
++    /// shard looks once an activity, while looking pays (`ShardContext::looking`), for what it may spend
++    /// (`ShardContext::look_window`) and, where its asks would slow the others' calls, only while it is the one
++    /// awake ([`AWAKE`]): one that parks for company's sake is judged as any that slept. A session that looks at its
++    /// own socket does it by the same rule and in this look's place ([`ShardContext::look_turn`]).
+     fn spin_after_activity(&mut self, deadline_ns: Option<u64>) -> bool {
+         if self.core.driver_lost {
+             return false;
+@@ -1147,9 +1133,10 @@ impl Shard {
+             return self.carried_now_ns() < end
+                 && self.spin(deadline_ns, |now| now >= end) != Spun::Out;
+         }
+-        let Some(window) = self.look_window().filter(|_| self.core.looking.pays()) else {
++        let window = self.desk.look_window.get();
++        if window == 0 || !self.desk.looking.get().pays() {
+             return false;
+-        };
++        }
+         let asks = !self.core.waiting.is_empty();
+         let id = self.desk.id;
+         let in_company = || asks && !AWAKE.alone(id);
+@@ -1165,42 +1152,17 @@ impl Shard {
+         let now = self.carried_now_ns();
+         let after_ns = now.saturating_sub(activity);
+         match spun {
+-            Spun::Found => self.judge_wait(after_ns, true),
++            Spun::Found => self.desk.judge_wait(after_ns, true),
+             Spun::Due => {}
+             Spun::Out if spending.by(now) < window => return false,
+-            Spun::Out => {
+-                self.core.looking.ran_out(after_ns);
+-                self.judge_wait(u64::MAX, false);
+-            }
++            Spun::Out => self.desk.look_ran_out(after_ns),
+         }
+         self.desk.activity_ns.set(None);
+         spun != Spun::Out
+     }
+ 
+-    /// Judges a tracking shard's wait, whose work came `after_ns` from the activity before it, by what a look
+-    /// does for it: `found` by one, or as the look it might have been. One that finds the work saves the sleep,
+-    /// half of the most it may spend ([`Shard::look_window`]), and the wake the request would have waited for,
+-    /// priced at no more than the sleep: a busy host stretches a wake past anything a look could save.
+-    fn judge_wait(&mut self, after_ns: u64, found: bool) {
+-        let lasts = self
+-            .look_window()
+-            .and_then(|window| self.core.looking.lasts_ns(window));
+-        let Some(most) = lasts else {
+-            return;
+-        };
+-        let sleep = most >> 1;
+-        let saves = sleep.saturating_add(self.quantum_ns().min(sleep));
+-        // Found by a look's last ask, the work may have come just past the most it had to spend.
+-        let after_ns = if found {
+-            after_ns.min(most.saturating_sub(1))
+-        } else {
+-            after_ns
+-        };
+-        self.core.looking.answered(saves, most, after_ns);
+-    }
+-
+     /// Judges a wait a tracking shard slept through after a client's activity, over at `now_ns`: its work came
+-    /// the shard's own wake before that, a wake priced as [`Shard::judge_wait`] prices it.
++    /// the shard's own wake before that, a wake priced as [`ShardContext::judge_wait`] prices it.
+     fn judge_slept(&mut self, now_ns: u64) {
+         if self.core.wake.is_none() {
+             return;
+@@ -1208,11 +1170,10 @@ impl Shard {
+         let Some(activity) = self.desk.activity_ns.take() else {
+             return;
+         };
+-        let lasts = self
+-            .look_window()
+-            .and_then(|window| self.core.looking.lasts_ns(window));
+-        let wake = self.quantum_ns().min(lasts.unwrap_or(0) >> 1);
+-        self.judge_wait(now_ns.saturating_sub(activity).saturating_sub(wake), false);
++        let lasts = self.desk.look_lasts_ns().unwrap_or(0);
++        let wake = self.quantum_ns().min(lasts >> 1);
++        self.desk
++            .judge_wait(now_ns.saturating_sub(activity).saturating_sub(wake), false);
+     }
+ 
+     /// Looks until work arrives, `deadline_ns` falls due or the time is `over`. Each turn asks the inboxes and
+@@ -1669,6 +1630,8 @@ impl Shard {
+         // What blocking costs, as the shard's rings and the counters read it, moves only here.
+         let cost = self.blocking_cost().unwrap_or(0);
+         self.desk.blocking_cost.set(cost);
++        let most = cost.saturating_mul(2).saturating_mul(self.core.idle_ratio);
++        self.desk.look_window.set(most);
+         if !cfg!(windows) {
+             self.desk.live.park_cost_ns.set(cost);
+         }
+diff --git a/crates/hyper-rt/src/tcp/mod.rs b/crates/hyper-rt/src/tcp/mod.rs
+index 3fe849554dc9c68f1448866152eb393d163ee16d..4b270b2439e22c277af8dce4d000a25173cd3c56 100644
+--- a/crates/hyper-rt/src/tcp/mod.rs
++++ b/crates/hyper-rt/src/tcp/mod.rs
+@@ -42,7 +42,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
+ use crate::error::RtError;
+ use crate::interests::Readiness;
+ use crate::netsys::{Family, Io};
+-use crate::readiness::{Target, ready};
++use crate::readiness::ready;
++use crate::shard::LookTurn;
+ use crate::sync::cell::{CellRef, claim};
+ use crate::tcpsys::{self, Stream};
+ 
+@@ -495,9 +496,24 @@ impl TcpStream {
+         room: usize,
+         mut take: impl FnMut() -> Result<Io<usize>, RtError>,
+     ) -> Result<usize, RtError> {
+-        let target = self.stream.target(Readiness::READ);
+-        if room > 0 && matches!(target, Target::Socket { clear_epoch, .. } if clear_epoch != 0) {
+-            ready(target, false).await?;
++        if room > 0 && self.stream.drained(Readiness::READ) {
++            let looked = self.look(|| {
++                Ok(match take()? {
++                    Io::Ready(n) => {
++                        self.note_read(n, room);
++                        Some(n)
++                    }
++                    Io::WouldBlock => {
++                        self.stream.note_eagain(Readiness::READ);
++                        None
++                    }
++                    Io::Interrupted | Io::Astray => None,
++                })
++            });
++            if let Some(n) = looked.await? {
++                return Ok(n);
++            }
++            self.readable().await?;
+         }
+         loop {
+             match take()? {
+@@ -514,6 +530,41 @@ impl TcpStream {
+         }
+     }
+ 
++    /// Looks for the peer's next bytes with `take`, a read of this stream that does not wait, where the shard
++    /// would look for them through its driver (docs/runtime.md §3.4, [`crate::shard::ShardContext::look_turn`]):
++    /// what it took, or `None` for the caller to await readiness.
++    ///
++    /// The driver tells only that there is something to read, which a second call then takes; this takes it with
++    /// the first. A client that waits in `select` or `poll` sleeps unless its answer is there by the time it asks,
++    /// and a client that slept waits for a core again: stock pgbench over a Unix socket was served 195k requests
++    /// a second by a server that looked this way and 133k by one that asked its kqueue, at 0.3 µs of work each
++    /// (M5 Max, 2026-12-11).
++    pub async fn look<T>(
++        &self,
++        mut take: impl FnMut() -> Result<Option<T>, RtError>,
++    ) -> Result<Option<T>, RtError> {
++        let socket = self.stream.tag();
++        let began = crate::registry::with_current(|shard| shard.begin_look(socket));
++        let Some(look) = began.flatten() else {
++            return Ok(None);
++        };
++        loop {
++            match crate::registry::with_current(|shard| shard.look_turn(look)) {
++                Some(LookTurn::Ask) => {}
++                Some(LookTurn::Yield) => {
++                    crate::futures::yield_now().await;
++                    continue;
++                }
++                Some(LookTurn::Wait) | None => return Ok(None),
++            }
++            if let Some(took) = take()? {
++                let _ = crate::registry::with_current(|shard| shard.look_found(look));
++                return Ok(Some(took));
++            }
++            std::hint::spin_loop();
++        }
++    }
++
+     /// Notes a read that took `n` of the `room` bytes offered: a client's activity
+     /// ([`crate::shard::ShardContext::note_activity`]) where it took any, and what it left behind. One that came back short
+     /// emptied the stream (epoll(7), Q9: "if you call read(2) by asking to read a certain amount of data and
+@@ -523,7 +574,8 @@ impl TcpStream {
+     /// neither, and what follows the mark in the same edge is told with the next.
+     fn note_read(&self, n: usize, room: usize) {
+         if n > 0 {
+-            let _ = crate::registry::with_current(crate::shard::ShardContext::note_activity);
++            let socket = self.stream.tag();
++            let _ = crate::registry::with_current(|shard| shard.note_served(socket));
+         }
+         if n > 0 && n < room {
+             self.stream.note_eagain(Readiness::READ);
+diff --git a/crates/hyper-rt/src/tcpsys.rs b/crates/hyper-rt/src/tcpsys.rs
+index eef06c5d6073fc2689af4fe8473fefd48876c8ef..7e5b9e9ada947d9b3eb98ee71f8cc33f00f5c640 100644
+--- a/crates/hyper-rt/src/tcpsys.rs
++++ b/crates/hyper-rt/src/tcpsys.rs
+@@ -76,6 +76,16 @@ mod imp {
+             self.registration.note_ready(direction);
+         }
+ 
++        /// Whether `direction` was found with nothing to tell since the driver was last waited on.
++        pub(crate) fn drained(&self, direction: Readiness) -> bool {
++            self.registration.drained(direction)
++        }
++
++        /// The stream's tag on the driver, its own among the sockets its process opens.
++        pub(crate) fn tag(&self) -> u64 {
++            crate::interests::socket_tag_of_gen(self.raw_id(), self.registration.generation())
++        }
++
+         /// Builds a generation-tagged readiness target for `direction`, consuming any pending `EAGAIN`.
+         pub(crate) fn target(&self, direction: Readiness) -> crate::readiness::Target {
+             crate::readiness::Target::Socket {
+@@ -564,6 +574,16 @@ mod imp {
+             self.registration.note_ready(direction);
+         }
+ 
++        /// Whether `direction` was found with nothing to tell since the driver was last waited on.
++        pub(crate) fn drained(&self, direction: Readiness) -> bool {
++            self.registration.drained(direction)
++        }
++
++        /// The stream's tag on the driver, its own among the sockets its process opens.
++        pub(crate) fn tag(&self) -> u64 {
++            crate::interests::socket_tag_of_gen(self.raw_id(), self.registration.generation())
++        }
++
+         /// Builds a generation-tagged readiness target for `direction`.
+         pub(crate) fn target(&self, direction: Readiness) -> crate::readiness::Target {
+             crate::readiness::Target::Socket {
+diff --git a/crates/hyper-rt/tests/look_at_socket.rs b/crates/hyper-rt/tests/look_at_socket.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e286c117a94bc86cc4088a103e8696c68347d5d2
+--- /dev/null
++++ b/crates/hyper-rt/tests/look_at_socket.rs
+@@ -0,0 +1,209 @@
++//! A stream looks for its client's next request by reading itself (`TcpStream::look`), where its shard would look
++//! for it through its driver (docs/runtime.md §3.4): only for the client the shard serves alone, once an answer,
++//! for no longer than a look may last, and behind whatever else wants the shard. One test, for the shards awake are
++//! the process's and a look of another test's would end this one's.
++
++// Test harness code: a panic here is a failed test (CLAUDE.md §1).
++#![allow(
++    clippy::unwrap_used,
++    clippy::expect_used,
++    clippy::panic,
++    clippy::indexing_slicing,
++    clippy::arithmetic_side_effects,
++    clippy::disallowed_macros,
++    clippy::disallowed_methods,
++    clippy::missing_panics_doc
++)]
++
++use std::cell::Cell;
++use std::io::{Read as _, Write as _};
++use std::rc::Rc;
++use std::sync::mpsc::{Sender, channel};
++use std::time::Duration;
++
++use hyper_rt::RtError;
++use hyper_rt::runtime::{Runtime, RuntimeConfig, WakeTracking};
++use hyper_rt::tcp::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
++
++/// Hang guard: the test fails rather than hangs.
++const HANG: Duration = Duration::from_secs(30);
++/// Shape: how many times a look may be cut short by a busy host before the test calls it one that never finds.
++const TRIES: u32 = 10_000;
++/// Shape: asks in vain before the one that finds.
++const VAIN: u32 = 3;
++
++/// What one look did: the asks it made, and what it found.
++type Looked = (u32, Option<u32>);
++
++fn config() -> RuntimeConfig {
++    RuntimeConfig {
++        shards: 1,
++        tasks_per_shard: 16,
++        timers_per_shard: 16,
++        interests_per_shard: 16,
++        ring_entries: 16,
++        step_budget_ns: 1_000_000,
++        timer_tick_ns: 100_000,
++        batch: 16,
++        pin: false,
++        cores: Vec::new(),
++        page_bytes: 4096,
++        spin_ns: 0,
++        wake_tracking: Some(WakeTracking {
++            prior_ns: 10_000,
++            shift: 4,
++            idle_ratio: 1,
++        }),
++        latency_objective_ns: None,
++    }
++}
++
++/// Answers one request of `stream`'s client, which a read of it counts as the client's activity.
++async fn serve(stream: &TcpStream) {
++    let mut byte = [0u8; 1];
++    assert_eq!(stream.read(&mut byte).await.unwrap(), 1);
++    stream.write_all(&byte).await.unwrap();
++}
++
++/// Looks at `stream` with a read that finds its `on`th ask.
++async fn look(stream: &TcpStream, on: u32) -> Looked {
++    let asks = Cell::new(0u32);
++    let found = stream
++        .look(|| {
++            asks.set(asks.get() + 1);
++            Ok((asks.get() == on).then(|| asks.get()))
++        })
++        .await
++        .unwrap();
++    (asks.get(), found)
++}
++
++/// Whether a look at `stream`, each behind a fresh answer, comes to do what `wanted` says.
++async fn comes_to(stream: &TcpStream, on: u32, wanted: impl Fn(Looked) -> bool) -> bool {
++    for _ in 0..TRIES {
++        serve(stream).await;
++        if wanted(look(stream, on).await) {
++            return true;
++        }
++    }
++    false
++}
++
++/// Whether a look found what its last ask did, after [`VAIN`] that found nothing.
++fn finds((asks, found): Looked) -> bool {
++    (asks, found) == (VAIN + 1, Some(VAIN + 1))
++}
++
++/// Behind one answer, looks that find at once until looking has earned all it may, then one that runs out: the next
++/// asks nothing, though looking pays still. A busy host may cut a look short, and the whole is tried again.
++async fn looks_once_an_answer(one: &TcpStream) {
++    for _ in 0..TRIES {
++        serve(one).await;
++        let mut paid = true;
++        for _ in 0..VAIN {
++            paid &= look(one, 1).await == (1, Some(1));
++        }
++        let (asks, found) = look(one, u32::MAX).await;
++        if paid && asks > 0 && found.is_none() {
++            assert_eq!(look(one, 1).await.0, 0, "looked again behind one answer");
++            return;
++        }
++    }
++    panic!("never looked in vain");
++}
++
++/// A look lets a task listed beside it run before it asks.
++async fn lets_others_go_first(one: &TcpStream) {
++    let ran = Rc::new(Cell::new(false));
++    for _ in 0..TRIES {
++        serve(one).await;
++        ran.set(false);
++        let runs = Rc::clone(&ran);
++        hyper_rt::futures::spawn_detached(async move { runs.set(true) }).unwrap();
++        if let Some(ran_first) = one.look(|| Ok(Some(ran.get()))).await.unwrap() {
++            assert!(ran_first, "asked before the task beside it ran");
++            return;
++        }
++    }
++    panic!("never looked with a task beside it");
++}
++
++/// A look whose read is refused ends with the refusal.
++async fn tells_a_refusal(one: &TcpStream) {
++    let refusal = || RtError::DriverRefused {
++        call: "read",
++        code: None,
++    };
++    for _ in 0..TRIES {
++        serve(one).await;
++        match one.look(|| Err::<Option<()>, _>(refusal())).await {
++            Ok(looked) => assert_eq!(looked, None),
++            Err(error) => return assert_eq!(error, refusal()),
++        }
++    }
++    panic!("never looked with a read refused");
++}
++
++/// The checks, on the shard that serves: it tells the address it listens on, and that all of them held.
++async fn checks(told: Sender<SocketAddr>, held: Sender<()>) {
++    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 2).unwrap();
++    told.send(listener.local_addr().unwrap()).unwrap();
++    let one = listener.accept().await.unwrap();
++    let other = listener.accept().await.unwrap();
++
++    assert!(comes_to(&one, VAIN + 1, finds).await, "never found");
++    looks_once_an_answer(&one).await;
++
++    assert!(comes_to(&one, VAIN + 1, finds).await, "never found again");
++    for _ in 0..16 {
++        serve(&one).await;
++        serve(&other).await;
++        assert_eq!(look(&other, 1).await.0, 0, "looked over another client");
++    }
++    lets_others_go_first(&one).await;
++    tells_a_refusal(&one).await;
++    held.send(()).unwrap();
++}
++
++/// Do: serve one client request by request, looking at its stream after each answer with a read that finds its
++/// fourth ask, then one that never finds; look twice behind one answer; have another client ask in between; look
++/// with another task of the shard's waiting to run; and look with a read the system refuses. Expect: the look finds
++/// what its fourth ask did, and one that never finds ends by itself; a second look behind the same answer asks
++/// nothing, nor one behind another client's request; the other task runs before the look ends; and the refusal is
++/// the look's.
++#[test]
++fn a_stream_looks_for_the_one_client_its_shard_serves_and_no_longer_than_pays() {
++    let rt = Runtime::start(&config()).unwrap();
++    let (told, address) = channel();
++    let (held, finished) = channel();
++    rt.spawn_on(rt.shard_ids()[0], async move {
++        hyper_rt::futures::spawn_detached(checks(told, held)).unwrap();
++    })
++    .unwrap();
++
++    let address = address.recv_timeout(HANG).unwrap();
++    let clients: Vec<_> = (0..2)
++        .map(|_| {
++            let client = std::net::TcpStream::connect(address).unwrap();
++            client.set_nodelay(true).unwrap();
++            client
++        })
++        .collect();
++    // Each asks again as soon as it is answered, until the shard closes its end.
++    let asking: Vec<_> = clients
++        .into_iter()
++        .map(|mut client| {
++            std::thread::spawn(move || {
++                let mut back = [0u8; 1];
++                while client.write_all(&[7]).is_ok() && matches!(client.read(&mut back), Ok(1)) {}
++            })
++        })
++        .collect();
++    finished
++        .recv_timeout(HANG)
++        .expect("the shard's checks held");
++    rt.shutdown().unwrap();
++    for client in asking {
++        client.join().unwrap();
++    }
++}

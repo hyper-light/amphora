@@ -125,6 +125,19 @@ answer soonest, and a session that waits for its client moves there (docs/design
   the client would have waited for, less what it spent; one that runs out costs a sleep's worth; and a shard
   looks while it has a sleep's worth, of two at most. Waits slept through are judged the same way, so it starts
   again when clients answer soon. An idle shard sleeps and stays asleep.
+- **A session whose client is the only one its shard serves looks for that client's next request by reading it**
+  (`hyper_rt::tcp::TcpStream::look`, called from `read_when_ready`), under the same rule and in the place of the
+  shard's own look. The driver would say only that the socket is readable, and a second call would then take the
+  bytes; the read takes them itself. It matters because a client that waits in `select` or `poll`, as libpq's do,
+  sleeps unless its answer is there by the time it asks, and one that slept waited about 4 µs for a core
+  again. Whatever else the shard has to run goes first. Another client served in between, time running out or, on
+  macOS, another shard awake ends the look, and the session waits for its driver as before. TLS sessions are
+  looked for through the driver. Stock `pgbench -S -M prepared` with one client over a Unix socket went from
+  118k to 145k queries a second (M5 Max, 2026-12-11, medians of 12 alternating pairs of 2 s on a host other
+  builds kept busy, so a smoke run and not a recorded benchmark); over TCP, and with 2 to 32 clients, it was level
+  (`vendor/hyper-raft`, patch `0030`). How much it gains falls with the work a query is: a server of no work
+  answered that client at 274k, one of 1 µs at 105k, behind one that slept (120k). What would show it wrong is a
+  recorded run where one client is level or behind.
 - **On macOS a shard looks only while every other shard sleeps.** Each call that names a descriptor takes the
   process's one descriptor-table lock there, so a shard that looks slows the others' reads and writes: with one
   at a time looking beside 32 clients the server answered 0.92 of what it did with none. Each shard says in a

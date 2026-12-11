@@ -57,7 +57,7 @@ mod unix_pg_tests {
     use amphora::postgres::unix::{pg_unix_socket_path, prepare_pg_unix_socket_path};
     use amphora::sqlite_wire::SqliteVersionedDb;
     use hmac::{Hmac, Mac};
-    use hyper_rt::runtime::{Runtime, RuntimeConfig};
+    use hyper_rt::runtime::{Runtime, RuntimeConfig, WakeTracking};
     use hyper_rt::shm::{ShmChannel, ShmError};
     use sha2::Sha256;
 
@@ -800,8 +800,9 @@ mod unix_pg_tests {
         runtime.shutdown().unwrap();
     }
 
-    /// Shape: the shards a listener is served on here, each with tasks for every client of a test.
-    fn served_on(shards: u16) -> Runtime {
+    /// Shape: the shards a listener is served on here, each with tasks for every client of a test; they learn what
+    /// a sleep costs them, and so look before one, where they are `tracking`.
+    fn served_on(shards: u16, tracking: Option<WakeTracking>) -> Runtime {
         Runtime::start(&RuntimeConfig {
             shards,
             tasks_per_shard: 64,
@@ -815,7 +816,7 @@ mod unix_pg_tests {
             cores: Vec::new(),
             page_bytes: 4096,
             spin_ns: 0,
-            wake_tracking: None,
+            wake_tracking: tracking,
             latency_objective_ns: None,
         })
         .unwrap()
@@ -881,7 +882,7 @@ mod unix_pg_tests {
         let dir = tempfile::tempdir().unwrap();
         let limit = Arc::new(AtomicU64::new(256 << 20));
         let budget = Budget::new(Box::new(Movable(limit)));
-        let runtime = served_on(4);
+        let runtime = served_on(4, None);
         let serving = listener_in(dir.path(), &budget)
             .serve_unix(&runtime, &dir.path().join("run"), 15433, 64)
             .unwrap();
@@ -987,6 +988,146 @@ mod unix_pg_tests {
         runtime.shutdown().unwrap();
     }
 
+    /// The environment variable that tells a child of this binary it runs one test alone: on macOS a shard looks for
+    /// its client's next request only while no other shard of the process is awake.
+    const ALONE: &str = "AMPHORA_TEST_ALONE";
+
+    /// docs/design/postgres.md section 2, "How a socket waits" (`AC-T1.1.1`, `AC-MB.1.2`): a session whose client is
+    /// the only one its shard serves reads that client's next request itself, and nothing else changes. Do: serve a
+    /// Unix domain socket on one shard that learns what a sleep costs, and ask it 2,000 rounds of one client alone;
+    /// then of two by turns, one of them in a transaction; COPY a row in; send a CancelRequest; leave in the middle of
+    /// a frame; and send a query and shut the client's side at once. Expect: the shard looked; every answer right and
+    /// in order; every UPDATE counted once; the row copied there; the cancel's socket and the last client's closed,
+    /// the latter after its whole answer; and nothing held or open at the end.
+    #[test]
+    fn t_pg_12_a_session_reads_its_lone_clients_next_request_itself_and_loses_nothing() {
+        if std::env::var_os(ALONE).is_none() {
+            let name = "unix_pg_tests::t_pg_12_a_session_reads_its_lone_clients_next_request_itself_and_loses_nothing";
+            let run = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--test-threads=1", "--nocapture"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let told = String::from_utf8_lossy(&run.stdout);
+            let erred = String::from_utf8_lossy(&run.stderr);
+            assert!(
+                run.status.success() && told.contains("1 passed"),
+                "{told}{erred}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let limit = Arc::new(AtomicU64::new(256 << 20));
+        let budget = Budget::new(Box::new(Movable(limit)));
+        let runtime = served_on(
+            1,
+            Some(WakeTracking {
+                prior_ns: 10_000,
+                shift: 4,
+                idle_ratio: 1,
+            }),
+        );
+        let serving = listener_in(dir.path(), &budget)
+            .serve_unix(&runtime, &dir.path().join("run"), 15434, 64)
+            .unwrap();
+        let sock = serving.socket_path().to_path_buf();
+        let login = || {
+            let mut client = UnixPgClient::connect(&sock);
+            client.login(PG_USER, PG_PASS);
+            client
+        };
+        let prepared = || {
+            let mut client = login();
+            let read = "SELECT v FROM asked WHERE id = $1";
+            let count = "UPDATE asked SET counted = counted + 1 WHERE id = $1";
+            let mut prepare = parse_frame("read", read, &[23]);
+            prepare.extend(parse_frame("count", count, &[23]));
+            prepare.extend(sync_frame());
+            assert_eq!(client.ask(&prepare), Ok(vec![]));
+            client
+        };
+        let mut setup = login();
+        for statement in [
+            "CREATE TABLE asked (id INT NOT NULL, v INT NOT NULL, counted INT NOT NULL)",
+            "ALTER TABLE asked ADD PRIMARY KEY (id)",
+            "INSERT INTO asked VALUES (1, 10, 0), (2, 20, 0)",
+        ] {
+            assert_eq!(setup.ask(&query(statement)), Ok(vec![]));
+        }
+        drop(setup);
+
+        let mut one = prepared();
+        for round in 0..2_000usize {
+            round_of(&mut one, 1, round.is_multiple_of(16));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        runtime
+            .spawn_on(runtime.shard_ids()[0], async move {
+                let counters = hyper_rt::registry::with_current(|shard| shard.counters());
+                tx.send(counters.unwrap()).unwrap();
+            })
+            .unwrap();
+        let counters = rx.recv_timeout(HANG).unwrap();
+        assert!(
+            counters.spin_hits + counters.spin_misses > 0,
+            "it never looked: {counters:?}"
+        );
+
+        let mut other = prepared();
+        assert_eq!(other.ask(&query("BEGIN")), Ok(vec![]));
+        for round in 0..200usize {
+            round_of(&mut one, 1, round.is_multiple_of(16));
+            round_of(&mut other, 2, round.is_multiple_of(16));
+        }
+        assert_eq!(other.ask(&query("COMMIT")), Ok(vec![]));
+
+        one.send(&query("COPY asked FROM STDIN"));
+        while one.recv().0 != b'G' {}
+        one.send(&frontend(b'd', b"3\t30\t7\n"));
+        assert_eq!(one.ask(&frontend(b'c', &[])), Ok(vec![]));
+
+        let mut cancel = StdUnixStream::connect(&sock).unwrap();
+        cancel.set_read_timeout(Some(HANG)).unwrap();
+        // CancelRequest: its length, the code 80877102, a process and a key (protocol-message-formats).
+        cancel
+            .write_all(&[0, 0, 0, 16, 4, 210, 22, 46, 0, 0, 0, 1, 0, 0, 0, 1])
+            .unwrap();
+        assert_eq!(cancel.read(&mut [0u8; 1]).unwrap(), 0, "answered a cancel");
+
+        let mut gone = prepared();
+        round_of(&mut gone, 2, false);
+        gone.send(&query("SELECT 1")[..3]);
+        drop(gone);
+
+        let rows = |ids: [[i32; 2]; 3]| -> Vec<Vec<Option<String>>> {
+            ids.iter()
+                .map(|row| row.iter().map(|cell| Some(cell.to_string())).collect())
+                .collect()
+        };
+        other.send(&query("SELECT id, counted FROM asked ORDER BY id"));
+        other.stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut heard = Vec::new();
+        loop {
+            match other.recv() {
+                (b'D', body) => heard.push(decode_data_row(&body)),
+                (b'Z', _) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(heard, rows([[1, 125 + 13], [2, 13], [3, 7]]));
+        assert_eq!(other.stream.read(&mut [0u8; 1]).unwrap(), 0, "left open");
+
+        one.send(&frontend(b'X', &[]));
+        until_held(&budget, |held| held == 0);
+        let guard = Instant::now() + HANG;
+        while serving.serving().open().iter().any(|(_, open)| *open > 0) {
+            assert!(Instant::now() < guard, "{:?}", serving.serving().open());
+            std::thread::yield_now();
+        }
+        drop(serving);
+        runtime.shutdown().unwrap();
+    }
+
     /// The environment variable naming the directory a child of this binary runs a test of few descriptors in: the
     /// limit is the process's, and so would hold for every test beside it.
     const FEW_DESCRIPTORS: &str = "AMPHORA_TEST_FEW_DESCRIPTORS";
@@ -1042,7 +1183,7 @@ mod unix_pg_tests {
 
         let path = dir.join("pg.ring");
         let budget = Budget::new(Box::new(Movable(Arc::new(AtomicU64::new(u64::MAX)))));
-        let runtime = served_on(2);
+        let runtime = served_on(2, None);
         let serving = listener_in(&dir, &budget)
             .serve_shm(&runtime, &path)
             .unwrap();

@@ -172,6 +172,15 @@ impl LocalStream {
         self.inner.try_read(buf)
     }
 
+    /// Looks for the peer's next bytes with `take`, a read of this stream that does not wait, before the caller
+    /// awaits readiness ([`TcpStream::look`]).
+    pub async fn look<T>(
+        &self,
+        take: impl FnMut() -> Result<Option<T>, RtError>,
+    ) -> Result<Option<T>, RtError> {
+        self.inner.look(take).await
+    }
+
     /// Reads into `buf`, awaiting readability: the byte count, zero at end of stream.
     pub async fn read(&self, buf: &mut [u8]) -> Result<usize, RtError> {
         self.inner.read(buf).await
