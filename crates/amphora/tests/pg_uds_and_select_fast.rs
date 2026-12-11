@@ -635,6 +635,171 @@ mod unix_pg_tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"do-not-delete");
     }
 
+    /// PG-BIG-10C (`AC-MB.1.1`, `AC-MB.1.2`): pipelined UDS batches (`p=8`, frame `> 128 B`)
+    /// across multiple clients on a multi-shard runtime incur zero steady-state `Readings::read()`
+    /// calls after warmup, return `Budget::held(Use::Sessions)` to exact idle baseline when
+    /// parked and `0` on disconnect, and still refuse `53200` deterministically on a tight limit
+    /// after reclaiming every shard's credit.
+    #[test]
+    fn t_pg_10c_pipelined_uds_batches_take_zero_steady_os_memory_readings_and_enforce_refusal() {
+        struct CountedMovable {
+            limit: Arc<AtomicU64>,
+            reads: Arc<AtomicU64>,
+        }
+        impl Readings for CountedMovable {
+            fn read(&self) -> Reading {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                Reading {
+                    limit: Some(self.limit.load(Ordering::Acquire)),
+                    resident: Some(0),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let unix_dir = dir.path().join("run");
+        let limit = Arc::new(AtomicU64::new(64 << 20));
+        let reads = Arc::new(AtomicU64::new(0));
+        let budget = Budget::new(Box::new(CountedMovable {
+            limit: Arc::clone(&limit),
+            reads: Arc::clone(&reads),
+        }));
+        let database = amphora::postgres::execute::Database::open(
+            dir.path().join("pg10c.db").to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let roles = StoredRoles::single_user(PG_USER, PG_PASS, true).unwrap();
+        let listener = Listener::new(roles, database, Arc::clone(&budget), 16).unwrap();
+        let runtime = Runtime::start(&RuntimeConfig {
+            shards: 4,
+            tasks_per_shard: 64,
+            timers_per_shard: 64,
+            interests_per_shard: 64,
+            ring_entries: 64,
+            step_budget_ns: 1_000_000,
+            timer_tick_ns: 100_000,
+            batch: 64,
+            pin: false,
+            cores: Vec::new(),
+            page_bytes: 4096,
+            spin_ns: 0,
+            wake_tracking: None,
+            latency_objective_ns: None,
+        })
+        .unwrap();
+        let serving = Arc::new(listener)
+            .serve_unix(&runtime, &unix_dir, 15432, 64)
+            .unwrap();
+        let sock = serving.socket_path().to_path_buf();
+
+        // Seed table via first client.
+        let mut setup = UnixPgClient::connect(&sock);
+        setup.login(PG_USER, PG_PASS);
+        assert_eq!(
+            setup.ask(&query(
+                "CREATE TABLE kv10c (k INT NOT NULL, v INT NOT NULL)"
+            )),
+            Ok(vec![])
+        );
+        assert_eq!(
+            setup.ask(&query("ALTER TABLE kv10c ADD PRIMARY KEY (k)")),
+            Ok(vec![])
+        );
+        for k in 1..=16 {
+            assert_eq!(
+                setup.ask(&query(&format!(
+                    "INSERT INTO kv10c VALUES ({k}, {})",
+                    k * 10
+                ))),
+                Ok(vec![])
+            );
+        }
+        setup.send(&frontend(b'X', &[]));
+        drop(setup);
+        until_held(&budget, |held| held == 0);
+
+        // Open 4 pipelined clients spread across shards, prepare point SELECT, warm 2 batches.
+        let mut clients: Vec<UnixPgClient> = (0..4)
+            .map(|_| {
+                let mut c = UnixPgClient::connect(&sock);
+                c.login(PG_USER, PG_PASS);
+                let mut prep = parse_frame("s", "SELECT v FROM kv10c WHERE k = $1", &[23]);
+                prep.extend_from_slice(&sync_frame());
+                assert_eq!(c.ask(&prep), Ok(vec![]));
+                c
+            })
+            .collect();
+
+        let make_batch = |offset: usize| -> Vec<u8> {
+            let mut batch = Vec::new();
+            for i in 0..8 {
+                let key = ((offset + i) % 16 + 1).to_string();
+                batch.extend_from_slice(&bind_text_frame("", "s", &[Some(&key)]));
+                batch.extend_from_slice(&execute_frame("", 0));
+                batch.extend_from_slice(&sync_frame());
+            }
+            batch
+        };
+        let run_batch = |c: &mut UnixPgClient, offset: usize| {
+            let batch = make_batch(offset);
+            assert!(batch.len() > 128, "p=8 batch must exceed WAKE_PEEK_BYTES");
+            c.send(&batch);
+            for i in 0..8 {
+                let expected = (((offset + i) % 16 + 1) * 10).to_string();
+                let mut rows = Vec::new();
+                loop {
+                    match c.recv() {
+                        (b'D', body) => rows.push(decode_data_row(&body)),
+                        (b'E', body) => panic!("unexpected PG error: {}", sqlstate(&body)),
+                        (b'Z', _) => break,
+                        _ => {}
+                    }
+                }
+                assert_eq!(rows, vec![vec![Some(expected)]]);
+            }
+        };
+
+        // Warmup: 2 pipelined batches per client fill each active shard's credit.
+        for round in 0..2 {
+            for (idx, c) in clients.iter_mut().enumerate() {
+                run_batch(c, round * 8 + idx);
+            }
+        }
+        let idle_held = budget.held(Use::Sessions);
+        let reads_before = reads.load(Ordering::Relaxed);
+
+        // Steady state: 200 pipelined p=8 batches (1,600 queries) must invoke 0 OS readings!
+        for round in 0..50 {
+            for (idx, c) in clients.iter_mut().enumerate() {
+                run_batch(c, round * 8 + idx);
+            }
+        }
+        let steady_reads = reads.load(Ordering::Relaxed) - reads_before;
+        assert_eq!(
+            steady_reads, 0,
+            "200 steady-state p=8 UDS batches must invoke 0 Readings::read() calls, got {steady_reads}"
+        );
+        until_held(&budget, |held| held == idle_held);
+
+        // AC-MB.1.1: tighten limit to 64 KiB and send a 128 KiB Query header -> refused 53200.
+        limit.store(64 * 1024, Ordering::Release);
+        let mut big = vec![b'Q'];
+        big.extend_from_slice(&(128u32 * 1024).to_be_bytes());
+        let mut offender = clients.pop().unwrap();
+        offender.send(&big);
+        let (tag, body) = offender.recv();
+        assert_eq!((tag, sqlstate(&body).as_str()), (b'E', "53200"));
+        drop(offender);
+
+        for mut c in clients {
+            c.send(&frontend(b'X', &[]));
+        }
+        until_held(&budget, |held| held == 0);
+        drop(serving);
+        runtime.shutdown().unwrap();
+    }
+
     fn unix_only(dir: &Path) -> PgLocal {
         PgLocal {
             unix_dir: Some(dir.to_path_buf()),
