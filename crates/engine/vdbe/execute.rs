@@ -25920,14 +25920,8 @@ pub fn op_morsel_aggregate(
                     if let (Some(direct_map), Some(first_join)) =
                         (body.direct.as_deref(), data.joins.first())
                     {
-                        let seek_pair = first_join.searched
-                            && connection.parallel_searched_links() == crate::SearchedLinks::Seek
-                            && first_join
-                                .rowid_alias
-                                .is_some_and(|alias| first_join.build_key.contains(&alias));
                         let probe_cols = data.columns;
-                        if let (false, [probe_key_col], [build_key_col]) = (
-                            seek_pair,
+                        if let ([probe_key_col], [build_key_col]) = (
                             first_join.probe_key.as_slice(),
                             first_join.build_key.as_slice(),
                         ) {
@@ -26094,6 +26088,15 @@ pub fn op_morsel_aggregate(
                                     } else {
                                         None
                                     };
+                                    let build_is_small = build_rowid_list.as_ref().is_some_and(|ids| {
+                                        let l1d = crate::storage::machine_profile::MachineProfile::current()
+                                            .ok()
+                                            .and_then(|p| p.l1d_bytes)
+                                            .map_or(0, std::num::NonZeroUsize::get);
+                                        ids.len()
+                                            .saturating_mul(std::mem::size_of::<Value>())
+                                            <= l1d
+                                    });
                                     let build_table = match (build_rowid_list, &versioned_source) {
                                         (Some(ids), Some((db, snap))) => {
                                             TableSource::open_versioned_rowid_list(
@@ -26118,17 +26121,18 @@ pub fn op_morsel_aggregate(
                                             bt
                                         }
                                     };
+                                    let build_mode = if build_is_small {
+                                        ParallelMode::Off
+                                    } else {
+                                        connection.parallel_mode()
+                                    };
                                     let build_rows = OwnedTableRows {
                                         table: Arc::new(build_table),
                                         filter: first_join.filter.clone(),
                                         key: first_join.build_key.clone(),
                                         keep_unkeyed: false,
                                     }
-                                    .run_mode(
-                                        connection.parallel_mode(),
-                                        &mut costs,
-                                        &build_budget,
-                                    )?;
+                                    .run_mode(build_mode, &mut costs, &build_budget)?;
                                     if let Some(build_index) =
                                         try_build_direct_key_index(&build_rows, *build_key_col)?
                                     {

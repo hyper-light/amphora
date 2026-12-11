@@ -1445,3 +1445,237 @@ fn w14_p4_all_eight_olap_fast_paths_exact_parity_edge_cases_and_mvcc() {
     w.execute("ROLLBACK TO sp_p4").unwrap();
     w.execute("COMMIT").unwrap();
 }
+
+/// Wave 14 Phase 5 regression test: `join_group` must stay on the fast resident columnar
+/// direct-join path (zero serial star-filter probes / zero serial B-tree seeks) both under
+/// PL.12 custom plans (`PlanCacheMode::Auto` and `ForceCustom`) and after prior suite queries
+/// (`join_pk`, `count_distinct`, `group_by_having`, `group_by_range`, `distinct_range`), with
+/// exact row parity against serial execution.
+#[test]
+fn w14_p5_join_group_stays_resident_across_custom_plans_and_prior_ops() {
+    let (_db, w) = open_versioned_sqlite("w14-p5-join-group-resident");
+    w.execute("CREATE TABLE owners (id INTEGER PRIMARY KEY, name TEXT NOT NULL, region INTEGER NOT NULL, score REAL NOT NULL)")
+        .unwrap();
+    w.execute(
+        "CREATE TABLE items (\
+            id INTEGER PRIMARY KEY,\
+            k INTEGER NOT NULL,\
+            grp INTEGER NOT NULL,\
+            owner INTEGER NOT NULL,\
+            price REAL NOT NULL,\
+            qty INTEGER NOT NULL,\
+            created INTEGER NOT NULL,\
+            body TEXT NOT NULL\
+        )",
+    )
+    .unwrap();
+    w.execute("CREATE INDEX items_k ON items(k)").unwrap();
+    w.execute("CREATE INDEX items_grp_created ON items(grp, created)")
+        .unwrap();
+    w.execute("CREATE INDEX items_owner ON items(owner)")
+        .unwrap();
+    w.execute("CREATE INDEX owners_region ON owners(region)")
+        .unwrap();
+
+    w.execute("BEGIN").unwrap();
+    for o in 1..=800i64 {
+        let region = (o % 20) + 1;
+        let score = ((o * 17) % 10_000) as f64 / 100.0;
+        w.execute(format!(
+            "INSERT INTO owners VALUES ({o}, 'owner-{o}', {region}, {score})"
+        ))
+        .unwrap();
+    }
+    let pad = "alpha beta gamma delta epsilon zeta eta theta ".repeat(8);
+    for id in 1..=16_000i64 {
+        let k = (id * 2654435761) & 0xffff;
+        let grp = (id * 37) % 100;
+        let owner = ((id * 17) % 800) + 1;
+        let price = if id % 500 == 0 {
+            -0.0
+        } else {
+            ((id * 73) % 1_000_000) as f64 / 100.0
+        };
+        let qty = if id == 1 { i64::MIN } else { (id * 13) % 100 };
+        let created = 1_700_000_000_000_000i64 + id * 1_000_000;
+        w.execute(format!(
+            "INSERT INTO items VALUES ({id}, {k}, {grp}, {owner}, {price}, {qty}, {created}, '{pad}-{id}')"
+        ))
+        .unwrap();
+    }
+    w.execute("COMMIT").unwrap();
+    w.execute("ANALYZE").unwrap();
+
+    // Auto-rent `items` columnar copy and run prior suite ops that update `learned_costs`.
+    w.set_parallel_mode(ParallelMode::On);
+    for _ in 0..4 {
+        let _ = query_rows(
+            &w,
+            "SELECT COUNT(*) FROM items WHERE qty = ? AND price < ?",
+            &[Value::from_i64(50), Value::from_f64(500.0)],
+        );
+    }
+    for i in 0..8i64 {
+        let _ = query_rows(
+            &w,
+            "SELECT COUNT(DISTINCT owner) FROM items WHERE grp = ?",
+            &[Value::from_i64(i % 100)],
+        );
+        let _ = query_rows(
+            &w,
+            "SELECT i.id, o.name FROM items i JOIN owners o ON o.id = i.owner WHERE i.id BETWEEN ? AND ?",
+            &[Value::from_i64(1 + i * 20), Value::from_i64(20 + i * 20)],
+        );
+        let _ = query_rows(
+            &w,
+            "SELECT owner, COUNT(*) FROM items WHERE grp = ? GROUP BY owner HAVING COUNT(*) > 1 ORDER BY COUNT(*) DESC LIMIT 10",
+            &[Value::from_i64(i % 100)],
+        );
+    }
+
+    let jg_sql = "SELECT o.name, COUNT(*), SUM(i.price) FROM owners o JOIN items i ON i.owner = o.id WHERE o.region = ? GROUP BY o.name ORDER BY COUNT(*) DESC, o.name ASC LIMIT 10";
+
+    // Serial oracle for regions 1..=20.
+    w.set_parallel_mode(ParallelMode::Off);
+    let mut expected = Vec::new();
+    for region in 1..=20i64 {
+        expected.push(query_rows(&w, jg_sql, &[Value::from_i64(region)]));
+    }
+
+    // Parallel execution across Auto, ForceCustom, and ForceGeneric must all match oracle
+    // AND execute via resident direct join (0 serial star_filter_probes, 0 serial btree_seeks).
+    w.set_parallel_mode(ParallelMode::On);
+    for mode in [
+        amphora_engine::PlanCacheMode::Auto,
+        amphora_engine::PlanCacheMode::ForceCustom,
+        amphora_engine::PlanCacheMode::ForceGeneric,
+    ] {
+        w.set_plan_cache_mode(mode);
+        let mut stmt = w.prepare(jg_sql).unwrap();
+        for region in 1..=20i64 {
+            stmt.reset().unwrap();
+            stmt.bind_at(std::num::NonZero::new(1).unwrap(), Value::from_i64(region))
+                .unwrap();
+            let mut got = Vec::new();
+            stmt.run_with_row_callback(|row| {
+                got.push(row.get_values().cloned().collect::<Vec<_>>());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                got,
+                expected[(region - 1) as usize],
+                "join_group parity mismatch under {mode:?} region={region}"
+            );
+            let m = stmt.metrics();
+            assert_eq!(
+                m.star_filter_probes, 0,
+                "join_group fell back to serial star-filter loop under {mode:?} region={region}: metrics={m:?}"
+            );
+            assert_eq!(
+                m.btree_seeks, 0,
+                "join_group fell back to serial B-tree seeks under {mode:?} region={region}: metrics={m:?}"
+            );
+        }
+    }
+    w.set_plan_cache_mode(amphora_engine::PlanCacheMode::Auto);
+
+    // Also test reversed FROM order (`FROM items i JOIN owners o`) where `owners` is the inner
+    // PK-searched link (`first_join.searched == true`), verifying resident direct join still fires.
+    let rev_sql = "SELECT o.name, COUNT(*), SUM(i.price) FROM items i JOIN owners o ON o.id = i.owner WHERE o.region = ? GROUP BY o.name ORDER BY COUNT(*) DESC, o.name ASC LIMIT 10";
+    for region in [1i64, 7, 14, 20] {
+        w.set_parallel_mode(ParallelMode::Off);
+        let exp = query_rows(&w, rev_sql, &[Value::from_i64(region)]);
+        w.set_parallel_mode(ParallelMode::On);
+        let mut stmt = w.prepare(rev_sql).unwrap();
+        stmt.bind_at(std::num::NonZero::new(1).unwrap(), Value::from_i64(region))
+            .unwrap();
+        let mut got = Vec::new();
+        stmt.run_with_row_callback(|row| {
+            got.push(row.get_values().cloned().collect::<Vec<_>>());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            got, exp,
+            "reversed join_group parity failed region={region}"
+        );
+        let m = stmt.metrics();
+        assert_eq!(
+            m.star_filter_probes, 0,
+            "reversed join_group fell back: {m:?}"
+        );
+        assert_eq!(
+            m.btree_seeks, 0,
+            "reversed join_group fell back to seeks: {m:?}"
+        );
+    }
+
+    // Exact parity across dense single-int GROUP BY (`table_group_by`, `group_by_having`, `cte`)
+    // and parallel L1D-bitset `COUNT(DISTINCT)` under both `RealSums::Exact` and `RealSums::Serial`,
+    // including empty sets, HAVING+OFFSET+LIMIT, rowid ranges, and live MVCC overlays.
+    let p5_queries: Vec<(&str, Vec<Value>)> = vec![
+        (
+            "SELECT grp, COUNT(*), AVG(price), MAX(qty) FROM items GROUP BY grp",
+            vec![],
+        ),
+        (
+            "SELECT owner, COUNT(*) FROM items WHERE grp = ? GROUP BY owner HAVING COUNT(*) > 1 ORDER BY COUNT(*) DESC, owner ASC LIMIT 10",
+            vec![Value::from_i64(25)],
+        ),
+        (
+            "SELECT owner, COUNT(*) FROM items WHERE grp = ? GROUP BY owner HAVING COUNT(*) > 1 ORDER BY COUNT(*) DESC, owner ASC LIMIT 5 OFFSET 3",
+            vec![Value::from_i64(25)],
+        ),
+        (
+            "SELECT owner, COUNT(*) FROM items WHERE grp = ? GROUP BY owner HAVING COUNT(*) > 1 ORDER BY COUNT(*) DESC LIMIT 10",
+            vec![Value::from_i64(999)],
+        ),
+        (
+            "WITH t AS (SELECT owner, SUM(price) AS s FROM items WHERE grp = ? GROUP BY owner) SELECT o.name, t.s FROM t JOIN owners o ON o.id = t.owner ORDER BY t.s DESC, o.name ASC LIMIT 5",
+            vec![Value::from_i64(56)],
+        ),
+        (
+            "SELECT COUNT(DISTINCT owner) FROM items WHERE grp = ?",
+            vec![Value::from_i64(25)],
+        ),
+        (
+            "SELECT COUNT(DISTINCT owner) FROM items WHERE grp = ?",
+            vec![Value::from_i64(999)],
+        ),
+        (
+            "SELECT COUNT(DISTINCT owner) FROM items WHERE id BETWEEN ? AND ?",
+            vec![Value::from_i64(100), Value::from_i64(5000)],
+        ),
+    ];
+    for sums_mode in [
+        amphora_engine::RealSums::Exact,
+        amphora_engine::RealSums::Serial,
+    ] {
+        w.set_real_sums(sums_mode);
+        for (sql, params) in &p5_queries {
+            w.set_parallel_mode(ParallelMode::Off);
+            let serial = query_rows(&w, sql, params);
+            w.set_parallel_mode(ParallelMode::On);
+            let parallel = query_rows(&w, sql, params);
+            assert_eq!(
+                parallel, serial,
+                "P5 dense/bitset parity failed under {sums_mode:?} for {sql}"
+            );
+        }
+    }
+    // Live MVCC overlay check (uncommitted insert + delete visible to writer).
+    w.set_real_sums(amphora_engine::RealSums::Exact);
+    w.execute("BEGIN").unwrap();
+    w.execute("INSERT INTO items VALUES (16001, 1, 25, 9999, -0.0, 500, 1700000000000000, 'mvcc')")
+        .unwrap();
+    w.execute("DELETE FROM items WHERE id = 1").unwrap();
+    for (sql, params) in &p5_queries {
+        w.set_parallel_mode(ParallelMode::Off);
+        let serial = query_rows(&w, sql, params);
+        w.set_parallel_mode(ParallelMode::On);
+        let parallel = query_rows(&w, sql, params);
+        assert_eq!(parallel, serial, "P5 MVCC parity failed for {sql}");
+    }
+    w.execute("ROLLBACK").unwrap();
+}

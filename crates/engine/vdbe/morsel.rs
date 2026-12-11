@@ -937,9 +937,52 @@ struct PoolShared {
     ready_count: AtomicUsize,
     ping_acks: AtomicUsize,
     init_waiter: std::sync::OnceLock<std::thread::Thread>,
-    /// 2-competitive ski-rental spin budget in `spin_loop()` iterations derived at startup from
-    /// the live-measured park/unpark round-trip latency (`wakeup_nanos`), zero picked constants.
+    /// 2-competitive ski-rental spin budget in `spin_loop()` iterations derived from live
+    /// measured park/unpark round-trip latency, zero picked constants.
     spin_budget_iters: AtomicUsize,
+    /// Measured nanoseconds per `spin_loop()` iteration scaled by 256 (calibrated at pool init).
+    spin_ns_x256: AtomicU64,
+    /// Running total of live-measured kernel `unpark` nanoseconds across all woken helpers.
+    unpark_total_ns: AtomicU64,
+    /// Running count of live-measured kernel `unpark` wakeups paired with `unpark_total_ns`.
+    unpark_samples: AtomicU64,
+}
+
+impl PoolShared {
+    fn live_wakeup_nanos(&self, fallback: f64) -> f64 {
+        let samples = self.unpark_samples.load(Ordering::Relaxed);
+        if samples == 0 {
+            fallback
+        } else {
+            let total = self.unpark_total_ns.load(Ordering::Relaxed);
+            (total as f64 / samples as f64).max(1.0)
+        }
+    }
+
+    fn record_unparks(&self, elapsed_ns: u64, woken: usize, helpers: usize) {
+        let woken_u64 = u64::try_from(woken).unwrap_or(0);
+        if woken_u64 == 0 || elapsed_ns == 0 {
+            return;
+        }
+        let prev_total = self
+            .unpark_total_ns
+            .fetch_add(elapsed_ns, Ordering::Relaxed);
+        let prev_samples = self.unpark_samples.fetch_add(woken_u64, Ordering::Relaxed);
+        let total = prev_total.saturating_add(elapsed_ns);
+        let samples = prev_samples.saturating_add(woken_u64);
+        let per_helper = total.checked_div(samples).unwrap_or(1).max(1);
+        let helpers_u64 = u64::try_from(helpers).unwrap_or(1).max(1);
+        let wave_ns = per_helper.saturating_mul(helpers_u64);
+        let ns_x256 = self.spin_ns_x256.load(Ordering::Relaxed).max(1);
+        let iters_u64 = wave_ns
+            .saturating_mul(256)
+            .checked_div(ns_x256)
+            .unwrap_or(1)
+            .max(1);
+        let cap = usize::MAX >> 2;
+        let iters = usize::try_from(iters_u64).unwrap_or(cap).min(cap);
+        self.spin_budget_iters.store(iters, Ordering::Release);
+    }
 }
 
 /// Lazily spawned lock-free persistent `'static` worker pool (`cores - 1` helper threads derived
@@ -948,7 +991,6 @@ struct PoolShared {
 /// helpers without serializing behind a global dispatch lock.
 pub(crate) struct MorselWorkerPool {
     shared: std::sync::Arc<PoolShared>,
-    next_slot: AtomicUsize,
     epoch: AtomicU64,
     cores: NonZeroUsize,
     helpers: usize,
@@ -978,6 +1020,9 @@ impl MorselWorkerPool {
             ping_acks: AtomicUsize::new(0),
             init_waiter: std::sync::OnceLock::new(),
             spin_budget_iters: AtomicUsize::new(0),
+            spin_ns_x256: AtomicU64::new(1),
+            unpark_total_ns: AtomicU64::new(0),
+            unpark_samples: AtomicU64::new(0),
         });
         let _ = shared.init_waiter.set(std::thread::current());
         let mut spawned = 0usize;
@@ -1067,7 +1112,16 @@ impl MorselWorkerPool {
             while shared.ping_acks.load(Ordering::SeqCst) < spawned {
                 std::thread::park();
             }
-            let total = nanos(before.elapsed()).max(1.0);
+            let elapsed_ping = before.elapsed();
+            let total_ping_u64 = u64::try_from(elapsed_ping.as_nanos())
+                .unwrap_or(u64::MAX)
+                .max(1);
+            let spawned_u64 = u64::try_from(spawned).unwrap_or(1).max(1);
+            shared
+                .unpark_total_ns
+                .store(total_ping_u64, Ordering::Relaxed);
+            shared.unpark_samples.store(spawned_u64, Ordering::Relaxed);
+            let total = nanos(elapsed_ping).max(1.0);
             ((total / spawned as f64).max(1.0), total)
         } else {
             (1.0, 0.0)
@@ -1075,35 +1129,47 @@ impl MorselWorkerPool {
         // Calibrate `spin_loop()` duration against `total_ping_nanos` (Karlin-Manasse-McGeoch-Sleator
         // 2-competitive ski-rental rule: spin for 1x the measured park/unpark round-trip, then
         // park for 0% idle CPU).
-        let spin_budget_iters = if spawned > 0 && total_ping_nanos > 0.0 {
+        let (spin_budget_iters, spin_ns_x256) = if spawned > 0 && total_ping_nanos > 0.0 {
             let mut probe_iters = cores.get().max(1);
             let mut measured_nanos = 0.0;
+            let mut measured_u64 = 0u64;
             while probe_iters < (usize::MAX >> 1) {
                 let s0 = Instant::now();
                 for _ in 0..probe_iters {
                     std::hint::spin_loop();
                 }
-                let elapsed = nanos(s0.elapsed());
+                let el = s0.elapsed();
+                let elapsed = nanos(el);
                 if elapsed >= wakeup_nanos {
                     measured_nanos = elapsed;
+                    measured_u64 = u64::try_from(el.as_nanos()).unwrap_or(u64::MAX).max(1);
                     break;
                 }
                 probe_iters = probe_iters.saturating_mul(2);
             }
             if measured_nanos > 0.0 {
+                let probe_u64 = u64::try_from(probe_iters).unwrap_or(1).max(1);
+                let ns_x256 = measured_u64
+                    .saturating_mul(256)
+                    .checked_div(probe_u64)
+                    .unwrap_or(1)
+                    .max(1);
                 let ratio = (total_ping_nanos / measured_nanos).clamp(1.0, spawned as f64);
                 let budget = (probe_iters as f64 * ratio).round();
-                if budget.is_finite() && budget >= 1.0 && budget < (usize::MAX >> 1) as f64 {
-                    budget as usize
-                } else {
-                    probe_iters
-                }
+                let iters =
+                    if budget.is_finite() && budget >= 1.0 && budget < (usize::MAX >> 1) as f64 {
+                        budget as usize
+                    } else {
+                        probe_iters
+                    };
+                (iters, ns_x256)
             } else {
-                0
+                (0, 1)
             }
         } else {
-            0
+            (0, 1)
         };
+        shared.spin_ns_x256.store(spin_ns_x256, Ordering::Relaxed);
         shared
             .spin_budget_iters
             .store(spin_budget_iters, Ordering::Release);
@@ -1116,7 +1182,6 @@ impl MorselWorkerPool {
         let dispatch_nanos = (nanos(d0.elapsed()) / samples as f64).max(1.0);
         let mut pool = Self {
             shared,
-            next_slot: AtomicUsize::new(0),
             epoch: AtomicU64::new(2),
             cores,
             helpers: spawned,
@@ -1190,12 +1255,13 @@ impl MorselWorkerPool {
                 }
             }
             let idle = warm_idle.saturating_add(parked_idle);
+            let live_wakeup = self.shared.live_wakeup_nanos(self.wakeup_nanos);
             if idle == 0 || warm_idle == 0 {
-                self.wakeup_nanos
+                live_wakeup
             } else if parked_idle == 0 {
                 self.warm_worker_nanos
             } else {
-                (warm_idle as f64 * self.warm_worker_nanos + parked_idle as f64 * self.wakeup_nanos)
+                (warm_idle as f64 * self.warm_worker_nanos + parked_idle as f64 * live_wakeup)
                     / idle as f64
             }
         };
@@ -1229,23 +1295,23 @@ impl MorselWorkerPool {
             want_helpers,
             std::thread::current(),
         ));
-        let start = self
-            .next_slot
-            .fetch_add(want_helpers, Ordering::Relaxed)
-            .checked_rem(self.helpers)
-            .unwrap_or(0);
         let mut claimed = 0usize;
-        for offset in 0..self.helpers {
+        let mut woken = 0usize;
+        let mut unpark_ns = 0u64;
+        // Pass 1: claim warm (spinning) idle helpers first to keep the active helper set hot with
+        // zero kernel `unpark` syscalls across consecutive queries.
+        for idx in 0..self.helpers {
             if claimed >= want_helpers {
                 break;
             }
-            let idx = start
-                .wrapping_add(offset)
-                .checked_rem(self.helpers)
-                .unwrap_or(0);
             let Some(slot) = self.shared.slots.get(idx) else {
                 continue;
             };
+            if slot.state.load(Ordering::Relaxed) != SLOT_IDLE
+                || slot.parked.load(Ordering::Acquire)
+            {
+                continue;
+            }
             if slot
                 .state
                 .compare_exchange(
@@ -1260,11 +1326,58 @@ impl MorselWorkerPool {
                 slot.target_epoch.store(next_epoch, Ordering::SeqCst);
                 if slot.parked.load(Ordering::SeqCst) {
                     if let Some(t) = slot.thread.get() {
+                        let u0 = Instant::now();
                         t.unpark();
+                        unpark_ns = unpark_ns.saturating_add(
+                            u64::try_from(u0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        );
+                        woken = woken.saturating_add(1);
                     }
                 }
                 claimed = claimed.saturating_add(1);
             }
+        }
+        // Pass 2: if more helpers are needed, claim parked idle helpers and update live wakeup
+        // telemetry so `choose_degree` and ski-rental spin budgets adapt to real host load.
+        if claimed < want_helpers {
+            for idx in 0..self.helpers {
+                if claimed >= want_helpers {
+                    break;
+                }
+                let Some(slot) = self.shared.slots.get(idx) else {
+                    continue;
+                };
+                if slot.state.load(Ordering::Relaxed) != SLOT_IDLE {
+                    continue;
+                }
+                if slot
+                    .state
+                    .compare_exchange(
+                        SLOT_IDLE,
+                        SLOT_ASSIGNED,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    slot.wave.store(Some(std::sync::Arc::clone(&wave)));
+                    slot.target_epoch.store(next_epoch, Ordering::SeqCst);
+                    if slot.parked.load(Ordering::SeqCst) {
+                        if let Some(t) = slot.thread.get() {
+                            let u0 = Instant::now();
+                            t.unpark();
+                            unpark_ns = unpark_ns.saturating_add(
+                                u64::try_from(u0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            );
+                            woken = woken.saturating_add(1);
+                        }
+                    }
+                    claimed = claimed.saturating_add(1);
+                }
+            }
+        }
+        if woken > 0 {
+            self.shared.record_unparks(unpark_ns, woken, self.helpers);
         }
         if claimed == 0 {
             return Ok(None);

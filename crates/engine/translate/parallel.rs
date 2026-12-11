@@ -3589,6 +3589,12 @@ fn shape_join<'p>(
     let mut param_rowid_filters: Vec<Vec<Predicate>> = Vec::new();
     // An outer join (lane qs6-12): its table and which rows it keeps that match nothing.
     let mut outer: Option<(usize, MorselOuter)> = None;
+    let join_pos = |at: usize| -> usize {
+        plan.join_order
+            .iter()
+            .position(|m| m.original_idx == at)
+            .unwrap_or(at)
+    };
     for (at, table) in joined.iter().enumerate() {
         let kind = match table.join_info.as_ref().map(|j| &j.join_type) {
             None | Some(JoinType::Inner) => None,
@@ -3603,9 +3609,16 @@ fn shape_join<'p>(
             outer = Some((at, kind));
         }
         let bt = stored(table)?;
+        let pos = join_pos(at);
         let mut seek_preds = Vec::new();
         match &table.op {
             Operation::Scan(Scan::BTreeTable { index: None, .. }) => {}
+            Operation::Scan(Scan::BTreeTable {
+                index: Some(idx), ..
+            }) if !rows_mode
+                && outer.is_none()
+                && idx.where_clause.is_none()
+                && idx.index_method.is_none() => {}
             // A forward search by a rowid range between literals reads the leaves that hold it
             // (lane qs6-17); every term is tested on the joined row, the range's among them.
             op if scanned_rowids(op).is_some() => {}
@@ -3637,9 +3650,9 @@ fn shape_join<'p>(
             {
                 built.push(op.build_table_idx)
             }
-            op if searched_by_seek(op, at, searched_links) => searched.push(at),
-            op if joined.len() == 2 && non_unique_outer_seek(op, at, rows_mode, searched_links) => {
-            }
+            op if searched_by_seek(op, pos, searched_links) => searched.push(at),
+            op if joined.len() == 2
+                && non_unique_outer_seek(op, pos, rows_mode, searched_links) => {}
             _ => return None,
         }
         tables.push(bt);
@@ -3796,8 +3809,9 @@ fn shape_join<'p>(
             let unfiltered = filters.get(at).is_some_and(Vec::is_empty);
             (!joined_on_pk, unfiltered, at)
         };
-        if score(1) > score(0) {
-            probe_at = 1;
+        let best_probe = if score(1) > score(0) { 1 } else { 0 };
+        if best_probe != probe_at {
+            probe_at = best_probe;
             inverted_inner = true;
         }
     }
@@ -4161,6 +4175,11 @@ fn shape_chain(
         {
             return None;
         }
+        let pos = plan
+            .join_order
+            .iter()
+            .position(|m| m.original_idx == at)
+            .unwrap_or(at);
         match &table.op {
             Operation::Scan(Scan::BTreeTable { index: None, .. }) => {}
             Operation::HashJoin(op)
@@ -4170,7 +4189,7 @@ fn shape_chain(
             Operation::Search(Search::Seek {
                 index: Some(index), ..
             }) if index.ephemeral => {}
-            op if searched_by_seek(op, at, searched_links) => searched.push(at),
+            op if searched_by_seek(op, pos, searched_links) => searched.push(at),
             _ => return None,
         }
         keeps.push(kept);

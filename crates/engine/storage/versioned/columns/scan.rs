@@ -558,7 +558,8 @@ impl Vector {
         self.len() == 0
     }
 
-    fn is_valid(&self, i: usize) -> bool {
+    #[inline]
+    pub(crate) fn is_valid(&self, i: usize) -> bool {
         self.valid.as_ref().is_none_or(|v| v.bit(i))
     }
 
@@ -4525,6 +4526,9 @@ impl Plan<'_> {
                 kind: "a sum in row order, which runs on one thread",
             });
         }
+        if let Some(res) = self.try_run_dense_int_groupby(mode, sums, budget)? {
+            return Ok(res);
+        }
         let owned = std::sync::Arc::new(OwnedPlan {
             granules: self.granules.clone(),
             query: self.query.clone(),
@@ -4543,6 +4547,821 @@ impl Plan<'_> {
         let counts = p.counts;
         let rows = self.finish(p).map_err(morsel_error)?;
         Ok((rows, counts, stats))
+    }
+
+    /// Unified L1D-bounded dense single-integer `GROUP BY` execution for non-row-order queries
+    /// (`RealSums::Exact` or order-independent aggregates):
+    /// - Filtered queries (`group_by_having`, `cte`) filter granules in parallel with SIMD and
+    ///   fold only surviving rows into ONE L1D dense array (zero per-worker hash/realloc storm).
+    /// - Unfiltered low-cardinality queries (`table_group_by`) pre-allocate one flat L1D array per
+    ///   worker and fold `(group, agg...)` in a single fused pass (zero `alloc_slot`/`realloc`).
+    fn try_run_dense_int_groupby(
+        &self,
+        mode: ParallelMode,
+        sums: crate::RealSums,
+        budget: &MemoryBudget,
+    ) -> std::result::Result<Option<(Vec<Vec<Cell>>, Counts, RunStats)>, MorselError> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let [group_col] = self.query.group.as_slice() else {
+            return Ok(None);
+        };
+        let group_col = *group_col;
+        if self.query.aggs.is_empty() {
+            return Ok(None);
+        }
+        for &a in &self.query.aggs {
+            if !matches!(
+                a,
+                Agg::Count
+                    | Agg::CountOf(_)
+                    | Agg::Sum(_)
+                    | Agg::Avg(_)
+                    | Agg::Min(_)
+                    | Agg::Max(_)
+            ) {
+                return Ok(None);
+            }
+        }
+        let Some(l1d_bytes) = crate::storage::machine_profile::MachineProfile::current()
+            .ok()
+            .and_then(|p| p.l1d_bytes)
+            .map(std::num::NonZeroUsize::get)
+        else {
+            return Ok(None);
+        };
+
+        let mut min_k = i64::MAX;
+        let mut max_k = i64::MIN;
+        let mut active_granules = 0usize;
+        let mut skipped_granules = 0u64;
+        for placed in &self.granules {
+            let g = &placed.granule;
+            if self.query.keys.excludes(&g.first, &g.last)
+                || self.query.filters.iter().any(|f| f.excludes(g))
+            {
+                skipped_granules = skipped_granules.saturating_add(1);
+                continue;
+            }
+            if g.rows == 0 {
+                continue;
+            }
+            let Some(gv) = g.column(group_col) else {
+                return Ok(None);
+            };
+            if gv.valid.is_some() || !matches!(gv.data, Data::Int(_)) {
+                return Ok(None);
+            }
+            let Some(sum) = g.summary(group_col) else {
+                return Ok(None);
+            };
+            let (Some(Cell::Int(lo)), Some(Cell::Int(hi))) = (&sum.min, &sum.max) else {
+                return Ok(None);
+            };
+            min_k = min_k.min(*lo);
+            max_k = max_k.max(*hi);
+            for &a in &self.query.aggs {
+                match a {
+                    Agg::Count => {}
+                    Agg::CountOf(c) => {
+                        if g.column(c).is_none_or(|v| v.valid.is_some()) {
+                            return Ok(None);
+                        }
+                    }
+                    Agg::Sum(c) | Agg::Avg(c) => {
+                        let Some(v) = g.column(c) else {
+                            return Ok(None);
+                        };
+                        if v.valid.is_some() || !matches!(v.data, Data::Real(_)) {
+                            return Ok(None);
+                        }
+                    }
+                    Agg::Min(c) | Agg::Max(c) => {
+                        let Some(v) = g.column(c) else {
+                            return Ok(None);
+                        };
+                        if v.valid.is_some() || !matches!(v.data, Data::Int(_)) {
+                            return Ok(None);
+                        }
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            active_granules = active_granules.saturating_add(1);
+        }
+        if active_granules == 0 || min_k > max_k {
+            let counts = Counts {
+                skipped: skipped_granules,
+                ..Counts::default()
+            };
+            return Ok(Some((Vec::new(), counts, RunStats::default())));
+        }
+        let Some(span_u64) = max_k.abs_diff(min_k).checked_add(1) else {
+            return Ok(None);
+        };
+        let Ok(span) = usize::try_from(span_u64) else {
+            return Ok(None);
+        };
+        let Some(index_bytes) = span.checked_mul(std::mem::size_of::<u32>()) else {
+            return Ok(None);
+        };
+        if index_bytes > l1d_bytes {
+            return Ok(None);
+        }
+
+        #[derive(Clone, Default)]
+        struct DenseRealSum {
+            hi: f64,
+            lo: f64,
+            count: u64,
+            slow: Option<Box<ExactSum>>,
+        }
+        impl DenseRealSum {
+            #[inline]
+            fn add_scalar(&mut self, value: f64) -> std::result::Result<(), MorselError> {
+                if value != 0.0 && value.abs() < EXACT_CARRY_UNIT {
+                    let s = self.hi + value;
+                    let v = s - self.hi;
+                    let e1 = (self.hi - (s - v)) + (value - v);
+                    let lo_s = self.lo + e1;
+                    let lo_v = lo_s - self.lo;
+                    let e2 = (self.lo - (lo_s - lo_v)) + (e1 - lo_v);
+                    if s.abs() < EXACT_CARRY_UNIT && lo_s.abs() < EXACT_CARRY_UNIT {
+                        self.hi = s;
+                        self.lo = lo_s;
+                        if e2 == 0.0 {
+                            return Ok(());
+                        }
+                        return self.add_slow(e2);
+                    }
+                    self.flush_fast()?;
+                }
+                self.add_slow(value)
+            }
+
+            #[inline]
+            fn add(&mut self, value: f64) -> std::result::Result<(), MorselError> {
+                self.count = self
+                    .count
+                    .checked_add(1)
+                    .ok_or(MorselError::IntegerOverflow)?;
+                self.add_scalar(value)
+            }
+
+            #[cold]
+            fn flush_fast(&mut self) -> std::result::Result<(), MorselError> {
+                let hi = self.hi;
+                let lo = self.lo;
+                self.hi = 0.0;
+                self.lo = 0.0;
+                if hi != 0.0 {
+                    self.add_slow(hi)?;
+                }
+                if lo != 0.0 {
+                    self.add_slow(lo)?;
+                }
+                Ok(())
+            }
+
+            #[cold]
+            fn add_slow(&mut self, value: f64) -> std::result::Result<(), MorselError> {
+                let slow = self
+                    .slow
+                    .get_or_insert_with(|| Box::new(ExactSum::default()));
+                slow.add(value)
+            }
+
+            fn merge(&mut self, other: &Self) -> std::result::Result<(), MorselError> {
+                if other.count == 0 {
+                    return Ok(());
+                }
+                self.count = self
+                    .count
+                    .checked_add(other.count)
+                    .ok_or(MorselError::IntegerOverflow)?;
+                if other.hi != 0.0 {
+                    self.add_scalar(other.hi)?;
+                }
+                if other.lo != 0.0 {
+                    self.add_scalar(other.lo)?;
+                }
+                if let Some(os) = &other.slow {
+                    let slow = self
+                        .slow
+                        .get_or_insert_with(|| Box::new(ExactSum::default()));
+                    slow.merge(os)?;
+                }
+                Ok(())
+            }
+
+            fn finish_total(&self) -> std::result::Result<f64, MorselError> {
+                let mut all = self.slow.as_deref().cloned().unwrap_or_default();
+                if self.hi != 0.0 {
+                    all.add(self.hi)?;
+                }
+                if self.lo != 0.0 {
+                    all.add(self.lo)?;
+                }
+                all.add(0.0)?;
+                Ok(all.value())
+            }
+        }
+
+        struct BudgetRefund<'a> {
+            budget: &'a MemoryBudget,
+            bytes: usize,
+        }
+        impl Drop for BudgetRefund<'_> {
+            fn drop(&mut self) {
+                if self.bytes > 0 {
+                    self.budget.release(self.bytes);
+                }
+            }
+        }
+
+        let per_slot_bytes = self.query.aggs.iter().fold(1usize, |acc, &a| {
+            let add = match a {
+                Agg::Count | Agg::CountOf(_) => std::mem::size_of::<u64>(),
+                Agg::Sum(_) | Agg::Avg(_) => std::mem::size_of::<DenseRealSum>(),
+                Agg::Min(_) | Agg::Max(_) => std::mem::size_of::<Option<i64>>(),
+                _ => 0,
+            };
+            acc.saturating_add(add)
+        });
+        let Some(one_table_bytes) = span.checked_mul(per_slot_bytes) else {
+            return Ok(None);
+        };
+
+        // Branch A: Filtered single-int GROUP BY (`group_by_having`, `cte`).
+        // Parallel SIMD filter extracts compact matching row offsets per granule, then caller folds
+        // surviving rows into ONE L1D-sized dense array (zero per-worker hash/realloc storm).
+        if !self.query.filters.is_empty() {
+            if one_table_bytes > self.query.budget || budget.charge(one_table_bytes).is_err() {
+                return Ok(None);
+            }
+            let _guard = BudgetRefund {
+                budget,
+                bytes: one_table_bytes,
+            };
+
+            struct DenseFilterSlot {
+                skipped: bool,
+                rows: usize,
+                range_len: usize,
+                used_simd: bool,
+                hits: Vec<u32>,
+            }
+            struct DenseFilterTask {
+                granules: Vec<Placed>,
+                keys: KeyRange,
+                filters: Vec<Filter>,
+                next: AtomicUsize,
+                out: Vec<crate::sync::Mutex<Option<DenseFilterSlot>>>,
+            }
+            impl DenseFilterTask {
+                fn work(&self) {
+                    let mut mask_words = Vec::new();
+                    let bits = word_bits();
+                    loop {
+                        let idx = self.next.fetch_add(1, Ordering::Relaxed);
+                        let Some(placed) = self.granules.get(idx) else {
+                            break;
+                        };
+                        let g = &placed.granule;
+                        if self.keys.excludes(&g.first, &g.last)
+                            || self.filters.iter().any(|f| f.excludes(g))
+                        {
+                            if let Some(slot) = self.out.get(idx) {
+                                *slot.lock() = Some(DenseFilterSlot {
+                                    skipped: true,
+                                    rows: 0,
+                                    range_len: 0,
+                                    used_simd: false,
+                                    hits: Vec::new(),
+                                });
+                            }
+                            continue;
+                        }
+                        let row_range = self.keys.row_range(g);
+                        let r_start = row_range.start;
+                        let r_end = row_range.end;
+                        let range_len = row_range.len();
+                        if range_len == 0 {
+                            if let Some(slot) = self.out.get(idx) {
+                                *slot.lock() = Some(DenseFilterSlot {
+                                    skipped: false,
+                                    rows: g.rows,
+                                    range_len: 0,
+                                    used_simd: false,
+                                    hits: Vec::new(),
+                                });
+                            }
+                            continue;
+                        }
+                        let (selected, used_simd) =
+                            eval_filter_mask_u64(&self.filters, g, row_range, &mut mask_words);
+                        let mut hits = Vec::new();
+                        if selected > 0 && hits.try_reserve_exact(selected).is_ok() {
+                            for (wi, &w_init) in mask_words.iter().enumerate() {
+                                let mut m = w_init;
+                                let base = r_start.saturating_add(wi.saturating_mul(bits));
+                                while m != 0 {
+                                    let tz = usize::try_from(m.trailing_zeros()).unwrap_or(0);
+                                    m &= m.wrapping_sub(1);
+                                    let row_idx = base.saturating_add(tz);
+                                    if row_idx >= r_end {
+                                        break;
+                                    }
+                                    if let Ok(r32) = u32::try_from(row_idx) {
+                                        hits.push(r32);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(slot) = self.out.get(idx) {
+                            *slot.lock() = Some(DenseFilterSlot {
+                                skipped: false,
+                                rows: g.rows,
+                                range_len,
+                                used_simd,
+                                hits,
+                            });
+                        }
+                    }
+                }
+            }
+            impl crate::vdbe::morsel::PoolTask for DenseFilterTask {
+                fn run_worker(&self, _helper_slot: usize) {
+                    self.work();
+                }
+            }
+
+            let n = self.granules.len();
+            let mut out_slots = Vec::new();
+            out_slots.try_reserve_exact(n)?;
+            for _ in 0..n {
+                out_slots.push(crate::sync::Mutex::new(None));
+            }
+            let task = Arc::new(DenseFilterTask {
+                granules: self.granules.clone(),
+                keys: self.query.keys.clone(),
+                filters: self.query.filters.clone(),
+                next: AtomicUsize::new(0),
+                out: out_slots,
+            });
+            let mut workers_used = 1usize;
+            if mode == ParallelMode::On && active_granules >= 2 {
+                if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
+                    let workers = pool.cores().get().min(active_granules);
+                    let caller_task = Arc::clone(&task);
+                    let (_, participated) =
+                        pool.run_wave_with_caller(Arc::clone(&task), workers, move || {
+                            caller_task.work();
+                        })?;
+                    workers_used = participated;
+                } else {
+                    task.work();
+                }
+            } else {
+                task.work();
+            }
+
+            let mut counts_stat = Counts::default();
+            // Fast path 1: single `COUNT(*)` / `COUNT(non-null)` (`group_by_having`).
+            if matches!(self.query.aggs.as_slice(), [Agg::Count | Agg::CountOf(_)]) {
+                let mut grp_counts = Vec::new();
+                grp_counts.try_reserve_exact(span)?;
+                grp_counts.resize(span, 0u64);
+                for (idx, placed) in task.granules.iter().enumerate() {
+                    let Some(slot) = task.out.get(idx).and_then(|m| m.lock().take()) else {
+                        continue;
+                    };
+                    if slot.skipped {
+                        counts_stat.skipped = counts_stat.skipped.saturating_add(1);
+                        continue;
+                    }
+                    counts_stat.granules = counts_stat.granules.saturating_add(1);
+                    counts_stat.rows = counts_stat
+                        .rows
+                        .saturating_add(u64::try_from(slot.rows).unwrap_or(u64::MAX));
+                    counts_stat.selected = counts_stat
+                        .selected
+                        .saturating_add(u64::try_from(slot.hits.len()).unwrap_or(u64::MAX));
+                    if slot.used_simd {
+                        counts_stat.simd_granules = counts_stat.simd_granules.saturating_add(1);
+                        counts_stat.simd_rows = counts_stat
+                            .simd_rows
+                            .saturating_add(u64::try_from(slot.range_len).unwrap_or(u64::MAX));
+                    }
+                    if slot.hits.is_empty() {
+                        continue;
+                    }
+                    let Some(gs) = placed
+                        .granule
+                        .column(group_col)
+                        .and_then(|v| v.as_i64_slice())
+                    else {
+                        return Ok(None);
+                    };
+                    for &r32 in &slot.hits {
+                        let row_idx = usize::try_from(r32).unwrap_or(0);
+                        let Some(&k) = gs.get(row_idx) else {
+                            return Ok(None);
+                        };
+                        let Some(off) = direct_offset(k, min_k, span) else {
+                            return Ok(None);
+                        };
+                        if let Some(c) = grp_counts.get_mut(off) {
+                            *c = c.checked_add(1).ok_or(MorselError::IntegerOverflow)?;
+                        }
+                    }
+                }
+                let mut rows = Vec::new();
+                for (off, &c) in grp_counts.iter().enumerate() {
+                    if c == 0 {
+                        continue;
+                    }
+                    let Ok(k_off) = i64::try_from(off) else {
+                        return Ok(None);
+                    };
+                    let Some(key) = min_k.checked_add(k_off) else {
+                        return Ok(None);
+                    };
+                    let c_i64 = i64::try_from(c).map_err(|_| MorselError::IntegerOverflow)?;
+                    rows.push(vec![Cell::Int(key), Cell::Int(c_i64)]);
+                }
+                return Ok(Some((
+                    rows,
+                    counts_stat,
+                    RunStats {
+                        workers: workers_used,
+                        morsels: active_granules,
+                        morsel_rows: 1,
+                        pilot_rows: 0,
+                    },
+                )));
+            }
+
+            // Fast path 2: single `SUM(real)` or `AVG(real)` (`cte`).
+            if let [agg @ (Agg::Sum(val_col) | Agg::Avg(val_col))] = self.query.aggs.as_slice() {
+                let is_avg = matches!(agg, Agg::Avg(_));
+                let mut grp_sums = Vec::new();
+                grp_sums.try_reserve_exact(span)?;
+                grp_sums.resize_with(span, DenseRealSum::default);
+                for (idx, placed) in task.granules.iter().enumerate() {
+                    let Some(slot) = task.out.get(idx).and_then(|m| m.lock().take()) else {
+                        continue;
+                    };
+                    if slot.skipped {
+                        counts_stat.skipped = counts_stat.skipped.saturating_add(1);
+                        continue;
+                    }
+                    counts_stat.granules = counts_stat.granules.saturating_add(1);
+                    counts_stat.rows = counts_stat
+                        .rows
+                        .saturating_add(u64::try_from(slot.rows).unwrap_or(u64::MAX));
+                    counts_stat.selected = counts_stat
+                        .selected
+                        .saturating_add(u64::try_from(slot.hits.len()).unwrap_or(u64::MAX));
+                    if slot.used_simd {
+                        counts_stat.simd_granules = counts_stat.simd_granules.saturating_add(1);
+                        counts_stat.simd_rows = counts_stat
+                            .simd_rows
+                            .saturating_add(u64::try_from(slot.range_len).unwrap_or(u64::MAX));
+                    }
+                    if slot.hits.is_empty() {
+                        continue;
+                    }
+                    let (Some(gs), Some(vs)) = (
+                        placed
+                            .granule
+                            .column(group_col)
+                            .and_then(|v| v.as_i64_slice()),
+                        placed
+                            .granule
+                            .column(*val_col)
+                            .and_then(|v| v.as_f64_slice()),
+                    ) else {
+                        return Ok(None);
+                    };
+                    for &r32 in &slot.hits {
+                        let row_idx = usize::try_from(r32).unwrap_or(0);
+                        let (Some(&k), Some(&v)) = (gs.get(row_idx), vs.get(row_idx)) else {
+                            return Ok(None);
+                        };
+                        let Some(off) = direct_offset(k, min_k, span) else {
+                            return Ok(None);
+                        };
+                        if let Some(s) = grp_sums.get_mut(off) {
+                            s.add(v)?;
+                        }
+                    }
+                }
+                let mut rows = Vec::new();
+                for (off, s) in grp_sums.iter().enumerate() {
+                    if s.count == 0 {
+                        continue;
+                    }
+                    if is_avg
+                        && sums != crate::RealSums::Exact
+                        && u128::from(s.count) >= crate::vdbe::morsel::DOUBLE_EXACT
+                    {
+                        return Err(MorselError::Unsupported {
+                            kind: "an average past a double's exact integers",
+                        });
+                    }
+                    let Ok(k_off) = i64::try_from(off) else {
+                        return Ok(None);
+                    };
+                    let Some(key) = min_k.checked_add(k_off) else {
+                        return Ok(None);
+                    };
+                    let total = s.finish_total()?;
+                    let val = if is_avg {
+                        Cell::Real(total / s.count as f64)
+                    } else {
+                        Cell::Real(total)
+                    };
+                    rows.push(vec![Cell::Int(key), val]);
+                }
+                return Ok(Some((
+                    rows,
+                    counts_stat,
+                    RunStats {
+                        workers: workers_used,
+                        morsels: active_granules,
+                        morsel_rows: 1,
+                        pilot_rows: 0,
+                    },
+                )));
+            }
+            return Ok(None);
+        }
+
+        // Branch B: Unfiltered L1D-resident single-int GROUP BY (`table_group_by`:
+        // `[Count, Avg(real), Max(int)]`). Pre-allocates one flat L1D slot array per worker so
+        // every granule runs in ONE fused pass with zero `alloc_slot`/`realloc`/double-indirection.
+        let [Agg::Count, Agg::Avg(avg_col), Agg::Max(max_col)] = self.query.aggs.as_slice() else {
+            return Ok(None);
+        };
+        let avg_col = *avg_col;
+        let max_col = *max_col;
+
+        #[derive(Clone)]
+        struct CountAvgMaxSlot {
+            count: u64,
+            sum: DenseRealSum,
+            max: i64,
+        }
+        impl CountAvgMaxSlot {
+            fn empty() -> Self {
+                Self {
+                    count: 0,
+                    sum: DenseRealSum::default(),
+                    max: i64::MIN,
+                }
+            }
+        }
+
+        let slot_bytes = std::mem::size_of::<CountAvgMaxSlot>();
+        let Some(per_worker_bytes) = span.checked_mul(slot_bytes) else {
+            return Ok(None);
+        };
+        if per_worker_bytes > l1d_bytes {
+            return Ok(None);
+        }
+        let max_workers = if mode == ParallelMode::On && active_granules >= 2 {
+            crate::vdbe::morsel::morsel_worker_pool()
+                .map_or(1, |p| p.cores().get().min(active_granules))
+        } else {
+            1
+        };
+        let Some(total_bytes) = per_worker_bytes.checked_mul(max_workers) else {
+            return Ok(None);
+        };
+        if total_bytes > self.query.budget || budget.charge(total_bytes).is_err() {
+            return Ok(None);
+        }
+        let _guard = BudgetRefund {
+            budget,
+            bytes: total_bytes,
+        };
+
+        struct WorkerDenseOut {
+            slots: Vec<CountAvgMaxSlot>,
+            counts: Counts,
+            fallback: bool,
+        }
+        struct DenseUnfilteredTask {
+            granules: Vec<Placed>,
+            keys: KeyRange,
+            group_col: usize,
+            avg_col: usize,
+            max_col: usize,
+            min_k: i64,
+            span: usize,
+            next: AtomicUsize,
+            outs: Vec<crate::sync::Mutex<Option<std::result::Result<WorkerDenseOut, MorselError>>>>,
+        }
+        impl DenseUnfilteredTask {
+            fn work(&self, slot_idx: usize) {
+                let res = self.run_worker_local();
+                if let Some(out) = self.outs.get(slot_idx) {
+                    *out.lock() = Some(res);
+                }
+            }
+
+            fn run_worker_local(&self) -> std::result::Result<WorkerDenseOut, MorselError> {
+                let mut slots = Vec::new();
+                slots.try_reserve_exact(self.span)?;
+                slots.resize_with(self.span, CountAvgMaxSlot::empty);
+                let mut counts = Counts::default();
+                let span_u64 = u64::try_from(self.span).unwrap_or(0);
+                loop {
+                    let idx = self.next.fetch_add(1, Ordering::Relaxed);
+                    let Some(placed) = self.granules.get(idx) else {
+                        break;
+                    };
+                    let g = &placed.granule;
+                    if self.keys.excludes(&g.first, &g.last) {
+                        counts.skipped = counts.skipped.saturating_add(1);
+                        continue;
+                    }
+                    let range = self.keys.row_range(g);
+                    if range.is_empty() {
+                        continue;
+                    }
+                    counts.granules = counts.granules.saturating_add(1);
+                    let r_len = range.len();
+                    counts.rows = counts
+                        .rows
+                        .saturating_add(u64::try_from(g.rows).unwrap_or(u64::MAX));
+                    counts.selected = counts
+                        .selected
+                        .saturating_add(u64::try_from(r_len).unwrap_or(u64::MAX));
+                    let (Some(gs_all), Some(ps_all), Some(qs_all)) = (
+                        g.column(self.group_col).and_then(|v| v.as_i64_slice()),
+                        g.column(self.avg_col).and_then(|v| v.as_f64_slice()),
+                        g.column(self.max_col).and_then(|v| v.as_i64_slice()),
+                    ) else {
+                        return Ok(WorkerDenseOut {
+                            slots,
+                            counts,
+                            fallback: true,
+                        });
+                    };
+                    let (Some(gs), Some(ps), Some(qs)) = (
+                        gs_all.get(range.clone()),
+                        ps_all.get(range.clone()),
+                        qs_all.get(range),
+                    ) else {
+                        return Ok(WorkerDenseOut {
+                            slots,
+                            counts,
+                            fallback: true,
+                        });
+                    };
+                    for ((&k, &p), &q) in gs.iter().zip(ps).zip(qs) {
+                        let diff = k.wrapping_sub(self.min_k).cast_unsigned();
+                        if diff >= span_u64 {
+                            return Ok(WorkerDenseOut {
+                                slots,
+                                counts,
+                                fallback: true,
+                            });
+                        }
+                        let Ok(s_idx) = usize::try_from(diff) else {
+                            return Ok(WorkerDenseOut {
+                                slots,
+                                counts,
+                                fallback: true,
+                            });
+                        };
+                        if let Some(entry) = slots.get_mut(s_idx) {
+                            entry.count = entry
+                                .count
+                                .checked_add(1)
+                                .ok_or(MorselError::IntegerOverflow)?;
+                            entry.sum.add(p)?;
+                            if q > entry.max {
+                                entry.max = q;
+                            }
+                        }
+                    }
+                }
+                Ok(WorkerDenseOut {
+                    slots,
+                    counts,
+                    fallback: false,
+                })
+            }
+        }
+        impl crate::vdbe::morsel::PoolTask for DenseUnfilteredTask {
+            fn run_worker(&self, helper_slot: usize) {
+                self.work(helper_slot.saturating_add(1));
+            }
+        }
+
+        let mut outs = Vec::new();
+        outs.try_reserve_exact(max_workers)?;
+        for _ in 0..max_workers {
+            outs.push(crate::sync::Mutex::new(None));
+        }
+        let task = Arc::new(DenseUnfilteredTask {
+            granules: self.granules.clone(),
+            keys: self.query.keys.clone(),
+            group_col,
+            avg_col,
+            max_col,
+            min_k,
+            span,
+            next: AtomicUsize::new(0),
+            outs,
+        });
+        let mut workers_used = 1usize;
+        if max_workers >= 2 {
+            if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
+                let caller_task = Arc::clone(&task);
+                let (_, participated) =
+                    pool.run_wave_with_caller(Arc::clone(&task), max_workers, move || {
+                        caller_task.work(0);
+                    })?;
+                workers_used = participated;
+            } else {
+                task.work(0);
+            }
+        } else {
+            task.work(0);
+        }
+
+        let mut merged = Vec::new();
+        merged.try_reserve_exact(span)?;
+        merged.resize_with(span, CountAvgMaxSlot::empty);
+        let mut total_counts = Counts::default();
+        for slot_mu in &task.outs {
+            let Some(res) = slot_mu.lock().take() else {
+                continue;
+            };
+            let w_out = res?;
+            if w_out.fallback {
+                return Ok(None);
+            }
+            total_counts.granules = total_counts.granules.saturating_add(w_out.counts.granules);
+            total_counts.skipped = total_counts.skipped.saturating_add(w_out.counts.skipped);
+            total_counts.rows = total_counts.rows.saturating_add(w_out.counts.rows);
+            total_counts.selected = total_counts.selected.saturating_add(w_out.counts.selected);
+            for (dst, src) in merged.iter_mut().zip(&w_out.slots) {
+                if src.count == 0 {
+                    continue;
+                }
+                if dst.count == 0 || src.max > dst.max {
+                    dst.max = src.max;
+                }
+                dst.count = dst
+                    .count
+                    .checked_add(src.count)
+                    .ok_or(MorselError::IntegerOverflow)?;
+                dst.sum.merge(&src.sum)?;
+            }
+        }
+
+        let mut rows = Vec::new();
+        for (off, entry) in merged.iter().enumerate() {
+            if entry.count == 0 {
+                continue;
+            }
+            if sums != crate::RealSums::Exact
+                && u128::from(entry.sum.count) >= crate::vdbe::morsel::DOUBLE_EXACT
+            {
+                return Err(MorselError::Unsupported {
+                    kind: "an average past a double's exact integers",
+                });
+            }
+            let Ok(k_off) = i64::try_from(off) else {
+                return Ok(None);
+            };
+            let Some(key) = min_k.checked_add(k_off) else {
+                return Ok(None);
+            };
+            let c_i64 = i64::try_from(entry.count).map_err(|_| MorselError::IntegerOverflow)?;
+            let avg_val = entry.sum.finish_total()? / entry.sum.count as f64;
+            rows.push(vec![
+                Cell::Int(key),
+                Cell::Int(c_i64),
+                Cell::Real(avg_val),
+                Cell::Int(entry.max),
+            ]);
+        }
+        Ok(Some((
+            rows,
+            total_counts,
+            RunStats {
+                workers: workers_used,
+                morsels: active_granules,
+                morsel_rows: 1,
+                pilot_rows: 0,
+            },
+        )))
     }
 
     /// Runs every granule on the caller's thread: the serial degree.

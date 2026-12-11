@@ -2758,6 +2758,306 @@ fn read_count_distinct(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
         }
         Err(err) => return Err(err),
     };
+    // Parallel L1D-resident bitset fast path for ungrouped `COUNT(DISTINCT int_col)`:
+    // scans granules in parallel with SIMD filter masks into thread-local bitsets (zero `Value`
+    // materialization, zero `KeyPart` hashing), OR-merges bitsets, and sums `count_ones()`.
+    if data.group_by.is_empty() {
+        if let [Aggregate::CountDistinct(target_col)] = data.aggregates.as_slice() {
+            let target_col = *target_col;
+            if data.rowid_alias != Some(target_col) {
+                let mut min_k = i64::MAX;
+                let mut max_k = i64::MIN;
+                let mut active = 0usize;
+                let mut all_int = true;
+                for placed in &granules {
+                    let g = &placed.granule;
+                    if key_range.excludes(&g.first, &g.last)
+                        || filters.iter().any(|f| f.excludes(g))
+                    {
+                        continue;
+                    }
+                    if g.rows == 0 {
+                        continue;
+                    }
+                    let Some(v) = g.column(target_col) else {
+                        // Column absent in this granule -> all NULL (excluded from COUNT DISTINCT).
+                        continue;
+                    };
+                    if !matches!(v.data, Data::Int(_)) {
+                        all_int = false;
+                        break;
+                    }
+                    let Some(sum) = g.summary(target_col) else {
+                        all_int = false;
+                        break;
+                    };
+                    match (&sum.min, &sum.max) {
+                        (Some(Cell::Int(lo)), Some(Cell::Int(hi))) => {
+                            min_k = min_k.min(*lo);
+                            max_k = max_k.max(*hi);
+                            active = active.saturating_add(1);
+                        }
+                        (None, None) => {
+                            // All NULL in this granule.
+                        }
+                        _ => {
+                            all_int = false;
+                            break;
+                        }
+                    }
+                }
+                if all_int && active == 0 {
+                    let mut scan_counts = Counts::default();
+                    for placed in &granules {
+                        scan_counts.skipped = scan_counts
+                            .skipped
+                            .saturating_add(as_u64(placed.granule.rows));
+                    }
+                    count_copy(copies, &scan_counts, &sources);
+                    return Ok((Handed::Copy(vec![vec![Value::from_i64(0)]], 0), false));
+                }
+                let l1d_bytes = crate::storage::machine_profile::MachineProfile::current()
+                    .ok()
+                    .and_then(|p| p.l1d_bytes)
+                    .map_or(0, std::num::NonZeroUsize::get);
+                if all_int && min_k <= max_k {
+                    if let Some(span) = max_k
+                        .abs_diff(min_k)
+                        .checked_add(1)
+                        .and_then(|n| usize::try_from(n).ok())
+                    {
+                        let words = span.div_ceil(64);
+                        let per_worker_bytes = words.saturating_mul(std::mem::size_of::<u64>());
+                        let max_workers = if ctx.program.connection.parallel_mode()
+                            == ParallelMode::On
+                            && active >= 2
+                        {
+                            crate::vdbe::morsel::morsel_worker_pool()
+                                .map_or(1, |p| p.cores().get().min(active))
+                        } else {
+                            1
+                        };
+                        let total_bytes = per_worker_bytes.saturating_mul(max_workers);
+                        if words > 0
+                            && per_worker_bytes <= l1d_bytes
+                            && total_bytes <= ctx.statement_memory
+                            && budget.charge(total_bytes).is_ok()
+                        {
+                            struct CdBudgetGuard<'a> {
+                                budget: &'a MemoryBudget,
+                                bytes: usize,
+                            }
+                            impl Drop for CdBudgetGuard<'_> {
+                                fn drop(&mut self) {
+                                    self.budget.release(self.bytes);
+                                }
+                            }
+                            let _cd_guard = CdBudgetGuard {
+                                budget: &budget,
+                                bytes: total_bytes,
+                            };
+
+                            struct CdWorkerOut {
+                                bits: Vec<u64>,
+                                rows: u64,
+                                skipped: u64,
+                            }
+                            struct CdBitsetTask {
+                                granules: Vec<Placed>,
+                                key_range: KeyRange,
+                                filters: Vec<Filter>,
+                                target_col: usize,
+                                min_k: i64,
+                                span_u64: u64,
+                                words: usize,
+                                next: std::sync::atomic::AtomicUsize,
+                                outs: Vec<crate::sync::Mutex<Option<CdWorkerOut>>>,
+                            }
+                            impl CdBitsetTask {
+                                fn work(&self, slot_idx: usize) {
+                                    let mut bits = Vec::new();
+                                    if bits.try_reserve_exact(self.words).is_err() {
+                                        return;
+                                    }
+                                    bits.resize(self.words, 0u64);
+                                    let mut mask_words = Vec::new();
+                                    let mut rows = 0u64;
+                                    let mut skipped = 0u64;
+                                    loop {
+                                        let idx = self
+                                            .next
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        let Some(placed) = self.granules.get(idx) else {
+                                            break;
+                                        };
+                                        let g = &placed.granule;
+                                        if self.key_range.excludes(&g.first, &g.last)
+                                            || self.filters.iter().any(|f| f.excludes(g))
+                                        {
+                                            skipped = skipped.saturating_add(as_u64(g.rows));
+                                            continue;
+                                        }
+                                        let row_range = self.key_range.row_range(g);
+                                        if row_range.is_empty() {
+                                            continue;
+                                        }
+                                        let r_start = row_range.start;
+                                        let r_end = row_range.end;
+                                        rows = rows.saturating_add(as_u64(row_range.len()));
+                                        let Some(vec) = g.column(self.target_col) else {
+                                            continue;
+                                        };
+                                        let Some(ks) = vec.as_i64_slice() else {
+                                            continue;
+                                        };
+                                        let has_nulls = vec.valid.is_some();
+                                        if self.filters.is_empty() {
+                                            for row_idx in r_start..r_end {
+                                                if has_nulls && !vec.is_valid(row_idx) {
+                                                    continue;
+                                                }
+                                                let Some(&k) = ks.get(row_idx) else {
+                                                    continue;
+                                                };
+                                                let diff =
+                                                    k.wrapping_sub(self.min_k).cast_unsigned();
+                                                if diff < self.span_u64 {
+                                                    let off = usize::try_from(diff).unwrap_or(0);
+                                                    let wi = off >> 6;
+                                                    let bi = u32::try_from(off & 63).unwrap_or(0);
+                                                    if let Some(w) = bits.get_mut(wi) {
+                                                        *w |= 1u64 << bi;
+                                                    }
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                        let (selected, _) = eval_filter_mask_u64(
+                                            &self.filters,
+                                            g,
+                                            row_range,
+                                            &mut mask_words,
+                                        );
+                                        if selected == 0 {
+                                            continue;
+                                        }
+                                        for (word_idx, &word_init) in mask_words.iter().enumerate()
+                                        {
+                                            let mut word = word_init;
+                                            let base_row =
+                                                r_start.saturating_add(word_idx.saturating_mul(64));
+                                            while word != 0 {
+                                                let bit = usize::try_from(word.trailing_zeros())
+                                                    .unwrap_or(0);
+                                                word &= word.wrapping_sub(1);
+                                                let row_idx = base_row.saturating_add(bit);
+                                                if row_idx >= r_end {
+                                                    break;
+                                                }
+                                                if has_nulls && !vec.is_valid(row_idx) {
+                                                    continue;
+                                                }
+                                                let Some(&k) = ks.get(row_idx) else {
+                                                    continue;
+                                                };
+                                                let diff =
+                                                    k.wrapping_sub(self.min_k).cast_unsigned();
+                                                if diff < self.span_u64 {
+                                                    let off = usize::try_from(diff).unwrap_or(0);
+                                                    let wi = off >> 6;
+                                                    let bi = u32::try_from(off & 63).unwrap_or(0);
+                                                    if let Some(w) = bits.get_mut(wi) {
+                                                        *w |= 1u64 << bi;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(slot) = self.outs.get(slot_idx) {
+                                        *slot.lock() = Some(CdWorkerOut {
+                                            bits,
+                                            rows,
+                                            skipped,
+                                        });
+                                    }
+                                }
+                            }
+                            impl crate::vdbe::morsel::PoolTask for CdBitsetTask {
+                                fn run_worker(&self, helper_slot: usize) {
+                                    self.work(helper_slot.saturating_add(1));
+                                }
+                            }
+
+                            let mut outs = Vec::with_capacity(max_workers);
+                            for _ in 0..max_workers {
+                                outs.push(crate::sync::Mutex::new(None));
+                            }
+                            let task = Arc::new(CdBitsetTask {
+                                granules,
+                                key_range,
+                                filters,
+                                target_col,
+                                min_k,
+                                span_u64: u64::try_from(span).unwrap_or(0),
+                                words,
+                                next: std::sync::atomic::AtomicUsize::new(0),
+                                outs,
+                            });
+                            if max_workers >= 2 {
+                                if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
+                                    let caller_task = Arc::clone(&task);
+                                    let _ = pool.run_wave_with_caller(
+                                        Arc::clone(&task),
+                                        max_workers,
+                                        move || {
+                                            caller_task.work(0);
+                                        },
+                                    );
+                                } else {
+                                    task.work(0);
+                                }
+                            } else {
+                                task.work(0);
+                            }
+
+                            let mut merged = Vec::new();
+                            merged
+                                .try_reserve_exact(words)
+                                .map_err(|_| LimboError::OutOfMemory)?;
+                            merged.resize(words, 0u64);
+                            let mut scan_counts = Counts::default();
+                            for slot_mu in &task.outs {
+                                let Some(out) = slot_mu.lock().take() else {
+                                    continue;
+                                };
+                                scan_counts.rows = scan_counts.rows.saturating_add(out.rows);
+                                scan_counts.skipped =
+                                    scan_counts.skipped.saturating_add(out.skipped);
+                                for (d, s) in merged.iter_mut().zip(&out.bits) {
+                                    *d |= *s;
+                                }
+                            }
+                            let mut distinct: u64 = 0;
+                            for w in merged {
+                                distinct = distinct.saturating_add(u64::from(w.count_ones()));
+                            }
+                            let distinct_i64 =
+                                i64::try_from(distinct).map_err(|_| LimboError::IntegerOverflow)?;
+                            count_copy(copies, &scan_counts, &sources);
+                            return Ok((
+                                Handed::Copy(
+                                    vec![vec![Value::from_i64(distinct_i64)]],
+                                    scan_counts.rows,
+                                ),
+                                false,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut partial = shape.empty_for_workers(1, &budget);
     let mut row_buf: Vec<Value> = Vec::new();
     row_buf
@@ -2769,27 +3069,29 @@ fn read_count_distinct(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
     let mut pos = 0usize;
     for placed in &granules {
         let g = &placed.granule;
-        if filters.iter().any(|f| f.excludes(g)) {
+        if key_range.excludes(&g.first, &g.last) || filters.iter().any(|f| f.excludes(g)) {
             scan_counts.skipped = scan_counts.skipped.saturating_add(as_u64(g.rows));
             continue;
         }
-        let n = g.rows;
-        scan_counts.rows = scan_counts.rows.saturating_add(as_u64(n));
-        if n == 0 {
+        let row_range = key_range.row_range(g);
+        let r_start = row_range.start;
+        let r_end = row_range.end;
+        if row_range.is_empty() {
             continue;
         }
-        let (selected, _) = eval_filter_mask_u64(&filters, g, 0..n, &mut mask_words);
+        scan_counts.rows = scan_counts.rows.saturating_add(as_u64(row_range.len()));
+        let (selected, _) = eval_filter_mask_u64(&filters, g, row_range, &mut mask_words);
         if selected == 0 {
             continue;
         }
         for (word_idx, &word_init) in mask_words.iter().enumerate() {
             let mut word = word_init;
-            let base_row = word_idx.saturating_mul(64);
+            let base_row = r_start.saturating_add(word_idx.saturating_mul(64));
             while word != 0 {
                 let bit = usize::try_from(word.trailing_zeros()).unwrap_or(0);
                 word &= word.wrapping_sub(1);
                 let row_idx = base_row.saturating_add(bit);
-                if row_idx >= n {
+                if row_idx >= r_end {
                     break;
                 }
                 for &col in &wanted_cols {
