@@ -14373,7 +14373,7 @@ mod seal_settlement_tests {
         let returned_all = Arc::new(AtomicBool::new(false));
         let returned_all_bg = Arc::clone(&returned_all);
         let db_bg = Arc::clone(&db);
-        let flusher_bg = Arc::clone(&flusher);
+        let flusher_bg = Arc::clone(flusher);
         let feeder = std::thread::spawn(move || {
             let mut bd = Descender::new();
             // Wait until `hold_for_returning` is actively holding.

@@ -2767,6 +2767,9 @@ struct SwitchState {
     /// transactions with zero heap allocation and (when `Warm`) zero `Txn` struct copies.
     spare_txn: Option<SpareTxn>,
     level: Option<Level>,
+    /// When set, the open or next-begun transaction is escalated to [`Txn::validate_fully`]
+    /// (`Validation::Precision`, no statement snapshot renewals) until it commits or rolls back.
+    validate_fully: bool,
     tx: ActiveTx,
     /// Core-local shard index in [`Storage::unpinned_write_shards`] held by this transaction when
     /// it opened a VDBE write cursor while `escrow_enabled == false`.
@@ -3027,6 +3030,7 @@ mod switch_state {
             let speculative = matches!(state.tx, ActiveTx::Speculative(_));
             let idle_clean = matches!(state.tx, ActiveTx::None)
                 && state.failed.is_none()
+                && !state.validate_fully
                 && state.statements.is_empty()
                 && state.named.is_empty()
                 && state.made.is_empty()
@@ -4326,7 +4330,8 @@ impl Switch {
     /// connection's pager read, which a statement that opened no table here began.
     pub(crate) fn renews(&self, pager_read: bool) -> bool {
         let state = self.lock_state();
-        state.level.is_some_and(Level::statement_snapshots)
+        !state.validate_fully
+            && state.level.is_some_and(Level::statement_snapshots)
             && (pager_read || state.shared_txn().is_some())
     }
 
@@ -4348,7 +4353,7 @@ impl Switch {
     pub(crate) fn renew(&self, renewal: Renewal) -> Result<()> {
         let Some((shared, gen)) = ({
             let state = self.lock_state();
-            if !state.level.is_some_and(Level::statement_snapshots) {
+            if state.validate_fully || !state.level.is_some_and(Level::statement_snapshots) {
                 return Ok(());
             }
             state
@@ -4366,6 +4371,9 @@ impl Switch {
             let Some(txn) = guard.as_mut() else {
                 return Ok(());
             };
+            if !txn.follows_statements() {
+                return Ok(());
+            }
             let needs_latest = renewal == Renewal::Schema
                 || self.needs_latest_statement_snapshot_on(db, mode, durable_ts)
                 || txn.max_seen_ts() > durable_ts;
@@ -4387,15 +4395,55 @@ impl Switch {
         Ok(())
     }
 
-    /// The connection's open transaction is validated by the database's validation from here on
-    /// ([`super::version::Txn::validate_fully`]).
+    /// The connection's open or next-begun transaction is validated by precision locking from here
+    /// on ([`super::version::Txn::validate_fully`]) until it ends.
     pub(crate) fn validate_fully(&self) {
+        let shared = {
+            let mut state = self.lock_state();
+            state.validate_fully = true;
+            state.shared_txn().cloned()
+        };
+        if let Some(shared) = shared {
+            let mut guard = shared.lock();
+            if let Some(txn) = guard.as_mut() {
+                txn.validate_fully();
+            }
+        }
+    }
+
+    /// Clears a pending [`Self::validate_fully`] request when a DDL statement failed before
+    /// opening a transaction.
+    pub(crate) fn clear_pending_validate_fully(&self) {
+        let mut state = self.lock_state();
+        if state.shared_txn().is_none() {
+            state.validate_fully = false;
+        }
+    }
+
+    /// Captures and stamps `schema_seen` when `FreshCopySession` inspects a table's schema and
+    /// indexes: returns the active transaction's `schema_seen.min(published)` when a transaction is
+    /// already open, or stores `published` into `header_at` so the transaction opened on flush
+    /// inherits the exact pre-DDL timestamp (`AC-NS.2.1`).
+    pub(crate) fn stamp_fresh_copy_schema_seen(&self, published: Ts) -> Ts {
+        let shared = self.lock_state().shared_txn().cloned();
+        if let Some(shared) = shared {
+            let guard = shared.lock();
+            if let Some(txn) = guard.as_ref() {
+                return txn.schema_seen().min(published);
+            }
+        }
+        self.header_at.store(published, Ordering::Release);
+        published
+    }
+
+    /// Constrains any active transaction's `schema_seen` to at most `schema_seen`.
+    pub(crate) fn constrain_txn_schema_seen(&self, schema_seen: Ts) {
         let Some(shared) = self.lock_state().shared_txn().cloned() else {
             return;
         };
         let mut guard = shared.lock();
         if let Some(txn) = guard.as_mut() {
-            txn.validate_fully();
+            txn.schema_seen_by(schema_seen);
         }
     }
 
@@ -4939,6 +4987,7 @@ impl Switch {
         // than a snapshot an SSI read served without a transaction (`Generation::ssi_fast_read_floor`).
         let serializable_txn = opening.in_transaction() && state.is_ssi();
         let statement_snapshot = opening.in_transaction()
+            && !state.validate_fully
             && state.level.is_some_and(Level::statement_snapshots)
             && (!for_write || opening == Opening::InTransactionWrite);
         let needs_latest = if statement_snapshot {
@@ -4972,6 +5021,9 @@ impl Switch {
                                     }
                                     if let Some(level) = state.level {
                                         txn.isolate(level.rules());
+                                    }
+                                    if state.validate_fully {
+                                        txn.validate_fully();
                                     }
                                     if header_at != u64::MAX {
                                         txn.schema_seen_by(header_at);
@@ -5031,6 +5083,9 @@ impl Switch {
         }
         if let Some(level) = state.level {
             began.isolate(level.rules());
+        }
+        if state.validate_fully {
+            began.validate_fully();
         }
         // Its statements' schema checks are as old as the pager's read they ran in (lane
         // g7s2-19, `AC-NS.2.1`).
@@ -8139,7 +8194,8 @@ impl Switch {
         rollback: bool,
         async_durable: bool,
     ) -> Result<Option<DurableFence>> {
-        let clean_meta = state.made.is_empty()
+        let clean_meta = !state.validate_fully
+            && state.made.is_empty()
             && state.dropped.is_empty()
             && state.undone.is_empty()
             && state.provisional_orders.is_empty()
@@ -8351,6 +8407,7 @@ impl Switch {
                     .release_write_pins(&pinned_write_trees, unpinned_shard);
                 return Ok(None);
             }
+            state.validate_fully = false;
             let pinned_write_trees = std::mem::take(&mut state.general_write_trees);
             let unpinned_shard = state.unpinned_write_shard.take();
             let clean_meta = state.made.is_empty()

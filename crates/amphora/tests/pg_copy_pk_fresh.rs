@@ -1061,3 +1061,586 @@ fn copy_text_lines_that_end_differently_are_refused_22p04() {
         }
     }
 }
+
+fn open_session_on(db: &Database, pid: i32) -> Session {
+    let exec = db
+        .session(
+            SessionRole {
+                name: "ada",
+                superuser: true,
+            },
+            "UTC",
+            pid,
+        )
+        .unwrap();
+    let mut session = Session::new(
+        Config {
+            tls: None,
+            time_zone: "UTC".into(),
+            mock_nonce: [7; 32],
+        },
+        Seed {
+            process_id: pid,
+            cancel_key: [3; 32],
+            scram_nonce: [5; scram::RAW_NONCE_LEN],
+        },
+    )
+    .with_database(Box::new(move |_| Ok(Box::new(exec))));
+    scram_login(&mut session);
+    session
+}
+
+fn error_code(msgs: &[(u8, Vec<u8>)]) -> Option<String> {
+    msgs.iter()
+        .find(|(t, _)| *t == b'E')
+        .and_then(|(_, body)| error_field(body, b'C'))
+}
+
+fn assert_index_matches_table(session: &mut Session, table: &str, expected_rows: usize) {
+    let scan = data_rows(&drive(
+        session,
+        &query_msg(&format!("SELECT n, s FROM {table}")),
+    ));
+    let cnt: usize = data_rows(&drive(
+        session,
+        &query_msg(&format!("SELECT count(*) FROM {table}")),
+    ))[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut keys = std::collections::BTreeSet::new();
+    for row in &scan {
+        if let Some(s) = row[1].as_deref() {
+            keys.insert(s.to_owned());
+        }
+    }
+    let mut indexed_total = 0usize;
+    for s in &keys {
+        indexed_total += data_rows(&drive(
+            session,
+            &query_msg(&format!("SELECT n FROM {table} WHERE s = '{s}'")),
+        ))
+        .len();
+    }
+    assert_eq!(scan.len(), expected_rows, "{table}: table scan row count");
+    assert_eq!(cnt, scan.len(), "{table}: count(*) diverged from scan");
+    assert_eq!(
+        indexed_total,
+        scan.len(),
+        "{table}: indexed lookup missed rows from table scan"
+    );
+}
+
+/// Regression (`AC-NS.2.1`, `T-PG.11.1`, `B1b`): an open `COPY FROM STDIN` (empty table,
+/// populated table, mid-stream partial CopyData, `BEGIN; COPY` before CopyData, and `BEGIN; COPY`
+/// finished before `CREATE INDEX` commits) must refuse `40001` on concurrent `CREATE INDEX` and
+/// never leave unindexed rows, including after reopening from disk.
+#[test]
+fn b1b_open_copy_refused_on_concurrent_create_index_and_survives_reopen() {
+    let _guard = db_slot();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("b1b_open_copy_index.db");
+    let rows: Vec<u8> = (1..=30)
+        .map(|n| format!("{n}\tk{}\n", n % 3))
+        .collect::<String>()
+        .into_bytes();
+
+    {
+        let db = Database::open(
+            db_path.to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let mut a = open_session_on(&db, 101);
+        let mut b = open_session_on(&db, 102);
+
+        // Case 1 & 2: COPY open waiting for data (empty table and seeded table).
+        for (table, idx, seeded) in [("t0", "i0", false), ("t1", "i1", true)] {
+            assert_eq!(
+                command_tags(&drive(
+                    &mut a,
+                    &query_msg(&format!("CREATE TABLE {table}(n bigint, s text)"))
+                )),
+                vec!["CREATE TABLE"]
+            );
+            if seeded {
+                assert_eq!(
+                    command_tags(&drive(
+                        &mut a,
+                        &query_msg(&format!(
+                            "INSERT INTO {table} VALUES (1000, 'old'), (1001, 'old')"
+                        ))
+                    )),
+                    vec!["INSERT 0 2"]
+                );
+            }
+            let start = drive(&mut a, &query_msg(&format!("COPY {table} FROM STDIN")));
+            assert!(start.iter().any(|(t, _)| *t == b'G'), "{table}: CopyIn");
+            assert_eq!(
+                command_tags(&drive(
+                    &mut b,
+                    &query_msg(&format!("CREATE INDEX {idx} ON {table}(s)"))
+                )),
+                vec!["CREATE INDEX"]
+            );
+            let mut tail = copy_data_msg(&rows);
+            tail.extend(copy_done_msg());
+            let finish = drive(&mut a, &tail);
+            assert_eq!(
+                error_code(&finish).as_deref(),
+                Some("40001"),
+                "{table}: open COPY must be refused 40001 after concurrent CREATE INDEX"
+            );
+            assert_index_matches_table(&mut b, table, if seeded { 2 } else { 0 });
+        }
+
+        // Case 3: COPY partly received before CREATE INDEX commits.
+        assert_eq!(
+            command_tags(&drive(
+                &mut a,
+                &query_msg("CREATE TABLE t2(n bigint, s text)")
+            )),
+            vec!["CREATE TABLE"]
+        );
+        assert_eq!(
+            command_tags(&drive(
+                &mut a,
+                &query_msg("INSERT INTO t2 VALUES (1000, 'old')")
+            )),
+            vec!["INSERT 0 1"]
+        );
+        assert!(
+            drive(&mut a, &query_msg("COPY t2 FROM STDIN"))
+                .iter()
+                .any(|(t, _)| *t == b'G')
+        );
+        let part = drive(&mut a, &copy_data_msg(&rows[..60]));
+        assert!(error_code(&part).is_none());
+        assert_eq!(
+            command_tags(&drive(&mut b, &query_msg("CREATE INDEX i2 ON t2(s)"))),
+            vec!["CREATE INDEX"]
+        );
+        let mut rest = copy_data_msg(&rows[60..]);
+        rest.extend(copy_done_msg());
+        let finish = drive(&mut a, &rest);
+        assert_eq!(error_code(&finish).as_deref(), Some("40001"));
+        assert_index_matches_table(&mut b, "t2", 1);
+
+        // Case 4: BEGIN; COPY open before CREATE INDEX.
+        assert_eq!(
+            command_tags(&drive(
+                &mut a,
+                &query_msg("CREATE TABLE t3(n bigint, s text)")
+            )),
+            vec!["CREATE TABLE"]
+        );
+        assert_eq!(
+            command_tags(&drive(
+                &mut a,
+                &query_msg("INSERT INTO t3 VALUES (1000, 'old')")
+            )),
+            vec!["INSERT 0 1"]
+        );
+        assert_eq!(
+            command_tags(&drive(&mut a, &query_msg("BEGIN"))),
+            vec!["BEGIN"]
+        );
+        assert!(
+            drive(&mut a, &query_msg("COPY t3 FROM STDIN"))
+                .iter()
+                .any(|(t, _)| *t == b'G')
+        );
+        assert_eq!(
+            command_tags(&drive(&mut b, &query_msg("CREATE INDEX i3 ON t3(s)"))),
+            vec!["CREATE INDEX"]
+        );
+        let mut tail = copy_data_msg(&rows);
+        tail.extend(copy_done_msg());
+        let finish = drive(&mut a, &tail);
+        let commit = drive(&mut a, &query_msg("COMMIT"));
+        assert!(
+            error_code(&finish).as_deref() == Some("40001")
+                || error_code(&commit).as_deref() == Some("40001"),
+            "BEGIN; COPY must refuse 40001 on concurrent CREATE INDEX: finish={finish:?} commit={commit:?}"
+        );
+        assert_index_matches_table(&mut b, "t3", 1);
+
+        // Case 5: BEGIN; COPY finishes staging (empty staged-fresh & seeded live-wave) BEFORE
+        // CREATE INDEX commits, then COMMIT runs after CREATE INDEX commits.
+        for (table, idx, seeded) in [("t4", "i4", false), ("t5", "i5", true)] {
+            assert_eq!(
+                command_tags(&drive(
+                    &mut a,
+                    &query_msg(&format!("CREATE TABLE {table}(n bigint, s text)"))
+                )),
+                vec!["CREATE TABLE"]
+            );
+            if seeded {
+                assert_eq!(
+                    command_tags(&drive(
+                        &mut a,
+                        &query_msg(&format!("INSERT INTO {table} VALUES (1000, 'old')"))
+                    )),
+                    vec!["INSERT 0 1"]
+                );
+            }
+            assert_eq!(
+                command_tags(&drive(&mut a, &query_msg("BEGIN"))),
+                vec!["BEGIN"]
+            );
+            let mut wire = query_msg(&format!("COPY {table} FROM STDIN"));
+            wire.extend(copy_data_msg(&rows));
+            wire.extend(copy_done_msg());
+            assert_eq!(command_tags(&drive(&mut a, &wire)), vec!["COPY 30"]);
+            assert_eq!(
+                command_tags(&drive(
+                    &mut b,
+                    &query_msg(&format!("CREATE INDEX {idx} ON {table}(s)"))
+                )),
+                vec!["CREATE INDEX"]
+            );
+            let commit = drive(&mut a, &query_msg("COMMIT"));
+            assert_eq!(
+                error_code(&commit).as_deref(),
+                Some("40001"),
+                "{table}: COMMIT after staged COPY beside CREATE INDEX must refuse 40001"
+            );
+            assert_index_matches_table(&mut b, table, if seeded { 1 } else { 0 });
+        }
+    }
+
+    let mut reopened = reopen_session(&db_path);
+    for (table, expected) in [
+        ("t0", 0),
+        ("t1", 2),
+        ("t2", 1),
+        ("t3", 1),
+        ("t4", 0),
+        ("t5", 1),
+    ] {
+        assert_index_matches_table(&mut reopened, table, expected);
+    }
+}
+
+/// Regression (`AC-NS.2.1`, `T-PG.11.1`, `B1b`): an open `COPY FROM STDIN` must never bypass a
+/// concurrent `ALTER TABLE ... ADD PRIMARY KEY`, `CREATE UNIQUE INDEX`, or second `CREATE INDEX`,
+/// leaving zero duplicate or NULL primary keys across reopen.
+#[test]
+fn b1b_open_copy_never_bypasses_concurrent_primary_key_or_unique_index() {
+    let _guard = db_slot();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("b1b_copy_pk_bypass.db");
+
+    {
+        let db = Database::open(
+            db_path.to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let mut a = open_session_on(&db, 111);
+        let mut b = open_session_on(&db, 112);
+
+        for (table, ddl) in [
+            ("kpk", "ALTER TABLE kpk ADD PRIMARY KEY (n)"),
+            ("kuq", "CREATE UNIQUE INDEX ux_kuq ON kuq(n)"),
+        ] {
+            assert_eq!(
+                command_tags(&drive(
+                    &mut a,
+                    &query_msg(&format!("CREATE TABLE {table}(n bigint, s text)"))
+                )),
+                vec!["CREATE TABLE"]
+            );
+            assert_eq!(
+                command_tags(&drive(
+                    &mut a,
+                    &query_msg(&format!("INSERT INTO {table} VALUES (1, 'first')"))
+                )),
+                vec!["INSERT 0 1"]
+            );
+            assert!(
+                drive(&mut a, &query_msg(&format!("COPY {table} FROM STDIN")))
+                    .iter()
+                    .any(|(t, _)| *t == b'G')
+            );
+            assert!(error_code(&drive(&mut b, &query_msg(ddl))).is_none());
+            let mut tail = copy_data_msg(b"1\tsecond\n1\tthird\n\\N\tnullkey\n");
+            tail.extend(copy_done_msg());
+            let finish = drive(&mut a, &tail);
+            assert_eq!(
+                error_code(&finish).as_deref(),
+                Some("40001"),
+                "{table}: open COPY must be refused 40001 after concurrent {ddl}"
+            );
+            let stored = data_rows(&drive(
+                &mut b,
+                &query_msg(&format!("SELECT n, s FROM {table}")),
+            ));
+            assert_eq!(
+                stored,
+                vec![vec![Some("1".into()), Some("first".into())]],
+                "{table}: must hold zero duplicates and zero NULL keys"
+            );
+        }
+
+        // Second index beside an existing first index while COPY waits.
+        assert_eq!(
+            command_tags(&drive(
+                &mut a,
+                &query_msg("CREATE TABLE two(n bigint, s text)")
+            )),
+            vec!["CREATE TABLE"]
+        );
+        assert_eq!(
+            command_tags(&drive(&mut a, &query_msg("CREATE INDEX two_s ON two(s)"))),
+            vec!["CREATE INDEX"]
+        );
+        assert_eq!(
+            command_tags(&drive(
+                &mut a,
+                &query_msg("INSERT INTO two VALUES (1, 'old')")
+            )),
+            vec!["INSERT 0 1"]
+        );
+        assert!(
+            drive(&mut a, &query_msg("COPY two FROM STDIN"))
+                .iter()
+                .any(|(t, _)| *t == b'G')
+        );
+        assert_eq!(
+            command_tags(&drive(&mut b, &query_msg("CREATE INDEX two_n ON two(n)"))),
+            vec!["CREATE INDEX"]
+        );
+        let mut tail = copy_data_msg(b"2\tb\n3\tc\n");
+        tail.extend(copy_done_msg());
+        let finish = drive(&mut a, &tail);
+        let expected_keys: &[i64] = if error_code(&finish).is_some() {
+            &[1]
+        } else {
+            &[1, 2, 3]
+        };
+        for &k in expected_keys {
+            let found = data_rows(&drive(
+                &mut b,
+                &query_msg(&format!("SELECT n, s FROM two WHERE n = {k}")),
+            ));
+            assert_eq!(found.len(), 1, "two: key {k} missing from new index two_n");
+        }
+    }
+
+    let mut reopened = reopen_session(&db_path);
+    for table in ["kpk", "kuq"] {
+        let stored = data_rows(&drive(
+            &mut reopened,
+            &query_msg(&format!("SELECT n, s FROM {table}")),
+        ));
+        assert_eq!(stored, vec![vec![Some("1".into()), Some("first".into())]]);
+    }
+    let two_rows = data_rows(&drive(&mut reopened, &query_msg("SELECT n FROM two")));
+    for row in &two_rows {
+        let n = row[0].as_deref().unwrap();
+        let by_idx = data_rows(&drive(
+            &mut reopened,
+            &query_msg(&format!("SELECT n FROM two WHERE n = {n}")),
+        ));
+        assert_eq!(by_idx.len(), 1, "reopened two: key {n} missing from index");
+    }
+}
+
+/// Regression (`AC-NS.2.1`, `B1a`): concurrent single-row `INSERT`s during `CREATE INDEX` and
+/// `ALTER TABLE ... ADD PRIMARY KEY`, as well as `BEGIN; CREATE INDEX ...; SELECT 1; COMMIT;` in
+/// `READ COMMITTED`, must never commit an index missing acknowledged rows (verified across reopen).
+#[test]
+fn b1a_concurrent_inserts_during_create_index_and_add_primary_key_never_drop_rows() {
+    let _guard = db_slot();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("b1a_ddl_inserts.db");
+
+    {
+        let db = Arc::new(
+            Database::open(
+                db_path.to_str().unwrap(),
+                amphora_engine::storage::versioned::memory::machine(),
+            )
+            .unwrap(),
+        );
+        let mut a = open_session_on(&db, 121);
+        let mut b = open_session_on(&db, 122);
+
+        // Deterministic READ COMMITTED explicit block: CREATE INDEX followed by SELECT 1 must
+        // keep precision validation pinned at CREATE INDEX's snapshot so a concurrent INSERT
+        // committed before SELECT 1 refuses COMMIT with 40001.
+        assert_eq!(
+            command_tags(&drive(
+                &mut a,
+                &query_msg("CREATE TABLE rc_ddl(n bigint, s text)")
+            )),
+            vec!["CREATE TABLE"]
+        );
+        assert_eq!(
+            command_tags(&drive(
+                &mut a,
+                &query_msg("INSERT INTO rc_ddl VALUES (1, 'a'), (2, 'b')")
+            )),
+            vec!["INSERT 0 2"]
+        );
+        assert_eq!(
+            command_tags(&drive(&mut a, &query_msg("BEGIN"))),
+            vec!["BEGIN"]
+        );
+        assert_eq!(
+            command_tags(&drive(
+                &mut a,
+                &query_msg("CREATE INDEX rc_ddl_s ON rc_ddl(s)")
+            )),
+            vec!["CREATE INDEX"]
+        );
+        assert_eq!(
+            command_tags(&drive(
+                &mut b,
+                &query_msg("INSERT INTO rc_ddl VALUES (3, 'concurrent')")
+            )),
+            vec!["INSERT 0 1"]
+        );
+        assert_eq!(
+            data_rows(&drive(&mut a, &query_msg("SELECT 1"))),
+            vec![vec![Some("1".into())]]
+        );
+        let commit = drive(&mut a, &query_msg("COMMIT"));
+        assert_eq!(
+            error_code(&commit).as_deref(),
+            Some("40001"),
+            "COMMIT of READ COMMITTED CREATE INDEX beside concurrent INSERT must refuse 40001"
+        );
+        assert_eq!(
+            data_rows(&drive(
+                &mut b,
+                &query_msg("SELECT n FROM rc_ddl WHERE s = 'concurrent'")
+            )),
+            vec![vec![Some("3".into())]]
+        );
+
+        // Multi-threaded B1a race: standalone CREATE INDEX and ADD PRIMARY KEY over a seeded
+        // table while a concurrent thread issues autocommit single-row INSERTs.
+        for (table, ddl, base_rows) in [
+            (
+                "big_idx",
+                "CREATE INDEX big_idx_s ON big_idx(s)",
+                20_000usize,
+            ),
+            (
+                "big_pk",
+                "ALTER TABLE big_pk ADD PRIMARY KEY (n)",
+                20_000usize,
+            ),
+        ] {
+            assert_eq!(
+                command_tags(&drive(
+                    &mut a,
+                    &query_msg(&format!("CREATE TABLE {table}(n bigint, s text)"))
+                )),
+                vec!["CREATE TABLE"]
+            );
+            let payload: Vec<u8> = (0..base_rows)
+                .map(|i| format!("{i}\tk{}\n", (i * 7919) % 100003))
+                .collect::<String>()
+                .into_bytes();
+            let mut copy = query_msg(&format!("COPY {table} FROM STDIN"));
+            copy.extend(copy_data_msg(&payload));
+            copy.extend(copy_done_msg());
+            assert_eq!(
+                command_tags(&drive(&mut a, &copy)),
+                vec![format!("COPY {base_rows}")]
+            );
+
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_w = Arc::clone(&stop);
+            let db_w = Arc::clone(&db);
+            let table_name = table.to_owned();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let barrier_w = Arc::clone(&barrier);
+
+            let writer = std::thread::spawn(move || {
+                let mut w = open_session_on(&db_w, 125);
+                let mut acked = Vec::new();
+                barrier_w.wait();
+                for i in 1..=200usize {
+                    if stop_w.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let id = 1_000_000 + i;
+                    let sql = format!("INSERT INTO {table_name} VALUES ({id}, 'late{i}')");
+                    let res = drive(&mut w, &query_msg(&sql));
+                    if error_code(&res).is_none() {
+                        acked.push((id, format!("late{i}")));
+                    }
+                }
+                acked
+            });
+
+            barrier.wait();
+            let ddl_res = drive(&mut a, &query_msg(ddl));
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            let acked = writer.join().unwrap();
+
+            if let Some(code) = error_code(&ddl_res) {
+                assert_eq!(
+                    code, "40001",
+                    "{table}: DDL refusal must be 40001, got {ddl_res:?}"
+                );
+            }
+            let cnt: usize = data_rows(&drive(
+                &mut b,
+                &query_msg(&format!("SELECT count(*) FROM {table}")),
+            ))[0][0]
+                .as_deref()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(
+                cnt,
+                base_rows + acked.len(),
+                "{table}: count(*) diverged from base + acknowledged INSERTs"
+            );
+            for (id, tag) in &acked {
+                let by_s = data_rows(&drive(
+                    &mut b,
+                    &query_msg(&format!("SELECT n FROM {table} WHERE s = '{tag}'")),
+                ));
+                assert_eq!(
+                    by_s,
+                    vec![vec![Some(id.to_string())]],
+                    "{table}: acknowledged row ({id}, {tag}) missing via s lookup"
+                );
+                let by_n = data_rows(&drive(
+                    &mut b,
+                    &query_msg(&format!("SELECT s FROM {table} WHERE n = {id}")),
+                ));
+                assert_eq!(
+                    by_n,
+                    vec![vec![Some(tag.clone())]],
+                    "{table}: acknowledged row ({id}, {tag}) missing via n lookup"
+                );
+            }
+        }
+    }
+
+    let mut reopened = reopen_session(&db_path);
+    for table in ["big_idx", "big_pk"] {
+        let cnt: usize = data_rows(&drive(
+            &mut reopened,
+            &query_msg(&format!("SELECT count(*) FROM {table}")),
+        ))[0][0]
+            .as_deref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let scan_cnt = data_rows(&drive(
+            &mut reopened,
+            &query_msg(&format!("SELECT n FROM {table}")),
+        ))
+        .len();
+        assert_eq!(cnt, scan_cnt, "reopened {table}: count(*) != table scan");
+    }
+}

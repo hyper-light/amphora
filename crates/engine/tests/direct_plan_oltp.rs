@@ -4645,3 +4645,79 @@ fn postgres_dialect_mixed_vdbe_direct_and_fresh_copy_auto_rowids_never_collide()
         assert_eq!(got, vec![vec![Value::from_i64(key), Value::from_i64(key)]]);
     }
 }
+
+/// Regression (`AC-NS.2.1`, `B1a`, `B1b`): under PostgreSQL `ReadCommitted` and `Serializable`
+/// isolation, `CREATE INDEX` must enforce strict precision validation (refusing `SerializationFailure`
+/// when a concurrent direct `PointInsert` commits on the source table, even after a `READ COMMITTED`
+/// follow-up `SELECT 1`), and an open `FreshCopySession` (empty staged-fresh and seeded live-wave)
+/// must refuse `SchemaConflict` when a concurrent `CREATE INDEX` commits before flush/finish.
+#[test]
+fn b1a_b1b_pg_isolation_create_index_and_open_fresh_copy_enforce_strict_validation() {
+    use amphora_engine::storage::versioned::switch::Level;
+    use amphora_engine::{MemoryIO, PostgresDialect};
+
+    let p1 = NonZeroUsize::new(1).unwrap();
+    let p2 = NonZeroUsize::new(2).unwrap();
+
+    for level in [Level::ReadCommitted, Level::Serializable] {
+        let db = Database::open(
+            Arc::new(MemoryIO::new()),
+            ":memory:",
+            OpenOptions::new(Arc::new(PostgresDialect::new())),
+        )
+        .unwrap();
+        let a = connect(&db);
+        let b = connect(&db);
+        a.set_isolation(level);
+        b.set_isolation(level);
+
+        // B1a: explicit BEGIN; CREATE INDEX; <concurrent PointInsert>; SELECT 1; COMMIT -> SerializationFailure.
+        a.execute("CREATE TABLE t (n BIGINT, s TEXT)").unwrap();
+        a.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+            .unwrap();
+        a.execute("BEGIN").unwrap();
+        a.execute("CREATE INDEX t_s ON t(s)").unwrap();
+
+        let mut ins = b.prepare("INSERT INTO t VALUES (?1, ?2)").unwrap();
+        ins.bind_at(p1, Value::from_i64(3)).unwrap();
+        ins.bind_at(p2, Value::from_text("concurrent")).unwrap();
+        let (_, ins_res) = run_dml(&mut ins);
+        ins_res.unwrap();
+
+        assert_eq!(
+            a.prepare("SELECT 1").unwrap().run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(1)]]
+        );
+        let commit_res = a.execute("COMMIT");
+        assert!(
+            matches!(commit_res, Err(LimboError::SerializationFailure)),
+            "{level:?}: CREATE INDEX beside concurrent INSERT must fail SerializationFailure, got {commit_res:?}"
+        );
+        let _ = a.execute("ROLLBACK");
+
+        // B1b: open FreshCopySession (empty staged-fresh & seeded live-wave) beside CREATE INDEX -> SchemaConflict.
+        for (table, seeded) in [("fc_empty", false), ("fc_seeded", true)] {
+            a.execute(format!("CREATE TABLE {table} (n BIGINT, s TEXT)"))
+                .unwrap();
+            if seeded {
+                a.execute(format!("INSERT INTO {table} VALUES (1, 'old')"))
+                    .unwrap();
+            }
+            a.execute("BEGIN").unwrap();
+            let mut fc = a
+                .try_begin_fresh_copy(table, None)
+                .unwrap()
+                .expect("eligible table must open FreshCopySession");
+            b.execute(format!("CREATE INDEX {table}_s ON {table}(s)"))
+                .unwrap();
+            fc.push_owned_row(&[Value::from_i64(2), Value::from_text("late")])
+                .unwrap();
+            let finish_res = fc.finish();
+            assert!(
+                matches!(finish_res, Err(LimboError::SchemaConflict)),
+                "{level:?} {table}: open FreshCopySession after concurrent CREATE INDEX must fail SchemaConflict, got {finish_res:?}"
+            );
+            a.execute("ROLLBACK").unwrap();
+        }
+    }
+}

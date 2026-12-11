@@ -5538,16 +5538,41 @@ impl Connection {
             let input = str::from_utf8(&remaining.as_bytes()[..byte_offset_end])
                 .unwrap()
                 .trim();
-            let (program, pager, mode) = self.compile_cmd(
+            let is_ddl = matches!(
                 cmd,
-                crate::translate::pg_bridge::PlanSource::Sql(input),
-                StatementOrigin::Root,
-                &prepare_options,
-            )?;
-            {
-                crate::stack::trace_stack!("run");
-                Statement::new(program, pager.clone(), mode, 0).run_ignore_rows()?;
+                ast::Cmd::Stmt(
+                    ast::Stmt::AlterTable { .. }
+                        | ast::Stmt::CreateIndex { .. }
+                        | ast::Stmt::CreateTable { .. }
+                        | ast::Stmt::CreateTrigger { .. }
+                        | ast::Stmt::CreateView { .. }
+                        | ast::Stmt::CreateMaterializedView { .. }
+                        | ast::Stmt::CreateVirtualTable(..)
+                        | ast::Stmt::DropIndex { .. }
+                        | ast::Stmt::DropTable { .. }
+                        | ast::Stmt::DropTrigger { .. }
+                        | ast::Stmt::DropView { .. }
+                        | ast::Stmt::Reindex { .. }
+                )
+            );
+            if is_ddl {
+                self.validate_fully();
             }
+            let compile_and_run = self
+                .compile_cmd(
+                    cmd,
+                    crate::translate::pg_bridge::PlanSource::Sql(input),
+                    StatementOrigin::Root,
+                    &prepare_options,
+                )
+                .and_then(|(program, pager, mode)| {
+                    crate::stack::trace_stack!("run");
+                    Statement::new(program, pager, mode, 0).run_ignore_rows()
+                });
+            if is_ddl {
+                self.clear_pending_validate_fully();
+            }
+            compile_and_run?;
             remaining = &remaining[byte_offset_end..];
         }
         Ok(())
@@ -5770,7 +5795,9 @@ impl Connection {
         table: &str,
         columns: Option<&[&str]>,
     ) -> Result<Option<crate::storage::versioned::version::FreshCopySession>> {
-        use crate::storage::bulk_insert::{BulkEligibility, BulkRowidInput, FreshCopySession};
+        use crate::storage::bulk_insert::{
+            BulkEligibility, BulkRowidInput, FreshCopyInit, FreshCopySession,
+        };
         use crate::storage::versioned::switch::Reading;
 
         let Some(switch) = self.main_versioned() else {
@@ -5806,6 +5833,16 @@ impl Connection {
         if self.get_auto_commit() {
             return Ok(None);
         }
+        // Sample `published()` before verifying the schema cookie (lane g7s2-19, `AC-NS.2.1`):
+        // any catalog change committed after `published` moves `catalog.changed_at > schema_seen`,
+        // and any already committed before it has already advanced `effective_schema_cookie()`.
+        let published = db.v.clock.published();
+        if switch.schema_gen_stale()
+            || switch.effective_schema_cookie() != target.main_schema.schema_version
+        {
+            return Ok(None);
+        }
+        let schema_seen = switch.stamp_fresh_copy_schema_seen(published);
         let is_empty = match switch.reading(true)? {
             Reading::Txn(shared_txn) => {
                 let guard = shared_txn.lock();
@@ -5822,12 +5859,16 @@ impl Connection {
 
         Ok(Some(FreshCopySession::new(
             Arc::clone(self),
-            plan.table.name.clone(),
-            root_page,
-            tree,
-            plan.columns,
-            plan.input_width,
-            is_empty,
+            FreshCopyInit {
+                table_name: plan.table.name.clone(),
+                root_page,
+                tree,
+                columns: plan.columns,
+                input_width: plan.input_width,
+                initially_empty: is_empty,
+                schema_seen,
+                schema_gen: gen.gen_id,
+            },
         )))
     }
 
@@ -10032,12 +10073,19 @@ impl Connection {
         switch.renew(Renewal::Schema)
     }
 
-    /// Amphora (docs/design/postgres.md section 8): the connection's open transaction is validated by
-    /// the database's validation from here on, and its reads kept for it, as one that changes the
-    /// catalog must be.
+    /// Amphora (docs/design/postgres.md section 8): the connection's open or next-begun
+    /// transaction is validated by precision locking from here on, and its reads kept for it, as
+    /// one that changes the catalog must be.
     pub fn validate_fully(&self) {
         if let Some(switch) = &self.versioned {
             switch.validate_fully();
+        }
+    }
+
+    /// Clears a pending [`Self::validate_fully`] request when no transaction was opened.
+    pub fn clear_pending_validate_fully(&self) {
+        if let Some(switch) = &self.versioned {
+            switch.clear_pending_validate_fully();
         }
     }
 

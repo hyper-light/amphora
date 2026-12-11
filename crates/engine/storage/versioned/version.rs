@@ -4886,6 +4886,13 @@ impl Txn {
             })
     }
 
+    /// The newest catalog timestamp this transaction's schema checks cover.
+    #[inline]
+    #[must_use]
+    pub fn schema_seen(&self) -> Ts {
+        self.schema_seen
+    }
+
     /// Its statements checked the schema against a header read in a pager snapshot begun when
     /// `ts` was the newest commit published ([`Clock::published`], read before that snapshot
     /// began), so a catalog change after `ts` may be missing from what they were compiled
@@ -4948,11 +4955,20 @@ impl Txn {
         self.siread = rules.validation == Some(Validation::Ssi);
     }
 
-    /// Its commit is validated by the database's validation from here on, what it reads kept for it:
-    /// a transaction that changes the catalog, so that an index it builds beside a commit that adds
-    /// rows is refused ([`Validation::Snapshot`] alone would let it stand).
+    /// Whether statement-level snapshot renewals (`READ COMMITTED`) are allowed on this transaction.
+    #[inline]
+    #[must_use]
+    pub fn follows_statements(&self) -> bool {
+        self.rules.follows
+    }
+
+    /// Its commit is validated by precision locking from here on, what it reads kept for it, and
+    /// its snapshot pinned against statement renewals: a transaction that changes the catalog, so
+    /// that an index it builds beside a commit that adds rows is refused ([`Validation::Snapshot`]
+    /// and [`Validation::Ssi`] alone would let it stand).
     pub fn validate_fully(&mut self) {
-        self.rules.validation = None;
+        self.rules.validation = Some(Validation::Precision);
+        self.rules.follows = false;
     }
 
     /// Why it can't change a row another's newest version is of: `holder` the open transaction's id,
@@ -16496,7 +16512,18 @@ impl Versioned {
             self.abort_in_place(txn, d, ScratchRecycle::Drop)?;
             return Err(LimboError::SchemaConflict);
         }
-        let eff_validation = self.validation_of(txn);
+        let changes_catalog = self.changes_catalog(txn);
+        let base_validation = self.validation_of(txn);
+        // A catalog-changing commit (e.g. `CREATE INDEX` / `ADD PRIMARY KEY`) has an implicit
+        // incoming `rw(catalog)` edge from every concurrent writer via `catalog.changed_at >
+        // schema_seen`, so any single outgoing `rw(table)` edge forms a cycle; enforce Precision.
+        let eff_validation = if changes_catalog
+            && matches!(base_validation, Validation::Snapshot | Validation::Ssi)
+        {
+            Validation::Precision
+        } else {
+            base_validation
+        };
         let has_reads = !txn.reads.is_empty() || txn.reads.lost;
         let (mut reads, read_bytes) = if has_reads {
             let mut reads = std::mem::take(&mut txn.reads);
@@ -16580,7 +16607,6 @@ impl Versioned {
             || !txn.staged_fresh.is_empty()
             || txn.has_header_updates()
             || txn.has_ddl();
-        let changes_catalog = self.changes_catalog(txn);
 
         // Parallel Lock-Free Epoch Commit Sequencer (`AC-NS.2.1`, `T-T1.3.1`, `no-shared-writes`):
         // A redo-only non-catalog write whose read set is empty (after FWW subsumption) has zero
