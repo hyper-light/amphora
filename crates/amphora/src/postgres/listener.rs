@@ -13,7 +13,7 @@
 //! live certificate reload via [`PgTls::reload`].
 
 use amphora_engine::storage::versioned::switch::DurableFence;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io::{Cursor, Read, Write};
@@ -854,7 +854,6 @@ pub(crate) struct PgSessionPolicy {
     pub(crate) charge_frames: bool,
     pub(crate) require_tls: bool,
     pub(crate) auth_deadline: Option<Duration>,
-    pub(crate) auth_done: Option<Rc<Cell<bool>>>,
 }
 
 /// Shared backend resources used to open a PostgreSQL 19 [`Executor`] for an authenticated session.
@@ -1149,7 +1148,6 @@ impl Listener {
                 charge_frames: admitted.is_some(),
                 require_tls,
                 auth_deadline: None,
-                auth_done: None,
             },
             tls_material,
         )
@@ -1275,7 +1273,7 @@ pub(crate) async fn drive_pg_session<R: Roles>(
         {
             return ended;
         }
-        if policy.auth_done.as_ref().is_some_and(|done| done.get()) {
+        if auth_timer.is_some() && session.is_ready() {
             auth_timer = None;
         }
         if policy.require_tls

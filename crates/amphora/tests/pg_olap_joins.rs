@@ -3138,13 +3138,23 @@ fn w4_b4b_pg_bridge_direct_plan_wire_template_txn_plan_and_reprepare() {
         )
         .unwrap();
     let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
-    let exec_rc = std::rc::Rc::new(std::cell::RefCell::new(Executor::new(
+    #[derive(Clone)]
+    struct SpyHandle(std::sync::Arc<std::sync::Mutex<Executor>>);
+    impl SpyHandle {
+        fn borrow(&self) -> std::sync::MutexGuard<'_, Executor> {
+            self.0.lock().unwrap()
+        }
+        fn borrow_mut(&self) -> std::sync::MutexGuard<'_, Executor> {
+            self.0.lock().unwrap()
+        }
+    }
+    let exec_rc = SpyHandle(std::sync::Arc::new(std::sync::Mutex::new(Executor::new(
         Arc::clone(&conn),
         "ada",
         zone.clone(),
         Box::new(system_clock),
-    )));
-    struct SpyExec(std::rc::Rc<std::cell::RefCell<Executor>>);
+    ))));
+    struct SpyExec(SpyHandle);
     impl amphora::postgres::session::Statements for SpyExec {
         fn status(&self) -> amphora::postgres::session::TxStatus {
             self.0.borrow().status()
@@ -3245,8 +3255,11 @@ fn w4_b4b_pg_bridge_direct_plan_wire_template_txn_plan_and_reprepare() {
         fn park(&mut self) {
             self.0.borrow_mut().park();
         }
+        fn can_migrate(&self) -> bool {
+            self.0.borrow().can_migrate()
+        }
     }
-    let exec_for_sess = std::rc::Rc::clone(&exec_rc);
+    let exec_for_sess = exec_rc.clone();
     let mut session = Session::new(
         Config {
             tls: None,
@@ -3260,7 +3273,7 @@ fn w4_b4b_pg_bridge_direct_plan_wire_template_txn_plan_and_reprepare() {
         },
     )
     .with_database(Box::new(move |_| {
-        Ok(Box::new(SpyExec(std::rc::Rc::clone(&exec_for_sess))))
+        Ok(Box::new(SpyExec(exec_for_sess.clone())))
     }));
     scram_login(&mut session);
 

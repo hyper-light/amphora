@@ -1896,6 +1896,35 @@ Previously, `<data_dir>/postgres.db` ran node-local only, so `Daemon::start` ref
 - Unit tests: `rowid_shares_of_one_configuration_never_meet` (member IDs up to `u64::MAX`), `two_rows_under_one_unique_key_conflict_whatever_was_read`, `each_step_of_a_delta_conflicts_only_past_its_own_snapshot`, and `a_peer_with_another_secret_is_refused_and_the_log_says_why`.
 - `crates/amphora/tests/daemon_lifecycle.rs::replicated_mode_supports_pg_listener_and_cli_peers_defaults_pg_off`.
 
+## Decision (`PG-BIG-10B`): `Send` PostgreSQL `Session` & `Executor` (Zero `unsafe`) + Idle Migration Gate (2026-12-11; built)
+
+### What was wrong
+
+`Session` and `Executor` could not move between runtime shards when adaptive socket placement contracts or expands the active shard set because `Statements` and `Open` lacked `+ Send` and `Executor`/`portal.rs` held `!Send` `Rc<...>` wrappers (`Rc<Prepared>`, `Rc<Lease>`, `Rc<RefCell<...>>` scratch buffers, `Rc<Query>`/`Rc<WireTemplatePlan>`/`Rc<AnyPointPlan>`/`Rc<WireResultMeta>`/`Rc<FusedInsertPlan>`). A naive `s/Rc/Arc/g` was impossible without adding locks (because `Prepared`, `AnyPointPlan`, and `Lease` contain `Cell`/`RefCell`, which are `Send` but `!Sync`) and would have introduced atomic refcount traffic on every warm `Bind`/`Execute`.
+
+### The decision
+
+- **Single-owner `Send` arena and linear lease ownership (`postgres/{session.rs,execute.rs,portal.rs}`):**
+  - `Statements: Send`, `Open: FnOnce(&Startup) -> Result<Box<dyn Statements>, PgError> + Send`, and `Executor.clock: Box<dyn Fn() -> i64 + Send>`.
+  - All prepared statements live in a single-owner slab `PreparedStore` indexed by generation-checked `PreparedId` handles (`pins: Cell<u32>` tracks persistent owners only: `named`/`unnamed` tables, open `Portal`s, `FusedBatch`, `PendingFusedReplay`, and suspended `Stopped` waits — zero refcount traffic during warm stack execution).
+  - `Analyzed` stores `Query`, `WireTemplatePlan`, and `AnyPointPlan` inline and is borrowed via `AnalyzedBorrow<'a>` (`Ref<'a, Analyzed>`), eliminating hot-path `Rc`/`Arc` clones on warm `Bind + Execute`. Immutable cross-owner metadata (`WireResultMeta`, `Columns = Arc<[Field]>`, `FusedInsertPlan`, `Prepared::tree: Arc<Tree>`) uses `Arc` only at `Parse`/slow-path boundaries.
+  - `Executor` owns `Option<Lease>` directly (using `Lease::active_shard()` from `crates/amphora/src/memory.rs` for cross-shard credit migration) and tracks per-object charges with linear `#[must_use]` `HeldBytes`, stack RAII `ScopedLease<'a>`, and `ScratchCharge`/`ScopedScratch<'a>` with strict drop-before-refund ordering (`AC-MB.1.2`). All four per-session scratch buffers are inline `RefCell<...>` guarded by zero-allocation RAII guards.
+  - Zero `unsafe`, zero new hot-path locks, and zero added heap allocations or atomic bumps on warm `Bind`/`Execute`.
+  - In `listener.rs` and `daemon.rs`, duplicate `auth_done: Option<Rc<Cell<bool>>>` state is replaced by `Session::is_ready()`.
+- **Explicit idle-migration gate (`Session::can_migrate(&self) -> bool`, `Statements::can_migrate(&self) -> bool`, `ObservedStatements::can_migrate(&self) -> bool`):**
+  - Returns `true` **only** when `Phase::Ready { skip_to_sync: false, activity: Activity::Idle, .. }` (exhaustive match on `Phase` and `Activity`), `Executor::block == Block::None`, `conn.get_auto_commit()`, `portals.is_empty()`, `fused.is_none()`, `committing.is_none()`, `copying.is_none()`, `stopped.is_none()`, `wait_refused.is_none()`, no replicated speculative capture / read-point / deferred-out / lone-execute state is active, no daemon query observation is active (`started.is_none() && active_token.is_none()`), and no durable commit fence remains unsettled (`(mark.ts == 0 || mark <= durable) && fence(mark).is_none()`).
+  - Transport callers (`listener.rs`) must additionally verify empty inbox (no unread/partial frame bytes) and outbox (no unsent reply bytes or pending wire fences) before migrating a socket and `Session` to another shard.
+
+### Evidence
+
+- Compile-time `Send` proofs (`assert_send::<Session>()`, `assert_send::<Executor>()`) in `crates/amphora/src/postgres/{session.rs,execute.rs}` and `crates/amphora/tests/pg_send_migration.rs`.
+- `crates/amphora/src/postgres/session.rs::tests::can_migrate_is_true_only_when_ready_idle_and_settled`.
+- `crates/amphora/tests/pg_send_migration.rs` (`session_and_executor_are_compile_time_send`, `can_migrate_gates_and_cross_thread_handoff_preserve_prepared_statements_and_budget`, `cross_thread_handoff_reuses_cached_templates_with_zero_reanalysis_or_relowering`, `unsettled_durable_fence_blocks_migration_until_settled_and_oom_migrates_cleanly`).
+
+### What would falsify it
+
+Any `!Send` regression on `Session` or `Executor`; any `unsafe` block or hot-path mutex/atomic refcount bump on warm `Bind`/`Execute`; `can_migrate()` returning `true` while authenticating, in an explicit/implicit/failed transaction, in `COPY IN`, holding a portal/fused batch/lock wait/off-thread commit/`skip_to_sync`, or waiting on an unsettled durable fence; any re-analysis/re-lowering/re-compile of an already-prepared statement after cross-thread migration; or any non-zero `Budget::held(Use::Sessions)` after dropping a migrated session.
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

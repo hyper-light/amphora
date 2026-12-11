@@ -180,7 +180,7 @@ impl TxStatus {
 }
 
 /// What runs a session's statements: the shell that has a database, or a test's.
-pub trait Statements {
+pub trait Statements: Send {
     fn status(&self) -> TxStatus;
     /// Runs a Query message's statements and appends the messages that answer them, all but the
     /// ReadyForQuery that ends them. A statement's refusal is an ErrorResponse in `out`; `Err` is a
@@ -260,6 +260,15 @@ pub trait Statements {
     /// Releases idle spare session lease bytes before the transport parks waiting for I/O or a
     /// lock/commit completion (`AC-MB.1.2`).
     fn park(&mut self) {}
+    /// Whether the backend statement state is clean and idle for cross-shard migration: no open or
+    /// failed transaction, no open portals, no buffered batch, no active `COPY`, no row-lock wait
+    /// or off-thread commit, and no unsettled durable fence.
+    fn can_migrate(&self) -> bool {
+        let mark = self.mark();
+        self.status() == TxStatus::Idle
+            && (mark.ts == 0 || mark <= self.durable())
+            && self.fence(mark).is_none()
+    }
 }
 
 /// PostgreSQL's deadlines of one wait for a lock, from when it began (`ProcSleep`, REL_19_0
@@ -299,7 +308,7 @@ pub enum Copy<'a> {
 
 /// What opens a session's database once its role is authenticated, as PostgreSQL's InitPostgres opens
 /// it (`src/backend/utils/init/postinit.c`): a refusal ends the connection (FATAL).
-pub type Open = Box<dyn FnOnce(&Startup) -> Result<Box<dyn Statements>, PgError>>;
+pub type Open = Box<dyn FnOnce(&Startup) -> Result<Box<dyn Statements>, PgError> + Send>;
 
 /// One connection.
 pub struct Session {
@@ -605,6 +614,47 @@ impl Session {
             | Phase::SaslFinal { startup, .. }
             | Phase::Ready { startup, .. } => Some(startup),
             Phase::Opening { .. } | Phase::Closed => None,
+        }
+    }
+
+    /// Whether authentication completed and the session is in [`Phase::Ready`].
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        matches!(self.phase, Phase::Ready { .. })
+    }
+
+    /// Whether this session is in a clean idle state and safe to move to another shard.
+    ///
+    /// Returns `true` only when authentication has finished, the protocol state is
+    /// [`Phase::Ready`] with `skip_to_sync == false` and [`Activity::Idle`], no transaction
+    /// (explicit, implicit, or failed) is open, no portals, fused batches, `COPY` streams,
+    /// row-lock waits, or off-thread commits are active, and no durable commit fence remains
+    /// unsettled.
+    ///
+    /// Transport callers (`listener.rs`) must additionally verify that both the connection inbox
+    /// (no unread or partial frame bytes) and outbox (no unsent reply bytes or pending wire
+    /// fences) are empty before migrating the socket and session to another shard.
+    #[must_use]
+    pub fn can_migrate(&self) -> bool {
+        match &self.phase {
+            Phase::Ready {
+                skip_to_sync,
+                activity,
+                ..
+            } => match (*skip_to_sync, *activity) {
+                (false, Activity::Idle) => self
+                    .statements
+                    .as_ref()
+                    .is_none_or(|s| s.status() == TxStatus::Idle && s.can_migrate()),
+                (true, _)
+                | (_, Activity::CopyIn { .. } | Activity::Waiting(_) | Activity::Committing(_)) => {
+                    false
+                }
+            },
+            Phase::Opening { .. }
+            | Phase::SaslInitial { .. }
+            | Phase::SaslFinal { .. }
+            | Phase::Closed => false,
         }
     }
 
@@ -1733,6 +1783,11 @@ fn not_yet() -> PgError {
     )
 }
 
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<Session>();
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2378,5 +2433,113 @@ mod tests {
         let resumed = session.resume(&mut out).unwrap();
         assert_eq!(resumed.consumed, 0);
         assert_eq!(resumed.next, Next::Flush);
+    }
+
+    #[test]
+    fn can_migrate_is_true_only_when_ready_idle_and_settled() {
+        // Fresh Opening session cannot migrate.
+        let mut opening = Session::new(
+            Config {
+                tls: None,
+                time_zone: "UTC".to_owned(),
+                mock_nonce: [0; 32],
+            },
+            Seed {
+                process_id: 1,
+                cancel_key: [1; 32],
+                scram_nonce: [2; scram::RAW_NONCE_LEN],
+            },
+        );
+        assert!(!opening.can_migrate());
+        assert!(!opening.is_ready());
+
+        // StartupMessage moves Opening -> SaslInitial: still cannot migrate.
+        let mut body = PROTOCOL_3_2.to_be_bytes().to_vec();
+        body.extend_from_slice(b"user\0ada\0database\0ada\0\0");
+        let mut startup_pkt = u32::try_from(body.len() + 4)
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        startup_pkt.extend_from_slice(&body);
+        let mut out = Vec::new();
+        let step = opening.step(&startup_pkt, &StubRoles, &mut out).unwrap();
+        assert_eq!(step.consumed, startup_pkt.len());
+        assert!(matches!(opening.phase, Phase::SaslInitial { .. }));
+        assert!(!opening.can_migrate());
+        assert!(!opening.is_ready());
+
+        // SASLInitialResponse moves SaslInitial -> SaslFinal: still cannot migrate.
+        let client_first = b"n,,n=,r=rOprNGfwEbeRWgbNEkqO";
+        let mut initial = scram::MECHANISM.as_bytes().to_vec();
+        initial.push(0);
+        initial.extend_from_slice(&i32::try_from(client_first.len()).unwrap().to_be_bytes());
+        initial.extend_from_slice(client_first);
+        let sasl_init = frame(b'p', &initial);
+        out.clear();
+        let step = opening.step(&sasl_init, &StubRoles, &mut out).unwrap();
+        assert_eq!(step.consumed, sasl_init.len());
+        assert!(matches!(opening.phase, Phase::SaslFinal { .. }));
+        assert!(!opening.can_migrate());
+        assert!(!opening.is_ready());
+
+        // Ready + Idle + TxStatus::Idle + settled fence => can migrate.
+        let mut session = ready_session(StubStatements::default());
+        assert!(session.is_ready());
+        assert!(session.can_migrate());
+
+        // Non-idle TxStatus blocks migration.
+        assert!(
+            !ready_session(StubStatements {
+                status: TxStatus::InTransaction,
+                ..StubStatements::default()
+            })
+            .can_migrate()
+        );
+        assert!(
+            !ready_session(StubStatements {
+                status: TxStatus::Failed,
+                ..StubStatements::default()
+            })
+            .can_migrate()
+        );
+
+        // Unsettled durable fence blocks migration.
+        assert!(
+            !ready_session(StubStatements {
+                pending: Some(DurableFence::new(0, 9)),
+                ..StubStatements::default()
+            })
+            .can_migrate()
+        );
+
+        // Every non-Idle Activity and skip_to_sync blocks migration.
+        for (skip, activity) in [
+            (true, Activity::Idle),
+            (false, Activity::CopyIn { extended: false }),
+            (false, Activity::CopyIn { extended: true }),
+            (false, Activity::Waiting(Origin::Query)),
+            (false, Activity::Waiting(Origin::Execute)),
+            (false, Activity::Committing(Origin::Query)),
+            (false, Activity::Committing(Origin::Sync)),
+        ] {
+            if let Phase::Ready {
+                skip_to_sync,
+                activity: slot,
+                ..
+            } = &mut session.phase
+            {
+                *skip_to_sync = skip;
+                *slot = activity;
+            }
+            assert!(
+                !session.can_migrate(),
+                "must not migrate when skip_to_sync={skip}, activity={activity:?}"
+            );
+        }
+
+        // Closed session cannot migrate.
+        session.phase = Phase::Closed;
+        assert!(!session.is_ready());
+        assert!(!session.can_migrate());
     }
 }

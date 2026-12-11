@@ -23,7 +23,7 @@
 //!   `<data_dir>/postgres-raft.log` over multi-group authenticated peer links (`PG_RECORDS`/`PG_CONTROL`).
 //!   CLI `amphora start --peers ...` keeps `--pg` disabled by default unless `--pg <addr>` is passed.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io::{Cursor, Read, Write};
@@ -33,7 +33,6 @@ use std::net::ToSocketAddrs;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 use std::task::{Context, Poll};
@@ -1300,6 +1299,10 @@ impl Statements for ObservedStatements {
         }
         polled
     }
+
+    fn can_migrate(&self) -> bool {
+        self.started.is_none() && self.active_token.is_none() && self.inner.can_migrate()
+    }
 }
 
 /// Event-driven future timeout backed by `hyper_rt::futures::sleep` (zero polling).
@@ -1496,8 +1499,6 @@ async fn handle_pg_transport(
     };
     let lifecycle_refused = ctx.lifecycle.check_admission().err();
     let core_idx = current_core_idx();
-    let auth_done = Rc::new(Cell::new(false));
-    let auth_done_cb = Rc::clone(&auth_done);
     let pg_db = Arc::clone(&pg_rt.db);
     let pg_commits = pg_rt.commits.clone();
     let pg_coalescer = pg_rt.coalescer.clone();
@@ -1512,7 +1513,6 @@ async fn handle_pg_transport(
     // Defer `SessionGate::try_admit` until authentication completes so unauthenticated TCP
     // squatters occupy zero session slots and are reaped at `ctx.deadline`.
     let mut session = PgSession::new(config, seed).with_database(Box::new(move |startup| {
-        auth_done_cb.set(true);
         let permit = gate
             .try_admit(core_idx, Protocol::Pg)
             .map_err(|refused| refused.to_pg_error())?;
@@ -1552,7 +1552,6 @@ async fn handle_pg_transport(
             charge_frames: !pre_refused,
             require_tls: allow_tls && pg_rt.require_tls,
             auth_deadline: Some(ctx.deadline),
-            auth_done: Some(auth_done),
         },
         tls_material,
     )
