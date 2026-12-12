@@ -5039,10 +5039,16 @@ meanwhile, and on one host's shared drive those small waves' flushes queue ahead
   carries two to three transactions with the gate as without it, and the three members' flushes, about 205 a
   second, keep the one drive busy. So at most two or three of the 32 clients reach the commit gate in a round. The
   others wait upstream of it while the leader's actor and the PG shards sleep (`sample`: `Bell::wait` and
-  `kevent64` in nearly every sample). What to measure next is where a client's time between its answer and its
-  next commit goes: each statement's read point (`leased_point` or a ReadIndex round), the commit's own states
-  before it is proposed (`CommitState::RaftReadIndex`, `RaftOidFloor` in `postgres/execute.rs`), and the
-  executor at 32 connections.
+  `kevent64` in nearly every sample).
+- **Where the other clients are: in the statements before the commit.** `pgbench -r` on `5cb0e4e1`, 32 clients,
+  5 s on the leader (`stmt_lat.py`, load 6.6): `tpcb_like` takes 207 ms a transaction, and of that `BEGIN` takes
+  13.8 ms, the three `UPDATE`s, the `SELECT` and the `INSERT` 23 to 27 ms each, and `END` 62.7 ms. `point_upsert`'s one statement takes 119 ms. A statement that runs on the leader's
+  own copy should take well under a millisecond, so each one waits about a round, and the six before `END` take
+  about two-thirds of the transaction. The next wall is that wait, not the wave's release: each statement's read point
+  (`leased_point` or a ReadIndex round, which answers only once the leader has applied what was committed when it
+  was asked) and the commit's states before it is proposed (`CommitState::RaftReadIndex`, `RaftOidFloor` in
+  `postgres/execute.rs`). With statements answered at once, a client would reach the commit gate about a round
+  after its last answer, and the waves would fill.
 
 ### Falsified by
 
