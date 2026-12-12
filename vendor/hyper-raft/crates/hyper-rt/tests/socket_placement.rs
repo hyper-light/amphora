@@ -895,3 +895,155 @@ fn a_placement_whose_runtime_stopped_places_nothing() {
         })
         .unwrap();
 }
+
+/// Do (T-T1-RT-PLACE-10): on a four-shard runtime with four open local connections, drive
+/// `SocketPlacement::record_served` with saturated work (`work >> wall`) through:
+/// (1) steady `open == 4` (sizes and stays on 4 shards),
+/// (2) a transient single-window connect/disconnect dip (`open: 4 -> 1 -> 4`),
+/// (3) sustained single-connection traffic (`open == 1`), and
+/// (4) concurrency returning (`open: 1 -> 4`) under saturation.
+/// Expect: (2) never collapses active shards to 1 on a single-window dip, (3) promptly compacts to
+/// 1 shard across two consecutive `open == 1` windows, and (4) immediately wakes to probe `>= 2`
+/// shards without waiting out exponential `rest`. Completely independent of host CPU load.
+#[test]
+fn throughput_placement_wakes_on_saturation_and_debounces_connect_ramp() {
+    let rt = Runtime::start(&config(SHARDS, 64)).unwrap();
+    let path = SocketPath::new("wake-debounce");
+    let budget = ConnectionBudget::new(8).unwrap();
+    let serving = local::serve(&rt, &path, BACKLOG, budget.clone(), |stream| {
+        session::<LocalStream>(stream, 0)
+    })
+    .unwrap();
+    let placement = serving.placement();
+    let on = rt.shard_ids()[0];
+    let mut clients = LocalRuntime::new(&config(1, 64)).unwrap();
+    let at = path.to_path_buf();
+    let mut streams = clients
+        .block_on(async move {
+            let mut streams = Vec::new();
+            for _ in 0..4 {
+                streams.push(guarded(LocalStream::connect(&at)).await.unwrap());
+            }
+            streams
+        })
+        .unwrap();
+    until(
+        || open(&serving.open()).iter().sum::<u64>() == 4,
+        "all four connections counted",
+    );
+
+    // Emit `n` saturated `record_served` completions on shard 0 without wall-clock sleeps.
+    let emit_saturated = |limit: usize, stop: fn(usize, usize) -> bool| {
+        let (tx, rx) = mpsc::channel();
+        rt.spawn_on(on, async move {
+            let mut counts = Vec::new();
+            while counts.len() < limit && !stop(counts.len(), placement.active_shards()) {
+                let c = placement.active_shards();
+                placement.record_served(Duration::from_secs(1), Duration::ZERO);
+                counts.push(c);
+                if counts.len() % 32 == 0 {
+                    yield_now().await;
+                }
+            }
+            tx.send(counts).unwrap();
+        })
+        .unwrap();
+        rx.recv_timeout(HANG).unwrap()
+    };
+
+    // Phase 1: complete cold-start + first full window at `open == 4` so `sized == true`,
+    // `prev_open_cap == 4`, and `active_shards() == 4`.
+    let _ = emit_saturated(90, |_, _| false);
+    assert_eq!(placement.active_shards(), 4, "steady saturated c=4 keeps 4 shards");
+
+    // Phase 2: brief 1-window disconnect/connect dip (`open: 4 -> 1`, 1 window = 5 * ceil(59/4) = 75
+    // calls on shard 0). Must NOT collapse active shards to 1.
+    let dropped = streams.split_off(1);
+    drop(dropped);
+    clients.run_until_idle();
+    until(
+        || open(&serving.open()).iter().sum::<u64>() == 1,
+        "dipped to 1 open connection",
+    );
+    let dip = emit_saturated(75, |_, _| false);
+    assert!(
+        placement.active_shards() >= 2,
+        "brief 1-window connect-ramp dip must not clamp count to 1: active={} dip_tail={:?}",
+        placement.active_shards(),
+        &dip[dip.len().saturating_sub(20)..]
+    );
+
+    // Reconnect back to 4 connections: `open_cap` returns to 4 before a second `open == 1` window.
+    let at2 = path.to_path_buf();
+    let reconnected = clients
+        .block_on(async move {
+            let mut more = Vec::new();
+            for _ in 0..3 {
+                more.push(guarded(LocalStream::connect(&at2)).await.unwrap());
+            }
+            more
+        })
+        .unwrap();
+    streams.extend(reconnected);
+    until(
+        || open(&serving.open()).iter().sum::<u64>() == 4,
+        "back to 4 open connections",
+    );
+    let _ = emit_saturated(150, |_, _| false);
+    assert!(
+        placement.active_shards() >= 2,
+        "reconnected c=4 must remain multi-shard without collapsing to 1: active={}",
+        placement.active_shards()
+    );
+
+    // Phase 3: sustained `open == 1` -> compacts to 1 shard across two consecutive windows and
+    // builds `rest` backoff.
+    let drop_three = streams.split_off(1);
+    drop(drop_three);
+    clients.run_until_idle();
+    until(
+        || open(&serving.open()).iter().sum::<u64>() == 1,
+        "down to sustained 1 connection",
+    );
+    let _ = emit_saturated(2_000, |_, c| c == 1);
+    assert_eq!(
+        placement.active_shards(),
+        1,
+        "sustained c=1 must compact back to 1 shard"
+    );
+    // Drive many windows at `open == 1` so `rest` grows large while strictly staying at 1 shard.
+    let rest_c1 = emit_saturated(3_000, |_, _| false);
+    assert!(
+        rest_c1.iter().all(|&c| c == 1),
+        "sustained c=1 must stay strictly on 1 shard: {:?}",
+        &rest_c1[..20]
+    );
+
+    // Phase 4: concurrency returns (`open: 1 -> 4`) under saturation -> immediately wakes past 1 shard.
+    let at3 = path.to_path_buf();
+    let restored = clients
+        .block_on(async move {
+            let mut more = Vec::new();
+            for _ in 0..3 {
+                more.push(guarded(LocalStream::connect(&at3)).await.unwrap());
+            }
+            more
+        })
+        .unwrap();
+    streams.extend(restored);
+    until(
+        || open(&serving.open()).iter().sum::<u64>() == 4,
+        "restored 4 open connections",
+    );
+    let wake = emit_saturated(1_500, |_, c| c >= 2);
+    assert!(
+        placement.active_shards() >= 2,
+        "saturated c=4 after resting c=1 must wake promptly above 1 shard: active={} len={}",
+        placement.active_shards(),
+        wake.len()
+    );
+
+    drop(streams);
+    clients.run_until_idle();
+    rt.shutdown().unwrap();
+}

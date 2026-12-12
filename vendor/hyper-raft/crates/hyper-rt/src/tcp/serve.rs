@@ -690,6 +690,21 @@ impl Window {
     fn midpoint(self) -> u64 {
         self.fastest.saturating_add(self.slowest) >> 1
     }
+
+    /// Relative `[fastest, slowest]` spread in permille (`0` when `midpoint == 0`).
+    fn width_permille(self) -> u64 {
+        let mid = self.midpoint();
+        if mid == 0 {
+            return 0;
+        }
+        u64::try_from(
+            u128::from(self.slowest.saturating_sub(self.fastest))
+                .saturating_mul(u128::from(PERMILLE))
+                .checked_div(u128::from(mid))
+                .unwrap_or(0),
+        )
+        .unwrap_or(u64::MAX)
+    }
 }
 
 /// Which way from the count kept the next one lies.
@@ -749,6 +764,8 @@ struct Climb {
     stage: Stage,
     /// The kept count's window when the search beside it began.
     began: Option<Window>,
+    /// Whether `began` was measured under active-shard CPU saturation (`2 * work_ns >= count * wall_ns`).
+    began_saturated: bool,
     /// Geometric probe step (`1`, doubling on consecutive wins in throughput mode so high-core
     /// workloads converge in `O(log N)` windows instead of crawling one shard at a time).
     stride: usize,
@@ -769,6 +786,7 @@ impl Climb {
             rest: 1,
             stage: Stage::Keeping { rest: 0 },
             began: None,
+            began_saturated: false,
             stride: 1,
             bound: None,
         }
@@ -811,6 +829,7 @@ impl Climb {
                     .is_none_or(|began| seen.faster_than(began) || began.faster_than(seen));
                 if changed {
                     self.start_over(seen);
+                    self.began_saturated = saturated;
                 }
                 match rest.checked_sub(1) {
                     Some(rest) if !changed => self.stage = Stage::Keeping { rest },
@@ -840,6 +859,7 @@ impl Climb {
                 };
                 self.kept = self.count;
                 self.began = Some(seen);
+                self.began_saturated = saturated;
                 self.turned = false;
                 self.rest = 1;
                 self.bound = kept_bound;
@@ -928,6 +948,7 @@ impl Climb {
     /// another count, or of another load.
     fn start_over(&mut self, seen: Window) {
         self.began = Some(seen);
+        self.began_saturated = false;
         self.turned = false;
         self.rest = 1;
         self.stride = 1;
@@ -971,17 +992,19 @@ impl Climb {
         self.bound = None;
         self.stage = Stage::Keeping { rest: 0 };
         self.began = None;
+        self.began_saturated = false;
     }
 
-    /// Wakes a resting search immediately in `Toward::More` when additional connections arrive
-    /// above the previously observed concurrency cap.
-    fn wake_for_more(&mut self, seen: Window) {
+    /// Wakes a resting search immediately in `Toward::More` when concurrency grows or active shards
+    /// become CPU-saturated below `open_cap`.
+    fn wake_for_more(&mut self, seen: Option<Window>, saturated: bool) {
         self.toward = Toward::More;
         self.turned = false;
         self.rest = 1;
-        self.stride = 1;
+        self.stride = if saturated { self.kept.max(1) } else { 1 };
         self.bound = None;
-        self.began = Some(seen);
+        self.began = seen;
+        self.began_saturated = saturated;
         self.stage = Stage::Keeping { rest: 0 };
     }
 }
@@ -1060,8 +1083,12 @@ struct Pace {
     moving: bool,
     /// The connections open when the block under way began.
     open: u64,
-    /// Open-connection shard cap observed at the previous throughput window, used to wake a
-    /// resting low-concurrency search immediately when new concurrent clients arrive.
+    /// Peak open connections observed across blocks of the window under way, so a transient
+    /// connect/disconnect dip on the closing block does not under-report concurrency.
+    window_max_open: u64,
+    /// Open-connection shard cap observed at the previous throughput window, used both to wake a
+    /// resting low-concurrency search immediately when new concurrent clients arrive and to require
+    /// a lower cap to persist across consecutive windows before down-clamping `climb.count`.
     prev_open_cap: usize,
 }
 
@@ -1080,6 +1107,7 @@ impl Pace {
             length: shortest_block(),
             moving: false,
             open: 0,
+            window_max_open: 0,
             prev_open_cap: shards,
         }
     }
@@ -1112,6 +1140,7 @@ impl Pace {
         if std::mem::take(&mut self.moving) {
             self.opened = now;
             self.opened_ns = now_ns;
+            self.window_max_open = 0;
             return;
         }
         if block.requests == 0 {
@@ -1145,6 +1174,16 @@ impl Pace {
         self.moving = self.climb.count != count;
     }
 
+    /// Active shards are CPU-saturated when total work reaches at least half of their combined
+    /// wall capacity (`u >= 1/2`, the exact binary-doubling utilization point); in that regime
+    /// `work_ns / wall_ns` is capacity-censored by `count`.
+    fn is_saturated(&self, work_ns: u64, wall_ns: u64) -> bool {
+        let count_u128 = u128::try_from(self.climb.count).unwrap_or(u128::MAX);
+        wall_ns > 0
+            && u128::from(work_ns).saturating_mul(2)
+                >= count_u128.saturating_mul(u128::from(wall_ns))
+    }
+
     /// Pure event-driven aggregate throughput mode ([`SocketPlacement::record_served`]): judges `Climb` on
     /// aggregate wall time per completed request (`wall_ns / requests`, in picoseconds for precision) and
     /// sizes directly to measured active-core demand (`ceil(work_ns / wall_ns)`) when a workload starts or shifts
@@ -1160,9 +1199,11 @@ impl Pace {
         let (Some(prev_ns), Some(now_ns)) = (prev_ns, now_ns) else {
             self.opened = now;
             self.opened_ns = now_ns;
+            self.window_max_open = 0;
             return;
         };
         let wall_ns = now_ns.saturating_sub(prev_ns);
+        self.window_max_open = self.window_max_open.max(open);
         // Physical unit conversion: 1 ns = 1,000 ps avoids integer truncation at multi-million QPS.
         let pace_ps = u64::try_from(
             u128::from(wall_ns)
@@ -1182,48 +1223,83 @@ impl Pace {
         let window_wall_ns = self
             .opened_ns
             .map_or(0, |opened_ns| now_ns.saturating_sub(opened_ns));
+        let window_open = self.window_max_open;
         self.opened = now;
         self.opened_ns = Some(now_ns);
         self.filled = 0;
+        self.window_max_open = 0;
+        self.judge_throughput_window(window_served, window_wall_ns, window_open);
+    }
 
+    /// Evaluates one completed throughput window after all [`BLOCKS`] samples are collected.
+    fn judge_throughput_window(
+        &mut self,
+        window_served: Served,
+        window_wall_ns: u64,
+        window_open: u64,
+    ) {
         let window = Window::of(&self.means);
         let prev_count = self.climb.count;
-        let open_cap = self.open_shard_cap(open);
-        let concurrency_grew = open_cap > self.prev_open_cap && self.climb.count < open_cap;
+        let open_cap = self.open_shard_cap(window_open);
+        let prev_open_cap = self.prev_open_cap;
+        // Require a lower concurrency cap to persist across two consecutive windows before
+        // down-clamping so transient connect/disconnect ramps (`32 -> 0 -> 1 -> 32`) never
+        // collapse active shards, while scale-up reacts immediately on `open_cap`.
+        let sustained_cap = open_cap.max(prev_open_cap);
+        let concurrency_grew = open_cap > prev_open_cap && self.climb.count < open_cap;
         self.prev_open_cap = open_cap;
-        if concurrency_grew {
-            self.length = shortest_block().max(open);
-            self.prev_width_permille = u64::MAX;
-            if matches!(self.climb.stage, Stage::Keeping { .. }) {
-                self.climb.wake_for_more(window);
-            }
-        }
-        let aliased = self.adapt_throughput_length(window, open);
-        let demand = demand_shards(
-            window_served.work_ns,
-            window_served.queue_ns,
-            window_wall_ns,
-            open_cap,
-        );
-        // Active shards are CPU-saturated when total work reaches at least half of their combined
-        // wall capacity (`u >= 1/2`, the exact binary-doubling utilization point); in that regime
-        // `work_ns / wall_ns` is capacity-censored by `count`, so `demand <= kept` cannot prove
-        // extra shards are unneeded.
-        let count_u128 = u128::try_from(self.climb.count).unwrap_or(u128::MAX);
-        let saturated = window_wall_ns > 0
-            && u128::from(window_served.work_ns).saturating_mul(2)
-                >= count_u128.saturating_mul(u128::from(window_wall_ns));
+
+        let saturated = self.is_saturated(window_served.work_ns, window_wall_ns);
         let workload_changed = matches!(self.climb.stage, Stage::Keeping { .. })
             && self
                 .climb
                 .began
                 .is_some_and(|began| window.faster_than(began) || began.faster_than(window));
+        let became_saturated = matches!(self.climb.stage, Stage::Keeping { .. })
+            && saturated
+            && self.climb.count < open_cap
+            && (!self.climb.began_saturated || workload_changed);
+
+        let mut woke = false;
+        if concurrency_grew || became_saturated {
+            self.length = shortest_block().max(window_open);
+            self.prev_width_permille = u64::MAX;
+            if matches!(self.climb.stage, Stage::Keeping { .. }) {
+                if window.width_permille() > CONVERGED_WIDTH_PERMILLE {
+                    self.climb.wake_for_more(None, saturated);
+                    return;
+                }
+                self.climb.wake_for_more(Some(window), saturated);
+                woke = true;
+            }
+        }
+
+        let urgent_scale_up = saturated && self.climb.count < open_cap;
+        let can_grow = sustained_cap > 1
+            && !urgent_scale_up
+            && !matches!(self.climb.stage, Stage::Keeping { rest } if rest > 0);
+        let aliased = if woke {
+            false
+        } else {
+            self.adapt_throughput_length(window, window_open, sustained_cap, can_grow)
+        };
+        let demand = demand_shards(
+            window_served.work_ns,
+            window_served.queue_ns,
+            window_wall_ns,
+            sustained_cap,
+        );
         let unqueued = window_served.queue_ns == 0;
         let sub_half_core = window_wall_ns > 0
             && u128::from(window_served.work_ns).saturating_mul(2) < u128::from(window_wall_ns);
 
         if (!self.sized && demand < self.climb.count)
-            || (workload_changed && unqueued && demand == 1 && sub_half_core && self.climb.count > 1)
+            || (window.width_permille() <= CONVERGED_WIDTH_PERMILLE
+                && workload_changed
+                && unqueued
+                && demand == 1
+                && sub_half_core
+                && self.climb.count > 1)
         {
             self.sized = true;
             self.climb.jump_to(demand, Toward::More);
@@ -1231,12 +1307,16 @@ impl Pace {
             return;
         }
         self.sized = true;
+        if self.climb.count > sustained_cap {
+            self.climb.jump_to(sustained_cap, Toward::Fewer);
+            self.moving = self.climb.count != prev_count;
+            return;
+        }
         let resolved_try = matches!(
             self.climb.stage,
             Stage::Trying { against }
                 if window.faster_than(against) || against.faster_than(window)
         );
-        let urgent_scale_up = saturated && self.climb.count < open_cap;
         if aliased && !resolved_try && !urgent_scale_up {
             return;
         }
@@ -1250,10 +1330,7 @@ impl Pace {
             && self.climb.count > self.climb.kept
             && demand <= self.climb.kept;
         self.climb
-            .judge_throughput(window, open_cap, saturated, stalled_above_demand);
-        if self.climb.count > open_cap {
-            self.climb.jump_to(open_cap, Toward::Fewer);
-        }
+            .judge_throughput(window, sustained_cap, saturated, stalled_above_demand);
         self.moving = self.climb.count != prev_count;
     }
 
@@ -1270,33 +1347,49 @@ impl Pace {
 
     /// Adapts `length` in throughput mode from the completed window's relative block spread against
     /// [`CONVERGED_WIDTH_PERMILLE`]. Returns `true` while doubling to smooth sub-wave aliasing, stopping as
-    /// soon as doubling fails to narrow the spread (host jitter).
-    fn adapt_throughput_length(&mut self, window: Window, open: u64) -> bool {
+    /// soon as doubling fails to narrow the spread (host jitter) or reaches one base window (`BLOCKS * floor`),
+    /// resetting to `floor` when only one shard can serve (`sustained_cap <= 1`), and pausing growth while resting.
+    fn adapt_throughput_length(
+        &mut self,
+        window: Window,
+        open: u64,
+        sustained_cap: usize,
+        can_grow: bool,
+    ) -> bool {
         let floor = shortest_block().max(open);
+        let ceiling = floor.saturating_mul(u64::try_from(BLOCKS).unwrap_or(1));
+        if sustained_cap <= 1 {
+            self.length = floor;
+            self.prev_width_permille = u64::MAX;
+            return false;
+        }
         if self.length < floor {
             self.length = floor;
             self.prev_width_permille = u64::MAX;
             return true;
         }
-        let mid = window.fastest.saturating_add(window.slowest) >> 1;
-        let width_permille = if mid > 0 {
-            u64::try_from(
-                u128::from(window.slowest.saturating_sub(window.fastest))
-                    .saturating_mul(u128::from(PERMILLE))
-                    .checked_div(u128::from(mid))
-                    .unwrap_or(0),
-            )
-            .unwrap_or(u64::MAX)
-        } else {
-            0
-        };
+        if self.length > ceiling {
+            self.length = ceiling;
+            self.prev_width_permille = u64::MAX;
+        }
+        let width_permille = window.width_permille();
         if width_permille > CONVERGED_WIDTH_PERMILLE {
-            let narrowed = width_permille < self.prev_width_permille;
-            self.prev_width_permille = width_permille;
-            if narrowed {
-                self.length = self.length.saturating_mul(2);
-                return true;
+            if !can_grow {
+                self.prev_width_permille = u64::MAX;
+                return false;
             }
+            let narrowed = width_permille < self.prev_width_permille;
+            if narrowed {
+                let doubled = self.length.saturating_mul(2);
+                if doubled <= ceiling {
+                    self.prev_width_permille = width_permille;
+                    self.length = doubled;
+                    return true;
+                }
+                self.prev_width_permille = u64::MAX;
+                return false;
+            }
+            self.prev_width_permille = width_permille;
             self.length = (self.length >> 1).max(floor);
             return false;
         }
@@ -2532,6 +2625,283 @@ mod tests {
             pace.climb.kept >= 14,
             "transient flush hiccup must not collapse multi-shard pipeline: kept={} hiccup={hiccup:?} after={after:?}",
             pace.climb.kept
+        );
+    }
+
+    /// Do: settle low-CPU `c=64` flush-wave workload (`tpcb:tcp:64`-like: `open_cap == 18`, enlarged
+    /// `length >= 256`, high exponential `rest`, `kept <= 4`), then switch to saturated `c=32`
+    /// (`pipe128:uds:32`-like: `open_cap` stays `18`, so `concurrency_grew` is false) under a real
+    /// bounded request/time budget (and also when `pipe128`'s initial pace overlaps `tpcb`'s `began`
+    /// window so `changed == false`). Expect: wakes immediately from `rest`, resets enlarged
+    /// `length`, and gallops to `16..=18` shards instead of staying trapped on `1..=4` shards.
+    #[test]
+    fn throughput_mode_wakes_from_rest_and_enlarged_length_when_saturated_at_same_open_cap() {
+        // Case A: `tpcb:tcp:64` enlarged `length >= 256`, high `rest`, and `pipe128:uds:32` runs
+        // within a bounded 4,500-turn (~2s) budget while `open_cap` stays 18.
+        let mut pace = Pace::new(18);
+        let mut served = Served::default();
+        let mut clock = 1_000_000u64;
+        let mut req_cursor = 0u64;
+        drive_throughput(&mut pace, &mut served, &mut clock, 64, 400, |_, reqs| {
+            let before = req_cursor / 200;
+            req_cursor += reqs;
+            let after = req_cursor / 200;
+            let flushes = after - before;
+            let wall = reqs * 2_000 + flushes * 4_000_000;
+            (wall, reqs * 2_000)
+        });
+        assert!(
+            pace.climb.kept <= 4,
+            "setup low-CPU c=64 must settle at <=4 shards, got {}",
+            pace.climb.kept
+        );
+        assert!(
+            pace.length >= 256,
+            "setup wave aliasing must enlarge length >=256, got {}",
+            pace.length
+        );
+        let enlarged = pace.length;
+
+        // Drive saturated `c=32` (`open_cap` stays 18) for at most 4,500 requests (~2s of pipe128).
+        let mut tick = 0u64;
+        let mut pipe_reqs = 0u64;
+        let mut counts = Vec::new();
+        while pipe_reqs < 4_500 {
+            let count = pace.climb.count;
+            let reqs = pace.share() * u64::try_from(count).unwrap();
+            tick += 1;
+            let c = u64::try_from(count).unwrap();
+            let burst_us = 32u64.div_ceil(c) * 800;
+            let flush_us = 3_600 + (tick % 5) * 200;
+            let cycle_ns = (burst_us + flush_us) * 1_000;
+            let wall = reqs * cycle_ns / 32;
+            let work = (reqs * 800_000).min(wall.saturating_mul(c));
+            clock = clock.wrapping_add(wall);
+            served = served.and(Served {
+                requests: reqs,
+                spent_ns: 0,
+                squares: 0,
+                work_ns: work,
+                queue_ns: 0,
+            });
+            pace.close_at(served, 32, Some(clock));
+            counts.push(count);
+            pipe_reqs += reqs;
+        }
+        assert!(
+            pace.length < enlarged,
+            "saturated wake must reset enlarged length ({enlarged}), still {}",
+            pace.length
+        );
+        assert!(
+            pace.climb.kept >= 16,
+            "saturated c=32 after low-CPU c=64 must wake and reach >=16 shards within 4,500 turns, stuck at kept={} len={} ({counts:?})",
+            pace.climb.kept,
+            pace.length
+        );
+
+        // Case B: low-CPU `c=64` rests at high `rest` with same per-request pace as saturated `c=32`
+        // at `kept` shards (`changed == false`, `open_cap` stays 18): saturation alone must wake `rest`.
+        let mut pace_b = Pace::new(18);
+        let mut served_b = Served::default();
+        let mut clock_b = 1_000_000u64;
+        drive_throughput(&mut pace_b, &mut served_b, &mut clock_b, 64, 800, |_, reqs| {
+            let wall = reqs * 100_000;
+            (wall, wall / 4)
+        });
+        assert_eq!(pace_b.climb.kept, 1);
+        let counts_b =
+            drive_throughput(&mut pace_b, &mut served_b, &mut clock_b, 32, 60, |count, reqs| {
+                let c = u64::try_from(count).unwrap();
+                // Identical 100_000 ns/req at c=1 (`changed == false`!), scaling linearly with shards.
+                let wall = reqs * (100_000 / c);
+                let work = wall.saturating_mul(c);
+                (wall, work)
+            });
+        assert_eq!(
+            pace_b.climb.kept, 18,
+            "saturated c=32 with overlapping initial pace must wake from rest and reach 18 shards: {counts_b:?}"
+        );
+    }
+
+    /// Do: converge saturated `c=32` (`pipe128`) to `16..=18` shards, then inject a brief
+    /// disconnect/connect ramp (`32 -> 0 -> 1 -> 32`, both a closing-block dip and a single-window
+    /// `open = 1` ramp), then resume `c=32`, and finally switch to sustained `c=1` (`sel:uds:1`).
+    /// Expect: neither transient dip collapses the `c=32` burst to 1 shard, while sustained `c=1`
+    /// promptly compacts to 1 shard and stays there.
+    #[test]
+    fn throughput_mode_ignores_transient_connect_ramp_open_dip_and_compacts_sustained_c1() {
+        let mut pace = Pace::new(18);
+        let mut served = Served::default();
+        let mut clock = 1_000_000u64;
+        let pipe_model = |count: usize, reqs: u64| -> (u64, u64) {
+            let c = u64::try_from(count).unwrap();
+            let burst_us = 32u64.div_ceil(c) * 800;
+            let cycle_ns = (burst_us + 4_000) * 1_000;
+            let wall = reqs * cycle_ns / 32;
+            let work = (reqs * 800_000).min(wall.saturating_mul(c));
+            (wall, work)
+        };
+        drive_throughput(&mut pace, &mut served, &mut clock, 32, 150, pipe_model);
+        assert!(
+            pace.climb.kept >= 16,
+            "setup must reach >=16 shards, got {}",
+            pace.climb.kept
+        );
+        // Align cleanly to a window start so Dip A puts `open = 1` on the closing block (`BLOCKS - 1`).
+        while pace.filled != 0 || pace.moving {
+            drive_throughput(&mut pace, &mut served, &mut clock, 32, 1, pipe_model);
+        }
+
+        // Dip A: 4 blocks at open=32 followed by 1 closing block at open=1 (teardown snapshot).
+        let dip_a1 = drive_throughput(&mut pace, &mut served, &mut clock, 32, BLOCKS - 1, pipe_model);
+        let dip_a2 = drive_throughput(&mut pace, &mut served, &mut clock, 1, 1, pipe_model);
+        assert!(
+            pace.climb.count >= 14,
+            "closing-block open=1 dip must not clamp count: {} ({dip_a1:?}, {dip_a2:?})",
+            pace.climb.count
+        );
+
+        // Dip B: full single-window connect-ramp (`open = 1` across one window) before `open = 32` resumes.
+        while pace.filled != 0 || pace.moving {
+            drive_throughput(&mut pace, &mut served, &mut clock, 32, 1, pipe_model);
+        }
+        let dip_b = drive_throughput(&mut pace, &mut served, &mut clock, 1, BLOCKS, |_, reqs| {
+            let wall = reqs * 5_000;
+            (wall, wall * 80 / 100)
+        });
+        assert!(
+            pace.climb.count >= 12,
+            "single-window open=1 connect ramp must not clamp count to 1: {} (dip_b={dip_b:?})",
+            pace.climb.count
+        );
+        let resumed = drive_throughput(&mut pace, &mut served, &mut clock, 32, 15, pipe_model);
+        assert!(
+            resumed.iter().all(|&c| c >= 12) && pace.climb.kept >= 16,
+            "subsequent c=32 burst must stay scaled without re-climbing from 1: kept={} resumed={resumed:?}",
+            pace.climb.kept
+        );
+
+        // Phase 3: sustained `c=1` (`sel:uds:1`) must compact cleanly to 1 shard and stay there.
+        let c1 = drive_throughput(&mut pace, &mut served, &mut clock, 1, 80, |_, reqs| {
+            let wall = reqs * 5_000;
+            (wall, wall * 95 / 100)
+        });
+        assert_eq!(
+            pace.climb.kept, 1,
+            "sustained c=1 must compact to 1 shard: {c1:?}"
+        );
+        let tail = &c1[20..];
+        assert!(
+            tail.iter().all(|&c| c == 1),
+            "sustained c=1 must stay strictly on 1 shard: {tail:?}"
+        );
+    }
+
+    /// Do: settle a saturated contention-knee workload (`sel:uds:32` optimal at 4 shards, `open=32`,
+    /// `saturated=true`) and verify it stays calmly rested at 4 shards, then switch mid-window
+    /// (2 blocks of fast `sel` + 3 blocks of slower `pipe128`) to an 18-core saturated workload.
+    /// Expect: zero spurious re-probing during steady `sel:uds:32`, and immediate wake in
+    /// `Toward::More` reaching `16..=18` shards without being poisoned by the mixed window.
+    #[test]
+    fn throughput_mode_wakes_saturated_workload_even_when_transitioning_from_saturated_contention_knee()
+    {
+        let mut pace = Pace::new(18);
+        let mut served = Served::default();
+        let mut clock = 1_000_000u64;
+        let sel_model = |count: usize, reqs: u64| -> (u64, u64) {
+            let c = u64::try_from(count).unwrap();
+            let ns_per_req = 2_500 + 400 * u64::try_from(count.abs_diff(4)).unwrap();
+            let wall = reqs * ns_per_req;
+            let work = wall.saturating_mul(c).saturating_mul(85) / 100;
+            (wall, work)
+        };
+        let sel_counts = drive_throughput(&mut pace, &mut served, &mut clock, 32, 900, sel_model);
+        assert_eq!(
+            pace.climb.kept, 4,
+            "saturated contention-knee sel:uds:32 must settle at 4 shards: {sel_counts:?}"
+        );
+        let steady = &sel_counts[500..];
+        let at_four = steady.iter().filter(|&&c| c == 4).count();
+        assert!(
+            at_four * 10 >= steady.len() * 9,
+            "steady saturated sel:uds:32 must rest at 4 shards without spurious re-probing: {at_four}/{} ({steady:?})",
+            steady.len()
+        );
+
+        // Align to a window start while resting at 4 shards, then switch mid-window to 18-core `pipe128`.
+        while pace.filled != 0 || pace.moving || pace.climb.count != 4 {
+            drive_throughput(&mut pace, &mut served, &mut clock, 32, 1, sel_model);
+        }
+        let _ = drive_throughput(&mut pace, &mut served, &mut clock, 32, 2, sel_model);
+        let pipe_counts =
+            drive_throughput(&mut pace, &mut served, &mut clock, 32, 48, |count, reqs| {
+                let c = u64::try_from(count).unwrap();
+                let burst_us = 32u64.div_ceil(c) * 800;
+                let cycle_ns = (burst_us + 4_000) * 1_000;
+                let wall = reqs * cycle_ns / 32;
+                let work = (reqs * 800_000).min(wall.saturating_mul(c));
+                (wall, work)
+            });
+        assert!(
+            pace.climb.kept >= 16,
+            "mid-window transition from saturated sel:uds:32 to 18-core pipe128 must reach >=16 shards: kept={} ({pipe_counts:?})",
+            pace.climb.kept
+        );
+    }
+
+    /// Do: feed noisy host-jitter spread that gradually narrows across windows at `open = 1`
+    /// (`sel:uds:1` under load) and while resting at `open = 32`. Expect: `length` stays bounded at
+    /// `shortest_block()` at `open = 1` and never exceeds `BLOCKS * shortest_block().max(open)`,
+    /// preventing subsequent pipelined bursts from spending multi-second windows on oversized blocks.
+    #[test]
+    fn throughput_mode_host_jitter_at_c1_or_rest_never_explodes_block_length() {
+        let mut pace = Pace::new(18);
+        let mut served = Served::default();
+        let mut clock = 1_000_000u64;
+        // Inject monotonically narrowing spread (`50% -> 40% -> 30% -> 20% -> 15%`) at `open = 1`.
+        for w in 0..10u64 {
+            let spread_pct = 50u64.saturating_sub(w * 3).max(15);
+            for b in 0..BLOCKS {
+                let mult = if b % 2 == 0 {
+                    100 + spread_pct
+                } else {
+                    100 - spread_pct
+                };
+                drive_throughput(&mut pace, &mut served, &mut clock, 1, 1, |_, reqs| {
+                    let wall = reqs * 50 * mult;
+                    (wall, wall * 85 / 100)
+                });
+            }
+        }
+        assert_eq!(pace.climb.kept, 1);
+        assert_eq!(
+            pace.length,
+            shortest_block(),
+            "single-connection host jitter must never grow block length above floor: {}",
+            pace.length
+        );
+
+        // Even under actively narrowing jitter at `open = 32`, `length` must stay bounded by `BLOCKS * floor`.
+        let ceiling = shortest_block().max(32) * u64::try_from(BLOCKS).unwrap();
+        for w in 0..12u64 {
+            let spread_pct = 60u64.saturating_sub(w * 3).max(15);
+            for b in 0..BLOCKS {
+                let mult = if b % 2 == 0 {
+                    100 + spread_pct
+                } else {
+                    100 - spread_pct
+                };
+                drive_throughput(&mut pace, &mut served, &mut clock, 32, 1, |_, reqs| {
+                    let wall = reqs * 50 * mult;
+                    (wall, wall * 25 / 100)
+                });
+            }
+        }
+        assert!(
+            pace.length <= ceiling,
+            "block length {} must never exceed BLOCKS * floor ({ceiling})",
+            pace.length
         );
     }
 }
