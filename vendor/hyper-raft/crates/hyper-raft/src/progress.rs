@@ -298,6 +298,35 @@ pub struct Progress {
     /// last granted in this term, 9/11 of the grant counted from the heartbeat's send; `0` for
     /// none.
     pub lease_until_ns: u64,
+    /// The read sub-lease (C3) this leader granted the member: its ask, its end on each clock, and
+    /// the commit it was granted at.
+    pub read_lease: ReadGrant,
+}
+
+/// A read sub-lease a leader granted one member (C3, `docs/design/replication.md`). Until
+/// `until_ns` on the leader's clock, the leader commits no index past `commit` that the member
+/// has not acknowledged: the member drops the sub-lease before it answers an append past it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadGrant {
+    /// The member's latest ask, its clock reading when it asked; zero for none.
+    pub asked_ns: u64,
+    /// The end of the grant on the leader's clock; zero for none.
+    pub until_ns: u64,
+    /// The commit it was granted at.
+    pub commit: u64,
+    /// The end on the member's clock the next heartbeat carries; zero once sent.
+    pub offer_ns: u64,
+}
+
+impl ReadGrant {
+    /// The highest index a leader may commit past this grant at `now_ns` (`None` for a clock that
+    /// ran back) for a member that holds `matched`: unbounded once the grant ended.
+    pub(crate) fn bound(&self, now_ns: Option<u64>, matched: u64) -> u64 {
+        if self.until_ns == 0 || now_ns.is_some_and(|now| now >= self.until_ns) {
+            return u64::MAX;
+        }
+        self.commit.max(matched)
+    }
 }
 impl Progress {
     /// A member probed from `next_index`, with a window of `window`
@@ -318,6 +347,7 @@ impl Progress {
             stalled: 0,
             repaired: 0,
             lease_until_ns: 0,
+            read_lease: ReadGrant::default(),
         }
     }
     fn reset_state(&mut self, state: ProgressState) {
@@ -341,6 +371,7 @@ impl Progress {
         self.stalled = 0;
         self.repaired = 0;
         self.lease_until_ns = 0;
+        self.read_lease = ReadGrant::default();
         self.inflights.reset();
     }
     /// Clears the lease this member granted.

@@ -91,6 +91,30 @@ struct HbRound {
     acked: Vec<NodeId>,
 }
 
+/// A follower's read sub-lease (C3, `docs/design/replication.md`): asked only while reads arrive,
+/// granted by a leader that holds its own lease, and read at `commit` until `until_ns` on this
+/// member's clock. Volatile: a restart opens with none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ReadLease {
+    /// A read arrived since the last ask: the next heartbeat's answer asks.
+    wanted: bool,
+    /// This incarnation's first ask, on this member's clock; zero for none yet.
+    first_ask_ns: u64,
+    /// This incarnation's latest ask.
+    last_ask_ns: u64,
+    /// The end of the sub-lease held; zero for none.
+    until_ns: u64,
+    /// The index read at while it holds.
+    commit: u64,
+}
+
+/// 9/11 of `ns` ([`SERVED_NUMERATOR`]): the part of a span on one clock that is never longer than
+/// the span on another whose rate differs by up to ±10 %.
+pub(crate) fn served(ns: u64) -> Option<u64> {
+    ns.checked_mul(SERVED_NUMERATOR)?
+        .checked_div(SERVED_DENOMINATOR)
+}
+
 /// Leader lease state behind `Option<Box<LeaseState>>` on [`crate::Raft`].
 #[derive(Clone, Debug)]
 pub(crate) struct LeaseState {
@@ -108,6 +132,8 @@ pub(crate) struct LeaseState {
     /// It opened with a term and has read no clock since: it refuses votes and campaigns, and its
     /// first reading starts a window of `duration_ns`, for a grant it made before it stopped.
     restarted: bool,
+    /// The read sub-lease this member holds as a follower.
+    read: ReadLease,
 }
 
 impl LeaseState {
@@ -125,7 +151,82 @@ impl LeaseState {
             hb_rounds: VecDeque::new(),
             grant_until_ns: 0,
             restarted,
+            read: ReadLease::default(),
         }
+    }
+
+    /// A read arrived at this follower: its next heartbeat answer asks a read sub-lease.
+    pub(crate) fn want_read(&mut self) {
+        self.read.wanted = true;
+    }
+
+    /// The ask a heartbeat's answer carries: this member's clock reading, taken before the leader
+    /// hears it, or zero when no read arrived since the last ask or there is no clock.
+    pub(crate) fn ask_read(&mut self) -> u64 {
+        if !self.read.wanted {
+            return 0;
+        }
+        let Some(now_ns) = self.active_clock_ns() else {
+            return 0;
+        };
+        if now_ns == 0 {
+            return 0;
+        }
+        self.read.wanted = false;
+        if self.read.first_ask_ns == 0 {
+            self.read.first_ask_ns = now_ns;
+        }
+        self.read.last_ask_ns = now_ns;
+        now_ns
+    }
+
+    /// Holds a leader's grant ending at `until_ns` on this member's clock (its ask's reading plus
+    /// 9/11 of what was granted), read at `commit`: whether it holds. A grant answers an ask of
+    /// this incarnation, so it ends past the first and within 9/11 of this member's own longest
+    /// lease after the latest; any other is refused.
+    pub(crate) fn hold_read(&mut self, until_ns: u64, commit: u64) -> bool {
+        let Some(now_ns) = self.active_clock_ns() else {
+            return false;
+        };
+        let Some(latest_end) =
+            served(self.duration_ns).and_then(|longest| self.read.last_ask_ns.checked_add(longest))
+        else {
+            return false;
+        };
+        if self.read.first_ask_ns == 0
+            || until_ns <= self.read.first_ask_ns
+            || until_ns > latest_end
+            || until_ns <= now_ns
+        {
+            return false;
+        }
+        self.read.until_ns = until_ns;
+        self.read.commit = commit;
+        true
+    }
+
+    /// The index a follower reads at under its sub-lease at `now_ns`, or `None` when it holds
+    /// none, it ended, or the clock ran back.
+    pub(crate) fn read_index_at(&self, now_ns: u64) -> Option<u64> {
+        if self.is_clock_regressed_at(now_ns) || now_ns >= self.read.until_ns {
+            return None;
+        }
+        Some(self.read.commit)
+    }
+
+    /// The index a held sub-lease reads at, whatever the clock: what an append past it revokes.
+    pub(crate) fn read_commit(&self) -> Option<u64> {
+        if self.read.until_ns == 0 {
+            None
+        } else {
+            Some(self.read.commit)
+        }
+    }
+
+    /// Drops the read sub-lease held, before this member answers what revoked it.
+    pub(crate) fn revoke_read(&mut self) {
+        self.read.until_ns = 0;
+        self.read.commit = 0;
     }
 
     /// Updates the monotonic clock from caller-supplied `now_ns`.
@@ -139,6 +240,7 @@ impl LeaseState {
         {
             self.regressed = true;
             self.revoke();
+            self.revoke_read();
             return true;
         }
         self.regressed = false;
@@ -203,10 +305,7 @@ impl LeaseState {
     /// The end of the lease a leader serves of a voter's grant of `granted_ns`, for a heartbeat
     /// it sent at `send_ns` asking `duration_ns`: 9/11 of the smaller ([`SERVED_NUMERATOR`]).
     pub(crate) fn served_until(&self, send_ns: u64, granted_ns: u64) -> Option<u64> {
-        let served = granted_ns
-            .min(self.duration_ns)
-            .checked_mul(SERVED_NUMERATOR)?
-            .checked_div(SERVED_DENOMINATOR)?;
+        let served = served(granted_ns.min(self.duration_ns))?;
         if served == 0 {
             return None;
         }
