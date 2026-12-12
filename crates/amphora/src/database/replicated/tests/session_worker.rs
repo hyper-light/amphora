@@ -3365,11 +3365,11 @@ fn c4_pipelined_a_leaders_next_batch_is_proposed_while_the_one_before_it_waits_o
 }
 
 /// W3D-1 fix A (replication.md, "Pipelined leader batches"; hyper-durable `replica.rs` take_ready;
-/// CP-T1.13, AC-T1.10.R1): the commit of a batch proposed behind no other is written alone once
-/// it moves; pipelined, it rides the next batch's entries write. Do: `overlap` with pipelining
-/// off, then on. Expect: off, the write of 2 is not proposed while the write of 1 waits; on, it
-/// is; the leader writes fewer commits alone on than off; both runs leave every member with 1
-/// and 2.
+/// CP-T1.13, AC-T1.10.R1): a batch's commit rides the next batch's entries write, and is never
+/// written alone, whether the next one waited for it or not (replication.md, "Decision
+/// (`W15A`)"). Do: `overlap` with pipelining off, then on. Expect: off, the write of 2 is not
+/// proposed while the write of 1 waits; on, it is; the leader writes no commit alone in either;
+/// both runs leave every member with 1 and 2.
 #[test]
 fn c4_pipelined_a_chained_batchs_commit_rides_the_next_batchs_write() {
     let off = overlap(true);
@@ -3379,11 +3379,10 @@ fn c4_pipelined_a_chained_batchs_commit_rides_the_next_batchs_write() {
         on.proposed,
         "pipelining on proposes the write of 2 behind 1"
     );
-    assert!(
-        on.fenced < off.fenced,
-        "commits written alone: {} pipelined, {} not",
-        on.fenced,
-        off.fenced
+    assert_eq!(
+        (on.fenced, off.fenced),
+        (0, 0),
+        "commits written alone, pipelined and not"
     );
     for values in off.values.into_iter().chain(on.values) {
         assert_eq!(values, vec![1, 2]);
@@ -3453,12 +3452,15 @@ fn c4_pipelined_a_batch_reads_and_rewrites_the_unapplied_rows_of_the_batch_befor
 /// submitted behind them answers each proposed write UnknownOutcome, never a guess, and the write
 /// behind, which proposed nothing there, gets a known outcome that every member agrees with; no
 /// caller hangs, and the old leader's admission gives back every byte. Do: three members of the persisted class, owner 1
-/// leading, member_items made; the leader's admitted, called and charged bytes read; its log
-/// flushes held; writes of 1 and 2 proposed at the leader, the second behind the first, both
-/// unapplied there; a write of 3 submitted there; the lead handed to owner 2; the flushes let go;
-/// each answered. Expect: 1 and 2 UnknownOutcome; 3 answered with a token and held by every
-/// member, or refused with a typed known outcome and held by none; the old leader's admitted,
-/// called and charged bytes back to what they were; every member holds the same rows.
+/// leading, member_items made; the leader's admitted, called and charged bytes read; the
+/// followers' log flushes held; a write of 1 in the leader's log, then, its own flushes held too,
+/// a write of 2 proposed behind it, both unapplied there; a write of 3 submitted there; the
+/// followers' flushes let go and the lead handed to owner 2; the leader's let go; each answered.
+/// Expect: 1, then in the logs of a majority the leader is of, answered with a token and held by
+/// every member (replication.md, "Decision (W16D)"); 2 UnknownOutcome; 3 answered with a token
+/// and held by every member, or refused with a typed known outcome and held by none; the old
+/// leader's admitted, called and charged bytes back to what they were; every member holds the same
+/// rows.
 #[test]
 fn c4_pipelined_a_chain_whose_lead_moves_ends_unknown_and_leaks_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -3492,6 +3494,8 @@ fn c4_pipelined_a_chain_whose_lead_moves_ends_unknown_and_leaks_nothing() {
         last(driven, leader) > before && !driven.owner(leader).leader_log_busy()
     });
     let first_at = last(&driven, leader);
+    let gate = gates.get(leader).unwrap();
+    gate.hold();
     let second = submit(writer, until, insert(2));
     let took_second = rounds_while_held(&mut driven, &mut pump, |driven| {
         last(driven, leader) > first_at
@@ -3500,8 +3504,6 @@ fn c4_pipelined_a_chain_whose_lead_moves_ends_unknown_and_leaks_nothing() {
     let third = submit(writer, until, insert(3));
     let to = (leader + 1) % 3;
     let id = u64::try_from(to + 1).unwrap();
-    let gate = gates.get(leader).unwrap();
-    gate.hold();
     release_followers(&gates, leader);
     let handed = driven.owner_mut(leader).replica.transfer(id).is_ok()
         && rounds_while_held(&mut driven, &mut pump, |_| {
@@ -3516,15 +3518,19 @@ fn c4_pipelined_a_chain_whose_lead_moves_ends_unknown_and_leaks_nothing() {
         "neither applied at the leader as the lead moved"
     );
     assert!(handed, "the lead moved to {id}");
-    for answer in [first, second] {
-        assert!(
-            matches!(
-                driven.answer(&mut pump, &answer),
-                Err(Refusal::UnknownOutcome)
-            ),
-            "a proposed write whose lead moved is answered UnknownOutcome"
-        );
-    }
+    let first = driven.answer(&mut pump, &first);
+    assert!(
+        first.as_ref().is_ok_and(|first| first.token.is_some()),
+        "a write in the leader's log and a majority's is answered as it commits: {:?}",
+        first.err()
+    );
+    assert!(
+        matches!(
+            driven.answer(&mut pump, &second),
+            Err(Refusal::UnknownOutcome)
+        ),
+        "a proposed write whose lead moved is answered UnknownOutcome"
+    );
     let third = driven.answer(&mut pump, &third);
     assert!(
         !matches!(third, Err(Refusal::UnknownOutcome)),
@@ -3539,6 +3545,10 @@ fn c4_pipelined_a_chain_whose_lead_moves_ends_unknown_and_leaks_nothing() {
     driven.drain(&mut pump);
     assert_eq!(admission(&driven), admitted, "admission given back");
     let rows = values.first().unwrap().clone();
+    assert!(
+        rows.contains(&1),
+        "the answered write of 1 is held: {rows:?}"
+    );
     assert_eq!(
         rows.contains(&3),
         third.is_ok_and(|third| third.token.is_some()),
