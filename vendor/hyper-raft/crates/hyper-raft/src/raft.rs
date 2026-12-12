@@ -22,7 +22,7 @@ use crate::{
     fast::{self, Decided, Proposals, Votes},
     lease::{self, LeaseReadConfig, LeaseState},
     log::Log,
-    progress::{Progress, ProgressState, Tracker},
+    progress::{Progress, ProgressState, ReadGrant, Tracker},
     proto::{
         self, CAMPAIGN_TRANSFER, ConfState, Entry, EntryType, HardState, Message, MessageType,
         Plan, Snapshot,
@@ -1459,8 +1459,14 @@ impl<S: Storage> Outbox<'_, S> {
         context: Option<&[u8]>,
     ) -> Result<()> {
         let mut message = proto::message(to, MessageType::MsgHeartbeat);
-        // A read sub-lease granted since the last heartbeat, once (C3).
-        message.reject_hint = std::mem::take(&mut progress.read_lease.offer_ns);
+        // A read sub-lease granted since the last heartbeat, once, or, while a transfer waits on
+        // the one granted, its revoke (C3).
+        let offer_ns = std::mem::take(&mut progress.read_lease.offer_ns);
+        if progress.read_lease.revoking {
+            message.reject = true;
+        } else {
+            message.reject_hint = offer_ns;
+        }
         // Never a commit the member may not hold, nor a classic one.
         message.commit = progress.matched.min(self.log.committed());
         message.classic = Some(progress.matched.min(self.classic));
@@ -4336,7 +4342,9 @@ impl<S: Storage> Raft<S> {
             &message.context,
             message.lease_ns,
         );
-        if message.reject_hint != 0 {
+        if message.reject {
+            self.end_read_grant(message.from)?;
+        } else if message.reject_hint != 0 {
             self.grant_read_lease(message.from, message.reject_hint)?;
         }
         // A round's answer names the round and the last read it asked for.
@@ -4919,12 +4927,24 @@ impl<S: Storage> Raft<S> {
         if self.pending_request_snapshot != 0 {
             return self.send_request_snapshot();
         }
-        if message.reject_hint != 0 {
+        let term = self.term;
+        if message.reject {
+            // Its leader revokes read sub-leases for a transfer: this member drops the one it
+            // holds before it answers, and holds and asks none for the rest of the term, so a
+            // grant sent before the revoke and heard after it is refused.
+            if let Some(lease) = self.lease.as_deref_mut() {
+                lease.refuse_reads(term);
+            }
+        } else if message.reject_hint != 0 {
             self.hold_read_lease(&message)?;
         }
         let mut answer = proto::message(message.from, MessageType::MsgHeartbeatResponse);
         answer.context = std::mem::take(&mut message.context);
-        answer.reject_hint = self.lease.as_deref_mut().map_or(0, LeaseState::ask_read);
+        answer.reject = message.reject;
+        answer.reject_hint = self
+            .lease
+            .as_deref_mut()
+            .map_or(0, |lease| lease.ask_read(term));
         // Granted only on a durable term past the first, so a restart reopens with it and its
         // window ([`LeaseState::grant_holds`]); a reopen at term 0 arms no window.
         if message.lease_ns != 0 && self.term > 0 && self.vote_durable() {
@@ -6016,18 +6036,52 @@ impl<S: Storage> Raft<S> {
     }
     /// An order to campaign at once (`MsgTimeoutNow`) elects a voter its voters do not refuse for
     /// a lease they granted: it waits until no read sub-lease this leader granted holds, so no
-    /// follower reads at a commit the next leader moves past (C3).
+    /// follower reads at a commit the next leader moves past (C3). It revokes each that holds at
+    /// once, so a member that answers ends it in one round trip whatever the clocks read; one cut
+    /// off ends it at its end on this leader's clock.
     fn order_campaign(&mut self, order: Message) -> Result<()> {
-        if self.read_leases_held() {
-            self.deferred_order = Some(order);
+        if !self.read_leases_held() {
+            return self.send(order);
+        }
+        self.deferred_order = Some(order);
+        let now_ns = self.lease.as_deref().and_then(LeaseState::active_clock_ns);
+        let (mut outbox, tracker) = self.outbox();
+        for position in 0..tracker.len() {
+            if let Some((member, progress)) = tracker.at(position)
+                && member != outbox.id
+                && progress.read_lease.bound(now_ns, 0) != u64::MAX
+            {
+                progress.read_lease.revoking = true;
+                outbox.heartbeat(member, progress, None)?;
+            }
+        }
+        Ok(())
+    }
+    /// A member answered a revoke: it holds no read sub-lease and holds none again in this term.
+    /// Its grant ends, what the grant held back commits, and a transfer that waited on it goes
+    /// once none holds (C3).
+    fn end_read_grant(&mut self, from: NodeId) -> Result<()> {
+        if self.state != StateRole::Leader {
             return Ok(());
         }
-        self.send(order)
+        let Some(progress) = self.tracker.get_mut(from) else {
+            return Ok(());
+        };
+        progress.read_lease = ReadGrant::default();
+        if self.maybe_commit()? {
+            self.bcast_append()?;
+        }
+        if !self.read_leases_held()
+            && let Some(order) = self.deferred_order.take()
+        {
+            self.send(order)?;
+        }
+        Ok(())
     }
     /// Past the end of a read sub-lease this leader granted: forgets it and commits what it held
     /// back; once none holds, sends the order to campaign they deferred. Runs before every step
     /// and tick, so the clock's reading that passes an end releases what it held.
-    pub(crate) fn release_read_leases(&mut self) -> Result<()> {
+    pub fn release_read_leases(&mut self) -> Result<()> {
         let granted = self
             .tracker
             .iter()
@@ -6040,7 +6094,7 @@ impl<S: Storage> Raft<S> {
         for (_, progress) in self.tracker.iter_mut() {
             let grant = &mut progress.read_lease;
             if grant.until_ns != 0 && grant.bound(now_ns, 0) == u64::MAX {
-                grant.until_ns = 0;
+                *grant = ReadGrant::default();
                 ended = true;
             }
         }
@@ -6087,8 +6141,9 @@ impl<S: Storage> Raft<S> {
         {
             return Ok(());
         }
+        let term = self.term;
         if let Some(lease) = self.lease.as_deref_mut() {
-            lease.hold_read(message.reject_hint, message.commit);
+            lease.hold_read(message.reject_hint, message.commit, term);
         }
         Ok(())
     }

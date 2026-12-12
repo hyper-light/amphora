@@ -106,6 +106,9 @@ struct ReadLease {
     until_ns: u64,
     /// The index read at while it holds.
     commit: u64,
+    /// The term its leader revoked read sub-leases in, for a transfer: it asks and holds none in
+    /// it; zero for none.
+    revoked_term: u64,
 }
 
 /// 9/11 of `ns` ([`SERVED_NUMERATOR`]): the part of a span on one clock that is never longer than
@@ -160,10 +163,11 @@ impl LeaseState {
         self.read.wanted = true;
     }
 
-    /// The ask a heartbeat's answer carries: this member's clock reading, taken before the leader
-    /// hears it, or zero when no read arrived since the last ask or there is no clock.
-    pub(crate) fn ask_read(&mut self) -> u64 {
-        if !self.read.wanted {
+    /// The ask a heartbeat's answer in `term` carries: this member's clock reading, taken before
+    /// the leader hears it, or zero when no read arrived since the last ask, there is no clock, or
+    /// its leader revoked sub-leases in `term`.
+    pub(crate) fn ask_read(&mut self, term: u64) -> u64 {
+        if !self.read.wanted || self.read.revoked_term == term {
             return 0;
         }
         let Some(now_ns) = self.active_clock_ns() else {
@@ -180,11 +184,15 @@ impl LeaseState {
         now_ns
     }
 
-    /// Holds a leader's grant ending at `until_ns` on this member's clock (its ask's reading plus
-    /// 9/11 of what was granted), read at `commit`: whether it holds. A grant answers an ask of
-    /// this incarnation, so it ends past the first and within 9/11 of this member's own longest
-    /// lease after the latest; any other is refused.
-    pub(crate) fn hold_read(&mut self, until_ns: u64, commit: u64) -> bool {
+    /// Holds a leader's grant in `term` ending at `until_ns` on this member's clock (its ask's
+    /// reading plus 9/11 of what was granted), read at `commit`: whether it holds. A grant answers
+    /// an ask of this incarnation, so it ends past the first and within 9/11 of this member's own
+    /// longest lease after the latest; any other, and any in a term its leader revoked
+    /// sub-leases in, is refused.
+    pub(crate) fn hold_read(&mut self, until_ns: u64, commit: u64, term: u64) -> bool {
+        if self.read.revoked_term == term {
+            return false;
+        }
         let Some(now_ns) = self.active_clock_ns() else {
             return false;
         };
@@ -232,6 +240,13 @@ impl LeaseState {
     pub(crate) fn revoke_read(&mut self) {
         self.read.until_ns = 0;
         self.read.commit = 0;
+    }
+
+    /// Its leader revoked read sub-leases in `term`, for a transfer: drops the one held, and
+    /// asks and holds none in `term`.
+    pub(crate) fn refuse_reads(&mut self, term: u64) {
+        self.revoke_read();
+        self.read.revoked_term = term;
     }
 
     /// Updates the monotonic clock from caller-supplied `now_ns`.

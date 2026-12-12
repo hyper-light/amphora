@@ -314,6 +314,9 @@ pub struct ReadGrant {
     pub commit: u64,
     /// The end on the member's clock the next heartbeat carries; zero once sent.
     pub offer_ns: u64,
+    /// A transfer waits on it: each heartbeat to the member revokes it in place of an offer,
+    /// until the member answers that it holds none or the grant ends.
+    pub revoking: bool,
 }
 
 impl ReadGrant {

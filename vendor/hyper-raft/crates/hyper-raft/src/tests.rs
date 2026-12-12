@@ -7012,3 +7012,72 @@ fn c3_a_sub_lease_ends_with_its_term_survives_no_restart_and_holds_back_a_transf
     restarted.step_at(grant, 10_410).unwrap();
     assert_eq!(restarted.raft.read_lease_index_at(10_420), None);
 }
+
+/// CP-T1.10, AC-T1.10.3 (C3 (e)): a transfer whose leader granted a sub-lease to a member that
+/// answers goes in one round trip with every clock standing still. The leader revokes the
+/// sub-lease at once and orders no campaign; the follower drops it before it answers and asks no
+/// more in the term; the leader orders the campaign on that answer, long before the grant's end.
+/// A grant sent before the revoke and heard after it is refused.
+#[test]
+fn c3_a_transfer_revokes_a_sub_lease_in_one_round_trip_with_the_clocks_standing_still() {
+    let (mut leader, mut follower) = leased_pair(10_000);
+    follower.raft.want_read_lease();
+    beat(&mut leader, &mut follower, 10_300, 10_310, 10_320);
+    beat(&mut leader, &mut follower, 10_400, 10_410, 10_420);
+    assert_eq!(follower.raft.read_lease_index_at(10_430), Some(1));
+
+    // A second ask, whose grant is sent and held back past the revoke.
+    follower.raft.want_read_lease();
+    assert_eq!(
+        beat(&mut leader, &mut follower, 10_500, 10_510, 10_520),
+        10_510
+    );
+    leader.ping_at(10_600).unwrap();
+    let (sent, _) = drain_with_reads(&mut leader);
+    let late = sent
+        .into_iter()
+        .find(|m| m.msg_type == MessageType::MsgHeartbeat && m.to == 2)
+        .unwrap();
+    assert_ne!(late.reject_hint, 0, "the second grant: {late:?}");
+
+    // Every clock stands at 10_610 from here on.
+    leader.transfer_leader(3).unwrap();
+    let mut caught_up = answer(MessageType::MsgAppendResponse, 3, 1, 1);
+    caught_up.index = 1;
+    leader.step_at(caught_up, 10_610).unwrap();
+    let (sent, _) = drain_with_reads(&mut leader);
+    assert!(
+        sent.iter()
+            .all(|m| m.msg_type != MessageType::MsgTimeoutNow),
+        "{sent:?}"
+    );
+    let revoke = sent
+        .into_iter()
+        .find(|m| m.msg_type == MessageType::MsgHeartbeat && m.to == 2)
+        .unwrap();
+    assert!(revoke.reject, "{revoke:?}");
+    assert_eq!(revoke.reject_hint, 0, "a revoke offers nothing: {revoke:?}");
+
+    follower.raft.want_read_lease();
+    follower.step_at(revoke, 10_610).unwrap();
+    assert_eq!(follower.raft.read_lease_index_at(10_610), None);
+    let (answers, _) = drain_with_reads(&mut follower);
+    let answered = answers
+        .iter()
+        .find(|m| m.msg_type == MessageType::MsgHeartbeatResponse)
+        .unwrap();
+    assert!(answered.reject, "{answered:?}");
+    assert_eq!(answered.reject_hint, 0, "asks none in the term");
+    for message in answers {
+        leader.step_at(message, 10_610).unwrap();
+    }
+    let (sent, _) = drain_with_reads(&mut leader);
+    assert!(
+        sent.iter()
+            .any(|m| m.msg_type == MessageType::MsgTimeoutNow && m.to == 3),
+        "{sent:?}"
+    );
+
+    follower.step_at(late, 10_620).unwrap();
+    assert_eq!(follower.raft.read_lease_index_at(10_620), None);
+}

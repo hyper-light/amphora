@@ -1478,6 +1478,22 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         self.ask_read(context, Confirm::Lease)
     }
 
+    /// Reads arrived at this member: as a follower, its next heartbeat answer asks its leader
+    /// for a read sub-lease (C3, `hyper_raft::Raft::want_read_lease`), or renews the one it holds.
+    pub fn want_read_lease(&mut self) {
+        self.node.raft.want_read_lease();
+    }
+
+    /// The lease clock passed the end of a read sub-lease this leader granted
+    /// (`hyper_raft::Raft::read_lease_fence_ns`): the core forgets it and commits what it held
+    /// back, between ticks, for an owner that wakes at that end.
+    pub fn release_read_leases(&mut self) -> Result<(), ReplicaError> {
+        self.guarded(|r| {
+            let released = r.node.raft.release_read_leases();
+            r.heard(released)
+        })
+    }
+
     fn ask_read(&mut self, context: Vec<u8>, confirm: Confirm) -> Result<(), ReplicaError> {
         self.guarded(|r| {
             r.takes()?;
