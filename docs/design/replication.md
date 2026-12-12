@@ -4804,8 +4804,9 @@ whose owner ended are in recovery. A standalone database never is.
   has no session (`lower.rs`'s `session_dependent`).
 - **Both directions.** PostgreSQL reports only a standby's promotion, since a primary never becomes a standby; a
   member here can lose the lead, so a change either way is reported before the next ReadyForQuery the session
-  writes. A batch of pipelined point reads that writes its own ReadyForQuery frames (`portal.rs`'s Bind/Execute
-  /Sync fast path) doesn't report one; the session's next ReadyForQuery after the batch does.
+  writes, the Bind/Execute/Sync fast path's included: `Session::ready` takes that path only while the state it
+  last reported is the current one, so after a change the next Sync goes the long way once and reports it
+  (`postgres.md`, REV-L114-L116 Blocker #2).
 
 Evidence: `pg_is_in_recovery_answers_what_the_sessions_database_is_each_time_it_runs` (pg-analysis, red before:
 `0A000 function pg_is_in_recovery() is not supported yet`),
@@ -4917,7 +4918,7 @@ A trace of one-client writes after R1 showing more than one raft-log `F_FULLFSYN
 a 32-client round carrying near 32 transactions on `4111e4efa` (then batching is not a wall); or N groups on the
 same members not raising the cluster's write rate while each group's log is below its ceiling.
 
-## Decision (W17A): a speculative capture is pinned at the published read point, which the replica holds (2026-12-12, CP-T1.8; built, 40001s not gone)
+## Decision (W17A): a speculative capture is pinned at the published read point, which the replica holds (2026-12-12, CP-T1.8; built, the capture's 40001s gone)
 
 A replicated write's capture (`open_capture` in `postgres/execute.rs`) reads at a point the replica has published:
 `(applied_index, applied_term, gen_id, mvcc_ts)` in `PublishedReadPoint`. The capture used to take storage's newest
@@ -4984,7 +4985,21 @@ transaction").
   `Clock::advance_gc_floor`, which every reclamation site calls with a low-water mark counting every pinned slot;
   `let_go_accum` advances `gc_floor` alone (`Clock::advance_validation_floor`). `Clock::snapshot_at` checks
   `reclaimed_floor`; durable pins and transactions, which read the validation history, still check `gc_floor`.
-  Not yet measured on the probes or the integration suites.
+- **Measured with the floor split (W18A, `5cb0e4e1`):** `fail_probe.py`, 10 s at 32 clients on three fresh
+  members, load average 5.3 to 6.6: no transaction ended with this decision's message. `tpcb_like` ended 0 of
+  1,581, 2 of 1,608 and 1 of 1,525 in 40001 and `simple_update` 3 of 2,110, every one at `END` with "the database
+  advanced since preparation": the base fence (`on_base` in `replication.rs`), which the leader leaves on a write
+  it can't move to the log's tip in `propose_pg_batch`: one whose read set a write committed after its base
+  touched (`readsets::validate_rebase`), or whose base or schema the log no longer holds. Both scripts update an
+  account and then read it back, and 32 clients draw the account from 100,000; with each client's account drawn
+  from a range of its own (`disjoint_probe.py`, `aid = client_id * 3000 + random(1, 3000)`, the branch and teller
+  rows still shared), 0 of 1,530, 0 of 1,539 and 0 of 1,425 ended in 40001 (load 6.9 to 10.5), where the shared
+  draw's `tpcb_like` rate (3 of 4,714) predicts about three (no 40001 at all: 5.6% if the rate were unchanged).
+  `simple_update` shares no branch or teller row, only accounts and the history table, and still ended 3 of 2,110
+  in 40001. So what is left is two transactions on one account row at once:
+  PostgreSQL's READ COMMITTED makes the second `UPDATE` wait for the first to commit and read the row again, while
+  a speculative capture has already answered its `SELECT` from its base and can only be refused. Closing it takes a
+  row's writers waiting on each other across the group, not a capture fix.
 
 ### Falsified by
 
