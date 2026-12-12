@@ -3394,4 +3394,3 @@ acknowledged durable is missing.
 
 **Falsified by.** Any leased worker-slot leak or premature GC reclamation after `SnapshotPin` drop; any `Descender` state where `copies.len() + pages.len() + saved.len() > COPIES`; any duplicate rowid across concurrent partitioned threads, mixed VDBE + direct PG inserts, or crash/reopen across different core counts; or any drained-host regression on `reads_{1t,18t}` or `point-writes_{1t,18t}`.
 
-

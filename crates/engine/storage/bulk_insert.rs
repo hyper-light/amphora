@@ -3876,6 +3876,7 @@ impl ConflictBatchState {
 enum AutoRowidSource {
     Unprobed,
     DialectNextRowid,
+    VersionedPartitionedAllocator,
     VersionedAllocator,
     MvccAllocator,
     TableMax,
@@ -4684,6 +4685,18 @@ impl OpBulkInsertState {
                         self.phase = BulkExecPhase::PrepareAndSort;
                         return Ok(IOResult::Done(()));
                     }
+                    if data.fk_check_mode == FkCheckMode::PerRow
+                        && matches!(data.rowid_input, BulkRowidInput::Auto)
+                        && program.connection.dialect().name() == "postgres"
+                    {
+                        if let Some(first) = versioned.next_partitioned_rowid()? {
+                            self.auto_rowid_source = AutoRowidSource::VersionedPartitionedAllocator;
+                            self.running_max = Some(first);
+                            self.rowids.push(first);
+                            self.phase = BulkExecPhase::PrepareAndSort;
+                            return Ok(IOResult::Done(()));
+                        }
+                    }
                     self.auto_rowid_source = AutoRowidSource::VersionedAllocator;
                     match versioned.next_rowid_after(self.running_max)? {
                         Some((first, _)) => {
@@ -5220,6 +5233,46 @@ impl OpBulkInsertState {
                 self.running_max = Some(next);
                 self.rowids.push(next);
                 Ok(AutoRowidOutcome::Assigned(next))
+            }
+            AutoRowidSource::VersionedPartitionedAllocator => {
+                let cursor_slot = state
+                    .cursors
+                    .get_mut(data.table_cursor_id)
+                    .and_then(|c| c.as_mut());
+                let Some(cursor) = cursor_slot else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert table cursor missing".into(),
+                    ));
+                };
+                let btree = cursor.as_btree_mut() as &mut dyn Any;
+                let Some(versioned) = btree.downcast_mut::<VersionedCursor>() else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert expected VersionedCursor for versioned rowid allocation"
+                            .into(),
+                    ));
+                };
+                if let Some(next) = versioned.next_partitioned_rowid()? {
+                    self.running_max = Some(next);
+                    self.rowids.push(next);
+                    return Ok(AutoRowidOutcome::Assigned(next));
+                }
+                self.auto_rowid_source = AutoRowidSource::VersionedAllocator;
+                match versioned.next_rowid_after(self.running_max)? {
+                    Some((next, _)) => {
+                        self.running_max = Some(next);
+                        self.rowids.push(next);
+                        Ok(AutoRowidOutcome::Assigned(next))
+                    }
+                    None => {
+                        self.stage1_resume_row = row_idx;
+                        self.phase = BulkExecPhase::AssignRandomRowid {
+                            row_idx,
+                            attempts: 0,
+                            candidate: None,
+                        };
+                        Ok(AutoRowidOutcome::Paused)
+                    }
+                }
             }
             AutoRowidSource::VersionedAllocator => {
                 let cursor_slot = state

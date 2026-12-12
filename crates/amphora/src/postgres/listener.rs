@@ -510,9 +510,9 @@ async fn read_when_ready(
     let mut look_began: Option<u64> = None;
     let looked = socket
         .look(|| {
-            if look_began.is_none() {
-                look_began = Some(now_ns());
-            }
+            // Re-stamp on every poll of `look` so sibling session work between yields is never
+            // charged to this turn's active CPU time.
+            look_began = Some(now_ns());
             take_ready(socket, peek)
         })
         .await;
@@ -529,39 +529,76 @@ async fn read_when_ready(
     }
 }
 
-/// The request a session is answering, timed for what decides on which shards its listener's sockets are
-/// served ([`SocketPlacement`]): from when its socket was ready with it until its answer was written.
+/// Decides turn completion once for [`Request::over`]: a turn is whole iff every received
+/// frontend byte was consumed (`inbox_empty`) and at least one reply byte was buffered or flushed
+/// during the turn (`out_non_empty || had_sent`).
+#[inline]
+const fn turn_completed(inbox_empty: bool, out_non_empty: bool, had_sent: bool) -> bool {
+    inbox_empty && (out_non_empty || had_sent)
+}
+
+/// The request a session is answering, timed for what decides on which shards its listener's
+/// sockets are served ([`SocketPlacement`]): accumulates exact per-poll active CPU nanoseconds
+/// (pausing across every `.await` suspension so blocked writes, durability waits, lock waits, and
+/// sibling session polls are excluded) alongside in-shard wake-to-first-poll queue wait.
 struct Request {
     /// None where nothing moves the session: shared memory, or a socket its caller accepted.
     placement: Option<SocketPlacement>,
-    ready_ns: Option<u64>,
-    start_ns: u64,
+    /// True while a turn is open on a placed socket.
+    active: bool,
+    /// Start timestamp of the current synchronous non-yielding execution stretch (`None` while
+    /// suspended at an `.await` or between turns).
+    poll_start_ns: Option<u64>,
+    /// Active CPU nanoseconds accumulated across completed polls of the current turn.
+    work_ns: u64,
+    /// In-shard queue wait from reactor wake readiness to the turn's first poll.
+    queue_ns: u64,
     /// True once any reply bytes of this turn have already been flushed mid-pipeline (e.g. when
-    /// `out` exceeded `PQ_SEND_BUFFER_SIZE`), so `Next::Need` still reports the completed turn
-    /// even if `out` was already drained before parking.
+    /// `out` exceeded `PQ_SEND_BUFFER_SIZE`), so [`turn_completed`] still knows output was
+    /// produced even if `out` was already drained before parking.
     sent: bool,
 }
 
 impl Request {
-    /// The socket is ready with a request: record both the shard's wait-wake timestamp
-    /// (`ready_ns`, capturing sibling queueing on this shard) and when this session starts
-    /// executing (`start_ns`, capturing its non-overlapping active work) in one clock read.
-    fn came(&mut self) {
-        self.sent = false;
-        if let Some(placement) = self.placement {
-            let (ready, start) = placement.ready_and_now_ns();
-            self.ready_ns = Some(ready);
-            self.start_ns = start;
+    fn new(placement: Option<SocketPlacement>) -> Self {
+        Self {
+            placement,
+            active: false,
+            poll_start_ns: None,
+            work_ns: 0,
+            queue_ns: 0,
+            sent: false,
         }
     }
 
-    /// The session found the request itself while looking since `began`, capturing the active
-    /// shard time spent reading/looking without counting sibling queueing.
+    /// The socket is ready with a request: record both the shard's wait-wake queue delay
+    /// (`queue_ns`, capturing sibling queueing on this shard) and start the first active CPU
+    /// stretch in one clock read.
+    fn came(&mut self) {
+        self.sent = false;
+        self.work_ns = 0;
+        self.queue_ns = 0;
+        self.poll_start_ns = None;
+        self.active = false;
+        if let Some(placement) = self.placement {
+            let (ready, start) = placement.ready_and_now_ns();
+            self.active = true;
+            self.queue_ns = start.saturating_sub(ready);
+            self.poll_start_ns = Some(start);
+        }
+    }
+
+    /// The session found the request itself while looking since `began`, starting its active CPU
+    /// stretch with zero sibling queueing.
     fn found_since(&mut self, began: u64) {
         self.sent = false;
+        self.work_ns = 0;
+        self.queue_ns = 0;
+        self.poll_start_ns = None;
+        self.active = false;
         if self.placement.is_some() {
-            self.ready_ns = Some(began);
-            self.start_ns = began;
+            self.active = true;
+            self.poll_start_ns = Some(began);
         }
     }
 
@@ -570,20 +607,78 @@ impl Request {
         self.sent = true;
     }
 
-    /// The session waits for its client. Where it `answered` the request whole, reports its active
-    /// shard work (less `waited_ns` for commit/lock waits) and in-shard queue wait to
-    /// [`SocketPlacement::record_served`] so shard scaling optimizes aggregate wall-clock
-    /// throughput and burst-aware active-core demand.
-    fn over(&mut self, answered: bool, waited_ns: u64) {
-        let had_sent = std::mem::take(&mut self.sent);
-        if let (Some(ready_ns), Some(placement)) = (self.ready_ns.take(), self.placement)
-            && (answered || had_sent)
+    /// Whether any reply bytes of the current turn were already flushed before parking.
+    fn has_sent(&self) -> bool {
+        self.sent
+    }
+
+    /// Banks the active CPU elapsed since `poll_start_ns` using `now` and suspends accounting
+    /// until the next poll resumes.
+    #[inline]
+    fn pause_at(&mut self, now: u64) {
+        if let Some(start) = self.poll_start_ns.take() {
+            self.work_ns = self.work_ns.saturating_add(now.saturating_sub(start));
+        }
+    }
+
+    /// Awaits `fut` while charging ONLY synchronous execution stretches on this shard to
+    /// `work_ns`: immediate synchronous completions pay zero extra clock reads, whereas any
+    /// `Poll::Pending` suspension pauses accounting until this task is polled again (excluding
+    /// socket backpressure, durability/lock waits, and sibling session execution).
+    async fn run_await<F: Future>(&mut self, fut: F) -> F::Output {
+        self.run_await_with_clock(fut, now_ns).await
+    }
+
+    async fn run_await_with_clock<F: Future>(
+        &mut self,
+        fut: F,
+        mut clock: impl FnMut() -> u64,
+    ) -> F::Output {
+        if !self.active {
+            return fut.await;
+        }
+        let mut fut = std::pin::pin!(fut);
+        std::future::poll_fn(|cx| {
+            if self.poll_start_ns.is_none() {
+                self.poll_start_ns = Some(clock());
+            }
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(out) => Poll::Ready(out),
+                Poll::Pending => {
+                    self.pause_at(clock());
+                    Poll::Pending
+                }
+            }
+        })
+        .await
+    }
+
+    /// Finishes the current turn at `now`, returning `(work, queue)` iff the turn was active AND
+    /// `completed` (decided once by the caller via [`turn_completed`]).
+    fn finish_at(&mut self, completed: bool, now: u64) -> Option<(Duration, Duration)> {
+        self.sent = false;
+        let was_active = std::mem::replace(&mut self.active, false);
+        self.pause_at(now);
+        let work_ns = std::mem::take(&mut self.work_ns);
+        let queue_ns = std::mem::take(&mut self.queue_ns);
+        if was_active && completed {
+            Some((
+                Duration::from_nanos(work_ns),
+                Duration::from_nanos(queue_ns),
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// The session waits for its client. Where the caller decided the turn `completed` whole,
+    /// reports its exact per-poll active shard work and in-shard queue wait to
+    /// [`SocketPlacement::record_served`].
+    fn over(&mut self, completed: bool) {
+        if let Some((work, queue)) = self.finish_at(completed, now_ns())
+            && let Some(placement) = self.placement
         {
-            let took = now_ns()
-                .saturating_sub(self.start_ns)
-                .saturating_sub(waited_ns);
-            let queue = self.start_ns.saturating_sub(ready_ns);
-            placement.record_served(Duration::from_nanos(took), Duration::from_nanos(queue));
+            placement.record_served(work, queue);
         }
     }
 }
@@ -1603,12 +1698,7 @@ async fn drive_pg_session(
         ..
     } = connection;
     let (roles, budget, tls_material) = (&**roles, &*budget, &*tls_material);
-    let mut request = Request {
-        placement: transport_init.placement(),
-        ready_ns: None,
-        start_ns: 0,
-        sent: false,
-    };
+    let mut request = Request::new(transport_init.placement());
     let mut transport = Some(transport_init);
     let mut inbox = Inbox::default();
     let mut out = Vec::new();
@@ -1772,7 +1862,10 @@ async fn drive_pg_session(
             let Some(conn) = transport.as_mut() else {
                 return Err(Ended::Tls("missing transport".to_owned()));
             };
-            conn.write(&out).await.map_err(map_tls_err)?;
+            request
+                .run_await(conn.write(&out))
+                .await
+                .map_err(map_tls_err)?;
             out.clear();
             fences.cycle = 0;
             if let Some(leaving) = finish_turn_and_maybe_migrate(
@@ -1804,7 +1897,7 @@ async fn drive_pg_session(
         if out.len() >= PQ_SEND_BUFFER_SIZE
             && let Some(conn) = transport.as_mut()
         {
-            if send_ready(conn, &mut out, &mut fences, session).await? {
+            if send_ready(conn, &mut out, &mut fences, session, Some(&mut request)).await? {
                 request.note_sent();
             }
             if out.is_empty() {
@@ -1813,7 +1906,7 @@ async fn drive_pg_session(
                 let needed = out_budget_bytes(&out, &fences);
                 let room = !policy.charge_frames || charge_out(budget, &mut out_held, needed);
                 if !room {
-                    if send(conn, &mut out, &mut fences, session).await? {
+                    if send(conn, &mut out, &mut fences, session, Some(&mut request)).await? {
                         request.note_sent();
                     }
                     release_oversized_out(&mut out, &mut out_held, &mut fences);
@@ -1844,7 +1937,7 @@ async fn drive_pg_session(
             Next::Continue => {}
             Next::Flush => {
                 if let Some(conn) = transport.as_mut() {
-                    if send(conn, &mut out, &mut fences, session).await? {
+                    if send(conn, &mut out, &mut fences, session, Some(&mut request)).await? {
                         request.note_sent();
                     }
                     release_oversized_out(&mut out, &mut out_held, &mut fences);
@@ -1857,7 +1950,7 @@ async fn drive_pg_session(
             // likes, a flush already asked for ends on its own.
             Next::Wait => {
                 if let Some(conn) = transport.as_mut() {
-                    if send(conn, &mut out, &mut fences, session).await? {
+                    if send(conn, &mut out, &mut fences, session, Some(&mut request)).await? {
                         request.note_sent();
                     }
                     park(
@@ -1870,8 +1963,8 @@ async fn drive_pg_session(
                         session,
                     );
                 }
-                fences
-                    .waited(waited_out(session))
+                request
+                    .run_await(waited_out(session))
                     .await
                     .map_err(Ended::Socket)?;
                 drive = Drive::ResumeWait;
@@ -1891,7 +1984,7 @@ async fn drive_pg_session(
                         session,
                     );
                 }
-                fences.waited(commit_done(session)).await;
+                request.run_await(commit_done(session)).await;
                 drive = Drive::FinishCommit;
             }
             Next::Need(total) => {
@@ -1934,7 +2027,10 @@ async fn drive_pg_session(
                         // the commit it waits on is durable, before this side closes.
                         Ok(Some(0)) => {
                             let partial = !inbox.is_empty();
-                            if send(conn, &mut out, &mut fences, session).await.is_ok() {
+                            if send(conn, &mut out, &mut fences, session, None)
+                                .await
+                                .is_ok()
+                            {
                                 let _ = conn.shutdown(0).await;
                             }
                             return Err(Ended::PeerClosed { partial });
@@ -1959,10 +2055,13 @@ async fn drive_pg_session(
                 // in-flight durability flush, race OS socket readiness against earliest fence
                 // durability (pure event-driven, zero polling) so incoming pipeline bytes join
                 // the same flush wave.
-                let whole = inbox.is_empty() && (!out.is_empty() || request.sent);
+                let mut had_output = !out.is_empty() || request.has_sent();
                 if fences.waits.is_empty() {
                     if !out.is_empty() {
-                        conn.write(&out).await.map_err(map_tls_err)?;
+                        request
+                            .run_await(conn.write(&out))
+                            .await
+                            .map_err(map_tls_err)?;
                         out.clear();
                         fences.cycle = 0;
                         release_oversized_out(&mut out, &mut out_held, &mut fences);
@@ -1970,8 +2069,11 @@ async fn drive_pg_session(
                 } else {
                     let mut read_more = false;
                     loop {
-                        if send_ready(conn, &mut out, &mut fences, session).await? {
+                        if send_ready(conn, &mut out, &mut fences, session, Some(&mut request))
+                            .await?
+                        {
                             request.note_sent();
+                            had_output = true;
                         }
                         if out.is_empty() {
                             release_oversized_out(&mut out, &mut out_held, &mut fences);
@@ -1991,8 +2093,11 @@ async fn drive_pg_session(
                             true
                         };
                         if !room {
-                            if send(conn, &mut out, &mut fences, session).await? {
+                            if send(conn, &mut out, &mut fences, session, Some(&mut request))
+                                .await?
+                            {
                                 request.note_sent();
+                                had_output = true;
                             }
                             release_oversized_out(&mut out, &mut out_held, &mut fences);
                             break;
@@ -2002,14 +2107,9 @@ async fn drive_pg_session(
                             drop(held.take());
                         }
                         let mut shm_peek = [0u8; WAKE_PEEK_BYTES];
-                        match wait_readable_or_durable(
-                            conn,
-                            &mut shm_peek,
-                            &mut fences,
-                            session,
-                            ts,
-                        )
-                        .await?
+                        match request
+                            .run_await(wait_readable_or_durable(conn, &mut shm_peek, session, ts))
+                            .await?
                         {
                             FenceWait::Durable(Ok(())) => {
                                 fences.durable(ts);
@@ -2022,7 +2122,10 @@ async fn drive_pg_session(
                             }
                             FenceWait::Eof => {
                                 let partial = !inbox.is_empty();
-                                if send(conn, &mut out, &mut fences, session).await.is_ok() {
+                                if send(conn, &mut out, &mut fences, session, None)
+                                    .await
+                                    .is_ok()
+                                {
                                     let _ = conn.shutdown(0).await;
                                 }
                                 return Err(Ended::PeerClosed { partial });
@@ -2089,7 +2192,9 @@ async fn drive_pg_session(
                                 match conn.try_read(inbox.spare()) {
                                     Ok(Some(0)) => {
                                         let partial = !inbox.is_empty();
-                                        if send(conn, &mut out, &mut fences, session).await.is_ok()
+                                        if send(conn, &mut out, &mut fences, session, None)
+                                            .await
+                                            .is_ok()
                                         {
                                             let _ = conn.shutdown(0).await;
                                         }
@@ -2116,6 +2221,7 @@ async fn drive_pg_session(
                         continue 'session;
                     }
                 }
+                let whole = turn_completed(inbox.is_empty(), had_output, request.has_sent());
                 let can_migrate =
                     inbox.is_empty() && fences.waits.is_empty() && auth_timer.is_none();
                 if let Some(leaving) = finish_turn_and_maybe_migrate(
@@ -2218,7 +2324,7 @@ async fn drive_pg_session(
             Next::Cancel { process_id, .. } => return Err(Ended::Cancel { process_id }),
             Next::Close => {
                 return Err(match transport.as_mut() {
-                    Some(conn) => match send(conn, &mut out, &mut fences, session).await {
+                    Some(conn) => match send(conn, &mut out, &mut fences, session, None).await {
                         Ok(_) => {
                             let _ = conn.shutdown(PQ_RECV_BUFFER_SIZE).await;
                             Ended::Closed
@@ -2230,7 +2336,7 @@ async fn drive_pg_session(
             }
             Next::CloseLogged(error) => {
                 if let Some(conn) = transport.as_mut() {
-                    let _ = send(conn, &mut out, &mut fences, session).await;
+                    let _ = send(conn, &mut out, &mut fences, session, None).await;
                     let _ = conn.shutdown(PQ_RECV_BUFFER_SIZE).await;
                 }
                 return Err(Ended::Logged(error));
@@ -2330,7 +2436,7 @@ async fn refuse_frame(
     session: &mut Session,
     refused: Refused,
 ) -> Ended {
-    if let Err(ended) = send(conn, out, fences, session).await {
+    if let Err(ended) = send(conn, out, fences, session, None).await {
         return ended;
     }
     let error = PgError::fatal(SqlState::OUT_OF_MEMORY, "out of memory")
@@ -2413,15 +2519,13 @@ enum FenceWait {
 async fn wait_readable_or_durable(
     conn: &mut PgTransport,
     shm_peek: &mut [u8],
-    fences: &mut Fences,
     session: &mut Session,
     ts: DurableFence,
 ) -> Result<FenceWait, Ended> {
     if let PgTransport::Tls(tls) = conn {
         tls.flush_tls().await.map_err(map_tls_err)?;
     }
-    let began = now_ns();
-    let outcome = match conn {
+    match conn {
         PgTransport::Plain(stream) => {
             let mut ready = std::pin::pin!(stream.readable());
             std::future::poll_fn(|cx| {
@@ -2480,10 +2584,7 @@ async fn wait_readable_or_durable(
             })
             .await
         }
-    };
-    let took = now_ns().saturating_sub(began);
-    fences.waited_ns = fences.waited_ns.saturating_add(took);
-    outcome
+    }
 }
 
 struct TurnBuffers<'a, 'b> {
@@ -2505,7 +2606,7 @@ fn finish_turn_and_maybe_migrate(
     transport: &mut Option<PgTransport>,
     session: &mut Session,
 ) -> Option<Leaving> {
-    request.over(whole, std::mem::take(&mut bufs.fences.waited_ns));
+    request.over(whole);
     if let Some(conn) = transport.as_mut() {
         park(
             bufs.inbox,
@@ -2574,9 +2675,6 @@ async fn commit_done(session: &mut Session) {
 struct Fences {
     waits: VecDeque<Fence>,
     cycle: usize,
-    /// How long the answers under way waited, for their commits here or where the session stopped for one or
-    /// for a lock: no work of its shard's ([`Request::over`]).
-    waited_ns: u64,
 }
 
 struct Fence {
@@ -2614,15 +2712,6 @@ impl Fences {
             }
             at = end;
         }
-    }
-
-    /// `wait` to its end, counted among what the answers under way waited.
-    async fn waited<T>(&mut self, wait: impl Future<Output = T>) -> T {
-        let began = now_ns();
-        let ended = wait.await;
-        let took = now_ns().saturating_sub(began);
-        self.waited_ns = self.waited_ns.saturating_add(took);
-        ended
     }
 
     /// The bytes of an output `len` long that may leave before the first fence.
@@ -2682,10 +2771,11 @@ async fn send(
     out: &mut Vec<u8>,
     fences: &mut Fences,
     session: &mut Session,
+    mut request: Option<&mut Request>,
 ) -> Result<bool, Ended> {
     let mut wrote = false;
     loop {
-        if send_ready(conn, out, fences, session).await? {
+        if send_ready(conn, out, fences, session, request.as_deref_mut()).await? {
             wrote = true;
         }
         // A fence left with nothing after it yet holds back the answers still to come.
@@ -2693,7 +2783,11 @@ async fn send(
             return Ok(wrote);
         };
         let durable = std::future::poll_fn(|cx| session.poll_durable(ts, cx));
-        match fences.waited(durable).await {
+        let outcome = match request.as_deref_mut() {
+            Some(req) => req.run_await(durable).await,
+            None => durable.await,
+        };
+        match outcome {
             Ok(()) => fences.durable(ts),
             Err(error) => {
                 *fences = Fences::default();
@@ -2715,6 +2809,7 @@ async fn send_ready(
     out: &mut Vec<u8>,
     fences: &mut Fences,
     session: &mut Session,
+    request: Option<&mut Request>,
 ) -> Result<bool, Ended> {
     while let Some(ts) = fences
         .holding(out.len())
@@ -2728,9 +2823,12 @@ async fn send_ready(
     }
     let ready = fences.ready(out.len());
     if ready > 0 {
-        conn.write(out.get(..ready).unwrap_or_default())
-            .await
-            .map_err(map_tls_err)?;
+        let slice = out.get(..ready).unwrap_or_default();
+        match request {
+            Some(req) => req.run_await(conn.write(slice)).await,
+            None => conn.write(slice).await,
+        }
+        .map_err(map_tls_err)?;
         if ready == out.len() {
             out.clear();
             fences.sent(ready);
@@ -3862,6 +3960,160 @@ mod tests {
                 }
             }
             assert!(saw_error, "expected 58030 ErrorResponse on flush failure");
+
+            drop(client);
+            runtime.shutdown().unwrap();
+        }
+
+        /// REV-L121-L124 P4: turn completion is decided once without `had_sent` override
+        /// divergence between buffered vs already-flushed partial-input turns, and `Request`
+        /// pauses active `work_ns` accounting across `Poll::Pending` await suspensions (blocked
+        /// writes and sibling session execution).
+        #[test]
+        fn request_turn_completion_and_per_poll_work_ns_accounting() {
+            // 1. Partial input (`inbox_empty == false`) must classify identically as incomplete
+            // regardless of whether output is still buffered or was already flushed mid-turn.
+            assert!(!turn_completed(false, true, false));
+            assert!(!turn_completed(false, false, true));
+            assert!(!turn_completed(false, true, true));
+            assert!(!turn_completed(false, false, false));
+
+            // Complete input (`inbox_empty == true`) with buffered or already-flushed output.
+            assert!(!turn_completed(true, false, false));
+            assert!(turn_completed(true, true, false));
+            assert!(turn_completed(true, false, true));
+            assert!(turn_completed(true, true, true));
+
+            // `Request::finish_at` must honor the caller's `completed == false` even when
+            // `note_sent()` fired mid-turn (no hidden `had_sent` override).
+            let mut req = Request::new(None);
+            req.active = true;
+            req.poll_start_ns = Some(1_000);
+            req.queue_ns = 250;
+            req.note_sent();
+            assert_eq!(req.finish_at(false, 2_500), None);
+            assert!(!req.has_sent(), "finish_at must clear sent flag");
+            assert!(!req.active, "finish_at must close active turn");
+
+            // Exact per-poll accumulation across suspension gaps: work_ns sums only the active
+            // stretches `[1_000..1_400]` + `[50_000..50_300]` = `700 ns`, excluding the 48_600 ns
+            // suspended gap (e.g. blocked `conn.write` await or sibling session execution).
+            let mut req = Request::new(None);
+            req.active = true;
+            req.queue_ns = 120;
+            req.poll_start_ns = Some(1_000);
+            req.pause_at(1_400);
+            assert_eq!(req.poll_start_ns, None);
+            req.poll_start_ns = Some(50_000);
+            req.note_sent();
+            let sample = req.finish_at(turn_completed(true, false, req.has_sent()), 50_300);
+            assert_eq!(
+                sample,
+                Some((Duration::from_nanos(700), Duration::from_nanos(120)))
+            );
+
+            // `Request::run_await_with_clock` pauses on `Poll::Pending` and resumes on re-poll
+            // without counting time elapsed while suspended (deterministic fake clock).
+            struct YieldOnce {
+                yielded: bool,
+                clock: std::rc::Rc<std::cell::Cell<u64>>,
+            }
+            impl Future for YieldOnce {
+                type Output = usize;
+                fn poll(
+                    mut self: std::pin::Pin<&mut Self>,
+                    _cx: &mut std::task::Context<'_>,
+                ) -> Poll<Self::Output> {
+                    if !self.yielded {
+                        self.yielded = true;
+                        // Active work before yielding: 300 ns.
+                        self.clock.set(self.clock.get() + 300);
+                        Poll::Pending
+                    } else {
+                        // Active work on resume: 500 ns.
+                        self.clock.set(self.clock.get() + 500);
+                        Poll::Ready(42)
+                    }
+                }
+            }
+            let fake_ns = std::rc::Rc::new(std::cell::Cell::new(10_000u64));
+            let mut req = Request::new(None);
+            req.active = true;
+            req.queue_ns = 90;
+            req.poll_start_ns = Some(fake_ns.get());
+            let clock_for_poll = std::rc::Rc::clone(&fake_ns);
+            {
+                let mut fut = std::pin::pin!(req.run_await_with_clock(
+                    YieldOnce {
+                        yielded: false,
+                        clock: std::rc::Rc::clone(&fake_ns),
+                    },
+                    move || clock_for_poll.get(),
+                ));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+                // Simulate 50 ms of blocked socket write / sibling session execution while suspended.
+                fake_ns.set(fake_ns.get() + 50_000_000);
+                assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(42));
+            }
+            let sample = req.finish_at(true, fake_ns.get());
+            assert_eq!(
+                sample,
+                Some((Duration::from_nanos(800), Duration::from_nanos(90))),
+                "work_ns must equal exact active stretches (300 + 500 ns), excluding 50 ms suspension"
+            );
+        }
+
+        /// REV-L121-L124 P4 integration: partial trailing frontend message after both a small
+        /// buffered reply and a >8 KiB mid-turn flushed reply delivers complete responses cleanly
+        /// once the trailing message finishes.
+        #[test]
+        fn partial_trailing_input_matches_for_buffered_and_mid_turn_flushed_replies() {
+            let ctrl = StubControl::new();
+            let budget = Budget::new(Box::new(FixedLimit(64 * 1024 * 1024)));
+            let (runtime, addr) = spawn_stub_server(Arc::clone(&ctrl), Arc::clone(&budget));
+            let mut client = auth_client(addr);
+
+            // Case 1: small buffered reply + partial next Query frame (3 bytes of header).
+            let mut batch1 = query_msg("READ");
+            let next1 = query_msg("READ");
+            batch1.extend_from_slice(&next1[..3]);
+            client.write_all(&batch1).unwrap();
+            let (tag, body) = recv_msg(&mut client);
+            assert_eq!(tag, b'C');
+            assert_eq!(&body, b"READ 1\0");
+            assert_eq!(recv_msg(&mut client).0, b'Z');
+            client.write_all(&next1[3..]).unwrap();
+            let (tag, body) = recv_msg(&mut client);
+            assert_eq!(tag, b'C');
+            assert_eq!(&body, b"READ 1\0");
+            assert_eq!(recv_msg(&mut client).0, b'Z');
+
+            // Case 2: >PQ_SEND_BUFFER_SIZE (8 KiB) unfenced replies that trigger mid-turn flush
+            // (`request.note_sent()`) + partial next Query frame (3 bytes of header).
+            let mut batch2 = Vec::new();
+            for _ in 0..700 {
+                batch2.extend_from_slice(&query_msg("READ"));
+            }
+            let next2 = query_msg("READ");
+            batch2.extend_from_slice(&next2[..3]);
+            let writer_stream = client.try_clone().unwrap();
+            let writer = std::thread::spawn(move || {
+                let mut s = writer_stream;
+                s.write_all(&batch2).unwrap();
+            });
+            for _ in 0..700 {
+                let (tag, body) = recv_msg(&mut client);
+                assert_eq!(tag, b'C');
+                assert_eq!(&body, b"READ 1\0");
+                assert_eq!(recv_msg(&mut client).0, b'Z');
+            }
+            writer.join().unwrap();
+            client.write_all(&next2[3..]).unwrap();
+            let (tag, body) = recv_msg(&mut client);
+            assert_eq!(tag, b'C');
+            assert_eq!(&body, b"READ 1\0");
+            assert_eq!(recv_msg(&mut client).0, b'Z');
 
             drop(client);
             runtime.shutdown().unwrap();

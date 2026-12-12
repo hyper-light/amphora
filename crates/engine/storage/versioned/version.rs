@@ -8092,6 +8092,32 @@ impl Clock {
         Ok((seal_ts, Some((from_ts, seal_ts))))
     }
 
+    /// Test-only inspection of `epoch_dirty` for verifying exclusive seal transitions.
+    #[cfg(test)]
+    pub(crate) fn is_epoch_dirty_for_test(&self) -> bool {
+        self.epoch_dirty.load(Ordering::Acquire)
+    }
+
+    /// Test-only inspection of `pending_seal_from` (`!= u64::MAX`).
+    #[cfg(test)]
+    pub(crate) fn has_pending_seal_for_test(&self) -> bool {
+        self.pending_seal_from.load(Ordering::Acquire) != u64::MAX
+    }
+
+    /// Test-only inspection of `seal_in_flight` (`!= 0`).
+    #[cfg(test)]
+    pub(crate) fn has_reserved_seal_for_test(&self) -> bool {
+        self.seal_in_flight.load(Ordering::Acquire) != 0
+    }
+
+    /// Test-only exclusive dirty->pending seal transition (`publish_gate.write()` + `seal_locked`).
+    #[cfg(test)]
+    pub(crate) fn seal_dirty_to_pending_for_test(&self) -> Ts {
+        let (guard, ts) = self.lock_publish_exclusive();
+        drop(guard);
+        ts
+    }
+
     /// Acquires exclusive ownership over commit publication (draining and sealing all active
     /// parallel epoch publishers) and returns the current prefix-complete commit timestamp.
     #[inline]
@@ -8902,6 +8928,12 @@ struct RowidShard {
     committed_max: RowidMax,
     /// Explicit rowids live transactions on this shard inserted, kept until a sole-user rewind.
     observed_max: RowidMax,
+    /// Monotonic high-water mark of committed in-band (`1..=global_floor`) rowids recorded on this
+    /// shard (never rewound), protecting cold partitioned band seeding from older snapshots.
+    in_band_committed_max: AtomicI64,
+    /// Monotonic high-water mark of live-txn observed in-band (`1..=global_floor`) rowids recorded
+    /// on this shard (cleared on exclusive sole-user rewind).
+    in_band_observed_max: AtomicI64,
     /// Whether this shard's disjoint anonymous-rowid band has been seeded against the tree.
     part_seeded: AtomicBool,
     /// Monotonic high-water mark inside `[band_lo - 1 ..= band_hi]` for PostgreSQL anonymous
@@ -8915,6 +8947,8 @@ impl RowidShard {
             state: AtomicU64::new(0),
             committed_max: RowidMax::new(),
             observed_max: RowidMax::new(),
+            in_band_committed_max: AtomicI64::new(0),
+            in_band_observed_max: AtomicI64::new(0),
             part_seeded: AtomicBool::new(false),
             part_next: AtomicI64::new(0),
         }
@@ -9028,16 +9062,29 @@ struct RowidAllocator {
     /// Activated once any shard allocates from its disjoint PostgreSQL anonymous-rowid band,
     /// keeping global `max_rowid >= S * stride` strictly above every shard band.
     partitioned: AtomicBool,
-    /// Highest global `max_rowid` handed out immediately before `partitioned` lifted `max_rowid`
-    /// to `S * stride`, so shards seeding after activation skip any in-flight global rowids.
+    /// Upper endpoint of all shard bands (`S * stride`), strictly below global-band allocations.
+    global_floor: i64,
+    /// Highest in-band (`< global_floor`) global `max_rowid` reached before any CAS lifted
+    /// `max_rowid` into the global band (`>= global_floor`).
+    pre_partition_in_band_max: AtomicI64,
+    /// Highest in-process in-band rowid handed out or observed before `partitioned` lifted global
+    /// `max_rowid` to `S * stride`, so shards seeding after activation skip in-flight global
+    /// reservations without being poisoned by persisted global-band keys (`COPY`).
     pre_partition_max: AtomicI64,
 }
 
 impl RowidAllocator {
     fn new() -> Self {
-        let shards: Box<[RowidShard]> = (0..contention_shard_count())
-            .map(|_| RowidShard::new())
-            .collect();
+        let count = contention_shard_count();
+        let shards: Box<[RowidShard]> = (0..count).map(|_| RowidShard::new()).collect();
+        let global_floor = i64::try_from(count)
+            .ok()
+            .and_then(|c| {
+                let total_bands = c.checked_add(1)?;
+                let stride = i64::MAX.checked_div(total_bands)?;
+                c.checked_mul(stride)
+            })
+            .unwrap_or(0);
         Self {
             init_lock: Mutex::new(()),
             rewind_lock: Mutex::new(()),
@@ -9046,8 +9093,26 @@ impl RowidAllocator {
             max_rowid: CachePadded(AtomicI64::new(0)),
             committed_max: CachePadded(RowidMax::new()),
             partitioned: AtomicBool::new(false),
+            global_floor,
+            pre_partition_in_band_max: AtomicI64::new(0),
             pre_partition_max: AtomicI64::new(0),
         }
+    }
+
+    #[inline]
+    fn raise_pre_partition_in_band_max(&self, rowid: i64) {
+        if rowid > 0 && rowid > self.pre_partition_in_band_max.load(Ordering::Relaxed) {
+            self.pre_partition_in_band_max
+                .fetch_max(rowid, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn folded_in_band_max(&self) -> i64 {
+        self.shards.iter().fold(0i64, |acc, s| {
+            acc.max(s.in_band_committed_max.load(Ordering::SeqCst))
+                .max(s.in_band_observed_max.load(Ordering::SeqCst))
+        })
     }
 
     /// Computes `(band_lo, band_hi, global_floor)` for `shard` out of `self.shards.len() + 1`
@@ -9090,10 +9155,11 @@ impl RowidAllocator {
         }
     }
 
-    /// Wait-free per-shard allocation inside this thread's disjoint anonymous-rowid band once
-    /// seeded. Returns `Ok(RowidTryAlloc::Uninitialized)` on the first call per shard (before the
-    /// caller probes the band's persisted high-water mark), or `Ok(RowidTryAlloc::Ready(None))` if
-    /// the shard's `> 10^17` band is exhausted (caller falls back to global `allocate_cas`).
+    /// Lock-free per-shard CAS allocation inside this thread's disjoint anonymous-rowid band once
+    /// seeded (retried in a CAS loop if multiple threads hash to the same stripe). Returns
+    /// `Ok(RowidTryAlloc::Uninitialized)` on the first call per shard (before the caller probes the
+    /// band's persisted high-water mark), or `Ok(RowidTryAlloc::Ready(None))` if the shard's
+    /// `> 10^17` band is exhausted (caller falls back to global `allocate_cas`).
     #[inline]
     fn try_allocate_partitioned(&self) -> Result<RowidTryAlloc<i64>> {
         let shard = thread_stripe_index(self.shards.len());
@@ -9135,21 +9201,38 @@ impl RowidAllocator {
             if !slot.part_seeded.load(Ordering::Acquire) {
                 let _guard = self.init_lock.lock();
                 if !self.partitioned.load(Ordering::Acquire) {
-                    // Seed global `max_rowid` while still under `init_lock` without re-locking.
-                    if !self.is_initialized() {
+                    // Seed global `max_rowid` while still under `init_lock`, keeping persisted
+                    // `global_seed` (which may hold a global-band `COPY` key above `global_floor`)
+                    // strictly separate from `pre_partition_max`: each shard already probes its
+                    // own persisted `[band_lo, band_hi]` high-water mark via `shard_seed`, so
+                    // `pre_partition_max` only needs in-process pre-activation in-band keys.
+                    let pre_in_band = if !self.is_initialized() {
                         if let Some(seed) = global_seed {
                             self.committed_max.raise(seed);
                         }
                         self.set_state(RowidSeeding::Seeding, Ordering::SeqCst);
-                        self.max_rowid
-                            .store(self.folded_recorded_max().unwrap_or(0), Ordering::Release);
+                        let global_init = self.folded_recorded_max().unwrap_or(0).max(global_floor);
+                        self.max_rowid.store(global_init, Ordering::Release);
                         self.set_state(RowidSeeding::Ready, Ordering::Release);
-                    } else if let Some(seed) = global_seed {
-                        self.committed_max.raise(seed);
-                        self.raise_global_max_rowid(seed);
-                    }
-                    let pre_global = self.raise_global_max_rowid_returning_prev(global_floor);
-                    self.pre_partition_max.store(pre_global, Ordering::Release);
+                        self.pre_partition_in_band_max
+                            .load(Ordering::Acquire)
+                            .max(self.folded_in_band_max())
+                    } else {
+                        let prev = self.raise_global_max_rowid_returning_prev(global_floor);
+                        if let Some(seed) = global_seed {
+                            self.committed_max.raise(seed);
+                            self.raise_global_max_rowid(seed);
+                        }
+                        let mut in_band = self
+                            .pre_partition_in_band_max
+                            .load(Ordering::Acquire)
+                            .max(self.folded_in_band_max());
+                        if prev > 0 && prev < global_floor {
+                            in_band = in_band.max(prev);
+                        }
+                        in_band
+                    };
+                    self.pre_partition_max.store(pre_in_band, Ordering::Release);
                     self.partitioned.store(true, Ordering::Release);
                 }
                 if !slot.part_seeded.load(Ordering::Acquire) {
@@ -9283,6 +9366,9 @@ impl RowidAllocator {
     fn raise_global_max_rowid(&self, rowid: i64) -> bool {
         let mut cur = self.max_rowid.load(Ordering::Acquire);
         while rowid > cur {
+            if cur > 0 && cur < self.global_floor && rowid >= self.global_floor {
+                self.raise_pre_partition_in_band_max(cur);
+            }
             match self.max_rowid.compare_exchange_weak(
                 cur,
                 rowid,
@@ -9351,6 +9437,9 @@ impl RowidAllocator {
         loop {
             let cur = self.max_rowid.load(Ordering::Acquire);
             let next = cur.checked_add(count)?;
+            if cur < self.global_floor && next >= self.global_floor {
+                self.raise_pre_partition_in_band_max(self.global_floor);
+            }
             if self
                 .max_rowid
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
@@ -9366,6 +9455,9 @@ impl RowidAllocator {
         loop {
             let cur = self.max_rowid.load(Ordering::Acquire);
             let next = cur.checked_add(1)?;
+            if cur < self.global_floor && next >= self.global_floor {
+                self.raise_pre_partition_in_band_max(self.global_floor);
+            }
             if self
                 .max_rowid
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
@@ -9397,10 +9489,15 @@ impl RowidAllocator {
     /// registration on `shard`. Touches zero shared cache lines while unseeded.
     #[inline]
     fn observe_rowid_registered(&self, shard: usize, rowid: i64) -> bool {
-        let advanced_local = self
-            .shards
-            .get(shard)
-            .is_some_and(|slot| slot.observed_max.raise(rowid));
+        let advanced_local = self.shards.get(shard).is_some_and(|slot| {
+            if rowid > 0
+                && rowid <= self.global_floor
+                && rowid > slot.in_band_observed_max.load(Ordering::Relaxed)
+            {
+                slot.in_band_observed_max.fetch_max(rowid, Ordering::SeqCst);
+            }
+            slot.observed_max.raise(rowid)
+        });
         self.raise_seeded_max_rowid(rowid) || advanced_local
     }
 
@@ -9409,8 +9506,22 @@ impl RowidAllocator {
     #[inline]
     fn note_committed_rowid_on_shard(&self, shard: usize, rowid: i64) {
         match self.shards.get(shard) {
-            Some(slot) => slot.committed_max.raise(rowid),
-            None => self.committed_max.raise(rowid),
+            Some(slot) => {
+                if rowid > 0
+                    && rowid <= self.global_floor
+                    && rowid > slot.in_band_committed_max.load(Ordering::Relaxed)
+                {
+                    slot.in_band_committed_max
+                        .fetch_max(rowid, Ordering::SeqCst);
+                }
+                slot.committed_max.raise(rowid);
+            }
+            None => {
+                if rowid > 0 && rowid <= self.global_floor {
+                    self.raise_pre_partition_in_band_max(rowid);
+                }
+                self.committed_max.raise(rowid);
+            }
         };
         self.raise_seeded_max_rowid(rowid);
     }
@@ -9485,6 +9596,13 @@ impl RowidAllocator {
             drop(_rewind_lock);
             return self.leave_user(shard);
         };
+        // Re-check after exclusive shard acquisition: `init_and_allocate_partitioned` holds an
+        // active-user registration across setting `partitioned = true`, so any activation that
+        // completed before `_guard` is guaranteed visible here and prevents lowering `max_rowid`
+        // below `global_floor`.
+        if self.partitioned.load(Ordering::Acquire) {
+            return Ok(());
+        }
         match baseline {
             RowidBaseline::Initialized(init_max) => {
                 let target = self
@@ -9493,6 +9611,9 @@ impl RowidAllocator {
                 let cur = self.max_rowid.load(Ordering::Acquire);
                 if target < cur {
                     self.max_rowid.store(target, Ordering::Release);
+                    if target < self.global_floor {
+                        self.pre_partition_in_band_max.store(0, Ordering::Release);
+                    }
                 }
                 self.forget_observed();
             }
@@ -9507,6 +9628,7 @@ impl RowidAllocator {
     fn forget_observed(&self) {
         for s in &self.shards {
             s.observed_max.reset_to(None);
+            s.in_band_observed_max.store(0, Ordering::Release);
         }
     }
 
@@ -9516,10 +9638,16 @@ impl RowidAllocator {
     /// `INSERT (-10), (NULL)` `1`, where SQLite 3.54.1 numbers it `-9`.
     fn rewind_to(&self, largest: Option<i64>) {
         match largest {
-            Some(largest) => self.max_rowid.store(largest, Ordering::Release),
+            Some(largest) => {
+                self.max_rowid.store(largest, Ordering::Release);
+                if largest < self.global_floor {
+                    self.pre_partition_in_band_max.store(0, Ordering::Release);
+                }
+            }
             None => {
                 self.set_state(RowidSeeding::Unseeded, Ordering::Release);
                 self.max_rowid.store(0, Ordering::Release);
+                self.pre_partition_in_band_max.store(0, Ordering::Release);
             }
         }
         self.forget_observed();
@@ -9543,6 +9671,9 @@ impl RowidAllocator {
         let Some(_guard) = self.try_acquire_exclusive_rewind(shard, false) else {
             return false;
         };
+        if self.partitioned.load(Ordering::Acquire) {
+            return false;
+        }
         let entered_at = match baseline {
             RowidBaseline::Initialized(init_max) => Some(init_max),
             RowidBaseline::Uninitialized => None,
@@ -9557,6 +9688,10 @@ impl RowidAllocator {
         );
         if let Some(slot) = self.shards.get(shard) {
             slot.observed_max.reset_to(saved_max_touched);
+            let in_band = saved_max_touched
+                .filter(|&k| k > 0 && k <= self.global_floor)
+                .unwrap_or(0);
+            slot.in_band_observed_max.store(in_band, Ordering::Release);
         }
         true
     }
@@ -15977,7 +16112,7 @@ impl Versioned {
         })
     }
 
-    /// Wait-free per-shard anonymous-rowid allocation for PostgreSQL heap tables without an
+    /// Lock-free per-shard CAS anonymous-rowid allocation for PostgreSQL heap tables without an
     /// explicit rowid alias (`no-shared-writes`), isolating each concurrent writer shard onto its
     /// own B-link leaf partition.
     #[inline]
@@ -30401,5 +30536,58 @@ mod kept_write_sets {
             "global allocation {g1} must stay strictly above every shard partition"
         );
         v.abort(global_txn, &mut d).unwrap();
+    }
+
+    /// REV-L121-L124 P2 & UNPROVEN rewind check: cold partitioned seeding with a persisted
+    /// global-band `global_seed > global_floor` must NOT exhaust shard bands; prior in-band
+    /// global allocations before a jump to `>= global_floor` are still skipped; and once
+    /// partitioned activates, exclusive rewind (`try_exclusive_rewind_and_leave` / `_staying`)
+    /// never lowers `max_rowid` below `global_floor`.
+    #[test]
+    fn w22b_partitioned_cold_seed_separates_global_seed_and_blocks_rewind() {
+        let alloc = RowidAllocator::new();
+        let floor = alloc.global_floor;
+        assert!(floor > 0);
+        let copy_key = floor.checked_add(1).unwrap();
+
+        // 1. Cold unseeded allocator with persisted COPY global_seed > floor and shard_seed = 4.
+        let r1 = alloc
+            .init_and_allocate_partitioned(Some(4), Some(copy_key))
+            .unwrap()
+            .expect("shard band must not be exhausted by persisted global_seed");
+        assert!(
+            r1 > 0 && r1 <= floor,
+            "r1={r1} must stay in shard band <= {floor}"
+        );
+        assert!(
+            alloc.max_rowid.load(Ordering::Acquire) >= copy_key,
+            "global max_rowid must stay >= persisted COPY key"
+        );
+
+        // 2. Allocator with pre-activation global 1..=5 then explicit jump >= floor:
+        //    must still skip 1..=5 on shard 0 without poisoning shard bands.
+        let alloc2 = RowidAllocator::new();
+        let s = alloc2.enter_user().unwrap();
+        let baseline = alloc2.capture_baseline();
+        alloc2.ensure_initialized(None);
+        assert_eq!(alloc2.allocate_block_cas(5), Some(0));
+        alloc2.observe_rowid_registered(s, copy_key);
+        let r2 = alloc2
+            .init_and_allocate_partitioned(None, Some(copy_key))
+            .unwrap()
+            .expect("shard band must stay usable after global_seed jump");
+        assert!(
+            r2 > 5 && r2 <= floor,
+            "r2={r2} must skip 1..=5 and stay in shard band"
+        );
+        // Exclusive rewind attempts after partitioned activation must leave max_rowid >= copy_key.
+        assert!(!alloc2.try_exclusive_rewind_staying(s, baseline, None));
+        alloc2
+            .try_exclusive_rewind_and_leave(s, baseline, true)
+            .unwrap();
+        assert!(
+            alloc2.max_rowid.load(Ordering::Acquire) >= copy_key,
+            "rewind must never lower max_rowid below global_floor after partitioned activation"
+        );
     }
 }
