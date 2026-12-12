@@ -15958,13 +15958,469 @@ mod seal_settlement_tests {
         );
 
         db.v.clock.renew(&mut reader).unwrap();
+        assert_eq!(
+            db.v.clock.publish_gate_writes(),
+            writes_before,
+            "Clock::renew after conflict must advance visible lock-free without publish_gate.write()"
+        );
         assert!(
-            db.v.clock.publish_gate_writes() > writes_before,
-            "Clock::renew after conflict must seal the dirty epoch"
+            db.v.clock.latest_sealed() >= ts1,
+            "Clock::renew after conflict must fold the dirty epoch into visible"
         );
         assert!(!reader.needs_seal_on_renew());
         assert!(reader.start >= ts1);
         db.put(&mut d, &mut reader, 0, b"k1", b"v2").unwrap();
         db.abort(reader, &mut d).unwrap();
+    }
+
+    /// W19B (AC-NS.2.1, T-T1.3.1): concurrent parallel writers committing into unsealed epochs
+    /// paired with concurrent readers starting immediately after each commit returns `Ok(ts)`.
+    /// Expect: 100% strict linearizable read-after-write visibility (`reader.start >= ts`, exact
+    /// committed value observed) with ZERO `publish_gate.write()` acquisitions.
+    #[test]
+    fn w19b_lock_free_seal_strict_linearizable_read_after_write_zero_gate_writes() {
+        let disk = Arc::new(Simulated::new(191, 4).unwrap());
+        let db = Arc::new(Database::open(disk, 16 << 20, 4, cmp).unwrap());
+        let mut d = Descender::new();
+        {
+            let mut init = db.begin().unwrap();
+            for i in 0..64u32 {
+                let pad = vec![b'p'; 4096];
+                db.put(
+                    &mut d,
+                    &mut init,
+                    0,
+                    format!("seed-{i:03}").as_bytes(),
+                    &pad,
+                )
+                .unwrap();
+            }
+            db.commit(init, &mut d, db.lane(), true).unwrap();
+            let _ = db.checkpoint().unwrap();
+        }
+
+        let writes_before = db.v.clock.publish_gate_writes();
+        let workers = 8usize;
+        let ops_per_worker = 120u64;
+        let verified = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            let mut rxs = Vec::with_capacity(workers);
+            for w in 0..workers {
+                let (tx, rx) = std::sync::mpsc::channel::<(Vec<u8>, Vec<u8>, Ts)>();
+                rxs.push(rx);
+                let db_w = Arc::clone(&db);
+                scope.spawn(move || {
+                    let mut wd = Descender::new();
+                    for seq in 1..=ops_per_worker {
+                        let key = format!("k-{w}-{seq}").into_bytes();
+                        let val = format!("v-{w}-{seq}").into_bytes();
+                        let mut txn = db_w.begin().unwrap();
+                        db_w.put(&mut wd, &mut txn, 0, &key, &val).unwrap();
+                        let (ts, _) = db_w
+                            .commit_opt_with_routed_in_place(
+                                &mut txn,
+                                &mut wd,
+                                CommitDurability::Deferred,
+                                None::<fn() -> Result<()>>,
+                            )
+                            .unwrap();
+                        tx.send((key, val, ts)).unwrap();
+                    }
+                });
+            }
+            for rx in rxs {
+                let db_r = Arc::clone(&db);
+                let verified_ref = &verified;
+                scope.spawn(move || {
+                    let mut rd = Descender::new();
+                    while let Ok((key, expected, commit_ts)) = rx.recv() {
+                        let txn = db_r.begin().unwrap();
+                        assert!(
+                            txn.start >= commit_ts,
+                            "linearizable reader start {} fell behind completed parallel commit {}",
+                            txn.start,
+                            commit_ts
+                        );
+                        let got = db_r.get(&mut rd, &txn.snapshot(), 0, &key).unwrap();
+                        assert_eq!(
+                            got.as_deref(),
+                            Some(expected.as_slice()),
+                            "reader missed completed parallel commit at ts={commit_ts}"
+                        );
+                        db_r.abort(txn, &mut rd).unwrap();
+                        verified_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            verified.load(std::sync::atomic::Ordering::Acquire),
+            (workers as u64) * ops_per_worker
+        );
+        assert_eq!(
+            db.v.clock.publish_gate_writes(),
+            writes_before,
+            "lock-free seal_if_dirty() must complete all linearizable reads with 0 publish_gate.write()"
+        );
+    }
+
+    /// W19B (AC-NS.2.1): multi-row parallel writers updating paired keys `(a_w, b_w)` atomically
+    /// beside concurrent readers taking lock-free snapshots. Expect: every snapshot sees `a_w == b_w`
+    /// (zero torn half-transactions) and identical values on repeated reads within the same snapshot
+    /// (zero future commits `ts > snap.start` leaking in), with zero `publish_gate.write()`.
+    #[test]
+    fn w19b_lock_free_seal_snapshot_isolation_zero_torn_multi_row_visibility() {
+        let disk = Arc::new(Simulated::new(192, 4).unwrap());
+        let db = Arc::new(Database::open(disk, 16 << 20, 4, cmp).unwrap());
+        let mut d = Descender::new();
+        let pairs = 6usize;
+        {
+            let mut init = db.begin().unwrap();
+            for i in 0..64u32 {
+                let pad = vec![b'p'; 4096];
+                db.put(&mut d, &mut init, 0, format!("pad-{i:03}").as_bytes(), &pad)
+                    .unwrap();
+            }
+            for p in 0..pairs {
+                db.put(&mut d, &mut init, 0, format!("a-{p}").as_bytes(), b"0")
+                    .unwrap();
+                db.put(&mut d, &mut init, 0, format!("b-{p}").as_bytes(), b"0")
+                    .unwrap();
+            }
+            db.commit(init, &mut d, db.lane(), true).unwrap();
+            let _ = db.checkpoint().unwrap();
+        }
+        let writes_before = db.v.clock.publish_gate_writes();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let checks = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for p in 0..pairs {
+                let db_w = Arc::clone(&db);
+                scope.spawn(move || {
+                    let mut wd = Descender::new();
+                    let ka = format!("a-{p}").into_bytes();
+                    let kb = format!("b-{p}").into_bytes();
+                    for step in 1..=150u64 {
+                        let v = step.to_string().into_bytes();
+                        let mut txn = db_w.begin().unwrap();
+                        db_w.put(&mut wd, &mut txn, 0, &ka, &v).unwrap();
+                        db_w.put(&mut wd, &mut txn, 0, &kb, &v).unwrap();
+                        let _ = db_w
+                            .commit_opt_with_routed_in_place(
+                                &mut txn,
+                                &mut wd,
+                                CommitDurability::Deferred,
+                                None::<fn() -> Result<()>>,
+                            )
+                            .unwrap();
+                    }
+                });
+            }
+            let reader_handles: Vec<_> = (0..6usize)
+                .map(|_| {
+                    let db_r = Arc::clone(&db);
+                    let done_ref = &done;
+                    let checks_ref = &checks;
+                    scope.spawn(move || {
+                        let mut rd = Descender::new();
+                        let mut local = 0u64;
+                        while !done_ref.load(std::sync::atomic::Ordering::Acquire) || local < 50 {
+                            let snap = db_r.snapshot().unwrap();
+                            let mut first_pass = Vec::with_capacity(pairs);
+                            for p in 0..pairs {
+                                let va = db_r
+                                    .get(&mut rd, &snap, 0, format!("a-{p}").as_bytes())
+                                    .unwrap()
+                                    .unwrap();
+                                let vb = db_r
+                                    .get(&mut rd, &snap, 0, format!("b-{p}").as_bytes())
+                                    .unwrap()
+                                    .unwrap();
+                                assert_eq!(
+                                    va, vb,
+                                    "torn multi-row parallel commit visible at snap={}",
+                                    snap.start
+                                );
+                                first_pass.push(va);
+                            }
+                            for (p, expected) in first_pass.iter().enumerate() {
+                                let va2 = db_r
+                                    .get(&mut rd, &snap, 0, format!("a-{p}").as_bytes())
+                                    .unwrap()
+                                    .unwrap();
+                                let vb2 = db_r
+                                    .get(&mut rd, &snap, 0, format!("b-{p}").as_bytes())
+                                    .unwrap()
+                                    .unwrap();
+                                assert_eq!(
+                                    &va2, expected,
+                                    "non-repeatable read on a-{p} at snap={}",
+                                    snap.start
+                                );
+                                assert_eq!(
+                                    &vb2, expected,
+                                    "non-repeatable read on b-{p} at snap={}",
+                                    snap.start
+                                );
+                            }
+                            db_r.close_snapshot(snap);
+                            local += 1;
+                            if local >= 400 {
+                                break;
+                            }
+                        }
+                        checks_ref.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
+                    })
+                })
+                .collect();
+            // Let writers finish, then signal readers to stop cleanly.
+            // (Writers join at scope end; give readers enough checks while writers run.)
+            while checks.load(std::sync::atomic::Ordering::Acquire) < 60 {
+                std::thread::yield_now();
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+            for h in reader_handles {
+                h.join().unwrap();
+            }
+        });
+        assert!(checks.load(std::sync::atomic::Ordering::Acquire) >= 300);
+        assert_eq!(
+            db.v.clock.publish_gate_writes(),
+            writes_before,
+            "lock-free snapshots during multi-row parallel writes must take 0 publish_gate.write()"
+        );
+    }
+
+    /// W19B (AC-NS.2.1): `Clock::reclaimed_floor` and `epoch_slots` GC never reclaim versions
+    /// visible to an open snapshot or leased `snapshot_at` pin while lock-free `seal_if_dirty()`
+    /// advances `visible` across parallel commits.
+    #[test]
+    fn w19b_lock_free_seal_reclaimed_floor_and_snapshot_at_pin_protect_versions() {
+        let disk = Arc::new(Simulated::new(193, 2).unwrap());
+        let db = Database::open(disk, 16 << 20, 2, cmp).unwrap();
+        let mut d = Descender::new();
+        {
+            let mut t0 = db.begin().unwrap();
+            db.put(&mut d, &mut t0, 0, b"hot", b"v0").unwrap();
+            db.commit(t0, &mut d, db.lane(), true).unwrap();
+        }
+        let ts_v1 = {
+            let mut t1 = db.begin().unwrap();
+            db.put(&mut d, &mut t1, 0, b"hot", b"v1").unwrap();
+            let (ts, _) = db
+                .commit_opt_with_routed_in_place(
+                    &mut t1,
+                    &mut d,
+                    CommitDurability::Deferred,
+                    None::<fn() -> Result<()>>,
+                )
+                .unwrap();
+            ts
+        };
+        // Lock-free seal brings `ts_v1` into `visible` without `publish_gate.write()`.
+        let writes_before = db.v.clock.publish_gate_writes();
+        let open_snap = db.snapshot().unwrap();
+        assert!(open_snap.start >= ts_v1);
+        let (pin_slot, pin_snap) =
+            db.v.clock
+                .snapshot_at(open_snap.start)
+                .unwrap()
+                .expect("snapshot_at must pin newly visible parallel ts");
+        assert_eq!(db.v.clock.publish_gate_writes(), writes_before);
+
+        // Overwrite `hot` 80 times in parallel commits interleaved with lock-free seals & GC.
+        for i in 2..=81u64 {
+            let mut tw = db.begin().unwrap();
+            db.put(&mut d, &mut tw, 0, b"hot", format!("v{i}").as_bytes())
+                .unwrap();
+            let _ = db
+                .commit_opt_with_routed_in_place(
+                    &mut tw,
+                    &mut d,
+                    CommitDurability::Deferred,
+                    None::<fn() -> Result<()>>,
+                )
+                .unwrap();
+            let _ = db.v.clock.seal_if_dirty();
+            let _ = db.v.collect(&mut d).unwrap();
+        }
+        assert_eq!(
+            db.get(&mut d, &open_snap, 0, b"hot").unwrap().as_deref(),
+            Some(b"v1".as_slice()),
+            "open snapshot must never lose its version to GC"
+        );
+        assert_eq!(
+            db.get(&mut d, &pin_snap, 0, b"hot").unwrap().as_deref(),
+            Some(b"v1".as_slice()),
+            "snapshot_at pin must never lose its version to GC"
+        );
+
+        // Drop `open_snap`, keep `pin_snap` active: `pin_snap` alone must still block GC.
+        db.close_snapshot(open_snap);
+        let _ = db.v.collect(&mut d).unwrap();
+        assert_eq!(
+            db.get(&mut d, &pin_snap, 0, b"hot").unwrap().as_deref(),
+            Some(b"v1".as_slice()),
+            "leased snapshot_at pin alone must hold reclaimed_floor back"
+        );
+
+        // Release `pin_snap`: now GC reclaims past `ts_v1`, and `snapshot_at(ts_v1)` returns None.
+        let pinned_ts = pin_snap.start;
+        db.v.clock.close_snapshot_slot(pin_slot);
+        db.flush_durable_through(db.v.clock.newest_committed())
+            .unwrap();
+        let _ = db.v.collect(&mut d).unwrap();
+        assert!(
+            db.v.clock.snapshot_at(pinned_ts).unwrap().is_none(),
+            "after releasing both pins and collecting, reclaimed_floor must pass pinned_ts"
+        );
+        let latest = db.snapshot().unwrap();
+        assert_eq!(
+            db.get(&mut d, &latest, 0, b"hot").unwrap().as_deref(),
+            Some(b"v81".as_slice())
+        );
+        db.close_snapshot(latest);
+    }
+
+    /// W19B (T-T1.3.1): lock-free `seal_if_dirty()` advances in-memory `visible` across parallel
+    /// commits without dropping `epoch_dirty` or lowering `seal_fence()`. Expect: a power cut
+    /// BEFORE `Op::EpochSeal` flush recovers strictly the pre-epoch durable prefix, while a power
+    /// cut AFTER `Op::EpochSeal` flush recovers 100% of the parallel commits across all lanes.
+    #[test]
+    fn w19b_lock_free_seal_epoch_seal_crash_recovery_exact_prefix() {
+        // Phase 1: crash BEFORE `Op::EpochSeal` flush — unsealed parallel commits must NOT replay
+        // even after lock-free `seal_if_dirty()` made them visible in memory.
+        {
+            let disk = Arc::new(Simulated::new(194, 4).unwrap());
+            let db = Arc::new(Database::open(disk.clone(), 16 << 20, 4, cmp).unwrap());
+            let mut d = Descender::new();
+            let base_ts = {
+                let mut t = db.begin().unwrap();
+                db.put(&mut d, &mut t, 0, b"base", b"durable").unwrap();
+                db.commit(t, &mut d, db.lane(), true).unwrap()
+            };
+            let writes_before = db.v.clock.publish_gate_writes();
+            let mut max_par_ts = 0u64;
+            let par_results: Vec<(Vec<u8>, Vec<u8>, Ts)> = std::thread::scope(|s| {
+                let hs: Vec<_> = (0..4usize)
+                    .map(|w| {
+                        let db_t = Arc::clone(&db);
+                        s.spawn(move || {
+                            let mut td = Descender::new();
+                            let mut out = Vec::new();
+                            for i in 0..8u32 {
+                                let k = format!("unsealed-{w}-{i}").into_bytes();
+                                let v = format!("val-{w}-{i}").into_bytes();
+                                let mut tx = db_t.begin().unwrap();
+                                db_t.put(&mut td, &mut tx, 0, &k, &v).unwrap();
+                                let (ts, _) = db_t
+                                    .commit_opt_with_routed_in_place(
+                                        &mut tx,
+                                        &mut td,
+                                        CommitDurability::Deferred,
+                                        None::<fn() -> Result<()>>,
+                                    )
+                                    .unwrap();
+                                out.push((k, v, ts));
+                            }
+                            out
+                        })
+                    })
+                    .collect();
+                hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+            });
+            for &(_, _, ts) in &par_results {
+                max_par_ts = max_par_ts.max(ts);
+            }
+            let vis = db.v.clock.seal_if_dirty();
+            assert!(vis >= max_par_ts);
+            assert_eq!(db.v.clock.publish_gate_writes(), writes_before);
+            assert!(
+                db.v.clock.seal_fence() <= base_ts,
+                "seal_fence {} must stay <= base_ts {} until Op::EpochSeal is durable",
+                db.v.clock.seal_fence(),
+                base_ts
+            );
+            assert_eq!(db.durable_published(), base_ts);
+            drop(db);
+
+            disk.power_cut().unwrap();
+            let reopened = Database::open(disk, 16 << 20, 4, cmp).unwrap();
+            let snap = reopened.snapshot().unwrap();
+            assert_eq!(
+                reopened.get(&mut d, &snap, 0, b"base").unwrap().as_deref(),
+                Some(b"durable".as_slice())
+            );
+            for (k, _, _) in &par_results {
+                assert_eq!(
+                    reopened.get(&mut d, &snap, 0, k).unwrap(),
+                    None,
+                    "unsealed parallel commit must not survive power cut before Op::EpochSeal"
+                );
+            }
+            reopened.close_snapshot(snap);
+        }
+
+        // Phase 2: crash AFTER `Op::EpochSeal` flush — 100% of parallel commits must recover.
+        {
+            let disk = Arc::new(Simulated::new(195, 4).unwrap());
+            let db = Arc::new(Database::open(disk.clone(), 16 << 20, 4, cmp).unwrap());
+            let mut d = Descender::new();
+            {
+                let mut t = db.begin().unwrap();
+                db.put(&mut d, &mut t, 0, b"base", b"durable").unwrap();
+                db.commit(t, &mut d, db.lane(), true).unwrap();
+            }
+            let par_results: Vec<(Vec<u8>, Vec<u8>, Ts)> = std::thread::scope(|s| {
+                let hs: Vec<_> = (0..4usize)
+                    .map(|w| {
+                        let db_t = Arc::clone(&db);
+                        s.spawn(move || {
+                            let mut td = Descender::new();
+                            let mut out = Vec::new();
+                            for i in 0..8u32 {
+                                let k = format!("sealed-{w}-{i}").into_bytes();
+                                let v = format!("val-{w}-{i}").into_bytes();
+                                let mut tx = db_t.begin().unwrap();
+                                db_t.put(&mut td, &mut tx, 0, &k, &v).unwrap();
+                                let (ts, _) = db_t
+                                    .commit_opt_with_routed_in_place(
+                                        &mut tx,
+                                        &mut td,
+                                        CommitDurability::Deferred,
+                                        None::<fn() -> Result<()>>,
+                                    )
+                                    .unwrap();
+                                // Interleave lock-free seals during the parallel epoch!
+                                let _ = db_t.v.clock.seal_if_dirty();
+                                out.push((k, v, ts));
+                            }
+                            out
+                        })
+                    })
+                    .collect();
+                hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+            });
+            let max_par_ts = par_results.iter().map(|(_, _, ts)| *ts).max().unwrap_or(0);
+            db.flush_durable_through(max_par_ts).unwrap();
+            assert!(db.durable_published() >= max_par_ts);
+            drop(db);
+
+            disk.power_cut().unwrap();
+            let reopened = Database::open(disk, 16 << 20, 4, cmp).unwrap();
+            let snap = reopened.snapshot().unwrap();
+            assert_eq!(
+                reopened.get(&mut d, &snap, 0, b"base").unwrap().as_deref(),
+                Some(b"durable".as_slice())
+            );
+            for (k, v, _) in &par_results {
+                assert_eq!(
+                    reopened.get(&mut d, &snap, 0, k).unwrap().as_deref(),
+                    Some(v.as_slice()),
+                    "sealed parallel commit must survive power cut after Op::EpochSeal"
+                );
+            }
+            reopened.close_snapshot(snap);
+        }
     }
 }

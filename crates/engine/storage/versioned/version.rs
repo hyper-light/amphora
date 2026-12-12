@@ -602,25 +602,64 @@ impl<T> std::ops::Deref for CachePadded<T> {
     }
 }
 
-/// The commit clock, the transactions in flight and the snapshots open.
+/// Sentinel stored in [`ParEpochLane::committing_ts`] when no parallel commit is inside the
+/// per-lane status-publish window. Strictly greater than every valid commit timestamp
+/// (`< STATUS_PENDING_BIT`).
+const PAR_COMMIT_IDLE: u64 = STATUS_PENDING_BIT;
+
+/// High bit armed on [`ParEpochLane::committing_ts`] by a lock-free [`Clock::seal_if_dirty`]
+/// caller or contended lane claimer waiting event-driven for the active commit to finish.
+const PAR_COMMIT_WAITER: u64 = 1u64 << 63;
+
 /// Per-thread cache-line-isolated parallel epoch sequencer lane (`no-shared-writes`, `T-T1.3.1`).
+/// Lane `idx` allocates strictly ascending timestamps in residue class `ts & (L - 1) == idx`,
+/// guaranteeing cross-lane uniqueness without any shared write or stop-the-world lock.
 #[repr(align(128))]
 struct ParEpochLane {
-    /// Monotonic 0-based commit sequence within the active parallel epoch.
-    local_seq: AtomicU64,
-    /// Highest commit timestamp stamped by this lane in the active parallel epoch (`0` when idle).
-    max_ts: AtomicU64,
+    /// Strictly ascending next timestamp candidate on this lane (`next_ts & (L - 1) == lane_idx`).
+    next_ts: AtomicU64,
+    /// Highest commit timestamp stamped by this lane in the active parallel epoch (`0` when idle
+    /// or after [`Clock::seal_locked`] folds the epoch into `visible`).
+    committed_max: AtomicU64,
+    /// Lower bound `lo` (`< PAR_COMMIT_IDLE`) while a writer holds this lane across the
+    /// `[min_parallel_ts load .. commit_pending_open]` Dekker window, or [`PAR_COMMIT_IDLE`] when
+    /// idle. Bit 63 ([`PAR_COMMIT_WAITER`]) is armed by event-driven waiters.
+    committing_ts: AtomicU64,
     /// Cumulative write commits published on this lane across all epochs (never reset on seal;
     /// read only on cold `DurableFlusher` regroup checks).
     commits: AtomicU64,
 }
 
 impl ParEpochLane {
-    fn new() -> Self {
+    fn new(lane_idx: usize) -> Self {
         Self {
-            local_seq: AtomicU64::new(0),
-            max_ts: AtomicU64::new(0),
+            next_ts: AtomicU64::new(u64::try_from(lane_idx).unwrap_or(0)),
+            committed_max: AtomicU64::new(0),
+            committing_ts: AtomicU64::new(PAR_COMMIT_IDLE),
             commits: AtomicU64::new(0),
+        }
+    }
+}
+
+/// RAII claim over one [`ParEpochLane`]'s status-publish Dekker window: releases
+/// [`ParEpochLane::committing_ts`] back to [`PAR_COMMIT_IDLE`] on drop and wakes any event-driven
+/// waiter if [`PAR_COMMIT_WAITER`] was armed.
+struct ParLaneClaim<'a> {
+    clock: &'a Clock,
+    lane_idx: usize,
+    lane: &'a ParEpochLane,
+    lo: u64,
+}
+
+impl Drop for ParLaneClaim<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = self
+            .lane
+            .committing_ts
+            .swap(PAR_COMMIT_IDLE, Ordering::AcqRel);
+        if (prev & PAR_COMMIT_WAITER) != 0 {
+            self.clock.notify_par_commit_waiters();
         }
     }
 }
@@ -675,10 +714,19 @@ pub struct Clock {
     /// Cumulative write commits published on the exclusive/combiner path (cold path only).
     serial_commits: CachePadded<AtomicU64>,
     /// Per-thread cache-line-isolated parallel epoch lanes assigning disjoint strictly ascending
-    /// timestamps (`epoch_base + 2 + (local_seq << par_lane_shift) + lane_idx`) with zero global
-    /// shared cache-line writes per commit (`no-shared-writes`, `T-T1.3.1`).
+    /// residue-class timestamps (`ts & par_lane_mask == lane_idx`, `ts >= min_parallel_ts`) with
+    /// zero global shared cache-line writes per commit (`no-shared-writes`, `T-T1.3.1`).
     par_lanes: Box<[ParEpochLane]>,
-    par_lane_shift: u32,
+    par_lane_mask: u64,
+    /// Monotonic lower bound for future parallel commit timestamps (`>= epoch_base + 2` so
+    /// `epoch_base + 1` stays empty for `Op::EpochSeal` recovery). Read-only shared L1 cache line
+    /// during unsealed parallel bursts; raised monotonically by lock-free [`Clock::seal_if_dirty`]
+    /// and under `publish_gate.write()` on epoch/serial transitions.
+    min_parallel_ts: CachePadded<AtomicU64>,
+    /// Event-driven waiter synchronization for the rare race where [`Clock::seal_if_dirty`] or a
+    /// colliding lane claimer encounters an in-flight [`ParEpochLane::committing_ts`] window.
+    par_commit_wait_lock: parking_lot::Mutex<()>,
+    par_commit_wait_cv: parking_lot::Condvar,
     /// Sealed commit timestamp right before the active parallel epoch began (read-only shared
     /// cache line throughout the epoch; updated exclusively under `publish_gate.write()`).
     epoch_base: CachePadded<AtomicU64>,
@@ -819,11 +867,17 @@ pub(super) fn contention_shard_count() -> usize {
     })
 }
 
+/// Bit 0 of each [`ShardedGate`] shard word: armed by an exclusive writer waiting event-driven for
+/// active shared holders on that shard to finish.
+const SHARDED_GATE_WAITER: usize = 1;
+/// Increment per active shared holder on a [`ShardedGate`] shard (`bits 1..`).
+const SHARDED_GATE_READER: usize = 2;
+
 /// Exact heap bytes allocated by one [`ShardedGate`]'s shard slice (`contention_shard_count() *
-/// size_of::<CachePadded<RwLock<()>>>()`).
+/// size_of::<CachePadded<AtomicUsize>>()`).
 fn sharded_gate_heap_bytes() -> Result<u64> {
     contention_shard_count()
-        .checked_mul(size_of::<CachePadded<RwLock<()>>>())
+        .checked_mul(size_of::<CachePadded<AtomicUsize>>())
         .and_then(|bytes| u64::try_from(bytes).ok())
         .ok_or(LimboError::IntegerOverflow)
 }
@@ -844,19 +898,43 @@ pub(super) fn thread_stripe_index(shards: usize) -> usize {
     }
 }
 
-/// Cache-line-sharded reader-writer gate (`no-shared-writes`): in steady state readers lock only
-/// their thread's local L1-resident shard with zero cross-core atomic bouncing; exclusive writers
-/// serialize on `exclusive`, raise `exclusive_active` with a `SeqCst` Dekker fence, and drain each
-/// shard in place with zero heap allocations, zero `Arc`s, zero TLS, and zero recursion
-/// (`CLAUDE.md §11`, `CLAUDE.md §12`).
+/// Cache-line-sharded reader-writer gate (`no-shared-writes`, `event-driven`): in steady state
+/// shared holders increment only their thread's local L1-resident atomic counter with zero
+/// cross-core bouncing; exclusive writers serialize on `exclusive`, raise `exclusive_active` with
+/// a `SeqCst` Dekker fence, and skip idle shards via pure read-only `Acquire` loads (zero RMWs or
+/// cache-line invalidations on idle shards), parking on `drain_cv` only if a shard is active.
 pub(super) struct ShardedGate {
     exclusive_active: CachePadded<AtomicBool>,
     exclusive: CachePadded<RwLock<()>>,
-    shards: Box<[CachePadded<RwLock<()>>]>,
+    shards: Box<[CachePadded<AtomicUsize>]>,
+    drain_lock: parking_lot::Mutex<()>,
+    drain_cv: parking_lot::Condvar,
+}
+
+enum ShardedGateReadInner<'a> {
+    Shard {
+        gate: &'a ShardedGate,
+        shard: &'a AtomicUsize,
+    },
+    Exclusive {
+        _guard: RwLockReadGuard<'a, ()>,
+    },
 }
 
 pub(super) struct ShardedGateReadGuard<'a> {
-    _guard: RwLockReadGuard<'a, ()>,
+    inner: ShardedGateReadInner<'a>,
+}
+
+impl Drop for ShardedGateReadGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let ShardedGateReadInner::Shard { gate, shard } = self.inner {
+            let prev = shard.fetch_sub(SHARDED_GATE_READER, Ordering::AcqRel);
+            if prev == (SHARDED_GATE_READER | SHARDED_GATE_WAITER) {
+                gate.notify_drain();
+            }
+        }
+    }
 }
 
 pub(super) struct ShardedGateWriteGuard<'a> {
@@ -873,12 +951,14 @@ impl Drop for ShardedGateWriteGuard<'_> {
 impl ShardedGate {
     pub(super) fn new() -> Self {
         let shards = (0..contention_shard_count())
-            .map(|_| CachePadded(RwLock::new(())))
+            .map(|_| CachePadded(AtomicUsize::new(0)))
             .collect();
         Self {
             exclusive_active: CachePadded(AtomicBool::new(false)),
             exclusive: CachePadded(RwLock::new(())),
             shards,
+            drain_lock: parking_lot::Mutex::new(()),
+            drain_cv: parking_lot::Condvar::new(),
         }
     }
 
@@ -887,16 +967,28 @@ impl ShardedGate {
         if !self.exclusive_active.load(Ordering::Acquire) {
             let idx = thread_stripe_index(self.shards.len());
             if let Some(shard) = self.shards.get(idx).or_else(|| self.shards.first()) {
-                let guard = shard.read();
-                atomic::fence(Ordering::SeqCst);
-                if !self.exclusive_active.load(Ordering::Acquire) {
-                    return ShardedGateReadGuard { _guard: guard };
+                let prev = shard.0.fetch_add(SHARDED_GATE_READER, Ordering::AcqRel);
+                if prev <= usize::MAX.saturating_sub(SHARDED_GATE_READER) {
+                    atomic::fence(Ordering::SeqCst);
+                    if !self.exclusive_active.load(Ordering::Acquire) {
+                        return ShardedGateReadGuard {
+                            inner: ShardedGateReadInner::Shard {
+                                gate: self,
+                                shard: &shard.0,
+                            },
+                        };
+                    }
                 }
-                drop(guard);
+                let after = shard.0.fetch_sub(SHARDED_GATE_READER, Ordering::AcqRel);
+                if after == (SHARDED_GATE_READER | SHARDED_GATE_WAITER) {
+                    self.notify_drain();
+                }
             }
         }
         ShardedGateReadGuard {
-            _guard: self.exclusive.read(),
+            inner: ShardedGateReadInner::Exclusive {
+                _guard: self.exclusive.read(),
+            },
         }
     }
 
@@ -909,9 +1001,30 @@ impl ShardedGate {
         self.exclusive_active.store(true, Ordering::Release);
         atomic::fence(Ordering::SeqCst);
         for shard in &self.shards {
-            drop(shard.write());
+            if (shard.0.load(Ordering::Acquire) & !SHARDED_GATE_WAITER) == 0 {
+                continue;
+            }
+            self.wait_shard_drained(&shard.0);
         }
         guard
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wait_shard_drained(&self, shard: &AtomicUsize) {
+        let mut lock = self.drain_lock.lock();
+        shard.fetch_or(SHARDED_GATE_WAITER, Ordering::AcqRel);
+        while (shard.load(Ordering::Acquire) & !SHARDED_GATE_WAITER) != 0 {
+            self.drain_cv.wait(&mut lock);
+        }
+        shard.fetch_and(!SHARDED_GATE_WAITER, Ordering::Release);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn notify_drain(&self) {
+        let _lock = self.drain_lock.lock();
+        self.drain_cv.notify_one();
     }
 }
 
@@ -6509,9 +6622,8 @@ impl Clock {
             .map(|_| CachePadded(Mutex::new(FxHashMap::default())))
             .collect();
         let par_lane_count = contention_shard_count();
-        let par_lanes: Box<[ParEpochLane]> =
-            (0..par_lane_count).map(|_| ParEpochLane::new()).collect();
-        let par_lane_shift = par_lane_count.trailing_zeros();
+        let par_lanes: Box<[ParEpochLane]> = (0..par_lane_count).map(ParEpochLane::new).collect();
+        let par_lane_mask = u64::try_from(par_lane_count.saturating_sub(1)).unwrap_or(0);
         Self {
             visible: CachePadded(AtomicU64::new(0)),
             committed_floor: CachePadded(AtomicU64::new(0)),
@@ -6527,7 +6639,10 @@ impl Clock {
             publish_gate_writes: CachePadded(AtomicU64::new(0)),
             serial_commits: CachePadded(AtomicU64::new(0)),
             par_lanes,
-            par_lane_shift,
+            par_lane_mask,
+            min_parallel_ts: CachePadded(AtomicU64::new(2)),
+            par_commit_wait_lock: parking_lot::Mutex::new(()),
+            par_commit_wait_cv: parking_lot::Condvar::new(),
             epoch_base: CachePadded(AtomicU64::new(0)),
             pending_seal_from: CachePadded(AtomicU64::new(u64::MAX)),
             seal_in_flight: CachePadded(AtomicU64::new(0)),
@@ -7588,7 +7703,7 @@ impl Clock {
         let unsealed = self
             .par_lanes
             .iter()
-            .map(|lane| lane.max_ts.load(Ordering::Acquire))
+            .map(|lane| lane.committed_max.load(Ordering::Acquire))
             .max()
             .unwrap_or(0);
         std::sync::atomic::fence(Ordering::SeqCst);
@@ -7633,63 +7748,208 @@ impl Clock {
         self.durable_commits.fetch_max(commits, Ordering::Release);
     }
 
-    /// Assigns a unique strictly ascending per-lane timestamp within the active parallel epoch
-    /// under `publish_gate.read()` with zero shared cache-line writes (`no-shared-writes`).
-    /// Leaves `epoch_base + 1` empty so an unsealed/torn tail epoch is never replayed by the
-    /// legacy contiguous `ts == prev + 1` recovery rule (`T-T1.3.1`).
     #[inline]
-    fn allocate_parallel_ts(&self) -> Result<Ts> {
-        let lane_idx = thread_stripe_index(self.par_lanes.len());
-        let lane = self.par_lanes.get(lane_idx).ok_or_else(|| {
-            LimboError::InternalError("versioned storage: missing parallel epoch lane".into())
-        })?;
-        let base = self.epoch_base.load(Ordering::Acquire);
-        let seq = lane.local_seq.fetch_add(1, Ordering::Relaxed);
-        // `checked_shl` only refuses shifts of 64 or more; a sequence whose high bits the shift
-        // would drop is refused too.
-        let shifted = (seq.leading_zeros() >= self.par_lane_shift)
-            .then(|| seq.checked_shl(self.par_lane_shift))
-            .flatten()
-            .ok_or(LimboError::IntegerOverflow)?;
+    fn round_up_to_lane(&self, base: Ts, lane_idx: usize) -> Result<Ts> {
         let lane_u64 = u64::try_from(lane_idx).map_err(|_| LimboError::IntegerOverflow)?;
-        let ts = base
-            .checked_add(2)
-            .and_then(|v| v.checked_add(shifted))
-            .and_then(|v| v.checked_add(lane_u64))
-            .ok_or(LimboError::IntegerOverflow)?;
+        let rem = base & self.par_lane_mask;
+        let delta = lane_u64.wrapping_sub(rem) & self.par_lane_mask;
+        base.checked_add(delta).ok_or(LimboError::IntegerOverflow)
+    }
+
+    #[inline]
+    fn next_lane_ts(&self, lane: &ParEpochLane, lane_idx: usize, min_ts: Ts) -> Result<(Ts, Ts)> {
+        let cur = lane.next_ts.load(Ordering::Relaxed);
+        let ts = if cur >= min_ts {
+            cur
+        } else {
+            self.round_up_to_lane(min_ts, lane_idx)?
+        };
         if ts >= TX || ts >= STATUS_PENDING_BIT {
             return Err(LimboError::IntegerOverflow);
         }
-        if lane.max_ts.load(Ordering::Relaxed) < ts {
-            lane.max_ts.fetch_max(ts, Ordering::Release);
+        let stride =
+            u64::try_from(self.par_lanes.len()).map_err(|_| LimboError::IntegerOverflow)?;
+        let next = ts.checked_add(stride).ok_or(LimboError::IntegerOverflow)?;
+        Ok((ts, next))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn notify_par_commit_waiters(&self) {
+        let _lock = self.par_commit_wait_lock.lock();
+        self.par_commit_wait_cv.notify_all();
+    }
+
+    #[inline]
+    fn claim_parallel_lane(&self) -> Result<ParLaneClaim<'_>> {
+        let len = self.par_lanes.len();
+        let preferred = thread_stripe_index(len);
+        let lo = self.min_parallel_ts.load(Ordering::Acquire);
+        if let Some(lane) = self.par_lanes.get(preferred) {
+            if lane
+                .committing_ts
+                .compare_exchange(PAR_COMMIT_IDLE, lo, Ordering::SeqCst, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(ParLaneClaim {
+                    clock: self,
+                    lane_idx: preferred,
+                    lane,
+                    lo,
+                });
+            }
         }
-        lane.commits.fetch_add(1, Ordering::Release);
+        self.claim_parallel_lane_cold(preferred)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn claim_parallel_lane_cold(&self, preferred: usize) -> Result<ParLaneClaim<'_>> {
+        let len = self.par_lanes.len();
+        if len == 0 {
+            return Err(LimboError::InternalError(
+                "versioned storage: missing parallel epoch lane".into(),
+            ));
+        }
+        loop {
+            let lo = self.min_parallel_ts.load(Ordering::Acquire);
+            for off in 0..len {
+                let raw = preferred.saturating_add(off);
+                let idx = if raw >= len {
+                    raw.saturating_sub(len)
+                } else {
+                    raw
+                };
+                let Some(lane) = self.par_lanes.get(idx) else {
+                    continue;
+                };
+                if lane
+                    .committing_ts
+                    .compare_exchange(PAR_COMMIT_IDLE, lo, Ordering::SeqCst, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return Ok(ParLaneClaim {
+                        clock: self,
+                        lane_idx: idx,
+                        lane,
+                        lo,
+                    });
+                }
+            }
+            let Some(lane) = self.par_lanes.get(preferred) else {
+                return Err(LimboError::InternalError(
+                    "versioned storage: missing parallel epoch lane".into(),
+                ));
+            };
+            let mut lock = self.par_commit_wait_lock.lock();
+            loop {
+                let cur = lane.committing_ts.load(Ordering::Acquire);
+                if cur == PAR_COMMIT_IDLE {
+                    break;
+                }
+                if (cur & PAR_COMMIT_WAITER) == 0
+                    && lane
+                        .committing_ts
+                        .compare_exchange(
+                            cur,
+                            cur | PAR_COMMIT_WAITER,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_err()
+                {
+                    continue;
+                }
+                self.par_commit_wait_cv.wait(&mut lock);
+                break;
+            }
+        }
+    }
+
+    /// Allocates a strictly unique parallel epoch timestamp `>= min_parallel_ts` on this thread's
+    /// cache-line-isolated lane and finalizes `txn_id`'s committed status inside a per-lane Dekker
+    /// window (`no-shared-writes`, `T-T1.3.1`), allowing concurrent [`Clock::seal_if_dirty`]
+    /// callers to advance `visible` lock-free without acquiring `publish_gate.write()`.
+    #[inline]
+    fn commit_parallel_status(&self, txn_id: u64) -> Result<Ts> {
+        let claim = self.claim_parallel_lane()?;
+        let min_ts = self.min_parallel_ts.load(Ordering::SeqCst).max(claim.lo);
+        let (ts, next_candidate) = self.next_lane_ts(claim.lane, claim.lane_idx, min_ts)?;
+        // Publish `epoch_dirty`, `any_parallel`, and `committed_max` before `commit_pending_open`
+        // while `claim` holds `committing_ts <= ts`:
+        // - `seal_fence()` always sees `epoch_dirty == true` before `visible` can reach `ts`.
+        // - Any reader observing `Writer::Committed(ts)` via `NewerCommitted` or `follow` is
+        //   guaranteed to observe `committed_max >= ts` in `seal_if_dirty()`.
+        // - Concurrent `seal_if_dirty()` waits for `claim` to drop before publishing `visible >= ts`.
+        if !self.epoch_dirty.load(Ordering::Acquire) {
+            self.epoch_dirty.store(true, Ordering::Release);
+        }
+        if !self.any_parallel.load(Ordering::Acquire) {
+            self.any_parallel.store(true, Ordering::Release);
+        }
+        claim.lane.next_ts.store(next_candidate, Ordering::Relaxed);
+        let prev_max = claim.lane.committed_max.load(Ordering::Relaxed);
+        claim.lane.committed_max.store(ts, Ordering::Release);
+        if let Err(e) = self.statuses.commit_pending_open(txn_id ^ TX, ts) {
+            claim.lane.committed_max.store(prev_max, Ordering::Release);
+            return Err(e);
+        }
+        let commits = claim.lane.commits.load(Ordering::Relaxed).saturating_add(1);
+        claim.lane.commits.store(commits, Ordering::Release);
         Ok(ts)
     }
 
-    /// Folds all unsealed parallel commits across `par_lanes` into `visible`, `epoch_base`, and
-    /// `parallel_max_ts` under `publish_gate.write()` (guaranteeing every parallel writer has
-    /// exited `publish_gate.read()` and finished both `TxnStatusTable` and thread-local redo
-    /// stripe appends).
+    /// Test helper allocating a parallel epoch timestamp under caller-held `publish_gate.read()`.
+    #[cfg(test)]
+    fn allocate_parallel_ts(&self) -> Result<Ts> {
+        let claim = self.claim_parallel_lane()?;
+        let min_ts = self.min_parallel_ts.load(Ordering::SeqCst).max(claim.lo);
+        let (ts, next_candidate) = self.next_lane_ts(claim.lane, claim.lane_idx, min_ts)?;
+        claim.lane.next_ts.store(next_candidate, Ordering::Relaxed);
+        claim.lane.committed_max.store(ts, Ordering::Release);
+        let commits = claim.lane.commits.load(Ordering::Relaxed).saturating_add(1);
+        claim.lane.commits.store(commits, Ordering::Release);
+        Ok(ts)
+    }
+
+    /// Publishes a serialized batch timestamp under caller-held `publish_gate.write()`, advancing
+    /// `epoch_base`, `min_parallel_ts` (`>= ts + 2` so `ts + 1` stays empty for the next parallel
+    /// epoch), and `visible` monotonically.
+    #[inline]
+    fn publish_serial_locked(&self, _guard: &ShardedGateWriteGuard<'_>, ts: Ts) {
+        self.epoch_base.store(ts, Ordering::Release);
+        self.min_parallel_ts
+            .fetch_max(ts.saturating_add(2), Ordering::Release);
+        self.visible.fetch_max(ts, Ordering::SeqCst);
+    }
+
+    /// Folds all unsealed parallel commits across `par_lanes` into `visible`, `epoch_base`,
+    /// `min_parallel_ts`, `pending_seal_from`, and `parallel_max_ts` under `publish_gate.write()`
+    /// (guaranteeing every parallel writer has exited `publish_gate.read()` and finished both
+    /// `TxnStatusTable` and thread-local redo stripe appends).
     #[inline]
     fn seal_locked(&self, _guard: &ShardedGateWriteGuard<'_>) -> Ts {
         let mut last = self.visible.load(Ordering::Acquire);
         if self.epoch_dirty.load(Ordering::Acquire) {
             let prev_base = self.epoch_base.load(Ordering::Acquire);
             // `publish_gate.write()` holds every parallel writer out, so no lane changes between
-            // this read and the zeroing below.
+            // this read and the zeroing below. Lock-free `seal_if_dirty()` may have already
+            // advanced `visible` into `(prev_base, max_ts]`, so compare against `prev_base`.
             let max_ts = self
                 .par_lanes
                 .iter()
-                .map(|lane| lane.max_ts.load(Ordering::Acquire))
+                .map(|lane| lane.committed_max.load(Ordering::Acquire))
                 .fold(last, Ts::max);
-            if max_ts > last {
-                // Before `visible`, so `advance_durable` never sees the epoch published without
-                // its pending seal.
+            if max_ts > prev_base {
+                // Before `visible`/`epoch_base` and before clearing `epoch_dirty`, so
+                // `advance_durable` / `seal_fence` never sees the epoch cleared without its
+                // pending seal.
                 self.pending_seal_from
                     .fetch_min(prev_base, Ordering::AcqRel);
-                self.visible.store(max_ts, Ordering::SeqCst);
+                self.visible.fetch_max(max_ts, Ordering::SeqCst);
                 self.epoch_base.store(max_ts, Ordering::Release);
+                self.min_parallel_ts
+                    .fetch_max(max_ts.saturating_add(2), Ordering::Release);
                 if max_ts > self.parallel_max_ts.load(Ordering::Relaxed) {
                     self.parallel_max_ts.store(max_ts, Ordering::Release);
                 }
@@ -7698,23 +7958,76 @@ impl Clock {
             // Only after `visible` holds the epoch, so `newest_committed` never reads a lane
             // zeroed while `visible` still lacks its commits.
             for lane in &self.par_lanes {
-                lane.max_ts.store(0, Ordering::Release);
-                lane.local_seq.store(0, Ordering::Release);
+                lane.committed_max.store(0, Ordering::Release);
             }
             self.epoch_dirty.store(false, Ordering::Release);
         }
         last
     }
 
-    /// Seals any active parallel commit epoch into `visible` (1 `Acquire` load when clean).
+    /// Advances `visible` lock-free to a prefix-complete watermark covering every parallel commit
+    /// that completed before this call began (1 `Acquire` load when clean; zero
+    /// `publish_gate.write()` acquisitions when dirty). Preserves `epoch_dirty` and `epoch_base`
+    /// so [`Clock::seal_fence`] keeps clamping `durable_visible` until
+    /// [`Clock::seal_for_durable_flush`] writes and syncs `Op::EpochSeal`.
     #[inline]
     pub(crate) fn seal_if_dirty(&self) -> Ts {
         if !self.epoch_dirty.load(Ordering::Acquire) {
             return self.visible.load(Ordering::Acquire);
         }
-        let guard = self.publish_gate.write();
-        self.publish_gate_writes.0.fetch_add(1, Ordering::Relaxed);
-        self.seal_locked(&guard)
+        self.seal_if_dirty_lock_free()
+    }
+
+    fn seal_if_dirty_lock_free(&self) -> Ts {
+        let mut target = 0u64;
+        for lane in &self.par_lanes {
+            target = target.max(lane.committed_max.load(Ordering::Acquire));
+        }
+        let vis = self.visible.load(Ordering::Acquire);
+        if target <= vis {
+            return vis;
+        }
+        let next_min = target.saturating_add(1);
+        if self.min_parallel_ts.load(Ordering::Acquire) < next_min {
+            self.min_parallel_ts.fetch_max(next_min, Ordering::SeqCst);
+        }
+        atomic::fence(Ordering::SeqCst);
+        for lane in &self.par_lanes {
+            let raw = lane.committing_ts.load(Ordering::Acquire);
+            if (raw & !PAR_COMMIT_WAITER) <= target {
+                self.wait_par_lane_past(lane, target);
+            }
+        }
+        if self.visible.load(Ordering::Acquire) < target {
+            self.visible.fetch_max(target, Ordering::SeqCst);
+        }
+        self.visible.load(Ordering::Acquire)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wait_par_lane_past(&self, lane: &ParEpochLane, target: Ts) {
+        let mut lock = self.par_commit_wait_lock.lock();
+        loop {
+            let cur = lane.committing_ts.load(Ordering::Acquire);
+            if (cur & !PAR_COMMIT_WAITER) > target {
+                return;
+            }
+            if (cur & PAR_COMMIT_WAITER) == 0
+                && lane
+                    .committing_ts
+                    .compare_exchange(
+                        cur,
+                        cur | PAR_COMMIT_WAITER,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+            {
+                continue;
+            }
+            self.par_commit_wait_cv.wait(&mut lock);
+        }
     }
 
     /// The `Op::EpochSeal` `(from_ts, seal_ts)` a durable flush must write next: the one already
@@ -7766,8 +8079,7 @@ impl Clock {
         self.seal_in_flight_commits
             .store(self.committed_commits(), Ordering::Release);
         self.seal_in_flight.store(seal_ts, Ordering::Release);
-        self.visible.store(seal_ts, Ordering::Release);
-        self.epoch_base.store(seal_ts, Ordering::Release);
+        self.publish_serial_locked(&guard, seal_ts);
         if seal_ts > self.parallel_max_ts.load(Ordering::Relaxed) {
             self.parallel_max_ts.store(seal_ts, Ordering::Release);
         }
@@ -7992,7 +8304,7 @@ impl Clock {
     /// back.
     #[cfg(test)]
     fn commit(&self, txn: &Txn, log: impl FnOnce(Ts, &RedoBuf) -> Result<()>) -> Result<Ts> {
-        let (_guard, last) = self.lock_publish_exclusive();
+        let (guard, last) = self.lock_publish_exclusive();
         let ts = last.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
         // Refused before it is logged: a status word holds commit timestamps below its pending bit.
         if ts >= TX || ts >= STATUS_PENDING_BIT {
@@ -8000,8 +8312,7 @@ impl Clock {
         }
         log(ts, &txn.redo)?;
         self.mark_committed_status_raw(txn.id, txn.overflow.as_ref(), ts)?;
-        self.epoch_base.store(ts, Ordering::Release);
-        self.visible.store(ts, Ordering::Release);
+        self.publish_serial_locked(&guard, ts);
         Ok(ts)
     }
 
@@ -8023,10 +8334,9 @@ impl Clock {
 
     /// After recovery: commits up to `ts` are in, published, and the next is after it.
     pub fn recovered(&self, ts: Ts) {
-        let (_guard, cur) = self.lock_publish_exclusive();
+        let (guard, cur) = self.lock_publish_exclusive();
         let next = cur.max(ts);
-        self.epoch_base.store(next, Ordering::Release);
-        self.visible.store(next, Ordering::Release);
+        self.publish_serial_locked(&guard, next);
         self.durable_commits
             .fetch_max(self.committed_commits(), Ordering::Release);
     }
@@ -17240,7 +17550,7 @@ impl Versioned {
             // never stretches how long committers spin.
             let pass_start;
             let batch_freed = {
-                let (_pub_guard, last) = self.clock.lock_publish_exclusive();
+                let (pub_guard, last) = self.clock.lock_publish_exclusive();
                 let in_open_epoch = self.clock.has_pending_seal();
                 let mut recent = self.recent.write();
                 pass_start = Instant::now();
@@ -17357,8 +17667,7 @@ impl Versioned {
                         }
                         redo.note_published(batch_ts);
                     }
-                    self.clock.epoch_base.store(batch_ts, Ordering::Release);
-                    self.clock.visible.store(batch_ts, Ordering::Release);
+                    self.clock.publish_serial_locked(&pub_guard, batch_ts);
                 }
                 batch_freed
             };
@@ -17736,7 +18045,7 @@ impl Versioned {
                                 }
                             }
                         };
-                        let ts = match self.clock.allocate_parallel_ts() {
+                        let ts = match self.clock.commit_parallel_status(txn.id) {
                             Ok(ts) => ts,
                             Err(e) => {
                                 drop(pub_shared);
@@ -17744,19 +18053,8 @@ impl Versioned {
                                 return Ok(());
                             }
                         };
-                        if let Err(e) = self.clock.statuses.commit_pending_open(txn.id ^ TX, ts) {
-                            drop(pub_shared);
-                            fused_outcome = Some(Err(e));
-                            return Ok(());
-                        }
                         let turn = redo.current_turn();
                         let parity = redo.current_parity();
-                        if !self.clock.epoch_dirty.load(Ordering::Acquire) {
-                            self.clock.epoch_dirty.store(true, Ordering::Release);
-                        }
-                        if !self.clock.any_parallel.load(Ordering::Acquire) {
-                            self.clock.any_parallel.store(true, Ordering::Release);
-                        }
                         let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
                         let append_res = redo
                             .ready_framed_with_meta(lane, ts, &epoch_frame, slice, Some(meta))
@@ -17923,69 +18221,46 @@ impl Versioned {
                                 drop(pub_shared);
                                 parallel_done = Some((Err(e), None));
                             }
-                            Ok(()) => match self.clock.allocate_parallel_ts() {
+                            Ok(()) => match self.clock.commit_parallel_status(txn.id) {
                                 Err(e) => {
                                     drop(pub_shared);
                                     parallel_done = Some((Err(e), None));
                                 }
                                 Ok(ts) => {
-                                    match self.clock.statuses.commit_pending_open(txn.id ^ TX, ts) {
-                                        Err(e) => {
-                                            drop(pub_shared);
-                                            parallel_done = Some((Err(e), None));
+                                    let turn = redo.current_turn();
+                                    let parity = redo.current_parity();
+                                    let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
+                                    let slice: &[u8] = match payload {
+                                        FastRedoPayload::Raw => txn.redo.as_bytes(),
+                                        FastRedoPayload::Slice(buf) => buf,
+                                    };
+                                    let append_res = redo
+                                        .ready_framed_with_meta(
+                                            lane,
+                                            ts,
+                                            &epoch_frame,
+                                            slice,
+                                            Some(meta),
+                                        )
+                                        .and_then(|ready| {
+                                            redo.push_framed_parallel_parity(ready, turn, parity)
+                                        });
+                                    if append_res.is_ok() {
+                                        if let (Some(idx), Some(hist)) = (raft_index, raft_history)
+                                        {
+                                            hist.record_reserved(ts, idx, &self.clock);
                                         }
+                                    }
+                                    drop(pub_shared);
+                                    match append_res {
                                         Ok(()) => {
-                                            let turn = redo.current_turn();
-                                            let parity = redo.current_parity();
-                                            if !self.clock.epoch_dirty.load(Ordering::Acquire) {
-                                                self.clock
-                                                    .epoch_dirty
-                                                    .store(true, Ordering::Release);
-                                            }
-                                            if !self.clock.any_parallel.load(Ordering::Acquire) {
-                                                self.clock
-                                                    .any_parallel
-                                                    .store(true, Ordering::Release);
-                                            }
-                                            let lane =
-                                                fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
-                                            let slice: &[u8] = match payload {
-                                                FastRedoPayload::Raw => txn.redo.as_bytes(),
-                                                FastRedoPayload::Slice(buf) => buf,
-                                            };
-                                            let append_res = redo
-                                                .ready_framed_with_meta(
-                                                    lane,
-                                                    ts,
-                                                    &epoch_frame,
-                                                    slice,
-                                                    Some(meta),
-                                                )
-                                                .and_then(|ready| {
-                                                    redo.push_framed_parallel_parity(
-                                                        ready, turn, parity,
-                                                    )
-                                                });
-                                            if append_res.is_ok() {
-                                                if let (Some(idx), Some(hist)) =
-                                                    (raft_index, raft_history)
-                                                {
-                                                    hist.record_reserved(ts, idx, &self.clock);
-                                                }
-                                            }
-                                            drop(pub_shared);
-                                            match append_res {
-                                                Ok(()) => {
-                                                    parallel_done = Some((Ok(ts), Some(lane)));
-                                                }
-                                                Err(e) => {
-                                                    redo.poison(&e);
-                                                    txn.finalized = true;
-                                                    let _ = self
-                                                        .leave_rowid_trees(&mut txn.rowid_trees);
-                                                    return Err(e);
-                                                }
-                                            }
+                                            parallel_done = Some((Ok(ts), Some(lane)));
+                                        }
+                                        Err(e) => {
+                                            redo.poison(&e);
+                                            txn.finalized = true;
+                                            let _ = self.leave_rowid_trees(&mut txn.rowid_trees);
+                                            return Err(e);
                                         }
                                     }
                                 }
@@ -18309,7 +18584,7 @@ impl Versioned {
                         .collect();
                     let mut chosen_lane = fixed_lane.unwrap_or_else(|| redo.route_lane(0));
                     let (res, batch_freed) = {
-                        let (_pub_guard, last) = self.clock.lock_publish_exclusive();
+                        let (pub_guard, last) = self.clock.lock_publish_exclusive();
                         let mut recent = self.recent.write();
                         let parallel_max_ts = if self.clock.any_parallel.load(Ordering::Acquire) {
                             self.clock.parallel_max_ts()
@@ -18384,8 +18659,7 @@ impl Versioned {
                             if !committed_rowids.is_empty() {
                                 self.apply_committed_rowids(&committed_rowids);
                             }
-                            self.clock.epoch_base.store(batch_ts, Ordering::Release);
-                            self.clock.visible.store(batch_ts, Ordering::Release);
+                            self.clock.publish_serial_locked(&pub_guard, batch_ts);
                         }
                         (res, batch_freed)
                     };
@@ -18411,7 +18685,7 @@ impl Versioned {
                         .map(|tr| (tr.tree_id, tr.max_touched))
                         .collect();
                     let (res, batch_freed) = {
-                        let (_pub_guard, last) = self.clock.lock_publish_exclusive();
+                        let (pub_guard, last) = self.clock.lock_publish_exclusive();
                         let escrow_ready = self.check_escrow_commit(txn, last);
                         let fresh_ready = match escrow_ready {
                             Ok(()) => self.prepare_fresh_publishes(txn),
@@ -18478,8 +18752,7 @@ impl Versioned {
                                     if !committed_rowids.is_empty() {
                                         self.apply_committed_rowids(&committed_rowids);
                                     }
-                                    self.clock.epoch_base.store(batch_ts, Ordering::Release);
-                                    self.clock.visible.store(batch_ts, Ordering::Release);
+                                    self.clock.publish_serial_locked(&pub_guard, batch_ts);
                                 }
                                 Err(e) => escrow_broken = Some(e),
                             }
@@ -19525,6 +19798,9 @@ impl Versioned {
     /// state commits. Also clears `Clock::any_parallel` once every open transaction began at or
     /// after `parallel_max_ts`.
     fn let_go_accum(&self, recent: &mut RecentLog, parallel_max_ts: Ts) -> u64 {
+        if recent.front().is_none() && parallel_max_ts == 0 {
+            return 0;
+        }
         let mut oldest = self.clock.oldest_txn();
         let durable_bounded = self.clock.durable_bounded.load(Ordering::Acquire);
         let dur_vis = self.clock.durable_visible.load(Ordering::Acquire);
