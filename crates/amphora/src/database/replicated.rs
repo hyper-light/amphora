@@ -3495,6 +3495,19 @@ impl ReplicaHandle {
             })?
     }
 
+    /// Whether this member replays a log another member leads rather than leading its group,
+    /// PostgreSQL's `RecoveryInProgress` as `pg_is_in_recovery()` and `in_hot_standby` report it
+    /// (REL_19_0 src/backend/access/transam/xlogfuncs.c:662, guc.c:2467): a follower, a learner, a
+    /// member that knows no leader, and one fenced or whose owner ended. Its owner publishes each
+    /// change of leader, term or fence by moving [`Self::catalog_epoch`], so a caller asks again
+    /// only once that moved.
+    pub(crate) fn in_recovery(&self) -> bool {
+        match self.status() {
+            Ok(status) => status.fenced.is_some() || status.leader != status.node_id,
+            Err(_) => true,
+        }
+    }
+
     /// Whether a read on this member is answered now from its own state with no round trip
     /// ([`Self::leased_point`]).
     pub(crate) fn leased_read_ready(&self) -> bool {

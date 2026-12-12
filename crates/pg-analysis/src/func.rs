@@ -395,6 +395,8 @@ fn body(src: &str) -> Option<Body> {
         "bpchar" => |a, _| bpchar(text(a.first())?, int4(a.get(1))?, boolean(a.get(2))?),
         "varchar" => |a, _| varchar(text(a.first())?, int4(a.get(1))?, boolean(a.get(2))?),
         "current_schemas" => |a, s| current_schemas(boolean(a.first())?, s),
+        // pg_is_in_recovery (xlogfuncs.c:662): RecoveryInProgress(), as the session's database answers it.
+        "pg_is_in_recovery" => |_, s| Ok(Value::Bool(s.relations.in_recovery())),
         "text_regclass" => |a, s| regclass(text(a.first())?, s),
         "timestamp_timestamptz" => |a, s| {
             datetime::to_timestamptz(timestamp(a.first())?, s.time_zone).map(Value::Timestamp)

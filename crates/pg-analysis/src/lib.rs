@@ -192,6 +192,12 @@ pub trait Relations {
     fn primary_key(&self, _relation: u32) -> Vec<usize> {
         Vec::new()
     }
+    /// `RecoveryInProgress` (REL_19_0 src/backend/access/transam/xlog.c): whether the database
+    /// these relations are read from replays a log another server leads, what
+    /// `pg_is_in_recovery()` answers. A database no other server writes never is.
+    fn in_recovery(&self) -> bool {
+        false
+    }
 }
 
 /// What a session brings to its statements' analysis.

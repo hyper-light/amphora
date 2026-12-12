@@ -260,6 +260,13 @@ pub trait Statements: Send {
     /// Releases idle spare session lease bytes before the transport parks waiting for I/O or a
     /// lock/commit completion (`AC-MB.1.2`).
     fn park(&mut self) {}
+    /// Whether the database replays a log another server leads, PostgreSQL's
+    /// `RecoveryInProgress()` (REL_19_0 src/backend/access/transam/xlog.c): what `in_hot_standby`
+    /// reports at startup and before each ReadyForQuery once it changed (guc.c:2467, :2512). A
+    /// database no other server writes never does.
+    fn in_recovery(&self) -> bool {
+        false
+    }
     /// Whether the backend statement state is clean and idle for cross-shard migration: no open or
     /// failed transaction, no open portals, no buffered batch, no active `COPY`, no row-lock wait
     /// or off-thread commit, and no unsettled durable fence.
@@ -323,6 +330,8 @@ pub struct Session {
     open: Option<Open>,
     /// What runs its statements: none refuses each with `0A000`.
     statements: Option<Box<dyn Statements>>,
+    /// The `in_hot_standby` the client was last told ([`Statements::in_recovery`]).
+    hot_standby_reported: Cell<bool>,
     /// The last step began while the session skipped to Sync, or resumed a wait
     /// [`Session::refuse_held`] had ended: it ran nothing, and the ErrorResponse that refused the
     /// cycle answered it, so what it wrote (the ReadyForQuery of the Sync that ends the skip, or
@@ -496,6 +505,10 @@ fn parameter_status(out: &mut Vec<u8>, name: &str, value: &str) -> Result<(), Pg
     })
 }
 
+fn on_off(b: bool) -> &'static str {
+    if b { "on" } else { "off" }
+}
+
 fn ready_for_query(out: &mut Vec<u8>, status: TxStatus) -> Result<(), PgError> {
     wire::message(out, b'Z', |out| out.push(status.byte()))
 }
@@ -585,6 +598,7 @@ impl Session {
             refused: None,
             open: None,
             statements: None,
+            hot_standby_reported: Cell::new(false),
             skipped: false,
         }
     }
@@ -601,6 +615,20 @@ impl Session {
         self.statements
             .as_ref()
             .map_or(TxStatus::Idle, |s| s.status())
+    }
+
+    fn in_recovery(&self) -> bool {
+        self.statements.as_ref().is_some_and(|s| s.in_recovery())
+    }
+
+    /// ReadyForQuery reporting `status`, after the `in_hot_standby` that changed since the client
+    /// was last told it (`ReportChangedGUCOptions`, REL_19_0 src/backend/tcop/postgres.c:4844).
+    fn report_and_ready(&self, out: &mut Vec<u8>, status: TxStatus) -> Result<(), PgError> {
+        let in_recovery = self.in_recovery();
+        if self.hot_standby_reported.replace(in_recovery) != in_recovery {
+            parameter_status(out, "in_hot_standby", on_off(in_recovery))?;
+        }
+        ready_for_query(out, status)
     }
 
     /// Refuses the session with `error` (FATAL) once its StartupMessage is read, where PostgreSQL
@@ -991,7 +1019,7 @@ impl Session {
             out.extend_from_slice(&process_id.to_be_bytes());
             out.extend_from_slice(key);
         })?;
-        ready_for_query(out, self.tx_status())?;
+        self.report_and_ready(out, self.tx_status())?;
         self.startup = Some(Box::new(startup));
         self.phase = Phase::Ready {
             skip_to_sync: false,
@@ -1004,16 +1032,18 @@ impl Session {
     }
 
     /// The 15 settings PostgreSQL 19 reports (`GUC_REPORT` in
-    /// `src/backend/utils/misc/guc_parameters.dat`), at their defaults until SET exists.
+    /// `src/backend/utils/misc/guc_parameters.dat`), at their defaults until SET exists, but for
+    /// `in_hot_standby`: whether the database is in recovery ([`Statements::in_recovery`]).
     fn report(&self, startup: &Startup, superuser: bool, out: &mut Vec<u8>) -> Result<(), PgError> {
-        let on_off = |b: bool| if b { "on" } else { "off" };
         let iterations = scram::DEFAULT_ITERATIONS.to_string();
+        let in_recovery = self.in_recovery();
+        self.hot_standby_reported.set(in_recovery);
         for (name, value) in [
             ("application_name", startup.application_name.as_str()),
             ("client_encoding", startup.client_encoding),
             ("DateStyle", "ISO, MDY"),
             ("default_transaction_read_only", "off"),
-            ("in_hot_standby", "off"),
+            ("in_hot_standby", on_off(in_recovery)),
             ("integer_datetimes", "on"),
             ("IntervalStyle", "postgres"),
             ("is_superuser", on_off(superuser)),
@@ -1057,13 +1087,13 @@ impl Session {
                 *activity = Activity::Idle;
                 match origin {
                     Origin::Query => {
-                        ready_for_query(out, self.tx_status())?;
+                        self.report_and_ready(out, self.tx_status())?;
                         Ok(Next::Continue)
                     }
                     Origin::Execute => Ok(Next::Continue),
                     Origin::Flush => Ok(Next::Flush),
                     Origin::Sync => {
-                        ready_for_query(out, self.tx_status())?;
+                        self.report_and_ready(out, self.tx_status())?;
                         *skip = false;
                         Ok(Next::Continue)
                     }
@@ -1081,7 +1111,7 @@ impl Session {
                         Ok(Next::Flush)
                     }
                     Origin::Sync => {
-                        ready_for_query(out, self.tx_status())?;
+                        self.report_and_ready(out, self.tx_status())?;
                         *skip = false;
                         Ok(Next::Continue)
                     }
@@ -1247,7 +1277,7 @@ impl Session {
                     return Ok(step);
                 }
                 wire::error_response(out, &not_yet())?;
-                ready_for_query(out, self.tx_status())?;
+                self.report_and_ready(out, self.tx_status())?;
             }
             b'P' | b'B' | b'D' | b'E' | b'C' => {
                 let flow = match Message::read(tag, body) {
@@ -1661,7 +1691,7 @@ impl Session {
                     _ => TxStatus::Idle,
                 }
             };
-            ready_for_query(out, status)?;
+            self.report_and_ready(out, status)?;
             dropped = false;
             cycle_start = out.len();
         }
@@ -1699,7 +1729,7 @@ impl Session {
                 | Phase::Closed => false,
             };
             if ends_cycle {
-                ready_for_query(out, self.tx_status())?;
+                self.report_and_ready(out, self.tx_status())?;
             }
         }
         Ok(())
@@ -1835,6 +1865,8 @@ mod tests {
         lock_timeout_calls: usize,
         /// The commit fence not yet durable its answers wait on ([`Statements::fence`]).
         pending: Option<DurableFence>,
+        /// What [`Statements::in_recovery`] answers.
+        in_recovery: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl Default for StubStatements {
@@ -1854,6 +1886,7 @@ mod tests {
                 deadlock_calls: 0,
                 lock_timeout_calls: 0,
                 pending: None,
+                in_recovery: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }
         }
     }
@@ -1861,6 +1894,10 @@ mod tests {
     impl Statements for StubStatements {
         fn status(&self) -> TxStatus {
             self.status
+        }
+
+        fn in_recovery(&self) -> bool {
+            self.in_recovery.load(std::sync::atomic::Ordering::Acquire)
         }
 
         fn simple_query(&mut self, _sql: &str, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
@@ -2180,6 +2217,47 @@ mod tests {
         buf.extend_from_slice(&u32::try_from(body.len() + 4).unwrap().to_be_bytes());
         buf.extend_from_slice(body);
         buf
+    }
+
+    /// AC-PG.1.3 (PostgreSQL 19 reports `in_hot_standby` at startup, guc.c:2467-2476, and again
+    /// before the ReadyForQuery after it changed, guc.c:2512-2519 and postgres.c:4844): a session
+    /// whose database replays another server's log reports `on` among its startup settings; once
+    /// that changes, the next ReadyForQuery is preceded by one ParameterStatus with the new value,
+    /// in either direction, and an unchanged value is never reported again.
+    #[test]
+    fn in_hot_standby_is_reported_at_startup_and_before_the_ready_for_query_after_it_changed() {
+        let recovering = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut session = ready_session(StubStatements {
+            in_recovery: std::sync::Arc::clone(&recovering),
+            ..StubStatements::default()
+        });
+        let startup = session.startup.take().map(|startup| *startup).unwrap();
+        let mut out = Vec::new();
+        session.report(&startup, false, &mut out).unwrap();
+        let on = frame(b'S', b"in_hot_standby\0on\0");
+        let off = frame(b'S', b"in_hot_standby\0off\0");
+        let reported = out
+            .windows(on.len())
+            .filter(|w| *w == on.as_slice())
+            .count();
+        assert_eq!(reported, 1, "startup reports in_hot_standby on once");
+        assert!(!out.windows(off.len()).any(|w| w == off.as_slice()));
+        session.startup = Some(Box::new(startup));
+        let ready = frame(b'Z', b"I");
+        let query = |session: &mut Session| {
+            let mut out = Vec::new();
+            let q = frame(b'Q', b"SELECT 1\0");
+            let step = session.step(&q, &StubRoles, &mut out).unwrap();
+            assert_eq!(step.consumed, q.len());
+            out
+        };
+        assert_eq!(query(&mut session), ready, "unchanged: no report");
+        recovering.store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(query(&mut session), [off.clone(), ready.clone()].concat());
+        assert_eq!(query(&mut session), ready, "reported once");
+        recovering.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(query(&mut session), [on.clone(), ready.clone()].concat());
+        assert_eq!(query(&mut session), ready);
     }
 
     #[test]

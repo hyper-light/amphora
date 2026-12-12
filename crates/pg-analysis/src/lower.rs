@@ -6018,10 +6018,12 @@ fn key(type_oid: u32, value: &Value) -> Result<Key, Error> {
     })
 }
 
-/// Whether a function's value turns on more than its arguments: the session's `TimeZone` or its
-/// `search_path`, which the engine's dialect doesn't have.
+/// Whether a function's value turns on more than its arguments: the session's `TimeZone`, its
+/// `search_path` or whether its database is in recovery, which the engine's dialect doesn't have.
 fn session_dependent(src: &str) -> bool {
-    src.contains("timestamptz") || src.contains("regclass") || src == "current_schemas"
+    src.contains("timestamptz")
+        || src.contains("regclass")
+        || matches!(src, "current_schemas" | "pg_is_in_recovery")
 }
 
 /// `text` and `varchar`, stored alike (section 5).
@@ -11080,6 +11082,68 @@ mod tests {
         let (tree, statements) = gram::parse(sql.as_bytes()).unwrap();
         let query = analyze(&tree, statements[0], &session, &[])?;
         lower(&query, &session, &[])
+    }
+
+    /// The relations of a database that does or doesn't replay another server's log.
+    struct Recovering(bool);
+
+    impl Relations for Recovering {
+        fn namespace(&self, name: &str) -> Option<u32> {
+            Accounts.namespace(name)
+        }
+        fn relation(&self, namespace: u32, name: &str) -> Option<u32> {
+            Accounts.relation(namespace, name)
+        }
+        fn name(&self, oid: u32) -> Option<(u32, String)> {
+            Accounts.name(oid)
+        }
+        fn namespace_name(&self, oid: u32) -> Option<String> {
+            Accounts.namespace_name(oid)
+        }
+        fn columns(&self, oid: u32) -> Vec<Column> {
+            Accounts.columns(oid)
+        }
+        fn in_recovery(&self) -> bool {
+            self.0
+        }
+    }
+
+    /// AC-PG.1.3 (libpq's `target_session_attrs` asks `SELECT pg_catalog.pg_is_in_recovery()` of a
+    /// server, fe-connect.c:4466-4496): `pg_is_in_recovery()`, bare or schema-qualified, is computed
+    /// from the session's database each time it is lowered, never folded as if immutable. Expect
+    /// `true` where that database replays another server's log, `false` where it doesn't, and the
+    /// one-row result typed `boolean`.
+    #[test]
+    fn pg_is_in_recovery_answers_what_the_sessions_database_is_each_time_it_runs() {
+        let zone = crate::tz::time_zone("UTC").unwrap();
+        let path = SearchPath::new(&["public"], "postgres", None, |name| {
+            Accounts.namespace(name)
+        });
+        for sql in [
+            "SELECT pg_is_in_recovery()",
+            "SELECT pg_catalog.pg_is_in_recovery()",
+        ] {
+            for recovering in [false, true, false] {
+                let relations = Recovering(recovering);
+                let session = Session {
+                    path: &path,
+                    relations: &relations,
+                    time_zone: &zone,
+                    now: Some(7),
+                };
+                let (tree, statements) = gram::parse(sql.as_bytes()).unwrap();
+                let query = analyze(&tree, statements[0], &session, &[]).unwrap();
+                let got = lower(&query, &session, &[]).unwrap();
+                assert_eq!(
+                    got.binds,
+                    [(type_oid::BOOL, Some(Value::Bool(recovering)))],
+                    "{sql} in recovery {recovering}"
+                );
+                assert_eq!(got.fields.len(), 1, "{sql}");
+                assert_eq!(got.fields[0].type_oid, type_oid::BOOL, "{sql}");
+                assert_eq!(got.fields[0].name, "pg_is_in_recovery", "{sql}");
+            }
+        }
     }
 
     /// T-PG.9.2: TPC-B's account update lowers to the engine's update, its key compared by the engine,

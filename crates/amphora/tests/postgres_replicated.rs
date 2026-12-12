@@ -2059,6 +2059,70 @@ fn one_value(session: &mut PgClient, sql: &str) -> String {
     answer.rows[0][0].clone().unwrap()
 }
 
+/// What `pg_is_in_recovery()` answers on a session, bare and schema-qualified (libpq's
+/// `target_session_attrs` asks the qualified form, fe-connect.c:4476-4486), by Simple Query and by
+/// the prepared `in_recovery` statement each session parsed at login.
+fn in_recovery_answers(session: &mut PgClient) -> [String; 3] {
+    let prepared = session.bind_describe_execute_sync("", "in_recovery", &[]);
+    prepared.assert_ok("EXECUTE in_recovery");
+    [
+        one_value(session, "SELECT pg_is_in_recovery()"),
+        one_value(session, "SELECT pg_catalog.pg_is_in_recovery()"),
+        prepared.rows[0][0].clone().unwrap(),
+    ]
+}
+
+/// AC-PG.1.3, AC-T1.8.4 (PostgreSQL 19's `pg_is_in_recovery()`, xlogfuncs.c:662, is how a client
+/// tells a primary from a standby). Do: on a three-node group, ask every member, by Simple Query
+/// and by a statement prepared before any failover; kill the leader and ask the survivors again on
+/// the sessions they had. Expect: `f` on the leader and `t` on both followers; after the failover,
+/// `f` on the new leader and `t` on the surviving follower, the prepared statement included.
+#[test]
+fn replicated_pg_is_in_recovery_names_the_leader_and_moves_with_a_failover() {
+    let mut cluster = PgCluster::start();
+    let (leader1, term1) = cluster.wait_pg_leader(Duration::from_secs(15));
+    let until = Instant::now() + Duration::from_secs(15);
+    for idx in 0..3 {
+        assert!(cluster.names_leader(idx, (leader1 as u64) + 1, term1, until));
+    }
+    let mut sessions: Vec<PgClient> = (0..3)
+        .map(|idx| {
+            let mut session = PgClient::log_in_alice(cluster.pg_addr(idx));
+            session
+                .parse_sync("in_recovery", "SELECT pg_is_in_recovery()")
+                .assert_ok("PARSE in_recovery");
+            session
+        })
+        .collect();
+    for (idx, session) in sessions.iter_mut().enumerate() {
+        let expected = if idx == leader1 { "f" } else { "t" };
+        assert_eq!(
+            in_recovery_answers(session),
+            [expected; 3].map(str::to_owned),
+            "member {idx}, leader {leader1}"
+        );
+    }
+
+    drop(sessions.remove(leader1));
+    cluster.kill_node(leader1);
+    let (leader2, term2) = cluster.wait_new_pg_leader(leader1, term1, Duration::from_secs(20));
+    let until = Instant::now() + Duration::from_secs(15);
+    for idx in cluster.followers_of(leader2).into_iter().chain([leader2]) {
+        assert!(cluster.names_leader(idx, (leader2 as u64) + 1, term2, until));
+    }
+    let survivors: Vec<usize> = (0..3).filter(|&idx| idx != leader1).collect();
+    for (session, idx) in sessions.iter_mut().zip(survivors) {
+        let expected = if idx == leader2 { "f" } else { "t" };
+        assert_eq!(
+            in_recovery_answers(session),
+            [expected; 3].map(str::to_owned),
+            "member {idx} after the failover, leader {leader2}"
+        );
+    }
+    drop(sessions);
+    cluster.shutdown_all();
+}
+
 /// Do: at READ COMMITTED, from sessions on the leader and both followers at once, insert distinct
 /// rows, update keyed rows beside inserts into the same table, and add one to a single row. Expect:
 /// none refused (19 never answers 40001 at this level), every row there, and the single row up by

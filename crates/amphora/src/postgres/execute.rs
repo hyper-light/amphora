@@ -1233,6 +1233,7 @@ impl Database {
         executor.superuser = role.superuser;
         if let Some(replica) = &self.replica {
             executor.replicated_catalog_epoch = replica.catalog_epoch.load(AtomicOrdering::Acquire);
+            executor.catalog.in_recovery = replica.handle.in_recovery();
             executor.replicated_storage_gen = executor
                 .storage
                 .as_ref()
@@ -1254,6 +1255,9 @@ struct Catalog {
     answers: RefCell<Answers>,
     /// The catalog queries run, for [`Executor::catalog_reads`].
     reads: Cell<u64>,
+    /// Whether the database replays a log another member leads ([`ReplicaHandle::in_recovery`]),
+    /// as of the replica's last [`Executor::sync_replicated_catalog`]: never for a standalone one.
+    in_recovery: bool,
 }
 
 /// What the catalog answered of the connection's schema at one of its generations (19's relcache,
@@ -1583,6 +1587,10 @@ impl Relations for Catalog {
 
     fn primary_key(&self, relation: u32) -> Vec<usize> {
         self.read_primary_key(relation)
+    }
+
+    fn in_recovery(&self) -> bool {
+        self.in_recovery
     }
 
     fn index(&self, relation: u32, name: &str) -> bool {
@@ -2934,6 +2942,7 @@ impl Executor {
             budget: None,
             answers: RefCell::default(),
             reads: Cell::new(0),
+            in_recovery: false,
         };
         let path = SearchPath::new(&["$user", "public"], role, None, |name| {
             catalog.namespace(name)
@@ -3704,6 +3713,7 @@ impl Executor {
         if epoch == self.replicated_catalog_epoch && gen_id == self.replicated_storage_gen {
             return;
         }
+        self.catalog.in_recovery = rep.handle.in_recovery();
         if let Some(conn) = &self.conn {
             // `maybe_reparse_schema` runs `Switch::refresh_if_needed()`, adopts or reparses any
             // new snapshot generation cleanly, and synchronizes `schema_gen_stale` without
@@ -8483,6 +8493,18 @@ impl Statements for Executor {
             Block::None | Block::Started | Block::Implicit => TxStatus::Idle,
             Block::Explicit => TxStatus::InTransaction,
             Block::Failed => TxStatus::Failed,
+        }
+    }
+
+    fn in_recovery(&self) -> bool {
+        match &self.replica {
+            Some(rep)
+                if rep.catalog_epoch.load(AtomicOrdering::Acquire)
+                    != self.replicated_catalog_epoch =>
+            {
+                rep.handle.in_recovery()
+            }
+            _ => self.catalog.in_recovery,
         }
     }
 

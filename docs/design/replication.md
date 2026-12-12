@@ -4761,3 +4761,42 @@ a follower gives only for entries its promise covers, and a promise's reach is m
 ends off the driver's thread (`HeldCommit::ahead`); the one clock-driven part, a quiet spell of an election
 timeout of ticks, cannot begin while the clocks stand still. So "four writes first, so that each follower states
 a durable promise" is a count, not the fact those tests need (read from the code, not traced).
+
+## Decision (W16C-D1): a member says whether it leads as PostgreSQL 19 says it is in recovery (2026-12-12, AC-PG.1.3; built, not merged)
+
+A stock client tells a primary from a standby by two words of PostgreSQL 19's: the `in_hot_standby` setting,
+reported at startup and again before the ReadyForQuery after it changed (REL_19_0
+`src/backend/utils/misc/guc.c:2467-2476`, `:2512-2519`; `src/backend/tcop/postgres.c:4844`), and
+`pg_is_in_recovery()` (`src/backend/access/transam/xlogfuncs.c:662`), which libpq's `target_session_attrs` asks
+when the first wasn't reported (`src/interfaces/libpq/fe-connect.c:4466-4496`). A replicated PostgreSQL member
+answers both from its own replica: in recovery unless the status its owner last published names it the leader and
+no fence (`ReplicaHandle::in_recovery`): a follower, a learner, a member that knows no leader, a fenced one and one
+whose owner ended are in recovery. A standalone database never is.
+
+- **No lock on a statement's path.** The owner moves `catalog_epoch` under the status lock each time it publishes
+  another leader, term or fence (`leads_otherwise`). An executor reads the status only when it sees the epoch
+  move (`Executor::sync_replicated_catalog`, before a statement; `Statements::in_recovery`, before a
+  ReadyForQuery); otherwise it answers what it read last.
+- **Never folded.** `pg_is_in_recovery` is volatile in `pg_proc`, so analysis never folds it and a prepared
+  statement's template never keeps its value (`portal.rs`); analysis computes it from its session's relations
+  (`Relations::in_recovery`) each time the statement is lowered, and never hands it to the engine's dialect, which
+  has no session (`lower.rs`'s `session_dependent`).
+- **Both directions.** PostgreSQL reports only a standby's promotion, since a primary never becomes a standby; a
+  member here can lose the lead, so a change either way is reported before the next ReadyForQuery the session
+  writes. A batch of pipelined point reads that writes its own ReadyForQuery frames (`portal.rs`'s Bind/Execute
+  /Sync fast path) doesn't report one; the session's next ReadyForQuery after the batch does.
+
+Evidence: `pg_is_in_recovery_answers_what_the_sessions_database_is_each_time_it_runs` (pg-analysis, red before:
+`0A000 function pg_is_in_recovery() is not supported yet`),
+`in_hot_standby_is_reported_at_startup_and_before_the_ready_for_query_after_it_changed` (`postgres::session`), and
+`replicated_pg_is_in_recovery_names_the_leader_and_moves_with_a_failover` (`postgres_replicated`: `f` on the
+leader and `t` on both followers, by Simple Query and by a statement prepared before a leader kill; `f` on the new
+leader and `t` on the surviving follower after it).
+
+Not yet: the daemon's PostgreSQL sessions report `in_hot_standby` as `off` on every member, since
+`daemon.rs`'s `ObservedStatements` wraps each executor and doesn't pass `Statements::in_recovery` on. Until it
+does, a client finds the leader by `pg_is_in_recovery()`, not by `in_hot_standby`.
+
+Falsified by: `pg_is_in_recovery()` answering `f` on a member whose published status names another leader, or
+`t` on the leader after its status names it and the epoch moved; a session told `in_hot_standby` once more
+without a change, or not told before the ReadyForQuery after one.
