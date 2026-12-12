@@ -4872,8 +4872,13 @@ facts and do not move with load.
   `tpcb_like` at 32 clients 118, 128, 146 -> 149, 150, 140 (x1.16, the ranges overlap). **Not merged:** R1's
   `tpcb_like` at 32 clients, whose every transaction updates the one branch row, ends some transactions in a
   serialization failure (40001, `pgbench --failures-detailed`): 6 of about 4,000 over the A/B and a 10 s probe,
-  where the base ended none of about 3,300 (`fail_r1.stdout`, `fail_base.stdout`). A client at READ COMMITTED sees
-  an error it did not see before, so R1 lands only once that is explained and gone.
+  where the base ended none of about 3,300 (`fail_r1.stdout`, `fail_base.stdout`). With `--verbose-errors`, 10 of 11
+  are "concurrent replicated updates prevented starting speculative transaction", at the transaction's `UPDATE`s
+  (`open_capture` in `postgres/execute.rs`: 50 tries, SQLite's `SQLITE_MAX_SCHEMA_RETRY`, at a capture whose overlay
+  base matches the published read point), and one is the base fence at `END`. Fifty tries in a row fail when the
+  database has applied an entry its owner has not yet published, a window R1 opens while other sessions run;
+  `simple_update` at 32 clients, with no row every transaction writes, ended none on either build. A client at
+  READ COMMITTED sees an error it did not see before, so R1 lands only once that is gone.
 - **Batches are now the wall.** With one round a batch, a group's write rate is its members' flush rate times the
   batch: about 75 rounds a second a member on this shared drive (about 230 on three drives at 4.3 ms), times the
   transactions a round carries. At 32 clients a round still carries only about three to four (`point_upsert`:
