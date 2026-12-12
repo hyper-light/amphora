@@ -1861,7 +1861,7 @@ impl GroupWritePipeline {
             let charge = wave
                 .iter()
                 .fold(0usize, |acc, item| acc.saturating_add(item.charge));
-            settle_wave(wave, &mut run);
+            settle_wave(wave, Instant::now, &mut run);
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.queued_bytes = guard.queued_bytes.saturating_sub(charge);
         }
@@ -1906,14 +1906,15 @@ fn wrote_nothing(refusal: &Refusal) -> bool {
 /// runs again one caller at a time, each under its own deadline, so one caller's refused SQL never
 /// fails another's. A combined batch whose outcome is unknown is never run again, since it may
 /// have committed: each caller gets that refusal, and an answer that does not carry one result per
-/// statement is `UnknownOutcome` to each.
+/// statement is `UnknownOutcome` to each. Deadlines are judged on `now`.
 fn settle_wave(
     wave: Vec<PendingSqlItem>,
+    now: impl Fn() -> Instant,
     mut run: impl FnMut(&[Statement], Instant) -> Result<Vec<SqlResult>, Refusal>,
 ) {
-    let now = Instant::now();
+    let at = now();
     let (expired, wave): (Vec<PendingSqlItem>, Vec<PendingSqlItem>) =
-        wave.into_iter().partition(|item| item.until <= now);
+        wave.into_iter().partition(|item| item.until <= at);
     for item in expired {
         item.reply.complete(Err(Refusal::Timeout));
     }
@@ -1955,7 +1956,7 @@ fn settle_wave(
                     continue;
                 };
                 rest = tail;
-                if until <= Instant::now() {
+                if until <= now() {
                     reply.complete(Err(Refusal::Timeout));
                     continue;
                 }
@@ -3763,7 +3764,7 @@ mod tests {
         ] {
             let (wave, replies) = wave_of(&[1, 2]);
             let mut ran = Vec::new();
-            settle_wave(wave, |batch, _| {
+            settle_wave(wave, Instant::now, |batch, _| {
                 ran.push(batch.len());
                 Err(refusal.clone())
             });
@@ -3781,7 +3782,7 @@ mod tests {
     fn a_wave_answered_with_the_wrong_count_is_unknown_to_every_caller() {
         let (wave, replies) = wave_of(&[1, 2]);
         let mut ran = 0;
-        settle_wave(wave, |_, _| {
+        settle_wave(wave, Instant::now, |_, _| {
             ran += 1;
             Ok(vec![result(1), result(2)])
         });
@@ -3798,7 +3799,7 @@ mod tests {
     fn a_wave_that_wrote_nothing_runs_again_one_caller_at_a_time() {
         let (wave, replies) = wave_of(&[1, 2]);
         let mut ran = Vec::new();
-        settle_wave(wave, |batch, _| {
+        settle_wave(wave, Instant::now, |batch, _| {
             ran.push(batch.len());
             match batch.len() {
                 3 => Err(amphora_api::invalid("sql", "constraint")),
@@ -3819,7 +3820,9 @@ mod tests {
     #[test]
     fn a_wave_answered_in_full_hands_each_caller_its_own_results() {
         let (wave, replies) = wave_of(&[1, 2]);
-        settle_wave(wave, |_, _| Ok(vec![result(10), result(20), result(30)]));
+        settle_wave(wave, Instant::now, |_, _| {
+            Ok(vec![result(10), result(20), result(30)])
+        });
         assert_eq!(answer(&replies[0]), Ok(vec![result(10)]));
         assert_eq!(answer(&replies[1]), Ok(vec![result(20), result(30)]));
     }
@@ -3862,7 +3865,7 @@ mod tests {
             },
         ];
         let mut ran: Vec<(Vec<String>, Instant)> = Vec::new();
-        settle_wave(wave, |batch, until| {
+        settle_wave(wave, Instant::now, |batch, until| {
             ran.push((batch.iter().map(|s| s.sql.clone()).collect(), until));
             Ok(batch.iter().map(|_| result(1)).collect())
         });
@@ -3882,12 +3885,15 @@ mod tests {
     }
 
     /// REV-L121-L124 P2 #4 (AC-T1.8.5): a caller that expires while its combined batch is refused
-    /// is not run again alone. Do: settle a two-caller wave whose combined batch is refused
-    /// `Invalid` after the first caller's deadline passed. Expect: only the live caller's
-    /// statements run again, and the expired caller hears `Timeout`.
+    /// is not run again alone. Do: settle a two-caller wave, on a clock the test moves, whose
+    /// combined batch is refused `Invalid` after the clock passed the first caller's deadline.
+    /// Expect: the combined batch of three ran, then only the live caller's two statements, and
+    /// the expired caller hears `Timeout`.
     #[test]
     fn a_caller_that_expires_during_a_refused_wave_is_not_run_again() {
-        let first_until = Instant::now() + Duration::from_millis(1);
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(start);
+        let first_until = start + Duration::from_secs(1);
         let first = CoalescedReply::new();
         let second = CoalescedReply::new();
         let wave = vec![
@@ -3899,27 +3905,29 @@ mod tests {
             },
             PendingSqlItem {
                 statements: vec![insert(2), insert(3)],
-                until: Instant::now() + Duration::from_secs(3600),
+                until: start + Duration::from_secs(3600),
                 reply: Arc::clone(&second),
                 charge: 0,
             },
         ];
         let mut ran = Vec::new();
-        settle_wave(wave, |batch, _| {
-            ran.push(batch.len());
-            if batch.len() == 3 {
-                while Instant::now() < first_until {
-                    std::hint::spin_loop();
+        settle_wave(
+            wave,
+            || clock.get(),
+            |batch, _| {
+                ran.push(batch.len());
+                if batch.len() == 3 {
+                    clock.set(first_until);
+                    return Err(amphora_api::invalid("statement", "constraint"));
                 }
-                return Err(amphora_api::invalid("statement", "constraint"));
-            }
-            Ok(batch.iter().map(|_| result(1)).collect())
-        });
-        assert!(
-            !ran.contains(&1),
-            "the expired caller's statement ran alone after its deadline: {ran:?}"
+                Ok(batch.iter().map(|_| result(1)).collect())
+            },
         );
-        assert_eq!(ran.last(), Some(&2));
+        assert_eq!(
+            ran,
+            vec![3, 2],
+            "the combined batch, then the live caller alone"
+        );
         assert_eq!(answer(&first), Err(Refusal::Timeout));
         assert_eq!(answer(&second), Ok(vec![result(1), result(1)]));
     }
@@ -3976,7 +3984,7 @@ mod tests {
             replies.push(reply);
         }
         let mut combined_ran = 0;
-        settle_wave(wave, |batch, until| {
+        settle_wave(wave, Instant::now, |batch, until| {
             if let [only] = batch {
                 let engine = if only.sql == planning {
                     Some(LimboError::PlanningError("no query solution".to_owned()))

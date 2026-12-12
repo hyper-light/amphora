@@ -761,9 +761,6 @@ fn run_scaling_point(
     };
     let dir = tempfile::tempdir().unwrap();
     let cluster = open_cluster_on(dir.path(), groups, durability, logs);
-    let flushes_before = cluster
-        .shared_logs()
-        .map(|shared| shared.total_flushes().unwrap());
     let dist = cluster.leader_distribution(deadline(30)).unwrap();
     if groups.is_multiple_of(3) {
         let want = groups / 3;
@@ -812,19 +809,27 @@ fn run_scaling_point(
 
     let total_threads = groups * writers_per_group;
     let router = cluster.router();
-    let start_barrier = Arc::new(Barrier::new(total_threads));
+    // Every writer's warm-up ends at `warmed`; the flush count is read between it and
+    // `start_barrier`, which releases the timed writes, so the flushes and the commits counted
+    // share one interval.
+    let warmed = Arc::new(Barrier::new(total_threads + 1));
+    let start_barrier = Arc::new(Barrier::new(total_threads + 1));
+    // Each writer's timed commits, for its measured keys' count, warm-ups excluded.
+    let writer_commits = Arc::new(std::sync::Mutex::new(Vec::<(usize, i64, u64)>::new()));
     let total_commits = Arc::new(AtomicU64::new(0));
     let total_rows = Arc::new(AtomicU64::new(0));
     let latencies_us: Arc<std::sync::Mutex<Vec<u64>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let stop_at = Arc::new(std::sync::OnceLock::<Instant>::new());
     let started_at = Arc::new(std::sync::OnceLock::<Instant>::new());
 
-    std::thread::scope(|scope| {
+    let flushes_before = std::thread::scope(|scope| {
         for (g_idx, group_key) in group_keys.iter().enumerate() {
             for w_idx in 0..writers_per_group {
                 let r = router.clone();
                 let rk = group_key.clone();
+                let warm = Arc::clone(&warmed);
                 let barrier = Arc::clone(&start_barrier);
+                let per_writer = Arc::clone(&writer_commits);
                 let commits = Arc::clone(&total_commits);
                 let rows = Arc::clone(&total_rows);
                 let lats = Arc::clone(&latencies_us);
@@ -840,6 +845,7 @@ fn run_scaling_point(
                     }];
                     let _ = r.execute_routed(&rk, warm_stmt, deadline(30)).unwrap();
 
+                    warm.wait();
                     barrier.wait();
                     let now = Instant::now();
                     let _ = started.set(now);
@@ -887,11 +893,21 @@ fn run_scaling_point(
                         seq += 1;
                     }
                     commits.fetch_add(local_commits, Ordering::Relaxed);
+                    per_writer
+                        .lock()
+                        .unwrap()
+                        .push((g_idx, key_base, local_commits));
                     rows.fetch_add(local_rows, Ordering::Relaxed);
                     lats.lock().unwrap().extend_from_slice(&local_lats);
                 });
             }
         }
+        warmed.wait();
+        let before = cluster
+            .shared_logs()
+            .map(|shared| shared.total_flushes().unwrap());
+        start_barrier.wait();
+        before
     });
 
     let elapsed_s = started_at
@@ -935,6 +951,45 @@ fn run_scaling_point(
     assert!(
         verified_rows >= i64::try_from(rows_done).unwrap(),
         "verified committed rows ({verified_rows}) must cover measured rows ({rows_done})"
+    );
+    // Each writer's measured keys, on its own group, warm-up key excluded: one row per key it
+    // committed in the timed window, all inside its own stripe of keys.
+    let batch_rows_i64 = i64::try_from(batch_rows).unwrap();
+    let per_writer = writer_commits.lock().unwrap().clone();
+    assert_eq!(per_writer.len(), total_threads);
+    let mut measured_rows: u64 = 0;
+    for (g_idx, key_base, writer_commits) in per_writer {
+        let first = key_base + batch_rows_i64;
+        let end = first + i64::try_from(writer_commits).unwrap() * batch_rows_i64;
+        assert!(
+            end <= key_base + 100_000,
+            "writer at {key_base} wrote past its stripe"
+        );
+        let (gid, res) = router
+            .execute_routed(
+                &group_keys[g_idx],
+                vec![Statement {
+                    sql: "SELECT COUNT(*) FROM bench_kv WHERE k >= ?1 AND k < ?2".to_owned(),
+                    params: vec![Value::Integer(first), Value::Integer(end)],
+                }],
+                deadline(20),
+            )
+            .unwrap();
+        assert_eq!(usize::try_from(gid.0).unwrap(), g_idx);
+        let measured = match res[0].rows[0][0] {
+            Value::Integer(n) => n,
+            ref other => panic!("unexpected count value: {other:?}"),
+        };
+        assert_eq!(
+            measured,
+            i64::try_from(writer_commits).unwrap() * batch_rows_i64,
+            "group {g_idx}: the measured keys of the writer at {key_base}"
+        );
+        measured_rows += u64::try_from(measured).unwrap();
+    }
+    assert_eq!(
+        measured_rows, rows_done,
+        "every measured row, on its own group"
     );
 
     let mut lats = latencies_us.lock().unwrap();
