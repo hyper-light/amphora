@@ -4823,3 +4823,91 @@ leader kill).
 Falsified by: `pg_is_in_recovery()` answering `f` on a member whose published status names another leader, or
 `t` on the leader after its status names it and the epoch moved; a session told `in_hot_standby` once more
 without a change, or not told before the ReadyForQuery after one.
+
+## Decision (W16D): where a three-member write's time goes, and the seam that takes writes past one group (2026-12-12, CP-T1.8; measured, R1 not merged)
+
+### What was measured
+
+Three `amphora start` members of `4111e4efa` on one M5 Max (one shared drive), PostgreSQL wire, `pgbench -M
+prepared`, every member's `F_FULLFSYNC`, `F_BARRIERFSYNC` and `pwrite` traced by a `DYLD_INSERT_LIBRARIES`
+interposer and the leader and a follower sampled (scripts and raw traces in
+`~/.astack/amphora/logging/metrics/w16d_raft_write_profile/`, `PROFILE.md`). The host was not quiet (load
+average 15 to 40 from other work), so the rates below are low; the flush counts per transaction are protocol
+facts and do not move with load.
+
+| workload | TPS | raft-log `F_FULLFSYNC` per transaction, each member | per member per second |
+|---|---|---|---|
+| `tpcb_like`, 1 client | 30 | 2.00 | 60 |
+| `point_upsert`, 1 client | 35 | 1.99 | 70 |
+| `tpcb_like`, 32 clients (leader or follower) | 119-125 | 0.50-0.58 | 63-73 |
+| `point_upsert`, 32 clients | 218-222 | 0.29-0.35 | 64-77 |
+| 8 clients pipelining 128 transactions | 55 | 1.21-1.36 | 66-74 |
+
+- **Every write is two flush rounds.** At one client a transaction is a round that writes its entry to every
+  member's raft log and a second that writes the commit alone, each a `F_BARRIERFSYNC` then a `F_FULLFSYNC` on
+  every member (timeline in `PROFILE.md`). The `Versioned` redo and data files flush 0.3 to 1.6 times a second:
+  not on the write's path.
+- **One drive serves the three members' flushes in turn.** Each member's `F_FULLFSYNC` takes 6 to 8.5 ms at the
+  median because it queues behind the other two (4.3 ms alone, "Overlapped `F_FULLFSYNC`"), so a round costs about
+  12.5 ms here, and the host serves about 200 to 225 full flushes a second whatever the load.
+- **Batches are small.** With 32 clients and no row two transactions share (`point_upsert`) a round carries about
+  six transactions; with 8 pipelining clients, about 1.5.
+- **CPU is not the wall.** The sampled leader's threads wait in `_pthread_cond_wait` or `kevent` nearly every
+  sample; the per-write `application::policy` reads, `log.slice`, read-set decoding and `Machine::apply_batch` do
+  not show at these rates.
+
+### The single group's ceiling, by those walls
+
+- **The commit-alone round goes (R1).** `Machine::acts_at_start` says yes to the seed alone, so a persisted entry
+  applies once committed and in this member's own log: Raft's commit is volatile (Ongaro's thesis, figure 3.1),
+  and the entry, durable on a quorum, is never lost, so a database is never durable past its own raft log. A drive
+  is `Replica::replicate` then `Replica::apply`, and the owner sends between them, so a leader's commit and beats
+  never wait for an apply. The lease and the commit it covers are published before that send
+  (`Actor::publish_lease`), as W16A-2's rule asks of any message naming a commit. A commit no write states is
+  written alone once the member has been quiet a period (`quiet_commit`), so a member that stops reopens knowing
+  what it applied. Traced, a one-client transaction now costs each member 0.99 raft-log `F_FULLFSYNC`s, where it
+  cost 2.00. Alternating fresh three-member clusters against `4111e4efa` (three rounds, load average 6 to 10,
+  `ab_pg.jsonl`): `tpcb_like` at one client 40.4, 41.8, 46.0 -> 80.4, 90.3, 75.1 TPS (x1.92, median latency 24.0,
+  22.1, 20.2 -> 12.0, 10.6, 12.3 ms); `point_upsert` at 32 clients 203, 233, 191 -> 251, 283, 261 (x1.28);
+  `tpcb_like` at 32 clients 118, 128, 146 -> 149, 150, 140 (x1.16, the ranges overlap). **Not merged:** R1's
+  `tpcb_like` at 32 clients, whose every transaction updates the one branch row, ends some transactions in a
+  serialization failure (40001, `pgbench --failures-detailed`): 6 of about 4,000 over the A/B and a 10 s probe,
+  where the base ended none of about 3,300 (`fail_r1.stdout`, `fail_base.stdout`). A client at READ COMMITTED sees
+  an error it did not see before, so R1 lands only once that is explained and gone.
+- **Batches are now the wall.** With one round a batch, a group's write rate is its members' flush rate times the
+  batch: about 75 rounds a second a member on this shared drive (about 230 on three drives at 4.3 ms), times the
+  transactions a round carries. At 32 clients a round still carries only about three to four (`point_upsert`:
+  0.26 to 0.29 `F_FULLFSYNC` a transaction a member, traced, `r1_pg_flushes.txt`), so 32 clients gained x1.2 to
+  x1.3 where one client gained x1.9. If every ready transaction joined the next round, 32 clients would make about
+  2,400 (shared drive) to 7,400 (three drives) a second (modeled from the counts above, not measured). The batch's
+  bound is not the message page (`MESSAGE_BYTES` carries a command whole); why a round carries so few is the next
+  wall to trace.
+
+### The seam past one group (Wave 17)
+
+One group's writes are one raft log's: every write of the group, from every member, goes through its leader's
+log and its flush, so the group's ceiling is one log's rounds a second times its batch. Writes go past it only by
+being in more than one log. The pieces exist and are not yet joined on the replicated path:
+
+- `crates/amphora/src/groups.rs`: stores in groups, keys spread by position (`reshard::position_of`, FNV-1a), a
+  batch one group's (`Refused::Groups`), routed by the directory (`Groups::route`).
+- `crates/amphora/src/reshard/directory.rs`: which group holds each position, kept as a replicated group's
+  records (`reshard::replicated`).
+- `crates/amphora/src/placement/shard_manager.rs`: leaders, then replicas, moved by each node's measured
+  resources, so N groups' leaders spread over the members.
+- `crates/amphora/src/xgroup.rs`: transactions across groups (two-phase commit over groups, CP-T1.10).
+
+The seam is `ReplicaHandle` (`crates/amphora/src/database/replicated.rs`): today a replicated database has one,
+and PostgreSQL's executor and the SQLite wire send every proposal to it (`Input::ProposePgPrepared`). Past one
+group, a replicated database holds one `ReplicaHandle` per group of its directory, each over its own
+`replicated::Actor`, raft log and flush, and a transaction's writes are routed by their rows' positions: those
+in one group go to that group's handle unchanged, those in several go through `xgroup`. With leaders spread by
+`shard_manager`, each member leads about N/3 groups and flushes its own logs on its own drive, so a cluster's
+write rate grows with the groups until the members' drives or cores are full, while one group's rate stays one
+log's.
+
+### Falsified by
+
+A trace of one-client writes after R1 showing more than one raft-log `F_FULLFSYNC` per member per transaction;
+a 32-client round carrying near 32 transactions on `4111e4efa` (then batching is not a wall); or N groups on the
+same members not raising the cluster's write rate while each group's log is below its ceiling.
