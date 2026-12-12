@@ -4715,3 +4715,49 @@ Evidence, release builds of this branch rebased onto `5c579310`, under `~/.astac
 
 Falsified by: `a28` failing with the member's storage apart from `small`; `small`'s room for queues moving between
 the record's sizing and its last send with only the owner charging `small`.
+
+### A hand-off's fallback campaigns past the leases its voters granted (W16A-6)
+
+What was wrong: `a_change_holds_through_an_election_at_each_stage` failed in 6 of W16A-5's 7 full suites with "no
+lead after the hand-off in 60000 driven rounds". `Driven::hand_off` hands the lead on; when that election is lost
+(a change's way out is an entry the new candidate lacks), each voter in turn campaigns. It called
+`replica.campaign()` with every clock standing still. Leases run on the shell's clock ("Decision (W16A-4)"), so a
+lease a follower granted the old leader on a heartbeat's answer never ends there: a member holding one refuses to
+campaign (`Error::Granted`, hyper-raft's `hup`) and refuses its vote to others (`step_newer_term`), and the
+fallback dropped the refusal, so it asked in turn until its round guard ran out. The fallback runs only when the
+hand-off's election is lost, which turns on when the change's way out is written beside work off the driver's
+thread; so the test failed in some runs only (read from the code, not traced).
+
+The decision: the test shells campaign one way, `Driven::campaign`, which `Driven::elect` and `Driven::hand_off`
+share. A campaign refused for a lease the member granted starts every live member's window at its clock's reading,
+moves every live clock just through the stated `lease_duration_ns`, and campaigns again, as `elect` already did for
+a reopened group. The fallback stops at once on a fenced member and names the last refusal in its hang message. A
+change to the test driver, for the lead's countersign; no assertion changed.
+
+Evidence, release builds, 4 runs at a time beside other work, under
+`~/.cache/astack/amphora-redteam/targets-cc/w16a6-logs/`:
+- before, W16A-5's `08b6f639` binary (its code is `e074d357`'s): 45 of 60 passed; all 15 failures were "no lead
+  after the hand-off in 60000 driven rounds" (`red_a_change/`, `red_a_change_48/`, load1 8 to 11).
+- after (`4ce122a5`): 60 of 60 passed, the first 12 of 12 among them, at load1 20 to 32 (`green_a_change_60/`).
+  Against 15 of 60 before, a one-sided Fisher exact test gives p near 0.00001.
+- on `main`'s raft code (a release binary of a branch on `5c579310` that changes neither hyper-raft nor
+  `replicated.rs`): 48 of 48 passed. `main` has no leases, so its hand-off fallback is never refused.
+- the parallel release suite (`database::replicated replication::`) on `4ce122a5`'s build, four runs in a row
+  at load1 22, 13, 13 and 7 (`suites_green/`, `suites_green_4/`): the first failed one test,
+  `a_member_the_detector_suspects_isnt_counted_in_a_held_quorum_until_trusted` (below); the next three passed
+  whole, 301 passed, 0 failed, 5 ignored. `a_change_holds_through_an_election_at_each_stage` passed in all four.
+
+Falsified by: the hand-off's fallback running out of rounds with every clock moved past every lease granted; a
+member refusing a campaign with `Error::Granted` after every live clock moved through `lease_duration_ns`.
+
+Two other driven tests failed in W16A-5's suites, and they are not this change's, nor the leases'. Alone, 4 at a
+time beside other work, `v3_two_replicated_writes_in_a_row_answer_with_every_log_flush_held` (the second write
+answered only once the gates let the flushes go) and
+`a_member_the_detector_suspects_isnt_counted_in_a_held_quorum_until_trusted` ("the followers never said they hold
+the write in 60000 driven rounds") fail at about the same rate on `main`'s raft code as on this branch, in one
+window: 15 and 13 of 96 there, 6 and 12 of 96 here (`main_*_96/`, `br_*_96/`); at load1 near 5 this branch's
+failed 2 and 4 of 48. Neither hands off or campaigns past a lease. Both wait for the followers' held answers, which
+a follower gives only for entries its promise covers, and a promise's reach is measured as its hard state's write
+ends off the driver's thread (`HeldCommit::ahead`); the one clock-driven part, a quiet spell of an election
+timeout of ticks, cannot begin while the clocks stand still. So "four writes first, so that each follower states
+a durable promise" is a count, not the fact those tests need (read from the code, not traced).
