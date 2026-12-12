@@ -4669,15 +4669,14 @@ impl Plan<'_> {
         };
 
         #[derive(Clone, Default)]
-        struct DenseRealSum {
+        struct DenseRealAcc {
             hi: f64,
             lo: f64,
-            count: u64,
             slow: Option<Box<ExactSum>>,
         }
-        impl DenseRealSum {
+        impl DenseRealAcc {
             #[inline]
-            fn add_scalar(&mut self, value: f64) -> std::result::Result<(), MorselError> {
+            fn add(&mut self, value: f64) -> std::result::Result<(), MorselError> {
                 if value != 0.0 && value.abs() < EXACT_CARRY_UNIT {
                     let s = self.hi + value;
                     let v = s - self.hi;
@@ -4694,17 +4693,12 @@ impl Plan<'_> {
                         return self.add_slow(e2);
                     }
                     self.flush_fast()?;
+                } else if value == 0.0 {
+                    // `finish_total` normalizes `-0.0 -> +0.0` (matching SQLite/`exact_total`),
+                    // so both `+0.0` and `-0.0` are exact additive identities.
+                    return Ok(());
                 }
                 self.add_slow(value)
-            }
-
-            #[inline]
-            fn add(&mut self, value: f64) -> std::result::Result<(), MorselError> {
-                self.count = self
-                    .count
-                    .checked_add(1)
-                    .ok_or(MorselError::IntegerOverflow)?;
-                self.add_scalar(value)
             }
 
             #[cold]
@@ -4730,6 +4724,23 @@ impl Plan<'_> {
                 slow.add(value)
             }
 
+            fn merge_owned(&mut self, other: Self) -> std::result::Result<(), MorselError> {
+                if other.hi != 0.0 {
+                    self.add(other.hi)?;
+                }
+                if other.lo != 0.0 {
+                    self.add(other.lo)?;
+                }
+                if let Some(os) = other.slow {
+                    if let Some(dst_slow) = &mut self.slow {
+                        dst_slow.merge(&os)?;
+                    } else {
+                        self.slow = Some(os);
+                    }
+                }
+                Ok(())
+            }
+
             fn finish_total(&self) -> std::result::Result<f64, MorselError> {
                 let Some(slow) = self.slow.as_deref() else {
                     return Ok((self.hi + self.lo) + 0.0);
@@ -4745,182 +4756,23 @@ impl Plan<'_> {
             }
         }
 
-        // Radford Neal's exact fixed-point superaccumulator (ACM TOMS 2020, Vol. 46 No. 3):
-        // 67 signed 64-bit limbs spaced by 32 exponent bits cover the entire IEEE-754 binary64
-        // exponent range (`2^-1074` through `2^1038`) with 31 bits of per-limb carry headroom,
-        // enabling branchless integer accumulation and associative parallel merging with
-        // bit-exact Shewchuk/IEEE-754 round-to-nearest-even finalization.
-        const SUPERACC_LIMBS: usize = 67;
-        const SUPERACC_CARRY_LIMIT: u32 = 1u32 << 28;
-        #[derive(Clone)]
-        struct SuperAcc {
-            limbs: [i64; SUPERACC_LIMBS],
-            adds: u32,
-            special: Option<f64>,
+        #[derive(Clone, Default)]
+        struct DenseRealSum {
+            acc: DenseRealAcc,
+            count: u64,
         }
-        impl Default for SuperAcc {
-            fn default() -> Self {
-                Self {
-                    limbs: [0i64; SUPERACC_LIMBS],
-                    adds: 0,
-                    special: None,
-                }
-            }
-        }
-        impl SuperAcc {
-            #[cold]
-            fn propagate_carries(&mut self) -> std::result::Result<(), MorselError> {
-                for i in 0..(SUPERACC_LIMBS - 1) {
-                    let v = self.limbs.get(i).copied().unwrap_or(0);
-                    let carry = v.wrapping_add(1i64 << 31) >> 32;
-                    let rem = v.wrapping_sub(carry.wrapping_shl(32));
-                    if let Some(slot) = self.limbs.get_mut(i) {
-                        *slot = rem;
-                    }
-                    if let Some(next) = self.limbs.get_mut(i.saturating_add(1)) {
-                        *next = next.checked_add(carry).ok_or(MorselError::Overflow {
-                            what: "an exact superaccumulator's carry",
-                        })?;
-                    }
-                }
-                self.adds = 0;
-                Ok(())
-            }
-
+        impl DenseRealSum {
             #[inline]
             fn add(&mut self, value: f64) -> std::result::Result<(), MorselError> {
-                let bits = value.to_bits();
-                let raw_exp = usize::try_from((bits >> 52) & 0x7ff).unwrap_or(0);
-                if raw_exp == 0x7ff {
-                    self.special = Some(self.special.map_or(value, |s| s + value));
-                    return Ok(());
-                }
-                let frac = bits & 0x000f_ffff_ffff_ffff;
-                let mant = if raw_exp == 0 {
-                    if frac == 0 {
-                        return Ok(());
-                    }
-                    frac
-                } else {
-                    frac | (1u64 << 52)
-                };
-                if self.adds >= SUPERACC_CARRY_LIMIT {
-                    self.propagate_carries()?;
-                }
-                let pos = raw_exp.saturating_sub(1);
-                let bucket = pos >> 5;
-                let shift = u32::try_from(pos & 31).unwrap_or(0);
-                let wide = u128::from(mant).wrapping_shl(shift);
-                let sign_mask = bits.cast_signed() >> 63;
-                let lo = i64::try_from(wide & 0xffff_ffff).unwrap_or(0);
-                let mid = i64::try_from((wide >> 32) & 0xffff_ffff).unwrap_or(0);
-                let hi = i64::try_from(wide >> 64).unwrap_or(0);
-                let lo = (lo ^ sign_mask).wrapping_sub(sign_mask);
-                let mid = (mid ^ sign_mask).wrapping_sub(sign_mask);
-                let hi = (hi ^ sign_mask).wrapping_sub(sign_mask);
-                if let Some(s) = self.limbs.get_mut(bucket) {
-                    *s = s.wrapping_add(lo);
-                }
-                if let Some(s) = self.limbs.get_mut(bucket.saturating_add(1)) {
-                    *s = s.wrapping_add(mid);
-                }
-                if let Some(s) = self.limbs.get_mut(bucket.saturating_add(2)) {
-                    *s = s.wrapping_add(hi);
-                }
-                self.adds = self.adds.wrapping_add(1);
-                Ok(())
-            }
-
-            fn merge(&mut self, other: &Self) -> std::result::Result<(), MorselError> {
-                if let Some(sp) = other.special {
-                    self.special = Some(self.special.map_or(sp, |s| s + sp));
-                }
-                if self.adds.saturating_add(other.adds) >= SUPERACC_CARRY_LIMIT {
-                    self.propagate_carries()?;
-                }
-                let mut rhs = other.clone();
-                if rhs.adds >= SUPERACC_CARRY_LIMIT {
-                    rhs.propagate_carries()?;
-                }
-                for (dst, &src) in self.limbs.iter_mut().zip(rhs.limbs.iter()) {
-                    *dst = dst.checked_add(src).ok_or(MorselError::Overflow {
-                        what: "an exact superaccumulator's merge",
-                    })?;
-                }
-                self.adds = self.adds.saturating_add(rhs.adds);
-                if self.adds >= SUPERACC_CARRY_LIMIT {
-                    self.propagate_carries()?;
-                }
-                Ok(())
+                self.count = self
+                    .count
+                    .checked_add(1)
+                    .ok_or(MorselError::IntegerOverflow)?;
+                self.acc.add(value)
             }
 
             fn finish_total(&self) -> std::result::Result<f64, MorselError> {
-                if let Some(sp) = self.special {
-                    return Ok(sp);
-                }
-                let mut norm = self.clone();
-                norm.propagate_carries()?;
-                let top = norm.limbs.get(SUPERACC_LIMBS - 1).copied().unwrap_or(0);
-                if top > 0 {
-                    return Ok(f64::INFINITY);
-                }
-                if top < 0 {
-                    return Ok(f64::NEG_INFINITY);
-                }
-                let mut exact = ExactSum::default();
-                for (i, &w) in norm
-                    .limbs
-                    .get(..(SUPERACC_LIMBS - 1))
-                    .unwrap_or(&[])
-                    .iter()
-                    .enumerate()
-                {
-                    if w == 0 {
-                        continue;
-                    }
-                    match i {
-                        0 => {
-                            exact.add((w as f64) * f64::from_bits(1))?;
-                        }
-                        1 => {
-                            exact.add((w as f64) * f64::from_bits(1u64 << 32))?;
-                        }
-                        2..=64 => {
-                            let biased = u64::try_from(i)
-                                .unwrap_or(0)
-                                .saturating_mul(32)
-                                .saturating_sub(51);
-                            exact.add((w as f64) * f64::from_bits(biased.wrapping_shl(52)))?;
-                        }
-                        _ => {
-                            // Limb 65 has unit 2^1006; split at bit 15 into EXACT_CARRY_UNIT
-                            // (2^1021) multiples plus an exact < 2^1021 remainder.
-                            let hi_units = w >> 15;
-                            let lo_rem = w.wrapping_sub(hi_units.wrapping_shl(15));
-                            if lo_rem != 0 {
-                                let biased = 65u64.saturating_mul(32).saturating_sub(51);
-                                exact.add(
-                                    (lo_rem as f64) * f64::from_bits(biased.wrapping_shl(52)),
-                                )?;
-                            }
-                            if hi_units >= 10 {
-                                return Ok(f64::INFINITY);
-                            }
-                            if hi_units <= -10 {
-                                return Ok(f64::NEG_INFINITY);
-                            }
-                            let step = if hi_units > 0 {
-                                EXACT_CARRY_UNIT
-                            } else {
-                                -EXACT_CARRY_UNIT
-                            };
-                            for _ in 0..hi_units.unsigned_abs() {
-                                exact.add(step)?;
-                            }
-                        }
-                    }
-                }
-                Ok(exact.value() + 0.0)
+                self.acc.finish_total()
             }
         }
 
@@ -5826,9 +5678,9 @@ impl Plan<'_> {
         }
 
         // Branch B: Unfiltered L1D-resident single-int GROUP BY (`table_group_by`:
-        // `[Count, Avg(real), Max(int)]`). Uses branchless 67-limb fixed-point `SuperAcc`
-        // per worker when `span * size_of::<CountAvgMaxSlot>() <= l1d_bytes` (zero `add_slow`,
-        // zero heap allocs, associative integer merge, 100% bit-exact IEEE-754 summation).
+        // `[Count, Avg(real), Max(int)]`). Uses a compact 40-byte `CountAvgMaxSlot` with inline
+        // zero-alloc Knuth TwoSum `DenseRealAcc` (4 KiB for 100 groups vs 57.6 KiB for a wide
+        // superaccumulator, keeping the entire table hot in L1D with bit-exact Shewchuk fallback).
         let [Agg::Count, Agg::Avg(avg_col), Agg::Max(max_col)] = self.query.aggs.as_slice() else {
             return Ok(None);
         };
@@ -5838,15 +5690,15 @@ impl Plan<'_> {
         #[derive(Clone)]
         struct CountAvgMaxSlot {
             count: u64,
-            sum: SuperAcc,
             max: i64,
+            sum: DenseRealAcc,
         }
         impl CountAvgMaxSlot {
             fn empty() -> Self {
                 Self {
                     count: 0,
-                    sum: SuperAcc::default(),
                     max: i64::MIN,
+                    sum: DenseRealAcc::default(),
                 }
             }
         }
@@ -6016,9 +5868,7 @@ impl Plan<'_> {
             task.work(0);
         }
 
-        let mut merged = Vec::new();
-        merged.try_reserve_exact(span)?;
-        merged.resize_with(span, CountAvgMaxSlot::empty);
+        let mut merged: Option<Vec<CountAvgMaxSlot>> = None;
         let mut total_counts = Counts::default();
         for slot_mu in &task.outs {
             let Some(res) = slot_mu.lock().take() else {
@@ -6032,21 +5882,27 @@ impl Plan<'_> {
             total_counts.skipped = total_counts.skipped.saturating_add(w_out.counts.skipped);
             total_counts.rows = total_counts.rows.saturating_add(w_out.counts.rows);
             total_counts.selected = total_counts.selected.saturating_add(w_out.counts.selected);
-            for (dst, src) in merged.iter_mut().zip(&w_out.slots) {
-                if src.count == 0 {
-                    continue;
+            match &mut merged {
+                None => merged = Some(w_out.slots),
+                Some(dst_slots) => {
+                    for (dst, src) in dst_slots.iter_mut().zip(w_out.slots) {
+                        if src.count == 0 {
+                            continue;
+                        }
+                        if dst.count == 0 || src.max > dst.max {
+                            dst.max = src.max;
+                        }
+                        dst.count = dst
+                            .count
+                            .checked_add(src.count)
+                            .ok_or(MorselError::IntegerOverflow)?;
+                        dst.sum.merge_owned(src.sum)?;
+                    }
                 }
-                if dst.count == 0 || src.max > dst.max {
-                    dst.max = src.max;
-                }
-                dst.count = dst
-                    .count
-                    .checked_add(src.count)
-                    .ok_or(MorselError::IntegerOverflow)?;
-                dst.sum.merge(&src.sum)?;
             }
         }
 
+        let merged = merged.unwrap_or_default();
         let mut rows = Vec::new();
         for (off, entry) in merged.iter().enumerate() {
             if entry.count == 0 {

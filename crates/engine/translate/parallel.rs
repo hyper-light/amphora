@@ -3314,10 +3314,10 @@ fn plain_any(plan: &SelectPlan, count: bool) -> bool {
     matches!(plan.distinctness, Distinctness::NonDistinct) && plain_any_allow_distinct(plan, count)
 }
 
-/// A rowid table whose rows the morsels read as stored, no generated column. A row written
-/// before a column was added (ALTER TABLE ADD COLUMN) reads that column's default, as the serial
-/// loop's Column reads it ([`defaults`], lane qs6-17), except where the serial loop computes it
-/// at run time: a STRICT table's custom type, whose ENCODE the default goes through.
+/// A rowid table whose rows the morsels read directly as stored: no generated columns, no array
+/// columns, and no STRICT custom types or domains (whose DECODE, ENCODE, or `<` operators must run
+/// through the VDBE pipeline). A row written before a column was added (`ALTER TABLE ADD COLUMN`)
+/// reads that column's folded default ([`defaults`], lane qs6-17).
 fn stored(joined: &JoinedTable) -> Option<&BTreeTable> {
     let Table::BTree(table) = &joined.table else {
         return None;
@@ -3333,9 +3333,10 @@ fn stored(joined: &JoinedTable) -> Option<&BTreeTable> {
     if !table.has_rowid
         || table.root_page <= 1
         || table.has_virtual_columns()
-        || table.columns().iter().any(|c| {
-            c.is_generated() || (c.default.is_some() && table.is_strict && custom(&c.ty_str))
-        })
+        || table
+            .columns()
+            .iter()
+            .any(|c| c.is_generated() || c.is_array() || (table.is_strict && custom(&c.ty_str)))
     {
         return None;
     }

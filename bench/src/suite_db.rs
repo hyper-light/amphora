@@ -2517,6 +2517,7 @@ mod tests {
                 std::fs::remove_file(&legacy).unwrap();
             }
             let reopened = super::open("amphora", live_str, None, 1, true).unwrap();
+            reopened.ready().unwrap();
             let mut session = reopened.session().unwrap();
             let rows = session
                 .answer(&["SELECT x FROM t".to_owned()], &[vec![]])

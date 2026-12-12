@@ -1880,8 +1880,8 @@ fn w16b_cold_columnar_build_high_card_text_and_dict_exact_parity() {
 /// Regression & parity test (`AC-QT.6`, `AC-T1.8`): verifies exact parity across:
 /// - Dense `GROUP BY` spanning beyond L1D (`span = 40,000` > `32,768` u32 slots & `1.28 MB`
 ///   `DenseRealSum`) for both `COUNT(*)` (`HAVING` + `LIMIT`) and `SUM(real)` (`CTE` + `JOIN`).
-/// - `SuperAcc` exact 67-limb superaccumulator in `table_group_by` across catastrophic
-///   cancellation, subnormals, decimals, and `-0.0`.
+/// - Compact 40-byte `DenseRealAcc` (inline zero-alloc Knuth TwoSum + Shewchuk fallback) in
+///   `table_group_by` across catastrophic cancellation, subnormals, decimals, and `-0.0`.
 /// - Early outer-loop `SorterRejects` before PK `SeekRowid` in `CTE JOIN owners` including
 ///   unmatched `owner` keys (must never pollute Top-N), ties, `LEFT JOIN`, and `OFFSET`.
 /// - Parallel precomputed-boundary `date_bucket` across unsorted timestamps, leap day, pre-1970,
@@ -1972,7 +1972,7 @@ fn w16b_dense_groupby_past_l1d_superacc_cte_early_reject_and_date_bucket_parity(
     let _ = query_rows(&w, "SELECT COUNT(*), SUM(price) FROM items", &[]);
 
     let queries: Vec<(&str, Vec<Value>)> = vec![
-        // SuperAcc exact summation in table_group_by across cancellation, subnormals, -0.0.
+        // Compact DenseRealAcc exact summation in table_group_by across cancellation, subnormals, -0.0.
         (
             "SELECT grp, COUNT(*), AVG(price), MAX(qty) FROM items GROUP BY grp ORDER BY grp",
             vec![],
@@ -2039,11 +2039,13 @@ fn w16b_dense_groupby_past_l1d_superacc_cte_early_reject_and_date_bucket_parity(
             Ok(())
         })
         .unwrap();
-    let first_reject = ops.iter().position(|op| op == "SorterRejects");
-    let first_seek = ops.iter().position(|op| op == "SeekRowid");
+    let outer_start = ops.iter().position(|op| op == "EndCoroutine").unwrap_or(0);
+    let outer_ops = &ops[outer_start..];
+    let first_reject = outer_ops.iter().position(|op| op == "SorterRejects");
+    let first_seek = outer_ops.iter().position(|op| op == "SeekRowid");
     assert!(
         matches!((first_reject, first_seek), (Some(r), Some(s)) if r < s),
-        "expected early SorterRejects before SeekRowid in CTE plan, ops={ops:?}"
+        "expected early SorterRejects before outer SeekRowid in CTE plan, outer_ops={outer_ops:?}"
     );
 
     // Live MVCC overlay check (uncommitted NULL timestamp + new highest-sum owner).
@@ -2060,4 +2062,55 @@ fn w16b_dense_groupby_past_l1d_superacc_cte_early_reject_and_date_bucket_parity(
         assert_eq!(parallel, serial, "W16B MVCC parity failed for {sql}");
     }
     w.execute("ROLLBACK").unwrap();
+}
+
+/// Regression test (`AC-T1.1.1`, `never-trade-functionality`): an inner PK `SeekRowid` join table
+/// whose projected column has a custom-type `DECODE` (`abs(value)`) must NOT hoist `SorterRejects`
+/// ahead of `SeekRowid`, so a dropped row's decode error still raises `IntegerOverflow`.
+#[test]
+fn w16b_early_sort_reject_preserves_inner_custom_type_decode_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let io = Arc::new(amphora_engine::PlatformIO::new().unwrap());
+    let opts = amphora_engine::OpenOptions::new(Arc::new(amphora_engine::SqliteDialect)).db_opts(
+        amphora_engine::DatabaseOpts::new()
+            .with_custom_types(true)
+            .with_generated_columns(true),
+    );
+    let db = amphora_engine::Database::open(io, dir.path().join("t.db").to_str().unwrap(), opts)
+        .unwrap();
+    let conn = db.connect(amphora_engine::ConnectOpts::new()).unwrap();
+    conn.execute("CREATE TYPE boom(value integer) BASE integer ENCODE value DECODE abs(value)")
+        .unwrap();
+    conn.execute("CREATE TABLE outer_t (id INTEGER PRIMARY KEY, p INTEGER, bid INTEGER)")
+        .unwrap();
+    conn.execute("CREATE TABLE inner_boom (id INTEGER PRIMARY KEY, b boom) STRICT")
+        .unwrap();
+    conn.execute("INSERT INTO outer_t VALUES (1, 1, 1), (2, 2, 2)")
+        .unwrap();
+    conn.execute("INSERT INTO inner_boom VALUES (1, NULL), (2, -9223372036854775807 - 1)")
+        .unwrap();
+
+    let whole = "SELECT o.p, i.b FROM outer_t o JOIN inner_boom i ON i.id = o.bid ORDER BY o.p";
+    let limited = format!("{whole} LIMIT 1");
+    for sql in [whole, limited.as_str()] {
+        let res = conn.prepare(sql).and_then(|mut s| s.run_collect_rows());
+        assert!(
+            matches!(res, Err(amphora_engine::LimboError::IntegerOverflow)),
+            "{sql}: expected IntegerOverflow, got {res:?}"
+        );
+    }
+    let mut ops = Vec::new();
+    let mut explain = conn.prepare(format!("EXPLAIN {limited}")).unwrap();
+    explain
+        .run_with_row_callback(|row| {
+            if let Some(op) = row.get_values().nth(1) {
+                ops.push(format!("{op}"));
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        !ops.iter().any(|op| op == "SorterRejects"),
+        "expected no SorterRejects with inner custom-type DECODE, ops={ops:?}"
+    );
 }

@@ -137,7 +137,7 @@ fn is_custom_type_without_lt(
 /// ENCODE of the column's DEFAULT for a row written before the column was added. A type that
 /// doesn't resolve isn't known not to compute.
 fn reads_only_stored_value(column: &Column, is_strict: bool, schema: &Schema) -> bool {
-    if column.is_virtual_generated() {
+    if column.is_virtual_generated() || column.is_array() {
         return false;
     }
     match schema.resolve_type(&column.ty_str, is_strict) {
