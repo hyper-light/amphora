@@ -2,7 +2,7 @@
 //! database, and either its standalone commit stack ([`Committer`] behind [`Coalescer`]) or its
 //! dedicated `Versioned` Raft [`ReplicaHandle`] in replicated mode (`S2b`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -64,47 +64,117 @@ fn probe_populated_legacy_file(candidate: &Path) -> anyhow::Result<bool> {
     }
 }
 
+/// Verifies that an existing `-versioned` directory can actually be traversed and read before
+/// startup creates locks, secrets, or sibling database files (`REV-L125-L127` P2 #3).
+pub(crate) fn check_versioned_dir_accessible(versioned_dir: &Path) -> anyhow::Result<()> {
+    // `metadata(dir/.)` requires traverse (`x`) permission on `dir` itself (unlike `stat(dir)`),
+    // and `read_dir(dir)` requires read (`r`) permission, portably across Unix and Windows.
+    std::fs::metadata(versioned_dir.join("."))
+        .with_context(|| format!("traversing versioned storage {}", versioned_dir.display()))?;
+    let mut entries = std::fs::read_dir(versioned_dir)
+        .with_context(|| format!("reading versioned storage {}", versioned_dir.display()))?;
+    if let Some(first) = entries.next() {
+        first.with_context(|| {
+            format!(
+                "reading entries of versioned storage {}",
+                versioned_dir.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Refuses populated legacy Store files (`<db>`, `-wal`, `-wal2`) on both resolved and raw paths
+/// when versioned storage is absent so PG never silently serves an empty DB beside legacy data
+/// (`REV-L125-L127` P2 #2).
+fn check_no_populated_legacy_files(
+    resolved: &Path,
+    raw_path: &Path,
+    role: &str,
+) -> anyhow::Result<()> {
+    let [resolved_wal, resolved_wal2] = crate::db::log_paths(resolved);
+    let [raw_wal, raw_wal2] = crate::db::log_paths(raw_path);
+    for candidate in [
+        resolved,
+        resolved_wal.as_path(),
+        resolved_wal2.as_path(),
+        raw_path,
+        raw_wal.as_path(),
+        raw_wal2.as_path(),
+    ] {
+        if probe_populated_legacy_file(candidate)? {
+            return Err(anyhow!(
+                "{} already exists as legacy Store storage (without {}); {role} serves versioned storage only and refuses to shadow an existing legacy database",
+                candidate.display(),
+                crate::database::versioned_dir_of(resolved).display(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates and selects the canonical database path for standalone PostgreSQL storage
+/// (`REV-L125-L127` P2 #1–#3): resolves symlink aliases to their physical versioned store, refuses
+/// ambiguous two-directory layouts and dangling/wrong-type `-versioned` entries, refuses populated
+/// legacy Store files when versioned storage is absent, and checks traverse/read access on present
+/// `-versioned` directories before startup touches disk.
+pub(crate) fn resolve_standalone_pg_path(raw_path: &Path) -> anyhow::Result<PathBuf> {
+    let resolved = crate::database::resolved_path(raw_path)
+        .map_err(|e| anyhow!("resolving {}: {e}", raw_path.display()))?;
+    match crate::database::probe_versioned_paths(&resolved, raw_path) {
+        crate::database::VersionedPathProbe::Absent => {
+            check_no_populated_legacy_files(&resolved, raw_path, "standalone PostgreSQL")?;
+            Ok(resolved)
+        }
+        crate::database::VersionedPathProbe::Present {
+            db_path,
+            versioned_dir,
+        } => {
+            check_versioned_dir_accessible(&versioned_dir)?;
+            Ok(db_path)
+        }
+        crate::database::VersionedPathProbe::Ambiguous {
+            canonical_dir,
+            raw_dir,
+        } => Err(anyhow!(
+            "{} resolves to two distinct versioned storage directories ({} and {})",
+            raw_path.display(),
+            canonical_dir.display(),
+            raw_dir.display(),
+        )),
+        crate::database::VersionedPathProbe::DanglingSymlink { versioned_dir } => Err(anyhow!(
+            "{} is a dangling symlink; refusing to open {}",
+            versioned_dir.display(),
+            raw_path.display(),
+        )),
+        crate::database::VersionedPathProbe::Error { versioned_dir, err } => {
+            Err(anyhow!("probing {}: {err}", versioned_dir.display()))
+        }
+    }
+}
+
 /// Validates a replicated group's database path (`state.db` or `postgres.db`) before any lock,
 /// secret, Raft log, or sibling storage directory is created. Resolves symlinks cleanly without
 /// creating missing parents so standalone versioned directories, dangling symlinks, ambiguous
-/// canonical-vs-raw `-versioned` directories, and populated legacy Store files fail closed before
-/// touching disk (`REV-L114-L116` Blocker #4).
+/// canonical-vs-raw `-versioned` directories, unreadable storage directories, and populated legacy
+/// Store files fail closed before touching disk (`REV-L114-L116` Blocker #4, `REV-L125-L127` P2).
 pub(crate) fn validate_replicated_storage(
     raw_path: &Path,
     log_path: &Path,
     has_bootstrap: bool,
-    check_legacy_store: bool,
 ) -> anyhow::Result<()> {
     let resolved = crate::database::resolved_path(raw_path)
         .map_err(|e| anyhow!("resolving {}: {e}", raw_path.display()))?;
     match crate::database::probe_versioned_paths(&resolved, raw_path) {
         crate::database::VersionedPathProbe::Absent => {
-            if check_legacy_store {
-                let [resolved_wal, resolved_wal2] = crate::db::log_paths(&resolved);
-                let [raw_wal, raw_wal2] = crate::db::log_paths(raw_path);
-                for candidate in [
-                    resolved.as_path(),
-                    resolved_wal.as_path(),
-                    resolved_wal2.as_path(),
-                    raw_path,
-                    raw_wal.as_path(),
-                    raw_wal2.as_path(),
-                ] {
-                    if probe_populated_legacy_file(candidate)? {
-                        return Err(anyhow!(
-                            "{} already exists as legacy Store storage (without {}); a replicated group serves versioned storage only and refuses to shadow an existing legacy database",
-                            candidate.display(),
-                            crate::database::versioned_dir_of(&resolved).display(),
-                        ));
-                    }
-                }
-            }
+            check_no_populated_legacy_files(&resolved, raw_path, "a replicated group")?;
             Ok(())
         }
         crate::database::VersionedPathProbe::Present {
             db_path,
             versioned_dir,
         } => {
+            check_versioned_dir_accessible(&versioned_dir)?;
             if has_bootstrap {
                 return Ok(());
             }
@@ -167,12 +237,13 @@ impl PgRuntime {
         session_limit: usize,
         require_tls: bool,
     ) -> anyhow::Result<Self> {
-        let path_str = path
+        let selected = resolve_standalone_pg_path(path)?;
+        let path_str = selected
             .to_str()
-            .ok_or_else(|| anyhow!("non-UTF-8 postgres database path {}", path.display()))?;
+            .ok_or_else(|| anyhow!("non-UTF-8 postgres database path {}", selected.display()))?;
         let db = Arc::new(
             Database::open(path_str, Arc::new(StorageMemory(Arc::clone(budget))))
-                .with_context(|| format!("opening postgres database {}", path.display()))?,
+                .with_context(|| format!("opening postgres database {}", selected.display()))?,
         );
         let commits = Committer::new(session_limit);
         let coalescer = Coalescer::new(&db, commits.clone(), Arc::clone(budget), session_limit);
@@ -191,12 +262,7 @@ impl PgRuntime {
     /// and no first image declared, is refused before anything is made, as
     /// `Database::open_replicated` refuses it (`database.rs`, the versioned path probe).
     pub(crate) fn open_replicated(open: ReplicatedPgOpen<'_>) -> anyhow::Result<Self> {
-        validate_replicated_storage(
-            open.path,
-            open.log_path,
-            open.config.bootstrap.is_some(),
-            false,
-        )?;
+        validate_replicated_storage(open.path, open.log_path, open.config.bootstrap.is_some())?;
         let descriptor = crate::descriptors::process()
             .map_err(|e| anyhow!("postgres replica descriptor budget: {e}"))?
             .take("open descriptors", 1)

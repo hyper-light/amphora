@@ -5546,6 +5546,10 @@ impl Program {
             match err {
                 // Transaction errors, e.g. trying to start a nested transaction, do not cause a rollback.
                 Some(LimboError::TxError(_)) => {}
+                // Missing-savepoint errors (`RELEASE` / `ROLLBACK TO`) are SQL statement errors
+                // (`SQLITE_ERROR`), never operational transaction errors, and leave any enclosing
+                // explicit transaction open just as SQLite 3.54.1 does.
+                Some(LimboError::SqlError(_)) if self.stopped_at_savepoint(state) => {}
                 // Table locked errors, e.g. trying to checkpoint in an interactive transaction, do not cause a rollback.
                 Some(LimboError::TableLocked) => {}
                 // Busy errors do not cause a rollback.
@@ -5851,6 +5855,13 @@ impl Program {
             Some((Insn::Function { func, .. }, _))
                 if matches!(func.func, Func::Scalar(ScalarFunc::Detach))
         )
+    }
+
+    fn stopped_at_savepoint(&self, state: &ProgramState) -> bool {
+        let insn = usize::try_from(state.pc)
+            .ok()
+            .and_then(|pc| self.insns.get(pc));
+        matches!(insn, Some((Insn::Savepoint { .. }, _)))
     }
 
     /// MVCC sequence operations run in a separate inner tx, which temporarily

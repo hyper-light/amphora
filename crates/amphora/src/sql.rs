@@ -967,4 +967,62 @@ mod tests {
             );
         }
     }
+
+    /// REV-L125-L127 P3 #1: missing savepoint (`RELEASE absent` / `ROLLBACK TO absent`) on a
+    /// healthy native SQL session surfaces `Refusal::Invalid` and rolls back the batch, while
+    /// genuine operational `LimboError::TxError` continues to surface `Refusal::Unavailable`.
+    #[test]
+    fn missing_savepoint_surfaces_invalid_and_preserves_operational_tx_error_unavailable() {
+        let db = crate::database::Database::in_memory(until()).unwrap();
+        db.call(until(), crate::database::AnswerMax::fixed(), |c| {
+            c.execute_batch(
+                "CREATE TABLE sp_t(x INTEGER PRIMARY KEY); INSERT INTO sp_t VALUES(1)",
+            )?;
+            c.execute_batch("SAVEPOINT ok_sp; RELEASE ok_sp")?;
+            Ok(())
+        })
+        .unwrap();
+
+        for batch in [
+            "INSERT INTO sp_t VALUES(2); RELEASE absent",
+            "INSERT INTO sp_t VALUES(2); ROLLBACK TO absent",
+        ] {
+            let err = db
+                .call(until(), crate::database::AnswerMax::fixed(), |c| {
+                    c.execute_batch(batch)
+                })
+                .expect_err("missing savepoint must fail");
+            assert!(
+                matches!(
+                    &err,
+                    Refusal::Invalid { what, why }
+                        if what == "statement" && why.contains("no such savepoint: absent")
+                ),
+                "{batch}: expected Refusal::Invalid, got {err:?}"
+            );
+        }
+
+        let count: i64 = db
+            .call(until(), crate::database::AnswerMax::fixed(), |c| {
+                c.query_row("SELECT count(*) FROM sp_t", [], |r| r.get(0))
+            })
+            .unwrap();
+        assert_eq!(count, 1, "failed savepoint batches must roll back");
+
+        let next_count: i64 = db
+            .call(until(), crate::database::AnswerMax::fixed(), |c| {
+                c.execute("INSERT INTO sp_t VALUES(2)", [])?;
+                c.query_row("SELECT count(*) FROM sp_t", [], |r| r.get(0))
+            })
+            .unwrap();
+        assert_eq!(next_count, 2, "subsequent valid write must succeed");
+
+        let op_err = anyhow::Error::new(amphora_engine::LimboError::TxError(
+            "operational tx failure".to_owned(),
+        ));
+        assert!(
+            matches!(crate::database::refused(&op_err), Refusal::Unavailable(_)),
+            "operational TxError must remain Refusal::Unavailable"
+        );
+    }
 }

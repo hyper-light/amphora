@@ -81,7 +81,10 @@ use crate::postgres::listener::{
     PgConnection, PgExecutorContext, PgSessionPolicy, PgTls, PgTlsMaterial, PgTransport,
     StoredRoles, log_ended, open_pg_executor, pg_seed, serve_pg_session, session_bytes,
 };
-use crate::postgres::runtime::{PgRuntime, ReplicatedPgOpen, validate_replicated_storage};
+use crate::postgres::runtime::{
+    PgRuntime, ReplicatedPgOpen, check_versioned_dir_accessible, resolve_standalone_pg_path,
+    validate_replicated_storage,
+};
 use crate::postgres::session::{
     Config as PgSessionConfig, Copy as PgCopy, Flow, Session as PgSession, Statements, TxStatus,
     WaitLimits,
@@ -2856,27 +2859,102 @@ fn open_sqlite(
     })
 }
 
+/// Unwinds artifacts created inside `data_dir` (or removes `data_dir` if created during this
+/// attempt) if `Daemon::launch` fails after prevalidation, never touching pre-existing files or
+/// directories (`REV-L125-L127` P2 #3). Declared before `DaemonLock`, `Opened`, and `PgRuntime`
+/// so Rust drops all file handles and locks before cleanup unlinks newly created entries.
+struct StartupCleanup {
+    data_dir: PathBuf,
+    existed_before: bool,
+    preexisting: std::collections::HashSet<std::ffi::OsString>,
+    armed: bool,
+}
+
+impl StartupCleanup {
+    fn capture(data_dir: &Path) -> anyhow::Result<Self> {
+        let mut preexisting = std::collections::HashSet::new();
+        let existed_before = match std::fs::read_dir(data_dir) {
+            Ok(iter) => {
+                for entry in iter {
+                    let entry = entry.with_context(|| {
+                        format!("reading data directory {}", data_dir.display())
+                    })?;
+                    preexisting.insert(entry.file_name());
+                }
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("inspecting data directory {}", data_dir.display()));
+            }
+        };
+        Ok(Self {
+            data_dir: data_dir.to_path_buf(),
+            existed_before,
+            preexisting,
+            armed: true,
+        })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StartupCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if !self.existed_before {
+            let _ = std::fs::remove_dir_all(&self.data_dir);
+            return;
+        }
+        let Ok(iter) = std::fs::read_dir(&self.data_dir) else {
+            return;
+        };
+        for entry in iter.flatten() {
+            if self.preexisting.contains(&entry.file_name()) {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 /// Pre-validates every enabled storage path for `Daemon::start` before creating `data_dir`,
 /// `daemon.lock`, `secret`, `raft.log`, or sibling `-versioned/` directories so a refused
-/// replicated or standalone start leaves the folder untouched (`REV-L114-L116` Blocker #4).
-fn prevalidate_records_storage(spec: &ServerSpec, serves_pg: bool) -> anyhow::Result<()> {
+/// replicated or standalone start leaves the folder untouched (`REV-L114-L116` Blocker #4,
+/// `REV-L125-L127` P2 #1–#3). Returns the selected standalone PG database path when serving
+/// standalone PostgreSQL.
+fn prevalidate_records_storage(
+    spec: &ServerSpec,
+    serves_pg: bool,
+) -> anyhow::Result<Option<PathBuf>> {
     let state_db = spec.data_dir.join("state.db");
     let raft_log = spec.data_dir.join("raft.log");
     match &spec.cluster {
         ClusterMode::Replicated { .. } => {
-            validate_replicated_storage(&state_db, &raft_log, false, true)?;
+            validate_replicated_storage(&state_db, &raft_log, false)?;
             if serves_pg {
                 let pg_db = spec.data_dir.join("postgres.db");
                 let pg_log = spec.data_dir.join("postgres-raft.log");
-                validate_replicated_storage(&pg_db, &pg_log, false, false)?;
+                validate_replicated_storage(&pg_db, &pg_log, false)?;
             }
+            Ok(None)
         }
         ClusterMode::SingleVoterLocal => {
             let has_raft_log = raft_log
                 .try_exists()
                 .with_context(|| format!("checking {}", raft_log.display()))?;
             if has_raft_log {
-                validate_replicated_storage(&state_db, &raft_log, false, true)?;
+                validate_replicated_storage(&state_db, &raft_log, false)?;
             } else {
                 let resolved = resolved_path(&state_db)
                     .map_err(|e| anyhow!("resolving {}: {e}", state_db.display()))?;
@@ -2916,53 +2994,34 @@ fn prevalidate_records_storage(spec: &ServerSpec, serves_pg: bool) -> anyhow::Re
                 }
             }
             if serves_pg {
-                prevalidate_standalone_pg(&spec.data_dir)?;
+                Ok(Some(prevalidate_standalone_pg(&spec.data_dir)?))
+            } else {
+                Ok(None)
             }
         }
     }
-    Ok(())
 }
 
-/// Refuses a standalone `postgres.db` whose versioned storage can't open, before `Daemon::start`
-/// creates anything in `data_dir` (REV-L121-L124 P2 #3).
-/// [`crate::postgres::runtime::PgRuntime::open`] opens it on versioned storage, present or made
-/// new, so a present or absent `-versioned` directory passes and a wrong-type, dangling or
-/// ambiguous one is refused.
-fn prevalidate_standalone_pg(data_dir: &Path) -> anyhow::Result<()> {
-    let pg_db = data_dir.join("postgres.db");
-    let resolved =
-        resolved_path(&pg_db).map_err(|e| anyhow!("resolving {}: {e}", pg_db.display()))?;
-    match probe_versioned_paths(&resolved, &pg_db) {
-        VersionedPathProbe::Absent | VersionedPathProbe::Present { .. } => Ok(()),
-        VersionedPathProbe::Ambiguous {
-            canonical_dir,
-            raw_dir,
-        } => bail!(
-            "{} resolves to two distinct versioned storage directories ({} and {})",
-            pg_db.display(),
-            canonical_dir.display(),
-            raw_dir.display(),
-        ),
-        VersionedPathProbe::DanglingSymlink { versioned_dir } => bail!(
-            "{} is a dangling symlink; refusing to open {}",
-            versioned_dir.display(),
-            pg_db.display(),
-        ),
-        VersionedPathProbe::Error { versioned_dir, err } => {
-            bail!("probing {}: {err}", versioned_dir.display())
-        }
-    }
+/// Validates and selects the canonical standalone `postgres.db` path before `Daemon::start`
+/// creates anything in `data_dir` (`REV-L121-L124` P2 #3, `REV-L125-L127` P2 #1–#3).
+fn prevalidate_standalone_pg(data_dir: &Path) -> anyhow::Result<PathBuf> {
+    resolve_standalone_pg_path(&data_dir.join("postgres.db"))
 }
 
 /// Pre-validates standalone versioned SQLite startup before creating `data_dir` or `daemon.lock`.
-fn prevalidate_sqlite_storage(spec: &ServerSpec, serves_pg: bool) -> anyhow::Result<()> {
+fn prevalidate_sqlite_storage(
+    spec: &ServerSpec,
+    serves_pg: bool,
+) -> anyhow::Result<Option<PathBuf>> {
     ensure!(
         matches!(spec.cluster, ClusterMode::SingleVoterLocal),
         DaemonStartError::VersionedRequiresStandalone
     );
     let state_db = spec.data_dir.join("state.db");
     let versioned_dir = versioned_dir_of(&state_db);
-    if !versioned_dir_present(&versioned_dir)? {
+    if versioned_dir_present(&versioned_dir)? {
+        check_versioned_dir_accessible(&versioned_dir)?;
+    } else {
         let raft_log = spec.data_dir.join("raft.log");
         let has_state_db = state_db
             .try_exists()
@@ -2977,9 +3036,10 @@ fn prevalidate_sqlite_storage(spec: &ServerSpec, serves_pg: bool) -> anyhow::Res
         );
     }
     if serves_pg {
-        prevalidate_standalone_pg(&spec.data_dir)?;
+        Ok(Some(prevalidate_standalone_pg(&spec.data_dir)?))
+    } else {
+        Ok(None)
     }
-    Ok(())
 }
 
 impl Daemon {
@@ -3037,7 +3097,7 @@ impl<S> Daemon<S> {
     fn launch(
         spec: ServerSpec,
         pg_local: PgLocal,
-        prevalidate: impl FnOnce(&ServerSpec, bool) -> anyhow::Result<()>,
+        prevalidate: impl FnOnce(&ServerSpec, bool) -> anyhow::Result<Option<PathBuf>>,
         open: impl FnOnce(&ServerSpec, Instant) -> anyhow::Result<Opened<S>>,
     ) -> anyhow::Result<Self> {
         if let Some(pg_addr) = spec.pg_listen
@@ -3055,7 +3115,8 @@ impl<S> Daemon<S> {
 
         let serves_pg =
             spec.pg_listen.is_some() || pg_local.unix_dir.is_some() || pg_local.shm.is_some();
-        prevalidate(&spec, serves_pg)?;
+        let selected_pg_path = prevalidate(&spec, serves_pg)?;
+        let mut startup_cleanup = StartupCleanup::capture(&spec.data_dir)?;
 
         std::fs::create_dir_all(&spec.data_dir)
             .with_context(|| format!("creating data directory {}", spec.data_dir.display()))?;
@@ -3146,7 +3207,7 @@ impl<S> Daemon<S> {
             .min(fd_half.saturating_add(16));
 
         let (pg_runtime, pg_db_path) = if serves_pg {
-            let path = spec.data_dir.join("postgres.db");
+            let path = selected_pg_path.unwrap_or_else(|| spec.data_dir.join("postgres.db"));
             let require_tls = pg_tls.is_some() && spec.pg_tls_mode == PgTlsMode::Require;
             let runtime = match &spec.cluster {
                 ClusterMode::Replicated {
@@ -3498,6 +3559,7 @@ impl<S> Daemon<S> {
         }
 
         ctx.lifecycle.mark_ready();
+        startup_cleanup.disarm();
 
         Ok(Self {
             storage: handle,
@@ -7487,13 +7549,156 @@ mod control_tests {
             let alias_pg = alias_dir.join("postgres.db");
             std::os::unix::fs::symlink(&real_pg, &alias_pg).unwrap();
             let alias_log = alias_dir.join("postgres-raft.log");
-            let err = validate_replicated_storage(&alias_pg, &alias_log, false, false)
+            let err = validate_replicated_storage(&alias_pg, &alias_log, false)
                 .expect_err("canonical-vs-raw symlink ambiguity must be refused");
             assert!(
                 err.to_string()
                     .contains("two distinct versioned storage directories"),
                 "unexpected ambiguity error: {err:#}"
             );
+        }
+    }
+
+    /// REV-L125-L127 P2 #1–#3: standalone PG resolves symlink aliases to the existing physical
+    /// versioned store (reporting the resolved path and creating zero raw `-versioned` directory),
+    /// refuses populated legacy `postgres.db` / `-wal` files fail-closed before mutating disk,
+    /// and leaves `data_dir` untouched when an existing `-versioned` directory is unreadable or a
+    /// later startup step fails.
+    #[test]
+    fn standalone_pg_alias_legacy_refusal_and_unreadable_cleanup_contract() {
+        let entries_of = |p: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(p)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        // 1. Populated legacy `postgres.db` (+ `-wal`) refused untouched across both engines.
+        for versioned_engine in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("legacy_pg");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("postgres.db"), b"SQLite format 3\0legacy").unwrap();
+            std::fs::write(data.join("postgres.db-wal"), b"wal-bytes").unwrap();
+            let before = entries_of(&data);
+            let mut spec = ServerSpec::local(data.clone());
+            spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            spec.native_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            spec.local_owner = None;
+            let err = if versioned_engine {
+                Daemon::start_versioned(spec).err()
+            } else {
+                Daemon::start(spec).err()
+            }
+            .expect("populated legacy postgres.db must be refused");
+            assert!(
+                err.to_string().contains("legacy Store storage"),
+                "unexpected legacy refusal: {err:#}"
+            );
+            assert_eq!(
+                entries_of(&data),
+                before,
+                "legacy refusal must leave data_dir untouched"
+            );
+        }
+
+        // 2. Post-prevalidation startup failure (bad TLS cert) unwinds newly created artifacts
+        //    (`daemon.lock`, `secret`, `state.db*`) without touching pre-existing entries.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("unwind_pg");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("keep.txt"), b"preexisting").unwrap();
+            let before = entries_of(&data);
+            let mut spec = ServerSpec::local(data.clone());
+            spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            spec.native_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            spec.local_owner = None;
+            spec.tls = Some(TlsPaths {
+                cert: dir.path().join("missing-cert.pem"),
+                key: dir.path().join("missing-key.pem"),
+                roots: None,
+            });
+            assert!(
+                Daemon::start(spec).is_err(),
+                "missing TLS cert must fail startup"
+            );
+            assert_eq!(
+                entries_of(&data),
+                before,
+                "later startup failure must unwind newly created lock/secret/state files"
+            );
+            assert_eq!(
+                std::fs::read(data.join("keep.txt")).unwrap(),
+                b"preexisting"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            // 3. Symlink alias opens physical versioned store and reports physical path.
+            let dir = tempfile::tempdir().unwrap();
+            let physical = dir.path().join("physical");
+            let alias = dir.path().join("alias");
+            std::fs::create_dir_all(&physical).unwrap();
+            std::fs::create_dir_all(&alias).unwrap();
+            let physical_db = physical.join("postgres.db");
+            std::fs::write(&physical_db, b"").unwrap();
+            let budget = crate::memory::process();
+            drop(PgRuntime::open(&physical_db, &budget, 4, false).unwrap());
+            std::os::unix::fs::symlink(&physical_db, alias.join("postgres.db")).unwrap();
+
+            let mut spec = ServerSpec::local(alias.clone());
+            spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            spec.native_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            spec.local_owner = None;
+            let daemon = Daemon::start_versioned(spec).expect("valid PG alias must start");
+            let canonical_physical = physical_db.canonicalize().unwrap();
+            assert_eq!(
+                daemon.pg_database_path(),
+                Some(canonical_physical.as_path()),
+                "daemon must report the resolved physical PG database path"
+            );
+            assert!(
+                !alias.join("postgres.db-versioned").exists(),
+                "alias start must not create a second raw versioned directory"
+            );
+            daemon.shutdown().unwrap();
+
+            // 4. Mode-000 `postgres.db-versioned/` refuses cleanly before creating any files;
+            //    restoring permissions allows starting cleanly on versioned storage.
+            let perm_dir = dir.path().join("unreadable_pg");
+            std::fs::create_dir_all(&perm_dir).unwrap();
+            let vdir = perm_dir.join("postgres.db-versioned");
+            std::fs::create_dir_all(&vdir).unwrap();
+            std::fs::set_permissions(&vdir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let before = entries_of(&perm_dir);
+            let mut store_spec = ServerSpec::local(perm_dir.clone());
+            store_spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            store_spec.native_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            store_spec.local_owner = None;
+            let refused = Daemon::start(store_spec);
+            std::fs::set_permissions(&vdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                refused.is_err(),
+                "mode-000 postgres.db-versioned must be refused"
+            );
+            assert_eq!(
+                entries_of(&perm_dir),
+                before,
+                "unreadable refusal must leak zero files"
+            );
+            let mut retry_spec = ServerSpec::local(perm_dir.clone());
+            retry_spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            retry_spec.native_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            retry_spec.local_owner = None;
+            let recovered = Daemon::start_versioned(retry_spec)
+                .expect("restoring directory permissions must allow clean versioned start");
+            recovered.shutdown().unwrap();
         }
     }
 }

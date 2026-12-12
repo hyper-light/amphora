@@ -1016,7 +1016,10 @@ impl Statement {
                     self.state.result_row = None;
                     self.state.execution_state = ProgramExecutionState::Done;
                     self.busy = false;
-                    self.program.connection.metrics.record_fast_rowid_point(true);
+                    self.program
+                        .connection
+                        .metrics
+                        .record_fast_rowid_point(true);
                     self.release_active_root_if_counted();
                     return Ok(StepResult::Done);
                 }

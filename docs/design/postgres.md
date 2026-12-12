@@ -2262,6 +2262,23 @@ Any lost wakeup or hang in `DurableFlusher` under `register_waker` or `wait_bloc
 
 **What would falsify it.** Any divergence in turn-completion classification between buffered and flushed partial-input replies, any `work_ns` inflation from `Poll::Pending` write waits or sibling sessions, any `pg_uds_and_select_fast` (12/12) or `postgres::{listener,portal}` (13/13) test failure, or any PG 19 parity mismatch.
 
+## Decision 24B: Standalone PG Alias Resolution, Legacy-File Refusal, and Atomic Startup Cleanup (W24B)
+
+**Decision.** Closed all three standalone PostgreSQL storage-contract P2 findings from `REV-L125-L127` (`crates/amphora/src/postgres/runtime.rs`, `crates/amphora/src/daemon.rs`):
+
+1. **Single-boundary standalone PG path resolution (`resolve_standalone_pg_path` in `postgres/runtime.rs`, `daemon.rs`):** Unified standalone PG validation and path selection in `resolve_standalone_pg_path(raw_path)` (invoked by both `prevalidate_standalone_pg` and `PgRuntime::open`). When `probe_versioned_paths(&resolved, raw_path)` finds a single unambiguous `Present { db_path, versioned_dir }`, `Daemon::launch` carries `db_path` through `PgRuntime::open` and `Daemon::pg_database_path()` so a `postgres.db` symlink opens and reports the existing physical versioned store without creating a second raw `postgres.db-versioned/` directory, while still refusing two distinct `-versioned/` directories as ambiguous.
+2. **Fail-closed refusal of populated legacy `postgres.db` / `-wal` files (`check_no_populated_legacy_files` in `postgres/runtime.rs`):** When versioned storage is `Absent`, both standalone PG (`resolve_standalone_pg_path`) and replicated PG (`validate_replicated_storage`, deleting the dead `check_legacy_store: bool` bypass) probe `<db>`, `-wal`, and `-wal2` on both resolved and raw paths and refuse fail-closed with the conflicting path instead of silently serving an empty DB beside populated legacy data.
+3. **Pre-creation directory accessibility check & RAII `StartupCleanup` unwind (`check_versioned_dir_accessible` in `postgres/runtime.rs`, `StartupCleanup` in `daemon.rs`):** Present `-versioned/` directories are verified for both traverse (`metadata(dir/.)`) and read (`read_dir(dir)`) access before `Daemon::launch` creates `data_dir`, `daemon.lock`, `secret`, or `state.db*`. Additionally, `StartupCleanup` captures pre-existing `data_dir` entries before mutation and — declared ahead of `DaemonLock`, `Opened`, and `PgRuntime` so file handles and locks drop first across Unix and Windows — unwinds only newly created entries if any later startup step fails.
+
+**Evidence (`w24b_reads_pg_audit_sql`):**
+- `versioned_pg_alias.py` (all 6 engine × spelling cases) -> **EXIT 0**.
+- `standalone_storage_contract.py ... legacy` (default / store / versioned) -> **EXIT 0**.
+- `standalone_storage_contract.py ... unreadable` (default / store / versioned + retry) -> **EXIT 0**.
+- `engine_placement_reopen.py` -> **EXIT 0**.
+- Unit test `standalone_pg_alias_legacy_refusal_and_unreadable_cleanup_contract` in `daemon.rs` and 3-target cross-OS check (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-pc-windows-gnullvm`) pass 3/3.
+
+**What would falsify it.** Any standalone PG alias opening an empty store or creating a raw `-versioned/` sibling; any populated legacy `postgres.db` or `postgres.db-wal` silently shadowed by an empty PG store; or any refused start leaving newly created `daemon.lock`, `secret`, or database files behind or modifying any pre-existing file.
+
 
 ## Choices for Ada
 
