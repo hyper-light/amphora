@@ -2394,6 +2394,173 @@ impl FastIndexCache {
     }
 }
 
+/// Borrowed lookup key for [`Switch::read_secondary_point_fast`].
+#[derive(Clone, Copy)]
+pub(crate) enum SecondaryKeyRef<'a> {
+    Text(&'a str),
+    Int(i64),
+}
+
+#[inline]
+fn encode_secondary_probe_stack(key: SecondaryKeyRef<'_>, out: &mut [u8; 256]) -> Option<usize> {
+    match key {
+        SecondaryKeyRef::Int(v) => {
+            // SQLite record `[i64, i64::MIN]`: header `[3, 6, 6]`, body = 16 BE bytes.
+            out.get_mut(..3)?.copy_from_slice(&[3u8, 6u8, 6u8]);
+            out.get_mut(3..11)?.copy_from_slice(&v.to_be_bytes());
+            out.get_mut(11..19)?
+                .copy_from_slice(&i64::MIN.to_be_bytes());
+            Some(19)
+        }
+        SecondaryKeyRef::Text(s) => {
+            let bytes = s.as_bytes();
+            let st0 = bytes.len().checked_mul(2)?.checked_add(13)?;
+            let mut pos = 1usize;
+            if st0 < 128 {
+                *out.get_mut(pos)? = u8::try_from(st0).ok()?;
+                pos = pos.checked_add(1)?;
+            } else if st0 < 16_384 {
+                *out.get_mut(pos)? = u8::try_from((st0 >> 7) | 0x80).ok()?;
+                *out.get_mut(pos.checked_add(1)?)? = u8::try_from(st0 & 0x7f).ok()?;
+                pos = pos.checked_add(2)?;
+            } else {
+                return None;
+            }
+            *out.get_mut(pos)? = 6u8;
+            let hdr_len = pos.checked_add(1)?;
+            *out.get_mut(0)? = u8::try_from(hdr_len).ok()?;
+            let text_end = hdr_len.checked_add(bytes.len())?;
+            let total = text_end.checked_add(8)?;
+            if total > out.len() {
+                return None;
+            }
+            out.get_mut(hdr_len..text_end)?.copy_from_slice(bytes);
+            out.get_mut(text_end..total)?
+                .copy_from_slice(&i64::MIN.to_be_bytes());
+            Some(total)
+        }
+    }
+}
+
+#[inline]
+fn decode_sqlite_varint_slice(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    for i in 0..9usize {
+        let b = *buf.get(*pos)?;
+        *pos = pos.checked_add(1)?;
+        if i == 8 {
+            val = (val << 8) | u64::from(b);
+            return Some(val);
+        }
+        val = (val << 7) | u64::from(b & 0x7f);
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+    }
+    None
+}
+
+#[inline]
+fn decode_sqlite_int_col(st: u64, body: &[u8]) -> Option<(i64, usize)> {
+    match st {
+        8 => Some((0, 0)),
+        9 => Some((1, 0)),
+        1 => {
+            let b = *body.first()?;
+            Some((i64::from(i8::from_be_bytes([b])), 1))
+        }
+        2 => {
+            let arr: [u8; 2] = body.get(..2)?.try_into().ok()?;
+            Some((i64::from(i16::from_be_bytes(arr)), 2))
+        }
+        3 => {
+            let [b0, b1, b2] = <[u8; 3]>::try_from(body.get(..3)?).ok()?;
+            let sign = if (b0 & 0x80) != 0 { 0xff } else { 0x00 };
+            Some((i64::from(i32::from_be_bytes([sign, b0, b1, b2])), 3))
+        }
+        4 => {
+            let arr: [u8; 4] = body.get(..4)?.try_into().ok()?;
+            Some((i64::from(i32::from_be_bytes(arr)), 4))
+        }
+        5 => {
+            let [b0, b1, b2, b3, b4, b5] = <[u8; 6]>::try_from(body.get(..6)?).ok()?;
+            let sign = if (b0 & 0x80) != 0 { 0xff } else { 0x00 };
+            Some((i64::from_be_bytes([sign, sign, b0, b1, b2, b3, b4, b5]), 6))
+        }
+        6 => {
+            let arr: [u8; 8] = body.get(..8)?.try_into().ok()?;
+            Some((i64::from_be_bytes(arr), 8))
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn match_secondary_record_key(
+    cell_key: &[u8],
+    target: SecondaryKeyRef<'_>,
+) -> super::blink::PrefixMatch {
+    use super::blink::PrefixMatch;
+    let mut pos = 0usize;
+    let Some(hdr_len_u64) = decode_sqlite_varint_slice(cell_key, &mut pos) else {
+        return PrefixMatch::Ambiguous;
+    };
+    let Ok(hdr_len) = usize::try_from(hdr_len_u64) else {
+        return PrefixMatch::Ambiguous;
+    };
+    let Some(st0) = decode_sqlite_varint_slice(cell_key, &mut pos) else {
+        return PrefixMatch::Ambiguous;
+    };
+    let Some(st1) = decode_sqlite_varint_slice(cell_key, &mut pos) else {
+        return PrefixMatch::Ambiguous;
+    };
+    if pos != hdr_len {
+        return PrefixMatch::Ambiguous;
+    }
+    let Some(body) = cell_key.get(hdr_len..) else {
+        return PrefixMatch::Ambiguous;
+    };
+    let col0_len = match target {
+        SecondaryKeyRef::Text(want) => {
+            let want_b = want.as_bytes();
+            let Some(want_st) = u64::try_from(want_b.len())
+                .ok()
+                .and_then(|l| l.checked_mul(2))
+                .and_then(|n| n.checked_add(13))
+            else {
+                return PrefixMatch::Ambiguous;
+            };
+            if st0 != want_st {
+                return PrefixMatch::NoMatch;
+            }
+            if body.get(..want_b.len()) != Some(want_b) {
+                return PrefixMatch::NoMatch;
+            }
+            want_b.len()
+        }
+        SecondaryKeyRef::Int(want) => {
+            if st0 == 7 {
+                // Stored REAL may compare equal to INTEGER in SQLite (e.g. `1.0 == 1`).
+                return PrefixMatch::Ambiguous;
+            }
+            let Some((val, width)) = decode_sqlite_int_col(st0, body) else {
+                return PrefixMatch::NoMatch;
+            };
+            if val != want {
+                return PrefixMatch::NoMatch;
+            }
+            width
+        }
+    };
+    let Some(col1_body) = body.get(col0_len..) else {
+        return PrefixMatch::Ambiguous;
+    };
+    match decode_sqlite_int_col(st1, col1_body) {
+        Some((rowid, _)) => PrefixMatch::Match(rowid),
+        None => PrefixMatch::Ambiguous,
+    }
+}
+
 pub(crate) struct FastRowidCache {
     gen_id: u64,
     tree_id: u64,
@@ -2410,6 +2577,9 @@ pub(crate) struct FastRowidCache {
     /// Index tree id already verified as durably recorded [`KeyOrder::UniqueIntBe8`] in `gen_id`,
     /// avoiding repeated `gen.orders.read()` lock probes on steady-state direct writes.
     verified_unique_int_tree: u64,
+    /// Index tree id already verified as a single-column ascending `BINARY` `KeyOrder::Record`
+    /// index with rowid in `gen_id`.
+    verified_secondary_record_tree: u64,
 }
 
 /// Capacity past which a recycled fast-path row buffer is released rather than kept for the next
@@ -2446,6 +2616,7 @@ impl Default for FastRowidCache {
             record_buf: None,
             leased_slot: None,
             verified_unique_int_tree: 0,
+            verified_secondary_record_tree: 0,
         }
     }
 }
@@ -2476,6 +2647,7 @@ impl FastRowidCache {
         self.index = None;
         self.record_buf = None;
         self.verified_unique_int_tree = 0;
+        self.verified_secondary_record_tree = 0;
         if let Some((workers, slot)) = self.leased_slot.take() {
             workers.release_read_snapshot_slot(slot);
         }
@@ -5687,6 +5859,237 @@ impl Switch {
             self.read_at_on(pinned_db, mode, snap.start);
         }
         Ok(outcome)
+    }
+
+    /// Lock-free 2-hop point lookup through a single-column ascending `BINARY` `KeyOrder::Record`
+    /// secondary index (`DirectPlan::SecondaryPointSelect`), returning `Found` for a unique match,
+    /// `NotFound` for a proven 0-row miss, or `Fallback` for duplicates/versioned chains.
+    pub(crate) fn read_secondary_point_fast(
+        &self,
+        index_root: i64,
+        table_root: i64,
+        schema_cookie: u32,
+        key: SecondaryKeyRef<'_>,
+        cache: &mut FastRowidCache,
+        mut decode: impl FnMut(i64, &[u8]) -> Result<()>,
+    ) -> Result<FastRowidOutcome> {
+        let (Ok(index_tree), Ok(table_tree)) = (tree_of(index_root), tree_of(table_root)) else {
+            return Ok(FastRowidOutcome::Fallback);
+        };
+        let mode = self.sync_mode();
+        let durable_read = match mode {
+            SyncMode::Full => true,
+            SyncMode::Off | SyncMode::Deferred | SyncMode::Async => false,
+        };
+        let (idle_clean, is_ssi) = self.fast_header.fast_flags();
+        if !idle_clean {
+            return Ok(FastRowidOutcome::Fallback);
+        }
+        let pinned_gen = self.gen.read();
+        let pinned_db: &VDatabase = &pinned_gen.db;
+        let pinned_gen_id = pinned_gen.gen_id;
+        cache.invalidate_if_gen_changed(pinned_gen_id);
+        let seq_before = if is_ssi {
+            Some(pinned_db.v.clock.out_first_seq())
+        } else {
+            None
+        };
+        let Some(slot) = self.acquire_or_reuse_fast_slot(pinned_db, cache) else {
+            return Ok(FastRowidOutcome::Fallback);
+        };
+        #[cfg(test)]
+        self.fast_read_paused();
+        let pinned = if durable_read {
+            pinned_db.v.clock.pin_leased_durable_read_snapshot(slot)?
+        } else {
+            Self::pin_latest_read_snapshot_cold(&pinned_db.v.clock, slot)?
+        };
+        let Some(snap) = pinned else {
+            return Ok(FastRowidOutcome::Fallback);
+        };
+        struct LeasedUnpinGuard<'a>(&'a Clock, usize);
+        impl Drop for LeasedUnpinGuard<'_> {
+            #[inline(always)]
+            fn drop(&mut self) {
+                self.0.unpin_leased_read_snapshot(self.1);
+            }
+        }
+        let guard = LeasedUnpinGuard(&pinned_db.v.clock, slot);
+        let safe = self.storage.storage_gen() == pinned_gen_id
+            && self.schema_gen_synced.load(Ordering::Acquire) == pinned_gen_id
+            && self.storage.schema_cookie_matches(schema_cookie)
+            && !(durable_read && self.has_undurable_read_floor_on(pinned_db, snap.start))
+            && (!is_ssi || self.ssi_safe_read_snapshot_on(&pinned_gen, snap.start))
+            && (!pinned_db.v.has_escrow() || !pinned_db.v.tree_has_escrow(table_tree));
+        if !safe {
+            drop(guard);
+            let stale_gen = self.storage.storage_gen() != pinned_gen_id;
+            drop(pinned_gen);
+            if stale_gen {
+                self.refresh_slow();
+            }
+            return Ok(FastRowidOutcome::Fallback);
+        }
+        if !self.ensure_secondary_record_index_tree(&pinned_gen, index_tree, &snap, cache) {
+            return Ok(FastRowidOutcome::Fallback);
+        }
+        let Some(idx_cache) = cache.index.as_mut() else {
+            return Ok(FastRowidOutcome::Fallback);
+        };
+        let Some(idx_vt) = idx_cache
+            .vtree
+            .as_ref()
+            .and_then(|h| h.current(&pinned_db.v, Some(snap.start)))
+        else {
+            return Ok(FastRowidOutcome::Fallback);
+        };
+        let mut stack_buf = [0u8; 256];
+        let mut heap_probe: Option<ImmutableRecord> = None;
+        let probe_bytes: &[u8] = if let Some(len) =
+            encode_secondary_probe_stack(key, &mut stack_buf)
+        {
+            stack_buf.get(..len).unwrap_or_default()
+        } else {
+            let val_ref = match key {
+                SecondaryKeyRef::Text(s) => ValueRef::Text(crate::types::TextRef::new(
+                    s,
+                    crate::types::TextSubtype::Text,
+                )),
+                SecondaryKeyRef::Int(v) => ValueRef::Numeric(crate::numeric::Numeric::Integer(v)),
+            };
+            let rec = ImmutableRecord::build(
+                [
+                    val_ref,
+                    ValueRef::Numeric(crate::numeric::Numeric::Integer(i64::MIN)),
+                ],
+                take_record_buf(&mut cache.record_buf),
+            )?;
+            let slot = heap_probe.insert(rec);
+            slot.get_payload()
+        };
+        let probe = idx_vt.probe_secondary_unique_prefix_fast(
+            &pinned_db.v.pool,
+            &mut idx_cache.descender,
+            &snap,
+            probe_bytes,
+            |cell_key| match_secondary_record_key(cell_key, key),
+        )?;
+        if let Some(rec) = heap_probe {
+            recycle_record_buf(&mut cache.record_buf, rec);
+        }
+        let outcome = match probe {
+            super::blink::SecondaryPrefixProbe::Absent => FastRowidOutcome::NotFound,
+            super::blink::SecondaryPrefixProbe::Fallback => FastRowidOutcome::Fallback,
+            super::blink::SecondaryPrefixProbe::UniqueRowid(rowid) => {
+                match Self::read_point_on(
+                    pinned_db,
+                    table_tree,
+                    rowid,
+                    &snap,
+                    cache,
+                    |val_bytes| decode(rowid, val_bytes),
+                )? {
+                    FastRowidOutcome::Found => FastRowidOutcome::Found,
+                    FastRowidOutcome::NotFound | FastRowidOutcome::Fallback => {
+                        FastRowidOutcome::Fallback
+                    }
+                }
+            }
+        };
+        drop(guard);
+        if outcome == FastRowidOutcome::Fallback {
+            return Ok(outcome);
+        }
+        if let Some(before) = seq_before {
+            if pinned_db.v.clock.out_first_seq() != before {
+                self.refused_on(pinned_db);
+                return Err(LimboError::SerializationFailure);
+            }
+        }
+        if durable_read {
+            self.record_durable_read_at(snap.start);
+        } else {
+            if mode == SyncMode::Off {
+                pinned_db.record_unflushed_external(snap.start);
+            }
+            self.read_at_on(pinned_db, mode, snap.start);
+        }
+        Ok(outcome)
+    }
+
+    fn ensure_secondary_record_index_tree(
+        &self,
+        gen: &Generation,
+        index_tree: u64,
+        snap: &Snapshot,
+        cache: &mut FastRowidCache,
+    ) -> bool {
+        if cache.verified_secondary_record_tree == index_tree && index_tree != 0 {
+            if let Some(idx_cache) = cache.index.as_ref() {
+                if idx_cache.tree_id == index_tree
+                    && idx_cache
+                        .vtree
+                        .as_ref()
+                        .is_some_and(|h| h.current(&gen.db.v, Some(snap.start)).is_some())
+                {
+                    return true;
+                }
+            }
+        }
+        Self::ensure_secondary_record_index_tree_cold(gen, index_tree, snap, cache)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_secondary_record_index_tree_cold(
+        gen: &Generation,
+        index_tree: u64,
+        snap: &Snapshot,
+        cache: &mut FastRowidCache,
+    ) -> bool {
+        let db = &gen.db;
+        let is_eligible = gen
+            .orders
+            .read()
+            .get(&index_tree)
+            .and_then(|slot| slot.get_cloned())
+            .is_some_and(|order| match order {
+                KeyOrder::Record { info, .. } => {
+                    info.has_rowid
+                        && info.key_info.len() == 2
+                        && info.key_info.first().is_some_and(|k| {
+                            k.sort_order == amphora_engine_parser::ast::SortOrder::Asc
+                                && k.nulls_order.is_none()
+                                && matches!(
+                                    k.collation,
+                                    crate::translate::collate::CollationSeq::Unset
+                                        | crate::translate::collate::CollationSeq::Binary
+                                )
+                        })
+                        && info.key_info.get(1).is_some_and(|k| {
+                            k.sort_order == amphora_engine_parser::ast::SortOrder::Asc
+                                && k.nulls_order.is_none()
+                        })
+                }
+                _ => false,
+            });
+        if !is_eligible {
+            return false;
+        }
+        let Ok(vt) = db.v.tree_arc(index_tree, snap) else {
+            return false;
+        };
+        let valid = vt.current(&db.v, Some(snap.start)).is_some();
+        let idx_cache = cache
+            .index
+            .get_or_insert_with(|| Box::new(FastIndexCache::default()));
+        idx_cache.tree_id = index_tree;
+        idx_cache.vtree = Some(vt);
+        idx_cache.descender = Descender::new();
+        if valid {
+            cache.verified_secondary_record_tree = index_tree;
+        }
+        valid
     }
 
     /// Whether the table `route` reads holds escrow rows its reads lay over the record on `db`.

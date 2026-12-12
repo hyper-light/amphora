@@ -11156,6 +11156,37 @@ impl VTree {
     /// without intermediate `Vec<u8>` allocations on the unversioned common path (falls back to
     /// `ctx.scratch` only when resolving an older version from undo/graveyard).
     #[inline]
+    /// Lock-free optimistic secondary-index unique-prefix probe for `DirectPlan::SecondaryPointSelect`:
+    /// admits only clean unversioned index trees (zero active heads and no graveyard covering
+    /// `snap.start`), re-checking `head_state` after the seqlock-validated leaf read so any concurrent
+    /// index mutation fails closed to [`super::blink::SecondaryPrefixProbe::Fallback`].
+    pub(crate) fn probe_secondary_unique_prefix_fast(
+        &self,
+        pool: &Pool,
+        descender: &mut Descender,
+        snap: &Snapshot,
+        probe_min_key: &[u8],
+        match_key: impl FnMut(&[u8]) -> super::blink::PrefixMatch,
+    ) -> Result<super::blink::SecondaryPrefixProbe> {
+        if (self.head_state.load(Ordering::Acquire) & HEAD_ANY_BIT) != 0
+            || self.needs_graveyard(snap.start)
+        {
+            return Ok(super::blink::SecondaryPrefixProbe::Fallback);
+        }
+        let probe = self.tree.probe_secondary_unique_prefix_optimistic(
+            pool,
+            descender,
+            probe_min_key,
+            match_key,
+        )?;
+        if (self.head_state.load(Ordering::Acquire) & HEAD_ANY_BIT) != 0
+            || self.needs_graveyard(snap.start)
+        {
+            return Ok(super::blink::SecondaryPrefixProbe::Fallback);
+        }
+        Ok(probe)
+    }
+
     pub fn read_value_fast<R>(
         &self,
         ctx: FastReadCtx<'_>,

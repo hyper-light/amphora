@@ -2520,17 +2520,21 @@ impl Db {
         each: impl FnMut(&Row) -> anyhow::Result<bool>,
     ) -> anyhow::Result<()> {
         self.ensure_unfenced()?;
-        let schema = self.conn.current_schema();
-        let (text, mut stmt, marked) = match self.statements.take(sql, &schema)? {
-            Some(taken) => (Some(taken.text), taken.statement, taken.validated),
-            None => (None, self.conn.prepare(sql).map_err(fail)?, false),
+        let (prepared_gen, text, mut stmt, marked) = match self
+            .statements
+            .take_for_conn(sql, &self.conn)?
+        {
+            (gen_id, Some(taken)) => (gen_id, Some(taken.text), taken.statement, taken.validated),
+            (_, None) => {
+                let stmt = self.conn.prepare(sql).map_err(fail)?;
+                (self.conn.local_schema_generation(), None, stmt, false)
+            }
         };
         step(self.io.as_ref(), &mut stmt, params, each)?;
         // A callback can change schema and run another query. The cache never keeps this
         // checked-out statement under that later schema's cache identity.
-        let current = self.conn.current_schema();
         self.statements
-            .put(sql, text, stmt, marked, &schema, &current)?;
+            .put_for_conn(sql, text, stmt, marked, prepared_gen, &self.conn)?;
         self.marked()
     }
 
@@ -3496,39 +3500,45 @@ fn step_between(
     }
     // The engine wakes this thread when a lock the statement found held is released, and the
     // statement tries again then: no delay of its own between tries (lane constants-22).
-    // `try_with`, not `with`: a statement stepped while the thread's locals are torn down gets a
-    // waker of its own rather than a panic.
-    let waker = UNPARK
-        .try_with(std::task::Waker::clone)
-        .unwrap_or_else(|_| std::task::Waker::from(Arc::new(Unpark(std::thread::current()))));
-    loop {
-        match stmt.step_with_waker(&waker).map_err(fail)? {
-            StepResult::Row => {
-                if let Some(row) = stmt.row()
-                    && !each(row)?
-                {
-                    return stmt.reset().map_err(fail);
+    // Borrow the thread-local waker directly (zero Arc refcount churn per query); fall back to an
+    // owned waker only while thread-locals are tearing down.
+    let mut step_loop = |waker: &std::task::Waker| -> anyhow::Result<()> {
+        loop {
+            match stmt.step_with_waker(waker).map_err(fail)? {
+                StepResult::Row => {
+                    if let Some(row) = stmt.row()
+                        && !each(row)?
+                    {
+                        return stmt.reset().map_err(fail);
+                    }
                 }
-            }
-            StepResult::Done => return Ok(()),
-            StepResult::IO | StepResult::Yield => {
-                between()?;
-                io.step().map_err(fail)?;
-            }
-            // Busy: until the waker is woken (a release), or the deadline the duration says. A park
-            // that ends early for no reason only tries the step again.
-            StepResult::Sleep { duration } => {
-                if stmt.busy_wake() == BusyWake::Schedule {
-                    pause(duration);
-                } else if !duration.is_zero() {
-                    std::thread::park_timeout(duration);
+                StepResult::Done => return Ok(()),
+                StepResult::IO | StepResult::Yield => {
+                    between()?;
+                    io.step().map_err(fail)?;
                 }
-                io.step().map_err(fail)?;
+                // Busy: until the waker is woken (a release), or the deadline the duration says. A
+                // park that ends early for no reason only tries the step again.
+                StepResult::Sleep { duration } => {
+                    if stmt.busy_wake() == BusyWake::Schedule {
+                        pause(duration);
+                    } else if !duration.is_zero() {
+                        std::thread::park_timeout(duration);
+                    }
+                    io.step().map_err(fail)?;
+                }
+                StepResult::Busy => {
+                    anyhow::bail!("the database stayed busy")
+                }
+                StepResult::Interrupt => return Err(fail(LimboError::Interrupt)),
             }
-            StepResult::Busy => {
-                anyhow::bail!("the database stayed busy")
-            }
-            StepResult::Interrupt => return Err(fail(LimboError::Interrupt)),
+        }
+    };
+    match UNPARK.try_with(|waker| step_loop(waker)) {
+        Ok(res) => res,
+        Err(_) => {
+            let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+            step_loop(&waker)
         }
     }
 }

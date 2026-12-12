@@ -1126,13 +1126,18 @@ impl Statement {
             return;
         }
         self.fast_rowid_registers_dirty = false;
-        if let Some(plan) = self
-            .program
-            .direct_plan()
-            .and_then(crate::translate::direct::DirectPlan::as_point_select)
-        {
-            if let Some(end) = plan.start_reg.checked_add(plan.count) {
-                if let Some(slice) = self.state.registers_mut().get_mut(plan.start_reg..end) {
+        let fast_range = match self.program.direct_plan() {
+            Some(crate::translate::direct::DirectPlan::PointSelect(p)) => {
+                Some((p.start_reg, p.count))
+            }
+            Some(crate::translate::direct::DirectPlan::SecondaryPointSelect(p)) => {
+                Some((p.start_reg, p.count))
+            }
+            _ => None,
+        };
+        if let Some((start_reg, count)) = fast_range {
+            if let Some(end) = start_reg.checked_add(count) {
+                if let Some(slice) = self.state.registers_mut().get_mut(start_reg..end) {
                     for reg in slice {
                         reg.set_null();
                     }
@@ -2100,6 +2105,157 @@ impl Statement {
         }
     }
 
+    /// Executes [`crate::translate::direct::DirectPlan::SecondaryPointSelect`] with zero VDBE
+    /// instructions on autocommit versioned storage for 0-row misses and unique 1-row hits,
+    /// falling back cleanly to VDBE on duplicates, explicit txns, versioned chains, or type
+    /// coercions.
+    #[inline]
+    fn try_step_secondary_point_fast(&mut self) -> Result<Option<StepResult>> {
+        use crate::storage::versioned::switch::{
+            FastRowidCache, FastRowidOutcome, SecondaryKeyRef,
+        };
+        use crate::translate::direct::{SecondaryKeyKind, SecondaryKeyOperand};
+
+        let Some(tx_mode) = self.fast_point_tx_mode() else {
+            return Ok(None);
+        };
+        if tx_mode != FastPointTxMode::Autocommit {
+            return Ok(None);
+        }
+        let Some(plan) = self
+            .program
+            .direct_plan()
+            .and_then(crate::translate::direct::DirectPlan::as_secondary_point_select)
+        else {
+            return Ok(None);
+        };
+        let conn = &self.program.connection;
+        let Some(switch) = conn.main_versioned() else {
+            return Ok(None);
+        };
+        let index_root = plan.index_root;
+        let table_root = plan.table_root;
+        let schema_cookie = plan.schema_cookie;
+        let start_reg = plan.start_reg;
+        let count = plan.count;
+
+        enum ResolvedSecKey<'a> {
+            Null,
+            Key(SecondaryKeyRef<'a>),
+        }
+        let state = &mut *self.state;
+        let params = &state.parameters;
+        let registers = &mut state.registers;
+        let resolved = match (&plan.key, plan.key_kind) {
+            (SecondaryKeyOperand::ConstText(s), SecondaryKeyKind::Text) => {
+                ResolvedSecKey::Key(SecondaryKeyRef::Text(s.as_ref()))
+            }
+            (SecondaryKeyOperand::ConstInt(v), SecondaryKeyKind::Int) => {
+                ResolvedSecKey::Key(SecondaryKeyRef::Int(*v))
+            }
+            (SecondaryKeyOperand::Param(idx), kind) => {
+                let p = idx.get().checked_sub(1).and_then(|i| params.get(i));
+                match p {
+                    None | Some(Value::Null) => ResolvedSecKey::Null,
+                    Some(Value::Text(t)) if kind == SecondaryKeyKind::Text => {
+                        ResolvedSecKey::Key(SecondaryKeyRef::Text(t.as_str()))
+                    }
+                    Some(Value::Numeric(crate::numeric::Numeric::Integer(v)))
+                        if kind == SecondaryKeyKind::Int =>
+                    {
+                        ResolvedSecKey::Key(SecondaryKeyRef::Int(*v))
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        if matches!(resolved, ResolvedSecKey::Null) {
+            self.runs_since_planned = self.runs_since_planned.saturating_add(1);
+            self.fast_rowid_state = FastRowidState::Done;
+            self.busy = false;
+            self.state.execution_state = ProgramExecutionState::Done;
+            conn.metrics.record_fast_rowid_point(false);
+            self.release_active_root_if_counted();
+            return Ok(Some(StepResult::Done));
+        }
+        let ResolvedSecKey::Key(key_ref) = resolved else {
+            return Ok(None);
+        };
+        if !self.counted_as_active_root {
+            conn.start_root_statement()?;
+            self.counted_as_active_root = true;
+        }
+        let cache = self
+            .fast_rowid_cache
+            .get_or_insert_with(FastRowidCache::new_boxed);
+        let read = switch.read_secondary_point_fast(
+            index_root,
+            table_root,
+            schema_cookie,
+            key_ref,
+            cache,
+            |rowid, record_bytes| plan.decode_row(rowid, record_bytes, registers),
+        );
+        if self.program.connection.is_interrupted() {
+            return Ok(Some(self.interrupt_fast_rowid_run()));
+        }
+        let outcome = match read {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.fast_rowid_state = FastRowidState::Inactive;
+                self.clear_fast_rowid_registers();
+                self.state.execution_state = ProgramExecutionState::Failed;
+                self.busy = false;
+                self.release_active_root_if_counted();
+                return Err(err);
+            }
+        };
+        match outcome {
+            FastRowidOutcome::Found => {
+                self.fast_rowid_registers_dirty = true;
+                if !self.state.set_result_row(start_reg, count) {
+                    self.fast_rowid_state = FastRowidState::Inactive;
+                    self.clear_fast_rowid_registers();
+                    return Ok(None);
+                }
+                self.count_fast_point(
+                    crate::translate::direct::PointLookupRoute::UniqueIntIndex {
+                        index_root,
+                        table_root,
+                    },
+                    true,
+                );
+                self.fast_rowid_state = FastRowidState::YieldedRow;
+                self.busy = true;
+                self.has_returned_row = true;
+                self.state.execution_state = ProgramExecutionState::Running;
+                Ok(Some(StepResult::Row))
+            }
+            FastRowidOutcome::NotFound => {
+                self.count_fast_point(
+                    crate::translate::direct::PointLookupRoute::UniqueIntIndex {
+                        index_root,
+                        table_root,
+                    },
+                    false,
+                );
+                self.fast_rowid_state = FastRowidState::Done;
+                self.busy = false;
+                self.state.execution_state = ProgramExecutionState::Done;
+                let conn = &self.program.connection;
+                conn.metrics.record_fast_rowid_point(false);
+                self.release_active_root_if_counted();
+                Ok(Some(StepResult::Done))
+            }
+            FastRowidOutcome::Fallback => {
+                self.fast_rowid_state = FastRowidState::Inactive;
+                self.clear_fast_rowid_registers();
+                Ok(None)
+            }
+        }
+    }
+
     /// Executes a planner-IR [`crate::translate::direct::DirectPlan`] DML write
     /// (`CommutativeDeltaUpdate`, `PointUpdate`, `PointDelete`, `PointInsert`) directly on the
     /// versioned storage with zero VDBE instructions, returning `Ok(None)` to fall back cleanly to
@@ -2120,7 +2276,7 @@ impl Statement {
             | PointLookupRoute::UniqueIntIndex { table_root, .. } => table_root,
         };
         let (schema_cookie, table_root) = match plan {
-            DirectPlan::PointSelect(_) => return Ok(None),
+            DirectPlan::PointSelect(_) | DirectPlan::SecondaryPointSelect(_) => return Ok(None),
             DirectPlan::CommutativeDeltaUpdate(p) => (p.schema_cookie, route_table_root(p.route)),
             DirectPlan::PointUpdate(p) => (p.schema_cookie, route_table_root(p.route)),
             DirectPlan::PointDelete(p) => (p.schema_cookie, route_table_root(p.route)),
@@ -2202,7 +2358,7 @@ impl Statement {
             Insert,
         }
         let prepared_op = match plan {
-            DirectPlan::PointSelect(_) => return Ok(None),
+            DirectPlan::PointSelect(_) | DirectPlan::SecondaryPointSelect(_) => return Ok(None),
             DirectPlan::CommutativeDeltaUpdate(delta_plan) => {
                 match delta_plan.classify(|idx| self.state.get_parameter_ref(idx)) {
                     DeltaClassification::Classified { key, delta } => {
@@ -2538,6 +2694,11 @@ impl Statement {
             match self.program.direct_plan() {
                 Some(crate::translate::direct::DirectPlan::PointSelect(_)) => {
                     if let Some(res) = self.try_step_rowid_point_fast()? {
+                        return Ok(res);
+                    }
+                }
+                Some(crate::translate::direct::DirectPlan::SecondaryPointSelect(_)) => {
+                    if let Some(res) = self.try_step_secondary_point_fast()? {
                         return Ok(res);
                     }
                 }

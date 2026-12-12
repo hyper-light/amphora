@@ -356,6 +356,14 @@ pub(crate) fn translate(
                             .checked_add(select.count)
                             .is_some_and(|end| end <= built.max_registers)
                 }
+                direct::DirectPlan::SecondaryPointSelect(select) => {
+                    built.readonly
+                        && built.write_databases.is_empty()
+                        && select
+                            .start_reg
+                            .checked_add(select.count)
+                            .is_some_and(|end| end <= built.max_registers)
+                }
                 direct::DirectPlan::CommutativeDeltaUpdate(_)
                 | direct::DirectPlan::PointUpdate(_)
                 | direct::DirectPlan::PointDelete(_)

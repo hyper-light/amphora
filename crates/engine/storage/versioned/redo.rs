@@ -3135,6 +3135,10 @@ struct Lane {
     /// `owed_cut[turn]`: a cut has emptied `turn`'s offsets and is still truncating its file; a
     /// flush writes nothing to that turn until `cutting` is free ([`Redo::await_cut`]).
     owed_cut: [AtomicBool; 2],
+    /// True while `File::Redo { lane, turn }` may hold non-zero bytes on disk (starts `true` on
+    /// open until verified empty or truncated, set before every write, cleared after `truncate(0)`),
+    /// eliminating per-checkpoint `disk.len()` `fstat` syscalls on unused lanes.
+    disk_nonempty: [AtomicBool; 2],
 }
 
 impl Lane {
@@ -3744,6 +3748,7 @@ impl Redo {
                     durable: AtomicU64::new(redo_durable),
                     cutting: Mutex::new(()),
                     owed_cut: [AtomicBool::new(false), AtomicBool::new(false)],
+                    disk_nonempty: [AtomicBool::new(true), AtomicBool::new(true)],
                 })
                 .collect(),
             stripe_count,
@@ -5209,6 +5214,9 @@ impl Redo {
                         lane: i,
                         turn: current_turn,
                     };
+                    if let Some(flag) = lane.disk_nonempty.get(current_turn) {
+                        flag.store(true, Ordering::Release);
+                    }
                     let sync_t0 = std::time::Instant::now();
                     if let Err(e) = disk
                         .preallocate(file, next_end)
@@ -5430,6 +5438,9 @@ impl Redo {
                         slices.push(sb.as_slice());
                     }
                     let file = File::Redo { lane: i, turn: t };
+                    if let Some(flag) = lane.disk_nonempty.get(t) {
+                        flag.store(true, Ordering::Release);
+                    }
                     let sync_t0 = std::time::Instant::now();
                     if let Err(e) = disk
                         .preallocate(file, next_end)
@@ -5568,6 +5579,9 @@ impl Redo {
                         return Err(LimboError::IntegerOverflow);
                     };
                     let file = File::Redo { lane: i, turn: t };
+                    if let Some(flag) = lane.disk_nonempty.get(t) {
+                        flag.store(true, Ordering::Release);
+                    }
                     let sync_t0 = std::time::Instant::now();
                     if let Err(e) = disk
                         .preallocate(file, next_end)
@@ -5912,7 +5926,11 @@ impl Redo {
             return Ok(());
         }
         let other = 1usize.saturating_sub(turn);
-        for (i, lane) in self.lanes.iter().enumerate() {
+        let other_covered = self
+            .min_pinned_redo_floor()
+            .map_or(covered, |pin| covered.min(pin.saturating_sub(1)));
+        let cut_one_lane = |i: usize| -> Result<()> {
+            let lane = self.get(i)?;
             let mut ends = lane.ends.lock();
             for stripe in lane.stripes() {
                 for bucket in &stripe.buckets {
@@ -5934,9 +5952,24 @@ impl Redo {
             let file = File::Redo { lane: i, turn };
             let had_bytes = if ends.offsets.get(turn).copied().unwrap_or(0) > 0 {
                 true
+            } else if lane
+                .disk_nonempty
+                .get(turn)
+                .is_some_and(|flag| !flag.load(Ordering::Acquire))
+            {
+                false
             } else {
                 match disk.len(file) {
-                    Ok(n) => n > 0,
+                    Ok(n) => {
+                        if n == 0 {
+                            if let Some(flag) = lane.disk_nonempty.get(turn) {
+                                flag.store(false, Ordering::Release);
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    }
                     Err(e) => {
                         self.poison(&e);
                         return Err(e);
@@ -5947,9 +5980,6 @@ impl Redo {
                 *e = 0;
             }
             ends.scratch = Vec::new();
-            let other_covered = self
-                .min_pinned_redo_floor()
-                .map_or(covered, |pin| covered.min(pin.saturating_sub(1)));
             let d = lane.durable.load(Ordering::Acquire).max(other_covered);
             for stripe in lane.stripes() {
                 for bucket in &stripe.buckets {
@@ -6004,14 +6034,13 @@ impl Redo {
             }
             lane.durable.fetch_max(d, Ordering::AcqRel);
             if !had_bytes {
-                continue;
+                return Ok(());
             }
             let owed = lane.owed_cut.get(turn).ok_or_else(|| {
                 LimboError::InternalError(format!("versioned storage: invalid redo turn {turn}"))
             })?;
-            // `owed` is set only under `cutting`: a cut queued behind another's truncation of
-            // the same turn would otherwise have its flag cleared by that cut, letting a flush
-            // write ahead of its own truncation.
+            // `owed` is set and held continuously under `cutting` across `disk.truncate(file, 0)`,
+            // with `ends` released so active-turn flushes never wait on the retired turn's cut.
             let cutting = lane.cutting.lock();
             self.usable()?;
             owed.store(true, Ordering::Release);
@@ -6020,8 +6049,70 @@ impl Redo {
                 self.poison(&e);
                 return Err(e);
             }
+            if let Some(flag) = lane.disk_nonempty.get(turn) {
+                flag.store(false, Ordering::Release);
+            }
             owed.store(false, Ordering::Release);
             drop(cutting);
+            Ok(())
+        };
+        let maybe_dirty = self
+            .lanes
+            .iter()
+            .filter(|lane| {
+                lane.disk_nonempty
+                    .get(turn)
+                    .is_none_or(|flag| flag.load(Ordering::Acquire))
+            })
+            .count();
+        if self.lanes.len() <= 1 || maybe_dirty <= 1 {
+            for i in 0..self.lanes.len() {
+                cut_one_lane(i)?;
+            }
+        } else {
+            // Execute multi-lane `ftruncate(fd, 0)` cuts in one parallel wave so filesystem
+            // metadata transactions coalesce instead of serializing 18 sequential truncates
+            // against `amphora-vflush`'s `F_FULLFSYNC`.
+            let next = AtomicUsize::new(0);
+            let workers = std::thread::available_parallelism()
+                .map_or(1, std::num::NonZero::get)
+                .min(self.lanes.len());
+            let mut first_err: Option<LimboError> = None;
+            std::thread::scope(|scope| {
+                let handles: SmallVec<[_; 16]> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(|| -> Result<()> {
+                            loop {
+                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                if i >= self.lanes.len() {
+                                    return Ok(());
+                                }
+                                cut_one_lane(i)?;
+                            }
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    match h.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                        Err(_) => {
+                            if first_err.is_none() {
+                                first_err = Some(LimboError::InternalError(
+                                    "versioned storage: redo cut worker ended".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            });
+            if let Some(err) = first_err {
+                return Err(err);
+            }
         }
         if let Some(n) = self.logged.get(turn) {
             n.store(0, Ordering::Release);

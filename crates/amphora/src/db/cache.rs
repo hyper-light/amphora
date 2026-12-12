@@ -41,102 +41,247 @@ impl Default for Limits {
     }
 }
 
-/// A kept statement, whether the session's validation accepted its text, and its neighbours in
-/// the recency order, named by their text.
-struct Entry {
+/// A kept statement in the slab, its validation mark, and its intrusive doubly-linked recency
+/// neighbours (indexed into `StatementMap::slots` so unlinking and eviction need zero extra map
+/// hashes).
+struct Slot {
+    text: Arc<str>,
     statement: Statement,
     validated: bool,
-    older: Option<Arc<str>>,
-    newer: Option<Arc<str>>,
+    older: Option<usize>,
+    newer: Option<usize>,
+}
+
+/// Bounded LRU statement storage with an O(1) MRU hot slot checked before touching the hash map
+/// and an integer-indexed intrusive doubly-linked slab for older entries (0 SipHash, 0 `Arc::clone`,
+/// and 0 map mutation on repeated prepared SQL).
+#[derive(Default)]
+struct StatementMap {
+    /// Most recently returned statement when not currently checked out; disjoint from `index`.
+    mru: Option<Taken>,
+    slots: Vec<Option<Slot>>,
+    free: Vec<usize>,
+    index: HashMap<Arc<str>, usize>,
+    live_slots: usize,
+    oldest: Option<usize>,
+    newest: Option<usize>,
+}
+
+impl StatementMap {
+    #[inline]
+    fn len(&self) -> usize {
+        self.live_slots
+            .saturating_add(usize::from(self.mru.is_some()))
+    }
+
+    fn take_slot(&mut self, slot_id: usize) -> Result<Taken> {
+        let slot = self
+            .slots
+            .get_mut(slot_id)
+            .and_then(Option::take)
+            .ok_or(Error::Accounting)?;
+        match slot.older {
+            Some(older_id) => {
+                self.slots
+                    .get_mut(older_id)
+                    .and_then(Option::as_mut)
+                    .ok_or(Error::Accounting)?
+                    .newer = slot.newer;
+            }
+            None => self.oldest = slot.newer,
+        }
+        match slot.newer {
+            Some(newer_id) => {
+                self.slots
+                    .get_mut(newer_id)
+                    .and_then(Option::as_mut)
+                    .ok_or(Error::Accounting)?
+                    .older = slot.older;
+            }
+            None => self.newest = slot.older,
+        }
+        self.live_slots = self.live_slots.checked_sub(1).ok_or(Error::Accounting)?;
+        self.free.push(slot_id);
+        Ok(Taken {
+            text: slot.text,
+            statement: slot.statement,
+            validated: slot.validated,
+        })
+    }
+
+    fn remove_from_slots(&mut self, sql: &str) -> Result<Option<Taken>> {
+        if self.index.is_empty() {
+            return Ok(None);
+        }
+        let Some(slot_id) = self.index.remove(sql) else {
+            return Ok(None);
+        };
+        self.take_slot(slot_id).map(Some)
+    }
+
+    fn pop_oldest_slot(&mut self) -> Result<Taken> {
+        let oldest_id = self.oldest.ok_or(Error::Accounting)?;
+        let taken = self.take_slot(oldest_id)?;
+        if self.index.remove(taken.text.as_ref()) != Some(oldest_id) {
+            return Err(Error::Accounting);
+        }
+        Ok(taken)
+    }
+
+    fn push_slot(&mut self, taken: Taken) -> Result<()> {
+        let slot_id = match self.free.pop() {
+            Some(id) => id,
+            None => {
+                let id = self.slots.len();
+                self.slots.push(None);
+                id
+            }
+        };
+        let prev_newest = self.newest;
+        match prev_newest {
+            Some(newest_id) => {
+                self.slots
+                    .get_mut(newest_id)
+                    .and_then(Option::as_mut)
+                    .ok_or(Error::Accounting)?
+                    .newer = Some(slot_id);
+            }
+            None => self.oldest = Some(slot_id),
+        }
+        self.newest = Some(slot_id);
+        let key = Arc::clone(&taken.text);
+        let slot = Slot {
+            text: taken.text,
+            statement: taken.statement,
+            validated: taken.validated,
+            older: prev_newest,
+            newer: None,
+        };
+        let dest = self.slots.get_mut(slot_id).ok_or(Error::Accounting)?;
+        if dest.replace(slot).is_some() {
+            return Err(Error::Accounting);
+        }
+        if self.index.insert(key, slot_id).is_some() {
+            return Err(Error::Accounting);
+        }
+        self.live_slots = self.live_slots.checked_add(1).ok_or(Error::Accounting)?;
+        Ok(())
+    }
 }
 
 #[derive(Default)]
 struct State {
-    statements: HashMap<Arc<str>, Entry>,
-    oldest: Option<Arc<str>>,
-    newest: Option<Arc<str>>,
+    statements: StatementMap,
     sql_bytes: usize,
     schema: Option<(Arc<Schema>, u32)>,
+    /// Connection schema generation matching `schema` (`0` when unset or aligned without a
+    /// connection generation).
+    schema_gen: u64,
 }
 impl State {
-    /// Takes `sql`'s statement out with its kept text and mark, its neighbours joined where it was.
+    /// Takes `sql`'s statement out with its kept text and mark, checking the O(1) MRU hot slot
+    /// before touching the hash map or slab.
+    #[inline]
     fn remove(&mut self, sql: &str) -> Result<Option<Taken>> {
-        let Some((key, entry)) = self.statements.remove_entry(sql) else {
+        if self
+            .statements
+            .mru
+            .as_ref()
+            .is_some_and(|hot| hot.text.as_ref() == sql)
+        {
+            let taken = self.statements.mru.take().ok_or(Error::Accounting)?;
+            self.sql_bytes = self
+                .sql_bytes
+                .checked_sub(taken.text.len())
+                .ok_or(Error::Accounting)?;
+            return Ok(Some(taken));
+        }
+        let Some(taken) = self.statements.remove_from_slots(sql)? else {
             return Ok(None);
         };
-        match &entry.older {
-            Some(older) => {
-                self.statements
-                    .get_mut(older)
-                    .ok_or(Error::Accounting)?
-                    .newer
-                    .clone_from(&entry.newer);
-            }
-            None => self.oldest.clone_from(&entry.newer),
-        }
-        match &entry.newer {
-            Some(newer) => {
-                self.statements
-                    .get_mut(newer)
-                    .ok_or(Error::Accounting)?
-                    .older
-                    .clone_from(&entry.older);
-            }
-            None => self.newest.clone_from(&entry.older),
-        }
         self.sql_bytes = self
             .sql_bytes
-            .checked_sub(key.len())
+            .checked_sub(taken.text.len())
             .ok_or(Error::Accounting)?;
-        Ok(Some(Taken {
-            text: key,
-            statement: entry.statement,
-            validated: entry.validated,
-        }))
+        Ok(Some(taken))
     }
 
     /// Makes `current` the schema entries are kept under. A change of schema hands back every
     /// entry kept under the old one, for the caller to drop once the lock is released.
-    fn align(&mut self, current: &Arc<Schema>) -> Option<State> {
+    fn align(&mut self, current: &Arc<Schema>, schema_gen: u64) -> Option<State> {
         if self.schema.as_ref().is_some_and(|(held, version)| {
             Arc::ptr_eq(held, current) && *version == current.schema_version
         }) {
+            if schema_gen != 0 {
+                self.schema_gen = schema_gen;
+            }
             return None;
         }
         let previous = std::mem::take(self);
         self.schema = Some((Arc::clone(current), current.schema_version));
+        self.schema_gen = schema_gen;
         Some(previous)
     }
 
-    /// Keeps `statement` as the most recently used, its text making `sql_bytes` in all: the
-    /// caller has checked both budgets and taken out any statement kept for the same text.
-    fn push(
+    /// Admits `(sql, statement)` into the MRU slot while enforcing `limits`, returning any
+    /// replaced/evicted statements for drop outside the mutex.
+    fn admit(
         &mut self,
-        key: Arc<str>,
+        sql: &str,
+        text: Option<Arc<str>>,
         statement: Statement,
         validated: bool,
-        sql_bytes: usize,
+        limits: Limits,
+        retired: &mut Vec<Statement>,
     ) -> Result<()> {
-        match &self.newest {
-            Some(newest) => {
-                self.statements
-                    .get_mut(newest)
-                    .ok_or(Error::Accounting)?
-                    .newer = Some(Arc::clone(&key));
+        // Ultra-fast steady-state return: repeated query returning directly to an empty MRU slot
+        // with no older entries incurs 0 SipHash, 0 map probes, 0 Arc clones, and 0 Vec allocs.
+        if self.statements.mru.is_none() && self.statements.index.is_empty() {
+            let bytes = self
+                .sql_bytes
+                .checked_add(sql.len())
+                .ok_or(Error::Accounting)?;
+            if self.statements.live_slots == 0 && limits.entries >= 1 && bytes <= limits.sql_bytes {
+                self.statements.mru = Some(Taken {
+                    text: text.unwrap_or_else(|| Arc::from(sql)),
+                    statement,
+                    validated,
+                });
+                self.sql_bytes = bytes;
+                return Ok(());
             }
-            None => self.oldest = Some(Arc::clone(&key)),
         }
-        let entry = Entry {
-            statement,
-            validated,
-            older: self.newest.replace(Arc::clone(&key)),
-            newer: None,
-        };
-        if self.statements.insert(key, entry).is_some() {
-            return Err(Error::Accounting);
+        if let Some(prior) = self.remove(sql)? {
+            retired.push(prior.statement);
         }
-        self.sql_bytes = sql_bytes;
-        Ok(())
+        if let Some(prev_mru) = self.statements.mru.take() {
+            self.statements.push_slot(prev_mru)?;
+        }
+        // Both budgets are administrative and finite. At most the entry budget's number of
+        // evictions can occur; the extra iteration admits the new statement afterward.
+        let attempts = limits.entries.checked_add(1).ok_or(Error::Accounting)?;
+        for _ in 0..attempts {
+            let bytes = self
+                .sql_bytes
+                .checked_add(sql.len())
+                .ok_or(Error::Accounting)?;
+            if self.statements.len() < limits.entries && bytes <= limits.sql_bytes {
+                self.statements.mru = Some(Taken {
+                    text: text.unwrap_or_else(|| Arc::from(sql)),
+                    statement,
+                    validated,
+                });
+                self.sql_bytes = bytes;
+                return Ok(());
+            }
+            let evicted = self.statements.pop_oldest_slot()?;
+            self.sql_bytes = self
+                .sql_bytes
+                .checked_sub(evicted.text.len())
+                .ok_or(Error::Accounting)?;
+            retired.push(evicted.statement);
+        }
+        Err(Error::Accounting)
     }
 }
 
@@ -159,10 +304,24 @@ impl Cache {
         self.state.lock().map_err(|_| Error::Poisoned)
     }
 
+    /// Reads `(schema, schema_gen)` atomically consistent with `conn`: `schema_gen` is non-zero
+    /// only if no schema mutation raced the snapshot load.
+    fn capture_conn_schema(conn: &amphora_engine::Connection) -> (Arc<Schema>, u64) {
+        let gen_before = conn.local_schema_generation();
+        let schema = conn.current_schema();
+        let gen_after = conn.local_schema_generation();
+        let stable_gen = if gen_before == gen_after {
+            gen_after
+        } else {
+            0
+        };
+        (schema, stable_gen)
+    }
+
     /// Keep the schema Arc, rather than its address alone, so allocator reuse cannot make a
     /// stale schema look current. The cookie also fences any in-place metadata update.
     pub(super) fn schema(&self, current: &Arc<Schema>) -> Result<()> {
-        let previous = self.locked()?.align(current);
+        let previous = self.locked()?.align(current, 0);
         drop(previous);
         Ok(())
     }
@@ -172,11 +331,37 @@ impl Cache {
     pub(super) fn take(&self, sql: &str, schema: &Arc<Schema>) -> Result<Option<Taken>> {
         let (previous, taken) = {
             let mut state = self.locked()?;
-            let previous = state.align(schema);
+            let previous = state.align(schema, 0);
             (previous, state.remove(sql))
         };
         drop(previous);
         taken
+    }
+
+    /// Lock-free schema-generation fast path of [`Cache::take`] for steady-state [`crate::db::Db`]
+    /// queries: avoids `Connection::current_schema()`'s `RwLock` + `Arc::clone` whenever the
+    /// connection's monotonic schema generation has not moved.
+    pub(super) fn take_for_conn(
+        &self,
+        sql: &str,
+        conn: &amphora_engine::Connection,
+    ) -> Result<(u64, Option<Taken>)> {
+        let cur_gen = conn.local_schema_generation();
+        if cur_gen != 0 {
+            let mut state = self.locked()?;
+            if state.schema_gen == cur_gen {
+                let taken = state.remove(sql)?;
+                return Ok((cur_gen, taken));
+            }
+        }
+        let (schema, stable_gen) = Self::capture_conn_schema(conn);
+        let (previous, taken) = {
+            let mut state = self.locked()?;
+            let previous = state.align(&schema, stable_gen);
+            (previous, state.remove(sql))
+        };
+        drop(previous);
+        Ok((stable_gen, taken?))
     }
 
     /// Only successfully executed/prepared statements are returned here. Reset before taking
@@ -208,37 +393,67 @@ impl Cache {
         let previous;
         {
             let mut state = self.locked()?;
-            previous = state.align(current);
-            if let Some(prior) = state.remove(sql)? {
-                retired.push(prior.statement);
-            }
-            // Both budgets are administrative and finite. At most the entry budget's number
-            // of evictions can occur; the extra iteration admits the new statement afterward.
-            let attempts = self
-                .limits
-                .entries
-                .checked_add(1)
-                .ok_or(Error::Accounting)?;
-            let mut admitted = false;
-            for _ in 0..attempts {
-                let bytes = state
-                    .sql_bytes
-                    .checked_add(sql.len())
-                    .ok_or(Error::Accounting)?;
-                if state.statements.len() < self.limits.entries && bytes <= self.limits.sql_bytes {
-                    let key = text.unwrap_or_else(|| Arc::from(sql));
-                    state.push(key, statement, validated, bytes)?;
-                    admitted = true;
-                    break;
-                }
-                let oldest = state.oldest.clone().ok_or(Error::Accounting)?;
-                retired.push(state.remove(&oldest)?.ok_or(Error::Accounting)?.statement);
-            }
-            if !admitted {
-                return Err(Error::Accounting);
-            }
+            previous = state.align(current, 0);
+            state.admit(sql, text, statement, validated, self.limits, &mut retired)?;
         }
         // Finalization can touch the engine; no engine work happens while holding the mutex.
+        drop(retired);
+        drop(previous);
+        Ok(())
+    }
+
+    /// Lock-free schema-generation fast path of [`Cache::put`] paired with [`Cache::take_for_conn`].
+    pub(super) fn put_for_conn(
+        &self,
+        sql: &str,
+        text: Option<Arc<str>>,
+        mut statement: Statement,
+        validated: bool,
+        prepared_gen: u64,
+        conn: &amphora_engine::Connection,
+    ) -> Result<()> {
+        let cur_gen = conn.local_schema_generation();
+        if prepared_gen == 0 || cur_gen != prepared_gen {
+            let (current, stable_gen) = Self::capture_conn_schema(conn);
+            let previous = self.locked()?.align(&current, stable_gen);
+            drop(previous);
+            drop(statement);
+            return Ok(());
+        }
+        statement.reset().map_err(|e| Error::Reset(e.to_string()))?;
+        statement.clear_bindings();
+        if self.limits.entries == 0 || sql.len() > self.limits.sql_bytes {
+            let needs_align = self.locked()?.schema_gen != cur_gen;
+            if needs_align {
+                let (current, stable_gen) = Self::capture_conn_schema(conn);
+                let previous = self.locked()?.align(&current, stable_gen);
+                drop(previous);
+            }
+            return Ok(());
+        }
+        let mut retired = Vec::new();
+        {
+            let mut state = self.locked()?;
+            if state.schema_gen == cur_gen {
+                state.admit(sql, text, statement, validated, self.limits, &mut retired)?;
+                drop(state);
+                drop(retired);
+                return Ok(());
+            }
+        }
+        let (current, stable_gen) = Self::capture_conn_schema(conn);
+        if stable_gen != prepared_gen {
+            let previous = self.locked()?.align(&current, stable_gen);
+            drop(previous);
+            drop(statement);
+            return Ok(());
+        }
+        let previous;
+        {
+            let mut state = self.locked()?;
+            previous = state.align(&current, stable_gen);
+            state.admit(sql, text, statement, validated, self.limits, &mut retired)?;
+        }
         drop(retired);
         drop(previous);
         Ok(())
@@ -375,6 +590,86 @@ mod tests {
             "the first, taken and returned, stayed"
         );
         assert!(take(&cache, &db, &last)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn mru_hot_slot_nested_checkout_eviction_and_schema_invalidation() -> anyhow::Result<()> {
+        let db = crate::db::Db::open_with(
+            Path::new("mru-cache-test.db"),
+            Arc::new(amphora_engine::MemoryIO::new()),
+        )?;
+        db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")?;
+        let cache = Cache {
+            state: Mutex::default(),
+            limits: Limits {
+                entries: 2,
+                sql_bytes: 128,
+            },
+        };
+        // Populate MRU via take_for_conn / put_for_conn.
+        let sql_a = "SELECT id FROM t WHERE id = ?1";
+        let (gen1, miss) = cache.take_for_conn(sql_a, &db.conn)?;
+        assert!(miss.is_none());
+        assert_ne!(gen1, 0);
+        let stmt_a = db.conn.prepare(sql_a)?;
+        cache.put_for_conn(sql_a, None, stmt_a, true, gen1, &db.conn)?;
+        assert!(cache.locked()?.statements.mru.is_some());
+        assert!(cache.locked()?.statements.index.is_empty());
+
+        // Nested checkout of the same SQL while checked out must not hand out the in-use handle.
+        let (gen2, outer) = cache.take_for_conn(sql_a, &db.conn)?;
+        let outer = outer.ok_or_else(|| anyhow::anyhow!("MRU hit missing"))?;
+        assert!(outer.validated);
+        assert!(cache.take_for_conn(sql_a, &db.conn)?.1.is_none());
+        let nested_stmt = db.conn.prepare(sql_a)?;
+        cache.put_for_conn(sql_a, None, nested_stmt, false, gen2, &db.conn)?;
+        cache.put_for_conn(
+            sql_a,
+            Some(outer.text),
+            outer.statement,
+            outer.validated,
+            gen2,
+            &db.conn,
+        )?;
+        assert_eq!(cache.locked()?.statements.len(), 1);
+        let (_, back) = cache.take_for_conn(sql_a, &db.conn)?;
+        let back = back.ok_or_else(|| anyhow::anyhow!("outer return missing"))?;
+        assert!(back.validated);
+        cache.put_for_conn(
+            sql_a,
+            Some(back.text),
+            back.statement,
+            back.validated,
+            gen2,
+            &db.conn,
+        )?;
+
+        // Demotion + exact LRU eviction across MRU and intrusive slab.
+        let sql_b = "SELECT v FROM t WHERE id = ?1";
+        let sql_c = "SELECT id, v FROM t WHERE id = ?1";
+        cache.put_for_conn(sql_b, None, db.conn.prepare(sql_b)?, false, gen2, &db.conn)?;
+        // Touch sql_a so sql_b becomes LRU and gets evicted by sql_c.
+        let (_, hit_a) = cache.take_for_conn(sql_a, &db.conn)?;
+        let hit_a = hit_a.ok_or_else(|| anyhow::anyhow!("slab hit missing"))?;
+        cache.put_for_conn(
+            sql_a,
+            Some(hit_a.text),
+            hit_a.statement,
+            hit_a.validated,
+            gen2,
+            &db.conn,
+        )?;
+        cache.put_for_conn(sql_c, None, db.conn.prepare(sql_c)?, false, gen2, &db.conn)?;
+        assert_eq!(cache.locked()?.statements.len(), 2);
+        assert!(cache.take_for_conn(sql_b, &db.conn)?.1.is_none());
+
+        // DDL invalidates MRU + slab via connection schema_generation bump.
+        db.exec("CREATE TABLE t2 (k INTEGER PRIMARY KEY)")?;
+        assert_ne!(db.conn.local_schema_generation(), gen2);
+        assert!(cache.take_for_conn(sql_c, &db.conn)?.1.is_none());
+        assert!(cache.take_for_conn(sql_a, &db.conn)?.1.is_none());
+        assert_eq!(cache.locked()?.statements.len(), 0);
         Ok(())
     }
 }

@@ -1813,6 +1813,119 @@ fn optimistic_leaf_lookup_bytes_u64(
     })
 }
 
+/// Outcome of matching one index cell key against a secondary-index point lookup predicate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrefixMatch {
+    /// Column 0 matched the target key and column 1 decoded to `rowid`.
+    Match(i64),
+    /// Column 0 did not match the target key.
+    NoMatch,
+    /// Record encoding or storage class requires VDBE fallback (e.g., REAL vs INTEGER coercion).
+    Ambiguous,
+}
+
+/// Outcome of an optimistic lock-free secondary-index prefix probe on a B-link leaf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SecondaryPrefixProbe {
+    /// Proved exactly one unversioned visible row matches on this leaf, with table `rowid`.
+    UniqueRowid(i64),
+    /// Proved zero rows match the key in this tree.
+    Absent,
+    /// Multi-row duplicate, versioned/removed cell, right-sibling boundary ambiguity, or torn
+    /// seqlock read: caller falls back cleanly to standard VDBE execution.
+    Fallback,
+}
+
+enum SecondaryLeafStep {
+    Probe(SecondaryPrefixProbe),
+    MoveRight(Option<u64>),
+}
+
+fn optimistic_secondary_prefix_probe(
+    snap: &ReadSnapshot<'_>,
+    probe_min_key: &[u8],
+    cmp: Compare<'_>,
+    key_buf: &mut [u8; page::MAX_CELL],
+    match_key: &mut impl FnMut(&[u8]) -> PrefixMatch,
+) -> std::result::Result<SecondaryLeafStep, ReadRefused> {
+    let hdr = snap_header(snap)?;
+    if hdr.kind != KIND_LEAF || hdr.level != 0 {
+        return Err(ReadRefused::Changed);
+    }
+    if hdr.high_off != 0 {
+        let (_, hlen, _) = snap_key_at(snap, hdr.high_off, key_buf)?;
+        let high = key_buf.get(..hlen).ok_or(ReadRefused::OutOfFrame)?;
+        if cmp(probe_min_key, high) != Order::Less {
+            return Ok(SecondaryLeafStep::MoveRight(hdr.right));
+        }
+    }
+    // Lower-bound binary search for the first slot with `cell_key >= probe_min_key`.
+    let (mut lo, mut hi) = (0usize, hdr.count);
+    while lo < hi {
+        let mid = lo
+            .checked_add(
+                hi.checked_sub(lo)
+                    .and_then(|d| d.checked_div(2))
+                    .ok_or(ReadRefused::OutOfFrame)?,
+            )
+            .ok_or(ReadRefused::OutOfFrame)?;
+        let cell_off = snap_slot_offset(snap, mid)?;
+        let (_, klen, _) = snap_key_at(snap, cell_off, key_buf)?;
+        let cell_key = key_buf.get(..klen).ok_or(ReadRefused::OutOfFrame)?;
+        match cmp(cell_key, probe_min_key) {
+            Order::Less => lo = mid.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
+            Order::Greater | Order::Equal => hi = mid,
+        }
+    }
+    if lo >= hdr.count {
+        if hdr.high_off == 0 {
+            return Ok(SecondaryLeafStep::Probe(SecondaryPrefixProbe::Absent));
+        }
+        let (_, hlen, _) = snap_key_at(snap, hdr.high_off, key_buf)?;
+        let high = key_buf.get(..hlen).ok_or(ReadRefused::OutOfFrame)?;
+        return Ok(SecondaryLeafStep::Probe(match match_key(high) {
+            PrefixMatch::NoMatch => SecondaryPrefixProbe::Absent,
+            PrefixMatch::Match(_) | PrefixMatch::Ambiguous => SecondaryPrefixProbe::Fallback,
+        }));
+    }
+    let cell_off = snap_slot_offset(snap, lo)?;
+    let (flags, klen, _) = snap_key_at(snap, cell_off, key_buf)?;
+    let cell_key = key_buf.get(..klen).ok_or(ReadRefused::OutOfFrame)?;
+    let rowid = match match_key(cell_key) {
+        PrefixMatch::NoMatch => {
+            return Ok(SecondaryLeafStep::Probe(SecondaryPrefixProbe::Absent));
+        }
+        PrefixMatch::Ambiguous => {
+            return Ok(SecondaryLeafStep::Probe(SecondaryPrefixProbe::Fallback));
+        }
+        PrefixMatch::Match(r) => r,
+    };
+    if flags.versioned || flags.removed {
+        return Ok(SecondaryLeafStep::Probe(SecondaryPrefixProbe::Fallback));
+    }
+    let next_slot = lo.checked_add(1).ok_or(ReadRefused::OutOfFrame)?;
+    if next_slot < hdr.count {
+        let next_off = snap_slot_offset(snap, next_slot)?;
+        let (_, nklen, _) = snap_key_at(snap, next_off, key_buf)?;
+        let next_key = key_buf.get(..nklen).ok_or(ReadRefused::OutOfFrame)?;
+        return Ok(SecondaryLeafStep::Probe(match match_key(next_key) {
+            PrefixMatch::NoMatch => SecondaryPrefixProbe::UniqueRowid(rowid),
+            PrefixMatch::Match(_) | PrefixMatch::Ambiguous => SecondaryPrefixProbe::Fallback,
+        }));
+    }
+    if hdr.high_off == 0 {
+        return Ok(SecondaryLeafStep::Probe(SecondaryPrefixProbe::UniqueRowid(
+            rowid,
+        )));
+    }
+    let (_, hlen, _) = snap_key_at(snap, hdr.high_off, key_buf)?;
+    let high = key_buf.get(..hlen).ok_or(ReadRefused::OutOfFrame)?;
+    Ok(SecondaryLeafStep::Probe(match match_key(high) {
+        PrefixMatch::NoMatch => SecondaryPrefixProbe::UniqueRowid(rowid),
+        PrefixMatch::Match(_) | PrefixMatch::Ambiguous => SecondaryPrefixProbe::Fallback,
+    }))
+}
+
 /// Copies the `len` value bytes at `start` into `out`: 1–2 machine-word values (`<= 2 * u64`)
 /// use fixed-width word loads/stores into `out`'s scratch tail (zero variable-length `memcpy`),
 /// while longer values use single-pass aligned word loads (`ReadSnapshot::read_bytes`).
@@ -3127,6 +3240,41 @@ impl Tree {
     /// skips the post-callback `pool.version(leaf)` lookup when `!needs_revalidate` (e.g.
     /// unversioned cell or proven-clean zero-head tree), falling back cleanly to the leaf's shared
     /// latch (`optimistic == false`) if the leaf mutated concurrently or `f` returns `Ok(None)`.
+    /// Optimistically probes a secondary index B-link tree for a single unversioned matching key
+    /// (`>= probe_min_key`) without taking any page latches, returning [`SecondaryPrefixProbe::Fallback`]
+    /// on concurrent splits, duplicates, versioned cells, or boundary ambiguity.
+    pub(crate) fn probe_secondary_unique_prefix_optimistic(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        probe_min_key: &[u8],
+        mut match_key: impl FnMut(&[u8]) -> PrefixMatch,
+    ) -> Result<SecondaryPrefixProbe> {
+        let mut leaf = self.descend(pool, d, probe_min_key)?.0;
+        let cmp = self.compare();
+        let mut moves = 0u64;
+        let (key_buf, _) = d.scratch_mut();
+        loop {
+            let Some((step, _)) = pool.try_read_optimistic(leaf, |snap| {
+                optimistic_secondary_prefix_probe(snap, probe_min_key, cmp, key_buf, &mut match_key)
+            })?
+            else {
+                return Ok(SecondaryPrefixProbe::Fallback);
+            };
+            match step {
+                SecondaryLeafStep::Probe(probe) => return Ok(probe),
+                SecondaryLeafStep::MoveRight(Some(right)) => {
+                    moves = moves.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                    if moves > pool.allocated() {
+                        return Err(corrupt_page("right links that don't end"));
+                    }
+                    leaf = right;
+                }
+                SecondaryLeafStep::MoveRight(None) => return Ok(SecondaryPrefixProbe::Fallback),
+            }
+        }
+    }
+
     pub fn read_cell<R>(
         &self,
         pool: &Pool,

@@ -1171,6 +1171,9 @@ pub(crate) struct ConnSchema {
     inner: RwLock<Arc<Schema>>,
     adopted_epoch: AtomicU64,
     schema_version: AtomicU32,
+    /// Strictly monotonic counter bumped whenever `inner` is locked for mutation, letting
+    /// connection-local statement caches verify schema identity in one lock-free atomic load.
+    generation: AtomicU64,
 }
 
 impl ConnSchema {
@@ -1181,6 +1184,7 @@ impl ConnSchema {
             inner: RwLock::new(schema),
             adopted_epoch: AtomicU64::new(adopted_epoch),
             schema_version: AtomicU32::new(version),
+            generation: AtomicU64::new(1),
         }
     }
 
@@ -1196,6 +1200,7 @@ impl ConnSchema {
         ConnSchemaWriteGuard {
             guard,
             schema_version: &self.schema_version,
+            generation: &self.generation,
         }
     }
 
@@ -1213,11 +1218,17 @@ impl ConnSchema {
     pub(crate) fn version(&self) -> u32 {
         self.schema_version.load(Ordering::Acquire)
     }
+
+    #[inline]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
 }
 
 pub(crate) struct ConnSchemaWriteGuard<'a> {
     guard: crate::sync::RwLockWriteGuard<'a, Arc<Schema>>,
     schema_version: &'a AtomicU32,
+    generation: &'a AtomicU64,
 }
 
 impl Deref for ConnSchemaWriteGuard<'_> {
@@ -1241,6 +1252,7 @@ impl Drop for ConnSchemaWriteGuard<'_> {
     fn drop(&mut self) {
         self.schema_version
             .store(self.guard.schema_version, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -8007,6 +8019,12 @@ impl Connection {
     #[inline]
     pub fn schema_version(&self) -> u32 {
         self.schema.version()
+    }
+
+    /// Monotonic generation bumped on every local schema swap or in-place mutation (`>= 1`).
+    #[inline]
+    pub fn local_schema_generation(&self) -> u64 {
+        self.schema.generation()
     }
 
     pub fn attached_database_names(&self) -> Vec<String> {

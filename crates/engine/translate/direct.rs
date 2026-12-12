@@ -130,6 +130,40 @@ pub(crate) struct ResolvedOutput {
     pub(crate) real_affinity: bool,
 }
 
+/// Source of a secondary-index point lookup key (TEXT or INTEGER).
+#[derive(Debug, Clone)]
+pub(crate) enum SecondaryKeyOperand {
+    /// Bound 1-based SQL parameter (`?N` / `$N`).
+    Param(NonZero<usize>),
+    /// Compile-time text literal.
+    ConstText(Box<str>),
+    /// Compile-time signed 64-bit integer literal.
+    ConstInt(i64),
+}
+
+/// Expected storage class of a single-column ascending `BINARY` secondary index lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SecondaryKeyKind {
+    Text,
+    Int,
+}
+
+/// Planner-IR plan for a single-table 2-hop point `SELECT` through a single-column ascending
+/// `BINARY` secondary `KeyOrder::Record` index (`WHERE text_col = ?1` / `WHERE int_col = ?1`),
+/// serving 0-row misses and unique 1-row hits with zero VDBE instructions and failing closed to
+/// VDBE on multi-row duplicates, versioned index chains, or non-matching affinity types.
+#[derive(Debug, Clone)]
+pub(crate) struct SecondaryPointSelectPlan {
+    pub(crate) index_root: i64,
+    pub(crate) table_root: i64,
+    pub(crate) schema_cookie: u32,
+    pub(crate) key: SecondaryKeyOperand,
+    pub(crate) key_kind: SecondaryKeyKind,
+    pub(crate) start_reg: usize,
+    pub(crate) count: usize,
+    pub(crate) results: Box<[ResolvedOutput]>,
+}
+
 /// Planner-IR plan for a single-table read-only `Rowid` or 2-hop `UniqueIntBe8` point `SELECT`.
 #[derive(Debug, Clone)]
 pub(crate) struct PointSelectPlan {
@@ -254,6 +288,7 @@ type NormalizedDeltaExpr = (Expr, Vec<PgParamCheck>);
 #[derive(Debug, Clone)]
 pub(crate) enum DirectPlan {
     PointSelect(PointSelectPlan),
+    SecondaryPointSelect(Box<SecondaryPointSelectPlan>),
     CommutativeDeltaUpdate(Box<CommutativeDeltaPlan>),
     PointUpdate(PointUpdatePlan),
     PointDelete(PointDeletePlan),
@@ -269,10 +304,24 @@ impl DirectPlan {
         }
     }
 
+    #[inline]
+    pub(crate) fn as_secondary_point_select(&self) -> Option<&SecondaryPointSelectPlan> {
+        match self {
+            Self::SecondaryPointSelect(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
     /// Approximate heap footprint owned by this plan (`AC-MB.1.1`).
     pub(crate) fn heap_bytes(&self) -> usize {
         match self {
             Self::PointSelect(p) => p.results.len().saturating_mul(size_of::<ResolvedOutput>()),
+            Self::SecondaryPointSelect(p) => size_of::<SecondaryPointSelectPlan>()
+                .saturating_add(p.results.len().saturating_mul(size_of::<ResolvedOutput>()))
+                .saturating_add(match &p.key {
+                    SecondaryKeyOperand::ConstText(s) => s.len(),
+                    SecondaryKeyOperand::Param(_) | SecondaryKeyOperand::ConstInt(_) => 0,
+                }),
             Self::CommutativeDeltaUpdate(p) => size_of::<CommutativeDeltaPlan>()
                 .saturating_add(p.table_name.len())
                 .saturating_add(p.pk_col_name.len())
@@ -383,6 +432,26 @@ impl CommutativeDeltaPlan {
     }
 }
 
+impl SecondaryPointSelectPlan {
+    #[inline]
+    pub(crate) fn decode_row(
+        &self,
+        rowid: i64,
+        record_bytes: &[u8],
+        registers: &mut [Register],
+    ) -> Result<()> {
+        decode_point_outputs(
+            0,
+            rowid,
+            record_bytes,
+            self.start_reg,
+            &self.results,
+            registers,
+            &[],
+        )
+    }
+}
+
 impl PointSelectPlan {
     /// Decodes a validated record payload directly into `registers` using the VDBE's own
     /// [`ValueIteratorExt::nth_into_register`] decoder, applying any `escrow_overrides`
@@ -396,42 +465,63 @@ impl PointSelectPlan {
         registers: &mut [Register],
         escrow_overrides: &[(u16, i64)],
     ) -> Result<()> {
-        // Fast path for the common 2-column `(INTEGER PRIMARY KEY, short TEXT)` rowid record
-        // when no escrow overrides apply: single-byte header `[3, 0, st1]` reusing an existing
-        // `Value::Text` register allocation with full UTF-8 validation.
-        if escrow_overrides.is_empty() && self.results.len() == 2 {
-            if let (
-                Some(ResolvedOutput {
-                    source: PointOutputSource::RowId,
-                    real_affinity: false,
-                }),
-                Some(ResolvedOutput {
-                    source: PointOutputSource::Column { column: 1, .. },
-                    real_affinity: false,
-                }),
-            ) = (self.results.first(), self.results.get(1))
-            {
-                let rowid_dest = self.start_reg;
-                if let Some(col_dest) = self.start_reg.checked_add(1) {
-                    if let Some(&[3u8, 0u8, st1]) = record_bytes.get(..3) {
-                        if (13..=127).contains(&st1) && (st1 & 1) == 1 {
-                            let text_len = usize::from(st1.saturating_sub(13) >> 1);
-                            if let Some(end) = 3usize.checked_add(text_len) {
-                                if let Some(text_data) = record_bytes.get(3..end) {
-                                    if matches!(
-                                        registers.get(col_dest),
-                                        Some(Register::Value(Value::Text(_)))
-                                    ) && rowid_dest < registers.len()
+        decode_point_outputs(
+            key,
+            rowid,
+            record_bytes,
+            self.start_reg,
+            &self.results,
+            registers,
+            escrow_overrides,
+        )
+    }
+}
+
+#[inline]
+fn decode_point_outputs(
+    key: i64,
+    rowid: i64,
+    record_bytes: &[u8],
+    start_reg: usize,
+    results: &[ResolvedOutput],
+    registers: &mut [Register],
+    escrow_overrides: &[(u16, i64)],
+) -> Result<()> {
+    // Fast path for the common 2-column `(INTEGER PRIMARY KEY, short TEXT)` rowid record
+    // when no escrow overrides apply: single-byte header `[3, 0, st1]` reusing an existing
+    // `Value::Text` register allocation with full UTF-8 validation.
+    if escrow_overrides.is_empty() && results.len() == 2 {
+        if let (
+            Some(ResolvedOutput {
+                source: PointOutputSource::RowId,
+                real_affinity: false,
+            }),
+            Some(ResolvedOutput {
+                source: PointOutputSource::Column { column: 1, .. },
+                real_affinity: false,
+            }),
+        ) = (results.first(), results.get(1))
+        {
+            let rowid_dest = start_reg;
+            if let Some(col_dest) = start_reg.checked_add(1) {
+                if let Some(&[3u8, 0u8, st1]) = record_bytes.get(..3) {
+                    if (13..=127).contains(&st1) && (st1 & 1) == 1 {
+                        let text_len = usize::from(st1.saturating_sub(13) >> 1);
+                        if let Some(end) = 3usize.checked_add(text_len) {
+                            if let Some(text_data) = record_bytes.get(3..end) {
+                                if matches!(
+                                    registers.get(col_dest),
+                                    Some(Register::Value(Value::Text(_)))
+                                ) && rowid_dest < registers.len()
+                                {
+                                    if let Some(r_id) = registers.get_mut(rowid_dest) {
+                                        r_id.set_int(rowid);
+                                    }
+                                    if let Some(Register::Value(Value::Text(existing))) =
+                                        registers.get_mut(col_dest)
                                     {
-                                        if let Some(r_id) = registers.get_mut(rowid_dest) {
-                                            r_id.set_int(rowid);
-                                        }
-                                        if let Some(Register::Value(Value::Text(existing))) =
-                                            registers.get_mut(col_dest)
-                                        {
-                                            existing.replace_with_bytes(text_data)?;
-                                            return Ok(());
-                                        }
+                                        existing.replace_with_bytes(text_data)?;
+                                        return Ok(());
                                     }
                                 }
                             }
@@ -440,130 +530,125 @@ impl PointSelectPlan {
                 }
             }
         }
-        let mut iter: Option<(ValueIterator<'_>, usize)> = None;
-        let mut offset = 0usize;
-        while let Some(result) = self.results.get(offset) {
-            if escrow_overrides.is_empty()
-                && !result.real_affinity
-                && offset.saturating_add(1) < self.results.len()
+    }
+    let mut iter: Option<(ValueIterator<'_>, usize)> = None;
+    let mut offset = 0usize;
+    while let Some(result) = results.get(offset) {
+        if escrow_overrides.is_empty()
+            && !result.real_affinity
+            && offset.saturating_add(1) < results.len()
+        {
+            if let PointOutputSource::Column {
+                column: start_col, ..
+            } = result.source
             {
-                if let PointOutputSource::Column {
-                    column: start_col, ..
-                } = result.source
-                {
-                    let mut run_len = 1usize;
-                    while let Some(next_res) = self.results.get(offset.saturating_add(run_len)) {
-                        if !next_res.real_affinity
-                            && matches!(
-                                next_res.source,
-                                PointOutputSource::Column { column, .. }
-                                    if column == start_col.saturating_add(run_len)
-                            )
-                        {
-                            run_len = run_len.saturating_add(1);
-                        } else {
-                            break;
-                        }
-                    }
-                    if run_len >= 2 {
-                        let dest_start = self
-                            .start_reg
-                            .checked_add(offset)
-                            .ok_or(LimboError::IntegerOverflow)?;
-                        let dest_end = dest_start
-                            .checked_add(run_len)
-                            .ok_or(LimboError::IntegerOverflow)?;
-                        let dest_slice =
-                            registers.get_mut(dest_start..dest_end).ok_or_else(|| {
-                                LimboError::InternalError(
-                                    "direct point select: output register out of range".into(),
-                                )
-                            })?;
-                        let needs_fresh = match &iter {
-                            Some((_, next_col)) => start_col < *next_col,
-                            None => true,
-                        };
-                        if needs_fresh {
-                            iter = Some((ValueIterator::new(record_bytes)?, 0));
-                        }
-                        let Some((it, next_col)) = iter.as_mut() else {
-                            return Err(LimboError::InternalError(
-                                "direct point select: missing record iterator".into(),
-                            ));
-                        };
-                        let skip = start_col.saturating_sub(*next_col);
-                        let decoded = it.decode_into_registers_after(skip, dest_slice)?;
-                        if decoded == run_len {
-                            *next_col = start_col.saturating_add(run_len);
-                        } else {
-                            *next_col = usize::MAX;
-                            for (rem_off, reg) in dest_slice.iter_mut().enumerate().skip(decoded) {
-                                if let Some(ResolvedOutput {
-                                    source: PointOutputSource::Column { default, .. },
-                                    ..
-                                }) = self.results.get(offset.saturating_add(rem_off))
-                                {
-                                    apply_column_default(default, reg)?;
-                                }
-                            }
-                        }
-                        offset = offset.saturating_add(run_len);
-                        continue;
+                let mut run_len = 1usize;
+                while let Some(next_res) = results.get(offset.saturating_add(run_len)) {
+                    if !next_res.real_affinity
+                        && matches!(
+                            next_res.source,
+                            PointOutputSource::Column { column, .. }
+                                if column == start_col.saturating_add(run_len)
+                        )
+                    {
+                        run_len = run_len.saturating_add(1);
+                    } else {
+                        break;
                     }
                 }
-            }
-            let dest = self
-                .start_reg
-                .checked_add(offset)
-                .ok_or(LimboError::IntegerOverflow)?;
-            let reg = registers.get_mut(dest).ok_or_else(|| {
-                LimboError::InternalError(
-                    "direct point select: output register out of range".into(),
-                )
-            })?;
-            match &result.source {
-                PointOutputSource::RowId => reg.set_int(rowid),
-                PointOutputSource::IndexKey => reg.set_int(key),
-                PointOutputSource::Column { column, default } => {
-                    if let Some((_, val)) = escrow_overrides
-                        .iter()
-                        .find(|&&(col_idx, _)| usize::from(col_idx) == *column)
-                    {
-                        reg.set_int(*val);
+                if run_len >= 2 {
+                    let dest_start = start_reg
+                        .checked_add(offset)
+                        .ok_or(LimboError::IntegerOverflow)?;
+                    let dest_end = dest_start
+                        .checked_add(run_len)
+                        .ok_or(LimboError::IntegerOverflow)?;
+                    let dest_slice = registers.get_mut(dest_start..dest_end).ok_or_else(|| {
+                        LimboError::InternalError(
+                            "direct point select: output register out of range".into(),
+                        )
+                    })?;
+                    let needs_fresh = match &iter {
+                        Some((_, next_col)) => start_col < *next_col,
+                        None => true,
+                    };
+                    if needs_fresh {
+                        iter = Some((ValueIterator::new(record_bytes)?, 0));
+                    }
+                    let Some((it, next_col)) = iter.as_mut() else {
+                        return Err(LimboError::InternalError(
+                            "direct point select: missing record iterator".into(),
+                        ));
+                    };
+                    let skip = start_col.saturating_sub(*next_col);
+                    let decoded = it.decode_into_registers_after(skip, dest_slice)?;
+                    if decoded == run_len {
+                        *next_col = start_col.saturating_add(run_len);
                     } else {
-                        let needs_fresh = match &iter {
-                            Some((_, next_col)) => *column < *next_col,
-                            None => true,
-                        };
-                        if needs_fresh {
-                            iter = Some((ValueIterator::new(record_bytes)?, 0));
-                        }
-                        let Some((it, next_col)) = iter.as_mut() else {
-                            return Err(LimboError::InternalError(
-                                "direct point select: missing record iterator".into(),
-                            ));
-                        };
-                        let skip = column.saturating_sub(*next_col);
-                        match it.nth_into_register(skip, reg) {
-                            Some(res) => {
-                                res?;
-                                *next_col = column.saturating_add(1);
-                            }
-                            None => {
-                                *next_col = usize::MAX;
+                        *next_col = usize::MAX;
+                        for (rem_off, reg) in dest_slice.iter_mut().enumerate().skip(decoded) {
+                            if let Some(ResolvedOutput {
+                                source: PointOutputSource::Column { default, .. },
+                                ..
+                            }) = results.get(offset.saturating_add(rem_off))
+                            {
                                 apply_column_default(default, reg)?;
                             }
                         }
                     }
+                    offset = offset.saturating_add(run_len);
+                    continue;
                 }
             }
-            if result.real_affinity {
-                apply_real_affinity(reg);
-            }
-            offset = offset.saturating_add(1);
         }
-        Ok(())
+        let dest = start_reg
+            .checked_add(offset)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let reg = registers.get_mut(dest).ok_or_else(|| {
+            LimboError::InternalError("direct point select: output register out of range".into())
+        })?;
+        match &result.source {
+            PointOutputSource::RowId => reg.set_int(rowid),
+            PointOutputSource::IndexKey => reg.set_int(key),
+            PointOutputSource::Column { column, default } => {
+                if let Some((_, val)) = escrow_overrides
+                    .iter()
+                    .find(|&&(col_idx, _)| usize::from(col_idx) == *column)
+                {
+                    reg.set_int(*val);
+                } else {
+                    let needs_fresh = match &iter {
+                        Some((_, next_col)) => *column < *next_col,
+                        None => true,
+                    };
+                    if needs_fresh {
+                        iter = Some((ValueIterator::new(record_bytes)?, 0));
+                    }
+                    let Some((it, next_col)) = iter.as_mut() else {
+                        return Err(LimboError::InternalError(
+                            "direct point select: missing record iterator".into(),
+                        ));
+                    };
+                    let skip = column.saturating_sub(*next_col);
+                    match it.nth_into_register(skip, reg) {
+                        Some(res) => {
+                            res?;
+                            *next_col = column.saturating_add(1);
+                        }
+                        None => {
+                            *next_col = usize::MAX;
+                            apply_column_default(default, reg)?;
+                        }
+                    }
+                }
+            }
+        }
+        if result.real_affinity {
+            apply_real_affinity(reg);
+        }
+        offset = offset.saturating_add(1);
     }
+    Ok(())
 }
 
 /// Fast zero-copy reader for an integer or SQL `NULL` column at `target_col` inside a SQLite 3
@@ -1464,7 +1549,141 @@ fn dml_table_eligible(
     true
 }
 
-/// Builds a [`DirectPlan::PointSelect`] from an optimized [`SelectPlan`], or returns `None`.
+/// Extracts a [`SecondaryKeyOperand`] (bound parameter, text literal, or integer literal) from an
+/// exact single-column equality seek expression matching `kind`.
+fn extract_secondary_key_operand(
+    expr: &Expr,
+    kind: SecondaryKeyKind,
+) -> Option<SecondaryKeyOperand> {
+    match peel_parens(expr) {
+        Expr::Variable(v) => {
+            NonZero::new(usize::try_from(v.index.get()).ok()?).map(SecondaryKeyOperand::Param)
+        }
+        Expr::Literal(Literal::String(s)) if kind == SecondaryKeyKind::Text => {
+            Some(SecondaryKeyOperand::ConstText(sanitize_string(s).into()))
+        }
+        other if kind == SecondaryKeyKind::Int => match extract_int_operand(other)? {
+            IntOperand::Param(idx) => Some(SecondaryKeyOperand::Param(idx)),
+            IntOperand::Const(v) => Some(SecondaryKeyOperand::ConstInt(v)),
+        },
+        _ => None,
+    }
+}
+
+/// Resolves a single-column ascending `BINARY` secondary index equality seek for `point_text` /
+/// `point_secondary` (`WHERE indexed_col = ?1`).
+fn extract_secondary_point_route(
+    bt: &BTreeTable,
+    joined: &JoinedTable,
+    where_clause: &[WhereTerm],
+    is_postgres: bool,
+) -> Option<(i64, SecondaryKeyKind, SecondaryKeyOperand)> {
+    use crate::translate::collate::CollationSeq;
+    if !bt.has_rowid || bt.root_page <= 0 {
+        return None;
+    }
+    if matches!(joined.indexed, Some(ast::Indexed::NotIndexed)) {
+        return None;
+    }
+    if where_clause.iter().any(|term| !term.consumed) {
+        return None;
+    }
+    let Operation::Search(Search::Seek {
+        index: Some(idx),
+        seek_def,
+    }) = &joined.op
+    else {
+        return None;
+    };
+    if !idx.is_public()
+        || idx.root_page <= 0
+        || idx.where_clause.is_some()
+        || idx.columns.len() != 1
+        || bt.index_is_unique_int_be8(idx)
+    {
+        return None;
+    }
+    let idx_col = idx.columns.first()?;
+    if idx_col.expr.is_some()
+        || idx_col.order != ast::SortOrder::Asc
+        || idx_col.nulls_order.is_some()
+        || !matches!(
+            idx_col.collation,
+            None | Some(CollationSeq::Unset | CollationSeq::Binary)
+        )
+    {
+        return None;
+    }
+    let tcol = bt.columns().get(idx_col.pos_in_table)?;
+    if tcol.is_generated()
+        || tcol.array_dimensions() != 0
+        || !matches!(
+            tcol.collation_opt(),
+            None | Some(CollationSeq::Unset | CollationSeq::Binary)
+        )
+    {
+        return None;
+    }
+    let key_kind = if is_postgres {
+        let (pg_int, is_bpchar) = classify_pg_column_type(tcol)?;
+        if is_bpchar {
+            return None;
+        }
+        if pg_int.is_some() {
+            SecondaryKeyKind::Int
+        } else if tcol.affinity() == Affinity::Text {
+            SecondaryKeyKind::Text
+        } else {
+            return None;
+        }
+    } else {
+        match tcol.affinity() {
+            Affinity::Text => SecondaryKeyKind::Text,
+            Affinity::Integer => SecondaryKeyKind::Int,
+            _ => return None,
+        }
+    };
+    if seek_def.skip != 0
+        || seek_def.iter_dir != IterationDirection::Forwards
+        || !matches!(seek_def.start.op, SeekOp::GE { eq_only: true })
+        || !matches!(seek_def.end.op, SeekOp::GT)
+    {
+        return None;
+    }
+    let eq_expr = if let [only] = seek_def.prefix.as_slice() {
+        if !matches!(seek_def.start.last_component, SeekKeyComponent::None)
+            || !matches!(seek_def.end.last_component, SeekKeyComponent::None)
+            || only.sort_order != ast::SortOrder::Asc
+            || only.lower_bound.is_some()
+            || only.upper_bound.is_some()
+        {
+            return None;
+        }
+        let (op, expr, _) = only.eq.as_ref()?;
+        if !matches!(op, Operator::Equals) {
+            return None;
+        }
+        expr
+    } else if seek_def.prefix.is_empty() {
+        let SeekKeyComponent::Expr(start_expr) = &seek_def.start.last_component else {
+            return None;
+        };
+        let SeekKeyComponent::Expr(end_expr) = &seek_def.end.last_component else {
+            return None;
+        };
+        if start_expr != end_expr {
+            return None;
+        }
+        start_expr
+    } else {
+        return None;
+    };
+    let key = extract_secondary_key_operand(eq_expr, key_kind)?;
+    Some((idx.root_page, key_kind, key))
+}
+
+/// Builds a [`DirectPlan::PointSelect`] or [`DirectPlan::SecondaryPointSelect`] from an optimized
+/// [`SelectPlan`], or returns `None`.
 pub(crate) fn try_build_point_select_plan(
     select: &SelectPlan,
     resolver: &Resolver,
@@ -1498,17 +1717,22 @@ pub(crate) fn try_build_point_select_plan(
         return None;
     }
     let bt = joined.table.btree()?;
-    let PointRoute {
-        route,
-        key,
-        idx_col_pos,
-        residual,
-        ..
-    } = extract_point_route(&bt, joined, &select.where_clause, resolver)?;
-    if residual != 0 {
-        return None;
-    }
+    let is_postgres = connection.dialect().name() == "postgres";
     let schema_cookie = resolver.with_schema(MAIN_DB_ID, |s| s.schema_version);
+    let primary_route = extract_point_route(&bt, joined, &select.where_clause, resolver);
+    let (idx_col_pos, secondary_route) = match &primary_route {
+        Some(pr) => {
+            if pr.residual != 0 {
+                return None;
+            }
+            (pr.idx_col_pos, None)
+        }
+        None => {
+            let sec =
+                extract_secondary_point_route(&bt, joined, &select.where_clause, is_postgres)?;
+            (None, Some(sec))
+        }
+    };
 
     let mut results = Vec::with_capacity(select.result_columns.len());
     for col_res in &select.result_columns {
@@ -1564,15 +1788,32 @@ pub(crate) fn try_build_point_select_plan(
     }
 
     let count = results.len();
-    Some(DirectPlan::PointSelect(PointSelectPlan {
-        route,
-        schema_cookie,
-        key,
-        start_reg: 0,
-        count,
-        results: results.into_boxed_slice(),
-        is_postgres: connection.dialect().name() == "postgres",
-    }))
+    if let Some(PointRoute { route, key, .. }) = primary_route {
+        Some(DirectPlan::PointSelect(PointSelectPlan {
+            route,
+            schema_cookie,
+            key,
+            start_reg: 0,
+            count,
+            results: results.into_boxed_slice(),
+            is_postgres,
+        }))
+    } else if let Some((index_root, key_kind, key)) = secondary_route {
+        Some(DirectPlan::SecondaryPointSelect(Box::new(
+            SecondaryPointSelectPlan {
+                index_root,
+                table_root: bt.root_page,
+                schema_cookie,
+                key,
+                key_kind,
+                start_reg: 0,
+                count,
+                results: results.into_boxed_slice(),
+            },
+        )))
+    } else {
+        None
+    }
 }
 
 /// Normalizes PG lowered arithmetic procs (`pg_proc_177`/`181`/`463`/`464`) into `Expr::Binary`
@@ -2684,5 +2925,110 @@ mod tests {
         assert!(del_idx.get_program().direct_plan().is_none());
         let ins_idx = conn.prepare("INSERT INTO kv VALUES (?1, ?2)").unwrap();
         assert!(ins_idx.get_program().direct_plan().is_none());
+    }
+
+    #[test]
+    fn secondary_point_select_text_and_int_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sec_direct.db");
+        let io: Arc<dyn crate::IO> = Arc::new(crate::PlatformIO::new().unwrap());
+        let db = crate::Database::open(
+            io,
+            path.to_str().unwrap(),
+            crate::OpenOptions::new(Arc::new(crate::SqliteDialect)),
+        )
+        .unwrap();
+        let conn = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, price REAL NOT NULL, name TEXT NOT NULL, ci TEXT COLLATE NOCASE NOT NULL)",
+        )
+        .unwrap();
+        conn.execute("CREATE INDEX items_name ON items(name)")
+            .unwrap();
+        conn.execute("CREATE INDEX items_k ON items(k)").unwrap();
+        conn.execute("CREATE INDEX items_ci ON items(ci)").unwrap();
+        conn.execute(
+            "INSERT INTO items VALUES \
+             (1, 100, 1.5, 'alpha', 'A'), \
+             (2, 200, 2.5, '', 'B'), \
+             (3, 300, 3.5, 'café-🚀', 'C'), \
+             (4, 400, 4.5, 'dup', 'D1'), \
+             (5, 400, 5.5, 'dup', 'D2')",
+        )
+        .unwrap();
+
+        let mut stmt_text = conn
+            .prepare("SELECT id, price FROM items WHERE name = ?1")
+            .unwrap();
+        assert!(matches!(
+            stmt_text.get_program().direct_plan(),
+            Some(DirectPlan::SecondaryPointSelect(_))
+        ));
+        let p1 = std::num::NonZero::new(1).unwrap();
+        let collect = |s: &mut crate::Statement, val: Value| -> Vec<(i64, f64)> {
+            s.reset().unwrap();
+            s.bind_at(p1, val).unwrap();
+            let mut rows = Vec::new();
+            loop {
+                match s.step().unwrap() {
+                    crate::StepResult::Row => {
+                        let r = s.row().unwrap();
+                        rows.push((r.get_value(0).as_int().unwrap(), r.get_value(1).as_float()));
+                    }
+                    crate::StepResult::Done => break,
+                    other => panic!("unexpected step: {other:?}"),
+                }
+            }
+            rows
+        };
+
+        // Single-row hit, empty string, UTF-8, miss, NULL, multi-row duplicate fallback.
+        assert_eq!(
+            collect(&mut stmt_text, Value::from_text("alpha")),
+            vec![(1, 1.5)]
+        );
+        assert_eq!(
+            collect(&mut stmt_text, Value::from_text("")),
+            vec![(2, 2.5)]
+        );
+        assert_eq!(
+            collect(&mut stmt_text, Value::from_text("café-🚀")),
+            vec![(3, 3.5)]
+        );
+        assert_eq!(collect(&mut stmt_text, Value::from_text("missing")), vec![]);
+        assert_eq!(collect(&mut stmt_text, Value::Null), vec![]);
+        assert_eq!(
+            collect(&mut stmt_text, Value::from_text("dup")),
+            vec![(4, 4.5), (5, 5.5)]
+        );
+
+        // Secondary int index (unique hit, miss, NULL, multi-row duplicate fallback).
+        let mut stmt_int = conn
+            .prepare("SELECT id, price FROM items WHERE k = ?1")
+            .unwrap();
+        assert!(matches!(
+            stmt_int.get_program().direct_plan(),
+            Some(DirectPlan::SecondaryPointSelect(_))
+        ));
+        assert_eq!(collect(&mut stmt_int, Value::from_i64(100)), vec![(1, 1.5)]);
+        assert_eq!(collect(&mut stmt_int, Value::from_i64(999)), vec![]);
+        assert_eq!(collect(&mut stmt_int, Value::Null), vec![]);
+        assert_eq!(
+            collect(&mut stmt_int, Value::from_i64(400)),
+            vec![(4, 4.5), (5, 5.5)]
+        );
+
+        // Non-BINARY collation (NOCASE) must decline SecondaryPointSelect cleanly.
+        let stmt_ci = conn.prepare("SELECT id FROM items WHERE ci = ?1").unwrap();
+        assert!(stmt_ci.get_program().direct_plan().is_none());
+
+        // Schema DDL invalidation (DROP INDEX) falls back safely and still returns exact rows.
+        conn.execute("DROP INDEX items_name").unwrap();
+        assert_eq!(
+            collect(&mut stmt_text, Value::from_text("alpha")),
+            vec![(1, 1.5)]
+        );
     }
 }
