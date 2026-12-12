@@ -468,6 +468,13 @@ impl ReadSnapshot<'_> {
         read_atomic_u64_le(&self.frame.words, at).ok_or(ReadRefused::OutOfFrame)
     }
 
+    /// Reads two consecutive little-endian `u64` words at `at` from 2–3 aligned relaxed
+    /// `AtomicU64` word loads without reloading the shared middle word (`at + 16 <= PAGE_SIZE`).
+    #[inline]
+    pub fn read_u64x2_le(&self, at: usize) -> Result<[u64; 2], ReadRefused> {
+        read_atomic_u64x2_le(&self.frame.words, at).ok_or(ReadRefused::OutOfFrame)
+    }
+
     /// Reads a big-endian `u64` at `at` directly from 1–2 relaxed `AtomicU64` word loads
     /// without intermediate byte-buffer copies.
     #[inline]
@@ -533,6 +540,28 @@ fn read_atomic_u64_le(words_all: &[AtomicU64; PAGE_WORDS], at: usize) -> Option<
         let shift = rem << 3;
         let inv = 64usize.checked_sub(shift)?;
         Some((lo >> shift) | (hi << inv))
+    }
+}
+
+/// Reads two consecutive little-endian `u64` words at byte offset `at` using 2–3 aligned relaxed
+/// word loads without reloading the middle word on unaligned offsets.
+#[inline]
+fn read_atomic_u64x2_le(words_all: &[AtomicU64; PAGE_WORDS], at: usize) -> Option<[u64; 2]> {
+    let end = at.checked_add(16)?;
+    if end > PAGE_SIZE {
+        return None;
+    }
+    let w = at >> 3;
+    let rem = at & 7;
+    let w0 = words_all.get(w)?.load(Ordering::Relaxed);
+    let w1 = words_all.get(w.checked_add(1)?)?.load(Ordering::Relaxed);
+    if rem == 0 {
+        Some([w0, w1])
+    } else {
+        let w2 = words_all.get(w.checked_add(2)?)?.load(Ordering::Relaxed);
+        let shift = rem << 3;
+        let inv = 64usize.checked_sub(shift)?;
+        Some([(w0 >> shift) | (w1 << inv), (w1 >> shift) | (w2 << inv)])
     }
 }
 

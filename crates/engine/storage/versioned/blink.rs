@@ -1813,8 +1813,9 @@ fn optimistic_leaf_lookup_bytes_u64(
     })
 }
 
-/// Copies the `len` value bytes at `start` into `out` via single-pass aligned word loads
-/// (`ReadSnapshot::read_bytes`), avoiding unaligned double-word reloads on every 8-byte step.
+/// Copies the `len` value bytes at `start` into `out`: 1–2 machine-word values (`<= 2 * u64`)
+/// use fixed-width word loads/stores into `out`'s scratch tail (zero variable-length `memcpy`),
+/// while longer values use single-pass aligned word loads (`ReadSnapshot::read_bytes`).
 #[inline]
 fn snap_copy_value(
     snap: &ReadSnapshot<'_>,
@@ -1822,6 +1823,30 @@ fn snap_copy_value(
     len: usize,
     out: &mut [u8; page::MAX_CELL],
 ) -> std::result::Result<(), ReadRefused> {
+    const WORD: usize = std::mem::size_of::<u64>();
+    const TWO_WORDS: usize = WORD.saturating_mul(2);
+    if len <= WORD {
+        if let Some(word_end) = start.checked_add(WORD) {
+            if word_end <= page::PAGE_SIZE {
+                let dst = out.get_mut(..WORD).ok_or(ReadRefused::OutOfFrame)?;
+                dst.copy_from_slice(&snap.read_u64_le(start)?.to_le_bytes());
+                return Ok(());
+            }
+        }
+    } else if len <= TWO_WORDS {
+        if let Some(word_end) = start.checked_add(TWO_WORDS) {
+            if word_end <= page::PAGE_SIZE {
+                let [lo, hi] = snap.read_u64x2_le(start)?;
+                let dst0 = out.get_mut(..WORD).ok_or(ReadRefused::OutOfFrame)?;
+                dst0.copy_from_slice(&lo.to_le_bytes());
+                let dst1 = out
+                    .get_mut(WORD..TWO_WORDS)
+                    .ok_or(ReadRefused::OutOfFrame)?;
+                dst1.copy_from_slice(&hi.to_le_bytes());
+                return Ok(());
+            }
+        }
+    }
     let end = start.checked_add(len).ok_or(ReadRefused::OutOfFrame)?;
     let dst = out.get_mut(..len).ok_or(ReadRefused::OutOfFrame)?;
     snap.read_bytes(start..end, dst)?;

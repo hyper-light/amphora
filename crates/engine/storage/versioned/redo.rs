@@ -3603,6 +3603,9 @@ pub struct Redo {
     handed: AtomicUsize,
     flushes: AtomicU64,
     flushed: AtomicU64,
+    /// Duration of the most recent completed redo disk sync in nanoseconds (`0` before any sync),
+    /// feeding [`super::durable::DurableFlusher`]'s derived cold-start break-even hold.
+    last_sync_ns: AtomicU64,
     /// The bytes of the records each turn's files hold, flushed or pending: those appended since
     /// a checkpoint last cut the turn ([`Redo::cut`]), with what they held as the log was
     /// recovered ([`Redo::logged`]).
@@ -3758,6 +3761,7 @@ impl Redo {
             handed: AtomicUsize::new(0),
             flushes: AtomicU64::new(0),
             flushed: AtomicU64::new(0),
+            last_sync_ns: AtomicU64::new(0),
             logged: logged.map(|v| CachePadded(AtomicU64::new(v))),
             logged_since_settled: CachePadded(AtomicU64::new(initial_since_settled)),
             fold_bytes: CachePadded(AtomicU64::new(1)),
@@ -5205,6 +5209,7 @@ impl Redo {
                         lane: i,
                         turn: current_turn,
                     };
+                    let sync_t0 = std::time::Instant::now();
                     if let Err(e) = disk
                         .preallocate(file, next_end)
                         .and_then(|()| disk.write_sync(file, end, &seal_bytes))
@@ -5213,6 +5218,7 @@ impl Redo {
                         drop(ends);
                         return Err(e);
                     }
+                    self.record_sync_duration(sync_t0.elapsed());
                     if let Some(e) = ends.offsets.get_mut(current_turn) {
                         *e = next_end;
                     }
@@ -5424,6 +5430,7 @@ impl Redo {
                         slices.push(sb.as_slice());
                     }
                     let file = File::Redo { lane: i, turn: t };
+                    let sync_t0 = std::time::Instant::now();
                     if let Err(e) = disk
                         .preallocate(file, next_end)
                         .and_then(|()| disk.write_vectored_sync(file, end, &slices))
@@ -5433,6 +5440,7 @@ impl Redo {
                         drop(ticket);
                         return Err(e);
                     }
+                    self.record_sync_duration(sync_t0.elapsed());
                     if let Some(e) = ends.offsets.get_mut(t) {
                         *e = next_end;
                     }
@@ -5560,6 +5568,7 @@ impl Redo {
                         return Err(LimboError::IntegerOverflow);
                     };
                     let file = File::Redo { lane: i, turn: t };
+                    let sync_t0 = std::time::Instant::now();
                     if let Err(e) = disk
                         .preallocate(file, next_end)
                         .and_then(|()| disk.write_sync(file, end, &ends.scratch))
@@ -5569,6 +5578,7 @@ impl Redo {
                         drop(ticket);
                         return Err(e);
                     }
+                    self.record_sync_duration(sync_t0.elapsed());
                     if let Some(e) = ends.offsets.get_mut(t) {
                         *e = next_end;
                     }
@@ -5616,6 +5626,19 @@ impl Redo {
             flushes: self.flushes.load(Ordering::Relaxed),
             records: self.flushed.load(Ordering::Relaxed),
         }
+    }
+
+    #[inline]
+    fn record_sync_duration(&self, elapsed: std::time::Duration) {
+        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.last_sync_ns.store(ns, Ordering::Relaxed);
+    }
+
+    /// Measured duration of the most recent completed redo disk sync (`Duration::ZERO` before any
+    /// sync has completed on this log).
+    #[inline]
+    pub(crate) fn last_sync_duration(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.last_sync_ns.load(Ordering::Relaxed))
     }
 
     /// The bytes of the records both turns hold, flushed or pending, that no checkpoint has cut:

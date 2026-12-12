@@ -443,7 +443,10 @@ impl PointSelectPlan {
         let mut iter: Option<(ValueIterator<'_>, usize)> = None;
         let mut offset = 0usize;
         while let Some(result) = self.results.get(offset) {
-            if escrow_overrides.is_empty() && !result.real_affinity {
+            if escrow_overrides.is_empty()
+                && !result.real_affinity
+                && offset.saturating_add(1) < self.results.len()
+            {
                 if let PointOutputSource::Column {
                     column: start_col, ..
                 } = result.source

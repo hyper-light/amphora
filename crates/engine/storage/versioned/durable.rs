@@ -1621,6 +1621,11 @@ struct DurableFlusher {
     regroup_at: AtomicU64,
     regrouped_us: AtomicU64,
     holding: AtomicBool,
+    /// Commit target and active flag for a cold idle-to-active speculative hold (no waiter yet and
+    /// no [`Regroup`] sample yet), kept separate from `regroup_at`/`regrouped_us` so [`Regroup`]'s
+    /// return-time sampling is never disturbed.
+    speculative_target: AtomicU64,
+    holding_speculative: AtomicBool,
     started: Instant,
     work: parking_lot::Mutex<FlusherWork>,
     work_cv: parking_lot::Condvar,
@@ -1659,6 +1664,8 @@ impl DurableFlusher {
             regroup_at: AtomicU64::new(0),
             regrouped_us: AtomicU64::new(u64::MAX),
             holding: AtomicBool::new(false),
+            speculative_target: AtomicU64::new(0),
+            holding_speculative: AtomicBool::new(false),
             started: Instant::now(),
             work: parking_lot::Mutex::new(FlusherWork::default()),
             work_cv: parking_lot::Condvar::new(),
@@ -1786,6 +1793,10 @@ impl DurableFlusher {
         if self.requested.load(Ordering::Acquire) < ts {
             self.requested.fetch_max(ts, Ordering::SeqCst);
         }
+        let spec = self.speculative_target.load(Ordering::Acquire);
+        if spec != 0 && db.v.clock.committed_commits() >= spec {
+            self.wake_if_speculative_holding();
+        }
         let at = self.regroup_at.load(Ordering::Acquire);
         if at == 0 || self.regrouped_us.load(Ordering::Relaxed) != u64::MAX {
             return;
@@ -1805,24 +1816,74 @@ impl DurableFlusher {
         }
     }
 
+    /// Holds a cold idle-to-active speculative flush of a single commit (with zero waiters yet and
+    /// no [`Regroup`] return sample yet) event-driven for up to the [`Regroup`] break-even bound
+    /// `last_sync / 2` (`waiting = 1`, `missing = 1`), waking immediately when a follow-up commit
+    /// arrives (`request`) or any real waiter registers (`wake_if_speculative_holding`).
+    fn hold_cold_speculative(&self, db: &Database) {
+        let committed = db.v.clock.committed_commits();
+        let waiting = committed.saturating_sub(db.v.clock.durable_commits());
+        if waiting != 1 {
+            return;
+        }
+        let Some(next_commit) = committed.checked_add(1) else {
+            return;
+        };
+        let hold = db
+            .redo
+            .last_sync_duration()
+            .checked_div(2)
+            .unwrap_or(Duration::ZERO);
+        if hold.is_zero() {
+            std::thread::yield_now();
+            return;
+        }
+        let Some(until) = Instant::now().checked_add(hold) else {
+            return;
+        };
+        self.speculative_target.store(next_commit, Ordering::SeqCst);
+        let mut work = self.work.lock();
+        self.holding_speculative.store(true, Ordering::SeqCst);
+        while db.v.clock.committed_commits() < next_commit
+            && !self.has_waiters()
+            && !work.stop
+            && !self.has_error.load(Ordering::Acquire)
+        {
+            if self.work_cv.wait_until(&mut work, until).timed_out() {
+                break;
+            }
+        }
+        self.holding_speculative.store(false, Ordering::SeqCst);
+        self.speculative_target.store(0, Ordering::SeqCst);
+    }
+
+    #[inline]
+    fn wake_if_speculative_holding(&self) {
+        if self.holding_speculative.load(Ordering::SeqCst) {
+            let _g = self.work.lock();
+            self.work_cv.notify_one();
+        }
+    }
+
     /// Holds the flush about to begin for the clients the last one released, while `regroup` says
     /// it pays: wakes early when all released commits return, and stops at `until` or stop.
-    fn hold_for_returning(&self, db: &Database, regroup: &Regroup) {
+    /// Returns `true` if `regroup` actively held this flush.
+    fn hold_for_returning(&self, db: &Database, regroup: &Regroup) -> bool {
         let at = self.regroup_at.load(Ordering::Acquire);
         if at == 0 {
-            return;
+            return false;
         }
         let committed = db.v.clock.committed_commits();
         let missing = at.saturating_sub(committed);
         if missing == 0 {
-            return;
+            return false;
         }
         let waiting = committed.saturating_sub(db.v.clock.durable_commits());
         let Some(until) = regroup.hold_until(waiting, missing) else {
-            return;
+            return false;
         };
         if Instant::now() >= until {
-            return;
+            return false;
         }
         let mut work = self.work.lock();
         self.holding.store(true, Ordering::SeqCst);
@@ -1835,6 +1896,7 @@ impl DurableFlusher {
             }
         }
         self.holding.store(false, Ordering::SeqCst);
+        true
     }
 
     /// Tells `regroup` the flush that began at `began` ended with `released` commits durable, and
@@ -1934,6 +1996,7 @@ impl DurableFlusher {
         if matches!(settled, Ok(false)) {
             drop(list);
             self.kick_if_sleeping();
+            self.wake_if_speculative_holding();
             return settled;
         }
         match undo {
@@ -1981,6 +2044,7 @@ impl DurableFlusher {
         }
         let _guard = SyncWaitGuard(&self.sync_waiters);
         self.kick_if_sleeping();
+        self.wake_if_speculative_holding();
         let mut work = self.work.lock();
         loop {
             if self.superseded.load(Ordering::SeqCst) || db.v.clock.durable_published() >= ts {
@@ -2031,16 +2095,11 @@ impl DurableFlusher {
                 // scheduler quantum so the publishing writer can coalesce its next commit; never
                 // yield on back-to-back flush rounds so continuous multi-thread streams keep full
                 // flush throughput and low tail latency.
-                if woke_from_sleep
-                    && !self.has_waiters()
-                    && self.regroup_at.load(Ordering::Acquire) == 0
-                {
-                    woke_from_sleep = false;
-                    std::thread::yield_now();
-                } else {
-                    woke_from_sleep = false;
+                let held_by_regroup = self.hold_for_returning(&db, &regroup);
+                if woke_from_sleep && !self.has_waiters() && !held_by_regroup {
+                    self.hold_cold_speculative(&db);
                 }
-                self.hold_for_returning(&db, &regroup);
+                woke_from_sleep = false;
                 let durable_commits_before = db.v.clock.durable_commits();
                 let target = db.v.clock.published();
                 let t0 = Instant::now();
