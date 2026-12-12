@@ -4979,9 +4979,12 @@ transaction").
   snapshots). So with no read-write transaction open, every commit moves `gc_floor` to its own timestamp whatever
   is held, and `Clock::snapshot_at`'s `start < gc_floor` refuses the published point from the apply thread's next
   commit until the next publish. A capture never needs the local validation history (the leader validates it
-  against the log after its base); it needs the versions at its point, which the hold keeps. The next step is a
-  floor only version reclamation advances, checked by `Clock::snapshot_at`, with `gc_floor` left to the
-  validation history and the transactions that read it.
+  against the log after its base); it needs the versions at its point, which the hold keeps.
+- **A floor only version reclamation moves (built, unit-tested only).** `Clock::reclaimed_floor` moves with
+  `Clock::advance_gc_floor`, which every reclamation site calls with a low-water mark counting every pinned slot;
+  `let_go_accum` advances `gc_floor` alone (`Clock::advance_validation_floor`). `Clock::snapshot_at` checks
+  `reclaimed_floor`; durable pins and transactions, which read the validation history, still check `gc_floor`.
+  Not yet measured on the probes or the integration suites.
 
 ### Falsified by
 
