@@ -15405,6 +15405,9 @@ mod tests {
                         continue;
                     }
                     let from = u64::try_from(index + 1).unwrap();
+                    if self.lost.contains(&from) {
+                        continue;
+                    }
                     // No later record from this origin may overtake its retained proposal.
                     if let PumpPhase::Captures { held, .. } = &self.phase
                         && held.iter().flatten().any(|packet| packet.from == from)
@@ -15510,8 +15513,9 @@ mod tests {
             self.reap();
         }
         /// Keeps every durable answer to an append back from now on, letting held answers pass.
-        /// Member `to`'s owner ended: every record to it is lost from now on, and those admitted
-        /// to it are given up, as their answers never come.
+        /// Member `to`'s owner ended: it sends nothing more, its handle answering only that its
+        /// owner dropped; every record to it is lost from now on, and those admitted to it are
+        /// given up, as their answers never come.
         fn ended(&mut self, to: u64) {
             self.lost.push(to);
             for slot in &mut self.receipts {

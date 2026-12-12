@@ -1254,11 +1254,20 @@ flowchart LR
   A queued caller is charged its slot, its reply, its statement and parameter slots, its SQL and
   the heap of each text and blob parameter, and the charge stays until the wave that drained it has
   settled. The first writer runs immediately; concurrent writers arriving during an in-flight Raft
-  proposal coalesce into the next single multi-statement Raft batch. A combined batch refused in a
-  way that proves it wrote nothing (a SQL, constraint, conflict, size or not-leader refusal) runs
-  again one caller at a time; a timeout, `UnknownOutcome`, a lost store or a fence may follow a
-  commit, so each caller gets that refusal and nothing is resubmitted, and an answer without one
-  result per statement is `UnknownOutcome` to each caller.
+  proposal coalesce into the next single multi-statement Raft batch. A caller whose deadline passed
+  while it was queued has already heard `Timeout`, so its statements are dropped from the wave and
+  never submitted; the rest run under the earliest remaining deadline, so no caller's statements
+  outlive its own deadline. A combined batch refused in a way that proves it wrote nothing (a SQL,
+  constraint, conflict, size or not-leader refusal) runs again one caller at a time, each under its
+  own deadline and skipped with `Timeout` once that has passed; a timeout, `UnknownOutcome`, a lost
+  store or a fence may follow a commit, so each caller gets that refusal and nothing is
+  resubmitted, and an answer without one result per statement is `UnknownOutcome` to each caller.
+  Which engine errors are a SQL refusal is decided in one place, `database::refused`, whose match
+  names every `LimboError` variant: a statement's own errors (parse, constraint, `RAISE`, overflow,
+  conversion, date and time, planning, argument, size, and PostgreSQL SQLSTATE classes 0A, 20, 21,
+  22, 23, 2F, 38, 39, 3F, 42, 44 and P0) are `Invalid`, a transaction over its page limit is
+  `TooLarge`, and the store's state (busy, interrupted, full, I/O, internal, and SQLSTATE classes
+  40, 53, 55, 57, 58 and XX) stays `Unavailable` (REV-L121-L124 P2 #2 and #4).
 - **Cross-group coordinator (`ReplicatedGroups::open_xgroup`):** places each transaction's keys by
   the directory current when it begins, so a coordinator opened before a `route` cutover sends the
   transactions it begins after it to the new owner. Not yet built: refusing a transaction at

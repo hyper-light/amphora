@@ -1898,17 +1898,26 @@ fn wrote_nothing(refusal: &Refusal) -> bool {
 }
 
 /// Settles one drained wave of queued callers with `run`, which executes a batch on the group's
-/// leader. A wave of one runs alone. A larger wave runs as one combined batch and each caller gets
-/// its own statements' results; a combined batch refused in a way that wrote nothing
-/// ([`wrote_nothing`]) runs again one caller at a time, so one caller's refused SQL never fails
-/// another's. A combined batch whose outcome is unknown is never run again, since it may have
-/// committed: each caller gets that refusal, and an answer that does not carry one result per
+/// leader. A caller whose deadline passed while it was queued has already heard `Timeout`
+/// ([`CoalescedReply::wait_until`]), so its statements are never submitted. A wave of one runs
+/// alone. A larger wave runs as one combined batch under its earliest caller's deadline, so no
+/// caller's statements are submitted past its own deadline, and each caller gets its own
+/// statements' results; a combined batch refused in a way that wrote nothing ([`wrote_nothing`])
+/// runs again one caller at a time, each under its own deadline, so one caller's refused SQL never
+/// fails another's. A combined batch whose outcome is unknown is never run again, since it may
+/// have committed: each caller gets that refusal, and an answer that does not carry one result per
 /// statement is `UnknownOutcome` to each.
 fn settle_wave(
     wave: Vec<PendingSqlItem>,
     mut run: impl FnMut(&[Statement], Instant) -> Result<Vec<SqlResult>, Refusal>,
 ) {
-    let Some(until) = wave.iter().map(|item| item.until).max() else {
+    let now = Instant::now();
+    let (expired, wave): (Vec<PendingSqlItem>, Vec<PendingSqlItem>) =
+        wave.into_iter().partition(|item| item.until <= now);
+    for item in expired {
+        item.reply.complete(Err(Refusal::Timeout));
+    }
+    let Some(until) = wave.iter().map(|item| item.until).min() else {
         return;
     };
     if wave.len() == 1 {
@@ -1946,6 +1955,10 @@ fn settle_wave(
                     continue;
                 };
                 rest = tail;
+                if until <= Instant::now() {
+                    reply.complete(Err(Refusal::Timeout));
+                    continue;
+                }
                 reply.complete(run(mine, until));
             }
         }
@@ -3809,6 +3822,211 @@ mod tests {
         settle_wave(wave, |_, _| Ok(vec![result(10), result(20), result(30)]));
         assert_eq!(answer(&replies[0]), Ok(vec![result(10)]));
         assert_eq!(answer(&replies[1]), Ok(vec![result(20), result(30)]));
+    }
+
+    /// REV-L121-L124 P2 #4 (AC-T1.8.5): a caller whose deadline passed while it was queued has
+    /// heard `Timeout`, so its row must never commit. Do: settle a wave of a caller already past
+    /// its deadline beside two live callers, one with a nearer deadline. Expect: only the live
+    /// callers' statements run, under the nearer deadline, and the expired caller hears `Timeout`.
+    #[test]
+    fn a_caller_past_its_deadline_is_never_submitted_and_a_wave_keeps_its_nearest_deadline() {
+        let now = Instant::now();
+        let past = now.checked_sub(Duration::from_millis(1)).unwrap();
+        let near = now + Duration::from_secs(60);
+        let far = now + Duration::from_secs(3600);
+        let expired = CoalescedReply::new();
+        let soon = CoalescedReply::new();
+        let late = CoalescedReply::new();
+        let marked = |sql: &str| Statement {
+            sql: sql.to_owned(),
+            params: Vec::new(),
+        };
+        let wave = vec![
+            PendingSqlItem {
+                statements: vec![marked("INSERT INTO t VALUES ('expired')")],
+                until: past,
+                reply: Arc::clone(&expired),
+                charge: 0,
+            },
+            PendingSqlItem {
+                statements: vec![marked("INSERT INTO t VALUES ('far')")],
+                until: far,
+                reply: Arc::clone(&late),
+                charge: 0,
+            },
+            PendingSqlItem {
+                statements: vec![marked("INSERT INTO t VALUES ('near')")],
+                until: near,
+                reply: Arc::clone(&soon),
+                charge: 0,
+            },
+        ];
+        let mut ran: Vec<(Vec<String>, Instant)> = Vec::new();
+        settle_wave(wave, |batch, until| {
+            ran.push((batch.iter().map(|s| s.sql.clone()).collect(), until));
+            Ok(batch.iter().map(|_| result(1)).collect())
+        });
+        assert_eq!(
+            ran,
+            vec![(
+                vec![
+                    "INSERT INTO t VALUES ('far')".to_owned(),
+                    "INSERT INTO t VALUES ('near')".to_owned()
+                ],
+                near
+            )]
+        );
+        assert_eq!(answer(&expired), Err(Refusal::Timeout));
+        assert_eq!(answer(&late), Ok(vec![result(1)]));
+        assert_eq!(answer(&soon), Ok(vec![result(1)]));
+    }
+
+    /// REV-L121-L124 P2 #4 (AC-T1.8.5): a caller that expires while its combined batch is refused
+    /// is not run again alone. Do: settle a two-caller wave whose combined batch is refused
+    /// `Invalid` after the first caller's deadline passed. Expect: only the live caller's
+    /// statements run again, and the expired caller hears `Timeout`.
+    #[test]
+    fn a_caller_that_expires_during_a_refused_wave_is_not_run_again() {
+        let first_until = Instant::now() + Duration::from_millis(1);
+        let first = CoalescedReply::new();
+        let second = CoalescedReply::new();
+        let wave = vec![
+            PendingSqlItem {
+                statements: vec![insert(1)],
+                until: first_until,
+                reply: Arc::clone(&first),
+                charge: 0,
+            },
+            PendingSqlItem {
+                statements: vec![insert(2), insert(3)],
+                until: Instant::now() + Duration::from_secs(3600),
+                reply: Arc::clone(&second),
+                charge: 0,
+            },
+        ];
+        let mut ran = Vec::new();
+        settle_wave(wave, |batch, _| {
+            ran.push(batch.len());
+            if batch.len() == 3 {
+                while Instant::now() < first_until {
+                    std::hint::spin_loop();
+                }
+                return Err(amphora_api::invalid("statement", "constraint"));
+            }
+            Ok(batch.iter().map(|_| result(1)).collect())
+        });
+        assert!(
+            !ran.contains(&1),
+            "the expired caller's statement ran alone after its deadline: {ran:?}"
+        );
+        assert_eq!(ran.last(), Some(&2));
+        assert_eq!(answer(&first), Err(Refusal::Timeout));
+        assert_eq!(answer(&second), Ok(vec![result(1), result(1)]));
+    }
+
+    /// REV-L121-L124 P2 #2 (AC-T1.8.5; reshard.md, falsified by "a flat-combined SQL error
+    /// poisoning a sibling waiter"): a statement the engine refuses for what its caller asked never
+    /// fails an innocent caller in its wave. Do: on a real database, settle one wave of an
+    /// innocent insert, an insert a trigger aborts with `RAISE(ABORT, ..)`, an insert of
+    /// `abs(-9223372036854775808)` (integer overflow), a caller the engine refuses with a planning
+    /// error and one it refuses with an invalid argument, and a second innocent insert. Expect:
+    /// each refused caller hears `Invalid` naming the statement, both innocent callers' rows
+    /// commit, and no refused caller's row does.
+    #[test]
+    fn a_deterministic_sql_refusal_in_a_wave_never_fails_an_innocent_sibling() {
+        use amphora_engine::LimboError;
+        let dir = tempfile::tempdir().unwrap();
+        let until = Instant::now() + Duration::from_secs(60);
+        let db = Database::open(&dir.path().join("wave.db"), until).unwrap();
+        let sql = |text: &str| Statement {
+            sql: text.to_owned(),
+            params: Vec::new(),
+        };
+        db.execute(
+            vec![
+                sql("CREATE TABLE t(x INTEGER)"),
+                sql("CREATE TRIGGER no_666 BEFORE INSERT ON t WHEN NEW.x = 666 \
+                     BEGIN SELECT RAISE(ABORT, 'no 666'); END"),
+            ],
+            until,
+        )
+        .unwrap();
+        // The engine raises these two only on statements no SQL text reaches portably; each
+        // stands in a caller's batch as the engine's own error, classified by production code.
+        let planning = "INSERT INTO t VALUES (100)";
+        let argument = "INSERT INTO t VALUES (200)";
+        let callers = [
+            "INSERT INTO t VALUES (1)",
+            "INSERT INTO t VALUES (666)",
+            "INSERT INTO t VALUES (abs(-9223372036854775808))",
+            planning,
+            argument,
+            "INSERT INTO t VALUES (2)",
+        ];
+        let mut wave = Vec::new();
+        let mut replies = Vec::new();
+        for text in callers {
+            let reply = CoalescedReply::new();
+            wave.push(PendingSqlItem {
+                statements: vec![sql(text)],
+                until,
+                reply: Arc::clone(&reply),
+                charge: 0,
+            });
+            replies.push(reply);
+        }
+        let mut combined_ran = 0;
+        settle_wave(wave, |batch, until| {
+            if let [only] = batch {
+                let engine = if only.sql == planning {
+                    Some(LimboError::PlanningError("no query solution".to_owned()))
+                } else if only.sql == argument {
+                    Some(LimboError::InvalidArgument(
+                        "module argument list".to_owned(),
+                    ))
+                } else {
+                    None
+                };
+                if let Some(engine) = engine {
+                    return Err(crate::database::refused(&anyhow::Error::new(engine)));
+                }
+            } else {
+                combined_ran += 1;
+            }
+            db.execute(batch.to_vec(), until)
+        });
+        assert_eq!(
+            combined_ran, 1,
+            "the wave ran once combined, on the database"
+        );
+        let answers: Vec<_> = replies.iter().map(|reply| answer(reply)).collect();
+        for refused in [1, 2, 3, 4] {
+            assert!(
+                matches!(
+                    answers.get(refused).unwrap(),
+                    Err(Refusal::Invalid { what, .. }) if what == "statement"
+                ),
+                "caller {refused}: {:?}",
+                answers.get(refused).unwrap()
+            );
+        }
+        for innocent in [0, 5] {
+            assert!(
+                answers.get(innocent).unwrap().is_ok(),
+                "innocent caller {innocent}: {:?}",
+                answers.get(innocent).unwrap()
+            );
+        }
+        let rows = db
+            .execute(vec![sql("SELECT x FROM t ORDER BY x")], until)
+            .unwrap();
+        assert_eq!(
+            rows.first().unwrap().rows,
+            vec![
+                vec![amphora_api::Value::Integer(1)],
+                vec![amphora_api::Value::Integer(2)]
+            ]
+        );
     }
 
     /// REV-L117-L120 P2 #3 (T-T1.1.2): the queue's bound counts what it holds. Do: charge two

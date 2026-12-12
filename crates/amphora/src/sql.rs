@@ -16,6 +16,21 @@ fn failed(e: impl std::fmt::Display) -> Error {
     Error::Database(format!("{e:#}"))
 }
 
+/// An engine error as [`crate::database::refused`] classifies it: a statement refused for what its
+/// caller asked stays a typed refusal, so a batch's callers can tell a bad statement, which wrote
+/// nothing, from a store that may have lost or kept it.
+fn engine_failed(e: anyhow::Error) -> Error {
+    match crate::database::refused(&e) {
+        amphora_api::Refusal::Unavailable(_) => failed(e),
+        refusal => Error::Refusal(refusal),
+    }
+}
+
+/// A statement refused before it ran, for what its caller wrote.
+fn invalid_statement(why: impl std::fmt::Display) -> Error {
+    Error::Refusal(amphora_api::invalid("statement", &why.to_string()))
+}
+
 pub(crate) fn native(value: Value) -> Result<Native> {
     Ok(match value {
         Value::Null => Native::Null,
@@ -40,7 +55,7 @@ pub(crate) fn owned(value: &Native) -> Value {
 pub(crate) fn selects(sql: &str) -> Result<bool> {
     let mut parser = Parser::new(sql.as_bytes());
     Ok(matches!(
-        parser.next_cmd().map_err(failed)?,
+        parser.next_cmd().map_err(invalid_statement)?,
         Some(Cmd::Stmt(Stmt::Select(_)))
     ))
 }
@@ -153,10 +168,10 @@ fn validate_in(sql: &str, batch: bool, savepoints: Savepoints) -> Result<()> {
             .entry(sql.to_owned())
             .or_default() += 1;
     }
-    amphora_api::bound("SQL bytes", sql.len(), amphora_api::SQL_MAX).map_err(failed)?;
+    amphora_api::bound("SQL bytes", sql.len(), amphora_api::SQL_MAX)?;
     let mut parser = Parser::new(sql.as_bytes());
     let mut count = 0usize;
-    while let Some(command) = parser.next_cmd().map_err(failed)? {
+    while let Some(command) = parser.next_cmd().map_err(invalid_statement)? {
         validate_reserved_command(&command)?;
         count = count
             .checked_add(1)
@@ -165,8 +180,7 @@ fn validate_in(sql: &str, batch: bool, savepoints: Savepoints) -> Result<()> {
             "SQL statements",
             count,
             if batch { amphora_api::TX_MAX } else { 1 },
-        )
-        .map_err(failed)?;
+        )?;
         if let Cmd::Stmt(statement) = command {
             let prohibited = matches!(
                 statement,
@@ -186,7 +200,7 @@ fn validate_in(sql: &str, batch: bool, savepoints: Savepoints) -> Result<()> {
                     Stmt::Savepoint { .. } | Stmt::Release { .. } | Stmt::Rollback { .. }
                 ));
             if prohibited {
-                return Err(failed(match savepoints {
+                return Err(invalid_statement(match savepoints {
                     Savepoints::Nested => {
                         "transaction and connection control belongs to Amphora; nested savepoints are supported"
                     }
@@ -196,7 +210,7 @@ fn validate_in(sql: &str, batch: bool, savepoints: Savepoints) -> Result<()> {
         }
     }
     if count == 0 && !batch {
-        return Err(failed("SQL statement is empty"));
+        return Err(invalid_statement("SQL statement is empty"));
     }
     Ok(())
 }
@@ -220,7 +234,7 @@ fn held(db: &Db, sql: &str) -> Result<Held> {
         }
         None => {
             validate(sql, false)?;
-            db.prepare_held(sql).map_err(failed)?
+            db.prepare_held(sql).map_err(engine_failed)?
         }
     };
     held.mark();
@@ -241,7 +255,7 @@ impl Session for Db {
     }
     fn execute_batch(&self, sql: &str) -> Result<()> {
         validate(sql, true)?;
-        self.exec(sql).map_err(failed)
+        self.exec(sql).map_err(engine_failed)
     }
     // A text call, a remote client's Query among them, parses only what its cache entry's mark
     // doesn't vouch for. A statement that fails as it steps isn't kept.
@@ -410,7 +424,7 @@ fn stream(
         Ok(e) => e,
         Err(e) => match e.downcast::<amphora_api::Refusal>() {
             Ok(refusal) => Error::Refusal(refusal),
-            Err(e) => failed(e),
+            Err(e) => engine_failed(e),
         },
     })
 }

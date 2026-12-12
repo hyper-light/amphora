@@ -254,22 +254,29 @@ pub struct Database {
 
 /// A [`Database`] that keeps nothing open: [`WeakDatabase::upgrade`] answers the database while
 /// an owning handle keeps it open, and `None` once every owning handle has dropped, so a cache of
-/// these never holds a closed database's files or hands its owner to a reopen.
+/// these never holds a closed database's files or hands its owner to a reopen. A handle read
+/// across a cluster's groups ([`Database::across`]) keeps neither the cluster nor its members
+/// open either: once the cluster has dropped, it upgrades to `None`, never to a handle of one
+/// group alone.
 #[derive(Clone)]
 pub struct WeakDatabase {
     shared: Weak<Shared>,
     application: Option<Application>,
-    cluster: Option<Arc<crate::xgroup::sql::Cluster>>,
+    cluster: Option<Weak<crate::xgroup::sql::Cluster>>,
     read_point: ReadPoint,
 }
 
 impl WeakDatabase {
     #[must_use]
     pub fn upgrade(&self) -> Option<Database> {
+        let cluster = match &self.cluster {
+            Some(cluster) => Some(cluster.upgrade()?),
+            None => None,
+        };
         Some(Database {
             shared: self.shared.upgrade()?,
             application: self.application.clone(),
-            cluster: self.cluster.clone(),
+            cluster,
             read_point: self.read_point,
         })
     }
@@ -1106,6 +1113,7 @@ pub(crate) fn open_db(path: &Path, owner: &Owned) -> Result<Db, Refusal> {
     Db::open_made(&path, &crate::db::Sharing::Process).map_err(unavailable)
 }
 pub(crate) fn refused(error: &anyhow::Error) -> Refusal {
+    use amphora_engine::LimboError;
     if let Some(refusal) = error.downcast_ref::<Refusal>() {
         return refusal.clone();
     }
@@ -1115,22 +1123,97 @@ pub(crate) fn refused(error: &anyhow::Error) -> Refusal {
     if crate::db::too_old(error) {
         return snapshot_too_old();
     }
-    // A statement that can't parse, names what isn't there or breaks a constraint refuses its
-    // batch whole before anything is submitted: the caller's input, not the store's state.
-    if let Some(
-        engine @ (amphora_engine::LimboError::Constraint(_)
-        | amphora_engine::LimboError::ForeignKeyConstraint(_)
-        | amphora_engine::LimboError::ParseError(_)
-        | amphora_engine::LimboError::LexerError(_)
-        | amphora_engine::LimboError::SqlError(_)),
-    ) = error.downcast_ref::<amphora_engine::LimboError>()
-    {
-        return Refusal::Invalid {
+    // The match names every variant, so a new one is classified where it is added. A statement
+    // refused for what its caller asked, not for the store's state, fails the same way on every
+    // replica and every retry, and is raised before its batch commits: the batch wrote nothing
+    // (`groups::wrote_nothing`).
+    let Some(engine) = error.downcast_ref::<LimboError>() else {
+        return unavailable(format!("{error:#}"));
+    };
+    match engine {
+        LimboError::SqlError(_)
+        | LimboError::ParseError(_)
+        | LimboError::LexerError(_)
+        | LimboError::ConversionError(_)
+        | LimboError::ParseIntError(_)
+        | LimboError::ParseFloatError(_)
+        | LimboError::InvalidDate(_)
+        | LimboError::InvalidTime(_)
+        | LimboError::InvalidModifier(_)
+        | LimboError::InvalidArgument(_)
+        | LimboError::InvalidFormatter(_)
+        | LimboError::Constraint(_)
+        | LimboError::ForeignKeyConstraint(_)
+        | LimboError::Raise(..)
+        | LimboError::IntegerOverflow
+        | LimboError::TooBig
+        | LimboError::PlanningError(_)
+        | LimboError::SequenceExhausted { .. }
+        | LimboError::NullValue
+        | LimboError::InvalidColumnType
+        | LimboError::InvalidBlobSize(_)
+        | LimboError::UnsupportedEncoding(_) => Refusal::Invalid {
             what: "statement".to_owned(),
             why: engine.to_string(),
-        };
+        },
+        LimboError::Postgres { sqlstate, .. } if statement_sqlstate(sqlstate) => Refusal::Invalid {
+            what: "statement".to_owned(),
+            why: engine.to_string(),
+        },
+        LimboError::TransactionPageLimit { limit, attempted } => Refusal::TooLarge {
+            what: "transaction dirty pages".to_owned(),
+            size: *attempted,
+            limit: *limit,
+        },
+        LimboError::Postgres { .. }
+        | LimboError::Corrupt(_)
+        | LimboError::NotADB
+        | LimboError::InternalError(_)
+        | LimboError::IoBackendUnavailable(_)
+        | LimboError::CacheError(_)
+        | LimboError::DatabaseFull
+        | LimboError::EnvVarError(_)
+        | LimboError::TxError(_)
+        | LimboError::CompletionError(_)
+        | LimboError::LockingError(_)
+        | LimboError::RaiseIgnore
+        | LimboError::ExtensionError(_)
+        | LimboError::TableLocked
+        | LimboError::ReadOnly
+        | LimboError::Busy
+        | LimboError::StatementsInProgress(_)
+        | LimboError::Interrupt
+        | LimboError::BusySnapshot
+        | LimboError::SnapshotTooOld
+        | LimboError::Conflict(_)
+        | LimboError::SchemaUpdated
+        | LimboError::SchemaConflict
+        | LimboError::Page1NotAlloc
+        | LimboError::TxTerminated
+        | LimboError::WriteWriteConflict
+        | LimboError::RowTaken(_)
+        | LimboError::SerializationFailure
+        | LimboError::CommitDependencyAborted
+        | LimboError::NoSuchTransactionID(_)
+        | LimboError::BlobHandleExpired
+        | LimboError::CheckpointFailed(_)
+        | LimboError::OutOfMemory
+        | LimboError::MemoryBudget(_) => unavailable(format!("{error:#}")),
     }
-    unavailable(format!("{error:#}"))
+}
+
+/// Whether a PostgreSQL SQLSTATE's class is one the statement and the rows it reads decide
+/// (PostgreSQL Appendix A, "PostgreSQL Error Codes"): feature not supported (0A), case not found
+/// (20), cardinality violation (21), data exception (22), integrity constraint violation (23),
+/// SQL routine exception (2F), external routine exceptions (38, 39), invalid schema name (3F),
+/// syntax error or access rule violation (42), WITH CHECK OPTION violation (44) and PL/pgSQL
+/// error (P0). Concurrency (40), resources (53), object state (55), operator intervention (57),
+/// system (58) and internal (XX) classes are the store's state, not the caller's input.
+fn statement_sqlstate(sqlstate: &str) -> bool {
+    matches!(
+        sqlstate.get(..2),
+        Some("0A" | "20" | "21" | "22" | "23" | "2F" | "38" | "39" | "3F" | "42" | "44" | "P0")
+    )
 }
 /// A read ended because its snapshot's segment was taken back for writes that needed the room
 /// (replication.md, "A replica's database log bounded by what it measures", B): asked again, the
@@ -2527,7 +2610,7 @@ impl Database {
         WeakDatabase {
             shared: Arc::downgrade(&self.shared),
             application: self.application.clone(),
-            cluster: self.cluster.clone(),
+            cluster: self.cluster.as_ref().map(Arc::downgrade),
             read_point: self.read_point,
         }
     }
@@ -6024,6 +6107,114 @@ mod records_reads {
         assert_eq!(store::reader_room(Some(8), None), 8);
         assert_eq!(store::reader_room(None, None), 1);
         assert_eq!(store::reader_room(Some(0), Some(0)), 1);
+    }
+
+    /// REV-L121-L124 P2 #2 (AC-T1.8.5): a statement refused for what its caller asked is
+    /// `Invalid`, so its batch is known to have written nothing; the store's state is not. Do:
+    /// classify each deterministic engine error, PostgreSQL refusals of each kind of class, a
+    /// transaction over its page limit, and errors of the store's state. Expect: `Invalid` naming
+    /// the statement for the first, `TooLarge` for the page limit, `Unavailable` for the rest.
+    #[test]
+    fn rev_l121_a_statements_own_errors_are_invalid_and_the_stores_state_is_not() {
+        use amphora_engine::LimboError as E;
+        let postgres = |sqlstate: &'static str| E::Postgres {
+            sqlstate,
+            message: "refused".to_owned(),
+        };
+        for engine in [
+            E::Raise(
+                amphora_engine_parser::ast::ResolveType::Abort,
+                "no".to_owned(),
+            ),
+            E::IntegerOverflow,
+            E::PlanningError("no query solution".to_owned()),
+            E::InvalidArgument("argument".to_owned()),
+            E::TooBig,
+            E::ConversionError("text".to_owned()),
+            E::InvalidDate("2026-13-01".to_owned()),
+            E::InvalidTime("25:00".to_owned()),
+            E::InvalidModifier("+1 fortnight".to_owned()),
+            E::InvalidFormatter("%Q".to_owned()),
+            E::Constraint("UNIQUE".to_owned()),
+            E::ForeignKeyConstraint("FOREIGN KEY".to_owned()),
+            E::ParseError("near".to_owned()),
+            E::SqlError("no such table".to_owned()),
+            postgres("22012"),
+            postgres("23505"),
+            postgres("42P01"),
+            postgres("21000"),
+        ] {
+            let why = engine.to_string();
+            assert_eq!(
+                refused(&anyhow::Error::new(engine)),
+                Refusal::Invalid {
+                    what: "statement".to_owned(),
+                    why
+                }
+            );
+        }
+        assert_eq!(
+            refused(&anyhow::Error::new(E::TransactionPageLimit {
+                limit: 8,
+                attempted: 9
+            })),
+            Refusal::TooLarge {
+                what: "transaction dirty pages".to_owned(),
+                size: 9,
+                limit: 8
+            }
+        );
+        for engine in [
+            E::Busy,
+            E::Interrupt,
+            E::DatabaseFull,
+            E::ReadOnly,
+            E::InternalError("lost".to_owned()),
+            postgres("40P01"),
+            postgres("55P03"),
+            postgres("57014"),
+            postgres("XX000"),
+        ] {
+            let refusal = refused(&anyhow::Error::new(engine));
+            assert!(matches!(refusal, Refusal::Unavailable(_)), "{refusal:?}");
+        }
+    }
+
+    /// REV-L121-L124 P2 #1 (CP-T1.9): a weak handle read across a cluster's groups keeps nothing
+    /// open. Do: open two groups and a cluster over them, take a handle across it, downgrade it,
+    /// then drop every owning handle and the cluster. Expect: it upgrades while they live, to
+    /// `None` once they have dropped, and the first group's file opens again with no owner left.
+    #[test]
+    fn a_weak_handle_across_a_cluster_keeps_neither_the_cluster_nor_its_groups_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let until = Instant::now() + Duration::from_secs(60);
+        let groups: Vec<Database> = (0..2)
+            .map(|g| Database::open(&dir.path().join(format!("g{g}.db")), until).unwrap())
+            .collect();
+        let route: crate::xgroup::sql::Route =
+            Arc::new(|key: &[u8]| u32::from(key.last() == Some(&b'b')));
+        let cluster = Arc::new(
+            crate::xgroup::Cluster::open(
+                groups.clone(),
+                route,
+                1,
+                crate::xgroup::Protocol::TwoPhase,
+                1,
+                until,
+            )
+            .unwrap(),
+        );
+        let across = groups.first().unwrap().across(Arc::clone(&cluster));
+        let weak = across.downgrade();
+        assert!(weak.upgrade().is_some(), "live owners: it upgrades");
+        drop(across);
+        drop(cluster);
+        drop(groups);
+        assert!(
+            weak.upgrade().is_none(),
+            "every owner and the cluster dropped: nothing keeps the group open"
+        );
+        assert!(Database::open(&dir.path().join("g0.db"), until).is_ok());
     }
 
     fn put(key: &[u8], value: &[u8]) -> Tx {

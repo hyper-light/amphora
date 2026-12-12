@@ -633,7 +633,7 @@ fn c4_a_batchs_writes_read_their_prefix_and_a_failed_or_empty_write_ends_alone()
         "{tokens:?}"
     );
     assert!(
-        matches!(answered.get(2).unwrap(), Err(Refusal::Unavailable(_))),
+        matches!(answered.get(2).unwrap(), Err(Refusal::Invalid { what, .. }) if what == "statement"),
         "{:?}",
         answered.get(2).unwrap().as_ref().map(|_| ())
     );

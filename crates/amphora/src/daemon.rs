@@ -2915,13 +2915,47 @@ fn prevalidate_records_storage(spec: &ServerSpec, serves_pg: bool) -> anyhow::Re
                     }
                 }
             }
+            if serves_pg {
+                prevalidate_standalone_pg(&spec.data_dir)?;
+            }
         }
     }
     Ok(())
 }
 
+/// Refuses a standalone `postgres.db` whose versioned storage can't open, before `Daemon::start`
+/// creates anything in `data_dir` (REV-L121-L124 P2 #3).
+/// [`crate::postgres::runtime::PgRuntime::open`] opens it on versioned storage, present or made
+/// new, so a present or absent `-versioned` directory passes and a wrong-type, dangling or
+/// ambiguous one is refused.
+fn prevalidate_standalone_pg(data_dir: &Path) -> anyhow::Result<()> {
+    let pg_db = data_dir.join("postgres.db");
+    let resolved =
+        resolved_path(&pg_db).map_err(|e| anyhow!("resolving {}: {e}", pg_db.display()))?;
+    match probe_versioned_paths(&resolved, &pg_db) {
+        VersionedPathProbe::Absent | VersionedPathProbe::Present { .. } => Ok(()),
+        VersionedPathProbe::Ambiguous {
+            canonical_dir,
+            raw_dir,
+        } => bail!(
+            "{} resolves to two distinct versioned storage directories ({} and {})",
+            pg_db.display(),
+            canonical_dir.display(),
+            raw_dir.display(),
+        ),
+        VersionedPathProbe::DanglingSymlink { versioned_dir } => bail!(
+            "{} is a dangling symlink; refusing to open {}",
+            versioned_dir.display(),
+            pg_db.display(),
+        ),
+        VersionedPathProbe::Error { versioned_dir, err } => {
+            bail!("probing {}: {err}", versioned_dir.display())
+        }
+    }
+}
+
 /// Pre-validates standalone versioned SQLite startup before creating `data_dir` or `daemon.lock`.
-fn prevalidate_sqlite_storage(spec: &ServerSpec, _serves_pg: bool) -> anyhow::Result<()> {
+fn prevalidate_sqlite_storage(spec: &ServerSpec, serves_pg: bool) -> anyhow::Result<()> {
     ensure!(
         matches!(spec.cluster, ClusterMode::SingleVoterLocal),
         DaemonStartError::VersionedRequiresStandalone
@@ -2941,6 +2975,9 @@ fn prevalidate_sqlite_storage(spec: &ServerSpec, _serves_pg: bool) -> anyhow::Re
             "{} holds the store's state; versioned storage serves only a new folder or one already on versioned storage",
             spec.data_dir.display()
         );
+    }
+    if serves_pg {
+        prevalidate_standalone_pg(&spec.data_dir)?;
     }
     Ok(())
 }
@@ -7312,6 +7349,58 @@ mod control_tests {
         assert!(matches!(poll_now(dur_fut.as_mut()), Poll::Ready(Ok(()))));
         assert_eq!(fw.ready(engine.durable()), fw.len());
         assert_eq!(fw.waiting_on(), None);
+    }
+
+    /// CP-T1.8 (REV-L121-L124 P2 #3): a standalone start serving PostgreSQL refuses a
+    /// `postgres.db-versioned` that is not a directory before it creates anything. Do: put a
+    /// regular file (and, on Unix, a dangling symlink) at `<data>/postgres.db-versioned`, then
+    /// start standalone on the store's storage and on versioned storage, PostgreSQL enabled.
+    /// Expect: each start is refused and the folder holds exactly what it held before.
+    #[test]
+    fn a_standalone_pg_start_refuses_a_wrong_type_versioned_entry_before_creating_anything() {
+        type Wrong = fn(&Path);
+        let mut wrongs: Vec<(&str, Wrong)> = vec![("regular file", |at: &Path| {
+            std::fs::write(at, b"fixture").unwrap();
+        })];
+        #[cfg(unix)]
+        wrongs.push(("dangling symlink", |at: &Path| {
+            std::os::unix::fs::symlink(at.with_file_name("missing"), at).unwrap();
+        }));
+        let entries_of = |p: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(p)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        for (what, make) in wrongs {
+            for versioned_engine in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let data = dir.path().join("data");
+                std::fs::create_dir_all(&data).unwrap();
+                make(&data.join("postgres.db-versioned"));
+                let before = entries_of(&data);
+                let mut spec = ServerSpec::local(data.clone());
+                spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+                spec.native_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+                spec.local_owner = None;
+                let started = if versioned_engine {
+                    Daemon::start_versioned(spec).map(|daemon| drop(daemon.shutdown()))
+                } else {
+                    Daemon::start(spec).map(|daemon| drop(daemon.shutdown()))
+                };
+                assert!(
+                    started.is_err(),
+                    "{what} (versioned engine {versioned_engine}) must be refused"
+                );
+                assert_eq!(
+                    entries_of(&data),
+                    before,
+                    "{what} (versioned engine {versioned_engine}): a refused start creates nothing"
+                );
+            }
+        }
     }
 
     /// CP-T1.8 (`REV-L114-L116` Blocker #4): `Daemon::start` in replicated mode against a folder
