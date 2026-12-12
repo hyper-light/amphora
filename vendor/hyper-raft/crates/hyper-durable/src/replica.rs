@@ -1882,16 +1882,30 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         self.heard(told)
     }
 
-    /// Does what there is to do (`docs/durable.md` §2.2): takes the log's answers, applies what
-    /// the fence allows, and takes at most one `Ready`, whose write goes out with `waker`. `now`
-    /// is the owner's monotonic clock in nanoseconds, as the core's and hyper-liveness's are.
-    /// Fills `out`, which the owner reuses.
+    /// Does what there is to do (`docs/durable.md` §2.2): [`Replica::replicate`], then
+    /// [`Replica::apply`]. An owner whose applies are long sends what the first gives between the
+    /// two.
     pub fn drive(
         &mut self,
         now: u64,
         waker: &Waker,
         out: &mut Output<M::Answer>,
     ) -> Result<Driven, ReplicaError> {
+        self.replicate(now, waker, out)?;
+        self.apply(waker, out)
+    }
+
+    /// All a drive does but apply: takes the log's answers and at most one `Ready`, whose write
+    /// goes out with `waker`. `now` is the owner's monotonic clock in nanoseconds, as the core's
+    /// and hyper-liveness's are. Fills `out`, which the owner reuses, with what to send; what it
+    /// commits waits for [`Replica::apply`], so a member tells its group what it committed, and
+    /// beats, before an apply however long.
+    pub fn replicate(
+        &mut self,
+        now: u64,
+        waker: &Waker,
+        out: &mut Output<M::Answer>,
+    ) -> Result<(), ReplicaError> {
         self.guarded(|r| {
             r.drive_applied = 0;
             r.driven_at = now;
@@ -1902,16 +1916,32 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             r.wake(now)?;
             if r.stall.is_none() {
                 r.take_reports()?;
-                r.release_fence(out)?;
                 r.take_ready(now, waker, out)?;
                 r.keep_disk_patience(now)?;
                 r.take_light(out)?;
-                r.quiet_commit(now, waker)?;
                 r.stream_catch_up(waker, out)?;
                 if std::mem::take(&mut r.serve_compacted) {
                     r.serve_snapshot_waiters(None, out)?;
                 }
                 r.prepare_asked(out)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Applies what the fence allows of what [`Replica::replicate`] committed, and gives out its
+    /// answers and the reads it lets go. A commit applied and stated by no write begins its quiet
+    /// period here, or ends it with a write that goes out with `waker`.
+    pub fn apply(
+        &mut self,
+        waker: &Waker,
+        out: &mut Output<M::Answer>,
+    ) -> Result<Driven, ReplicaError> {
+        self.guarded(|r| {
+            let now = r.driven_at;
+            r.release_fence(out)?;
+            if r.stall.is_none() {
+                r.quiet_commit(now, waker)?;
             }
             r.release_reads(out);
             r.keep();
@@ -1929,6 +1959,7 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         let paged = !self.held && self.paged && self.fence.is_some();
         let more = self.stall.is_none()
             && (paged
+                || self.node.gives_committed()
                 || (slot
                     && (self.ready_due()
                         || self
@@ -2063,9 +2094,9 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         self.emit(light.take_messages(), out);
         self.tell_durable_commit()?;
         if let Some((first, last)) = light.committed_range() {
-            self.apply_range(first, last, out)?;
+            self.apply_range(first, last)?;
         }
-        self.tell_applied()
+        Ok(())
     }
 
     /// Sends each member a leader catches up from its store the page the store has read for it
@@ -2125,9 +2156,9 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             self.reads.push_back((read.index, read.request_ctx));
         }
         if let Some((first, last)) = light.committed_range() {
-            self.apply_range(first, last, out)?;
+            self.apply_range(first, last)?;
         }
-        self.tell_applied()
+        Ok(())
     }
 
     /// Tells the core the durable commit `C_d` where a write of the shell's own made it pass what
@@ -2454,7 +2485,7 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         });
         // What the `Ready` gave to apply comes before what its own notice gives.
         if let Some((first, last)) = range {
-            self.apply_range(first, last, out)?;
+            self.apply_range(first, last)?;
         }
         self.tell_applied()?;
         self.take_answers_of_empty(now, out)
@@ -2643,34 +2674,21 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         Ok(())
     }
 
-    /// Committed entries given to apply: applied now, or held behind the fence after those that
-    /// wait already.
-    fn apply_range(
-        &mut self,
-        first: u64,
-        last: u64,
-        out: &mut Output<M::Answer>,
-    ) -> Result<(), ReplicaError> {
-        match self.fence {
-            Some((held, through)) => {
-                if through.checked_add(1) != Some(first) {
-                    return Err(
-                        self.fence(Cause::Invariant("committed entries given out of order"))
-                    );
-                }
-                self.fence = Some((held, last));
-                Ok(())
+    /// Committed entries given to apply: they wait, as a range past a drive's page does, after
+    /// those that wait already, for [`Replica::apply`], whose walk has the commit fence's rule.
+    fn apply_range(&mut self, first: u64, last: u64) -> Result<(), ReplicaError> {
+        let held = match self.fence {
+            Some((held, through)) if through.checked_add(1) == Some(first) => held,
+            Some(_) => {
+                return Err(self.fence(Cause::Invariant("committed entries given out of order")));
             }
-            // Held as a range past a drive's page is: once the hold lifts, the next drive walks it
-            // by the walk's own rule, the commit fence included, and asks nothing more of it.
-            None if self.held => {
-                self.fence = Some((first, last));
+            None => {
                 self.paged = true;
-                self.node.pause_apply();
-                Ok(())
+                first
             }
-            None => self.apply_from(first, last, out),
-        }
+        };
+        self.fence = Some((held, last));
+        Ok(())
     }
 
     /// What waits behind the fence is applied once the durable commit covers its first entry;

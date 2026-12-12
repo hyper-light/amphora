@@ -1212,11 +1212,17 @@ impl<S: Storage> RawNode<S> {
             || unstable
                 .unissued_snapshot()
                 .is_some_and(|snapshot| !proto::snapshot_is_empty(snapshot))
-            || (!self.apply_paused
-                && raft
-                    .log()
-                    .has_next_entries_since(self.commit_since)
-                    .unwrap_or(false))
+            || self.gives_committed()
+    }
+    /// Whether the next `Ready` or light one gives committed entries to apply: they wait for no
+    /// write, so for no place among the `Ready`s in flight.
+    pub fn gives_committed(&self) -> bool {
+        !self.apply_paused
+            && self
+                .raft
+                .log()
+                .has_next_entries_since(self.commit_since)
+                .unwrap_or(false)
     }
     /// What there is to do. Nothing else is asked of the member until it is
     /// issued ([`RawNode::advance_issued`]); it may be taken while earlier
