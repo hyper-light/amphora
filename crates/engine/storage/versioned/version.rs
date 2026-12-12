@@ -628,6 +628,10 @@ struct ParEpochLane {
     /// Cumulative write commits published on this lane across all epochs (never reset on seal;
     /// read only on cold `DurableFlusher` regroup checks).
     commits: AtomicU64,
+    /// Per-lane event-driven waiter synchronization (isolated on this lane's cache line so
+    /// unrelated lanes never contend on a shared mutex or wake in a thundering herd).
+    wait_lock: parking_lot::Mutex<()>,
+    wait_cv: parking_lot::Condvar,
 }
 
 impl ParEpochLane {
@@ -637,7 +641,16 @@ impl ParEpochLane {
             committed_max: AtomicU64::new(0),
             committing_ts: AtomicU64::new(PAR_COMMIT_IDLE),
             commits: AtomicU64::new(0),
+            wait_lock: parking_lot::Mutex::new(()),
+            wait_cv: parking_lot::Condvar::new(),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn notify_waiters(&self) {
+        let _lock = self.wait_lock.lock();
+        self.wait_cv.notify_all();
     }
 }
 
@@ -645,7 +658,6 @@ impl ParEpochLane {
 /// [`ParEpochLane::committing_ts`] back to [`PAR_COMMIT_IDLE`] on drop and wakes any event-driven
 /// waiter if [`PAR_COMMIT_WAITER`] was armed.
 struct ParLaneClaim<'a> {
-    clock: &'a Clock,
     lane_idx: usize,
     lane: &'a ParEpochLane,
     lo: u64,
@@ -659,7 +671,7 @@ impl Drop for ParLaneClaim<'_> {
             .committing_ts
             .swap(PAR_COMMIT_IDLE, Ordering::AcqRel);
         if (prev & PAR_COMMIT_WAITER) != 0 {
-            self.clock.notify_par_commit_waiters();
+            self.lane.notify_waiters();
         }
     }
 }
@@ -723,10 +735,6 @@ pub struct Clock {
     /// during unsealed parallel bursts; raised monotonically by lock-free [`Clock::seal_if_dirty`]
     /// and under `publish_gate.write()` on epoch/serial transitions.
     min_parallel_ts: CachePadded<AtomicU64>,
-    /// Event-driven waiter synchronization for the rare race where [`Clock::seal_if_dirty`] or a
-    /// colliding lane claimer encounters an in-flight [`ParEpochLane::committing_ts`] window.
-    par_commit_wait_lock: parking_lot::Mutex<()>,
-    par_commit_wait_cv: parking_lot::Condvar,
     /// Sealed commit timestamp right before the active parallel epoch began (read-only shared
     /// cache line throughout the epoch; updated exclusively under `publish_gate.write()`).
     epoch_base: CachePadded<AtomicU64>,
@@ -6641,8 +6649,6 @@ impl Clock {
             par_lanes,
             par_lane_mask,
             min_parallel_ts: CachePadded(AtomicU64::new(2)),
-            par_commit_wait_lock: parking_lot::Mutex::new(()),
-            par_commit_wait_cv: parking_lot::Condvar::new(),
             epoch_base: CachePadded(AtomicU64::new(0)),
             pending_seal_from: CachePadded(AtomicU64::new(u64::MAX)),
             seal_in_flight: CachePadded(AtomicU64::new(0)),
@@ -7777,13 +7783,6 @@ impl Clock {
         Ok((ts, next))
     }
 
-    #[cold]
-    #[inline(never)]
-    fn notify_par_commit_waiters(&self) {
-        let _lock = self.par_commit_wait_lock.lock();
-        self.par_commit_wait_cv.notify_all();
-    }
-
     #[inline]
     fn claim_parallel_lane(&self) -> Result<ParLaneClaim<'_>> {
         let len = self.par_lanes.len();
@@ -7796,7 +7795,6 @@ impl Clock {
                 .is_ok()
             {
                 return Ok(ParLaneClaim {
-                    clock: self,
                     lane_idx: preferred,
                     lane,
                     lo,
@@ -7833,7 +7831,6 @@ impl Clock {
                     .is_ok()
                 {
                     return Ok(ParLaneClaim {
-                        clock: self,
                         lane_idx: idx,
                         lane,
                         lo,
@@ -7845,7 +7842,7 @@ impl Clock {
                     "versioned storage: missing parallel epoch lane".into(),
                 ));
             };
-            let mut lock = self.par_commit_wait_lock.lock();
+            let mut lock = lane.wait_lock.lock();
             loop {
                 let cur = lane.committing_ts.load(Ordering::Acquire);
                 if cur == PAR_COMMIT_IDLE {
@@ -7864,7 +7861,7 @@ impl Clock {
                 {
                     continue;
                 }
-                self.par_commit_wait_cv.wait(&mut lock);
+                lane.wait_cv.wait(&mut lock);
                 break;
             }
         }
@@ -8011,7 +8008,7 @@ impl Clock {
     #[cold]
     #[inline(never)]
     fn wait_par_lane_past(&self, lane: &ParEpochLane, target: Ts) {
-        let mut lock = self.par_commit_wait_lock.lock();
+        let mut lock = lane.wait_lock.lock();
         loop {
             let cur = lane.committing_ts.load(Ordering::Acquire);
             if (cur & !PAR_COMMIT_WAITER) > target {
@@ -8030,7 +8027,7 @@ impl Clock {
             {
                 continue;
             }
-            self.par_commit_wait_cv.wait(&mut lock);
+            lane.wait_cv.wait(&mut lock);
         }
     }
 
@@ -20930,8 +20927,12 @@ impl Versioned {
         self.clock.advance_gc_floor(lwm);
         self.forget_escrow_history(lwm)?;
         // Kept commits no open transaction began before validate nothing: given back here as a
-        // publish gives them back, so a store that stops committing holds none.
-        let kept_freed = {
+        // publish gives them back, so a store that stops committing holds none. Skip acquiring
+        // `publish_gate.write()` whenever `recent` is already empty (`let_go_accum(..., 0)` is a
+        // no-op when empty) so background collection never stalls active parallel writers.
+        let kept_freed = if self.recent.read().front().is_none() {
+            0
+        } else {
             let _publish = self.clock.lock_publish_exclusive();
             let mut recent = self.recent.write();
             self.let_go_accum(&mut recent, 0)
@@ -20946,9 +20947,10 @@ impl Versioned {
                 let _ = gy.prune_below(lwm);
             }
 
-            // 2. Reclaim ripe live heads (`!head.removed && ts <= lwm`) directly in O(1) without
-            //    descending B-link leaves; collect only ripe delete tombstones (for physical leaf
-            //    removal) and live delete tombstones (`ts > lwm`, for GraveyardIndex evacuation).
+            // 2. Scan each head shard under a shared read lock so concurrent readers and writers
+            //    are never blocked by scanning; take `shard.write()` only in bounded `chunk_len`
+            //    batches for ripe live heads (`!head.removed && ts <= lwm`), re-verifying each
+            //    head before removal.
             let mut ripe_tombstones = Vec::new();
             let mut gy_candidates = Vec::new();
             // Heads a transaction dropped without a pool left over a committed version: the
@@ -20959,12 +20961,9 @@ impl Versioned {
                 if shard.len.load(Ordering::Acquire) == 0 {
                     continue;
                 }
-                let mut freed_bytes = 0u64;
-                let mut removed_live = 0usize;
-                let mut dropped_heads: Vec<(ReadKey, Head)> = Vec::new();
-                {
-                    let mut heads = shard.write();
-                    let mut ripe_live_keys: SmallVec<[ReadKey; 32]> = SmallVec::new();
+                let mut ripe_live_keys: SmallVec<[ReadKey; 32]> = SmallVec::new();
+                let mut rem = {
+                    let heads = shard.read();
                     for (key, head) in heads.iter() {
                         match self.clock.resolve_head(head)? {
                             Writer::Committed(ts) => {
@@ -20989,26 +20988,48 @@ impl Versioned {
                             Writer::Open(_) => {}
                         }
                     }
-                    for key in ripe_live_keys {
-                        if let Some((rk, rh)) = heads.remove_entry(key.as_slice()) {
-                            freed_bytes = freed_bytes.saturating_add(
-                                u64::try_from(head_entry_bytes(rk.len())).unwrap_or(u64::MAX),
-                            );
-                            dropped_heads.push((rk, rh));
-                            removed_live = removed_live.saturating_add(1);
+                    heads.len()
+                };
+                if !ripe_live_keys.is_empty() {
+                    let mut freed_bytes = 0u64;
+                    let mut removed_live = 0usize;
+                    let mut dropped_heads: Vec<(ReadKey, Head)> =
+                        Vec::with_capacity(chunk_len.min(ripe_live_keys.len()));
+                    for chunk in ripe_live_keys.chunks(chunk_len) {
+                        {
+                            let mut heads = shard.write();
+                            for key in chunk {
+                                let still_ripe = match heads.get(key.as_slice()) {
+                                    Some(head) if !head.removed => matches!(
+                                        self.clock.resolve_head(head)?,
+                                        Writer::Committed(ts) if ts <= lwm
+                                    ),
+                                    _ => false,
+                                };
+                                if still_ripe {
+                                    if let Some((rk, rh)) = heads.remove_entry(key.as_slice()) {
+                                        freed_bytes = freed_bytes.saturating_add(
+                                            u64::try_from(head_entry_bytes(rk.len()))
+                                                .unwrap_or(u64::MAX),
+                                        );
+                                        dropped_heads.push((rk, rh));
+                                        removed_live = removed_live.saturating_add(1);
+                                    }
+                                }
+                            }
+                            rem = heads.len();
+                            if removed_live > 0 {
+                                shard.len.store(rem, Ordering::Release);
+                            }
                         }
+                        dropped_heads.clear();
                     }
-                    let rem = heads.len();
-                    if removed_live > 0 {
-                        shard.len.store(rem, Ordering::Release);
+                    if freed_bytes > 0 {
+                        self.clock.budget.credit_budget().give(freed_bytes);
                     }
-                    total_remaining = total_remaining.saturating_add(rem);
+                    collected = collected.saturating_add(removed_live);
                 }
-                drop(dropped_heads);
-                if freed_bytes > 0 {
-                    self.clock.budget.credit_budget().give(freed_bytes);
-                }
-                collected = collected.saturating_add(removed_live);
+                total_remaining = total_remaining.saturating_add(rem);
             }
             if t.tree.is_byte_order() && ripe_tombstones.len() > 1 {
                 ripe_tombstones.sort_unstable();
