@@ -4916,3 +4916,42 @@ log's.
 A trace of one-client writes after R1 showing more than one raft-log `F_FULLFSYNC` per member per transaction;
 a 32-client round carrying near 32 transactions on `4111e4efa` (then batching is not a wall); or N groups on the
 same members not raising the cluster's write rate while each group's log is below its ceiling.
+
+## Decision (W17A): a speculative capture is pinned at the published read point (2026-12-12, CP-T1.8; built, 40001s reduced not gone)
+
+A replicated write's capture (`open_capture` in `postgres/execute.rs`) reads at a point the replica has published:
+`(applied_index, applied_term, gen_id, mvcc_ts)` in `PublishedReadPoint`. The capture used to take storage's newest
+snapshot and accept it only if its base equalled the published point, trying again up to 50 times (SQLite's
+`SQLITE_MAX_SCHEMA_RETRY`) and then refusing with 40001. Storage runs ahead of the published point for as long as
+`Machine::apply_batch` (`replication.rs`) applies a batch, because the point is published only after the batch's
+last entry. A capture begun in that window could never match, and on the hot-row `tpcb_like` at 32 clients R1's
+batches keep the window open often enough to end about 0.45% of transactions in 40001 (7 of 1,541 in a 10 s
+`fail_probe.py` run of the R1 binary, every one "concurrent replicated updates prevented starting speculative
+transaction").
+
+- **The capture pins the published point itself.** `Clock::snapshot_at(ts)` (`engine/storage/versioned/version.rs`)
+  pins a read snapshot at a timestamp the caller holds, then checks it against `gc_floor` after the pin is stored:
+  the same `SeqCst` Dekker pairing with `Clock::advance_gc_floor` a durable read pin uses. `Switch::begin_speculative_at`
+  and `Connection::begin_speculative_at` open the capture over that snapshot. Commits applied past the point and
+  not yet published never move the capture: they are entries after its base, and the leader validates the batch
+  against them as it validates any batch against what committed after its base.
+- **It reads the point again only when the point went out of date:** the storage generation is no longer the
+  point's (a snapshot install replaced it), the schema changed after the point (the connection's catalog would no
+  longer match what the snapshot holds), or garbage collection passed it. Each of those needs the replica to have
+  moved on; the 50-try bound now counts only those, as SQLite's bound counts schema changes during a prepare.
+- **Refused with 40001** only if every one of those tries found the point out of date.
+- **Measured, not yet zero.** Three 10 s `fail_probe.py` runs of `tpcb_like` at 32 clients on three fresh members
+  (load average 54 to 66, other lanes building): 0 of 1,100, 5 of 1,558 and 1 of 1,400 transactions ended in
+  40001, every one with this change's message, against R1's 7 of 1,541 before it. So the pin itself is refused in
+  that window. No catalog change runs in `tpcb_like` and no snapshot is installed, which leaves garbage
+  collection: the collector's low-water mark is the oldest pin or, when nothing is pinned older, `visible`
+  (`Clock::gc_clock_source`), and the apply thread's own commits prune while a batch is half applied, so
+  `gc_floor` can pass a published point no capture holds yet (read in the code, not yet run). The next step is
+  for the replica to hold a pin at the point it publishes (pin the new point, publish it, close the old pin), so
+  the floor never passes a published point and a capture's pin fails only when a newer point was published.
+
+### Falsified by
+
+A run with the replica holding its published point's pin still ending a transaction in 40001 with "the schema
+or storage generation changed past the published read point", or a capture that reads a row version newer than
+its base index's (the leader's validation would then accept a write skew it should refuse).

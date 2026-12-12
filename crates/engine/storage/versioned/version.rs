@@ -6886,6 +6886,25 @@ impl Clock {
         Ok(Snapshot { start, own: None })
     }
 
+    /// A read-only snapshot of the commits published through `ts`, a point the caller already
+    /// holds that newer commits may have passed; [`Clock::close`] it. `None` when `ts` isn't
+    /// published yet or garbage collection reclaimed past it: the pin is checked against
+    /// `gc_floor` after it is stored, `SeqCst` Dekker-paired with `Clock::advance_gc_floor` as a
+    /// durable read pin's is.
+    pub fn snapshot_at(&self, ts: Ts) -> Result<Option<Snapshot>> {
+        let _ = self.seal_if_dirty();
+        if ts > self.visible.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let held = AtomicU64::new(ts);
+        let (slot, start) = self.snap_workers.pin_read_snapshot_slot(&held, None)?;
+        if start != ts || start < self.gc_floor.load(Ordering::SeqCst) {
+            self.snap_workers.release_read_snapshot_slot(slot);
+            return Ok(None);
+        }
+        Ok(Some(Snapshot { start, own: None }))
+    }
+
     /// Pins a lightweight read-only durable snapshot (`Access::Read`) into a hinted `WorkerSlot`
     /// with zero `Txn`, zero `TxnStatusTable`, and zero `CreditLease` overhead. Returns
     /// `Ok(None)` if GC already advanced `gc_floor` past the pinned `durable_visible` timestamp
