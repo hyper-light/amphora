@@ -7359,13 +7359,18 @@ mod control_tests {
     #[test]
     fn a_standalone_pg_start_refuses_a_wrong_type_versioned_entry_before_creating_anything() {
         type Wrong = fn(&Path);
-        let mut wrongs: Vec<(&str, Wrong)> = vec![("regular file", |at: &Path| {
+        let regular_file: (&str, Wrong) = ("regular file", |at: &Path| {
             std::fs::write(at, b"fixture").unwrap();
-        })];
+        });
         #[cfg(unix)]
-        wrongs.push(("dangling symlink", |at: &Path| {
-            std::os::unix::fs::symlink(at.with_file_name("missing"), at).unwrap();
-        }));
+        let wrongs: Vec<(&str, Wrong)> = vec![
+            regular_file,
+            ("dangling symlink", |at: &Path| {
+                std::os::unix::fs::symlink(at.with_file_name("missing"), at).unwrap();
+            }),
+        ];
+        #[cfg(not(unix))]
+        let wrongs: Vec<(&str, Wrong)> = vec![regular_file];
         let entries_of = |p: &Path| {
             let mut names: Vec<_> = std::fs::read_dir(p)
                 .unwrap()
