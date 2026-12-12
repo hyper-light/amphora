@@ -3351,3 +3351,31 @@ acknowledged durable is missing.
 - **200k-row `--suite` (`amphora_200k_3ops.jsonl`):** `group_by_having` `0.074 ms` (`p99 = 0.096 ms`, `13,351 ops/s`, **`23.14×` DuckDB** `1.712 ms`), `cte` `0.097 ms` (`p99 = 0.194 ms`, `9,619 ops/s`, **`30.35×` DuckDB** `2.944 ms`).
 
 **Falsified by.** Any parity divergence against SQLite / serial VDBE (including missing-PK holes, MVCC overlays, `RealSums::Serial`, ties, or `OFFSET`/`LIMIT 0`), any `MemoryBudget` or `w3c2d_*` regression, or 1M `group_by_having` / `cte` falling below `10×` DuckDB on a quiet host.
+
+## Wave 19B: Lock-Free Residue-Partitioned `Clock::seal_if_dirty()` and Zero-Bounce Atomic `ShardedGate`
+
+**Decision.** Eliminated the `Clock::seal_if_dirty() -> ShardedGate::write()` stop-the-world reader/statement-start lock convoy (`47.6%` of active shard CPU + `29.7%` stalled `ShardedGate::read` on `pipe128:uds:32:8` at `e1e3e86826c5`) and `Clock::lock_publish_exclusive() -> ShardedGate::write()` contention (`24.4%` of active shard CPU on `tpcb:uds:32:8`) on one unified path with zero new toggles, zero picked constants, and zero polling/spin loops (`crates/engine/storage/versioned/version.rs`, `durable.rs`):
+
+1. **Residue-class per-lane parallel sequencer & lock-free `Clock::seal_if_dirty()` (`version.rs`):**
+   - Each 128-byte cache-line-isolated `ParEpochLane` (`L = contention_shard_count()`, power of 2) assigns strictly ascending timestamps in its disjoint residue class `ts & (L - 1) == lane_idx` (`ts >= min_parallel_ts`), guaranteeing cross-lane uniqueness by construction with zero global shared cache-line writes on unsealed parallel bursts (`point-writes_18t`).
+   - `ParEpochLane::committing_ts` (`PAR_COMMIT_IDLE = STATUS_PENDING_BIT`, bit 63 `PAR_COMMIT_WAITER`) brackets only the ~10 ns `[min_parallel_ts load .. TxnStatusTable::commit_pending_open]` Dekker window via an RAII `ParLaneClaim` guard (1 `SeqCst` CAS on the thread's own L1 cache line, pure event-driven `parking_lot::Condvar` slow path).
+   - `Clock::seal_if_dirty()` computes `target = max(lane.committed_max)`, monotonically raises `min_parallel_ts >= target + 1` (forcing future commits strictly past `target` without blocking any writer), issues a Dekker `fence(SeqCst)`, drains only in-flight lanes with `committing_ts <= target` event-driven, and advances `visible` via `fetch_max(target, SeqCst)` with **zero `publish_gate.write()` acquisitions**.
+   - `epoch_dirty` and `epoch_base` remain untouched until `Clock::seal_locked` (under `publish_gate.write()` in `seal_for_durable_flush` / `lock_publish_exclusive`), preserving `Clock::seal_fence()` (`durable_visible <= epoch_base`) and `Op::EpochSeal` crash-recovery prefixes verbatim. `seal_locked` checks `max_ts > prev_base` so epochs already folded into `visible` by lock-free `seal_if_dirty()` still record `pending_seal_from` and emit `Op::EpochSeal`.
+2. **Zero-bounce atomic-counter `ShardedGate` & empty `let_go_accum` fast path (`version.rs`):**
+   - Replaced `ShardedGate`'s per-shard `RwLock<()>` slice (which forced `write()` to issue `2L` exclusive atomic RMWs across `L` cache lines even on idle shards) with `CachePadded<AtomicUsize>` reader counters (`SHARDED_GATE_READER = 2`, `SHARDED_GATE_WAITER = 1`) and a single event-driven `(drain_lock, drain_cv)` slow path. `write()` now skips idle shards with pure read-only `Acquire` loads (zero RMWs or cache-line invalidations).
+   - Added an O(1) fast return in `Versioned::let_go_accum` when `recent.front().is_none() && parallel_max_ts == 0`, skipping the `WorkerSlot` scan + `SeqCst` barrier inside `lock_publish_exclusive()` on clean `READ COMMITTED` escrow commits (`tpcb`).
+
+**Evidence (`w19b_pipe128_seal_wall`, vs `e1e3e86826c5`, Apple M5 Max 18c):**
+- **Profiled bottleneck elimination (`profile_base.json` vs `profile_cand.json`, 997 Hz `sample`):**
+  - `pipe128:uds:32:8`: `ShardedGate::write` `2,682 -> 0` samples, `ShardedGate::read` `1,672 -> 10` samples (`167×` reduction), `rebegin_in_place` `3,186 -> 117` (`27.2×` reduction), `swtch_pri` `1,835 -> 149` (`12.3×` reduction), server CPU `18.68 -> 11.29 µs/tx` (sys CPU `6.04 -> 0.93 µs/tx`, `6.5×` cut).
+  - `tpcb:uds:32:8`: server CPU `133.24 -> 76.48 µs/tx` (`-42.6%`), `swtch_pri` `62 -> 15` (`4.1×` cut).
+- **Alternating 3-round PG 19 `pgbench` A/B (`ab_w19b_d1.json`, scale 10, exact `hist_rows == expected` & `sum(abalance) == sum(delta)` 3/3 rounds, `0.000%` idle CPU, Idle RSS @ 1M fds `23.48 MiB < 25 MiB`):**
+  - `pipe128:uds:32:8`: `208,485 -> 250,270 TPS` median (`+20.0%`, R2 peak `302,287 TPS`, server CPU `14.74 -> 8.33–8.95 µs/tx`, `c/fl 1,054 -> 1,368`).
+  - `tpcb:uds:32:8`: `2,538 -> 4,633 TPS` (`+82.6%`), `tpcb:tcp:64:16`: `5,621 -> 5,741 TPS` (`+2.1%`, peak `6,358`).
+  - `sel:uds:1`: `184,449 -> 196,626 TPS` (`+6.6%`, peak `211,010`), `sel:tcp:32`: `177,489 -> 188,570 TPS` (`+6.2%`, peak `203,519`).
+- **Alternating 5-round `amphora-bench --ceiling` A/B (`ab_ceiling_d1.json`, zero regressions):**
+  - `reads_18t`: `104.57M -> 107.68M/s` (`+2.97%`, peak `113.04M/s`), `point-writes_18t`: `11.17M -> 11.41M/s` (`+2.15%`, peak `11.88M/s`), `reads_1t`: `9.25M -> 9.18M/s` (`-0.72%`), `point-writes_1t` paired check: `55.2k -> 56.0k/s` (`+1.5%`).
+- **Concurrency, GC & crash-recovery proof tests (`durable.rs`):** `w19b_lock_free_seal_strict_linearizable_read_after_write_zero_gate_writes`, `w19b_lock_free_seal_snapshot_isolation_zero_torn_multi_row_visibility`, `w19b_lock_free_seal_reclaimed_floor_and_snapshot_at_pin_protect_versions`, `w19b_lock_free_seal_epoch_seal_crash_recovery_exact_prefix`, plus tightened `w15b_renew_at_visible_stays_lock_free_and_conflict_forces_epoch_seal` (5/5 pass in 0.12s).
+
+**Falsified by.** Any read-after-write linearizability violation (`reader.start < commit_ts`), any torn multi-row snapshot or non-repeatable read under concurrent parallel commits, any GC reclamation of a version pinned by an open snapshot or `snapshot_at`, any unsealed parallel commit surviving a power cut before `Op::EpochSeal` or missing after `Op::EpochSeal`, any regression on `reads_{1t,18t}` or `point-writes_{1t,18t}`, or any non-zero idle CPU.
+

@@ -2204,6 +2204,22 @@ Live `sample` profiles on `b429b43e` (`PROFILE.md`) exposed three concrete engin
 
 Any lost wakeup or hang in `DurableFlusher` under `register_waker` or `wait_blocking`; any stale route or cross-tree page aliasing in `FastInnerCache` across concurrent inner/leaf splits or tree reuse; any regression on single-tree reads (`select_only`, `point-writes_{1t,18t}`); or any rise in post-burst idle CPU (`> 0.0%`) or Idle RSS @ 1M fds (`>= 25.0 MiB`).
 
+## Decision 19B: Lock-Free Statement-Start Visibility (`Clock::seal_if_dirty`) & Remaining Bare-Socket Walls (W19B)
+
+**Decision.** Eliminated the `Switch::begin_statement -> Database::rebegin_in_place -> Clock::seal_if_dirty -> ShardedGate::write` exclusive lock convoy on PostgreSQL pipelined write workloads (`pipe128`) and the `Clock::lock_publish_exclusive -> ShardedGate::write` shard-RMW storm on `tpcb` escrow commits via residue-partitioned lock-free `Clock::seal_if_dirty()` and zero-bounce atomic-counter `ShardedGate` (full mechanics and concurrency proofs in `docs/design/store.md`, Wave 19B).
+
+**Measured PG 19 Bare-Socket Impact (`ab_w19b_d1.json`, `profile_{base,cand}.json`, vs `e1e3e86826c5`, scale 10):**
+- `pipe128:uds:32:8`: `208.5k -> 250.3k TPS` median (`+20.0%`, R2 peak `302.3k TPS`); `ShardedGate::write` `2,682 -> 0` samples, `ShardedGate::read` `1,672 -> 10` samples, server CPU `14.74 -> 8.33–8.95 µs/tx` (`sys` CPU `6.04 -> 0.93 µs/tx`).
+- `tpcb:uds:32:8`: `2,538 -> 4,633 TPS` (`+82.6%`), server CPU `133.24 -> 76.48 µs/tx` (`-42.6%`); `tpcb:tcp:64:16`: `5,621 -> 5,741 TPS` (`+2.1%`).
+- `sel:uds:1`: `184.4k -> 196.6k TPS` (`+6.6%`); `sel:tcp:32`: `177.5k -> 188.6k TPS` (`+6.2%`).
+- Exact parity (`hist_rows == expected`, `sum(abalance) == sum(delta)` 3/3 rounds), post-burst idle CPU `0.000%`, Idle RSS @ 1M fds `23.48 MiB` (`< 25 MiB`).
+
+**Re-Profiled Next Bare-Socket Walls (Logged for Follow-Up; Reverted Naive `listener.rs` Per-Cycle Split):**
+- Re-profiling `pipe128:uds:32:8` after D1 proved all 32 UDS sessions saturated only 4 shards (`hyper-rt-shard-0..3` at `92%` CPU, shards `4..17` at `0%`) because `listener.rs` reports one `Request::over` per 128-txn pipeline wave; naive per-`ReadyForQuery` splitting in `listener.rs` dropped `pipe128` to 1 shard (`169k TPS`) by triggering `hyper-rt`'s `workload_changed -> jump_to(demand)` down-step (`vendor/hyper-raft/crates/hyper-rt/src/tcp/serve.rs:1051`, outside W19B scope) and was reverted.
+- Second remaining wall in `pipe128`: `388` samples (`8.2%`) in `Pool::write_direct_hinted -> RawRwLock::lock_exclusive_slow` on the single rightmost append leaf of `pgbench_history` (`blink.rs`/`pool.rs`, outside W19B scope).
+
+**What would falsify it.** Any PG 19 `pgbench` balance/row parity failure (`sum(abalance) != sum(delta)` or `hist_rows != expected`), any read-after-write stale read across pipelined transactions, any rise in post-burst idle CPU (`> 0.0%`) or Idle RSS @ 1M fds (`>= 25 MiB`), or any regression on `sel`/`su`/`tpcb`/`pipe128`.
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.
