@@ -1,0 +1,733 @@
+Subject: hyper-rt: burst-aware throughput SocketPlacement with active-core demand sizing
+Why: Replace server-only latency placement with pure event-driven aggregate wall-clock throughput and Little's-Law burst-queueing demand sizing so steady I/O packs cleanly without collapsing flush-bound bursts
+
+diff --git a/crates/hyper-rt/src/tcp/serve.rs b/crates/hyper-rt/src/tcp/serve.rs
+index da8d139c4d6a1207ecd3a54edda62ed1d07150a3..043b1939bfbefca418d1d74dff36e3c216874fff 100644
+--- a/crates/hyper-rt/src/tcp/serve.rs
++++ b/crates/hyper-rt/src/tcp/serve.rs
+@@ -42,6 +42,8 @@ use super::{ConnectionBudget, ConnectionSlot, OwnedStream, SocketAddr, TcpListen
+ use crate::control::Control;
+ use crate::error::RtError;
+ use crate::machine::bench::{MIN_SAMPLES, nanos};
++use crate::machine::clock::monotonic_ns;
++use crate::machine::stats::{CONVERGED_WIDTH_PERMILLE, PERMILLE};
+ use crate::machine::wake::sample_window;
+ use crate::registry::{self, MAX_SHARDS, SlotHolder};
+ use crate::runtime::Runtime;
+@@ -683,6 +685,11 @@ impl Window {
+     fn faster_than(self, other: Self) -> bool {
+         self.slowest < other.fastest
+     }
++
++    /// Midpoint of this window's `[fastest, slowest]` band.
++    fn midpoint(self) -> u64 {
++        self.fastest.saturating_add(self.slowest) >> 1
++    }
+ }
+ 
+ /// Which way from the count kept the next one lies.
+@@ -814,14 +821,29 @@ impl Climb {
+         self.turned = !self.turned;
+         self.stage = Stage::Keeping { rest };
+     }
++
++    /// Moves directly to `count` and begins probing in `toward` from a fresh baseline.
++    fn jump_to(&mut self, count: usize, toward: Toward) {
++        let count = count.clamp(1, self.shards.max(1));
++        self.count = count;
++        self.kept = count;
++        self.toward = toward;
++        self.turned = false;
++        self.rest = 1;
++        self.stage = Stage::Keeping { rest: 0 };
++        self.began = None;
++    }
+ }
+ 
+-/// Requests answered, the time they took together and that of each squared: running totals, which wrap.
++/// Requests answered, explicit durations (when given), active server work time, and in-shard
++/// ready-queue wait time: running totals, which wrap.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ struct Served {
+     requests: u64,
+     spent_ns: u64,
+     squares: u64,
++    work_ns: u64,
++    queue_ns: u64,
+ }
+ 
+ impl Served {
+@@ -830,6 +852,8 @@ impl Served {
+             requests: self.requests.wrapping_add(other.requests),
+             spent_ns: self.spent_ns.wrapping_add(other.spent_ns),
+             squares: self.squares.wrapping_add(other.squares),
++            work_ns: self.work_ns.wrapping_add(other.work_ns),
++            queue_ns: self.queue_ns.wrapping_add(other.queue_ns),
+         }
+     }
+ 
+@@ -838,6 +862,8 @@ impl Served {
+             requests: self.requests.wrapping_sub(earlier.requests),
+             spent_ns: self.spent_ns.wrapping_sub(earlier.spent_ns),
+             squares: self.squares.wrapping_sub(earlier.squares),
++            work_ns: self.work_ns.wrapping_sub(earlier.work_ns),
++            queue_ns: self.queue_ns.wrapping_sub(earlier.queue_ns),
+         }
+     }
+ 
+@@ -867,6 +893,15 @@ struct Pace {
+     /// The shards' totals when the window began, and when the block under way did.
+     opened: Served,
+     began: Served,
++    /// Process-wide monotonic timestamp when the block and window under way began (`None` until the cold-start
++    /// block closes or when driven without a wall clock).
++    began_ns: Option<u64>,
++    opened_ns: Option<u64>,
++    /// Prior throughput window's relative width in permille, stopping `length` growth when longer blocks no
++    /// longer narrow the spread (host jitter vs sub-wave aliasing).
++    prev_width_permille: u64,
++    /// Whether throughput placement has performed its initial active-core demand sizing from all shards.
++    sized: bool,
+     /// How many requests a block takes. By the spread of requests, not of blocks: what holds a whole block up, a
+     /// busy host above all, no longer block averages out, and a length that chased it would grow for good.
+     length: u64,
+@@ -884,33 +919,58 @@ impl Pace {
+             filled: 0,
+             opened: Served::default(),
+             began: Served::default(),
++            began_ns: None,
++            opened_ns: None,
++            prev_width_permille: u64::MAX,
++            sized: false,
+             length: shortest_block(),
+             moving: false,
+             open: 0,
+         }
+     }
+ 
+-    /// The requests one shard answers before it closes the block: its share of them, and as many as there are
++    /// The requests one shard answers before it closes the block: its share of them, and its share of open
+     /// connections while they move, each moving once it has answered and waits.
+     fn share(&self) -> u64 {
+         let count = u64::try_from(self.climb.count).unwrap_or(u64::MAX).max(1);
+         let share = self.length.div_ceil(count);
+         if self.moving {
+-            share.max(self.open)
++            share.max(self.open.div_ceil(count))
+         } else {
+             share
+         }
+     }
+ 
+-    /// Ends the block under way with the shards' totals `now` and `open` connections.
++    /// Ends the block under way with the shards' totals `now` and `open` connections (without wall timestamps).
++    #[cfg(test)]
+     fn close(&mut self, now: Served, open: u64) {
++        self.close_at(now, open, None);
++    }
++
++    /// Ends the block under way with `now`, `open` connections, and process-wide monotonic time `now_ns`.
++    fn close_at(&mut self, now: Served, open: u64, now_ns: Option<u64>) {
+         let block = now.since(self.began);
++        let prev_ns = self.began_ns;
+         self.began = now;
++        self.began_ns = now_ns;
+         self.open = open;
+         if std::mem::take(&mut self.moving) {
+             self.opened = now;
++            self.opened_ns = now_ns;
++            return;
++        }
++        if block.requests == 0 {
+             return;
+         }
++        if block.spent_ns > 0 {
++            self.close_spent(now, block, now_ns);
++        } else {
++            self.close_throughput(now, block, open, prev_ns, now_ns);
++        }
++    }
++
++    /// Explicit per-request duration mode ([`SocketPlacement::record_request`]).
++    fn close_spent(&mut self, now: Served, block: Served, now_ns: Option<u64>) {
+         let Some(took) = block.mean() else { return };
+         if let Some(mean) = self.means.get_mut(self.filled) {
+             *mean = took;
+@@ -923,11 +983,164 @@ impl Pace {
+         let asked = now.since(self.opened).asks().unwrap_or(self.length);
+         self.length = asked.min(self.length.saturating_mul(2));
+         self.opened = now;
++        self.opened_ns = now_ns;
+         self.filled = 0;
+         let count = self.climb.count;
+         self.climb.judge(Window::of(&self.means));
+         self.moving = self.climb.count != count;
+     }
++
++    /// Pure event-driven aggregate throughput mode ([`SocketPlacement::record_served`]): judges `Climb` on
++    /// aggregate wall time per completed request (`wall_ns / requests`, in picoseconds for precision) and
++    /// sizes directly to measured active-core demand (`ceil(work_ns / wall_ns)`) when a workload starts or shifts
++    /// below the active shard count.
++    fn close_throughput(
++        &mut self,
++        now: Served,
++        block: Served,
++        open: u64,
++        prev_ns: Option<u64>,
++        now_ns: Option<u64>,
++    ) {
++        let (Some(prev_ns), Some(now_ns)) = (prev_ns, now_ns) else {
++            self.opened = now;
++            self.opened_ns = now_ns;
++            return;
++        };
++        let wall_ns = now_ns.saturating_sub(prev_ns);
++        // Physical unit conversion: 1 ns = 1,000 ps avoids integer truncation at multi-million QPS.
++        let pace_ps = u64::try_from(
++            u128::from(wall_ns)
++                .saturating_mul(1_000)
++                .checked_div(u128::from(block.requests))
++                .unwrap_or(0),
++        )
++        .unwrap_or(u64::MAX);
++        if let Some(mean) = self.means.get_mut(self.filled) {
++            *mean = pace_ps;
++        }
++        self.filled = self.filled.saturating_add(1);
++        if self.filled < BLOCKS {
++            return;
++        }
++        let window_served = now.since(self.opened);
++        let window_wall_ns = self
++            .opened_ns
++            .map_or(0, |opened_ns| now_ns.saturating_sub(opened_ns));
++        self.opened = now;
++        self.opened_ns = Some(now_ns);
++        self.filled = 0;
++
++        let window = Window::of(&self.means);
++        let aliased = self.adapt_throughput_length(window, open);
++        let prev_count = self.climb.count;
++        let open_cap = self.open_shard_cap(open);
++        let demand = demand_shards(
++            window_served.work_ns,
++            window_served.queue_ns,
++            window_wall_ns,
++            open_cap,
++        );
++        let workload_changed = matches!(self.climb.stage, Stage::Keeping { .. })
++            && self
++                .climb
++                .began
++                .is_some_and(|began| window.faster_than(began) || began.faster_than(window));
++        let unqueued = window_served.queue_ns == 0;
++
++        if (!self.sized || (workload_changed && unqueued)) && demand < self.climb.count {
++            self.sized = true;
++            self.climb.jump_to(demand, Toward::More);
++            self.moving = self.climb.count != prev_count;
++            return;
++        }
++        self.sized = true;
++        if aliased {
++            return;
++        }
++        let stalled_above_demand = matches!(
++            self.climb.stage,
++            Stage::Trying { against }
++                if !window.faster_than(against) && window.midpoint() >= against.midpoint()
++        ) && self.climb.toward == Toward::More
++            && self.climb.count > self.climb.kept
++            && demand <= self.climb.kept;
++        if stalled_above_demand {
++            self.climb.give_up();
++        } else {
++            self.climb.judge(window);
++        }
++        if self.climb.count > open_cap {
++            self.climb.jump_to(open_cap, Toward::Fewer);
++        }
++        self.moving = self.climb.count != prev_count;
++    }
++
++    /// Upper bound on shards that `open` connections can occupy (pigeonhole principle).
++    fn open_shard_cap(&self, open: u64) -> usize {
++        if open > 0 {
++            usize::try_from(open)
++                .unwrap_or(self.climb.shards)
++                .clamp(1, self.climb.shards)
++        } else {
++            self.climb.shards
++        }
++    }
++
++    /// Adapts `length` in throughput mode from the completed window's relative block spread against
++    /// [`CONVERGED_WIDTH_PERMILLE`]. Returns `true` while doubling to smooth sub-wave aliasing, stopping as
++    /// soon as doubling fails to narrow the spread (host jitter).
++    fn adapt_throughput_length(&mut self, window: Window, open: u64) -> bool {
++        let floor = shortest_block().max(open);
++        if self.length < floor {
++            self.length = floor;
++            self.prev_width_permille = u64::MAX;
++            return true;
++        }
++        let mid = window.fastest.saturating_add(window.slowest) >> 1;
++        let width_permille = if mid > 0 {
++            u64::try_from(
++                u128::from(window.slowest.saturating_sub(window.fastest))
++                    .saturating_mul(u128::from(PERMILLE))
++                    .checked_div(u128::from(mid))
++                    .unwrap_or(0),
++            )
++            .unwrap_or(u64::MAX)
++        } else {
++            0
++        };
++        if width_permille > CONVERGED_WIDTH_PERMILLE {
++            let narrowed = width_permille < self.prev_width_permille;
++            self.prev_width_permille = width_permille;
++            if narrowed {
++                self.length = self.length.saturating_mul(2);
++                return true;
++            }
++            self.length = (self.length >> 1).max(floor);
++            return false;
++        }
++        self.prev_width_permille = u64::MAX;
++        if width_permille <= (CONVERGED_WIDTH_PERMILLE >> 1) && self.length > floor {
++            self.length = (self.length >> 1).max(floor);
++        }
++        false
++    }
++}
++
++/// Active-core demand combining cycle-average CPU utilization and burst queueing concurrency
++/// (`ceil((work_ns + 2 * queue_ns) / wall_ns)`), clamped to `[1, cap]`.
++///
++/// By Little's Law, a synchronized wave of `B` equal-work requests on one shard accumulates
++/// `queue_ns = (B - 1) / 2 * work_ns`, so `work_ns + 2 * queue_ns = B * work_ns`. When requests
++/// never queue behind siblings (`queue_ns == 0`), this reduces identically to `ceil(work_ns / wall_ns)`.
++fn demand_shards(work_ns: u64, queue_ns: u64, wall_ns: u64, cap: usize) -> usize {
++    if wall_ns > 0 {
++        let effective = u128::from(work_ns).saturating_add(u128::from(queue_ns).saturating_mul(2));
++        let cores = effective.div_ceil(u128::from(wall_ns));
++        usize::try_from(cores).unwrap_or(cap).clamp(1, cap)
++    } else {
++        cap
++    }
+ }
+ 
+ /// The fewest requests a mean is taken of.
+@@ -945,6 +1158,8 @@ pub(crate) struct Seat {
+     requests: AtomicU64,
+     spent_ns: AtomicU64,
+     squares: AtomicU64,
++    work_ns: AtomicU64,
++    queue_ns: AtomicU64,
+     /// The block the shard last saw under way, and the requests it had answered by then.
+     block: AtomicU64,
+     answered: AtomicU64,
+@@ -966,6 +1181,8 @@ impl Seat {
+             requests: self.requests.load(Ordering::Relaxed),
+             spent_ns: self.spent_ns.load(Ordering::Relaxed),
+             squares: self.squares.load(Ordering::Relaxed),
++            work_ns: self.work_ns.load(Ordering::Relaxed),
++            queue_ns: self.queue_ns.load(Ordering::Relaxed),
+         }
+     }
+ 
+@@ -975,12 +1192,29 @@ impl Seat {
+             requests: 1,
+             spent_ns,
+             squares: spent_ns.wrapping_mul(spent_ns),
++            work_ns: 0,
++            queue_ns: 0,
+         });
+         // One shard writes these, so each is a load and a store.
+         self.spent_ns.store(served.spent_ns, Ordering::Relaxed);
+         self.squares.store(served.squares, Ordering::Relaxed);
+         self.requests.store(served.requests, Ordering::Relaxed);
+-        let requests = served.requests;
++        self.note_block_progress(served.requests, under_way)
++    }
++
++    /// Counts a completed request with non-overlapping shard execution time `work_ns` and in-shard
++    /// ready-queue wait `queue_ns` for throughput placement.
++    fn answer_served(&self, work_ns: u64, queue_ns: u64, under_way: u64) -> u64 {
++        let requests = self.requests.load(Ordering::Relaxed).wrapping_add(1);
++        let total_work = self.work_ns.load(Ordering::Relaxed).wrapping_add(work_ns);
++        let total_queue = self.queue_ns.load(Ordering::Relaxed).wrapping_add(queue_ns);
++        self.work_ns.store(total_work, Ordering::Relaxed);
++        self.queue_ns.store(total_queue, Ordering::Relaxed);
++        self.requests.store(requests, Ordering::Relaxed);
++        self.note_block_progress(requests, under_way)
++    }
++
++    fn note_block_progress(&self, requests: u64, under_way: u64) -> u64 {
+         if self.block.load(Ordering::Relaxed) != under_way {
+             self.block.store(under_way, Ordering::Relaxed);
+             self.answered
+@@ -1152,6 +1386,25 @@ impl SocketPlacement {
+         .unwrap_or_else(crate::futures::now_ns)
+     }
+ 
++    /// Returns `(ready_ns, start_ns)` from a single reading of the shard clock: identical (`queue = 0`)
++    /// for the first session woken in a driver wait, while subsequent sessions woken in the same wait see
++    /// `start_ns - ready_ns` equal to the time queued behind earlier siblings.
++    pub fn ready_and_now_ns(&self) -> (u64, u64) {
++        self.here(|shard, seat| {
++            let (wait, now) = (shard.wait_epoch.get(), shard.now_ns());
++            if seat.told.load(Ordering::Relaxed) == wait {
++                return (seat.told_ns.load(Ordering::Relaxed), now);
++            }
++            seat.told.store(wait, Ordering::Relaxed);
++            seat.told_ns.store(now, Ordering::Relaxed);
++            (now, now)
++        })
++        .unwrap_or_else(|| {
++            let now = crate::futures::now_ns();
++            (now, now)
++        })
++    }
++
+     /// Counts a request answered on this shard, `elapsed` after its socket was ready
+     /// ([`SocketPlacement::ready_ns`]): the time the request waited for other sessions of the shard included.
+     /// Two loads and a few stores on the shard's own line; the shard that fills a block of requests judges it.
+@@ -1166,6 +1419,21 @@ impl SocketPlacement {
+         }
+     }
+ 
++    /// Counts a completed request with non-overlapping shard execution time `work` and in-shard
++    /// ready-queue wait `queue`, judging shard placement on aggregate wall-clock throughput
++    /// (`wall_ns / requests`) and burst-aware active-core demand (`(work_ns + 2 * queue_ns) / wall_ns`).
++    pub fn record_served(&self, work: Duration, queue: Duration) {
++        let Some(turn) = self.turn() else { return };
++        let share = self
++            .told()
++            .map_or(u64::MAX, |told| told.share.load(Ordering::Relaxed));
++        let answered =
++            self.here(|_, seat| seat.answer_served(nanos(work), nanos(queue), turn.block));
++        if answered.is_some_and(|answered| answered >= share) {
++            self.close_block(turn);
++        }
++    }
++
+     /// Closes the block `turn` is of, unless another shard did or is about to.
+     #[cold]
+     fn close_block(&self, turn: Turn) {
+@@ -1178,7 +1446,7 @@ impl SocketPlacement {
+                 && now.block == turn.block
+                 && let Some((served, open)) = self.totals(pace.climb.shards)
+             {
+-                pace.close(served, open);
++                pace.close_at(served, open, Some(monotonic_ns()));
+                 told.share.store(pace.share(), Ordering::Relaxed);
+                 let next = Turn {
+                     block: now.block.wrapping_add(1),
+@@ -1542,6 +1810,8 @@ mod tests {
+             requests,
+             spent_ns: requests * took,
+             squares: requests * took * took,
++            work_ns: 0,
++            queue_ns: 0,
+         }
+     }
+ 
+@@ -1622,6 +1892,8 @@ mod tests {
+             requests,
+             spent_ns: requests * 4_000,
+             squares: requests * 8_000 * 8_000 / 2,
++            work_ns: 0,
++            queue_ns: 0,
+         };
+         let lengths = [0; 8].map(|_| window(&mut pace, &spread));
+         let [two, four, eight, sixteen] = [2, 4, 8, 16].map(|times| times * floor);
+@@ -1673,8 +1945,288 @@ mod tests {
+             requests: u64::MAX,
+             spent_ns: u64::MAX - 5,
+             squares: u64::MAX - 1,
++            work_ns: u64::MAX - 3,
++            queue_ns: u64::MAX - 7,
+         };
+         let between = alike(3, 30);
+         assert_eq!(before.and(between).since(before), between);
+     }
++
++    /// Drives throughput-mode `Pace::close_at` for `blocks` blocks, where each block of `reqs` requests takes
++    /// `(wall_ns, work_ns, queue_ns)`.
++    fn drive_throughput_queued(
++        pace: &mut Pace,
++        served: &mut Served,
++        clock_ns: &mut u64,
++        open: u64,
++        blocks: usize,
++        mut model: impl FnMut(usize, u64) -> (u64, u64, u64),
++    ) -> Vec<usize> {
++        (0..blocks)
++            .map(|_| {
++                let count = pace.climb.count;
++                let reqs = pace.share() * u64::try_from(count).unwrap();
++                let (wall, work, queue) = model(count, reqs);
++                *clock_ns = clock_ns.wrapping_add(wall);
++                *served = served.and(Served {
++                    requests: reqs,
++                    spent_ns: 0,
++                    squares: 0,
++                    work_ns: work,
++                    queue_ns: queue,
++                });
++                pace.close_at(*served, open, Some(*clock_ns));
++                count
++            })
++            .collect()
++    }
++
++    /// Drives throughput-mode `Pace::close_at` for unqueued workloads (`queue_ns = 0`).
++    fn drive_throughput(
++        pace: &mut Pace,
++        served: &mut Served,
++        clock_ns: &mut u64,
++        open: u64,
++        blocks: usize,
++        mut model: impl FnMut(usize, u64) -> (u64, u64),
++    ) -> Vec<usize> {
++        drive_throughput_queued(pace, served, clock_ns, open, blocks, |count, reqs| {
++            let (wall, work) = model(count, reqs);
++            (wall, work, 0)
++        })
++    }
++
++    /// Do: 32 clients blocked on 4 ms flush latency using 0.57 total server cores across an 18-shard runtime,
++    /// where 1..3 shards clear the wave faster than 17 shards contending on `fd_lock`. Expect: jumps off 18
++    /// shards on the first window instead of scattering across 17, and settles on the minimal fast shard count.
++    #[test]
++    fn throughput_mode_packs_low_cpu_io_bound_workload_without_scattering() {
++        let mut pace = Pace::new(18);
++        let mut served = Served::default();
++        let mut clock = 1_000_000u64;
++        // Pure drive-bound I/O (0.20 cores total; identical 30 us/req throughput at every shard count):
++        // must converge straight to 1 shard and rest there rather than bouncing back to 18 shards.
++        let counts = drive_throughput(&mut pace, &mut served, &mut clock, 32, 200, |_, reqs| {
++            let wall = reqs * 30_000;
++            (wall, wall / 5)
++        });
++        assert_eq!(
++            pace.climb.kept, 1,
++            "pure I/O-bound <1-core load must keep 1 shard: {counts:?}"
++        );
++        let steady = &counts[counts.len() / 2..];
++        let at_one = steady.iter().filter(|&&c| c == 1).count();
++        assert!(
++            at_one * 10 >= steady.len() * 8,
++            "must stay concentrated at 1 shard, got {at_one}/{} ({steady:?})",
++            steady.len()
++        );
++
++        // Bursty flush-bound workload like su:tcp:32:8 (0.57 avg cores, wave gap minimized around 3-4 shards,
++        // degraded at 1 shard by CPU serialization and at 17-18 shards by fd_lock contention).
++        let mut pace = Pace::new(18);
++        let mut served = Served::default();
++        let mut clock = 1_000_000u64;
++        let counts = drive_throughput(
++            &mut pace,
++            &mut served,
++            &mut clock,
++            32,
++            300,
++            |count, reqs| {
++                let c = u64::try_from(count).unwrap();
++                let gap_ns_per_req = 20_000 / c + c * 1_500;
++                let wall = reqs * (22_000 + gap_ns_per_req);
++                (wall, wall * 57 / 100)
++            },
++        );
++        assert!(
++            (2..=5).contains(&pace.climb.kept),
++            "bursty flush-bound load must converge near 3-4 shards, never 17: kept={} ({counts:?})",
++            pace.climb.kept
++        );
++    }
++
++    /// Do: start on a low-CPU 1-shard regime, then switch to high-CPU parallel work whose aggregate throughput
++    /// improves through 8 shards and degrades past 8 under contention, then switch to 18-core parallel work.
++    /// Expect: scales smoothly up to 8 and retreats from contention, then scales up to 18 when all cores win.
++    #[test]
++    fn throughput_mode_scales_up_under_parallel_cpu_and_retreats_under_contention() {
++        let mut pace = Pace::new(18);
++        let mut served = Served::default();
++        let mut clock = 1_000_000u64;
++        // Phase 1: low-CPU -> packs to 1 shard.
++        drive_throughput(&mut pace, &mut served, &mut clock, 32, 100, |_, reqs| {
++            let wall = reqs * 30_000;
++            (wall, wall / 4)
++        });
++        assert_eq!(pace.climb.kept, 1);
++
++        // Phase 2: parallel CPU workload optimal at 6 shards (scales down wall/req until 6, then rises).
++        let phase2 = drive_throughput(
++            &mut pace,
++            &mut served,
++            &mut clock,
++            32,
++            400,
++            |count, reqs| {
++                let c = u64::try_from(count).unwrap();
++                let ns_per_req = 1_000 + 200 * u64::try_from(count.abs_diff(6)).unwrap();
++                let wall = reqs * ns_per_req;
++                let work = wall.saturating_mul(c.min(6));
++                (wall, work)
++            },
++        );
++        assert_eq!(
++            pace.climb.kept, 6,
++            "parallel CPU load must climb to 6 and retreat from contention past 6: {phase2:?}"
++        );
++
++        // Phase 3: heavy 18-core parallel CPU workload (linearly faster up to all 18 shards).
++        let phase3 = drive_throughput(
++            &mut pace,
++            &mut served,
++            &mut clock,
++            32,
++            600,
++            |count, reqs| {
++                let c = u64::try_from(count).unwrap();
++                let wall = reqs * (180_000 / c);
++                let work = wall.saturating_mul(c);
++                (wall, work)
++            },
++        );
++        assert_eq!(
++            pace.climb.kept, 18,
++            "18-core parallel CPU load must scale all the way to 18 shards: {phase3:?}"
++        );
++    }
++
++    /// Do: feed periodic flush-wave aliasing (blocks shorter than one 160-req wave have huge spread), then
++    /// persistent 25% host jitter across blocks. Expect: block length grows to smooth wave aliasing, then
++    /// self-stops instead of growing unboundedly under persistent host jitter.
++    #[test]
++    fn throughput_mode_smooths_wave_aliasing_and_self_stops_under_host_jitter() {
++        let mut pace = Pace::new(4);
++        let mut served = Served::default();
++        let mut clock = 1_000_000u64;
++        let mut req_cursor = 0u64;
++        // Flush wave: 160 reqs take 0.4 ms burst + 4.0 ms flush.
++        drive_throughput(&mut pace, &mut served, &mut clock, 32, 80, |_, reqs| {
++            let before_waves = req_cursor / 160;
++            req_cursor += reqs;
++            let after_waves = req_cursor / 160;
++            let flushes = after_waves - before_waves;
++            let wall = reqs * 2_500 + flushes * 4_000_000;
++            (wall, reqs * 2_500)
++        });
++        assert!(
++            pace.length >= 160,
++            "length must grow past 160-req wave aliasing: {}",
++            pace.length
++        );
++        let smoothed_len = pace.length;
++
++        // Now inject persistent 30% alternating host jitter independent of block length: must not blow up.
++        let mut tick = 0usize;
++        drive_throughput(&mut pace, &mut served, &mut clock, 32, 100, |_, reqs| {
++            tick += 1;
++            let per_req = if tick.is_multiple_of(2) {
++                13_000
++            } else {
++                7_000
++            };
++            let wall = reqs * per_req;
++            (wall, wall / 2)
++        });
++        assert!(
++            pace.length <= smoothed_len.saturating_mul(2),
++            "length must self-stop under persistent host jitter: {} vs {smoothed_len}",
++            pace.length
++        );
++    }
++
++    /// Do: model flush-bound bursty `su:uds:32:8:on` (0.6 ms multi-connection CPU burst across 4 shards /
++    /// 1.6 ms serialized onto 1 shard + 3.4..4.2 ms NVMe flush gap with realistic jitter where `count=2`
++    /// overlaps `count=1`, cycle-average `work_ns / wall_ns ~ 0.45`), beside a steady unqueued 0.20-core
++    /// I/O-bound workload. Expect: bursty flush-bound workload does NOT collapse to 1 serialized shard,
++    /// while steady unqueued I/O still packs onto 1 shard.
++    #[test]
++    fn throughput_mode_does_not_collapse_bursty_flush_wave_to_one_shard() {
++        let mut pace = Pace::new(18);
++        let mut served = Served::default();
++        let mut clock = 1_000_000u64;
++        let mut tick = 0u64;
++        // 32 connections per flush wave (~160 PG requests per cycle):
++        // burst CPU = 1.6 ms total; flush = 3.4..4.2 ms deterministic jitter (~3.8 ms mean).
++        // When `b = ceil(8 / c)` simultaneous client threads wake on each active shard,
++        // Little's Law yields `queue = work * (b - 1) / 2`.
++        let counts = drive_throughput_queued(
++            &mut pace,
++            &mut served,
++            &mut clock,
++            32,
++            400,
++            |count, reqs| {
++                tick += 1;
++                let c = u64::try_from(count).unwrap();
++                // Multi-shard burst gap: 1.6 ms at 1 shard, 1.05 ms at 2, 0.60 ms at 4, rising past 4.
++                let burst_us = 1_600 / c.min(4) + c.saturating_sub(4) * 90 + (c - 1) * 50;
++                // Deterministic NVMe flush jitter across blocks (3.4..4.2 ms).
++                let jitter_us = match tick % 5 {
++                    0 => 3_400,
++                    1 => 3_600,
++                    2 => 3_800,
++                    3 => 4_000,
++                    _ => 4_200,
++                };
++                let cycle_ns = (burst_us + jitter_us) * 1_000;
++                let wall = reqs * cycle_ns / 160;
++                let work = reqs * 1_600_000 / 160;
++                let burst_per_shard = 8u64.div_ceil(c);
++                let queue = work * (burst_per_shard - 1) / 2;
++                (wall, work, queue)
++            },
++        );
++        assert!(
++            (2..=5).contains(&pace.climb.kept),
++            "bursty flush-bound workload must not collapse to 1 serialized shard: kept={} ({counts:?})",
++            pace.climb.kept
++        );
++
++        // Even when requests hit fast `look()` reads (`queue_ns == 0`) with 3.4..4.2 ms flush jitter,
++        // `midpoint` improvement at 2 shards must prevent `stalled_above_demand` from collapsing to 1.
++        let mut pace_fast = Pace::new(18);
++        let mut served_fast = Served::default();
++        let mut clock_fast = 1_000_000u64;
++        let mut tick_fast = 0u64;
++        let counts_fast = drive_throughput(
++            &mut pace_fast,
++            &mut served_fast,
++            &mut clock_fast,
++            32,
++            400,
++            |count, reqs| {
++                tick_fast += 1;
++                let c = u64::try_from(count).unwrap();
++                let burst_us = 1_600 / c.min(4) + c.saturating_sub(4) * 90 + (c - 1) * 50;
++                let jitter_us = match tick_fast % 5 {
++                    0 => 3_400,
++                    1 => 3_600,
++                    2 => 3_800,
++                    3 => 4_000,
++                    _ => 4_200,
++                };
++                let cycle_ns = (burst_us + jitter_us) * 1_000;
++                let wall = reqs * cycle_ns / 160;
++                let work = reqs * 1_600_000 / 160;
++                (wall, work)
++            },
++        );
++        assert!(
++            (2..=5).contains(&pace_fast.climb.kept),
++            "bursty flush-bound fast-look workload must not collapse to 1 shard: kept={} ({counts_fast:?})",
++            pace_fast.climb.kept
++        );
++    }
+ }

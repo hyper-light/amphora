@@ -481,6 +481,7 @@ async fn read_when_ready(
     socket: &impl Socket,
     request: &mut Request,
 ) -> Result<WakeRead, TlsIoError> {
+    let look_began = now_ns();
     // Hoist the shard receive buffer across the active `look` spins (eliminating per-spin TLS
     // churn) and return it immediately if the look runs out before parking on `readable().await`.
     let mut look_buf = Some(take_shard_recv_buf());
@@ -501,7 +502,7 @@ async fn read_when_ready(
         return_shard_recv_buf(buf);
     }
     if let Some(read) = looked.map_err(TlsIoError::Socket)? {
-        request.found();
+        request.found_since(look_began);
         return Ok(read);
     }
     loop {
@@ -519,27 +520,43 @@ struct Request {
     /// None where nothing moves the session: shared memory, or a socket its caller accepted.
     placement: Option<SocketPlacement>,
     ready_ns: Option<u64>,
+    start_ns: u64,
 }
 
 impl Request {
-    /// The socket is ready with a request: asked as the wait ends, before anything is read.
+    /// The socket is ready with a request: record both the shard's wait-wake timestamp
+    /// (`ready_ns`, capturing sibling queueing on this shard) and when this session starts
+    /// executing (`start_ns`, capturing its non-overlapping active work) in one clock read.
     fn came(&mut self) {
-        self.ready_ns = self.placement.map(|placement| placement.ready_ns());
+        if let Some(placement) = self.placement {
+            let (ready, start) = placement.ready_and_now_ns();
+            self.ready_ns = Some(ready);
+            self.start_ns = start;
+        }
     }
 
-    /// The session found the request itself as it came, so it waited behind no other session of the shard.
-    fn found(&mut self) {
-        self.ready_ns = self.placement.map(|_| now_ns());
+    /// The session found the request itself while looking since `began`, capturing the active
+    /// shard time spent reading/looking without counting sibling queueing.
+    fn found_since(&mut self, began: u64) {
+        if self.placement.is_some() {
+            self.ready_ns = Some(began);
+            self.start_ns = began;
+        }
     }
 
-    /// The session waits for its client. Where it `answered` the request whole, that took its time on this
-    /// shard less the `waited_ns` it waited for a commit or a lock, which no shard hastens.
+    /// The session waits for its client. Where it `answered` the request whole, reports its active
+    /// shard work (less `waited_ns` for commit/lock waits) and in-shard queue wait to
+    /// [`SocketPlacement::record_served`] so shard scaling optimizes aggregate wall-clock
+    /// throughput and burst-aware active-core demand.
     fn over(&mut self, answered: bool, waited_ns: u64) {
         if let (Some(ready_ns), Some(placement)) = (self.ready_ns.take(), self.placement)
             && answered
         {
-            let took = now_ns().saturating_sub(ready_ns).saturating_sub(waited_ns);
-            placement.record_request(Duration::from_nanos(took));
+            let took = now_ns()
+                .saturating_sub(self.start_ns)
+                .saturating_sub(waited_ns);
+            let queue = self.start_ns.saturating_sub(ready_ns);
+            placement.record_served(Duration::from_nanos(took), Duration::from_nanos(queue));
         }
     }
 }
@@ -1514,6 +1531,7 @@ async fn drive_pg_session(
     let mut request = Request {
         placement: transport_init.placement(),
         ready_ns: None,
+        start_ns: 0,
     };
     let mut transport = Some(transport_init);
     let mut inbox = Inbox::default();
