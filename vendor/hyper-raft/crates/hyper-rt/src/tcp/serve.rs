@@ -749,6 +749,12 @@ struct Climb {
     stage: Stage,
     /// The kept count's window when the search beside it began.
     began: Option<Window>,
+    /// Geometric probe step (`1`, doubling on consecutive wins in throughput mode so high-core
+    /// workloads converge in `O(log N)` windows instead of crawling one shard at a time).
+    stride: usize,
+    /// Nearest non-winning count past `kept` in `toward` after a multi-shard jump overshot;
+    /// bisected back toward `kept` before turning around.
+    bound: Option<usize>,
 }
 
 impl Climb {
@@ -763,6 +769,8 @@ impl Climb {
             rest: 1,
             stage: Stage::Keeping { rest: 0 },
             began: None,
+            stride: 1,
+            bound: None,
         }
     }
 
@@ -791,12 +799,139 @@ impl Climb {
         }
     }
 
+    /// Judges one throughput window with Bentley-Yao galloping (`stride` doubling on wins and
+    /// starting at `kept` when active shards are CPU-saturated) plus binary bisection back toward
+    /// `kept` whenever a multi-shard jump overshoots a contention knee.
+    fn judge_throughput(&mut self, seen: Window, cap: usize, saturated: bool, stalled: bool) {
+        let cap = cap.clamp(1, self.shards.max(1));
+        match self.stage {
+            Stage::Keeping { rest } => {
+                let changed = self
+                    .began
+                    .is_none_or(|began| seen.faster_than(began) || began.faster_than(seen));
+                if changed {
+                    self.start_over(seen);
+                }
+                match rest.checked_sub(1) {
+                    Some(rest) if !changed => self.stage = Stage::Keeping { rest },
+                    _ => {
+                        self.flip_if_at_edge(cap);
+                        if self.toward == Toward::More && saturated {
+                            self.stride = self.kept.max(1);
+                        }
+                        self.try_gallop_from(self.kept, seen, cap);
+                    }
+                }
+            }
+            Stage::Trying { against } if seen.faster_than(against) => {
+                let kept_bound = self.bound.filter(|&b| match self.toward {
+                    Toward::More => b > self.count,
+                    Toward::Fewer => b < self.count,
+                });
+                let next_stride = if kept_bound.is_some() {
+                    1
+                } else {
+                    let doubled = self.stride.saturating_mul(2).max(1);
+                    if self.toward == Toward::More && saturated {
+                        doubled.max(self.count)
+                    } else {
+                        doubled
+                    }
+                };
+                self.kept = self.count;
+                self.began = Some(seen);
+                self.turned = false;
+                self.rest = 1;
+                self.bound = kept_bound;
+                self.stride = next_stride;
+                self.try_gallop_from(self.kept, seen, cap);
+            }
+            Stage::Trying { against } if against.faster_than(seen) || stalled => {
+                if self.count.abs_diff(self.kept) > 1 {
+                    self.bound = Some(self.count);
+                    self.stride = 1;
+                    self.try_gallop_from(self.kept, against, cap);
+                } else {
+                    self.give_up();
+                }
+            }
+            Stage::Trying { against } => {
+                if self.bound.is_some() {
+                    // Narrow the bisection interval when an interior midpoint is indeterminate.
+                    if self.count.abs_diff(self.kept) > 1 {
+                        self.bound = Some(self.count);
+                        self.try_gallop_from(self.kept, against, cap);
+                    } else {
+                        self.give_up();
+                    }
+                } else {
+                    if self.toward == Toward::More && saturated {
+                        self.stride = self.stride.saturating_mul(2).max(self.count);
+                    }
+                    self.try_gallop_from(self.count, against, cap);
+                }
+            }
+        }
+    }
+
+    /// Avoids spending a full window probing past `1` or `cap` when the opposite direction is still
+    /// untried.
+    fn flip_if_at_edge(&mut self, cap: usize) {
+        if self.turned {
+            return;
+        }
+        let blocked = match self.toward {
+            Toward::Fewer => self.kept <= 1,
+            Toward::More => self.kept >= cap,
+        };
+        if blocked {
+            self.toward = self.toward.turned();
+            self.turned = true;
+            self.bound = None;
+            self.stride = 1;
+        }
+    }
+
+    /// Next candidate shard count in `self.toward` under galloping/bisection, bounded by `1..=cap`.
+    fn next_gallop(&self, from: usize, cap: usize) -> Option<usize> {
+        if let Some(bound) = self.bound {
+            return match self.toward {
+                Toward::More if bound > self.kept.saturating_add(1) => {
+                    Some(self.kept.saturating_add(bound.saturating_sub(self.kept) >> 1))
+                }
+                Toward::Fewer if self.kept > bound.saturating_add(1) => {
+                    Some(bound.saturating_add(self.kept.saturating_sub(bound) >> 1))
+                }
+                _ => None,
+            };
+        }
+        let step = self.stride.max(1);
+        match self.toward {
+            Toward::More if from < cap => Some(from.saturating_add(step).min(cap)),
+            Toward::Fewer if from > 1 => Some(from.saturating_sub(step).max(1)),
+            _ => None,
+        }
+    }
+
+    /// Probes the next galloping/bisection candidate from `from`, or gives up on `self.toward`.
+    fn try_gallop_from(&mut self, from: usize, against: Window, cap: usize) {
+        match self.next_gallop(from, cap) {
+            Some(count) => {
+                self.count = count;
+                self.stage = Stage::Trying { against };
+            }
+            None => self.give_up(),
+        }
+    }
+
     /// The search begins again with the kept count's window `seen`: what was learned beside it was learned of
     /// another count, or of another load.
     fn start_over(&mut self, seen: Window) {
         self.began = Some(seen);
         self.turned = false;
         self.rest = 1;
+        self.stride = 1;
+        self.bound = None;
     }
 
     /// Tries the count after `from`; past the last, this way is done.
@@ -819,6 +954,8 @@ impl Climb {
             self.rest = self.rest.saturating_mul(2);
         }
         self.turned = !self.turned;
+        self.stride = 1;
+        self.bound = None;
         self.stage = Stage::Keeping { rest };
     }
 
@@ -830,8 +967,22 @@ impl Climb {
         self.toward = toward;
         self.turned = false;
         self.rest = 1;
+        self.stride = 1;
+        self.bound = None;
         self.stage = Stage::Keeping { rest: 0 };
         self.began = None;
+    }
+
+    /// Wakes a resting search immediately in `Toward::More` when additional connections arrive
+    /// above the previously observed concurrency cap.
+    fn wake_for_more(&mut self, seen: Window) {
+        self.toward = Toward::More;
+        self.turned = false;
+        self.rest = 1;
+        self.stride = 1;
+        self.bound = None;
+        self.began = Some(seen);
+        self.stage = Stage::Keeping { rest: 0 };
     }
 }
 
@@ -909,6 +1060,9 @@ struct Pace {
     moving: bool,
     /// The connections open when the block under way began.
     open: u64,
+    /// Open-connection shard cap observed at the previous throughput window, used to wake a
+    /// resting low-concurrency search immediately when new concurrent clients arrive.
+    prev_open_cap: usize,
 }
 
 impl Pace {
@@ -926,6 +1080,7 @@ impl Pace {
             length: shortest_block(),
             moving: false,
             open: 0,
+            prev_open_cap: shards,
         }
     }
 
@@ -1032,44 +1187,70 @@ impl Pace {
         self.filled = 0;
 
         let window = Window::of(&self.means);
-        let aliased = self.adapt_throughput_length(window, open);
         let prev_count = self.climb.count;
         let open_cap = self.open_shard_cap(open);
+        let concurrency_grew = open_cap > self.prev_open_cap && self.climb.count < open_cap;
+        self.prev_open_cap = open_cap;
+        if concurrency_grew {
+            self.length = shortest_block().max(open);
+            self.prev_width_permille = u64::MAX;
+            if matches!(self.climb.stage, Stage::Keeping { .. }) {
+                self.climb.wake_for_more(window);
+            }
+        }
+        let aliased = self.adapt_throughput_length(window, open);
         let demand = demand_shards(
             window_served.work_ns,
             window_served.queue_ns,
             window_wall_ns,
             open_cap,
         );
+        // Active shards are CPU-saturated when total work reaches at least half of their combined
+        // wall capacity (`u >= 1/2`, the exact binary-doubling utilization point); in that regime
+        // `work_ns / wall_ns` is capacity-censored by `count`, so `demand <= kept` cannot prove
+        // extra shards are unneeded.
+        let count_u128 = u128::try_from(self.climb.count).unwrap_or(u128::MAX);
+        let saturated = window_wall_ns > 0
+            && u128::from(window_served.work_ns).saturating_mul(2)
+                >= count_u128.saturating_mul(u128::from(window_wall_ns));
         let workload_changed = matches!(self.climb.stage, Stage::Keeping { .. })
             && self
                 .climb
                 .began
                 .is_some_and(|began| window.faster_than(began) || began.faster_than(window));
         let unqueued = window_served.queue_ns == 0;
+        let sub_half_core = window_wall_ns > 0
+            && u128::from(window_served.work_ns).saturating_mul(2) < u128::from(window_wall_ns);
 
-        if (!self.sized || (workload_changed && unqueued)) && demand < self.climb.count {
+        if (!self.sized && demand < self.climb.count)
+            || (workload_changed && unqueued && demand == 1 && sub_half_core && self.climb.count > 1)
+        {
             self.sized = true;
             self.climb.jump_to(demand, Toward::More);
             self.moving = self.climb.count != prev_count;
             return;
         }
         self.sized = true;
-        if aliased {
-            return;
-        }
-        let stalled_above_demand = matches!(
+        let resolved_try = matches!(
             self.climb.stage,
             Stage::Trying { against }
-                if !window.faster_than(against) && window.midpoint() >= against.midpoint()
-        ) && self.climb.toward == Toward::More
+                if window.faster_than(against) || against.faster_than(window)
+        );
+        let urgent_scale_up = saturated && self.climb.count < open_cap;
+        if aliased && !resolved_try && !urgent_scale_up {
+            return;
+        }
+        let stalled_above_demand = !saturated
+            && matches!(
+                self.climb.stage,
+                Stage::Trying { against }
+                    if !window.faster_than(against) && window.midpoint() >= against.midpoint()
+            )
+            && self.climb.toward == Toward::More
             && self.climb.count > self.climb.kept
             && demand <= self.climb.kept;
-        if stalled_above_demand {
-            self.climb.give_up();
-        } else {
-            self.climb.judge(window);
-        }
+        self.climb
+            .judge_throughput(window, open_cap, saturated, stalled_above_demand);
         if self.climb.count > open_cap {
             self.climb.jump_to(open_cap, Toward::Fewer);
         }
@@ -2227,6 +2408,130 @@ mod tests {
             (2..=5).contains(&pace_fast.climb.kept),
             "bursty flush-bound fast-look workload must not collapse to 1 shard: kept={} ({counts_fast:?})",
             pace_fast.climb.kept
+        );
+    }
+
+    /// Do: model `pipe128:uds:32` (32 pipelined connections, 0.8 ms CPU per 128-txn wave + 3.6..4.4 ms
+    /// NVMe flush jitter, `queue_ns = 0` from `look()`/durable waits) both after single-connection warmup
+    /// (`open=1` -> `open=32`, leaving `count=1` and high `rest`) and from a cold 18-shard start.
+    /// Expect: scales cleanly to `16..=18` shards in both cases instead of stalling at 4-5 shards.
+    #[test]
+    fn throughput_mode_scales_saturated_pipelined_workload_to_all_18_shards_despite_flush_jitter() {
+        let mut tick = 0u64;
+        let pipe128_model = |tick: &mut u64, count: usize, reqs: u64| -> (u64, u64) {
+            *tick += 1;
+            let c = u64::try_from(count).unwrap();
+            let conns_per_shard = 32u64.div_ceil(c);
+            let burst_us = conns_per_shard * 800;
+            let flush_us = match *tick % 5 {
+                0 => 3_600,
+                1 => 3_800,
+                2 => 4_000,
+                3 => 4_200,
+                _ => 4_400,
+            };
+            let cycle_ns = (burst_us + flush_us) * 1_000;
+            let wall = reqs * cycle_ns / 32;
+            let work = (reqs * 800_000).min(wall.saturating_mul(c));
+            (wall, work)
+        };
+
+        // Case A: after single-connection warmup (`open = 1`, e.g. `pgbench -i` or `sel:uds:1`),
+        // concurrency jumps to 32 pipelined connections.
+        let mut pace = Pace::new(18);
+        let mut served = Served::default();
+        let mut clock = 1_000_000u64;
+        drive_throughput(&mut pace, &mut served, &mut clock, 1, 200, |_, reqs| {
+            let wall = reqs * 5_500;
+            (wall, wall * 95 / 100)
+        });
+        assert_eq!(pace.climb.kept, 1);
+        let counts_a = drive_throughput(&mut pace, &mut served, &mut clock, 32, 180, |count, reqs| {
+            pipe128_model(&mut tick, count, reqs)
+        });
+        assert!(
+            pace.climb.kept >= 16,
+            "pipelined workload after c=1 warmup must scale to >=16 shards, stuck at {} ({counts_a:?})",
+            pace.climb.kept
+        );
+
+        // Case B: cold start at 18 shards with 32 pipelined connections.
+        let mut pace_b = Pace::new(18);
+        let mut served_b = Served::default();
+        let mut clock_b = 1_000_000u64;
+        let mut tick_b = 0u64;
+        let counts_b =
+            drive_throughput(&mut pace_b, &mut served_b, &mut clock_b, 32, 180, |count, reqs| {
+                pipe128_model(&mut tick_b, count, reqs)
+            });
+        assert!(
+            pace_b.climb.kept >= 16,
+            "cold-start pipelined workload must settle at >=16 shards, stuck at {} ({counts_b:?})",
+            pace_b.climb.kept
+        );
+    }
+
+    /// Do: run 1 CPU-bound connection (`open = 1`) for 300 blocks (driving `rest` backoff high), then
+    /// open 32 CPU-bound connections (`open = 32`). Expect: `open = 1` stays strictly on 1 shard, and
+    /// `open = 32` wakes immediately without waiting out exponential `rest` to reach all 18 shards.
+    #[test]
+    fn throughput_mode_single_connection_stays_on_one_shard_and_scales_when_concurrency_arrives() {
+        let mut pace = Pace::new(18);
+        let mut served = Served::default();
+        let mut clock = 1_000_000u64;
+        let c1 = drive_throughput(&mut pace, &mut served, &mut clock, 1, 300, |_, reqs| {
+            let wall = reqs * 5_000;
+            (wall, wall * 95 / 100)
+        });
+        assert_eq!(pace.climb.kept, 1);
+        assert!(
+            c1[10..].iter().all(|&c| c == 1),
+            "open=1 must stay strictly on 1 shard: {:?}",
+            &c1[10..30]
+        );
+
+        // Same per-request pace at c=1 (`5_000 ns`) so `changed` alone might not fire before scaling!
+        let c32 = drive_throughput(&mut pace, &mut served, &mut clock, 32, 90, |count, reqs| {
+            let c = u64::try_from(count).unwrap();
+            let wall = reqs * (5_000 / c).max(250);
+            let work = wall.saturating_mul(c);
+            (wall, work)
+        });
+        assert_eq!(
+            pace.climb.kept, 18,
+            "open=1 -> open=32 must wake immediately and scale to 18 shards: {c32:?}"
+        );
+    }
+
+    /// Do: converge a 32-connection pipelined workload to 16..=18 shards (~5.5 busy cores, `queue_ns = 0`),
+    /// then inject a transient 1-window NVMe flush hiccup (2x slower). Expect: does NOT collapse back to
+    /// `demand` (`<= 6`) on a transient flush spike.
+    #[test]
+    fn throughput_mode_does_not_drop_multi_shard_pipeline_on_flush_hiccup() {
+        let mut pace = Pace::new(18);
+        let mut served = Served::default();
+        let mut clock = 1_000_000u64;
+        let run_normal = |count: usize, reqs: u64| -> (u64, u64) {
+            let c = u64::try_from(count).unwrap();
+            let burst_us = 32u64.div_ceil(c) * 800;
+            let cycle_ns = (burst_us + 4_000) * 1_000;
+            let wall = reqs * cycle_ns / 32;
+            let work = (reqs * 800_000).min(wall.saturating_mul(c));
+            (wall, work)
+        };
+        drive_throughput(&mut pace, &mut served, &mut clock, 32, 150, run_normal);
+        assert!(pace.climb.kept >= 16, "setup must reach >=16 shards, got {}", pace.climb.kept);
+
+        // Inject one 2x flush hiccup window (5 blocks), then resume normal.
+        let hiccup = drive_throughput(&mut pace, &mut served, &mut clock, 32, 5, |count, reqs| {
+            let (wall, work) = run_normal(count, reqs);
+            (wall * 2, work)
+        });
+        let after = drive_throughput(&mut pace, &mut served, &mut clock, 32, 30, run_normal);
+        assert!(
+            pace.climb.kept >= 14,
+            "transient flush hiccup must not collapse multi-shard pipeline: kept={} hiccup={hiccup:?} after={after:?}",
+            pace.climb.kept
         );
     }
 }
