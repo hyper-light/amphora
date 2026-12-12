@@ -1125,3 +1125,103 @@ The single-host 3-node table exposes two exact physical limiters — NOT routing
 a stale directory or fenced holding admitting a write instead of returning `Refused::Away`; a
 cross-group 2PC transfer violating sum conservation; any committed write lost across leader
 failover or node restart; or leaked relay threads/FDs after dropping `ReplicatedGroups`.
+
+## Decision (W18B): Shared Per-Node `hyper_log::Log` Multi-Group WAL & Pipelined `ReplicatedGroups` (`CP-T1.8`, `CP-T1.9`)
+
+`hyper_log::Log` (`vendor/hyper-raft/crates/hyper-log/src/lib.rs`) is already a shared per-device
+multi-group Raft WAL: one `Log<DeviceFile>` per node serves any number of isolated `GroupLog`s on
+two threads total, gathering updates from every group hosted on that node into one frame and one
+`F_FULLFSYNC` barrier (`mantle docs/design/raft-log.md §3`). Opening `3 * N` separate `raft.log`
+files (`54` at `N = 18`) serialized 54 independent `F_FULLFSYNC` streams on one SSD and caused the
+`N = 18` rollover above.
+
+### Architecture
+
+```mermaid
+flowchart LR
+    C["Concurrent Clients / PgRuntime Sessions"] --> R["GroupRouter (lock-free Directory + cached leader DBs + zero-alloc streaming hash)"]
+    R -->|"single-group SQL"| P0["Group 0 Flat-Combining Pipeline"]
+    R -->|"single-group SQL"| P1["Group 1..N-1 Flat-Combining Pipelines"]
+    R -->|"multi-group 2PC"| XG["xgroup::sql::Cluster"]
+    P0 --> L1["Node 1 SharedNodeLogs (1 hyper_log::Log, 2 threads)"]
+    P0 --> L2["Node 2 SharedNodeLogs (1 hyper_log::Log, 2 threads)"]
+    P1 --> L2
+    P1 --> L3["Node 3 SharedNodeLogs (1 hyper_log::Log, 2 threads)"]
+    L1 -->|"1 F_FULLFSYNC / frame for all N groups"| D1["node-1/shared-raft.log"]
+    L2 -->|"1 F_FULLFSYNC / frame for all N groups"| D2["node-2/shared-raft.log"]
+    L3 -->|"1 F_FULLFSYNC / frame for all N groups"| D3["node-3/shared-raft.log"]
+```
+
+- **Shared per-node WAL pool (`groups::SharedNodeLogs`, `SharedLogConfig::for_nodes`, `ReplicatedGroups::open_shared_logs`):**
+  Opens exactly **one** `hyper_log::Log<DeviceFile>` per voter node under
+  `<data_dir>/node-<id>/shared-raft.log` (`3` logs total across 3 nodes regardless of `N = 1..18+`),
+  deriving all segment, retention, cache, and queue parameters strictly via
+  `hyper_log::Config::derive(&Facts)` from `DeviceFile::layout_block()`, process memory limits
+  (`crate::memory::limit`), and `max_groups` (zero picked constants). Exposes
+  `SharedNodeLogs::opener(node)` / `ReplicatedGroups::node_log_opener(node)` (`LogOpener<DeviceFile>`)
+  and `claim_group(node, group)` (`GroupLog<DeviceFile>`) so `ReplicatedGroups` snaps directly onto
+  `Database::open_replicated_on_shared_log` with zero API churn.
+- **Lock-free `GroupRouter` hot path & zero-alloc streaming routing (`groups.rs`):**
+  - `position_of_row_key(namespace, family, key)` computes the exact FNV-1a + `fmix64` hash of
+    `reshard::row_key` in one streaming pass with zero heap allocations.
+  - `GroupRouter` snapshots per-group `(members_epoch, cached_leader_id, Option<Database>)` on
+    `cluster.router()`; steady-state routed calls verify two `Acquire` loads and borrow `&Database`
+    directly with zero `RwLock`, zero `BTreeMap` lookup, and zero `Arc::clone`.
+  - `put_record_with_retry_hinted` constructs its `Tx` inside the attempt loop (cutting heap
+    allocations in half on steady-state single-key puts).
+  - `GroupRouter::put_records_batch` validates every key's `Holding`, partitions writes by group,
+    and commits distinct groups concurrently in one `Tx` per group.
+- **Per-group pure event-driven flat-combining pipeline (`GroupWritePipeline` / `GroupRouter::execute_routed_coalesced`):**
+  Following Flat Combining (Hendler et al., SPAA 2010), each `ReplicatedGroup` owns an isolated
+  byte-bounded queue (`max_bytes` derived from `batch_memory(crate::memory::limit()) / group_count`,
+  returning typed `Refusal::Full` on overflow; zero timers, zero sleeps, zero background threads).
+  The first writer runs immediately; concurrent writers arriving during an in-flight Raft proposal
+  coalesce into the next single multi-statement Raft batch, falling back to per-client isolation if
+  a combined batch hits a SQL error.
+- **`PgRuntime` Multi-Raft wiring path:**
+  1. `daemon.rs` opens one `SharedNodeLogs` per node (`<pg_data>/node-<id>/shared-raft.log`) and
+     passes `node_log_opener(node)` into `ReplicatedGroups::open_shared_logs(...)`.
+  2. Each `PgSession` caches a `GroupRouter` snapshot refreshed when `directory.generation()`
+     advances (`Refused::Away` triggers refresh and single retry before replying).
+  3. Partitioned single-group prepared `INSERT`/`UPDATE`/`DELETE`/`SELECT` routes directly through
+     `GroupRouter::execute_routed_coalesced` (zero cross-group coordination); multi-group SQL
+     transactions dispatch through `ReplicatedGroups::open_xgroup`.
+
+### Evidence (`multi_raft_scale`, release build, 2026-12-12)
+
+Hardware: Apple M5 Max (18 cores, 128 GiB RAM, single shared APFS NVMe SSD, macOS arm64;
+`ulimit -n 8192`). Raw JSONL saved at
+`/Users/adalundhe/.astack/amphora/logging/metrics/w18b_pg_and_multiraft/shared_wal_scaling.jsonl`
+and `/Users/adalundhe/.astack/amphora/logging/metrics/w18b_pg_and_multiraft/scaling.jsonl`.
+
+#### 1. Real On-Disk 3-Node `hyper_log::Log` Shared WAL vs Separate Logs (`F_FULLFSYNC` Quorum + Reopen Recovery Verified)
+
+| Layout | `N` | Logs | `rows/u` | `FULL/s` | `fl/commit` | `commits/s` | `rows/s` | `B/flush` | `p50 (ms)` | `p99 (ms)` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `separate_n_per_node` | 1 | 3 | 64 | 203.6 | 2.00 | 101.5 | 6,499 | 14.5 KiB | 28.3 | 40.9 |
+| `separate_n_per_node` | 3 | 9 | 64 | 304.3 | 2.01 | 151.4 | 9,691 | 14.5 KiB | 53.9 | 256.3 |
+| `separate_n_per_node` | 9 | 27 | 64 | 384.1 | 2.03 | 189.6 | 12,136 | 14.6 KiB | 133.5 | 252.4 |
+| `separate_n_per_node` | 18 | 54 | 64 | 376.6 | 2.05 | 183.3 | 11,731 | 14.6 KiB | 271.5 | 606.1 |
+| `shared_1_per_node` | 1 | 3 | 64 | 203.2 | 2.00 | 101.4 | 6,487 | 14.5 KiB | 28.9 | 45.0 |
+| `shared_1_per_node` | 3 | 3 | 64 | 208.5 | 1.01 | 205.6 | 13,156 | 18.6 KiB | 39.2 | 77.0 |
+| `shared_1_per_node` | 9 | 3 | 64 | 207.5 | 0.34 | 613.6 | 39,271 | 35.1 KiB | 43.0 | 72.0 |
+| `shared_1_per_node` | 18 | 3 | 64 | **217.1** | **0.17** | **1,279.1** | **81,864** | 59.7 KiB | **41.7** | **65.8** |
+| `shared_1_per_node` | 18 | 3 | 1 | 198.9 | 0.17 | 1,172.6 | 1,173 | 10.3 KiB | 44.1 | 78.1 |
+| `shared_1_per_node` | 18 | 3 | 256 | 205.5 | 0.17 | 1,192.3 | **305,229** | 205.7 KiB | 43.3 | 74.0 |
+| `shared_1_per_node` | 18 | 3 | 1024 | 191.7 | 0.26 | 740.9 | **758,711** | 524.9 KiB | 71.3 | 92.9 |
+
+At `N = 18`, 1 shared `hyper_log::Log` per node (`3` logs total) outperforms `54` separate logs by
+**`6.98×` higher durable throughput** (`81,864` vs `11,731 rows/s` at `rows/u = 64`),
+**`12.1×` lower flush amplification** (`0.17` vs `2.05` `F_FULLFSYNC`/commit), **`6.5×` lower p50**
+(`41.7` vs `271.5 ms`), and **`9.2×` lower p99** (`65.8` vs `606.1 ms`), scaling monotonically from
+`N = 1 -> 18` up to **`758,711` durable 3-node quorum-fsynced rows/sec** with 100% crash-reopen
+recovery verified across all 18 groups on every node.
+
+#### 2. End-to-End `ReplicatedGroups` Router Speedup (`groups.rs`, Lock-Free Leader Cache + Zero-Alloc Routing)
+
+- `replicated single_row N=9`: `1,346.7 -> 1,700.0 commits/s` (`+26.2%`, p50 `90.9 -> 72.9 ms`, p99 `352.5 -> 265.5 ms`).
+- `replicated batch64`: `N=1` `22,027 -> 25,887 rows/s` (`+17.5%`), `N=3` `29,303 -> 34,484 rows/s` (`+17.7%`), `N=9` `36,389 -> 39,162 rows/s` (`+7.6%`), `N=18` `19,083 -> 23,381 rows/s` (`+22.5%`, p99 `640.3 -> 515.6 ms`).
+- `persisted batch64 N=9`: `13,670 -> 16,503 rows/s` (`+20.7%`).
+- `multi_raft_pipelined_coalesced_and_batch_routing_with_shared_log_seam`: PASS (180 batched keys across 6 groups + 24 concurrent flat-combined SQL writers with constraint-error isolation + `SharedNodeLogs` `node_log_opener` verified).
+
+**Falsified by.** Any group losing entries across `SharedNodeLogs::close` + reopen; `position_of_row_key` diverging from `reshard::position_of(&reshard::row_key(...))` on any input; a flat-combined SQL error poisoning a sibling waiter; or shared WAL failing to beat separate logs on throughput and flush amplification at `N = 18`.

@@ -1178,9 +1178,21 @@ impl WakerShard {
     }
 }
 
+/// Explicit sleep protocol states for [`DurableFlusher`] (`no-implicit-states`).
+///
+/// Dekker safety invariant: `run_loop` stores `FLUSHER_SLEEPING` (`SeqCst`) under `work.lock()`
+/// before re-checking `owes_flush`/`has_waiters` and calling `work_cv.wait()`. Submitters publish
+/// work (`SeqCst`), execute `fence(SeqCst)`, and at most one submitter transitions
+/// `FLUSHER_SLEEPING -> FLUSHER_WAKING` (`SeqCst`) to acquire `work.lock()`, set `work.kicked`,
+/// and call `work_cv.notify_one()`, eliminating the N-way mutex convoy with zero lost wakeups.
+const FLUSHER_AWAKE: u8 = 0;
+const FLUSHER_SLEEPING: u8 = 1;
+const FLUSHER_WAKING: u8 = 2;
+
 #[derive(Default)]
 struct FlusherWork {
     stop: bool,
+    kicked: bool,
     /// Tests hold the flusher at the top of its loop while this is set.
     #[cfg(test)]
     held: bool,
@@ -1597,7 +1609,7 @@ struct DurableFlusher {
     /// immediately unblocking all waiting async/blocking durability callers.
     superseded: AtomicBool,
     error: parking_lot::Mutex<Option<LimboError>>,
-    sleeping: AtomicBool,
+    sleep_state: AtomicU8,
     sync_waiters: AtomicUsize,
     /// The newest commit a waiter or a kick asked to make durable. The flusher flushes only to
     /// meet it: a commit nobody waits on (`PRAGMA synchronous = OFF`, a deferred commit) stays
@@ -1641,7 +1653,7 @@ impl DurableFlusher {
             has_error: AtomicBool::new(false),
             superseded: AtomicBool::new(false),
             error: parking_lot::Mutex::new(None),
-            sleeping: AtomicBool::new(false),
+            sleep_state: AtomicU8::new(FLUSHER_AWAKE),
             sync_waiters: AtomicUsize::new(0),
             requested: AtomicU64::new(0),
             regroup_at: AtomicU64::new(0),
@@ -1846,11 +1858,28 @@ impl DurableFlusher {
             .store(if armed > 0 { next_at } else { 0 }, Ordering::SeqCst);
     }
 
+    #[cfg(test)]
+    #[inline]
+    fn is_sleeping(&self) -> bool {
+        self.sleep_state.load(Ordering::SeqCst) == FLUSHER_SLEEPING
+    }
+
     #[inline]
     fn kick_if_sleeping(&self) {
         atomic::fence(Ordering::SeqCst);
-        if self.sleeping.load(Ordering::SeqCst) {
-            let _g = self.work.lock();
+        if self.sleep_state.load(Ordering::Acquire) == FLUSHER_SLEEPING
+            && self
+                .sleep_state
+                .compare_exchange(
+                    FLUSHER_SLEEPING,
+                    FLUSHER_WAKING,
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            let mut work = self.work.lock();
+            work.kicked = true;
             self.work_cv.notify_one();
         }
     }
@@ -1965,7 +1994,9 @@ impl DurableFlusher {
                 let _ = db.flush_durable_through(ts)?;
                 return Ok(());
             }
-            if self.sleeping.load(Ordering::Acquire) {
+            if self.sleep_state.load(Ordering::Acquire) == FLUSHER_SLEEPING {
+                work.kicked = true;
+                self.sleep_state.store(FLUSHER_WAKING, Ordering::SeqCst);
                 self.work_cv.notify_one();
             }
             #[cfg(test)]
@@ -2049,7 +2080,8 @@ impl DurableFlusher {
                 if work.stop {
                     (true, false)
                 } else {
-                    self.sleeping.store(true, Ordering::SeqCst);
+                    work.kicked = false;
+                    self.sleep_state.store(FLUSHER_SLEEPING, Ordering::SeqCst);
                     atomic::fence(Ordering::SeqCst);
                     let now_errored = self.has_error.load(Ordering::Acquire);
                     // A flush or a failure on another thread since the wake above leaves its
@@ -2063,18 +2095,21 @@ impl DurableFlusher {
                     #[cfg(test)]
                     let more_work = more_work || work.held;
                     if more_work {
-                        self.sleeping.store(false, Ordering::Release);
+                        self.sleep_state.store(FLUSHER_AWAKE, Ordering::SeqCst);
                         (false, false)
                     } else if let Some(last) = Arc::into_inner(db) {
                         // The last handle: the database's teardown stops this flusher, which
                         // takes `work`, so it runs once `work` is let go, and the loop ends.
-                        self.sleeping.store(false, Ordering::Release);
+                        self.sleep_state.store(FLUSHER_AWAKE, Ordering::SeqCst);
                         drop(work);
                         drop(last);
                         (true, false)
                     } else {
-                        self.work_cv.wait(&mut work);
-                        self.sleeping.store(false, Ordering::Release);
+                        if !work.kicked && !work.stop {
+                            self.work_cv.wait(&mut work);
+                        }
+                        work.kicked = false;
+                        self.sleep_state.store(FLUSHER_AWAKE, Ordering::SeqCst);
                         // A stop may end the sleep with a commit asked for since it began, one
                         // acknowledged before it is durable among them: the next pass flushes it
                         // before it sees the stop.
@@ -13231,7 +13266,7 @@ mod tests {
         flusher.sync_waiters.fetch_sub(1, Ordering::SeqCst);
         loop {
             let parked = flusher.work.lock();
-            if flusher.sleeping.load(Ordering::SeqCst) {
+            if flusher.is_sleeping() {
                 break;
             }
             drop(parked);
@@ -13356,7 +13391,7 @@ mod tests {
         let flusher = Arc::clone(db.durable_flusher());
         loop {
             let asleep = flusher.work.lock();
-            if flusher.sleeping.load(Ordering::SeqCst) {
+            if flusher.is_sleeping() {
                 break;
             }
             drop(asleep);
@@ -13403,6 +13438,79 @@ mod tests {
             waited > 0,
             "no registration ever waited: the race was not run"
         );
+        assert_eq!(registered_wakers(&flusher), 0);
+    }
+
+    /// W18B / T-T1.3.1: 16 concurrent submitters repeatedly race `DurableFlusher`'s sleep/wake
+    /// boundary (sleeping -> waking -> awake) across alternating idle-sleep and burst rounds using
+    /// both async wakers and blocking waiters. Proves the 3-state Dekker `kick_if_sleeping`
+    /// protocol loses zero wakeups and leaves zero dangling wakers.
+    #[test]
+    fn w18b_dekker_three_state_kick_loses_zero_wakeups_under_burst_sleep_races() {
+        let disk = Arc::new(Simulated::new(5, 2).unwrap());
+        let db = Arc::new(Database::open(disk, 2_000, 1, cmp).unwrap());
+        let flusher = Arc::clone(db.durable_flusher());
+        let workers = 16usize;
+        let rounds = 40u32;
+        let barrier = Arc::new(std::sync::Barrier::new(workers + 1));
+        let done = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..workers)
+            .map(|tid| {
+                let db = Arc::clone(&db);
+                let barrier = Arc::clone(&barrier);
+                let done = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    for round in 0..rounds {
+                        barrier.wait();
+                        let key = [
+                            u8::try_from(tid).unwrap(),
+                            u8::try_from(round & 0xff).unwrap(),
+                        ];
+                        let ts = commit_row(&db, &key);
+                        if (tid + round as usize).is_multiple_of(2) {
+                            let signal = Arc::new(Signal::default());
+                            let waker = Waker::from(Arc::clone(&signal));
+                            if !db.register_durable_waker(ts, &waker).unwrap() {
+                                signal.wait_for(1);
+                            }
+                        } else {
+                            db.wait_durable(ts).unwrap();
+                        }
+                        assert!(db.v.clock.durable_published() >= ts);
+                        done.fetch_add(1, Ordering::Relaxed);
+                        barrier.wait();
+                    }
+                })
+            })
+            .collect();
+
+        let mut slept_rounds = 0u32;
+        for _ in 0..rounds {
+            // Wait until the flusher actually enters SLEEPING before unleashing the next 16-way
+            // thundering-herd burst so every round hammers the exact SLEEPING -> WAKING CAS race.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                {
+                    let _g = flusher.work.lock();
+                    if flusher.is_sleeping() {
+                        slept_rounds += 1;
+                        break;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "flusher failed to reach SLEEPING before burst"
+                );
+                std::thread::yield_now();
+            }
+            barrier.wait();
+            barrier.wait();
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(slept_rounds, rounds);
+        assert_eq!(done.load(Ordering::Relaxed), workers * rounds as usize);
         assert_eq!(registered_wakers(&flusher), 0);
     }
 

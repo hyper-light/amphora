@@ -2164,39 +2164,41 @@ impl Pool {
         if let Some(h) = hint {
             let i = h.index();
             if let Some(frame) = self.frame_loaded(i) {
-                let guard = frame.page.write();
                 if frame.tag.load(Ordering::Acquire) == page {
-                    if let Some(fid) = *guard {
-                        if let Some(slot) = self.slots.get(page) {
-                            let opt = self.slab_frame(fid)?;
-                            let copying = self.copying.load(Ordering::Acquire);
-                            if copying != 0
-                                && self.owes(slot.written.load(Ordering::Acquire), copying)
-                                && slot.copied.load(Ordering::Acquire) != low(copying)
-                            {
-                                self.keep_cow_image(page, slot, opt, copying);
+                    let guard = frame.page.write();
+                    if frame.tag.load(Ordering::Acquire) == page {
+                        if let Some(fid) = *guard {
+                            if let Some(slot) = self.slots.get(page) {
+                                let opt = self.slab_frame(fid)?;
+                                let copying = self.copying.load(Ordering::Acquire);
+                                if copying != 0
+                                    && self.owes(slot.written.load(Ordering::Acquire), copying)
+                                    && slot.copied.load(Ordering::Acquire) != low(copying)
+                                {
+                                    self.keep_cow_image(page, slot, opt, copying);
+                                }
+                                let wl = opt.write_lock_exclusive().ok_or_else(|| {
+                                    LimboError::InternalError(format!(
+                                        "versioned storage: slab frame {} already write-latched",
+                                        fid.index()
+                                    ))
+                                })?;
+                                opt.touch();
+                                frame.touch();
+                                return Ok((
+                                    DirectPageWrite {
+                                        latch: Some(wl),
+                                        frame,
+                                        slot,
+                                        dirty_epoch: &self.dirty_epoch,
+                                        epoch: self.epoch.load(Ordering::Acquire),
+                                        words_written: 0,
+                                        bytes_written: 0,
+                                        _guard: guard,
+                                    },
+                                    Some(h),
+                                ));
                             }
-                            let wl = opt.write_lock_exclusive().ok_or_else(|| {
-                                LimboError::InternalError(format!(
-                                    "versioned storage: slab frame {} already write-latched",
-                                    fid.index()
-                                ))
-                            })?;
-                            opt.touch();
-                            frame.touch();
-                            return Ok((
-                                DirectPageWrite {
-                                    latch: Some(wl),
-                                    frame,
-                                    slot,
-                                    dirty_epoch: &self.dirty_epoch,
-                                    epoch: self.epoch.load(Ordering::Acquire),
-                                    words_written: 0,
-                                    bytes_written: 0,
-                                    _guard: guard,
-                                },
-                                Some(h),
-                            ));
                         }
                     }
                 }

@@ -203,8 +203,8 @@ struct CoalescerState {
     slots: Vec<RequestSlot>,
     free_head: Option<usize>,
     in_use: usize,
-    pending: BTreeMap<WaveKey, PendingBucket>,
-    fifo_order: VecDeque<WaveKey>,
+    pending: BTreeMap<Arc<WaveKey>, PendingBucket>,
+    fifo_order: VecDeque<Arc<WaveKey>>,
     wave_scheduled: bool,
     closed: bool,
 }
@@ -452,9 +452,10 @@ impl CoalescerInner {
                     let (slot_id, generation) = allocate_slot(&mut guard, vals, charge)?;
                     let mut entries = VecDeque::new();
                     entries.push_back((slot_id, generation));
-                    guard.fifo_order.push_back(key.clone());
+                    let shared_key = Arc::new(key.clone());
+                    guard.fifo_order.push_back(Arc::clone(&shared_key));
                     guard.pending.insert(
-                        key.clone(),
+                        shared_key,
                         PendingBucket {
                             entries,
                             _key_charge: key_charge.take(),
@@ -718,10 +719,10 @@ impl CoalescerInner {
         }
     }
 
-    fn drain_next_wave(&self, scratch: &mut WaveScratch) -> Option<(WaveKey, Option<Charge>)> {
+    fn drain_next_wave(&self, scratch: &mut WaveScratch) -> Option<(Arc<WaveKey>, Option<Charge>)> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         while let Some(key) = guard.fifo_order.pop_front() {
-            let Some(bucket) = guard.pending.remove(&key) else {
+            let Some(bucket) = guard.pending.remove(key.as_ref()) else {
                 continue;
             };
             let PendingBucket {
@@ -828,7 +829,7 @@ impl CoalescerInner {
 struct ActiveWaveGuard<'a> {
     inner: Option<Arc<CoalescerInner>>,
     scratch: Option<&'a mut WaveScratch>,
-    key: Option<WaveKey>,
+    key: Option<Arc<WaveKey>>,
     key_charge: Option<Charge>,
 }
 

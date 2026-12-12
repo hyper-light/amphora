@@ -13,10 +13,10 @@
 //! is acted on, and a group started again answers from what it kept, whatever directory it is
 //! started by: never from a router's memory.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 use std::task::{Wake, Waker};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
@@ -24,6 +24,12 @@ use std::time::{Duration, Instant};
 use amphora_api::replication::{Durability, QuorumPolicy, ReplicaConfig};
 use amphora_api::{Consistency, Records as _, Refusal, Rev, Row, SqlResult, Statement, Tx, Write};
 use amphora_engine::storage::MachineProfile;
+use hyper_block::buf::Alignment;
+use hyper_block::file::{Caching, CachingRequest, DeviceFile};
+use hyper_log::{
+    Config as HyperLogConfig, Facts as HyperLogFacts, GroupLog, Log as HyperLog, LogOpener,
+    LogStats, Waits as HyperLogWaits,
+};
 
 use crate::database::{AnswerMax, Database};
 use crate::meter::Counters;
@@ -353,11 +359,38 @@ pub fn room(node: NodeId) -> NodeRoom {
     }
 }
 
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn fnv_extend(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h = (h ^ u64::from(b)).wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
 /// FNV-1a: a key's position stays put from build to build and machine to machine.
 pub(crate) fn fnv_bytes(key: &[u8]) -> u64 {
-    key.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
+    fnv_extend(FNV_OFFSET, key)
+}
+
+/// Exact [`reshard::position_of`] of [`reshard::row_key(namespace, family, key)`] computed in one
+/// streaming pass with zero heap allocation (`data-structures-first`).
+#[inline]
+pub(crate) fn position_of_row_key(namespace: &str, family: &str, key: &[u8]) -> Option<Pos> {
+    let ns_len = u32::try_from(namespace.len()).ok()?;
+    let fam_len = u32::try_from(family.len()).ok()?;
+    let mut h = fnv_extend(FNV_OFFSET, &ns_len.to_le_bytes());
+    h = fnv_extend(h, namespace.as_bytes());
+    h = fnv_extend(h, &fam_len.to_le_bytes());
+    h = fnv_extend(h, family.as_bytes());
+    h = fnv_extend(h, key);
+    h ^= h.wrapping_shr(33);
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h.wrapping_shr(33);
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    Some(h ^ h.wrapping_shr(33))
 }
 
 /// A directory of `n` groups (at least one) on `node`, the `i`th holding the `i`th of `n` equal
@@ -1249,6 +1282,303 @@ impl<E: Engine> Groups<E> {
     }
 }
 
+/// Configuration for one shared per-node [`hyper_log::Log`] (`SharedNodeLogs`): one WAL device
+/// per cluster node shared by all `max_groups` Raft groups hosted on that node, so one
+/// `F_FULLFSYNC` commits every group's writes together (`CP-T1.8`, `docs/design/reshard.md`).
+#[derive(Debug, Clone)]
+pub struct SharedLogConfig {
+    /// Root storage directory (`<data_dir>/node-<id>/shared-raft.log`).
+    pub data_dir: PathBuf,
+    /// Unique non-zero voter node IDs (one shared `hyper_log::Log` is opened per node).
+    pub voters: Vec<NodeId>,
+    /// Admission bound on Raft groups hosted per node (`>= 1`).
+    pub max_groups: usize,
+    /// Largest single Raft entry payload in bytes (`>= 1`).
+    pub largest_entry: usize,
+    /// Per-node WAL disk budget in bytes (must hold at least the persist area + 3 segments).
+    pub disk_bytes: u64,
+    /// Per-node in-memory recent-entry cache budget shared across all groups on the node.
+    pub cache_bytes: u64,
+    /// Adaptive group-commit waiting mode (`Waits::Measured` or `Waits::Never`).
+    pub waits: HyperLogWaits,
+}
+
+impl SharedLogConfig {
+    /// Derives a bounded [`SharedLogConfig`] from the host's process memory limit
+    /// (`crate::memory::limit`) and `largest_entry`, delegating all segment, retention, and queue
+    /// bounds to [`hyper_log::Config::derive`] (`no-picked-constants`).
+    #[must_use]
+    pub fn for_nodes(
+        data_dir: PathBuf,
+        voters: Vec<NodeId>,
+        max_groups: usize,
+        largest_entry: usize,
+        waits: HyperLogWaits,
+    ) -> Self {
+        let groups = max_groups.max(1);
+        let entry = largest_entry.max(1);
+        let entry_u64 = u64::try_from(entry).unwrap_or(u64::MAX);
+        let node_count = u64::try_from(voters.len().max(1)).unwrap_or(1);
+        let per_node_mem = batch_memory(crate::memory::limit())
+            .checked_div(node_count)
+            .unwrap_or(crate::db::PAGE_BYTES);
+        let min_cache = u64::try_from(groups)
+            .unwrap_or(1)
+            .saturating_mul(crate::db::PAGE_BYTES);
+        let cache_bytes = per_node_mem.max(min_cache);
+        // Scale disk ring with `max_groups` so N concurrent groups sharing one WAL never hit
+        // `LogError::Full` between compactions (`hyper-log` allocates segments lazily on demand).
+        let groups_u64 = u64::try_from(groups).unwrap_or(1);
+        let segment_est = entry_u64
+            .saturating_add(crate::db::PAGE_BYTES.saturating_mul(16))
+            .max(crate::db::PAGE_BYTES.saturating_mul(64));
+        let per_group_ring = groups_u64.saturating_mul(entry_u64).saturating_mul(64);
+        let disk_bytes = segment_est
+            .saturating_mul(16)
+            .max(per_group_ring)
+            .max(segment_est.saturating_mul(4));
+        Self {
+            data_dir,
+            voters,
+            max_groups: groups,
+            largest_entry: entry,
+            disk_bytes,
+            cache_bytes,
+            waits,
+        }
+    }
+}
+
+fn open_shared_log_device(log_path: &Path, create: bool) -> Result<DeviceFile, Refusal> {
+    let min_block = Alignment::new(4096)
+        .map_err(|e| Refusal::Unavailable(format!("shared log alignment: {e}")))?;
+    let buffered = DeviceFile::open(log_path, create, CachingRequest::Buffered, min_block)
+        .map_err(|e| {
+            Refusal::Unavailable(format!("opening shared log {}: {e}", log_path.display()))
+        })?;
+    let layout = buffered.layout_block();
+    if layout < min_block {
+        return Ok(buffered);
+    }
+    match DeviceFile::open(log_path, false, CachingRequest::PreferDirect, layout) {
+        Ok(direct) if direct.caching() == Caching::Direct && direct.layout_block() == layout => {
+            Ok(direct)
+        }
+        _ => Ok(buffered),
+    }
+}
+
+fn sync_shared_log_parent(path: &Path) -> Result<(), Refusal> {
+    #[cfg(unix)]
+    {
+        let folder = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        std::fs::File::open(folder)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| Refusal::Unavailable(format!("syncing folder {}: {e}", folder.display())))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+fn derive_shared_log_config(
+    file: &DeviceFile,
+    cfg: &SharedLogConfig,
+) -> Result<HyperLogConfig, Refusal> {
+    let align = file.layout_block();
+    let entry_u64 = u64::try_from(cfg.largest_entry.max(1)).unwrap_or(u64::MAX);
+    let groups_u64 = u64::try_from(cfg.max_groups.max(1)).unwrap_or(1);
+    let cadence_bytes = cfg
+        .cache_bytes
+        .checked_div(groups_u64)
+        .unwrap_or(entry_u64)
+        .max(entry_u64);
+    let cadence_entries = cadence_bytes
+        .checked_div(u64::try_from(std::mem::size_of::<u64>()).unwrap_or(8))
+        .unwrap_or(1)
+        .max(1);
+    let facts = HyperLogFacts {
+        align,
+        sealed: false,
+        largest_entry: cfg.largest_entry,
+        disk_bytes: cfg.disk_bytes,
+        max_groups: cfg.max_groups,
+        cadence_entries,
+        cadence_bytes,
+        uncommitted_entries: cadence_entries,
+        uncommitted_bytes: cadence_bytes,
+        cache_bytes: cfg.cache_bytes,
+    };
+    let mut derived = HyperLogConfig::derive(&facts)
+        .map_err(|e| Refusal::Unavailable(format!("deriving shared hyper-log config: {e}")))?;
+    derived.waits = cfg.waits;
+    Ok(derived)
+}
+
+/// Shared per-node [`hyper_log::Log`] pool: maintains exactly one `hyper_log::Log<DeviceFile>`
+/// per voter node (`3` logs total across a 3-node cluster regardless of group count `N`), so
+/// concurrent writes across all `N` groups coalesce into one per-node flush barrier
+/// (`CP-T1.8`, `docs/design/reshard.md`).
+pub struct SharedNodeLogs {
+    config: SharedLogConfig,
+    logs: BTreeMap<NodeId, HyperLog<DeviceFile>>,
+    openers: BTreeMap<NodeId, LogOpener<DeviceFile>>,
+}
+
+impl SharedNodeLogs {
+    /// Opens or recovers one shared [`hyper_log::Log`] per node in `config.voters` under
+    /// `<data_dir>/node-<id>/shared-raft.log`.
+    pub fn open(config: SharedLogConfig) -> Result<Self, Refusal> {
+        if config.voters.is_empty() {
+            return Err(amphora_api::invalid(
+                "shared node logs",
+                "at least one voter node is required",
+            ));
+        }
+        if config.max_groups == 0 {
+            return Err(amphora_api::invalid(
+                "shared node logs",
+                "max_groups must be at least one",
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        let mut logs = BTreeMap::new();
+        let mut openers = BTreeMap::new();
+        for &node in &config.voters {
+            if node.0 == 0 || !seen.insert(node) {
+                return Err(amphora_api::invalid(
+                    "shared node logs",
+                    "voter node IDs must be unique and non-zero",
+                ));
+            }
+            let dir = config.data_dir.join(format!("node-{}", node.0));
+            std::fs::create_dir_all(&dir).map_err(|e| {
+                Refusal::Unavailable(format!(
+                    "creating shared log directory {}: {e}",
+                    dir.display()
+                ))
+            })?;
+            let path = dir.join("shared-raft.log");
+            let existed = path.exists();
+            let file = open_shared_log_device(&path, !existed)?;
+            let log_cfg = derive_shared_log_config(&file, &config)?;
+            let len = file
+                .len()
+                .map_err(|e| Refusal::Unavailable(format!("shared log length: {e}")))?;
+            let log = if len == 0 {
+                let created = HyperLog::create(file, log_cfg, u128::from(node.0))
+                    .map_err(|e| Refusal::Unavailable(format!("creating shared log: {e}")))?;
+                sync_shared_log_parent(&path)?;
+                created
+            } else {
+                let (reopened, recovery) = HyperLog::open(file, log_cfg, u128::from(node.0))
+                    .map_err(|e| Refusal::Unavailable(format!("reopening shared log: {e}")))?;
+                if !recovery.damaged.is_empty() {
+                    return Err(Refusal::Unavailable(format!(
+                        "shared log for node {} recovered with damaged groups: {:?}",
+                        node.0, recovery.damaged
+                    )));
+                }
+                reopened
+            };
+            openers.insert(node, log.opener());
+            logs.insert(node, log);
+        }
+        Ok(Self {
+            config,
+            logs,
+            openers,
+        })
+    }
+
+    /// Number of per-node shared WAL devices opened (`== voters.len()` regardless of `N` groups).
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.logs.len()
+    }
+
+    /// Configuration used to open this shared WAL pool.
+    #[must_use]
+    pub fn config(&self) -> &SharedLogConfig {
+        &self.config
+    }
+
+    /// Cloneable [`LogOpener`] for `node`, ready to hand to `Database::open_replicated_on_shared_log`.
+    #[must_use]
+    pub fn opener(&self, node: NodeId) -> Option<LogOpener<DeviceFile>> {
+        self.openers.get(&node).cloned()
+    }
+
+    /// Claims an isolated [`GroupLog`] handle on `node`'s shared WAL for `group`.
+    pub fn claim_group(
+        &self,
+        node: NodeId,
+        group: GroupId,
+    ) -> Result<GroupLog<DeviceFile>, Refusal> {
+        let opener = self.openers.get(&node).ok_or_else(|| {
+            amphora_api::invalid("shared node logs", "unknown voter node for shared log")
+        })?;
+        // 1-based group identifier so GroupId(0) maps cleanly to non-zero Raft group id 1.
+        let gid = u128::from(group.0).saturating_add(1);
+        opener.group(gid).map_err(|e| {
+            Refusal::Unavailable(format!(
+                "claiming group {} on node {} shared log: {e}",
+                group.0, node.0
+            ))
+        })
+    }
+
+    /// Reads current [`LogStats`] from `node`'s shared WAL without blocking active I/O.
+    pub fn stats(&self, node: NodeId) -> Result<Box<LogStats>, Refusal> {
+        let opener = self.openers.get(&node).ok_or_else(|| {
+            amphora_api::invalid("shared node logs", "unknown voter node for shared log")
+        })?;
+        opener
+            .stats(None)
+            .map_err(|e| Refusal::Unavailable(format!("reading shared log stats: {e}")))
+    }
+
+    /// Reads [`LogStats`] across every node in the shared WAL pool.
+    pub fn all_stats(&self) -> Result<BTreeMap<NodeId, Box<LogStats>>, Refusal> {
+        let mut out = BTreeMap::new();
+        for (&node, opener) in &self.openers {
+            let st = opener
+                .stats(None)
+                .map_err(|e| Refusal::Unavailable(format!("reading shared log stats: {e}")))?;
+            out.insert(node, st);
+        }
+        Ok(out)
+    }
+
+    /// Sum of durable `sync_data` flushes executed across all nodes' shared logs.
+    pub fn total_flushes(&self) -> Result<u64, Refusal> {
+        let mut total = 0u64;
+        for opener in self.openers.values() {
+            let st = opener
+                .stats(None)
+                .map_err(|e| Refusal::Unavailable(format!("reading shared log stats: {e}")))?;
+            total = total.saturating_add(st.flushes);
+        }
+        Ok(total)
+    }
+
+    /// Flushes pending answers and closes every node's shared [`hyper_log::Log`] cleanly.
+    pub fn close(mut self) -> Result<(), Refusal> {
+        self.openers.clear();
+        for (node, log) in std::mem::take(&mut self.logs) {
+            log.close().map_err(|e| {
+                Refusal::Unavailable(format!("closing shared log for node {}: {e}", node.0))
+            })?;
+        }
+        Ok(())
+    }
+}
+
 /// Configuration for a Multi-Raft horizontal replicated group cluster ([`ReplicatedGroups`]):
 /// `group_count` independent Raft groups (`GroupId(0)..GroupId(group_count - 1)`), each backed by
 /// its own `Versioned` [`Database`] and Raft log across `voters`, with leadership distributed
@@ -1333,6 +1663,91 @@ impl Wake for MemberWaker {
     }
 }
 
+struct CoalescedReply {
+    done: Mutex<Option<Result<Vec<SqlResult>, Refusal>>>,
+    cv: Condvar,
+}
+
+impl CoalescedReply {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: Mutex::new(None),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn complete(&self, res: Result<Vec<SqlResult>, Refusal>) {
+        let mut guard = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(res);
+        self.cv.notify_one();
+    }
+
+    fn wait_until(&self, until: Instant) -> Result<Vec<SqlResult>, Refusal> {
+        let mut guard = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(res) = guard.take() {
+                return res;
+            }
+            let now = Instant::now();
+            if now >= until {
+                return Err(Refusal::Timeout);
+            }
+            let rem = until.saturating_duration_since(now);
+            let (next, _) = self
+                .cv
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+        }
+    }
+}
+
+struct PendingSqlItem {
+    statements: Vec<Statement>,
+    until: Instant,
+    reply: Arc<CoalescedReply>,
+}
+
+struct PipelineState {
+    in_flight: bool,
+    queued_bytes: usize,
+    pending: VecDeque<PendingSqlItem>,
+}
+
+/// Event-driven per-group flat-combining write pipeline (Hendler et al., SPAA 2010):
+/// isolated per Raft group (`no-shared-writes`), zero timers or background threads, bounded by
+/// memory bytes (`no-picked-constants`). The first caller runs immediately; concurrent callers
+/// arriving while a Raft proposal is in flight coalesce into the next single multi-statement batch.
+struct GroupWritePipeline {
+    max_bytes: usize,
+    state: Mutex<PipelineState>,
+}
+
+impl GroupWritePipeline {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes: max_bytes.max(std::mem::size_of::<Statement>()),
+            state: Mutex::new(PipelineState {
+                in_flight: false,
+                queued_bytes: 0,
+                pending: VecDeque::new(),
+            }),
+        }
+    }
+
+    fn statement_bytes(stmts: &[Statement]) -> usize {
+        stmts.iter().fold(0usize, |acc, s| {
+            let params_bytes = s
+                .params
+                .len()
+                .saturating_mul(std::mem::size_of::<amphora_api::Value>());
+            acc.saturating_add(std::mem::size_of::<Statement>())
+                .saturating_add(s.sql.len())
+                .saturating_add(params_bytes)
+        })
+    }
+}
+
 struct ReplicatedGroup {
     id: GroupId,
     voters: Vec<NodeId>,
@@ -1348,6 +1763,7 @@ struct ReplicatedGroup {
     cached_leader: AtomicU64,
     members_epoch: AtomicU64,
     members: RwLock<BTreeMap<NodeId, LiveMember>>,
+    pipeline: GroupWritePipeline,
     wake: Arc<GroupWake>,
     relay: Mutex<Option<JoinHandle<()>>>,
 }
@@ -1410,6 +1826,10 @@ impl ReplicatedGroup {
     ) -> Result<Arc<Self>, Refusal> {
         let voter_u64s: Vec<u64> = config.voters.iter().map(|n| n.0).collect();
         let holding = Holding::owning(Some(span));
+        let group_mem = batch_memory(crate::memory::limit())
+            .checked_div(u64::try_from(config.group_count.max(1)).unwrap_or(1))
+            .unwrap_or(crate::db::PAGE_BYTES);
+        let pipeline_bytes = usize::try_from(group_mem).unwrap_or(usize::MAX);
         let group = Arc::new(Self {
             id,
             voters: config.voters.clone(),
@@ -1425,6 +1845,7 @@ impl ReplicatedGroup {
             cached_leader: AtomicU64::new(0),
             members_epoch: AtomicU64::new(1),
             members: RwLock::new(BTreeMap::new()),
+            pipeline: GroupWritePipeline::new(pipeline_bytes),
             wake: Arc::new(GroupWake::new()),
             relay: Mutex::new(None),
         });
@@ -1718,14 +2139,23 @@ impl ReplicatedGroup {
         Ok(true)
     }
 
-    fn execute_with_retry(
+    fn execute_with_retry_hinted(
         &self,
+        hinted_db: Option<&Database>,
         statements: Vec<Statement>,
         until: Instant,
     ) -> Result<Vec<SqlResult>, Refusal> {
         let attempts = self.voters.len().saturating_mul(2).max(1);
-        for _ in 0..attempts {
-            let (_, db) = self.leader_db(until)?;
+        for attempt in 0..attempts {
+            let owned_db;
+            let db: &Database = if attempt == 0
+                && let Some(fast) = hinted_db
+            {
+                fast
+            } else {
+                owned_db = self.leader_db(until)?.1;
+                &owned_db
+            };
             match db.execute(statements.clone(), until) {
                 Ok(results) => return Ok(results),
                 Err(Refusal::NotLeader { leader }) => {
@@ -1740,8 +2170,153 @@ impl ReplicatedGroup {
         )))
     }
 
-    fn put_record_with_retry(
+    fn execute_with_retry(
         &self,
+        statements: Vec<Statement>,
+        until: Instant,
+    ) -> Result<Vec<SqlResult>, Refusal> {
+        self.execute_with_retry_hinted(None, statements, until)
+    }
+
+    /// Executes `statements` on this group's leader using event-driven flat combining: when no
+    /// proposal is in flight on this group, runs directly on the caller thread; when a proposal is
+    /// in flight, queues onto this group's byte-bounded queue and coalesces into the next single
+    /// multi-statement Raft batch.
+    fn execute_coalesced(
+        &self,
+        hinted_db: Option<&Database>,
+        statements: Vec<Statement>,
+        until: Instant,
+    ) -> Result<Vec<SqlResult>, Refusal> {
+        enum Role {
+            Leader(Vec<Statement>),
+            Waiter(Arc<CoalescedReply>),
+        }
+        let role = {
+            let mut guard = self
+                .pipeline
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !guard.in_flight {
+                guard.in_flight = true;
+                Role::Leader(statements)
+            } else {
+                let bytes = GroupWritePipeline::statement_bytes(&statements);
+                if guard.queued_bytes.saturating_add(bytes) > self.pipeline.max_bytes {
+                    return Err(Refusal::Full {
+                        limit: self.pipeline.max_bytes,
+                    });
+                }
+                guard.queued_bytes = guard.queued_bytes.saturating_add(bytes);
+                let reply = CoalescedReply::new();
+                guard.pending.push_back(PendingSqlItem {
+                    statements,
+                    until,
+                    reply: Arc::clone(&reply),
+                });
+                Role::Waiter(reply)
+            }
+        };
+        let statements = match role {
+            Role::Leader(stmts) => stmts,
+            Role::Waiter(reply) => return reply.wait_until(until),
+        };
+
+        // Guard ensures `in_flight` resets and waiting peers are woken even on early exit.
+        struct CombinerGuard<'a> {
+            pipeline: &'a GroupWritePipeline,
+            armed: bool,
+        }
+        impl Drop for CombinerGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let stranded: Vec<PendingSqlItem> = {
+                    let mut guard = self
+                        .pipeline
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    guard.in_flight = false;
+                    guard.queued_bytes = 0;
+                    guard.pending.drain(..).collect()
+                };
+                for item in stranded {
+                    item.reply.complete(Err(Refusal::Unavailable(
+                        "group combiner exited".to_owned(),
+                    )));
+                }
+            }
+        }
+        let mut combiner = CombinerGuard {
+            pipeline: &self.pipeline,
+            armed: true,
+        };
+        let first_res = self.execute_with_retry_hinted(hinted_db, statements, until);
+
+        // Drain any peers that arrived while our proposal ran into combined multi-statement waves.
+        loop {
+            let batch: Vec<PendingSqlItem> = {
+                let mut guard = self
+                    .pipeline
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if guard.pending.is_empty() {
+                    guard.in_flight = false;
+                    guard.queued_bytes = 0;
+                    break;
+                }
+                guard.queued_bytes = 0;
+                guard.pending.drain(..).collect()
+            };
+            if batch.len() == 1 {
+                if let Some(item) = batch.into_iter().next() {
+                    let res =
+                        self.execute_with_retry_hinted(hinted_db, item.statements, item.until);
+                    item.reply.complete(res);
+                }
+                continue;
+            }
+            let total_stmts: usize = batch.iter().fold(0usize, |acc, item| {
+                acc.saturating_add(item.statements.len())
+            });
+            let mut combined = Vec::with_capacity(total_stmts);
+            let mut max_until = Instant::now();
+            for item in &batch {
+                if item.until > max_until {
+                    max_until = item.until;
+                }
+                combined.extend(item.statements.iter().cloned());
+            }
+            match self.execute_with_retry_hinted(hinted_db, combined, max_until) {
+                Ok(mut all_results) if all_results.len() == total_stmts => {
+                    let mut cursor = all_results.drain(..);
+                    for item in batch {
+                        let count = item.statements.len();
+                        let slice: Vec<SqlResult> = cursor.by_ref().take(count).collect();
+                        item.reply.complete(Ok(slice));
+                    }
+                }
+                Ok(_) | Err(_) => {
+                    // Isolate per-client SQL errors or leader shifts by replaying individually.
+                    for item in batch {
+                        let res =
+                            self.execute_with_retry_hinted(hinted_db, item.statements, item.until);
+                        item.reply.complete(res);
+                    }
+                }
+            }
+        }
+        combiner.armed = false;
+        first_res
+    }
+
+    fn put_record_with_retry_hinted(
+        &self,
+        hinted_db: Option<&Database>,
         namespace: &str,
         family: &str,
         key: &[u8],
@@ -1749,16 +2324,57 @@ impl ReplicatedGroup {
         until: Instant,
     ) -> Result<Rev, Refusal> {
         let attempts = self.voters.len().saturating_mul(2).max(1);
-        let tx = Tx {
-            conds: Vec::new(),
-            writes: vec![Write::Put {
-                family: family.to_owned(),
-                key: key.to_vec(),
-                value: value.to_vec(),
-            }],
-        };
-        for _ in 0..attempts {
-            let (_, db) = self.leader_db(until)?;
+        for attempt in 0..attempts {
+            let owned_db;
+            let db: &Database = if attempt == 0
+                && let Some(fast) = hinted_db
+            {
+                fast
+            } else {
+                owned_db = self.leader_db(until)?.1;
+                &owned_db
+            };
+            let ns = db.namespace(namespace)?;
+            let tx = Tx {
+                conds: Vec::new(),
+                writes: vec![Write::Put {
+                    family: family.to_owned(),
+                    key: key.to_vec(),
+                    value: value.to_vec(),
+                }],
+            };
+            match ns.commit(tx, until) {
+                Ok(rev) => return Ok(rev),
+                Err(Refusal::NotLeader { leader }) => {
+                    self.refresh_leader(leader, until)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(Refusal::Unavailable(format!(
+            "group {} leadership did not stabilize before retry budget",
+            self.id.0
+        )))
+    }
+
+    fn commit_tx_with_retry_hinted(
+        &self,
+        hinted_db: Option<&Database>,
+        namespace: &str,
+        tx: &Tx,
+        until: Instant,
+    ) -> Result<Rev, Refusal> {
+        let attempts = self.voters.len().saturating_mul(2).max(1);
+        for attempt in 0..attempts {
+            let owned_db;
+            let db: &Database = if attempt == 0
+                && let Some(fast) = hinted_db
+            {
+                fast
+            } else {
+                owned_db = self.leader_db(until)?.1;
+                &owned_db
+            };
             let ns = db.namespace(namespace)?;
             match ns.commit(tx.clone(), until) {
                 Ok(rev) => return Ok(rev),
@@ -1774,16 +2390,25 @@ impl ReplicatedGroup {
         )))
     }
 
-    fn get_record_with_retry(
+    fn get_record_with_retry_hinted(
         &self,
+        hinted_db: Option<&Database>,
         namespace: &str,
         family: &str,
         key: &[u8],
         until: Instant,
     ) -> Result<Option<Row>, Refusal> {
         let attempts = self.voters.len().saturating_mul(2).max(1);
-        for _ in 0..attempts {
-            let (_, db) = self.leader_db(until)?;
+        for attempt in 0..attempts {
+            let owned_db;
+            let db: &Database = if attempt == 0
+                && let Some(fast) = hinted_db
+            {
+                fast
+            } else {
+                owned_db = self.leader_db(until)?.1;
+                &owned_db
+            };
             let ns = db.namespace(namespace)?;
             match ns.get(family, key, Consistency::Linearizable, until) {
                 Ok(row) => return Ok(row),
@@ -1840,12 +2465,23 @@ impl Drop for StartedGroups {
     }
 }
 
+/// Cached per-group leader handle captured by [`GroupRouter`] so steady-state routed calls avoid
+/// `RwLock` acquisition, `BTreeMap` lookup, and `Database` refcount churn (`no-shared-writes`).
+#[derive(Clone)]
+struct CachedGroupLeader {
+    members_epoch: u64,
+    leader_id: u64,
+    db: Option<Database>,
+}
+
 /// Lock-free per-caller snapshot of [`ReplicatedGroups`]'s directory and group handles so
-/// concurrent writers across `N` Raft groups share zero directory locks (`no-shared-writes`).
+/// concurrent writers across `N` Raft groups share zero directory or leader-table locks
+/// (`no-shared-writes`).
 #[derive(Clone)]
 pub struct GroupRouter {
     directory: Arc<Directory>,
     groups: Arc<[Arc<ReplicatedGroup>]>,
+    leaders: Arc<[CachedGroupLeader]>,
 }
 
 impl GroupRouter {
@@ -1859,21 +2495,38 @@ impl GroupRouter {
     /// authoritative [`Holding`], returning [`Refused::Away`] if the snapshot is stale or the span
     /// is fenced.
     pub fn route_key(&self, key: &[u8]) -> Result<GroupId, Refused> {
-        let pos = reshard::position_of(key);
-        let group_id = self.directory.owner(pos).ok_or(Refused::Groups)?;
-        let idx = usize::try_from(group_id.0).map_err(|_| Refused::Away(Away::Elsewhere))?;
-        let group = self.groups.get(idx).ok_or(Refused::Away(Away::Elsewhere))?;
-        group.check_holding(pos)?;
-        Ok(group_id)
+        self.resolve_pos(reshard::position_of(key))
+            .map(|(gid, _, _)| gid)
     }
 
-    fn resolve_group(&self, key: &[u8]) -> Result<(GroupId, &Arc<ReplicatedGroup>), Refused> {
-        let pos = reshard::position_of(key);
+    #[inline]
+    fn resolve_pos(&self, pos: Pos) -> Result<(GroupId, usize, &Arc<ReplicatedGroup>), Refused> {
         let group_id = self.directory.owner(pos).ok_or(Refused::Groups)?;
         let idx = usize::try_from(group_id.0).map_err(|_| Refused::Away(Away::Elsewhere))?;
         let group = self.groups.get(idx).ok_or(Refused::Away(Away::Elsewhere))?;
         group.check_holding(pos)?;
-        Ok((group_id, group))
+        Ok((group_id, idx, group))
+    }
+
+    #[inline]
+    fn resolve_group(
+        &self,
+        key: &[u8],
+    ) -> Result<(GroupId, usize, &Arc<ReplicatedGroup>), Refused> {
+        self.resolve_pos(reshard::position_of(key))
+    }
+
+    #[inline]
+    fn cached_leader_db(&self, idx: usize, group: &ReplicatedGroup) -> Option<&Database> {
+        let entry = self.leaders.get(idx)?;
+        if entry.leader_id != 0
+            && group.members_epoch.load(Ordering::Acquire) == entry.members_epoch
+            && group.cached_leader.load(Ordering::Acquire) == entry.leader_id
+        {
+            entry.db.as_ref()
+        } else {
+            None
+        }
     }
 
     /// Routes a single-group Records transaction (`Tx`) directly to the owning Raft group's
@@ -1885,18 +2538,18 @@ impl GroupRouter {
         tx: &Tx,
         until: Instant,
     ) -> Result<(GroupId, Rev), ReplicatedGroupError> {
-        let mut target: Option<(GroupId, &Arc<ReplicatedGroup>)> = None;
+        let mut target: Option<(GroupId, usize, &Arc<ReplicatedGroup>)> = None;
         let mut check_key = |family: &str, key: &[u8]| -> Result<(), ReplicatedGroupError> {
-            let routing_key = reshard::row_key(namespace, family, key).ok_or_else(|| {
+            let pos = position_of_row_key(namespace, family, key).ok_or_else(|| {
                 ReplicatedGroupError::Replica(amphora_api::invalid(
                     "routing key",
                     "namespace or family exceeds u32 length",
                 ))
             })?;
-            let (gid, grp) = self.resolve_group(&routing_key)?;
+            let (gid, idx, grp) = self.resolve_pos(pos)?;
             match target {
-                None => target = Some((gid, grp)),
-                Some((prev, _)) if prev == gid => {}
+                None => target = Some((gid, idx, grp)),
+                Some((prev, _, _)) if prev == gid => {}
                 Some(_) => return Err(ReplicatedGroupError::Routed(Refused::Groups)),
             }
             Ok(())
@@ -1916,32 +2569,17 @@ impl GroupRouter {
             };
             check_key(family, key)?;
         }
-        let (group_id, group) = match target {
+        let (group_id, idx, group) = match target {
             Some(found) => found,
             None => self.resolve_group(&[])?,
         };
-        let attempts = group.voters.len().saturating_mul(2).max(1);
-        for _ in 0..attempts {
-            let (_, db) = group.leader_db(until)?;
-            let ns = db.namespace(namespace)?;
-            match ns.commit(tx.clone(), until) {
-                Ok(rev) => return Ok((group_id, rev)),
-                Err(Refusal::NotLeader { leader }) => {
-                    group.refresh_leader(leader, until)?;
-                }
-                Err(err) => return Err(ReplicatedGroupError::Replica(err)),
-            }
-        }
-        Err(ReplicatedGroupError::Replica(Refusal::Unavailable(
-            format!(
-                "group {} leadership did not stabilize before retry budget",
-                group_id.0
-            ),
-        )))
+        let fast = self.cached_leader_db(idx, group);
+        let rev = group.commit_tx_with_retry_hinted(fast, namespace, tx, until)?;
+        Ok((group_id, rev))
     }
 
     /// Routes a single-group Records write directly to the owning Raft group's leader with zero
-    /// cross-group coordination.
+    /// cross-group coordination and zero routing-key heap allocation.
     pub fn put_record(
         &self,
         namespace: &str,
@@ -1950,15 +2588,97 @@ impl GroupRouter {
         value: &[u8],
         until: Instant,
     ) -> Result<(GroupId, Rev), ReplicatedGroupError> {
-        let routing_key = reshard::row_key(namespace, family, key).ok_or_else(|| {
+        let pos = position_of_row_key(namespace, family, key).ok_or_else(|| {
             ReplicatedGroupError::Replica(amphora_api::invalid(
                 "routing key",
                 "namespace or family exceeds u32 length",
             ))
         })?;
-        let (group_id, group) = self.resolve_group(&routing_key)?;
-        let rev = group.put_record_with_retry(namespace, family, key, value, until)?;
+        let (group_id, idx, group) = self.resolve_pos(pos)?;
+        let fast = self.cached_leader_db(idx, group);
+        let rev = group.put_record_with_retry_hinted(fast, namespace, family, key, value, until)?;
         Ok((group_id, rev))
+    }
+
+    /// Routes a batch of Records writes by `(namespace, family, key)` into per-group batches
+    /// (validating every key against its group's authoritative [`Holding`] first), then commits
+    /// each touched group in one Raft proposal (running distinct groups in parallel when `> 1`).
+    pub fn put_records_batch(
+        &self,
+        namespace: &str,
+        family: &str,
+        entries: &[(&[u8], &[u8])],
+        until: Instant,
+    ) -> Result<BTreeMap<GroupId, Rev>, ReplicatedGroupError> {
+        if entries.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut by_group: BTreeMap<usize, (GroupId, Vec<Write>)> = BTreeMap::new();
+        for &(key, value) in entries {
+            let pos = position_of_row_key(namespace, family, key).ok_or_else(|| {
+                ReplicatedGroupError::Replica(amphora_api::invalid(
+                    "routing key",
+                    "namespace or family exceeds u32 length",
+                ))
+            })?;
+            let (gid, idx, _) = self.resolve_pos(pos)?;
+            let slot = by_group.entry(idx).or_insert_with(|| (gid, Vec::new()));
+            slot.1.push(Write::Put {
+                family: family.to_owned(),
+                key: key.to_vec(),
+                value: value.to_vec(),
+            });
+        }
+        if by_group.len() == 1 {
+            let mut out = BTreeMap::new();
+            if let Some((idx, (gid, writes))) = by_group.into_iter().next() {
+                let group = self
+                    .groups
+                    .get(idx)
+                    .ok_or(ReplicatedGroupError::Routed(Refused::Away(Away::Elsewhere)))?;
+                let fast = self.cached_leader_db(idx, group);
+                let tx = Tx {
+                    conds: Vec::new(),
+                    writes,
+                };
+                let rev = group.commit_tx_with_retry_hinted(fast, namespace, &tx, until)?;
+                out.insert(gid, rev);
+            }
+            return Ok(out);
+        }
+        let results: Vec<Result<(GroupId, Rev), ReplicatedGroupError>> = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(by_group.len());
+            for (idx, (gid, writes)) in by_group {
+                let Some(group) = self.groups.get(idx) else {
+                    continue;
+                };
+                let fast = self.cached_leader_db(idx, group);
+                let tx = Tx {
+                    conds: Vec::new(),
+                    writes,
+                };
+                handles.push(scope.spawn(move || {
+                    let rev = group.commit_tx_with_retry_hinted(fast, namespace, &tx, until)?;
+                    Ok((gid, rev))
+                }));
+            }
+            let mut gathered = Vec::with_capacity(handles.len());
+            for handle in handles {
+                match handle.join() {
+                    Ok(res) => gathered.push(res),
+                    Err(_) => gathered.push(Err(ReplicatedGroupError::Replica(
+                        Refusal::Unavailable("group batch worker panicked".to_owned()),
+                    ))),
+                }
+            }
+            gathered
+        });
+        let mut out = BTreeMap::new();
+        for res in results {
+            let (gid, rev) = res?;
+            out.insert(gid, rev);
+        }
+        Ok(out)
     }
 
     /// Routes a linearizable single-key Records read directly to the owning Raft group's leader.
@@ -1969,14 +2689,15 @@ impl GroupRouter {
         key: &[u8],
         until: Instant,
     ) -> Result<(GroupId, Option<Row>), ReplicatedGroupError> {
-        let routing_key = reshard::row_key(namespace, family, key).ok_or_else(|| {
+        let pos = position_of_row_key(namespace, family, key).ok_or_else(|| {
             ReplicatedGroupError::Replica(amphora_api::invalid(
                 "routing key",
                 "namespace or family exceeds u32 length",
             ))
         })?;
-        let (group_id, group) = self.resolve_group(&routing_key)?;
-        let row = group.get_record_with_retry(namespace, family, key, until)?;
+        let (group_id, idx, group) = self.resolve_pos(pos)?;
+        let fast = self.cached_leader_db(idx, group);
+        let row = group.get_record_with_retry_hinted(fast, namespace, family, key, until)?;
         Ok((group_id, row))
     }
 
@@ -1988,8 +2709,24 @@ impl GroupRouter {
         statements: Vec<Statement>,
         until: Instant,
     ) -> Result<(GroupId, Vec<SqlResult>), ReplicatedGroupError> {
-        let (group_id, group) = self.resolve_group(routing_key)?;
-        let results = group.execute_with_retry(statements, until)?;
+        let (group_id, idx, group) = self.resolve_group(routing_key)?;
+        let fast = self.cached_leader_db(idx, group);
+        let results = group.execute_with_retry_hinted(fast, statements, until)?;
+        Ok((group_id, results))
+    }
+
+    /// Routes a single-group SQL statement batch through that group's pure event-driven
+    /// flat-combining write pipeline so concurrent callers targeting the same group coalesce into
+    /// one multi-statement Raft proposal while a prior proposal is in flight.
+    pub fn execute_routed_coalesced(
+        &self,
+        routing_key: &[u8],
+        statements: Vec<Statement>,
+        until: Instant,
+    ) -> Result<(GroupId, Vec<SqlResult>), ReplicatedGroupError> {
+        let (group_id, idx, group) = self.resolve_group(routing_key)?;
+        let fast = self.cached_leader_db(idx, group);
+        let results = group.execute_coalesced(fast, statements, until)?;
         Ok((group_id, results))
     }
 }
@@ -2004,6 +2741,7 @@ pub struct ReplicatedGroups {
     config: ReplicatedGroupsConfig,
     directory: RwLock<Arc<Directory>>,
     groups: Arc<[Arc<ReplicatedGroup>]>,
+    shared_logs: Option<Arc<SharedNodeLogs>>,
 }
 
 impl ReplicatedGroups {
@@ -2011,6 +2749,26 @@ impl ReplicatedGroups {
     /// starts pure event-driven per-group Raft relays, waits for initial elections, and balances
     /// leadership evenly across all nodes via [`crate::placement::shard_manager::rebalance`].
     pub fn open(config: ReplicatedGroupsConfig, until: Instant) -> Result<Self, Refusal> {
+        Self::open_inner(config, None, until)
+    }
+
+    /// Opens a Multi-Raft cluster alongside one shared per-node [`hyper_log::Log`] per voter node
+    /// (`SharedNodeLogs`), ready to attach every group's replica onto its node's shared WAL opener
+    /// (`node_log_opener`) so all `N` groups on a node share one `F_FULLFSYNC` barrier.
+    pub fn open_shared_logs(
+        config: ReplicatedGroupsConfig,
+        shared_log_config: SharedLogConfig,
+        until: Instant,
+    ) -> Result<Self, Refusal> {
+        let shared = Arc::new(SharedNodeLogs::open(shared_log_config)?);
+        Self::open_inner(config, Some(shared), until)
+    }
+
+    fn open_inner(
+        config: ReplicatedGroupsConfig,
+        shared_logs: Option<Arc<SharedNodeLogs>>,
+        until: Instant,
+    ) -> Result<Self, Refusal> {
         if config.group_count == 0 {
             return Err(amphora_api::invalid(
                 "multi-raft group count",
@@ -2079,10 +2837,24 @@ impl ReplicatedGroups {
             config,
             directory: RwLock::new(Arc::new(directory)),
             groups: groups.into_arc(),
+            shared_logs,
         };
         let _ = cluster.wait_all_leaders(until)?;
         let _ = cluster.rebalance_leaders(until)?;
         Ok(cluster)
+    }
+
+    /// Shared per-node WAL pool attached via [`Self::open_shared_logs`], if present.
+    #[must_use]
+    pub fn shared_logs(&self) -> Option<&Arc<SharedNodeLogs>> {
+        self.shared_logs.as_ref()
+    }
+
+    /// Cloneable [`LogOpener`] for `node`'s shared per-node WAL, if opened via
+    /// [`Self::open_shared_logs`].
+    #[must_use]
+    pub fn node_log_opener(&self, node: NodeId) -> Option<LogOpener<DeviceFile>> {
+        self.shared_logs.as_ref()?.opener(node)
     }
 
     /// Number of independent Raft groups managed by this router.
@@ -2129,8 +2901,8 @@ impl ReplicatedGroups {
         Ok(())
     }
 
-    /// Captures a lock-free per-thread [`GroupRouter`] snapshot for zero-contention concurrent
-    /// routed writes and reads.
+    /// Captures a lock-free per-thread [`GroupRouter`] snapshot with cached leader handles for
+    /// zero-contention concurrent routed writes and reads.
     #[must_use]
     pub fn router(&self) -> GroupRouter {
         let directory = Arc::clone(
@@ -2139,9 +2911,28 @@ impl ReplicatedGroups {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner),
         );
+        let leaders: Vec<CachedGroupLeader> = self
+            .groups
+            .iter()
+            .map(|group| {
+                let members_epoch = group.members_epoch.load(Ordering::Acquire);
+                let leader_id = group.cached_leader.load(Ordering::Acquire);
+                let db = if leader_id != 0 {
+                    group.member_db(NodeId(leader_id))
+                } else {
+                    None
+                };
+                CachedGroupLeader {
+                    members_epoch,
+                    leader_id,
+                    db,
+                }
+            })
+            .collect();
         GroupRouter {
             directory,
             groups: Arc::clone(&self.groups),
+            leaders: Arc::from(leaders),
         }
     }
 
@@ -2564,5 +3355,86 @@ mod tests {
             batch_memory(None),
             u64::try_from(crate::db::default_pages(None)).unwrap() * crate::db::PAGE_BYTES
         );
+    }
+
+    /// W18B (`data-structures-first`): zero-alloc streaming `position_of_row_key` must match
+    /// `reshard::position_of(&reshard::row_key(...))` bit-for-bit across empty, short, and long
+    /// namespaces, families, and binary keys.
+    #[test]
+    fn w18b_position_of_row_key_matches_allocating_row_key_exactly() {
+        let namespaces = ["", "a", "app", "kiln.prod.us-east-1"];
+        let families = ["", "kv", "accounts", "pgbench_history_v19"];
+        for ns in namespaces {
+            for fam in families {
+                for len in [0usize, 1, 7, 8, 16, 63, 129] {
+                    let key: Vec<u8> = (0..len)
+                        .map(|i| u8::try_from((i * 31 + ns.len() + fam.len()) & 0xff).unwrap())
+                        .collect();
+                    let expected = reshard::position_of(&reshard::row_key(ns, fam, &key).unwrap());
+                    let actual = position_of_row_key(ns, fam, &key).unwrap();
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch for ns={ns:?} fam={fam:?} len={len}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// W18B (`CP-T1.8`): `SharedNodeLogs` opens exactly one `hyper_log::Log` per voter node,
+    /// commits durable entries across multiple `GroupLog`s sharing one device, and recovers every
+    /// group's exact log tail after close and reopen.
+    #[test]
+    fn w18b_shared_node_logs_commits_and_recovers_multiple_groups_on_one_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let voters = vec![NodeId(1), NodeId(2), NodeId(3)];
+        let cfg = SharedLogConfig::for_nodes(
+            dir.path().to_path_buf(),
+            voters.clone(),
+            6,
+            64 * 1024,
+            HyperLogWaits::Never,
+        );
+        {
+            let logs = SharedNodeLogs::open(cfg.clone()).unwrap();
+            assert_eq!(logs.node_count(), 3);
+            for &node in &voters {
+                for g in 0..6u64 {
+                    let mut gl = logs.claim_group(node, GroupId(g)).unwrap();
+                    let payload = format!("node-{}-group-{g}", node.0).into_bytes();
+                    gl.write(hyper_log::Update {
+                        entries: Some(hyper_log::Entries {
+                            first: 1,
+                            entries: vec![hyper_log::Entry {
+                                term: 1,
+                                bytes: payload,
+                            }],
+                        }),
+                        ..hyper_log::Update::default()
+                    })
+                    .unwrap();
+                }
+            }
+            assert!(logs.total_flushes().unwrap() >= 3);
+            logs.close().unwrap();
+        }
+
+        // Reopen from disk and verify every group on every node recovered intact.
+        let reopened = SharedNodeLogs::open(cfg).unwrap();
+        for &node in &voters {
+            for g in 0..6u64 {
+                let gl = reopened.claim_group(node, GroupId(g)).unwrap();
+                let view = gl.view().unwrap().expect("group must recover after reopen");
+                assert_eq!(view.last, 1);
+                let mut fetched = hyper_log::Fetched::new();
+                fetched = gl
+                    .fetch(1, 2, hyper_log::Page::payload(64 * 1024), fetched)
+                    .unwrap();
+                let (term, bytes) = fetched.get(0).expect("entry 1 must recover");
+                assert_eq!(term, 1);
+                assert_eq!(bytes, format!("node-{}-group-{g}", node.0).as_bytes());
+            }
+        }
+        reopened.close().unwrap();
     }
 }

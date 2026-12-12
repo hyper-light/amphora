@@ -207,6 +207,7 @@ fn decode_hint(raw: u32) -> Option<FrameId> {
 /// (`sep_keys` separate from `sep_children` and route-embedded `FrameId` hints) for zero-lock,
 /// zero-fence inner routing in [`Descender`], reusing buffers in place across version refreshes.
 struct FastInnerPage {
+    owner_uid: u64,
     version: u64,
     validated_gen: u64,
     level: u8,
@@ -349,6 +350,7 @@ impl FastInnerPage {
 
     fn empty() -> Self {
         Self {
+            owner_uid: 0,
             version: u64::MAX,
             validated_gen: 0,
             level: 0,
@@ -485,17 +487,42 @@ struct Fences {
     high: Option<u64>,
 }
 
-/// Per-descender flat inner-page routing cache validated lazily per page by frame version so a
-/// leaf split anywhere in the tree never drops unchanged root/inner entries or reallocates `Vec`s.
-struct FastInnerCache {
+/// Saved per-tree routing state preserved across multi-table transactions so alternating across
+/// tables/indexes (`pgbench_accounts` <-> `pgbench_history`, joins, secondary indexes) never wipes
+/// parsed inner pages, leaf `FrameId` hints, or `last_write_leaf` hints.
+struct SavedTreeFast {
     tree_uid: u64,
     epoch: u64,
     root_page: u64,
     validation_gen: u64,
     root_entry: Option<FastInnerPage>,
+    last_leaf: Option<CachedLeaf>,
+    last_read_leaf: Option<CachedReadLeaf>,
+    last_write_leaf: (u64, Option<PoolFrameHint>, u16),
+}
+
+impl SavedTreeFast {
+    fn heap_bytes(&self) -> usize {
+        self.root_entry
+            .as_ref()
+            .map_or(0, FastInnerPage::heap_bytes)
+    }
+}
+
+/// Per-descender multi-tree flat inner-page routing cache validated lazily per page by frame
+/// version so neither leaf splits nor alternating across tables drop unchanged inner entries.
+struct FastInnerCache {
+    tree_uid: u64,
+    epoch: u64,
+    root_page: u64,
+    validation_gen: u64,
+    next_vgen: u64,
+    root_entry: Option<FastInnerPage>,
     pages: FxHashMap<u64, FastInnerPage>,
     last_leaf: Option<CachedLeaf>,
     last_read_leaf: Option<CachedReadLeaf>,
+    last_write_leaf: (u64, Option<PoolFrameHint>, u16),
+    saved: Vec<SavedTreeFast>,
 }
 
 impl FastInnerCache {
@@ -512,10 +539,20 @@ impl FastInnerCache {
             .pages
             .values()
             .fold(0usize, |n, p| n.saturating_add(p.heap_bytes()));
+        let saved_table = self
+            .saved
+            .capacity()
+            .saturating_mul(std::mem::size_of::<SavedTreeFast>());
+        let saved_roots = self
+            .saved
+            .iter()
+            .fold(0usize, |n, s| n.saturating_add(s.heap_bytes()));
         std::mem::size_of::<Self>()
             .saturating_add(root)
             .saturating_add(pages_table)
             .saturating_add(pages_vecs)
+            .saturating_add(saved_table)
+            .saturating_add(saved_roots)
     }
 
     fn new(tree_uid: u64, epoch: u64, root_page: u64) -> Self {
@@ -524,25 +561,61 @@ impl FastInnerCache {
             epoch,
             root_page,
             validation_gen: 1,
+            next_vgen: 2,
             root_entry: None,
             pages: FxHashMap::default(),
             last_leaf: None,
             last_read_leaf: None,
+            last_write_leaf: (0, None, u16::MAX),
+            saved: Vec::new(),
         }
     }
 
     #[inline]
-    fn sync_epoch(&mut self, tree_uid: u64, epoch: u64, root_page: u64) {
+    fn alloc_vgen(&mut self) -> u64 {
+        let g = self.next_vgen;
+        self.next_vgen = self.next_vgen.wrapping_add(1).max(1);
+        g
+    }
+
+    #[inline]
+    fn sync_epoch(&mut self, tree_uid: u64, epoch: u64, root_page: u64) -> bool {
         if self.tree_uid != tree_uid {
-            self.tree_uid = tree_uid;
-            self.epoch = epoch;
-            self.root_page = root_page;
-            self.validation_gen = 1;
-            self.root_entry = None;
-            self.pages.clear();
-            self.last_leaf = None;
-            self.last_read_leaf = None;
-            return;
+            let outgoing = SavedTreeFast {
+                tree_uid: self.tree_uid,
+                epoch: self.epoch,
+                root_page: self.root_page,
+                validation_gen: self.validation_gen,
+                root_entry: self.root_entry.take(),
+                last_leaf: self.last_leaf.take(),
+                last_read_leaf: self.last_read_leaf.take(),
+                last_write_leaf: self.last_write_leaf,
+            };
+            if let Some(slot) = self.saved.iter_mut().find(|s| s.tree_uid == tree_uid) {
+                let incoming = std::mem::replace(slot, outgoing);
+                self.tree_uid = incoming.tree_uid;
+                self.epoch = incoming.epoch;
+                self.root_page = incoming.root_page;
+                self.validation_gen = incoming.validation_gen;
+                self.root_entry = incoming.root_entry;
+                self.last_leaf = incoming.last_leaf;
+                self.last_read_leaf = incoming.last_read_leaf;
+                self.last_write_leaf = incoming.last_write_leaf;
+            } else {
+                if self.saved.len() >= COPIES {
+                    self.saved.clear();
+                }
+                self.saved.push(outgoing);
+                self.tree_uid = tree_uid;
+                self.epoch = epoch;
+                self.root_page = root_page;
+                self.validation_gen = self.alloc_vgen();
+                self.root_entry = None;
+                self.last_leaf = None;
+                self.last_read_leaf = None;
+                self.last_write_leaf = (0, None, u16::MAX);
+                return true;
+            }
         }
         if self.root_page != root_page {
             self.root_entry = None;
@@ -550,13 +623,15 @@ impl FastInnerCache {
             self.last_read_leaf = None;
             self.root_page = root_page;
             self.epoch = epoch;
-            self.validation_gen = self.validation_gen.wrapping_add(1).max(1);
-            return;
+            self.validation_gen = self.alloc_vgen();
+            return true;
         }
         if self.epoch != epoch {
             self.epoch = epoch;
-            self.validation_gen = self.validation_gen.wrapping_add(1).max(1);
+            self.validation_gen = self.alloc_vgen();
+            return true;
         }
+        false
     }
 
     #[inline]
@@ -669,6 +744,35 @@ impl Descender {
     #[inline]
     fn scratch_mut(&mut self) -> (&mut [u8; page::MAX_CELL], &mut [u8; page::MAX_CELL]) {
         (&mut self.scratch.key, &mut self.scratch.val)
+    }
+
+    #[inline]
+    fn last_write_leaf_for(&self, tree_uid: u64, leaf: u64) -> (Option<PoolFrameHint>, u16) {
+        if self.last_write_leaf.0 == tree_uid && self.last_write_leaf.1 == leaf {
+            return (self.last_write_leaf.2, self.last_write_leaf.3);
+        }
+        if let Some(cache) = self.fast_inner.as_ref() {
+            if cache.tree_uid == tree_uid && cache.last_write_leaf.0 == leaf {
+                return (cache.last_write_leaf.1, cache.last_write_leaf.2);
+            }
+        }
+        (None, u16::MAX)
+    }
+
+    #[inline]
+    fn record_write_leaf(
+        &mut self,
+        tree_uid: u64,
+        leaf: u64,
+        frame_hint: Option<PoolFrameHint>,
+        ins_idx: u16,
+    ) {
+        self.last_write_leaf = (tree_uid, leaf, frame_hint, ins_idx);
+        if let Some(cache) = self.fast_inner.as_mut() {
+            if cache.tree_uid == tree_uid {
+                cache.last_write_leaf = (leaf, frame_hint, ins_idx);
+            }
+        }
     }
 
     #[inline]
@@ -998,35 +1102,43 @@ fn parse_fast_inner_slice_into(p: &[u8], dst: &mut FastInnerPage) -> Result<bool
 }
 
 /// Refreshes `dst` in place (reusing SoA buffers with zero heap allocation) only when `page`'s
-/// own frame version changed since `dst.version`. Returns `Ok(true)` if `dst` holds a valid
-/// 8-byte inner page for `validation_gen`, `Ok(false)` if `page` is a leaf or non-8-byte inner.
+/// own frame version or owning tree changed since `dst.version`. Returns `Ok(true)` if `dst` holds
+/// a valid 8-byte inner page for `(tree_uid, validation_gen)`, `Ok(false)` if `page` is a leaf or
+/// non-8-byte inner.
 #[inline]
 fn ensure_fast_inner_page(
     pool: &Pool,
+    tree_uid: u64,
     page: u64,
     validation_gen: u64,
     dst: &mut FastInnerPage,
 ) -> Result<bool> {
-    if dst.validated_gen == validation_gen {
+    if dst.owner_uid == tree_uid && dst.validated_gen == validation_gen {
         return Ok(true);
     }
-    if dst.version != u64::MAX {
+    if dst.owner_uid == tree_uid && dst.version != u64::MAX {
         let cur_ver = pool.version(page)?;
         if cur_ver == dst.version {
             dst.validated_gen = validation_gen;
             return Ok(true);
         }
     }
-    let page_hint = decode_hint(dst.page_hint);
+    let page_hint = if dst.owner_uid == tree_uid {
+        decode_hint(dst.page_hint)
+    } else {
+        None
+    };
     if let Some((ok, ver, fid)) = pool.try_read_optimistic_hinted(page, page_hint, |snap| {
         parse_fast_inner_snap_into(snap, dst)
     })? {
         if ok {
+            dst.owner_uid = tree_uid;
             dst.page_hint = fid.index();
             dst.version = ver;
             dst.validated_gen = validation_gen;
             return Ok(true);
         }
+        dst.owner_uid = 0;
         dst.page_hint = UNHINTED_FRAME;
         dst.version = u64::MAX;
         dst.validated_gen = 0;
@@ -1034,11 +1146,13 @@ fn ensure_fast_inner_page(
     }
     let r = pool.read(page)?;
     if parse_fast_inner_slice_into(&r, dst)? {
+        dst.owner_uid = tree_uid;
         dst.page_hint = UNHINTED_FRAME;
         dst.version = r.version();
         dst.validated_gen = validation_gen;
         Ok(true)
     } else {
+        dst.owner_uid = 0;
         dst.page_hint = UNHINTED_FRAME;
         dst.version = u64::MAX;
         dst.validated_gen = 0;
@@ -2509,7 +2623,10 @@ impl Tree {
         if let Some(cache) = d.fast_inner.as_ref() {
             if cache.tree_uid == self.uid && cache.root_page == root {
                 if let Some(cached) = cache.last_read_leaf {
-                    if cached.contains_bounds(target_be) {
+                    if cached.contains_bounds(target_be)
+                        && (cached.high_be.is_some()
+                            || cache.epoch == self.inner_epoch.load(Ordering::Acquire))
+                    {
                         let fences = Fences {
                             low: cached.low_be,
                             high: cached.high_be,
@@ -2528,7 +2645,21 @@ impl Tree {
         let cache = d
             .fast_inner
             .get_or_insert_with(|| Box::new(FastInnerCache::new(self.uid, epoch, root)));
-        cache.sync_epoch(self.uid, epoch, root);
+        let epoch_changed = cache.sync_epoch(self.uid, epoch, root);
+        if let Some(cached) = cache.last_read_leaf {
+            if cached.contains_bounds(target_be) && (cached.high_be.is_some() || !epoch_changed) {
+                let fences = Fences {
+                    low: cached.low_be,
+                    high: cached.high_be,
+                };
+                return Ok(Some((
+                    cached.leaf_page,
+                    fences,
+                    cached.frame_hint,
+                    LeafHintLoc::None,
+                )));
+            }
+        }
         let vgen = cache.validation_gen;
         let mut page = root;
         let mut cur_low: Option<u64> = None;
@@ -2538,7 +2669,7 @@ impl Tree {
                 let is_root = page == cache.root_page;
                 let step = if is_root {
                     let entry = cache.root_entry.get_or_insert_with(FastInnerPage::empty);
-                    if !ensure_fast_inner_page(pool, page, vgen, entry)? {
+                    if !ensure_fast_inner_page(pool, self.uid, page, vgen, entry)? {
                         cache.root_entry = None;
                         return Ok(None);
                     }
@@ -2552,7 +2683,7 @@ impl Tree {
                         }
                         cache.pages.entry(page).or_insert_with(FastInnerPage::empty)
                     };
-                    if !ensure_fast_inner_page(pool, page, vgen, entry)? {
+                    if !ensure_fast_inner_page(pool, self.uid, page, vgen, entry)? {
                         cache.pages.remove(&page);
                         return Ok(None);
                     }
@@ -2617,7 +2748,10 @@ impl Tree {
         if let Some(cache) = d.fast_inner.as_ref() {
             if cache.tree_uid == self.uid && cache.root_page == root {
                 if let Some(cached) = cache.last_leaf {
-                    if cached.contains_bounds(target_be) {
+                    if cached.contains_bounds(target_be)
+                        && (cached.high_be.is_some()
+                            || cache.epoch == self.inner_epoch.load(Ordering::Acquire))
+                    {
                         let fences = Fences {
                             low: cached.low_be,
                             high: cached.high_be,
@@ -2631,7 +2765,16 @@ impl Tree {
         let cache = d
             .fast_inner
             .get_or_insert_with(|| Box::new(FastInnerCache::new(self.uid, epoch, root)));
-        cache.sync_epoch(self.uid, epoch, root);
+        let epoch_changed = cache.sync_epoch(self.uid, epoch, root);
+        if let Some(cached) = cache.last_leaf {
+            if cached.contains_bounds(target_be) && (cached.high_be.is_some() || !epoch_changed) {
+                let fences = Fences {
+                    low: cached.low_be,
+                    high: cached.high_be,
+                };
+                return Ok(Some((cached.leaf_page, cached.path(), fences)));
+            }
+        }
         let vgen = cache.validation_gen;
         let mut page = root;
         let mut path = Path::new();
@@ -2641,7 +2784,7 @@ impl Tree {
             let (child, level, next_low, next_high) = loop {
                 let step = if page == cache.root_page {
                     let entry = cache.root_entry.get_or_insert_with(FastInnerPage::empty);
-                    if !ensure_fast_inner_page(pool, page, vgen, entry)? {
+                    if !ensure_fast_inner_page(pool, self.uid, page, vgen, entry)? {
                         cache.root_entry = None;
                         return Ok(None);
                     }
@@ -2655,7 +2798,7 @@ impl Tree {
                         }
                         cache.pages.entry(page).or_insert_with(FastInnerPage::empty)
                     };
-                    if !ensure_fast_inner_page(pool, page, vgen, entry)? {
+                    if !ensure_fast_inner_page(pool, self.uid, page, vgen, entry)? {
                         cache.pages.remove(&page);
                         return Ok(None);
                     }
@@ -3021,7 +3164,7 @@ impl Tree {
 
         let root_ok = {
             let entry = cache.root_entry.get_or_insert_with(FastInnerPage::empty);
-            ensure_fast_inner_page(pool, root, vgen, entry)?
+            ensure_fast_inner_page(pool, self.uid, root, vgen, entry)?
         };
         if !root_ok {
             cache.root_entry = None;
@@ -3086,7 +3229,7 @@ impl Tree {
                         }
                         cache.pages.entry(page).or_insert_with(FastInnerPage::empty)
                     };
-                    if !ensure_fast_inner_page(pool, page, vgen, entry)? {
+                    if !ensure_fast_inner_page(pool, self.uid, page, vgen, entry)? {
                         cache.pages.remove(&page);
                         fell_back = true;
                         break None;
@@ -3199,7 +3342,7 @@ impl Tree {
                             .entry(p.page)
                             .or_insert_with(FastInnerPage::empty)
                     };
-                    if !ensure_fast_inner_page(pool, p.page, vgen, entry)? {
+                    if !ensure_fast_inner_page(pool, self.uid, p.page, vgen, entry)? {
                         cache.pages.remove(&p.page);
                         fell_back = true;
                         break None;
@@ -3834,22 +3977,55 @@ impl Tree {
         let byte_order = self.is_byte_order();
         let cmp = self.compare();
         let (mut leaf, path) = self.descend(pool, d, key)?;
-        let (cached_hint, prev_ins_idx) =
-            if d.last_write_leaf.0 == self.uid && d.last_write_leaf.1 == leaf {
-                (d.last_write_leaf.2, d.last_write_leaf.3)
-            } else {
-                (None, u16::MAX)
-            };
+        let (cached_hint, prev_ins_idx) = d.last_write_leaf_for(self.uid, leaf);
         let mut moves = 0u64;
         let (out, split, grew, final_leaf, writer_off_hint, final_frame_hint, new_ins_idx) = {
             let (key_buf, val_buf) = d.scratch_mut();
             let mut cur_hint = cached_hint;
+            let target_u64 = if byte_order {
+                <[u8; 8]>::try_from(key).ok().map(u64::from_be_bytes)
+            } else {
+                None
+            };
             let (mut w, hdr, leaf_frame_hint) = loop {
+                // Once we have stepped right past a split leaf (`moves > 0`), advance along any
+                // further split-behind leaves optimistically without taking exclusive write latches
+                // on intermediate pages.
+                if moves > 0 {
+                    if let Some(target_be) = target_u64 {
+                        if let Some((Some(right_opt), _)) =
+                            pool.try_read_optimistic(leaf, |snap| {
+                                let h = snap_header(snap)?;
+                                if h.high_off == 0 {
+                                    return Ok(None);
+                                }
+                                let kh = snap.read_u16(h.high_off)?;
+                                if usize::from(kh & KEY_LEN_MASK) != 8 {
+                                    return Ok(None);
+                                }
+                                let start =
+                                    h.high_off.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
+                                let hi_be = snap.read_u64_be(start)?;
+                                snap.validate()?;
+                                if target_be >= hi_be {
+                                    Ok(Some(h.right))
+                                } else {
+                                    Ok(None)
+                                }
+                            })?
+                        {
+                            leaf = step_right(pool, &mut moves, leaf, right_opt)?;
+                            cur_hint = None;
+                            continue;
+                        }
+                    }
+                }
                 let (w, resolved_hint) = pool.write_direct_hinted(leaf, cur_hint)?;
                 let hdr = direct_header(&w).map_err(DirectPageErr::into_limbo)?;
                 if direct_beyond(&w, &hdr, key, byte_order, cmp, key_buf)
                     .map_err(DirectPageErr::into_limbo)?
                 {
+                    drop(w);
                     leaf = step_right(pool, &mut moves, leaf, hdr.right)?;
                     cur_hint = None;
                     continue;
@@ -4187,7 +4363,7 @@ impl Tree {
                 new_ins_idx,
             )
         };
-        d.last_write_leaf = (self.uid, final_leaf, final_frame_hint, new_ins_idx);
+        d.record_write_leaf(self.uid, final_leaf, final_frame_hint, new_ins_idx);
         #[cfg(test)]
         if grew {
             self.pause_after_root_split();
@@ -7098,5 +7274,84 @@ mod tests {
         assert_eq!(derive_batch_wave_width(None, None), 1);
         let live = batch_wave_width();
         assert!((1..=MAX_BATCH_WAVE).contains(&live));
+    }
+
+    /// W18B / AC-NS.2.1: alternating reads and right-edge appends across two multi-level
+    /// byte-order trees (`accounts` + `history`) through one `Descender` preserves cached inner
+    /// pages and per-tree write hints without cross-tree aliasing or stale rightmost-leaf hits
+    /// after concurrent splits.
+    #[test]
+    fn w18b_fast_inner_cache_preserves_routes_and_write_hints_across_alternating_trees() {
+        let pool = Arc::new(Pool::new(4_096));
+        let accounts = Arc::new(Tree::create(&pool, bytes()).unwrap());
+        let history = Arc::new(Tree::create(&pool, bytes()).unwrap());
+        accounts.mark_byte_order();
+        history.mark_byte_order();
+
+        let val_a = [0x11u8; 320];
+        let val_h = [0x22u8; 240];
+        let mut seed_d = Descender::new();
+        // ~11 cells/leaf * ~220 children/inner => 3,500 rows forces height >= 2 on `accounts`.
+        for i in 1u64..=3_500 {
+            accounts
+                .put(&pool, &mut seed_d, &i.to_be_bytes(), &val_a)
+                .unwrap();
+        }
+        for i in 1u64..=1_500 {
+            history
+                .put(&pool, &mut seed_d, &i.to_be_bytes(), &val_h)
+                .unwrap();
+        }
+
+        let mut d = Descender::new();
+        // Alternate reads and right-edge appends across both trees on one Descender.
+        for step in 1u64..=400 {
+            let aid = ((step * 37) % 3_500) + 1;
+            let got_a = accounts
+                .get(&pool, &mut d, &aid.to_be_bytes())
+                .unwrap()
+                .expect("account must exist");
+            assert_eq!(got_a, val_a);
+            let hid = 1_500 + step;
+            history
+                .put(&pool, &mut d, &hid.to_be_bytes(), &val_h)
+                .unwrap();
+        }
+        let cache = d
+            .fast_inner
+            .as_ref()
+            .expect("alternating multi-tree workload must keep FastInnerCache warm");
+        assert!(
+            !cache.saved.is_empty(),
+            "inactive tree metadata must be preserved across tree switches"
+        );
+        assert!(
+            !cache.pages.is_empty(),
+            "shared level-1 inner pages must not be wiped on tree switches"
+        );
+
+        // Concurrent thread forces multiple right-edge splits on `history` while `d` holds a warm
+        // rightmost-leaf cache entry; `d` must see all new keys and append cleanly past them.
+        let mut other = Descender::new();
+        for hid in 1_901u64..=2_400 {
+            history
+                .put(&pool, &mut other, &hid.to_be_bytes(), &val_h)
+                .unwrap();
+        }
+        let got_split = history
+            .get(&pool, &mut d, &2_400u64.to_be_bytes())
+            .unwrap()
+            .expect("concurrently split rightmost key must be found");
+        assert_eq!(got_split, val_h);
+        history
+            .put(&pool, &mut d, &2_401u64.to_be_bytes(), &val_h)
+            .unwrap();
+        assert_eq!(
+            history
+                .get(&pool, &mut Descender::new(), &2_401u64.to_be_bytes())
+                .unwrap()
+                .as_deref(),
+            Some(val_h.as_slice())
+        );
     }
 }

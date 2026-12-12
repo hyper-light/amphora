@@ -2176,6 +2176,34 @@ Any Linux kernel failing to fall back to `EpollDriver` when `io_uring_setup` ret
 
 Any Linux TCP session stalling or losing bytes across `wait_readable` -> `take_ready` / `migrate`, any partial `try_write` dropping tail bytes on non-Linux TCP, any `StartedAt::ShardNs` elapsed calculation wrapping or panicking when a session migrates across shards, any `su`/`tpcb`/`sel`/`pipe128` regression on an isolated quiet host, or any rise in idle CPU (`> 0.0%`) or Idle RSS @ 1M fds (`>= 25.0 MiB`).
 
+## Decision (W18B-PG-WRITE-WALLS)
+
+### What was wrong
+
+Live `sample` profiles on `b429b43e` (`PROFILE.md`) exposed three concrete engine/coalescer write walls:
+1. **`DurableFlusher::kick_if_sleeping` thundering-herd mutex convoy (`crates/engine/storage/versioned/durable.rs`):** `250` `swtch_pri` samples (`~29%` of lock wait on `su:uds:32`, `105` on `tpcb:uds:32`) because all `N` concurrent submitters saw `sleeping == true` until `amphora-vflush` woke and cleared it, slamming into `self.work.lock()`. A naive 1-bit `CAS(true -> false)` in `W17B` risked lost wakeups when racing `work_cv.wait()`.
+2. **Single-tree `FastInnerCache` thrash & stale rightmost-leaf latching (`crates/engine/storage/versioned/blink.rs`, `pool.rs`):** `Descender` held a single `FastInnerCache` and single `last_write_leaf`. Every multi-table OLTP transaction (`simple_update`, `tpcb_like`, `pipe128`, or table + secondary indexes) alternating between `pgbench_accounts` and `pgbench_history` wiped `root_entry`, `pages`, leaf `FrameId` hints, and `last_write_leaf` on every statement, making `parse_fast_inner_snap_into` the #1 user-space CPU function (`180` samples on `pipe128`, `23` on `su`, `17` on `tpcb`) alongside 6 `Vec` alloc/frees per statement. Furthermore, cached rightmost leaves (`high_be == None`) stayed valid past concurrent right-edge splits, causing threads to acquire exclusive `frame.page.write()` latches on split-behind leaves, and `Pool::write_direct_hinted` acquired `frame.page.write()` before checking `frame.tag == page`.
+3. **Double `WaveKey` heap clone on new coalescer buckets (`crates/amphora/src/postgres/coalesce.rs`):** Opening a new `PendingBucket` cloned `WaveKey` twice (`fifo_order` + `pending`), duplicating 4+ heap allocations per wave.
+
+### The decision
+
+- **Provably race-free 3-state Dekker `DurableFlusher::kick_if_sleeping` (`durable.rs`):** Replaced `sleeping: AtomicBool` with explicit 3-state `sleep_state: AtomicU8` (`FLUSHER_AWAKE = 0`, `FLUSHER_SLEEPING = 1`, `FLUSHER_WAKING = 2`) plus `FlusherWork::kicked: bool`. Under `work.lock()`, `run_loop` resets `kicked = false`, stores `FLUSHER_SLEEPING` (`SeqCst`), issues `fence(SeqCst)`, re-checks `owes_flush`/`has_waiters`, and calls `work_cv.wait()` only while `!work.kicked && !work.stop`. Submitters execute `fence(SeqCst)` + read-only `Acquire` pre-check + one-shot `CAS(SLEEPING -> WAKING, SeqCst, Acquire)`, so at most 1 of `N` threads ever acquires `work.lock()`, sets `work.kicked = true`, and notifies `work_cv` with zero lost wakeups.
+- **Multi-tree `FastInnerCache` + rightmost-leaf freshness guard + optimistic right-hop (`blink.rs`, `pool.rs`):** Kept the active tree inline at the top of `FastInnerCache` (zero overhead on single-tree reads) while swapping inactive trees' metadata (`root_entry`, `last_leaf`, `last_read_leaf`, `last_write_leaf`) in place into a bounded `saved: Vec<SavedTreeFast>` (`<= COPIES`), preserving shared `pages` across tree switches tagged with `owner_uid` and globally monotonic `validation_gen`. Guarded cached open-right leaves (`high_be.is_none()`) against `inner_epoch`, advanced multi-hop right moves (`moves > 0`) optimistically via `try_read_optimistic` before acquiring `write_direct_hinted`, and checked `frame.tag.load(Acquire) == page` before taking `frame.page.write()` on frame hints in `Pool::write_direct_hinted`.
+- **Single `Arc<WaveKey>` allocation per coalescer wave (`coalesce.rs`):** Stored `Arc<WaveKey>` in `pending` and `fifo_order` so opening a bucket clones `WaveKey` once instead of twice while retaining zero-alloc `&WaveKey` lookup on bucket joins.
+
+### Evidence
+
+- **Alternating fresh-instance A/B (`ab_w18b_final.json`, 2 rounds `base->cand->cand->base` vs `6a77f2a88cc7`, stock PG 19 `pgbench -n -M prepared`, scale 10):**
+  - Raw artifact: `/Users/adalundhe/.astack/amphora/logging/metrics/w18b_pg_and_multiraft/ab_w18b_final.json`.
+  - **`pipe128:uds:32:8`:** `172,593 -> 213,821 TPS` (**`+23.9%` median**, `1.24x`; R1 `164.5k -> 205.6k`, R2 `180.6k -> 222.0k`, latency `22.7 -> 18.5 ms`).
+  - **Server CPU (`srv µs/tx`):** `tpcb:uds:32` `-32.7%` (`87.84 -> 59.09 µs/tx`), `tpcb:tcp:64` `-21.6%` (`115.23 -> 90.29 µs/tx`), `su:tcp:32` `-18.9%` (`89.75 -> 72.77 µs/tx`), `sel:uds:1` `+5.7%` TPS (`182.6k -> 193.1k`, `-4.6%` CPU), `sel:uds:32` `+1.0%` (`354.9k -> 358.5k`), `tpcb:tcp:32` `+1.6%` (R2 `3,940` vs `3,348`, `+17.7%`), `su:uds:64` R2 `12,619` vs `11,944` (`+5.6%`). Zero `FULL/s` collapse (`181–236 FULL/s`, `fl 3.5–4.1 ms`).
+  - **Exact parity & resource guardrails:** `hist_rows == expected` and `sum(abalance) == sum(delta)` on all rounds (`989,051 == 989,051`); post-burst idle CPU `0.000%`; Idle RSS @ 1M fds `23.45 MiB` (identical to baseline `23.45 MiB`, `< 25.0 MiB`).
+- **Concurrency & behavioral unit tests:** `w18b_dekker_three_state_kick_loses_zero_wakeups_under_burst_sleep_races` (`durable.rs`, 16 threads × 40 sleep-to-burst rounds mixing async wakers and blocking waiters, zero lost wakeups) and `w18b_fast_inner_cache_preserves_routes_and_write_hints_across_alternating_trees` (`blink.rs`).
+
+### What would falsify it
+
+Any lost wakeup or hang in `DurableFlusher` under `register_waker` or `wait_blocking`; any stale route or cross-tree page aliasing in `FastInnerCache` across concurrent inner/leaf splits or tree reuse; any regression on single-tree reads (`select_only`, `point-writes_{1t,18t}`); or any rise in post-burst idle CPU (`> 0.0%`) or Idle RSS @ 1M fds (`>= 25.0 MiB`).
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.
