@@ -4517,8 +4517,13 @@ impl StateMachine for Machine {
         &self.configuration
     }
 
+    /// The seed alone: a member finishes or asks for its group's first image as it opens, before it
+    /// hears from its group. Every other entry applies once committed, as Raft's commit is volatile
+    /// (Ongaro's thesis, figure 3.1), and in the persisted class only once this member's own log
+    /// holds it (`apply_unpersisted` is the replicated class's alone), so its database is never
+    /// durable past that log (replication.md, "Decision (W16D)").
     fn acts_at_start(&self, entry: &EntryRef<'_>) -> bool {
-        !self.replicated || closed::open(entry.data).is_ok_and(|(_, data)| bootstrap::is_seed(data))
+        closed::open(entry.data).is_ok_and(|(_, data)| bootstrap::is_seed(data))
     }
 
     fn image(&mut self, into: &mut Vec<u8>) -> Result<(Point, ConfState), Fatal> {

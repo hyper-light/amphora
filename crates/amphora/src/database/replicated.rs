@@ -2072,6 +2072,9 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     // The steps whose drive left more to drive (`driving`): read by tests.
     #[cfg(test)]
     drove_more: u64,
+    // The sends that told a peer of a commit this owner had yet to apply.
+    #[cfg(test)]
+    told_first: u64,
     // Log-tip lookups (`last_point`): read by tests proving idle settle_chain skips them.
     #[cfg(test)]
     last_point_reads: std::cell::Cell<u64>,
@@ -4594,6 +4597,8 @@ fn open_on<F: BlockFile + 'static>(
         #[cfg(test)]
         drove_more: 0,
         #[cfg(test)]
+        told_first: 0,
+        #[cfg(test)]
         last_point_reads: std::cell::Cell::new(0),
         detected: std::collections::BTreeSet::new(),
         gated: std::collections::BTreeSet::new(),
@@ -5476,9 +5481,16 @@ impl<F: BlockFile + 'static> Actor<F> {
         let (began, applying) = ((self.clock)(), self.replica.machine().applied_bytes());
         // This drive takes what was asked of a drive so far; what comes after it asks again.
         self.driving = false;
+        self.replica
+            .replicate(nanos, &self.waker, &mut output)
+            .map_err(raft_error)?;
+        // Its group hears from this member before it applies, however long that takes: a leader's
+        // commit and heartbeats, a follower's answers (replication.md, "Decision (W16D)").
+        self.publish_lease();
+        self.send(std::mem::take(&mut output.messages))?;
         let driven = self
             .replica
-            .drive(nanos, &self.waker, &mut output)
+            .apply(&self.waker, &mut output)
             .map_err(raft_error)?;
         // What the drive applied, and the time it took: a byte of log's replay (CT.1).
         let replayed = self
@@ -9116,16 +9128,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         Ok(())
     }
     fn release(&mut self, output: Output<crate::replication::Applied>) -> Result<(), Refusal> {
-        // The lease and the commit it covers, before any message naming that commit leaves. No
-        // lease while the group's first image or this leader's class entry is still to apply:
-        // `Input::ReadIndex` waits behind both, and a leased read must not answer before them.
-        let raft = &self.replica.core().raft;
-        let until_ns = if self.replica.machine().bootstrap_pending() || self.class_in_flight() {
-            0
-        } else {
-            raft.lease_until_ns()
-        };
-        self.control.lease.publish(until_ns, raft.log().committed());
+        self.publish_lease();
         // Publish durable follower and leader state before releasing any result or read.
         if self.replica.applied().index != self.published {
             self.refresh()?;
@@ -9322,6 +9325,31 @@ impl<F: BlockFile + 'static> Actor<F> {
                 }
             }
         }
+        Ok(())
+    }
+    /// The lease and the commit it covers, published before any message naming that commit leaves
+    /// and again once the drive applied: a leased read answers only from a point that applied the
+    /// commit (`PublishedLease::serves`). No lease while the group's first image or this leader's
+    /// class entry is still to apply: `Input::ReadIndex` waits behind both, and a leased read must
+    /// not answer before them.
+    fn publish_lease(&self) {
+        let raft = &self.replica.core().raft;
+        let until_ns = if self.replica.machine().bootstrap_pending() || self.class_in_flight() {
+            0
+        } else {
+            raft.lease_until_ns()
+        };
+        self.control.lease.publish(until_ns, raft.log().committed());
+    }
+    /// Queues what the core has for its peers on the host's links.
+    fn send(&mut self, messages: Vec<hyper_raft::proto::Message>) -> Result<(), Refusal> {
+        #[cfg(test)]
+        if messages
+            .iter()
+            .any(|message| message.commit > self.replica.applied().index)
+        {
+            self.told_first = self.told_first.saturating_add(1);
+        }
         // The heartbeats unanswered at which the core takes a peer for lost: an election timeout's.
         let config = self.replica.core().raft.config();
         let lost = config
@@ -9346,13 +9374,13 @@ impl<F: BlockFile + 'static> Actor<F> {
         // core (`S2c`): started outside the `outgoing` lock to avoid lock inversion.
         let mut start_snapshots: Vec<(u64, u64, Option<u64>)> = Vec::new();
         let mut outgoing = locked(&self.control.outgoing)?;
-        let path_now = if output.messages.is_empty() {
+        let path_now = if messages.is_empty() {
             0
         } else {
             self.control.now()?
         };
         let mut any = false;
-        for message in output.messages {
+        for message in messages {
             // A record the core passes on for a peer (a follower sends a read or a proposal a peer
             // took it as leader for on to the leader it knows, with the peer as `from`, as raft-rs
             // does) would reach that leader from this member in another's name, which `step`'s
@@ -13303,16 +13331,11 @@ mod tests {
             message.term = term;
             message
         };
-        let mut output = Output::default();
-        output
-            .messages
-            .push(record(heir, MessageType::MsgTimeoutNow));
+        let mut messages = vec![record(heir, MessageType::MsgTimeoutNow)];
         for &peer in &peers {
-            output
-                .messages
-                .push(record(peer, MessageType::MsgHeartbeat));
+            messages.push(record(peer, MessageType::MsgHeartbeat));
         }
-        owner.release(output).unwrap();
+        owner.send(messages).unwrap();
         let shed = locked(&owner.control.outgoing).unwrap().shed;
         let queued: Vec<(u64, MessageType)> = handle
             .drain(usize::MAX)
@@ -16151,7 +16174,7 @@ mod tests {
                         })
                         .collect();
                     format!(
-                        "id {} term {} leader {} leads {} applied {} committed {} last {:?} in_flight {} driving {} pending {phase:?} tail {:?} slot_deferred {} slot_left {:?} slot_holds {} flush_out {} waiting {} floor_inflight {} changing {} transferring {} stage {stage:?} paused {:?} ready {} persisted {} reads_held {} sessions_out {} peers {peers:?}",
+                        "id {} term {} leader {} leads {} applied {} committed {} last {:?} in_flight {} driving {} pending {phase:?} tail {:?} slot_deferred {} slot_left {:?} slot_holds {} flush_out {} waiting {} floor_inflight {} changing {} transferring {} stage {stage:?} paused {:?} ready {} persisted {} reads_held {} sessions_out {} stalled {} held {} peers {peers:?}",
                         owner.replica.id(),
                         owner.replica.term(),
                         owner.replica.leader(),
@@ -16175,6 +16198,8 @@ mod tests {
                         log.persisted(),
                         raft.reads_held(),
                         owner.sessions.out,
+                        owner.replica.is_stalled(),
+                        owner.replica.apply_held(),
                     )
                 })
                 .collect();
@@ -16749,6 +16774,14 @@ mod tests {
     /// Three voters of three fates, two to span, each on its own power and its log behind its own
     /// gate.
     fn gated(dir: &Path) -> (Driven<Gated>, Vec<Power>, Vec<Arc<Gate>>, Vec<Client>) {
+        gated_of(dir, &fated())
+    }
+
+    /// Three voters of `durability`, each on its own power and its log behind its own gate.
+    fn gated_of(
+        dir: &Path,
+        durability: &Durability,
+    ) -> (Driven<Gated>, Vec<Power>, Vec<Arc<Gate>>, Vec<Client>) {
         let mut driven = Driven::<Gated>::empty();
         let powers: Vec<Power> = (1..=3).map(Power::new).collect();
         let gates: Vec<Arc<Gate>> = (0..3).map(|_| Arc::new(Gate::default())).collect();
@@ -16758,7 +16791,7 @@ mod tests {
                     dir,
                     u64::try_from(i + 1).unwrap(),
                     vec![1, 2, 3],
-                    fated(),
+                    durability.clone(),
                     powers.get(i).unwrap(),
                     gates.get(i).unwrap(),
                 )
@@ -17138,15 +17171,45 @@ mod tests {
         unflushed_log_leader: usize,
     }
 
+    /// Whose power each round of a seed ends in cutting.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Cut {
+        Member,
+        /// Every member's at once, as one site's power does.
+        Group,
+    }
+
+    /// The values of `kept`, read at `client`.
+    fn kept(driven: &mut Driven<Gated>, pump: &mut Pump<'_>, client: &Client) -> Vec<u64> {
+        let read = driven
+            .call(pump, client, |db| {
+                let mut values = Vec::new();
+                db.query_owned("SELECT value FROM kept ORDER BY value", [], |row| {
+                    values.push(row.get::<i64>(0)?.to_string());
+                    Ok(true)
+                })?;
+                Ok(values.join(",").into_bytes())
+            })
+            .unwrap();
+        String::from_utf8(read)
+            .unwrap()
+            .split(',')
+            .filter(|value| !value.is_empty())
+            .map(|value| value.parse().unwrap())
+            .collect()
+    }
+
     /// One seed: three voters of `durability`, each its raft log behind a gate and its database's
     /// flushes held and let go at random; rounds of writes at the leader, before each write every
-    /// member's raft-log flushes held or let go on a draw of its own, each round ending in one
-    /// member's power cut and restart, and a leader elected among the members that ran on when the
-    /// cut one led. The classes part at the raft log (replication.md, "Fast acknowledgement"): the
+    /// member's raft-log flushes held or let go on a draw of its own, each round ending in a power
+    /// cut and restart of one member or of all three at once (`cut`), and a leader elected among the
+    /// members that ran on when the cut one led, or among the restarted when all were cut. The
+    /// classes part at the raft log (replication.md, "Fast acknowledgement"): the
     /// replicated class may answer a write no majority's log holds durable, the persisted class
     /// never does, so a write the persisted group can't commit while held is answered once the
-    /// flushes go. Every acknowledged write must be read back at the end.
-    fn power_seed(seed: u64, durability: &Durability) -> Cuts {
+    /// flushes go. Every acknowledged write must be read back at the end, after each cut of the
+    /// whole group too, and a persisted member's database never opens past its own raft log.
+    fn power_seed(seed: u64, durability: &Durability, cut: Cut) -> Cuts {
         const ROUNDS_PER_SEED: u64 = 3;
         let dir = tempfile::tempdir().unwrap();
         // Seeds apart draw apart (AC-T1.8.5): `Rng(seed | 1)` alone gave seeds 2k and 2k + 1 one
@@ -17242,7 +17305,10 @@ mod tests {
                     driven.flush(usize::try_from(rng.below(3)).unwrap());
                 }
             }
-            let victim = usize::try_from(rng.below(3)).unwrap();
+            let victim = match cut {
+                Cut::Member => usize::try_from(rng.below(3)).unwrap(),
+                Cut::Group => leader,
+            };
             if victim == leader && driven.owner(leader).replica.machine().unflushed().is_some() {
                 done.unflushed_leader += 1;
             }
@@ -17251,20 +17317,54 @@ mod tests {
             }
             driven.drain(&mut pump);
             pump.finish();
-            let restarted = driven.gated_cut(
-                dir.path(),
-                victim,
-                durability.clone(),
-                power.get_mut(victim).unwrap(),
-                gates.get(victim).unwrap(),
-            );
+            let victims = match cut {
+                Cut::Member => vec![victim],
+                Cut::Group => vec![0, 1, 2],
+            };
+            // Half the group's cuts come twice, the second on members only just opened on what the
+            // first left them.
+            let times = match cut {
+                Cut::Member => 1,
+                Cut::Group => 1 + rng.below(2),
+            };
+            for _ in 0..times {
+                let logged: Vec<u64> = victims
+                    .iter()
+                    .map(|at| driven.owner(*at).replica.core().raft.log().persisted())
+                    .collect();
+                for at in &victims {
+                    power.get_mut(*at).unwrap().cut();
+                }
+                for (at, logged) in victims.iter().zip(logged) {
+                    *clients.get_mut(*at).unwrap() = driven.gated_cut(
+                        dir.path(),
+                        *at,
+                        durability.clone(),
+                        power.get_mut(*at).unwrap(),
+                        gates.get(*at).unwrap(),
+                    );
+                    driven.hold_flushes(*at);
+                    let kept = driven.owner(*at).replica.machine().durable().index;
+                    assert!(
+                        !persisted || kept <= logged,
+                        "seed {seed}: member {at}'s database kept {kept}, past the {logged} its raft log held"
+                    );
+                }
+                done.cuts += 1;
+            }
             // The members that ran on flush what they held: an election stores its votes.
             release(&gates, &mut unflushed_log);
-            *clients.get_mut(victim).unwrap() = restarted;
-            driven.hold_flushes(victim);
-            done.cuts += 1;
             pump = Pump::new(&clients);
-            if victim == leader {
+            if cut == Cut::Group {
+                leader = driven.elect_after_cut(&mut pump, &clients, 1);
+                let read = kept(&mut driven, &mut pump, clients.get(leader).unwrap());
+                for v in &acknowledged {
+                    assert!(
+                        read.contains(v),
+                        "seed {seed}: acknowledged write {v} lost to the group's power cut; kept {read:?}; acknowledged {acknowledged:?}"
+                    );
+                }
+            } else if victim == leader {
                 leader = driven.elect_after_cut(&mut pump, &clients, 1);
             } else {
                 // The leader ran on. A member restarted with all it had applied durable (the
@@ -17283,25 +17383,13 @@ mod tests {
                 driven.follow(&mut pump, &clients, 1);
             }
         }
-        let read = driven
-            .call(&mut pump, clients.get(leader).unwrap(), |db| {
-                let mut values = Vec::new();
-                db.query_owned("SELECT value FROM kept ORDER BY value", [], |row| {
-                    values.push(row.get::<i64>(0)?.to_string());
-                    Ok(true)
-                })?;
-                Ok(values.join(",").into_bytes())
-            })
-            .unwrap_or_else(|e| panic!("seed {seed}: the read: {e:?}"));
+        let read = kept(&mut driven, &mut pump, clients.get(leader).unwrap());
         driven.drain(&mut pump);
         pump.finish();
-        let read = String::from_utf8(read).unwrap();
-        let kept: std::collections::BTreeSet<&str> =
-            read.split(',').filter(|v| !v.is_empty()).collect();
         for v in &acknowledged {
             assert!(
-                kept.contains(v.to_string().as_str()),
-                "seed {seed}: acknowledged write {v} lost; kept {read}; acknowledged {acknowledged:?}"
+                read.contains(v),
+                "seed {seed}: acknowledged write {v} lost; kept {read:?}; acknowledged {acknowledged:?}"
             );
         }
         done.acknowledged = acknowledged.len();
@@ -17324,7 +17412,7 @@ mod tests {
     }
 
     /// Runs seeds `from..from + n` of the power-cut nemesis on `workers` threads, its members of
-    /// `durability`. Every seed runs, and the run fails naming each failing seed with its account,
+    /// `durability`, each round ending in `cut`. Every seed runs, and the run fails naming each failing seed with its account,
     /// whatever panicked in it. With `record`, a class's name and a file, it first writes the
     /// shard's record there, one JSON object: the class, the seed range, the totals and each
     /// failing seed with its account (bench/power_nemesis.sh merges the shards).
@@ -17333,6 +17421,7 @@ mod tests {
         from: u64,
         workers: usize,
         durability: &Durability,
+        cut: Cut,
         record: Option<(&str, &std::path::Path)>,
     ) {
         let next = AtomicU64::new(from);
@@ -17346,7 +17435,7 @@ mod tests {
                         if seed >= from + n {
                             return;
                         }
-                        match std::panic::catch_unwind(|| power_seed(seed, durability)) {
+                        match std::panic::catch_unwind(|| power_seed(seed, durability, cut)) {
                             Ok(done) => {
                                 let mut total = total.lock().unwrap();
                                 total.acknowledged += done.acknowledged;
@@ -17469,7 +17558,7 @@ mod tests {
     /// with cuts of leaders holding writes unflushed among them.
     #[test]
     fn a_member_power_cut_loses_no_acknowledged_replicated_write() {
-        power_seeds(12, 0, 4, &three_fates(), None);
+        power_seeds(12, 0, 4, &three_fates(), Cut::Member, None);
     }
 
     /// AC-T1.8.D2 (AC-T1.8.5), the persisted class under the same nemesis (replication.md, "A
@@ -17480,7 +17569,17 @@ mod tests {
     /// among them.
     #[test]
     fn a_member_power_cut_loses_no_acknowledged_persisted_write() {
-        power_seeds(12, 0, 4, &Durability::Persisted, None);
+        power_seeds(12, 0, 4, &Durability::Persisted, Cut::Member, None);
+    }
+
+    /// CP-T1.8 (AC-T1.8.5), the persisted class's promise when every member loses power at once: a
+    /// commit is in no log until a later write carries it, so what brings an answered write back is
+    /// its entry, durable on a majority (Ongaro's thesis, section 3.8). Do: the same 12 seeds, each
+    /// round ending in the whole group's power cut, half of them cut again as they open. Expect:
+    /// every acknowledged write read back after each, and no member's database past its raft log.
+    #[test]
+    fn a_whole_groups_power_cut_loses_no_acknowledged_persisted_write() {
+        power_seeds(12, 0, 4, &Durability::Persisted, Cut::Group, None);
     }
 
     /// The table `kept`, made at the leader of `driven`'s members, the first elected. Returns the
@@ -17498,6 +17597,122 @@ mod tests {
         driven.drain(&mut pump);
         pump.finish();
         leader
+    }
+
+    /// The control of the test above: the cut it makes does lose what no log flushed. Do: a
+    /// persisted write answered; then another with every log's flushes held, and the whole group's
+    /// power cut. Expect: the second unanswered, and the first alone read back.
+    #[test]
+    fn a_write_no_log_flushed_is_unanswered_and_gone_after_the_groups_power_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, mut power, gates, mut clients) =
+            gated_of(dir.path(), &Durability::Persisted);
+        let leader = kept_made(&mut driven, &clients);
+        let mut pump = Pump::new(&clients);
+        let insert = |value: u64| {
+            move |db: &mut Db| -> anyhow::Result<Vec<u8>> {
+                db.exec(&format!("INSERT INTO kept VALUES ({value})"))?;
+                Ok(Vec::new())
+            }
+        };
+        driven.call(&mut pump, &clients[leader], insert(1)).unwrap();
+        for gate in &gates {
+            gate.hold();
+        }
+        let held = submit(&clients[leader], driven.until(), insert(2));
+        assert!(driven.answer_or_stall(&mut pump, &held).is_none());
+        driven.drain(&mut pump);
+        pump.finish();
+        for power in &mut power {
+            power.cut();
+        }
+        for (at, client) in clients.iter_mut().enumerate() {
+            *client = driven.gated_cut(
+                dir.path(),
+                at,
+                Durability::Persisted,
+                &mut power[at],
+                &gates[at],
+            );
+        }
+        let mut pump = Pump::new(&clients);
+        let leader = driven.elect_after_cut(&mut pump, &clients, 1);
+        assert_eq!(kept(&mut driven, &mut pump, &clients[leader]), vec![1]);
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// CP-T1.8 (AC-T1.8.2; replication.md, "Decision (W16D)"): a persisted write costs a member one
+    /// write of its raft log, its entry's, and the commit rides the next. Do: three persisted
+    /// voters, a table, then eight writes at the leader, each answered before the next comes.
+    /// Expect: every row read back, and no member's log written for a commit alone.
+    #[test]
+    fn a_persisted_write_is_answered_with_no_log_write_for_its_commit_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _power, _gates, clients) = gated_of(dir.path(), &Durability::Persisted);
+        let leader = kept_made(&mut driven, &clients);
+        let mut pump = Pump::new(&clients);
+        let writes = |driven: &Driven<Gated>| -> Vec<hyper_durable::Writes> {
+            (0..3).map(|at| driven.owner(at).replica.writes()).collect()
+        };
+        let before = writes(&driven);
+        for v in 0..8 {
+            driven
+                .call(&mut pump, &clients[leader], move |db| {
+                    db.exec(&format!("INSERT INTO kept VALUES ({v})"))?;
+                    Ok(Vec::new())
+                })
+                .unwrap();
+        }
+        driven.quiet(&mut pump);
+        for (at, (after, before)) in writes(&driven).iter().zip(&before).enumerate() {
+            assert!(
+                after.readies >= before.readies + 8,
+                "member {at} wrote its log {} times for eight entries",
+                after.readies - before.readies
+            );
+            assert_eq!(
+                after.fenced - before.fenced,
+                0,
+                "member {at} wrote its log for a commit alone"
+            );
+        }
+        assert_eq!(
+            kept(&mut driven, &mut pump, &clients[leader]),
+            (0..8).collect::<Vec<u64>>()
+        );
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// CP-T1.8 (replication.md, "Decision (W16D)"): a leader tells its group what committed before
+    /// it applies it, so a long apply holds back neither its followers' applies nor its
+    /// heartbeats. Do: three persisted voters, a table, then eight writes at the leader, each
+    /// answered before the next comes. Expect: every row read back, and each write's commit told to
+    /// a follower while the leader had yet to apply it.
+    #[test]
+    fn a_leader_tells_its_group_what_committed_before_it_applies_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _power, _gates, clients) = gated_of(dir.path(), &Durability::Persisted);
+        let leader = kept_made(&mut driven, &clients);
+        let mut pump = Pump::new(&clients);
+        let before = driven.owner(leader).told_first;
+        for v in 0..8 {
+            driven
+                .call(&mut pump, &clients[leader], move |db| {
+                    db.exec(&format!("INSERT INTO kept VALUES ({v})"))?;
+                    Ok(Vec::new())
+                })
+                .unwrap();
+        }
+        let told = driven.owner(leader).told_first - before;
+        assert!(told >= 8, "{told} of 8 commits told before they applied");
+        assert_eq!(
+            kept(&mut driven, &mut pump, &clients[leader]),
+            (0..8).collect::<Vec<u64>>()
+        );
+        driven.drain(&mut pump);
+        pump.finish();
     }
 
     /// Three voters of three fates, two to span, their logs behind gates, once four writes have
@@ -17823,7 +18038,7 @@ mod tests {
     /// machines by bench/power_nemesis.sh: `AMPHORA_POWER_SEEDS=from:count` (default 0:10000),
     /// `AMPHORA_POWER_WORKERS` threads (default the machine's cores) and `AMPHORA_POWER_RECORD`, the
     /// file for the shard's record.
-    fn power_share(class: &str, durability: &Durability) {
+    fn power_share(class: &str, durability: &Durability, cut: Cut) {
         let share = std::env::var("AMPHORA_POWER_SEEDS").unwrap_or_else(|_| "0:10000".into());
         let (from, count) = share.split_once(':').unwrap();
         let workers = std::env::var("AMPHORA_POWER_WORKERS").map_or_else(
@@ -17836,6 +18051,7 @@ mod tests {
             from.parse().unwrap(),
             workers,
             durability,
+            cut,
             record.as_deref().map(|path| (class, path)),
         );
     }
@@ -17845,7 +18061,7 @@ mod tests {
     #[test]
     #[ignore = "10,000 seeds: run with --ignored"]
     fn a_member_power_cut_loses_no_acknowledged_replicated_write_over_10000_seeds() {
-        power_share("replicated", &three_fates());
+        power_share("replicated", &three_fates(), Cut::Member);
     }
 
     /// The persisted class's nemesis over 10,000 seeds, AC-T1.8.5's simulator half, as the
@@ -17853,7 +18069,14 @@ mod tests {
     #[test]
     #[ignore = "10,000 seeds: run with --ignored"]
     fn a_member_power_cut_loses_no_acknowledged_persisted_write_over_10000_seeds() {
-        power_share("persisted", &Durability::Persisted);
+        power_share("persisted", &Durability::Persisted, Cut::Member);
+    }
+
+    /// The persisted class's nemesis of whole-group cuts over 10,000 seeds, as the others'.
+    #[test]
+    #[ignore = "10,000 seeds: run with --ignored"]
+    fn a_whole_groups_power_cut_loses_no_acknowledged_persisted_write_over_10000_seeds() {
+        power_share("persisted-group", &Durability::Persisted, Cut::Group);
     }
 
     /// Enqueues `operation` at `client` without waiting: its answer comes on the returned receiver.
@@ -20656,6 +20879,9 @@ mod tests {
                 Ok(Vec::new())
             })
             .unwrap();
+        // The write is answered once a quorum holds it; the idle rounds begin once every member's
+        // write of it, and the answers that follow, are done.
+        driven.quiet(&mut pump);
         driven.drain(&mut pump);
 
         let advance_all = |driven: &mut Driven, by: Duration| {
@@ -22526,9 +22752,10 @@ mod tests {
     /// CP-T1.8, AC-DQ.1.1 (replication.md, "Decision (lane constants): one drive a step"): an
     /// owner drives once a step and, while that drive leaves more, steps again at once, so no
     /// count of drives a step is picked. Do: three members, an election, 20 writes at the leader,
-    /// each step on driven time. Expect: every write answered; some step left more to drive for
-    /// the next (a step that drives until nothing is left, as the 32 drives a step did short of
-    /// their count, leaves none).
+    /// and a fourth member added, whose entry waits behind the commit fence for a write of its
+    /// commit (durable.md, 4.1), each step on driven time. Expect: every write and the addition
+    /// answered; some step left more to drive for the next (a step that drives until nothing is
+    /// left, as the 32 drives a step did short of their count, leaves none).
     #[test]
     fn an_owner_drives_once_a_step_and_steps_again_while_more_waits() {
         let dir = tempfile::tempdir().unwrap();
@@ -22541,6 +22768,13 @@ mod tests {
         for value in 1..=20 {
             write(&mut driven, &mut pump, &clients[leader], value);
         }
+        pump.lost.push(4);
+        let added = change(
+            &clients[leader],
+            driven.until(),
+            MemberChange::AddLearner(4),
+        );
+        driven.answer(&mut pump, &added).unwrap();
         let more: u64 = (0..3).map(|owner| driven.owner(owner).drove_more).sum();
         assert!(more > 0, "no step left more to drive");
         driven.drain(&mut pump);
