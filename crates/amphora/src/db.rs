@@ -2596,7 +2596,7 @@ impl Db {
         let schema = self.conn.current_schema();
         self.statements.schema(&schema)?;
         if !same_schema(&held.schema, &schema) {
-            held.statement = Box::new(self.conn.prepare(&held.sql).map_err(fail)?);
+            *held.statement = self.conn.prepare(&held.sql).map_err(fail)?;
             held.schema = schema;
         }
         step(self.io.as_ref(), &mut held.statement, params, each)

@@ -10244,6 +10244,10 @@ mod tests {
         let wide = "r".repeat(PAGE_SIZE / 8);
         {
             let (_db, conn) = open_versioned_file(&path, crate::OpenFlags::default());
+            conn.versioned_storage()
+                .unwrap()
+                .db()
+                .stop_background_checkpoint();
             fill_rows(&conn, "t", 0..64, &wide);
             let (logged, _) = unsettled(&conn.versioned_storage().unwrap());
             assert!(logged > 0);

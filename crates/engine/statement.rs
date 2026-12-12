@@ -1067,15 +1067,14 @@ impl Statement {
     /// pages balanced and written) has no term, so its time would be charged to the read terms.
     #[inline]
     fn cost_sample_begin(&mut self) -> Option<std::time::Instant> {
-        if self.cost_sample.is_none() {
-            if !matches!(self.state.execution_state, ProgramExecutionState::Init)
+        if self.cost_sample.is_none()
+            && (!matches!(self.state.execution_state, ProgramExecutionState::Init)
                 || self.analyze_refresh.is_some()
                 || !matches!(self.query_mode, QueryMode::Normal)
                 || !self.program.is_readonly()
-                || !self.program.connection.db.cost_fit.take()
-            {
-                return None;
-            }
+                || !self.program.connection.db.cost_fit.take())
+        {
+            return None;
         }
         self.cost_sample_begin_cold()
     }

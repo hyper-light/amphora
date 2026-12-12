@@ -989,7 +989,8 @@ mod tests {
         ] {
             let err = db
                 .call(until(), crate::database::AnswerMax::fixed(), |c| {
-                    c.execute_batch(batch)
+                    c.execute_batch(batch)?;
+                    Ok(())
                 })
                 .expect_err("missing savepoint must fail");
             assert!(
@@ -1004,7 +1005,7 @@ mod tests {
 
         let count: i64 = db
             .call(until(), crate::database::AnswerMax::fixed(), |c| {
-                c.query_row("SELECT count(*) FROM sp_t", [], |r| r.get(0))
+                Ok(c.query_row("SELECT count(*) FROM sp_t", [], |r| r.get(0))?)
             })
             .unwrap();
         assert_eq!(count, 1, "failed savepoint batches must roll back");
@@ -1012,7 +1013,7 @@ mod tests {
         let next_count: i64 = db
             .call(until(), crate::database::AnswerMax::fixed(), |c| {
                 c.execute("INSERT INTO sp_t VALUES(2)", [])?;
-                c.query_row("SELECT count(*) FROM sp_t", [], |r| r.get(0))
+                Ok(c.query_row("SELECT count(*) FROM sp_t", [], |r| r.get(0))?)
             })
             .unwrap();
         assert_eq!(next_count, 2, "subsequent valid write must succeed");

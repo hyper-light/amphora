@@ -224,7 +224,7 @@ impl State {
     }
 
     /// Admits `(sql, statement)` into the MRU slot while enforcing `limits`, returning any
-    /// replaced/evicted statements for drop outside the mutex.
+    /// replaced/evicted entries for drop outside the mutex.
     fn admit(
         &mut self,
         sql: &str,
@@ -232,7 +232,7 @@ impl State {
         statement: Box<Statement>,
         validated: bool,
         limits: Limits,
-        retired: &mut Vec<Box<Statement>>,
+        retired: &mut Vec<Taken>,
     ) -> Result<()> {
         // Ultra-fast steady-state return: repeated query returning directly to an empty MRU slot
         // with no older entries incurs 0 SipHash, 0 map probes, 0 Arc clones, and 0 Vec allocs.
@@ -252,7 +252,7 @@ impl State {
             }
         }
         if let Some(prior) = self.remove(sql)? {
-            retired.push(prior.statement);
+            retired.push(prior);
         }
         if let Some(prev_mru) = self.statements.mru.take() {
             self.statements.push_slot(prev_mru)?;
@@ -279,7 +279,7 @@ impl State {
                 .sql_bytes
                 .checked_sub(evicted.text.len())
                 .ok_or(Error::Accounting)?;
-            retired.push(evicted.statement);
+            retired.push(evicted);
         }
         Err(Error::Accounting)
     }
