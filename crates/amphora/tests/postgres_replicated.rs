@@ -940,19 +940,27 @@ fn replicated_pg_c4_a_leased_leaders_prepared_select_reads_every_acknowledged_wr
     };
     let value = |v: i32| vec![vec![Some(v.to_string())]];
 
+    let leader_replica = cluster.pg_replica(leader);
+    let mut leased_reads = 0u32;
     for step in 1..=32i32 {
         clients[leader]
             .bind_describe_execute_sync("", "c4_upd", &[Some(&step.to_string())])
             .assert_ok("prepared UPDATE");
         for (node, reader) in clients.iter_mut().enumerate() {
+            let leased = node == leader && leader_replica.leased_read_ready();
             assert_eq!(
                 read_on(reader),
                 value(step),
                 "stale read on node {} after write {step}",
                 node + 1
             );
+            leased_reads += u32::from(leased);
         }
     }
+    assert!(
+        leased_reads > 0,
+        "the leader's lease never held as it read: the leased path went unexercised"
+    );
 
     clients[leader].simple("BEGIN").assert_ok("BEGIN");
     clients[leader]
@@ -992,6 +1000,96 @@ fn replicated_pg_c4_a_leased_leaders_prepared_select_reads_every_acknowledged_wr
             next + 1
         );
     }
+    cluster.shutdown_all();
+}
+
+/// A Bind of the unnamed portal to `stmt` with text parameters, then an Execute of all its rows.
+fn pg_msg_bind_execute(stmt: &str, params: &[&str]) -> Vec<u8> {
+    let mut bind_body = vec![0];
+    bind_body.extend_from_slice(stmt.as_bytes());
+    bind_body.push(0);
+    bind_body.extend_from_slice(&0i16.to_be_bytes());
+    bind_body.extend_from_slice(&i16::try_from(params.len()).unwrap().to_be_bytes());
+    for p in params {
+        bind_body.extend_from_slice(&i32::try_from(p.len()).unwrap().to_be_bytes());
+        bind_body.extend_from_slice(p.as_bytes());
+    }
+    bind_body.extend_from_slice(&0i16.to_be_bytes());
+    let mut wire = pg_frontend(b'B', &bind_body);
+    wire.extend_from_slice(&pg_msg_execute("", 0));
+    wire
+}
+
+/// CP-T1.8 (C4, replication.md "Decision (W16A-3)"): on a leased leader, two prepared SELECTs no
+/// Sync ends, under REPEATABLE READ (an implicit block the second joins), answer on one path: a
+/// Flush releases neither's rows before the Sync commits the block, as it releases no reply of an
+/// uncommitted implicit block (the suite's Flush contract above), and the Sync then sends both in
+/// the order a standalone server does. Before, the first ran on the leased fast path and sent its
+/// rows at once while the second was held: a client waiting on the Flush for both hung.
+#[test]
+fn replicated_pg_c4_an_unsynced_repeatable_read_pipeline_answers_on_one_path() {
+    let cluster = PgCluster::start();
+    let (leader, _) = cluster.wait_pg_leader(Duration::from_secs(15));
+    let mut c = PgClient::log_in_alice(cluster.pg_addr(leader));
+    c.simple("CREATE TABLE rr_pipe (id integer NOT NULL, v integer NOT NULL); ALTER TABLE rr_pipe ADD PRIMARY KEY (id)")
+        .assert_ok("CREATE TABLE");
+    c.simple("INSERT INTO rr_pipe VALUES (1, 10), (2, 20)")
+        .assert_ok("INSERT");
+    c.parse_sync("rr_sel", "SELECT v FROM rr_pipe WHERE id = $1")
+        .assert_ok("Parse SELECT");
+    let replica = cluster.pg_replica(leader);
+    let until = Instant::now() + Duration::from_secs(15);
+    while !replica.leased_read_ready() {
+        assert!(Instant::now() < until, "the leader's lease never held");
+        c.bind_describe_execute_sync("", "rr_sel", &[Some("1")])
+            .assert_ok("warm SELECT");
+    }
+    c.simple("SET default_transaction_isolation = 'repeatable read'")
+        .assert_ok("SET");
+    assert!(
+        replica.leased_read_ready(),
+        "the lease lapsed before the pipeline"
+    );
+
+    let mut pipeline = pg_msg_bind_execute("rr_sel", &["1"]);
+    pipeline.extend_from_slice(&pg_msg_bind_execute("rr_sel", &["2"]));
+    pipeline.extend_from_slice(&pg_frontend(b'H', &[]));
+    c.send(&pipeline);
+    c.stream
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut before_sync = Vec::new();
+    while let Some(message) = c.recv() {
+        before_sync.push(message);
+    }
+    c.stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let early: String = before_sync
+        .iter()
+        .map(|(tag, _)| char::from(*tag))
+        .collect();
+    assert!(
+        !early.contains('D') && !early.contains('C'),
+        "a Flush released rows of an uncommitted implicit block on one path only: {early:?}"
+    );
+    c.send(&pg_frontend(b'S', &[]));
+    let mut all = before_sync;
+    loop {
+        let message = c.recv().expect("server answered before closing");
+        let done = message.0 == b'Z';
+        all.push(message);
+        if done {
+            break;
+        }
+    }
+    let answered = decode_messages(all);
+    answered.assert_ok("pipeline");
+    assert_eq!(
+        answered.rows,
+        vec![vec![Some("10".to_owned())], vec![Some("20".to_owned())]]
+    );
+    assert_eq!(answered.order, "2DC2DCZ");
     cluster.shutdown_all();
 }
 

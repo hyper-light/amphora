@@ -3510,7 +3510,7 @@ impl ReplicaHandle {
 
     /// Whether a read on this member is answered now from its own state with no round trip
     /// ([`Self::leased_point`]).
-    pub(crate) fn leased_read_ready(&self) -> bool {
+    pub fn leased_read_ready(&self) -> bool {
         self.leased_point().is_some()
     }
 
@@ -3881,8 +3881,9 @@ fn open_with_dialect(
     validate(&config)?;
     validate_durability(&config, &durability)?;
     let log_owner = exclusive_file_of(log_path, &lease)?;
-    let log_len = log_made_before_machine(log_path)?;
-    let machine = crate::replication::Machine::open_with_dialect(
+    let storage_before = versioned_storage_present(path)?;
+    let log = log_made_before_machine(log_path)?;
+    let machine = match crate::replication::Machine::open_with_dialect(
         path,
         ConfState {
             voters: config.voters.clone(),
@@ -3894,7 +3895,22 @@ fn open_with_dialect(
         config.bootstrap.clone(),
         matches!(durability, Durability::Replicated(_)),
         dialect,
-    )?;
+    ) {
+        Ok(machine) => machine,
+        Err(refused) => {
+            // A log this open made goes again unless the machine made its storage before it
+            // refused: that member opens again only with its log beside it (E2).
+            if log == ReplicaLog::Made && (storage_before || !versioned_storage_present(path)?) {
+                std::fs::remove_file(log_path).map_err(unavailable)?;
+                sync_folder_of(log_path)?;
+            }
+            return Err(refused);
+        }
+    };
+    let log_len = match log {
+        ReplicaLog::Found(len) => len,
+        ReplicaLog::Made => 0,
+    };
     // Streaming snapshots decouple full DB disk size from per-chunk RAM / `wire_room` (`AC-MB.1.2`):
     // `image_cap` stays unbounded by `first.wire` while staging disk headroom (`flushing.image_disk`)
     // and per-chunk RAM (`MIN_CHUNK_RAM_BYTES`) enforce both limits independently.
@@ -4203,14 +4219,14 @@ fn member_bound(machine: &crate::replication::Machine, config: &ReplicaConfig) -
 /// Opens the Raft log preserving its buffered framing unit (`layout_block`) across upgrades and
 /// rollbacks on volumes whose preferred block differs from 4 KiB (e.g. HFS+ 16 KiB, 64 KiB
 /// Linux/ZFS), then upgrades to direct I/O at that exact layout when the volume accepts it.
-/// The replication log's length, the log made empty and durable, its folder's entry with it, where
-/// there is none (CP-T1.8, E2). A member's machine makes its versioned folder before it writes its
+/// The replication log found, of its length, or made empty and durable, its folder's entry with
+/// it, where there is none (CP-T1.8, E2). A member's machine makes its versioned folder before it writes its
 /// replica marker, and a folder with neither a marker nor a log beside it is a standalone database
 /// the open refuses (`database.rs`, the versioned path probe): a member stopped in that span never
 /// opened again. With its log made first, a member stopped anywhere in its first open opens again.
-fn log_made_before_machine(log_path: &Path) -> Result<u64, Refusal> {
+fn log_made_before_machine(log_path: &Path) -> Result<ReplicaLog, Refusal> {
     match std::fs::metadata(log_path) {
-        Ok(meta) => return Ok(meta.len()),
+        Ok(meta) => return Ok(ReplicaLog::Found(meta.len())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(unavailable(e)),
     }
@@ -4221,7 +4237,33 @@ fn log_made_before_machine(log_path: &Path) -> Result<u64, Refusal> {
         .and_then(|log| log.sync_all())
         .map_err(unavailable)?;
     sync_folder_of(log_path)?;
-    Ok(0)
+    Ok(ReplicaLog::Made)
+}
+
+/// The replication log an open found, of its length, or made empty itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplicaLog {
+    Found(u64),
+    Made,
+}
+
+/// Whether `path`'s versioned storage folder is there, failing closed on a probe that can't say.
+fn versioned_storage_present(path: &Path) -> Result<bool, Refusal> {
+    match crate::database::probe_versioned_paths(path, path) {
+        crate::database::VersionedPathProbe::Absent => Ok(false),
+        crate::database::VersionedPathProbe::Present { .. } => Ok(true),
+        crate::database::VersionedPathProbe::Ambiguous { canonical_dir, .. }
+        | crate::database::VersionedPathProbe::DanglingSymlink {
+            versioned_dir: canonical_dir,
+        } => Err(Refusal::Invalid {
+            what: "database storage".to_owned(),
+            why: format!(
+                "{} is no single versioned storage folder",
+                canonical_dir.display()
+            ),
+        }),
+        crate::database::VersionedPathProbe::Error { err, .. } => Err(unavailable(err)),
+    }
 }
 
 /// Flushes the entries of `path`'s folder (fsync(2): a file's own flush makes no promise for the
@@ -5753,7 +5795,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         }
         outgoing.owed = false;
         drop(outgoing);
-        match self.replica.beat().map_err(raft_error) {
+        match self.clocked().beat().map_err(raft_error) {
             Err(error @ Refusal::Fenced(_)) => Err(error),
             Err(_) => {
                 locked(&self.control.outgoing)?.owed = true;
@@ -9074,11 +9116,16 @@ impl<F: BlockFile + 'static> Actor<F> {
         Ok(())
     }
     fn release(&mut self, output: Output<crate::replication::Applied>) -> Result<(), Refusal> {
-        // The lease and the commit it covers, before any message naming that commit leaves.
+        // The lease and the commit it covers, before any message naming that commit leaves. No
+        // lease while the group's first image or this leader's class entry is still to apply:
+        // `Input::ReadIndex` waits behind both, and a leased read must not answer before them.
         let raft = &self.replica.core().raft;
-        self.control
-            .lease
-            .publish(raft.lease_until_ns(), raft.log().committed());
+        let until_ns = if self.replica.machine().bootstrap_pending() || self.class_in_flight() {
+            0
+        } else {
+            raft.lease_until_ns()
+        };
+        self.control.lease.publish(until_ns, raft.log().committed());
         // Publish durable follower and leader state before releasing any result or read.
         if self.replica.applied().index != self.published {
             self.refresh()?;
@@ -25768,6 +25815,43 @@ mod tests {
         );
     }
 
+    /// CP-T1.8 (E2): an open its machine refuses leaves no replication log it made beside storage
+    /// that was there before it. Do: a standalone postgres database at a member's path; open a
+    /// member there declaring a first image of its own, which its machine refuses (the database
+    /// is of the other dialect). Expect: refused, and no replication log left.
+    #[test]
+    fn an_open_its_machine_refuses_leaves_no_log_it_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state-1.db");
+        let log_path = dir.path().join("raft-1.log");
+        drop(
+            crate::postgres::runtime::PgRuntime::open(&path, &crate::memory::process(), 4, false)
+                .unwrap(),
+        );
+        let (_, clock) = Driven::new().reading();
+        let opened = super::open(
+            &path,
+            &log_path,
+            ReplicaConfig {
+                node_id: 1,
+                voters: vec![1],
+                learners: Vec::new(),
+                bootstrap: Some(api::replication::Bootstrap {
+                    source_node: 1,
+                    source_id: [0; 32],
+                }),
+            },
+            Durability::Persisted,
+            QuorumPolicy::default(),
+            Arc::new(Changed::default()),
+            Owned::unbudgeted(lease(&path), None),
+            Instant::now() + HANG_READ,
+            clock,
+        );
+        assert!(opened.is_err(), "the machine opened the other dialect");
+        assert!(!log_path.exists(), "the refused open left its log");
+    }
+
     /// How long the fifth local read waits in the test below: its own deadline, the thing under
     /// test, so that it is refused Timeout when it passes.
     const FIFTH_WAIT: Duration = Duration::from_millis(100);
@@ -30502,6 +30586,77 @@ mod tests {
             clients[follower].read_index(Instant::now()),
             Err(Refusal::Timeout)
         ));
+    }
+
+    /// CP-T1.8 (C2, replication.md "Decision (W16A-3)"): a leader publishes no lease while its
+    /// group's first image is still to apply, as `Input::ReadIndex` waits behind it. Do: a group of
+    /// one voter seeded from its own database (its own grant never ends); round from its campaign
+    /// until the seed is in, asking at each round whether the lease answers a read now. Expect:
+    /// while the seed is pending the lease answers none, though rounds pass where the raft core
+    /// leases an applied commit (counted, what was published before); once the seed is in, the
+    /// lease answers a read whose deadline already passed, at a point that reads the seed.
+    #[test]
+    fn c2_a_leader_publishes_no_lease_while_its_groups_first_image_is_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("state-1.db");
+        {
+            let db = Db::open_versioned(&source).unwrap();
+            db.exec("CREATE TABLE seeded(v INTEGER PRIMARY KEY); INSERT INTO seeded VALUES (7)")
+                .unwrap();
+            db.flusher()().unwrap();
+        }
+        let bootstrap = crate::replication::bootstrap::inspect_source(&source, 1).unwrap();
+        let mut driven = Driven::new();
+        let single = vec![driven.open(dir.path(), 1, vec![1], Some(bootstrap))];
+        let mut pump = Pump::new(&single);
+        let handle = single.first().unwrap().handle();
+        driven.campaign(0).unwrap();
+        let mut leased_while_pending = 0u32;
+        for _ in 0..ROUNDS {
+            let actor = driven.owner(0);
+            if !actor.replica.machine().bootstrap_pending() {
+                break;
+            }
+            let raft = &actor.replica.core().raft;
+            let applied = handle.published_read_point().load().0.applied_index;
+            if raft.lease_until_ns() != 0 && applied >= raft.log().committed() {
+                leased_while_pending += 1;
+            }
+            assert!(
+                !handle.leased_read_ready(),
+                "a leased read answered before the group's first image applied"
+            );
+            driven.round(&mut pump);
+        }
+        assert!(
+            !driven.owner(0).replica.machine().bootstrap_pending(),
+            "the seed never applied in {ROUNDS} driven rounds"
+        );
+        assert!(
+            leased_while_pending > 0,
+            "no round leased an applied commit while the seed was pending"
+        );
+        driven.quiet(&mut pump);
+        let point = single
+            .first()
+            .unwrap()
+            .read_index(Instant::now())
+            .expect("the lease answers once the seed is in");
+        let seen: i64 = single
+            .first()
+            .unwrap()
+            .read_local_at(Some(point), driven.until(), |db| {
+                let mut v = 0;
+                db.query("SELECT v FROM seeded", [], |r| {
+                    v = r.get(0)?;
+                    Ok(false)
+                })?;
+                Ok(v)
+            })
+            .unwrap();
+        assert_eq!(seen, 7);
+        driven.drain(&mut pump);
+        pump.finish();
     }
 
     /// S2a / §1.4 / §2 #6: wait-free caller-thread `ReadIndex` / `read_local` / `wait_closed`:

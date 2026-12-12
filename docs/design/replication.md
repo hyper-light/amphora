@@ -4437,9 +4437,15 @@ journals folder changes itself). A member stopped anywhere in its first open lea
 folder with no marker; the probe lets both through, as the log is there, and the machine adopts the folder. A member
 whose machine holds state and whose log is empty is still refused, fenced: its log was lost.
 
-What it costs: an open refused inside the machine (a bootstrap declaration it refuses, an unproven floor) now leaves an
-empty log behind. The next open of the same member refuses the same way or opens on it; nothing reads an empty log as
-state.
+An open refused inside the machine (a bootstrap declaration it refuses, an unproven floor, a database of the other
+dialect) removes the log it made, and flushes its folder's entry, unless the machine made its versioned folder before
+it refused: that member opens again only with its log beside it (`open_with_dialect`, W16C). A log an earlier open
+made stays. Without the removal, a refused open with a first image declared left a log that let the next open, with
+none declared, adopt a standalone database (the review of 2026-12-12, `repro_2`).
+
+A replicated PostgreSQL group probes its path the same way before it makes anything (`PgRuntime::open_replicated`):
+a standalone database's versioned folder with no log beside it and no first image declared is refused, and its folder
+is left as it was. `amphora start --peers` on a folder `amphora postgres` made had adopted it, its log made first.
 
 ### Evidence
 
@@ -4455,7 +4461,10 @@ their log (one-sided Fisher exact p = 6.4e-6). The script is `~/.astack/amphora/
 - a member stopped after its log is made, or while its machine's folder is made, that doesn't open again
   (`a_member_stopped_in_its_first_open_opens_again`);
 - a refused open of a legacy or ambiguous database that leaves a log (`replication.rs` and `sqlite_wire_versioned.rs`,
-  the refusals "without mutation").
+  the refusals "without mutation");
+- an open its machine refuses that leaves the log it made beside storage that was there before it
+  (`an_open_its_machine_refuses_leaves_no_log_it_made`), or a replicated postgres group that adopts a standalone
+  database (`a_replicated_group_refuses_a_standalone_database_and_leaves_its_folder_as_it_was`).
 
 ## Decision (W16A-2): leases a follower grants (built 2026-12-11; on in Amphora's groups on the W16A-3 branch, not merged)
 
@@ -4629,11 +4638,23 @@ The phase now waits for an entry past the log's end as the write was asked (the 
 change to an existing test, for the lead's countersign).
 
 The single-statement fast path: `try_bind_paired_select_single_fast` (`postgres/portal.rs`) no longer refuses a
-replica. Its one caller, `bind_execute`, lets a replica in only for an autocommit SELECT the lease answers now
-(`Executor::reads_under_lease`), so a leased leader's `Bind`/`Describe`/`Execute`/`Sync` of a one-key prepared
-SELECT takes the same path a standalone database's does, and a follower, an expired lease, DML, transaction control
-and a statement in a block take the replicated path as before. Evidence: the C4 test above, whose reads are that
-shape (no counter tells which path ran; the Observe owner names any new `amphora_*` counter).
+replica. Its one caller, `bind_execute`, lets a replica in only for an autocommit SELECT a `Sync` ends that the lease
+answers now (`Executor::reads_under_lease`), so a leased leader's `Bind`/`Describe`/`Execute`/`Sync` of a one-key
+prepared SELECT takes the same path a standalone database's does, and a follower, an expired lease, DML, transaction
+control, a statement in a block and one no `Sync` ends take the replicated path as before. The last is W16C's: under
+REPEATABLE READ a statement no `Sync` ends opens an implicit block the next joins, and the first ran on the leased path
+and sent its rows on a `Flush` while the second's were held for the block's commit, so a client waiting on the
+`Flush` for both hung (`repro_1`, the review of 2026-12-12). Both now answer on the replicated path, whose `Flush`
+releases no row of an uncommitted implicit block (`replicated_pg_c4_an_unsynced_repeatable_read_pipeline_answers_on_one_path`):
+a client that waits on a `Flush` for an implicit block's rows waits for its `Sync` on a replica, where a standalone
+server sends them at once (the replicated `Flush` contract, `replicated_pg_extended_flush_pipeline_begin_and_reserved_amphora_names`).
+Evidence: the C4 test above, whose reads are that shape, counts its leader's reads asked while
+`ReplicaHandle::leased_read_ready` held and requires one at least; no counter tells which path a read ran (the Observe
+owner names any new `amphora_*` counter).
+
+A leader publishes no lease while its group's first image or its own class entry is still to apply
+(`Actor::release`, W16C): `Input::ReadIndex` waits behind both, and a read the lease answered then read the empty
+database a seed had not yet filled (`c2_a_leader_publishes_no_lease_while_its_groups_first_image_is_pending`).
 
 The c=32 write loss this section first reported was the A/B's pick of a follower for its leader, not leases: on the
 true leader the branch wins `tpcb_like` at c=32 and c=64 in every round ("Decision (W16A-5)").

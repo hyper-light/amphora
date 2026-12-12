@@ -68,7 +68,47 @@ impl PgRuntime {
 
     /// Opens a Raft-replicated PostgreSQL 19 database at `open.path` (`postgres.db`) +
     /// `open.log_path` (`postgres-raft.log`) on the unified `Versioned` Raft `Machine`.
+    /// A standalone database's versioned storage at `open.path`, with no replication log beside it
+    /// and no first image declared, is refused before anything is made, as
+    /// `Database::open_replicated` refuses it (`database.rs`, the versioned path probe).
     pub(crate) fn open_replicated(open: ReplicatedPgOpen<'_>) -> anyhow::Result<Self> {
+        match crate::database::probe_versioned_paths(open.path, open.path) {
+            crate::database::VersionedPathProbe::Absent => {}
+            crate::database::VersionedPathProbe::Present { versioned_dir, .. } => {
+                let has_log = open
+                    .log_path
+                    .try_exists()
+                    .with_context(|| format!("checking replica log {}", open.log_path.display()))?;
+                if !has_log && open.config.bootstrap.is_none() {
+                    return Err(anyhow!(
+                        "{} uses standalone versioned storage ({}) without an existing Raft log or bootstrap declaration; a replicated postgres group refuses to adopt it",
+                        open.path.display(),
+                        versioned_dir.display(),
+                    ));
+                }
+            }
+            crate::database::VersionedPathProbe::Ambiguous {
+                canonical_dir,
+                raw_dir,
+            } => {
+                return Err(anyhow!(
+                    "{} resolves to two distinct versioned storage directories ({} and {})",
+                    open.path.display(),
+                    canonical_dir.display(),
+                    raw_dir.display(),
+                ));
+            }
+            crate::database::VersionedPathProbe::DanglingSymlink { versioned_dir } => {
+                return Err(anyhow!(
+                    "{} is a dangling symlink; refusing to open {}",
+                    versioned_dir.display(),
+                    open.path.display(),
+                ));
+            }
+            crate::database::VersionedPathProbe::Error { versioned_dir, err } => {
+                return Err(anyhow!("probing {}: {err}", versioned_dir.display()));
+            }
+        }
         let descriptor = crate::descriptors::process()
             .map_err(|e| anyhow!("postgres replica descriptor budget: {e}"))?
             .take("open descriptors", 1)

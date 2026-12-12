@@ -1,0 +1,20 @@
+Subject: hyper-raft grants a read lease only at a term past the first
+Why: A heartbeat of term 0 (malformed or synthetic) reaching a fresh member, whose term 0 and vote 0 count as durable, recorded a grant at term 0; a member reopened at term 0 arms no restart window (Raft::new arms it only for a persisted term above 0), so that grant was not honored across a crash. Amphora's review of 2026-12-12 (REV-L111-L113-LEASES P3).
+
+diff --git a/crates/hyper-raft/src/raft.rs b/crates/hyper-raft/src/raft.rs
+index cb91b76761814576e5f74bd5baa86340b4aee739..4e35cbdc5461cbbf3b154e14275b5e0dc8c2dff5 100644
+--- a/crates/hyper-raft/src/raft.rs
++++ b/crates/hyper-raft/src/raft.rs
+@@ -4893,9 +4893,9 @@ impl<S: Storage> Raft<S> {
+         }
+         let mut answer = proto::message(message.from, MessageType::MsgHeartbeatResponse);
+         answer.context = std::mem::take(&mut message.context);
+-        // Granted only on a durable term, so a restart reopens with it and its window
+-        // ([`LeaseState::grant_holds`]).
+-        if message.lease_ns != 0 && self.vote_durable() {
++        // Granted only on a durable term past the first, so a restart reopens with it and its
++        // window ([`LeaseState::grant_holds`]); a reopen at term 0 arms no window.
++        if message.lease_ns != 0 && self.term > 0 && self.vote_durable() {
+             answer.lease_ns = self
+                 .lease
+                 .as_deref_mut()

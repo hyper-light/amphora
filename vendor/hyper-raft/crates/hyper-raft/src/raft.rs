@@ -4893,9 +4893,9 @@ impl<S: Storage> Raft<S> {
         }
         let mut answer = proto::message(message.from, MessageType::MsgHeartbeatResponse);
         answer.context = std::mem::take(&mut message.context);
-        // Granted only on a durable term, so a restart reopens with it and its window
-        // ([`LeaseState::grant_holds`]).
-        if message.lease_ns != 0 && self.vote_durable() {
+        // Granted only on a durable term past the first, so a restart reopens with it and its
+        // window ([`LeaseState::grant_holds`]); a reopen at term 0 arms no window.
+        if message.lease_ns != 0 && self.term > 0 && self.vote_durable() {
             answer.lease_ns = self
                 .lease
                 .as_deref_mut()

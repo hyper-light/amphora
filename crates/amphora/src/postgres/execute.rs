@@ -3638,12 +3638,15 @@ impl Executor {
     }
 
     /// Whether this replica answers a paired statement from its own state with no round trip
-    /// (C4, replication.md "Decision (W16A-3)"): an autocommit SELECT, with no block begun and no
-    /// replicated change pending, while the lease its owner published holds and it has applied
-    /// the commit that lease covers, the check `ReplicaHandle::read_index` answers by at once.
-    /// DML, transaction control and a statement in a block take the replicated path.
-    fn reads_under_lease(&self, kind: &PairedKind) -> bool {
+    /// (C4, replication.md "Decision (W16A-3)"): an autocommit SELECT a `Sync` ends, with no block
+    /// begun and no replicated change pending, while the lease its owner published holds and it
+    /// has applied the commit that lease covers, the check `ReplicaHandle::read_index` answers by
+    /// at once. DML, transaction control, a statement in a block, and one no `Sync` ends (under
+    /// REPEATABLE READ it opens an implicit block the statements after it share) take the
+    /// replicated path, so every statement of that block answers on one path.
+    fn reads_under_lease(&self, kind: &PairedKind, unit: &Paired<'_>) -> bool {
         matches!(kind, PairedKind::Select(_))
+            && unit.sync_len > 0
             && self.block == Block::None
             && self.replicated_spec.is_none()
             && self
@@ -8782,7 +8785,7 @@ impl Statements for Executor {
         let Some(kind) = kind else {
             return Ok(None);
         };
-        if self.replica.is_some() && !self.reads_under_lease(&kind) {
+        if self.replica.is_some() && !self.reads_under_lease(&kind, &unit) {
             return Ok(None);
         }
         match kind {
@@ -10841,6 +10844,50 @@ mod tests {
                 vec!["42P07".to_owned()]
             );
         }
+    }
+
+    /// CP-T1.8 (E2, replication.md "Decision (W16A-2)"): a replicated postgres group never adopts a
+    /// standalone database it has no claim on. Do: a standalone postgres database
+    /// (`PgRuntime::open`); open a replicated group of one voter at the same path, with no
+    /// replication log beside it and no first image declared. Expect: refused, and its folder
+    /// holds just the names it held before: no replication log made.
+    #[test]
+    fn a_replicated_group_refuses_a_standalone_database_and_leaves_its_folder_as_it_was() {
+        use super::super::runtime::{PgRuntime, ReplicatedPgOpen};
+        use amphora_api::replication::{Durability, QuorumPolicy, ReplicaConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("postgres.db");
+        let log_path = dir.path().join("postgres-raft.log");
+        let budget = crate::memory::process();
+        drop(PgRuntime::open(&db_path, &budget, 4, false).unwrap());
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = names();
+        let opened = PgRuntime::open_replicated(ReplicatedPgOpen {
+            path: &db_path,
+            log_path: &log_path,
+            config: ReplicaConfig {
+                node_id: 1,
+                voters: vec![1],
+                learners: Vec::new(),
+                bootstrap: None,
+            },
+            durability: Durability::Persisted,
+            policy: QuorumPolicy::default(),
+            budget: &budget,
+            require_tls: false,
+            deadline: Duration::from_secs(10),
+            until: Instant::now() + Duration::from_secs(15),
+        });
+        assert!(opened.is_err(), "a standalone database was adopted");
+        assert_eq!(names(), before);
     }
 
     /// T-PG.10.1 / AC-T1.1.1: a READ COMMITTED explicit transaction on a replica that has already
