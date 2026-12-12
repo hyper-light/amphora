@@ -605,6 +605,7 @@ pub(super) struct TxnStepRange {
     bind_start: usize,
     exec_end: usize,
     step_end: usize,
+    prep_id: PreparedId,
     describe: bool,
     has_sync: bool,
 }
@@ -1020,11 +1021,8 @@ pub(super) struct PreparedStore {
     slots: Vec<PreparedSlot>,
     free: Vec<u32>,
     unnamed: Option<PreparedId>,
-    named: BTreeMap<String, NamedPrepared>,
+    named: HashMap<String, NamedPrepared>,
     by_spec: HashMap<u64, PreparedId>,
-    /// Single-entry MRU cache (bounded to one `NAMEDATALEN - 1` name) avoiding `BTreeMap` lookup
-    /// on repeated executions of the same named prepared statement.
-    last_named: Option<(Box<str>, PreparedId)>,
 }
 
 impl PreparedStore {
@@ -1040,10 +1038,6 @@ impl PreparedStore {
     pub(super) fn lookup(&self, name: &str) -> Option<PreparedId> {
         if name.is_empty() {
             self.unnamed
-        } else if let Some((cached, id)) = self.last_named.as_ref()
-            && &**cached == name
-        {
-            Some(*id)
         } else {
             self.named.get(name).map(|alias| alias.id)
         }
@@ -1051,17 +1045,7 @@ impl PreparedStore {
 
     #[inline]
     pub(super) fn lookup_cached(&mut self, name: &str) -> Option<PreparedId> {
-        if name.is_empty() {
-            return self.unnamed;
-        }
-        if let Some((cached, id)) = self.last_named.as_ref()
-            && &**cached == name
-        {
-            return Some(*id);
-        }
-        let id = self.named.get(name).map(|alias| alias.id)?;
-        self.last_named = Some((Box::from(name), id));
-        Some(id)
+        self.lookup(name)
     }
 
     pub(super) fn contains_named(&self, name: &str) -> bool {
@@ -1194,13 +1178,6 @@ impl PreparedStore {
         alias_held: HeldBytes,
         lease: Option<&Lease>,
     ) {
-        if self
-            .last_named
-            .as_ref()
-            .is_some_and(|(cached, _)| &**cached == name.as_str())
-        {
-            self.last_named = None;
-        }
         if let Some(old) = self.named.insert(
             name,
             NamedPrepared {
@@ -1220,13 +1197,6 @@ impl PreparedStore {
     }
 
     pub(super) fn remove_named(&mut self, name: &str, lease: Option<&Lease>) {
-        if self
-            .last_named
-            .as_ref()
-            .is_some_and(|(cached, _)| &**cached == name)
-        {
-            self.last_named = None;
-        }
         if let Some(old) = self.named.remove(name) {
             old.held.refund(lease);
             self.unpin(old.id, lease);
@@ -7289,6 +7259,7 @@ impl Executor {
                             bind_start: cursor,
                             exec_end,
                             step_end,
+                            prep_id,
                             describe: next_unit.describe,
                             has_sync,
                         });
@@ -7306,6 +7277,7 @@ impl Executor {
                             bind_start: cursor,
                             exec_end,
                             step_end,
+                            prep_id,
                             describe: next_unit.describe,
                             has_sync,
                         },
@@ -7371,13 +7343,7 @@ impl Executor {
             else {
                 break;
             };
-            let prepared_id = match exec.fetched_id(step_unit.statement) {
-                Ok(id) => id,
-                Err(err) => {
-                    pipeline.extra_consumed.set(step.exec_end);
-                    return exec.finish_extended_unit(Err(err), out).map(Some);
-                }
-            };
+            let prepared_id = step.prep_id;
             if (idx == 0 || exec.level == Level::ReadCommitted)
                 && let Err(err) = exec.take_snapshot()
             {

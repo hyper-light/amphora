@@ -2253,6 +2253,15 @@ Any lost wakeup or hang in `DurableFlusher` under `register_waker` or `wait_bloc
 
 **What would falsify it.** Any steady-state `sel:uds:32` re-probe regression, any `sel:uds:1` failure to compact to 1 shard, any PG 19 balance/row parity mismatch, any `vendor.py check` diff, any post-burst idle CPU `> 0.0%`, or Idle RSS @ 1M fds `>= 25 MiB`.
 
+## Decision 22B: Exact Turn-Completion & Per-Poll `work_ns` Accounting + Allocation-Free `PreparedStore` & `TxnPlan` Lookup (W22B)
+
+**Decision.** Closed `REV-L121-L124` P4 (`crates/amphora/src/postgres/listener.rs`) and eliminated `PreparedStore` `BTreeMap` / `Box<str>` lookup churn and duplicate Phase-2 `fetched_id` probes in `crates/amphora/src/postgres/portal.rs`:
+
+1. **Single-source turn-completion predicate & exact per-poll active CPU `work_ns` (`listener.rs`):** Unified `turn_completed(inbox_empty, out_non_empty, had_sent)` across `Request::over` and `complete_turn`, removing the `had_sent` override divergence between buffered and mid-turn flushed partial-input replies. Replaced coarse `now_ns - start_ns - waited_ns` with an exact per-poll stopwatch (`Request::run_await` / `run_await_with_clock`) pausing across `Poll::Pending` (blocked `conn.write`, durability waits, lock waits, and sibling session polls) and restamping `look_began` per `look` poll with zero extra clock reads on synchronous writes. Covered by unit test `request_turn_completion_and_per_poll_work_ns_accounting` and live integration test `partial_trailing_input_matches_for_buffered_and_mid_turn_flushed_replies`.
+2. **`HashMap` named prepared statements & cached `PreparedId` in `TxnStepRange` (`portal.rs`):** Replaced `PreparedStore::named` (`BTreeMap<String, NamedPrepared>`) and its thrashing single-entry `last_named: Option<(Box<str>, PreparedId)>` MRU cache (which allocated `Box::from(name)` on every multi-statement `pgbench` cycle) with `HashMap<String, NamedPrepared>`, and carried `prep_id: PreparedId` directly inside `TxnStepRange` from Phase 1 into Phase 2 of `try_bind_paired_txn_plan` (`81` samples in `pipe128`).
+
+**What would falsify it.** Any divergence in turn-completion classification between buffered and flushed partial-input replies, any `work_ns` inflation from `Poll::Pending` write waits or sibling sessions, any `pg_uds_and_select_fast` (12/12) or `postgres::{listener,portal}` (13/13) test failure, or any PG 19 parity mismatch.
+
 
 ## Choices for Ada
 

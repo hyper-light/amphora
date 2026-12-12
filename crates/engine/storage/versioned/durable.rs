@@ -5824,7 +5824,10 @@ impl Database {
                 && !touches_columns
                 && !txn.has_buffered_writes();
             if fast_eligible {
-                let defer_visible = opts.defer_visible;
+                // When a `when_unwritten` waiter (e.g. skipping build) is parked waiting for open
+                // writers to end, publish visibility synchronously before waking it so the woken
+                // reader never takes a snapshot behind the commit it waited on.
+                let defer_visible = opts.defer_visible && !self.v.clock.has_writing_idle_waiters();
                 let mut lz4_stack: Option<[u8; INLINE_LZ4_BYTES]> = None;
                 let mut lz4_heap: Option<Lz4ScratchGuard<'_>> = None;
                 let (ts, lane) = self.v.commit_logged_fast_in_place(

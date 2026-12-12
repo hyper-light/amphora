@@ -354,7 +354,9 @@ pub(crate) fn plan_sql_on(
 
 pub struct Statement {
     pub(crate) program: vdbe::Program,
-    state: vdbe::ProgramState,
+    /// Heap-boxed execution state so moving [`Statement`] values across statement caches and
+    /// portals copies a single pointer rather than kilobytes of VDBE scratch state.
+    state: Box<vdbe::ProgramState>,
     pager: Arc<Pager>,
     /// indicates if the statement is a NORMAL/EXPLAIN/EXPLAIN QUERY PLAN
     query_mode: QueryMode,
@@ -447,6 +449,9 @@ enum DurableWaitState {
 enum FastRowidState {
     #[default]
     Inactive,
+    /// Already reset after a fast-path execution with warmed output registers retained;
+    /// subsequent idempotent `reset()` calls stay O(1) without tearing down register buffers.
+    Reset,
     YieldedRow,
     Done,
     Interrupted,
@@ -664,7 +669,7 @@ impl Statement {
                 format: EqpFormat::Json,
             } => (EXPLAIN_QUERY_PLAN_JSON_COLUMNS.len(), 0),
         };
-        let state = vdbe::ProgramState::new(max_registers, cursor_count);
+        let state = Box::new(vdbe::ProgramState::new(max_registers, cursor_count));
         Self {
             program,
             state,
@@ -805,6 +810,7 @@ impl Statement {
     fn footprint_with_state_bytes(&self, state_bytes: usize) -> usize {
         [
             size_of::<Self>(),
+            size_of::<vdbe::ProgramState>(),
             self.program.prepared.heap_bytes(),
             self.program.direct_plan_heap_bytes(),
             self.generic
@@ -1390,7 +1396,10 @@ impl Statement {
         use crate::translate::direct::{DirectPlan, IntOperand};
 
         if !matches!(self.state.execution_state, ProgramExecutionState::Init)
-            || self.fast_rowid_state != FastRowidState::Inactive
+            || !matches!(
+                self.fast_rowid_state,
+                FastRowidState::Inactive | FastRowidState::Reset
+            )
             || !matches!(self.durable_wait, DurableWaitState::None)
             || self.analyze_refresh.is_some()
             || self.counted_as_active_root
@@ -1445,12 +1454,14 @@ impl Statement {
         let mut began_pager_read = false;
         if needs_begin_read && !self.pager.holds_read_lock() {
             switch.pager_read_begins();
-            if let Err(err) = self.pager.begin_read_tx() {
-                self.state.execution_state = ProgramExecutionState::Failed;
-                self.release_active_root_if_counted();
-                return Err(err);
+            if conn.has_non_main_pagers.load(Ordering::Acquire) {
+                if let Err(err) = self.pager.begin_read_tx() {
+                    self.state.execution_state = ProgramExecutionState::Failed;
+                    self.release_active_root_if_counted();
+                    return Err(err);
+                }
+                began_pager_read = true;
             }
-            began_pager_read = true;
         }
         let mut txn_state_committed = false;
         let cache = self
@@ -1546,7 +1557,10 @@ impl Statement {
         use crate::storage::versioned::switch::{FastRowidCache, FastRowidOutcome};
 
         if !matches!(self.state.execution_state, ProgramExecutionState::Init)
-            || self.fast_rowid_state != FastRowidState::Inactive
+            || !matches!(
+                self.fast_rowid_state,
+                FastRowidState::Inactive | FastRowidState::Reset
+            )
             || !matches!(self.durable_wait, DurableWaitState::None)
             || self.analyze_refresh.is_some()
             || self.counted_as_active_root
@@ -1603,12 +1617,14 @@ impl Statement {
         let mut began_pager_read = false;
         if needs_begin_read && !self.pager.holds_read_lock() {
             switch.pager_read_begins();
-            if let Err(err) = self.pager.begin_read_tx() {
-                self.state.execution_state = ProgramExecutionState::Failed;
-                self.release_active_root_if_counted();
-                return Err(err);
+            if conn.has_non_main_pagers.load(Ordering::Acquire) {
+                if let Err(err) = self.pager.begin_read_tx() {
+                    self.state.execution_state = ProgramExecutionState::Failed;
+                    self.release_active_root_if_counted();
+                    return Err(err);
+                }
+                began_pager_read = true;
             }
-            began_pager_read = true;
         }
         let cache = self
             .fast_rowid_cache
@@ -1885,14 +1901,18 @@ impl Statement {
 
         let mut began_pager_read = false;
         if needs_begin_read && !self.pager.holds_read_lock() {
-            if let Err(err) = begin_pager_read_cold(switch, &self.pager) {
-                self.fast_rowid_state = FastRowidState::Inactive;
-                self.state.execution_state = ProgramExecutionState::Failed;
-                self.busy = false;
-                self.release_active_root_if_counted();
-                return Err(err);
+            if conn.has_non_main_pagers.load(Ordering::Acquire) {
+                if let Err(err) = begin_pager_read_cold(switch, &self.pager) {
+                    self.fast_rowid_state = FastRowidState::Inactive;
+                    self.state.execution_state = ProgramExecutionState::Failed;
+                    self.busy = false;
+                    self.release_active_root_if_counted();
+                    return Err(err);
+                }
+                began_pager_read = true;
+            } else {
+                switch.pager_read_begins();
             }
-            began_pager_read = true;
         }
         let cache = self
             .fast_rowid_cache
@@ -2243,14 +2263,18 @@ impl Statement {
 
         let mut began_pager_read = false;
         if needs_begin_read && !self.pager.holds_read_lock() {
-            if let Err(err) = begin_direct_write_pager_read_cold(switch, &self.pager) {
-                self.fast_rowid_state = FastRowidState::Inactive;
-                self.state.execution_state = ProgramExecutionState::Failed;
-                self.busy = false;
-                self.release_active_root_if_counted();
-                return Err(err);
+            if conn.has_non_main_pagers.load(Ordering::Acquire) {
+                if let Err(err) = begin_direct_write_pager_read_cold(switch, &self.pager) {
+                    self.fast_rowid_state = FastRowidState::Inactive;
+                    self.state.execution_state = ProgramExecutionState::Failed;
+                    self.busy = false;
+                    self.release_active_root_if_counted();
+                    return Err(err);
+                }
+                began_pager_read = true;
+            } else {
+                switch.pager_read_begins();
             }
-            began_pager_read = true;
         }
 
         let async_durable = waker.is_some();
@@ -2267,7 +2291,14 @@ impl Statement {
             (
                 DirectPlan::CommutativeDeltaUpdate(delta_plan),
                 PreparedDirectOp::Delta { key, delta },
-            ) => switch.execute_direct_delta_update(delta_plan.as_ref(), key, delta, opts),
+            ) => switch.execute_direct_delta_update(
+                delta_plan.as_ref(),
+                key,
+                delta,
+                opts,
+                self.fast_rowid_cache
+                    .get_or_insert_with(FastRowidCache::new_boxed),
+            ),
             (DirectPlan::PointUpdate(upd_plan), PreparedDirectOp::Update { key }) => switch
                 .execute_direct_point_update(
                     upd_plan,
@@ -2337,7 +2368,7 @@ impl Statement {
             }
             Err(err) => {
                 skip_guard.mark_stale_if_installed();
-                self.finish_direct_write_error_cold(err, in_txn, began_pager_read)
+                self.finish_direct_write_error_cold(err, in_txn, began_pager_read, needs_begin_read)
             }
         }
     }
@@ -2394,6 +2425,7 @@ impl Statement {
         err: LimboError,
         in_txn: bool,
         began_pager_read: bool,
+        needs_begin_read: bool,
     ) -> Result<Option<StepResult>> {
         let conn = &self.program.connection;
         *self.state.n_change.get_mut() = 0;
@@ -2408,7 +2440,7 @@ impl Statement {
             LimboError::RowTaken(_) => {
                 if !in_txn {
                     conn.rollback_current_txn_state(&self.pager, true);
-                } else if began_pager_read {
+                } else if began_pager_read || needs_begin_read {
                     conn.set_tx_state(TransactionState::Read);
                 }
                 conn.set_changes(0);
@@ -2420,7 +2452,7 @@ impl Statement {
                     if began_pager_read {
                         self.pager.end_read_tx();
                     }
-                } else if began_pager_read {
+                } else if began_pager_read || needs_begin_read {
                     conn.set_tx_state(TransactionState::Read);
                 }
                 conn.set_changes(0);
@@ -2430,7 +2462,7 @@ impl Statement {
                     if began_pager_read {
                         self.pager.end_read_tx();
                     }
-                } else if began_pager_read {
+                } else if began_pager_read || needs_begin_read {
                     conn.set_tx_state(TransactionState::Read);
                 }
                 if self.program.change_cnt_on {
@@ -2442,7 +2474,7 @@ impl Statement {
                     if began_pager_read {
                         self.pager.end_read_tx();
                     }
-                } else if began_pager_read {
+                } else if began_pager_read || needs_begin_read {
                     conn.set_tx_state(TransactionState::Read);
                 }
             }
@@ -2494,7 +2526,7 @@ impl Statement {
             FastRowidState::Interrupted => {
                 return Ok(StepResult::Interrupt);
             }
-            FastRowidState::Inactive => {}
+            FastRowidState::Inactive | FastRowidState::Reset => {}
         }
         // ANALYZE already ran to Done; only its stats refresh is outstanding.
         // Checked first: the root-statement count was released at Done, so
@@ -3856,15 +3888,18 @@ impl Statement {
     pub fn reset(&mut self) -> Result<()> {
         if matches!(
             self.fast_rowid_state,
-            FastRowidState::YieldedRow | FastRowidState::Done
+            FastRowidState::YieldedRow | FastRowidState::Done | FastRowidState::Reset
         ) && self.state.pc == 0
             && matches!(self.query_mode, QueryMode::Normal)
+            && matches!(self.durable_wait, DurableWaitState::None)
             && self.custom_run.is_none()
+            && self.cost_sample.is_none()
+            && self.release_wait.is_none()
             && !self.handed_off
             && self.analyze_refresh.is_none()
             && self.busy_handler_state.is_none()
         {
-            self.fast_rowid_state = FastRowidState::Inactive;
+            self.fast_rowid_state = FastRowidState::Reset;
             self.state.result_row = None;
             self.state.execution_state = ProgramExecutionState::Init;
             *self.state.n_change.get_mut() = 0;

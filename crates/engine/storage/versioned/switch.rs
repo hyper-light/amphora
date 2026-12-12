@@ -2407,6 +2407,9 @@ pub(crate) struct FastRowidCache {
     /// `PointUpdate`), released past [`RETAINED_ROW_BUF_BYTES`] (`CLAUDE.md §2`).
     record_buf: Option<RecordBuf>,
     leased_slot: Option<(Arc<WorkerTable>, usize)>,
+    /// Index tree id already verified as durably recorded [`KeyOrder::UniqueIntBe8`] in `gen_id`,
+    /// avoiding repeated `gen.orders.read()` lock probes on steady-state direct writes.
+    verified_unique_int_tree: u64,
 }
 
 /// Capacity past which a recycled fast-path row buffer is released rather than kept for the next
@@ -2442,6 +2445,7 @@ impl Default for FastRowidCache {
             scratch: Vec::new(),
             record_buf: None,
             leased_slot: None,
+            verified_unique_int_tree: 0,
         }
     }
 }
@@ -2471,6 +2475,7 @@ impl FastRowidCache {
         self.descender = Descender::new();
         self.index = None;
         self.record_buf = None;
+        self.verified_unique_int_tree = 0;
         if let Some((workers, slot)) = self.leased_slot.take() {
             workers.release_read_snapshot_slot(slot);
         }
@@ -4945,6 +4950,9 @@ impl Switch {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(untold()),
             },
         }
+        // Ensure every commit published by the writer(s) we just waited on is durable before
+        // returning so a `SyncMode::Full` skipping build sees them in its very first snapshot.
+        self.await_published();
         Ok(Ok(true))
     }
 
@@ -8370,8 +8378,7 @@ impl Switch {
             && state.provisional_orders.is_empty()
             && state.staged_recorded_orders.is_empty()
             && state.statements.is_empty()
-            && state.named.is_empty()
-            && state.general_write_trees.is_empty();
+            && state.named.is_empty();
         if clean_meta {
             if !rollback {
                 if let ActiveTx::Txn(s) = &mut state.tx {
@@ -8418,10 +8425,17 @@ impl Switch {
                                         } else {
                                             None
                                         };
+                                        let pinned_write_trees =
+                                            std::mem::take(&mut state.general_write_trees);
                                         let unpinned_shard = state.unpinned_write_shard.take();
                                         drop(state);
-                                        if let Some(idx) = unpinned_shard {
-                                            self.storage.unpin_unpinned_write_shard(idx);
+                                        if !pinned_write_trees.is_empty()
+                                            || unpinned_shard.is_some()
+                                        {
+                                            self.storage.release_write_pins(
+                                                &pinned_write_trees,
+                                                unpinned_shard,
+                                            );
                                         }
                                         drop(dropped_txn);
                                         return self.finish_committed_tail(
@@ -8445,10 +8459,17 @@ impl Switch {
                                         } else {
                                             None
                                         };
+                                        let pinned_write_trees =
+                                            std::mem::take(&mut state.general_write_trees);
                                         let unpinned_shard = state.unpinned_write_shard.take();
                                         drop(state);
-                                        if let Some(idx) = unpinned_shard {
-                                            self.storage.unpin_unpinned_write_shard(idx);
+                                        if !pinned_write_trees.is_empty()
+                                            || unpinned_shard.is_some()
+                                        {
+                                            self.storage.release_write_pins(
+                                                &pinned_write_trees,
+                                                unpinned_shard,
+                                            );
                                         }
                                         drop(dropped_txn);
                                         return self.finish_in_place_error_cold(db, e);
@@ -8469,10 +8490,12 @@ impl Switch {
             } = state.tx
             {
                 state.tx = ActiveTx::None;
+                let pinned_write_trees = std::mem::take(&mut state.general_write_trees);
                 let unpinned_shard = state.unpinned_write_shard.take();
                 drop(state);
-                if let Some(idx) = unpinned_shard {
-                    self.storage.unpin_unpinned_write_shard(idx);
+                if !pinned_write_trees.is_empty() || unpinned_shard.is_some() {
+                    self.storage
+                        .release_write_pins(&pinned_write_trees, unpinned_shard);
                 }
                 let db = &gen.db;
                 db.v.clock.close_snapshot_slot(slot);
@@ -9304,6 +9327,28 @@ impl Switch {
             && slot
                 .get_cloned()
                 .is_some_and(|existing| matches!(existing, KeyOrder::UniqueIntBe8(_))))
+    }
+
+    /// Generation-cached variant of [`Self::ensure_unique_int_index_order_on`]: once an index
+    /// tree's recorded [`KeyOrder::UniqueIntBe8`] is verified in `gen.gen_id`, its recorded order
+    /// is immutable for that generation so subsequent executions skip `gen.orders.read()`.
+    #[inline]
+    fn ensure_unique_int_index_order_cached(
+        gen: &Generation,
+        index_tree: u64,
+        cache: &mut FastRowidCache,
+    ) -> Result<bool> {
+        if cache.gen_id == gen.gen_id
+            && cache.verified_unique_int_tree == index_tree
+            && index_tree != 0
+        {
+            return Ok(true);
+        }
+        let ok = Self::ensure_unique_int_index_order_on(gen, index_tree)?;
+        if ok && cache.gen_id == gen.gen_id {
+            cache.verified_unique_int_tree = index_tree;
+        }
+        Ok(ok)
     }
 
     fn begin_direct_write_txn_on(
@@ -10384,6 +10429,7 @@ impl Switch {
         key: i64,
         delta: EscrowDelta,
         opts: DirectWriteOpts<'_>,
+        cache: &mut FastRowidCache,
     ) -> Result<DirectWriteOutcome> {
         let in_txn = opts.in_txn;
         let table_root = match plan.route {
@@ -10394,6 +10440,7 @@ impl Switch {
             return Ok(DirectWriteOutcome::Fallback);
         };
         let gen = self.current_gen_fresh();
+        cache.invalidate_if_gen_changed(gen.gen_id);
         let db = &gen.db;
         let plan_index_tree = match plan.route {
             PointLookupRoute::Rowid { .. } => None,
@@ -10401,7 +10448,7 @@ impl Switch {
                 let Ok(index_tree) = tree_of(index_root) else {
                     return Ok(DirectWriteOutcome::Fallback);
                 };
-                if !Self::ensure_unique_int_index_order_on(&gen, index_tree)? {
+                if !Self::ensure_unique_int_index_order_cached(&gen, index_tree, cache)? {
                     return Ok(DirectWriteOutcome::Fallback);
                 }
                 Some(index_tree)
@@ -11129,7 +11176,7 @@ impl Switch {
                 let Ok(index_tree) = tree_of(index_root) else {
                     return Ok(DirectWriteOutcome::Fallback);
                 };
-                if !Self::ensure_unique_int_index_order_on(&gen, index_tree)? {
+                if !Self::ensure_unique_int_index_order_cached(&gen, index_tree, cache)? {
                     return Ok(DirectWriteOutcome::Fallback);
                 }
                 Some(index_tree)
@@ -11463,7 +11510,7 @@ impl Switch {
                 let Ok(index_tree) = tree_of(index_root) else {
                     return Ok(DirectWriteOutcome::Fallback);
                 };
-                if !Self::ensure_unique_int_index_order_on(&gen, index_tree)? {
+                if !Self::ensure_unique_int_index_order_cached(&gen, index_tree, cache)? {
                     return Ok(DirectWriteOutcome::Fallback);
                 }
                 Some(index_tree)
@@ -12069,7 +12116,7 @@ impl Switch {
                 else {
                     return Ok(DirectWriteOutcome::Fallback);
                 };
-                if !Self::ensure_unique_int_index_order_on(&gen, idx_tree)? {
+                if !Self::ensure_unique_int_index_order_cached(&gen, idx_tree, cache)? {
                     return Ok(DirectWriteOutcome::Fallback);
                 }
                 Some(DirectInsertUniquePk {
