@@ -76,8 +76,11 @@ protocol 3.0 and 3.2 as PostgreSQL 19 does:
   `TimeZone`; flagged `GUC_REPORT` in `src/backend/utils/misc/guc_parameters.dat`). `in_hot_standby`
   reflects live recovery state (`off` on standalone and the replicated leader, `on` on followers,
   learners, fenced or leaderless members, forwarded through `ObservedStatements` in the daemon) and
-  re-reports before `ReadyForQuery` whenever that state changes (`docs/design/replication.md`,
-  `W16C-D1`). BackendKeyData
+  re-reports before `ReadyForQuery` whenever that state changes across both simple/extended queries
+  and `bind_execute`'s paired/pipelined fast paths (`Session::ready` gates `bind_execute` on
+  `hot_standby_reported == in_recovery`, bypassing the self-RFQ fast path once per role transition
+  so `report_and_ready` emits `ParameterStatus` and then resuming fast-path execution immediately;
+  `docs/design/replication.md`, `W16C-D1`, `REV-L114-L116` Blocker #2). BackendKeyData
   with a 4-byte key at 3.0 and PostgreSQL's 32 bytes at 3.2 (`MAX_CANCEL_KEY_LENGTH`,
   `src/include/storage/procsignal.h:63`, `src/backend/tcop/postgres.c:4364`). ReadyForQuery with
   `I`, `T` or `E`.

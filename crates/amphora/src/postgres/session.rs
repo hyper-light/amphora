@@ -1201,6 +1201,7 @@ impl Session {
         if tag == b'B'
             && !skip
             && let Some(statements) = &mut self.statements
+            && self.hot_standby_reported.get() == statements.in_recovery()
             && let Some(mut unit) = Paired::read(body, input.get(len..).unwrap_or_default(), whole)
             && let Some(consumed_base) = len.checked_add(unit.then)
         {
@@ -1865,6 +1866,8 @@ mod tests {
         commit_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
         flush_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         extended_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        bind_execute_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        bind_execute_self_rfq: bool,
         deadlock_calls: usize,
         lock_timeout_calls: usize,
         /// The commit fence not yet durable its answers wait on ([`Statements::fence`]).
@@ -1887,6 +1890,8 @@ mod tests {
                 commit_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 flush_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 extended_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                bind_execute_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                bind_execute_self_rfq: false,
                 deadlock_calls: 0,
                 lock_timeout_calls: 0,
                 pending: None,
@@ -1984,10 +1989,18 @@ mod tests {
 
         fn bind_execute(
             &mut self,
-            _unit: Paired<'_>,
-            _out: &mut Vec<u8>,
+            unit: Paired<'_>,
+            out: &mut Vec<u8>,
         ) -> Result<Option<Flow>, PgError> {
-            Ok(None)
+            self.bind_execute_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !self.bind_execute_self_rfq {
+                return Ok(None);
+            }
+            out.extend_from_slice(&wire::BIND_COMPLETE);
+            out.extend_from_slice(&wire::COMPLETE_SELECT_1_AND_RFQ);
+            let _ = unit;
+            Ok(Some(Flow::Done))
         }
 
         fn mark(&self) -> DurableFence {
@@ -2262,6 +2275,102 @@ mod tests {
         recovering.store(true, std::sync::atomic::Ordering::Release);
         assert_eq!(query(&mut session), [on.clone(), ready.clone()].concat());
         assert_eq!(query(&mut session), ready);
+    }
+
+    /// AC-PG.1.3 (REV-L114-L116 Blocker #2): after a role change flips `in_recovery`,
+    /// `Session::ready` bypasses `bind_execute`'s self-RFQ fast path once so `Sync` emits
+    /// `ParameterStatus(in_hot_standby)` via `report_and_ready`, then immediately resumes
+    /// `bind_execute` on the very next pipelined or single `Bind+Execute+Sync`.
+    #[test]
+    fn in_hot_standby_change_bypasses_self_rfq_bind_execute_once_then_resumes_fast_path() {
+        let recovering = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let bind_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut session = ready_session(StubStatements {
+            in_recovery: std::sync::Arc::clone(&recovering),
+            bind_execute_calls: std::sync::Arc::clone(&bind_calls),
+            bind_execute_self_rfq: true,
+            ..StubStatements::default()
+        });
+        let startup = session.startup.take().map(|startup| *startup).unwrap();
+        let mut startup_out = Vec::new();
+        session.report(&startup, false, &mut startup_out).unwrap();
+        session.startup = Some(Box::new(startup));
+
+        let bind_body = b"\0pt\0\0\0\0\0\0\0";
+        let exec_body = b"\0\0\0\0\0";
+        let one_bes = [
+            frame(b'B', bind_body),
+            frame(b'E', exec_body),
+            frame(b'S', b""),
+        ]
+        .concat();
+        let run_all = |session: &mut Session, input: &[u8]| {
+            let mut at = 0usize;
+            let mut out = Vec::new();
+            while at < input.len() {
+                let step = session.step(&input[at..], &StubRoles, &mut out).unwrap();
+                assert!(step.consumed > 0);
+                at += step.consumed;
+            }
+            out
+        };
+
+        let off = frame(b'S', b"in_hot_standby\0off\0");
+        let on = frame(b'S', b"in_hot_standby\0on\0");
+        let ready = frame(b'Z', b"I");
+
+        // Steady state while in recovery: fast path runs directly with zero ParameterStatus.
+        let steady = run_all(&mut session, &one_bes);
+        assert_eq!(bind_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!steady.windows(off.len()).any(|w| w == off.as_slice()));
+        assert!(!steady.windows(on.len()).any(|w| w == on.as_slice()));
+
+        // Promotion (on -> off) followed by a 2-op pipelined Bind+Execute+Sync batch:
+        // op 1 bypasses bind_execute and reports in_hot_standby=off before ReadyForQuery;
+        // op 2 in the same pipeline buffer immediately resumes bind_execute.
+        recovering.store(false, std::sync::atomic::Ordering::Release);
+        let pipeline = [one_bes.clone(), one_bes.clone()].concat();
+        let batch_out = run_all(&mut session, &pipeline);
+        assert_eq!(
+            batch_out
+                .windows(off.len())
+                .filter(|w| *w == off.as_slice())
+                .count(),
+            1,
+            "promoted pipeline must emit ParameterStatus(in_hot_standby=off) exactly once"
+        );
+        assert!(
+            batch_out
+                .windows(off.len() + ready.len())
+                .any(|w| w == [off.as_slice(), ready.as_slice()].concat().as_slice()),
+            "ParameterStatus(in_hot_standby=off) must immediately precede ReadyForQuery"
+        );
+        assert_eq!(
+            bind_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "second op in pipeline must resume bind_execute fast path"
+        );
+
+        // Subsequent single Bind+Execute+Sync stays on bind_execute with no duplicate report.
+        let after = run_all(&mut session, &one_bes);
+        assert_eq!(bind_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(!after.windows(off.len()).any(|w| w == off.as_slice()));
+
+        // Demotion (off -> on) followed by single Bind+Execute+Sync: reports once, then resumes.
+        recovering.store(true, std::sync::atomic::Ordering::Release);
+        let demoted = run_all(&mut session, &one_bes);
+        assert_eq!(
+            demoted
+                .windows(on.len())
+                .filter(|w| *w == on.as_slice())
+                .count(),
+            1,
+            "demotion must emit ParameterStatus(in_hot_standby=on) once"
+        );
+        assert_eq!(bind_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let steady_again = run_all(&mut session, &one_bes);
+        assert_eq!(bind_calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert!(!steady_again.windows(on.len()).any(|w| w == on.as_slice()));
     }
 
     #[test]
