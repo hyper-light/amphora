@@ -462,53 +462,68 @@ impl Socket for LocalStream {
     }
 }
 
-/// Takes what `socket` holds in one read of `PQ_RECV_BUFFER_SIZE` into the shard's pooled buffer, which goes back
-/// where there was nothing to take.
-fn take_ready(socket: &impl Socket) -> Result<Option<WakeRead>, RtError> {
-    let mut buf = take_shard_recv_buf();
-    let read = match socket.try_read(&mut buf) {
-        Ok(Some(n)) if n > 0 => return Ok(Some(WakeRead::Buf(buf, n))),
-        read => read,
-    };
-    return_shard_recv_buf(buf);
-    Ok(read?.map(|_| WakeRead::Eof))
+/// Takes what `socket` holds in one read of `PQ_RECV_BUFFER_SIZE` using the shard's pooled buffer
+/// in place: small reads (`< WAKE_PEEK_BYTES`) copy directly into `peek` without moving the
+/// pooled `Vec` out of TLS; larger bursts hand ownership of the buffer with zero extra copies.
+fn take_ready(socket: &impl Socket, peek: &mut [u8]) -> Result<Option<WakeRead>, RtError> {
+    SHARD_IO_BUFS.with(|slot| {
+        if let Ok(mut bufs) = slot.try_borrow_mut() {
+            if bufs.recv.len() != PQ_RECV_BUFFER_SIZE {
+                bufs.recv.clear();
+                bufs.recv.reserve_exact(PQ_RECV_BUFFER_SIZE);
+                bufs.recv.resize(PQ_RECV_BUFFER_SIZE, 0);
+            }
+            return match socket.try_read(&mut bufs.recv) {
+                Ok(Some(0)) => Ok(Some(WakeRead::Eof)),
+                Ok(Some(n)) if n < peek.len() => {
+                    if let (Some(dst), Some(src)) = (peek.get_mut(..n), bufs.recv.get(..n)) {
+                        dst.copy_from_slice(src);
+                    }
+                    Ok(Some(WakeRead::Peek(n)))
+                }
+                Ok(Some(n)) => {
+                    let buf = std::mem::take(&mut bufs.recv);
+                    Ok(Some(WakeRead::Buf(buf, n)))
+                }
+                Ok(None) => Ok(None),
+                Err(err) => Err(err),
+            };
+        }
+        let mut buf = take_shard_recv_buf();
+        let read = match socket.try_read(&mut buf) {
+            Ok(Some(n)) if n > 0 => return Ok(Some(WakeRead::Buf(buf, n))),
+            read => read,
+        };
+        return_shard_recv_buf(buf);
+        Ok(read?.map(|_| WakeRead::Eof))
+    })
 }
 
 /// What `socket`'s client sends next: looked for while looking pays ([`TcpStream::look`]),
-/// reusing one shard-pooled receive buffer across the non-blocking look spins and returning it
-/// before awaiting readiness so a parked socket holds zero heap bytes (`AC-MB.1.2`).
+/// borrowing the shard receive buffer and clock lazily only when looking actually runs, and
+/// keeping parked sockets at zero heap bytes (`AC-MB.1.2`).
 async fn read_when_ready(
     socket: &impl Socket,
+    peek: &mut [u8],
     request: &mut Request,
 ) -> Result<WakeRead, TlsIoError> {
-    let look_began = now_ns();
-    // Hoist the shard receive buffer across the active `look` spins (eliminating per-spin TLS
-    // churn) and return it immediately if the look runs out before parking on `readable().await`.
-    let mut look_buf = Some(take_shard_recv_buf());
+    let mut look_began: Option<u64> = None;
     let looked = socket
         .look(|| {
-            let Some(buf) = look_buf.as_mut() else {
-                return Ok(None);
-            };
-            match socket.try_read(buf) {
-                Ok(Some(n)) if n > 0 => Ok(look_buf.take().map(|b| WakeRead::Buf(b, n))),
-                Ok(Some(_)) => Ok(Some(WakeRead::Eof)),
-                Ok(None) => Ok(None),
-                Err(err) => Err(err),
+            if look_began.is_none() {
+                look_began = Some(now_ns());
             }
+            take_ready(socket, peek)
         })
         .await;
-    if let Some(buf) = look_buf.take() {
-        return_shard_recv_buf(buf);
-    }
     if let Some(read) = looked.map_err(TlsIoError::Socket)? {
-        request.found_since(look_began);
+        request.found_since(look_began.unwrap_or_else(now_ns));
         return Ok(read);
     }
     loop {
         socket.readable().await.map_err(TlsIoError::Socket)?;
         request.came();
-        if let Some(read) = take_ready(socket).map_err(TlsIoError::Socket)? {
+        if let Some(read) = take_ready(socket, peek).map_err(TlsIoError::Socket)? {
             return Ok(read);
         }
     }
@@ -573,20 +588,30 @@ enum WakeRead {
     Buf(Vec<u8>, usize),
 }
 
+struct ShardIoBufs {
+    recv: Vec<u8>,
+    send: Vec<u8>,
+}
+
+impl ShardIoBufs {
+    const fn new() -> Self {
+        Self {
+            recv: Vec::new(),
+            send: Vec::new(),
+        }
+    }
+}
+
 thread_local! {
-    /// One reusable `PQ_RECV_BUFFER_SIZE` buffer per shard thread so active pipelined sessions
-    /// avoid per-batch `malloc`/`memset(8192)`/`free` while parked sessions hold zero heap bytes
-    /// (`AC-MB.1.2`).
-    static SHARD_RECV_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    /// One reusable `PQ_SEND_BUFFER_SIZE` send buffer per shard thread so active sessions avoid
-    /// per-query `malloc`/`realloc`/`free` on `out` while parked sessions hold zero heap bytes
-    /// (`AC-MB.1.2`).
-    static SHARD_SEND_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// One reusable `PQ_RECV_BUFFER_SIZE` / `PQ_SEND_BUFFER_SIZE` pair per shard thread so active
+    /// sessions avoid per-query `malloc`/`realloc`/`free` in one TLS lookup while parked sessions
+    /// hold zero heap bytes (`AC-MB.1.2`).
+    static SHARD_IO_BUFS: RefCell<ShardIoBufs> = const { RefCell::new(ShardIoBufs::new()) };
 }
 
 fn take_shard_recv_buf() -> Vec<u8> {
-    let pooled = SHARD_RECV_BUF.with(|slot| match slot.try_borrow_mut() {
-        Ok(mut buf) if buf.len() == PQ_RECV_BUFFER_SIZE => std::mem::take(&mut *buf),
+    let pooled = SHARD_IO_BUFS.with(|slot| match slot.try_borrow_mut() {
+        Ok(mut bufs) if bufs.recv.len() == PQ_RECV_BUFFER_SIZE => std::mem::take(&mut bufs.recv),
         _ => Vec::new(),
     });
     if pooled.len() == PQ_RECV_BUFFER_SIZE {
@@ -602,18 +627,20 @@ fn return_shard_recv_buf(buf: Vec<u8>) {
     if buf.len() != PQ_RECV_BUFFER_SIZE || buf.capacity() != PQ_RECV_BUFFER_SIZE {
         return;
     }
-    SHARD_RECV_BUF.with(|slot| {
-        if let Ok(mut cached) = slot.try_borrow_mut()
-            && cached.is_empty()
+    SHARD_IO_BUFS.with(|slot| {
+        if let Ok(mut bufs) = slot.try_borrow_mut()
+            && bufs.recv.is_empty()
         {
-            *cached = buf;
+            bufs.recv = buf;
         }
     });
 }
 
 fn take_shard_send_buf() -> Vec<u8> {
-    let pooled = SHARD_SEND_BUF.with(|slot| match slot.try_borrow_mut() {
-        Ok(mut buf) if buf.capacity() == PQ_SEND_BUFFER_SIZE => std::mem::take(&mut *buf),
+    let pooled = SHARD_IO_BUFS.with(|slot| match slot.try_borrow_mut() {
+        Ok(mut bufs) if bufs.send.capacity() == PQ_SEND_BUFFER_SIZE => {
+            std::mem::take(&mut bufs.send)
+        }
         _ => Vec::new(),
     });
     if pooled.capacity() == PQ_SEND_BUFFER_SIZE {
@@ -629,11 +656,11 @@ fn return_shard_send_buf(mut buf: Vec<u8>) {
     if buf.capacity() != PQ_SEND_BUFFER_SIZE {
         return;
     }
-    SHARD_SEND_BUF.with(|slot| {
-        if let Ok(mut cached) = slot.try_borrow_mut()
-            && cached.capacity() == 0
+    SHARD_IO_BUFS.with(|slot| {
+        if let Ok(mut bufs) = slot.try_borrow_mut()
+            && bufs.send.capacity() == 0
         {
-            *cached = buf;
+            bufs.send = buf;
         }
     });
 }
@@ -660,7 +687,28 @@ impl PgTransport {
 
     async fn write(&mut self, bytes: &[u8]) -> Result<(), TlsIoError> {
         match self {
+            // Linux TCP routes directly through `write_all` so `UringDriver` batches `IORING_OP_SEND`.
+            #[cfg(target_os = "linux")]
             Self::Plain(stream) => stream.write_all(bytes).await.map_err(TlsIoError::Socket),
+            // macOS & Windows TCP try a direct non-blocking send first to skip nested `write_all`
+            // future polling on small replies, falling back to `write_all` on partial/WouldBlock.
+            #[cfg(not(target_os = "linux"))]
+            Self::Plain(stream) => {
+                if !bytes.is_empty() {
+                    match stream.try_write(bytes).map_err(TlsIoError::Socket)? {
+                        Some(n) if n == bytes.len() => return Ok(()),
+                        Some(n) => {
+                            let rest = bytes.get(n..).unwrap_or_default();
+                            if !rest.is_empty() {
+                                return stream.write_all(rest).await.map_err(TlsIoError::Socket);
+                            }
+                            return Ok(());
+                        }
+                        None => {}
+                    }
+                }
+                stream.write_all(bytes).await.map_err(TlsIoError::Socket)
+            }
             Self::Tls(tls) => tls.write_all(bytes).await,
             #[cfg(unix)]
             Self::Unix(local) => local.write_all(bytes).await.map_err(TlsIoError::Socket),
@@ -715,14 +763,26 @@ impl PgTransport {
         request: &mut Request,
     ) -> Result<WakeRead, TlsIoError> {
         match self {
-            Self::Plain(stream) => read_when_ready(stream, request).await,
+            // Linux TCP routes through `TcpStream::read` into inline `peek` (0 heap bytes parked)
+            // so `UringDriver` uses completion-based `IORING_OP_RECV` (`IOSQE_BUFFER_SELECT`) and
+            // falls back automatically to `look()` + `EpollDriver` when `io_uring` is unavailable.
+            #[cfg(target_os = "linux")]
+            Self::Plain(stream) => match stream.read(peek).await.map_err(TlsIoError::Socket)? {
+                0 => Ok(WakeRead::Eof),
+                n => {
+                    request.came();
+                    Ok(WakeRead::Peek(n))
+                }
+            },
+            #[cfg(not(target_os = "linux"))]
+            Self::Plain(stream) => read_when_ready(stream, peek, request).await,
             Self::Tls(tls) => {
                 tls.readable().await?;
                 request.came();
                 Ok(WakeRead::Ready)
             }
             #[cfg(unix)]
-            Self::Unix(local) => read_when_ready(local, request).await,
+            Self::Unix(local) => read_when_ready(local, peek, request).await,
             Self::Shm(shm) => match shm.read(peek).await.map_err(TlsIoError::Ring)? {
                 0 => Ok(WakeRead::Eof),
                 n => Ok(WakeRead::Peek(n)),
@@ -1684,11 +1744,47 @@ async fn drive_pg_session(
             && last_read_short
             && !out.is_empty()
             && ready
+            && auth_timer.is_none()
             && matches!(effective_next, Next::Need(_))
-            && out.len() < PQ_SEND_BUFFER_SIZE;
-        if !immediate_clean_flush {
-            fences.answered(&out, at);
+            && out.len() < PQ_SEND_BUFFER_SIZE
+            && !(policy.require_tls && matches!(transport, Some(PgTransport::Plain(_))));
+        if immediate_clean_flush {
+            let total = match effective_next {
+                Next::Need(total) => total,
+                _ => 5,
+            };
+            let Some(conn) = transport.as_mut() else {
+                return Err(Ended::Tls("missing transport".to_owned()));
+            };
+            conn.write(&out).await.map_err(map_tls_err)?;
+            out.clear();
+            fences.cycle = 0;
+            request.over(true, std::mem::take(&mut fences.waited_ns));
+            park(
+                &mut inbox,
+                &mut held,
+                &mut out,
+                &mut out_held,
+                &mut fences,
+                conn,
+                session,
+            );
+            drive = Drive::Await(total);
+            if let Some(placement) = request.placement
+                && let Some(target) = placement.shed_target()
+                && session.can_migrate()
+                && let Some(transport) = transport.take()
+            {
+                return Ok(Leaving {
+                    transport,
+                    placement,
+                    target,
+                    total,
+                });
+            }
+            continue 'session;
         }
+        fences.answered(&out, at);
         // PostgreSQL sends when its send buffer fills (`PQ_SEND_BUFFER_SIZE`, REL_19_0
         // src/backend/libpq/pqcomm.c). Flush any unfenced or already-durable prefix immediately;
         // when remaining bytes wait on an in-flight durability flush, keep reading the pipeline

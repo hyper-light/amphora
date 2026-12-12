@@ -509,8 +509,9 @@ fn on_off(b: bool) -> &'static str {
     if b { "on" } else { "off" }
 }
 
-fn ready_for_query(out: &mut Vec<u8>, status: TxStatus) -> Result<(), PgError> {
-    wire::message(out, b'Z', |out| out.push(status.byte()))
+#[inline]
+fn ready_for_query(out: &mut Vec<u8>, status: TxStatus) {
+    out.extend_from_slice(&[b'Z', 0, 0, 0, 5, status.byte()]);
 }
 
 fn authentication(out: &mut Vec<u8>, code: i32, data: &[u8]) -> Result<(), PgError> {
@@ -628,7 +629,8 @@ impl Session {
         if self.hot_standby_reported.replace(in_recovery) != in_recovery {
             parameter_status(out, "in_hot_standby", on_off(in_recovery))?;
         }
-        ready_for_query(out, status)
+        ready_for_query(out, status);
+        Ok(())
     }
 
     /// Refuses the session with `error` (FATAL) once its StartupMessage is read, where PostgreSQL
@@ -1575,9 +1577,11 @@ impl Session {
     #[must_use]
     pub fn fence(&self, mark: DurableFence) -> Option<DurableFence> {
         let statements = self.statements.as_ref()?;
-        let cur = statements.mark();
-        if self.skipped && (cur.ts == 0 || cur <= mark) {
-            return None;
+        if self.skipped {
+            let cur = statements.mark();
+            if cur.ts == 0 || cur <= mark {
+                return None;
+            }
         }
         statements.fence(mark)
     }

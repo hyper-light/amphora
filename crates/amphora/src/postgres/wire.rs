@@ -463,16 +463,26 @@ pub(super) fn write_single_i64_text_row(out: &mut Vec<u8>, value: i64, with_sync
         .unwrap_or(10)
         .to_be_bytes();
     let header = [b'D', r0, r1, r2, r3, 0, 1, c0, c1, c2, c3];
-    // Max size: 11 (DataRow header + col len) + 20 (i64::MIN digits) + 20 (COMPLETE_SELECT_1_AND_RFQ) = 51.
-    out.reserve(51);
-    out.extend_from_slice(&header);
-    for &b in text {
-        out.push(b);
-    }
-    if with_sync {
-        out.extend_from_slice(&COMPLETE_SELECT_1_AND_RFQ);
+    let tail: &[u8] = if with_sync {
+        &COMPLETE_SELECT_1_AND_RFQ
     } else {
-        out.extend_from_slice(&COMPLETE_SELECT_1);
+        &COMPLETE_SELECT_1
+    };
+    // Max size: 11 (DataRow header + col len) + 20 (i64::MIN digits) + 20 (COMPLETE_SELECT_1_AND_RFQ) = 51.
+    let mut frame = [0u8; 51];
+    let mid = header.len().saturating_add(text_len);
+    let total = mid.saturating_add(tail.len());
+    if let Some(h_dst) = frame.get_mut(..header.len()) {
+        h_dst.copy_from_slice(&header);
+    }
+    if let Some(t_dst) = frame.get_mut(header.len()..mid) {
+        t_dst.copy_from_slice(text);
+    }
+    if let Some(s_dst) = frame.get_mut(mid..total) {
+        s_dst.copy_from_slice(tail);
+    }
+    if let Some(whole) = frame.get(..total) {
+        out.extend_from_slice(whole);
     }
 }
 

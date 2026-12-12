@@ -2144,6 +2144,35 @@ Any typed vs untyped `Parse` collision (including `UNKNOWN` `705` or `> 64` para
 
 Any Linux kernel failing to fall back to `EpollDriver` when `io_uring_setup` returns `ENOSYS`/`EPERM`/`ENOMEM`/`EINVAL`; any Linux `AF_UNIX` `LocalStream` entering `IORING_OP_RECV`/`IORING_OP_SEND` (`io-wq` regression); any leaked provided buffer or use-after-free on dropped `TcpRecvFuture`/`TcpSendFuture`; any stale cached `SIO_BASE_HANDLE` after Windows socket close/fd reuse; or any regression on stock PG 19 `pgbench` UDS/TCP/durable cells on macOS, Linux, or Windows native hosts.
 
+## Decision (W17B-PG-TCP-UDS-AND-WRITE-SMASH)
+
+### What was wrong
+
+1. **Linux `io_uring` `IORING_OP_RECV` fast path bypassed in `postgres/listener.rs`:** `W16C` added provided-buffer `IORING_OP_RECV` (`IOSQE_BUFFER_SELECT`) inside `hyper_rt::net::TcpStream::read()`, but `postgres/listener.rs` (`wait_readable`) still drove every `PgTransport::Plain` socket through `readable().await` + `try_read()`, falling back to readiness polling on Linux TCP instead of submitting provided-buffer `IORING_OP_RECV`.
+2. **Per-request wire, TLS, and clock overhead in the PostgreSQL hot path:**
+   - `ObservedStatements` (`crates/amphora/src/daemon.rs`) called `Instant::now()` twice per query (two `clock_gettime` syscalls even on shard-local queries) and invoked `self.inner.mark()` + `self.inner.durable()` + `self.inner.fence(mark)` in `release_if_settled` before checking cheap local fields (`active_token`, `started`, `status`).
+   - `Session::fence` (`crates/amphora/src/postgres/session.rs`) executed `statements.mark()` even when `self.skipped == false`, and `ready_for_query` routed a fixed 6-byte `Z` frame through `wire::message` length-backpatching.
+   - `write_single_i64_text_row` (`crates/amphora/src/postgres/wire.rs`) pushed ASCII digits byte-by-byte with separate capacity checks instead of assembling the bounded `<= 51 B` frame on the stack and extending once.
+   - `listener.rs` borrowed two separate thread-local buffers (`SHARD_RECV_BUF`, `SHARD_SEND_BUF`), unconditionally called `now_ns()` before `socket.look()`, moved the 8 KiB recv `Vec` out and back into TLS even on small `< 128 B` single-request frames, routed non-Linux TCP small replies through the full async `write_all` future instead of trying `try_write` first, and ran full fence/TLS/send-buffer checks after an immediate clean flush.
+   - `CoalescerInner::publish_wave_outcomes` (`crates/amphora/src/postgres/coalesce.rs`) allocated a fresh `to_drop` `Vec` on every commit wave.
+
+### The decision
+
+- **Activate Linux `io_uring` `IORING_OP_RECV` on `PgTransport::Plain` (`crates/amphora/src/postgres/listener.rs`):** On `#[cfg(target_os = "linux")]`, `wait_readable` reads directly into the inline 128 B `inbox.peek_buf()` via `stream.read(peek).await` (zero parked heap bytes, automatic `EpollDriver` fallback when `io_uring` is unavailable, `AF_UNIX` `LocalStream` kept on readiness to avoid Linux `io-wq` fallback). On non-Linux TCP, `PgTransport::Plain::write` attempts synchronous `stream.try_write(bytes)` before falling back to `write_all`.
+- **Single shard I/O TLS + in-place `take_ready` + immediate clean-flush fast exit (`listener.rs`):** Unified `SHARD_RECV_BUF` and `SHARD_SEND_BUF` into `SHARD_IO_BUFS`, deferred `now_ns()` and TLS borrow lazily inside `socket.look()`, copied `< 128 B` frames directly from `bufs.recv` into `inbox.peek` without moving the 8 KiB `Vec`, and fast-exited `drive_pg_session` on `immediate_clean_flush`.
+- **Per-query clock, wire, session, and coalescer allocation trims (`daemon.rs`, `session.rs`, `wire.rs`, `coalesce.rs`):** Added shard-local `StartedAt` using `hyper_rt::futures::now_ns()` (with `Instant` fallback off-shard), short-circuited `release_if_settled` and `Session::fence`, wrote `ready_for_query` as a direct 6-byte slice, assembled `write_single_i64_text_row` on a `[u8; 51]` stack frame, and reused `WaveScratch::to_drop` across coalescer waves (shrunk on idle).
+- **Reverted `crates/engine/storage/versioned/durable.rs` experiments (`kick_if_sleeping` CAS and `Regroup` two-wave merge):** Both were falsified by alternating A/B benchmarks (`ab_w17b_r1.json`, `ab_w17b_quiet.json`): Stage-1 `expected_until` split `tpcb:uds:32` waves (`-50%`), and `kick_if_sleeping` CAS + 2-wave `Regroup` caused `FULL/s` collapse on `su:uds:32` (`-64%`, `flush_p50` `4.07 -> 11.27 ms`). Reverted `durable.rs` completely to `b429b43eb870`.
+
+### Evidence
+
+- **Profile (`b429b43eb870`):** `/Users/adalundhe/.astack/amphora/logging/metrics/w17b_pg_sockets/PROFILE.md` (`libiotrace.dylib` + `sample`).
+- **Final post-revert alternating A/B (`ab_w17b_final.json`, 2 rounds `base->cand->cand->base`, stock PG 19 `pgbench -n -M prepared`, scale 10):** Exact accounting and row-count parity (`hist_rows == expected`, `sum(abalance) == sum(delta)`) on all rounds; `0.000%` post-burst idle CPU; Idle RSS @ 1M fds `23.45 MiB` (`< 25.0 MiB`); server CPU cut **`-25% to -33%`** on pipelined durable writes (`pipe128:tcp` `18.44/16.47 -> 13.80/7.39 µs/tx`, `pipe128:uds` `19.11/16.00 -> 13.35/10.70 µs/tx`), with `su` flush rate fully restored (`su:uds:32` `199.0 FULL/s`, `5,610` vs `4,876` TPS in matched-load R2; `su:uds:64` `11,069` vs `9,587` TPS in R2; `su:tcp:32` `5,594` vs `5,243` TPS in R2; note host load swung `4.2 -> 11.9 -> 7.9` during R1).
+- **Gates:** `cargo fmt --all --check`, `scripts/test_requirements.py`, `scripts/check-production.sh`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, release non-replicated `postgres_*` / `pg_*` integration tests, `cross-check.sh` (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-pc-windows-gnullvm`), and `astack-check-gates b429b43e..HEAD`.
+
+### What would falsify it
+
+Any Linux TCP session stalling or losing bytes across `wait_readable` -> `take_ready` / `migrate`, any partial `try_write` dropping tail bytes on non-Linux TCP, any `StartedAt::ShardNs` elapsed calculation wrapping or panicking when a session migrates across shards, any `su`/`tpcb`/`sel`/`pipe128` regression on an isolated quiet host, or any rise in idle CPU (`> 0.0%`) or Idle RSS @ 1M fds (`>= 25.0 MiB`).
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

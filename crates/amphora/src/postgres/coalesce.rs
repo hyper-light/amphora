@@ -241,6 +241,7 @@ struct WaveScratch {
     outcomes: Vec<EntryResult>,
     split_stack: Vec<(usize, usize)>,
     wakers: Vec<Waker>,
+    to_drop: Vec<(Vec<Value>, Option<Charge>)>,
 }
 
 impl WaveScratch {
@@ -252,6 +253,7 @@ impl WaveScratch {
             outcomes: Vec::new(),
             split_stack: Vec::new(),
             wakers: Vec::new(),
+            to_drop: Vec::new(),
         }
     }
 
@@ -264,6 +266,8 @@ impl WaveScratch {
         self.split_stack.shrink_to_fit();
         self.wakers.clear();
         self.wakers.shrink_to_fit();
+        self.to_drop.clear();
+        self.to_drop.shrink_to_fit();
     }
 }
 
@@ -763,7 +767,7 @@ impl CoalescerInner {
         scratch: &mut WaveScratch,
         committed: &Result<DurableFence, PgError>,
     ) -> bool {
-        let mut to_drop: Vec<(Vec<Value>, Option<Charge>)> = Vec::new();
+        scratch.to_drop.clear();
         let reschedule = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             for (entry, result) in scratch.entries.drain(..).zip(scratch.outcomes.drain(..)) {
@@ -775,7 +779,7 @@ impl CoalescerInner {
                 } = entry;
                 let (outcome, keep_charge) = match result {
                     EntryResult::Inserted(rows) => {
-                        to_drop.push((values, _charge));
+                        scratch.to_drop.push((values, _charge));
                         match committed {
                             Ok(fence) => {
                                 let fence = *fence;
@@ -785,7 +789,7 @@ impl CoalescerInner {
                         }
                     }
                     EntryResult::RowError(err) => {
-                        to_drop.push((values, _charge));
+                        scratch.to_drop.push((values, _charge));
                         (CoalesceOutcome::RowError(err), None)
                     }
                     EntryResult::Fallback | EntryResult::Pending => {
@@ -810,7 +814,7 @@ impl CoalescerInner {
                 false
             }
         };
-        for (values, charge) in to_drop {
+        for (values, charge) in scratch.to_drop.drain(..) {
             drop(values);
             drop(charge);
         }

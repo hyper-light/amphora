@@ -1092,6 +1092,34 @@ fn pg_frames_have_error(slice: &[u8]) -> bool {
     false
 }
 
+enum StartedAt {
+    ShardNs(u64),
+    Instant(Instant),
+}
+
+impl StartedAt {
+    #[inline]
+    fn now() -> Self {
+        let ns = hyper_rt::futures::now_ns();
+        if ns != 0 {
+            Self::ShardNs(ns)
+        } else {
+            Self::Instant(Instant::now())
+        }
+    }
+
+    #[inline]
+    fn elapsed(self) -> Duration {
+        match self {
+            Self::ShardNs(began) => {
+                let now = hyper_rt::futures::now_ns();
+                Duration::from_nanos(now.saturating_sub(began))
+            }
+            Self::Instant(began) => began.elapsed(),
+        }
+    }
+}
+
 /// Thin lifecycle + metrics observer wrapping the canonical PostgreSQL 19 [`Executor`].
 /// Every query, transaction, prepared statement, portal, copy stream, lock wait, and off-loop
 /// commit runs directly on [`Executor`] with zero SQL splitting, rewriting, or emulation.
@@ -1100,7 +1128,7 @@ struct ObservedStatements {
     lifecycle: Arc<Lifecycle>,
     metrics: Arc<DaemonMetrics>,
     active_token: Option<InFlightToken>,
-    started: Option<Instant>,
+    started: Option<StartedAt>,
     // Dropped last so `Executor` closes its engine connection before releasing the session permit.
     _permit: SessionPermit,
 }
@@ -1136,7 +1164,7 @@ impl ObservedStatements {
             }
         }
         if self.started.is_none() {
-            self.started = Some(Instant::now());
+            self.started = Some(StartedAt::now());
         }
         Ok(true)
     }
@@ -1166,12 +1194,14 @@ impl ObservedStatements {
     /// fenced would end before the commit that answer rests on is durable, another session's
     /// commit a read here saw included (docs/design/postgres.md section 12).
     fn release_if_settled(&mut self) {
-        let mark = self.inner.mark();
-        if self.started.is_none()
-            && self.inner.status() == TxStatus::Idle
-            && (mark.ts == 0 || mark <= self.inner.durable())
-            && self.inner.fence(mark).is_none()
+        if self.active_token.is_none()
+            || self.started.is_some()
+            || self.inner.status() != TxStatus::Idle
         {
+            return;
+        }
+        let mark = self.inner.mark();
+        if mark.ts == 0 || self.inner.fence(mark).is_none() {
             self.release_active_token();
         }
     }
