@@ -6845,7 +6845,7 @@ fn beat(
     asked
 }
 
-/// CP-T1.8, AC-T1.8.5 (C3 (a)): a follower that a read arrived at asks a read sub-lease on its
+/// CP-T1.10, AC-T1.10.3 (C3 (a)): a follower that a read arrived at asks a read sub-lease on its
 /// next heartbeat answer, and the leader, holding its own lease with nothing in flight, grants
 /// it on the next heartbeat. The follower then reads at the commit with no round: no message
 /// goes out for its reads, until the sub-lease ends on its own clock.
@@ -6874,14 +6874,17 @@ fn c3_a_follower_reads_at_once_under_a_sub_lease_it_asked_for() {
     );
 }
 
-/// CP-T1.8, AC-T1.8.5 (C3 (b)): a write past the sub-lease's commit is committed only once the
+/// CP-T1.10, AC-T1.10.3 (C3 (b)): a write past the sub-lease's commit is committed only once the
 /// follower answered its append, and the follower drops the sub-lease before that answer: its
 /// next read finds none at the old commit, and the next grant reads at the write.
 #[test]
 fn c3_a_write_past_a_sub_lease_ends_it_before_the_follower_answers_and_commits_after() {
     let (mut leader, mut follower) = leased_pair(10_000);
     follower.raft.want_read_lease();
-    beat(&mut leader, &mut follower, 10_300, 10_310, 10_320);
+    assert_eq!(
+        beat(&mut leader, &mut follower, 10_300, 10_310, 10_320),
+        10_310
+    );
     beat(&mut leader, &mut follower, 10_400, 10_410, 10_420);
     assert_eq!(follower.raft.read_lease_index_at(10_430), Some(1));
 
@@ -6914,7 +6917,7 @@ fn c3_a_write_past_a_sub_lease_ends_it_before_the_follower_answers_and_commits_a
     assert_eq!(follower.raft.read_lease_index_at(10_620), Some(2));
 }
 
-/// CP-T1.8, AC-T1.8.5 (C3 (c)): a follower holding a sub-lease is cut off. The leader and the
+/// CP-T1.10, AC-T1.10.3 (C3 (c)): a follower holding a sub-lease is cut off. The leader and the
 /// other follower are a quorum, yet the write past the sub-lease's commit is not committed until
 /// the leader's clock passes the grant's end, which the leader names as the time to wake it; at
 /// that time it commits with no other message, and the cut-off follower's own sub-lease (9/11 of
@@ -6963,7 +6966,7 @@ fn c3_a_cut_off_follower_holds_back_the_commit_until_its_grant_ends_on_the_leade
     assert_eq!(leader.raft.read_lease_fence_ns(), 0);
 }
 
-/// CP-T1.8, AC-T1.8.5 (C3 (d)): a sub-lease is volatile and one leader's. A new term ends it at
+/// CP-T1.10, AC-T1.10.3 (C3 (d)): a sub-lease is volatile and one leader's. A new term ends it at
 /// once; a grant this incarnation never asked for (one sent before a restart) is refused; and a
 /// transfer's order to campaign waits for the sub-leases the leader granted to end, since the
 /// voters of a transfer refuse it for no lease.

@@ -298,8 +298,8 @@ pub struct Progress {
     /// last granted in this term, 9/11 of the grant counted from the heartbeat's send; `0` for
     /// none.
     pub lease_until_ns: u64,
-    /// The read sub-lease (C3) this leader granted the member: its ask, its end on each clock, and
-    /// the commit it was granted at.
+    /// The read sub-lease (C3) this leader granted the member: its end on each clock and the
+    /// commit it was granted at.
     pub read_lease: ReadGrant,
 }
 
@@ -308,8 +308,6 @@ pub struct Progress {
 /// has not acknowledged: the member drops the sub-lease before it answers an append past it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReadGrant {
-    /// The member's latest ask, its clock reading when it asked; zero for none.
-    pub asked_ns: u64,
     /// The end of the grant on the leader's clock; zero for none.
     pub until_ns: u64,
     /// The commit it was granted at.
