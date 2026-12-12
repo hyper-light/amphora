@@ -31,9 +31,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
+use amphora::database::WeakDatabase;
 use amphora::groups::{
     ReplicatedGroupError, ReplicatedGroups, ReplicatedGroupsConfig, SharedLogConfig, SharedNodeLogs,
 };
+use amphora::reshard::directory::{Change, Proposal};
 use amphora::reshard::holding::{Away, Holding};
 use amphora::reshard::{self, GroupId, NodeId, OpId};
 use amphora::store::Refused;
@@ -328,6 +330,62 @@ fn multi_raft_cross_group_2pc_atomic_transfers_preserve_exact_sum_under_concurre
     );
 }
 
+/// REV-L117-L120 P2 #5 (CP-T1.10): a cross-group coordinator opened before a cutover places
+/// the transactions it begins after it by the directory then current. Do: open a coordinator over
+/// 2 groups, merge group 0's span into group 1 and publish that directory, then commit a key that
+/// was group 0's through the coordinator opened before. Expect: the coordinator places the key in
+/// group 1 and the commit lands there.
+#[test]
+fn an_xgroup_coordinator_opened_before_a_cutover_places_new_work_by_the_current_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = open_cluster(dir.path(), 2, Durability::Persisted);
+    cluster.wait_all_leaders(deadline(20)).unwrap();
+    let xgroup = cluster
+        .open_xgroup(1, Protocol::TwoPhase, 4, deadline(30))
+        .expect("open xgroup coordinator over 2 replicated Raft groups");
+    let key = (0..500u64)
+        .map(|i| format!("cutover-{i:04}").into_bytes())
+        .find(|k| cluster.route_key(k).unwrap() == GroupId(0))
+        .expect("some key is group 0's");
+    assert_eq!(xgroup.group_of(&key), 0);
+
+    let mut next = cluster.directory();
+    let begin = next
+        .propose(&Proposal::Merge {
+            from: GroupId(0),
+            into: GroupId(1),
+        })
+        .unwrap();
+    let Change::Begin { op, .. } = &begin else {
+        panic!("a proposal begins an operation: {begin:?}");
+    };
+    let id = op.id;
+    next.apply(&begin).unwrap();
+    next.apply(&Change::Cutover(id)).unwrap();
+    next.apply(&Change::Flip(id)).unwrap();
+    assert_eq!(
+        next.owner(reshard::position_of(&key)),
+        Some(GroupId(1)),
+        "the merged directory places the key in group 1"
+    );
+    cluster.route(&next).unwrap();
+
+    assert_eq!(
+        xgroup.group_of(&key),
+        1,
+        "a coordinator opened before the cutover must place new work by the current directory"
+    );
+    let txn = Txn {
+        reads: Vec::new(),
+        writes: vec![(key.clone(), Some(b"after-cutover".to_vec()))],
+        conds: Vec::new(),
+    };
+    assert!(matches!(
+        xgroup.commit(txn, deadline(20)).unwrap(),
+        Answer::Committed { .. }
+    ));
+}
+
 /// CP-T1.8: killing a node that leads 2 of 6 Raft groups triggers automatic quorum failover with
 /// zero lost writes; restarting that node catches it up from disk/Raft log and rebalances leaders
 /// evenly back across all 3 nodes.
@@ -352,8 +410,26 @@ fn multi_raft_leader_failover_and_node_restart_preserves_all_committed_writes() 
         expected.insert(k, v);
     }
 
-    // Stop Node 1 (killing the leader of 2 groups simultaneously!).
+    // Stop Node 1 (killing the leader of 2 groups simultaneously!). `router`, captured while
+    // node 1 led 2 groups, stays alive across the stop: it must not keep node 1's databases
+    // open, so the restart below reopens each from disk rather than adopting the old owner.
+    let node1_before: Vec<WeakDatabase> = (0..6u64)
+        .map(|g| {
+            cluster
+                .member_database(GroupId(g), NodeId(1))
+                .expect("node 1 runs every group before the stop")
+                .downgrade()
+        })
+        .collect();
     assert_eq!(cluster.stop_node(NodeId(1)).unwrap(), 6);
+    let still_open = node1_before
+        .iter()
+        .filter(|db| db.upgrade().is_some())
+        .count();
+    assert_eq!(
+        still_open, 0,
+        "a stopped node's databases are dropped by every owner, routers included"
+    );
     let failover_leaders = cluster.wait_all_leaders(deadline(30)).unwrap();
     assert_eq!(failover_leaders.len(), 6);
     assert!(

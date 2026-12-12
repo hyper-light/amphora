@@ -4894,11 +4894,14 @@ impl<F: BlockFile + 'static> Drop for Actor<F> {
             drop(closed);
         }
         // And hosts waiting for a leader (under its lock, so none misses it): they find the
-        // local reads released, as the owner's end.
-        if let Ok(status) = self.control.status.lock() {
+        // owner's end in the status, as the loop's own end leaves it, before the epoch moves, so
+        // a session asking again whether this member is in recovery never rereads its last lead.
+        if let Ok(mut status) = self.control.status.lock() {
+            if status.is_ok() {
+                *status = Err(fenced("replica owner dropped"));
+            }
             self.control.catalog_epoch.fetch_add(1, Ordering::AcqRel);
             self.control.led.notify_all();
-            drop(status);
         }
         // And the host's listener, so a relay hears this member went.
         self.control.listened();

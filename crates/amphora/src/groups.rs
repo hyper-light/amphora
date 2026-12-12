@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 use std::task::{Wake, Waker};
 use std::thread::{self, JoinHandle, Thread};
@@ -31,7 +31,7 @@ use hyper_log::{
     LogStats, Waits as HyperLogWaits,
 };
 
-use crate::database::{AnswerMax, Database};
+use crate::database::{AnswerMax, Database, WeakDatabase};
 use crate::meter::Counters;
 use crate::placement::copyset::{DomainKind, FailureDomain};
 use crate::placement::shard_manager::{
@@ -1706,6 +1706,9 @@ struct PendingSqlItem {
     statements: Vec<Statement>,
     until: Instant,
     reply: Arc<CoalescedReply>,
+    /// [`GroupWritePipeline::item_bytes`] of this item, held against the queue's bound from
+    /// admission until the wave that drained it has settled.
+    charge: usize,
 }
 
 struct PipelineState {
@@ -1726,7 +1729,7 @@ struct GroupWritePipeline {
 impl GroupWritePipeline {
     fn new(max_bytes: usize) -> Self {
         Self {
-            max_bytes: max_bytes.max(std::mem::size_of::<Statement>()),
+            max_bytes: max_bytes.max(Self::item_bytes(&[], 0)),
             state: Mutex::new(PipelineState {
                 in_flight: false,
                 queued_bytes: 0,
@@ -1735,16 +1738,170 @@ impl GroupWritePipeline {
         }
     }
 
-    fn statement_bytes(stmts: &[Statement]) -> usize {
-        stmts.iter().fold(0usize, |acc, s| {
-            let params_bytes = s
-                .params
-                .len()
-                .saturating_mul(std::mem::size_of::<amphora_api::Value>());
-            acc.saturating_add(std::mem::size_of::<Statement>())
-                .saturating_add(s.sql.len())
-                .saturating_add(params_bytes)
+    /// The bytes a queued caller holds in memory: its queue slot, its reply (with the strong and
+    /// weak counts every `Arc` allocation carries), `slots` statement slots, each statement's SQL
+    /// and parameter slots, and the heap each text and blob parameter owns. Saturates: a charge
+    /// that does not fit a `usize` is over every bound.
+    fn item_bytes(stmts: &[Statement], slots: usize) -> usize {
+        let fixed = std::mem::size_of::<PendingSqlItem>()
+            .saturating_add(std::mem::size_of::<CoalescedReply>())
+            .saturating_add(std::mem::size_of::<AtomicUsize>().saturating_mul(2))
+            .saturating_add(slots.saturating_mul(std::mem::size_of::<Statement>()));
+        stmts.iter().fold(fixed, |acc, s| {
+            let params = s.params.iter().fold(
+                s.params
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<amphora_api::Value>()),
+                |acc, value| {
+                    acc.saturating_add(match value {
+                        amphora_api::Value::Text(text) => text.capacity(),
+                        amphora_api::Value::Blob(blob) => blob.capacity(),
+                        amphora_api::Value::Null
+                        | amphora_api::Value::Integer(_)
+                        | amphora_api::Value::Real(_) => 0,
+                    })
+                },
+            );
+            acc.saturating_add(s.sql.capacity()).saturating_add(params)
         })
+    }
+
+    /// Takes the group's turn for a caller when no batch is in flight ([`Admitted::Run`]), or
+    /// queues its statements behind the batch in flight, charged [`Self::item_bytes`] against the
+    /// queue's bound (`Full` past it).
+    fn admit(&self, statements: Vec<Statement>, until: Instant) -> Result<Admitted, Refusal> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.in_flight {
+            guard.in_flight = true;
+            return Ok(Admitted::Run(statements));
+        }
+        let charge = Self::item_bytes(&statements, statements.capacity());
+        let queued = guard.queued_bytes.saturating_add(charge);
+        if queued > self.max_bytes {
+            return Err(Refusal::Full {
+                limit: self.max_bytes,
+            });
+        }
+        guard.queued_bytes = queued;
+        let reply = CoalescedReply::new();
+        guard.pending.push_back(PendingSqlItem {
+            statements,
+            until,
+            reply: Arc::clone(&reply),
+            charge,
+        });
+        Ok(Admitted::Wait(reply))
+    }
+
+    /// Settles each wave queued behind the turn's holder with `run` ([`settle_wave`]), keeping a
+    /// wave's charge against the bound until it has settled and its statements are dropped, and
+    /// gives up the turn once nothing is queued.
+    fn drain(&self, mut run: impl FnMut(&[Statement], Instant) -> Result<Vec<SqlResult>, Refusal>) {
+        loop {
+            let wave: Vec<PendingSqlItem> = {
+                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.pending.is_empty() {
+                    guard.in_flight = false;
+                    return;
+                }
+                guard.pending.drain(..).collect()
+            };
+            let charge = wave
+                .iter()
+                .fold(0usize, |acc, item| acc.saturating_add(item.charge));
+            settle_wave(wave, &mut run);
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.queued_bytes = guard.queued_bytes.saturating_sub(charge);
+        }
+    }
+}
+
+/// What [`GroupWritePipeline::admit`] gives a caller.
+enum Admitted {
+    /// The group's turn: run these statements, then [`GroupWritePipeline::drain`].
+    Run(Vec<Statement>),
+    /// Queued behind the batch in flight: its answer comes on this reply.
+    Wait(Arc<CoalescedReply>),
+}
+
+/// Whether `refusal` proves the batch it answers wrote nothing, so running each caller's
+/// statements again can't apply any of them twice: refused before it was submitted, or rolled
+/// back whole by a SQL error ([`Database::execute`] is one atomic batch). A timeout, an unknown
+/// outcome, a lost store or a fenced replica may follow a proposal that commits.
+fn wrote_nothing(refusal: &Refusal) -> bool {
+    match refusal {
+        Refusal::Conflict { .. }
+        | Refusal::TooLarge { .. }
+        | Refusal::Invalid { .. }
+        | Refusal::Serialization { .. }
+        | Refusal::Full { .. }
+        | Refusal::Compacted { .. }
+        | Refusal::Ahead { .. }
+        | Refusal::NotLeader { .. } => true,
+        Refusal::Timeout
+        | Refusal::Unavailable(_)
+        | Refusal::UnknownOutcome
+        | Refusal::Fenced(_) => false,
+    }
+}
+
+/// Settles one drained wave of queued callers with `run`, which executes a batch on the group's
+/// leader. A wave of one runs alone. A larger wave runs as one combined batch and each caller gets
+/// its own statements' results; a combined batch refused in a way that wrote nothing
+/// ([`wrote_nothing`]) runs again one caller at a time, so one caller's refused SQL never fails
+/// another's. A combined batch whose outcome is unknown is never run again, since it may have
+/// committed: each caller gets that refusal, and an answer that does not carry one result per
+/// statement is `UnknownOutcome` to each.
+fn settle_wave(
+    wave: Vec<PendingSqlItem>,
+    mut run: impl FnMut(&[Statement], Instant) -> Result<Vec<SqlResult>, Refusal>,
+) {
+    let Some(until) = wave.iter().map(|item| item.until).max() else {
+        return;
+    };
+    if wave.len() == 1 {
+        for item in wave {
+            item.reply.complete(run(&item.statements, item.until));
+        }
+        return;
+    }
+    let total = wave.iter().fold(0usize, |acc, item| {
+        acc.saturating_add(item.statements.len())
+    });
+    let mut combined = Vec::with_capacity(total);
+    let mut callers = Vec::with_capacity(wave.len());
+    for item in wave {
+        callers.push((item.statements.len(), item.until, item.reply));
+        combined.extend(item.statements);
+    }
+    match run(&combined, until) {
+        Ok(results) if results.len() == total => {
+            let mut results = results.into_iter();
+            for (count, _, reply) in callers {
+                reply.complete(Ok(results.by_ref().take(count).collect()));
+            }
+        }
+        Ok(_) => {
+            for (_, _, reply) in callers {
+                reply.complete(Err(Refusal::UnknownOutcome));
+            }
+        }
+        Err(refusal) if wrote_nothing(&refusal) => {
+            let mut rest = combined.as_slice();
+            for (count, until, reply) in callers {
+                let Some((mine, tail)) = rest.split_at_checked(count) else {
+                    reply.complete(Err(Refusal::UnknownOutcome));
+                    continue;
+                };
+                rest = tail;
+                reply.complete(run(mine, until));
+            }
+        }
+        Err(refusal) => {
+            for (_, _, reply) in callers {
+                reply.complete(Err(refusal.clone()));
+            }
+        }
     }
 }
 
@@ -1757,9 +1914,6 @@ struct ReplicatedGroup {
     policy: QuorumPolicy,
     delivery_window: Duration,
     holding: RwLock<Holding>,
-    holding_clean: AtomicBool,
-    holding_lo: AtomicU64,
-    holding_hi: AtomicU64,
     cached_leader: AtomicU64,
     members_epoch: AtomicU64,
     members: RwLock<BTreeMap<NodeId, LiveMember>>,
@@ -1839,9 +1993,6 @@ impl ReplicatedGroup {
             policy: config.policy,
             delivery_window,
             holding: RwLock::new(holding),
-            holding_clean: AtomicBool::new(true),
-            holding_lo: AtomicU64::new(span.lo()),
-            holding_hi: AtomicU64::new(span.hi()),
             cached_leader: AtomicU64::new(0),
             members_epoch: AtomicU64::new(1),
             members: RwLock::new(BTreeMap::new()),
@@ -1944,34 +2095,16 @@ impl ReplicatedGroup {
         }
     }
 
+    /// Answers `pos` from one whole [`Holding`], read under its lock: a holding is replaced whole,
+    /// so no check ever sees one holding's low bound beside another's high bound.
     #[inline]
     fn check_holding(&self, pos: Pos) -> Result<(), Refused> {
-        if self.holding_clean.load(Ordering::Acquire) {
-            let lo = self.holding_lo.load(Ordering::Acquire);
-            let hi = self.holding_hi.load(Ordering::Acquire);
-            return if pos >= lo && pos <= hi {
-                Ok(())
-            } else {
-                Err(Refused::Away(Away::Elsewhere))
-            };
-        }
         let holding = self.holding.read().unwrap_or_else(PoisonError::into_inner);
         holding.answers(pos).map_err(Refused::Away)
     }
 
     fn set_holding(&self, holding: Holding) {
-        let mut guard = self.holding.write().unwrap_or_else(PoisonError::into_inner);
-        *guard = holding;
-        match (holding.owned(), holding.fenced(), holding.incoming()) {
-            (Some(span), None, None) => {
-                self.holding_lo.store(span.lo(), Ordering::Release);
-                self.holding_hi.store(span.hi(), Ordering::Release);
-                self.holding_clean.store(true, Ordering::Release);
-            }
-            _ => {
-                self.holding_clean.store(false, Ordering::Release);
-            }
-        }
+        *self.holding.write().unwrap_or_else(PoisonError::into_inner) = holding;
     }
 
     fn wait_leader(&self, past_term: u64, until: Instant) -> Result<NodeId, Refusal> {
@@ -2142,7 +2275,7 @@ impl ReplicatedGroup {
     fn execute_with_retry_hinted(
         &self,
         hinted_db: Option<&Database>,
-        statements: Vec<Statement>,
+        statements: &[Statement],
         until: Instant,
     ) -> Result<Vec<SqlResult>, Refusal> {
         let attempts = self.voters.len().saturating_mul(2).max(1);
@@ -2156,7 +2289,7 @@ impl ReplicatedGroup {
                 owned_db = self.leader_db(until)?.1;
                 &owned_db
             };
-            match db.execute(statements.clone(), until) {
+            match db.execute(statements.to_vec(), until) {
                 Ok(results) => return Ok(results),
                 Err(Refusal::NotLeader { leader }) => {
                     self.refresh_leader(leader, until)?;
@@ -2172,7 +2305,7 @@ impl ReplicatedGroup {
 
     fn execute_with_retry(
         &self,
-        statements: Vec<Statement>,
+        statements: &[Statement],
         until: Instant,
     ) -> Result<Vec<SqlResult>, Refusal> {
         self.execute_with_retry_hinted(None, statements, until)
@@ -2181,46 +2314,16 @@ impl ReplicatedGroup {
     /// Executes `statements` on this group's leader using event-driven flat combining: when no
     /// proposal is in flight on this group, runs directly on the caller thread; when a proposal is
     /// in flight, queues onto this group's byte-bounded queue and coalesces into the next single
-    /// multi-statement Raft batch.
+    /// multi-statement Raft batch ([`settle_wave`]).
     fn execute_coalesced(
         &self,
         hinted_db: Option<&Database>,
         statements: Vec<Statement>,
         until: Instant,
     ) -> Result<Vec<SqlResult>, Refusal> {
-        enum Role {
-            Leader(Vec<Statement>),
-            Waiter(Arc<CoalescedReply>),
-        }
-        let role = {
-            let mut guard = self
-                .pipeline
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if !guard.in_flight {
-                guard.in_flight = true;
-                Role::Leader(statements)
-            } else {
-                let bytes = GroupWritePipeline::statement_bytes(&statements);
-                if guard.queued_bytes.saturating_add(bytes) > self.pipeline.max_bytes {
-                    return Err(Refusal::Full {
-                        limit: self.pipeline.max_bytes,
-                    });
-                }
-                guard.queued_bytes = guard.queued_bytes.saturating_add(bytes);
-                let reply = CoalescedReply::new();
-                guard.pending.push_back(PendingSqlItem {
-                    statements,
-                    until,
-                    reply: Arc::clone(&reply),
-                });
-                Role::Waiter(reply)
-            }
-        };
-        let statements = match role {
-            Role::Leader(stmts) => stmts,
-            Role::Waiter(reply) => return reply.wait_until(until),
+        let statements = match self.pipeline.admit(statements, until)? {
+            Admitted::Run(statements) => statements,
+            Admitted::Wait(reply) => return reply.wait_until(until),
         };
 
         // Guard ensures `in_flight` resets and waiting peers are woken even on early exit.
@@ -2254,62 +2357,11 @@ impl ReplicatedGroup {
             pipeline: &self.pipeline,
             armed: true,
         };
-        let first_res = self.execute_with_retry_hinted(hinted_db, statements, until);
+        let first_res = self.execute_with_retry_hinted(hinted_db, &statements, until);
+        drop(statements);
 
-        // Drain any peers that arrived while our proposal ran into combined multi-statement waves.
-        loop {
-            let batch: Vec<PendingSqlItem> = {
-                let mut guard = self
-                    .pipeline
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if guard.pending.is_empty() {
-                    guard.in_flight = false;
-                    guard.queued_bytes = 0;
-                    break;
-                }
-                guard.queued_bytes = 0;
-                guard.pending.drain(..).collect()
-            };
-            if batch.len() == 1 {
-                if let Some(item) = batch.into_iter().next() {
-                    let res =
-                        self.execute_with_retry_hinted(hinted_db, item.statements, item.until);
-                    item.reply.complete(res);
-                }
-                continue;
-            }
-            let total_stmts: usize = batch.iter().fold(0usize, |acc, item| {
-                acc.saturating_add(item.statements.len())
-            });
-            let mut combined = Vec::with_capacity(total_stmts);
-            let mut max_until = Instant::now();
-            for item in &batch {
-                if item.until > max_until {
-                    max_until = item.until;
-                }
-                combined.extend(item.statements.iter().cloned());
-            }
-            match self.execute_with_retry_hinted(hinted_db, combined, max_until) {
-                Ok(mut all_results) if all_results.len() == total_stmts => {
-                    let mut cursor = all_results.drain(..);
-                    for item in batch {
-                        let count = item.statements.len();
-                        let slice: Vec<SqlResult> = cursor.by_ref().take(count).collect();
-                        item.reply.complete(Ok(slice));
-                    }
-                }
-                Ok(_) | Err(_) => {
-                    // Isolate per-client SQL errors or leader shifts by replaying individually.
-                    for item in batch {
-                        let res =
-                            self.execute_with_retry_hinted(hinted_db, item.statements, item.until);
-                        item.reply.complete(res);
-                    }
-                }
-            }
-        }
+        self.pipeline
+            .drain(|batch, until| self.execute_with_retry_hinted(hinted_db, batch, until));
         combiner.armed = false;
         first_res
     }
@@ -2471,7 +2523,9 @@ impl Drop for StartedGroups {
 struct CachedGroupLeader {
     members_epoch: u64,
     leader_id: u64,
-    db: Option<Database>,
+    /// Non-owning, so a router captured before [`ReplicatedGroups::stop_node`] never keeps the
+    /// stopped member's database open, nor hands its owner to the restart's reopen.
+    db: Option<WeakDatabase>,
 }
 
 /// Lock-free per-caller snapshot of [`ReplicatedGroups`]'s directory and group handles so
@@ -2517,13 +2571,13 @@ impl GroupRouter {
     }
 
     #[inline]
-    fn cached_leader_db(&self, idx: usize, group: &ReplicatedGroup) -> Option<&Database> {
+    fn cached_leader_db(&self, idx: usize, group: &ReplicatedGroup) -> Option<Database> {
         let entry = self.leaders.get(idx)?;
         if entry.leader_id != 0
             && group.members_epoch.load(Ordering::Acquire) == entry.members_epoch
             && group.cached_leader.load(Ordering::Acquire) == entry.leader_id
         {
-            entry.db.as_ref()
+            entry.db.as_ref()?.upgrade()
         } else {
             None
         }
@@ -2574,7 +2628,7 @@ impl GroupRouter {
             None => self.resolve_group(&[])?,
         };
         let fast = self.cached_leader_db(idx, group);
-        let rev = group.commit_tx_with_retry_hinted(fast, namespace, tx, until)?;
+        let rev = group.commit_tx_with_retry_hinted(fast.as_ref(), namespace, tx, until)?;
         Ok((group_id, rev))
     }
 
@@ -2596,7 +2650,14 @@ impl GroupRouter {
         })?;
         let (group_id, idx, group) = self.resolve_pos(pos)?;
         let fast = self.cached_leader_db(idx, group);
-        let rev = group.put_record_with_retry_hinted(fast, namespace, family, key, value, until)?;
+        let rev = group.put_record_with_retry_hinted(
+            fast.as_ref(),
+            namespace,
+            family,
+            key,
+            value,
+            until,
+        )?;
         Ok((group_id, rev))
     }
 
@@ -2641,7 +2702,8 @@ impl GroupRouter {
                     conds: Vec::new(),
                     writes,
                 };
-                let rev = group.commit_tx_with_retry_hinted(fast, namespace, &tx, until)?;
+                let rev =
+                    group.commit_tx_with_retry_hinted(fast.as_ref(), namespace, &tx, until)?;
                 out.insert(gid, rev);
             }
             return Ok(out);
@@ -2658,7 +2720,8 @@ impl GroupRouter {
                     writes,
                 };
                 handles.push(scope.spawn(move || {
-                    let rev = group.commit_tx_with_retry_hinted(fast, namespace, &tx, until)?;
+                    let rev =
+                        group.commit_tx_with_retry_hinted(fast.as_ref(), namespace, &tx, until)?;
                     Ok((gid, rev))
                 }));
             }
@@ -2697,7 +2760,8 @@ impl GroupRouter {
         })?;
         let (group_id, idx, group) = self.resolve_pos(pos)?;
         let fast = self.cached_leader_db(idx, group);
-        let row = group.get_record_with_retry_hinted(fast, namespace, family, key, until)?;
+        let row =
+            group.get_record_with_retry_hinted(fast.as_ref(), namespace, family, key, until)?;
         Ok((group_id, row))
     }
 
@@ -2711,7 +2775,7 @@ impl GroupRouter {
     ) -> Result<(GroupId, Vec<SqlResult>), ReplicatedGroupError> {
         let (group_id, idx, group) = self.resolve_group(routing_key)?;
         let fast = self.cached_leader_db(idx, group);
-        let results = group.execute_with_retry_hinted(fast, statements, until)?;
+        let results = group.execute_with_retry_hinted(fast.as_ref(), &statements, until)?;
         Ok((group_id, results))
     }
 
@@ -2726,7 +2790,7 @@ impl GroupRouter {
     ) -> Result<(GroupId, Vec<SqlResult>), ReplicatedGroupError> {
         let (group_id, idx, group) = self.resolve_group(routing_key)?;
         let fast = self.cached_leader_db(idx, group);
-        let results = group.execute_coalesced(fast, statements, until)?;
+        let results = group.execute_coalesced(fast.as_ref(), statements, until)?;
         Ok((group_id, results))
     }
 }
@@ -2739,7 +2803,9 @@ impl GroupRouter {
 /// through [`crate::xgroup::sql::Cluster`].
 pub struct ReplicatedGroups {
     config: ReplicatedGroupsConfig,
-    directory: RwLock<Arc<Directory>>,
+    /// Shared with every [`XGroupCluster`] this opens, so a coordinator opened before a cutover
+    /// routes the transactions it begins after it by the directory then current.
+    directory: Arc<RwLock<Arc<Directory>>>,
     groups: Arc<[Arc<ReplicatedGroup>]>,
     shared_logs: Option<Arc<SharedNodeLogs>>,
 }
@@ -2754,21 +2820,36 @@ impl ReplicatedGroups {
 
     /// Opens a Multi-Raft cluster alongside one shared per-node [`hyper_log::Log`] per voter node
     /// (`SharedNodeLogs`), ready to attach every group's replica onto its node's shared WAL opener
-    /// (`node_log_opener`) so all `N` groups on a node share one `F_FULLFSYNC` barrier.
+    /// (`node_log_opener`) so all `N` groups on a node share one `F_FULLFSYNC` barrier. Refused
+    /// before any log file is opened: a configuration [`Self::open`] refuses, shared logs whose
+    /// voters are not the cluster's, or shared logs admitting fewer groups than it runs.
     pub fn open_shared_logs(
         config: ReplicatedGroupsConfig,
         shared_log_config: SharedLogConfig,
         until: Instant,
     ) -> Result<Self, Refusal> {
+        Self::validate(&config)?;
+        let cluster: BTreeSet<NodeId> = config.voters.iter().copied().collect();
+        let logged: BTreeSet<NodeId> = shared_log_config.voters.iter().copied().collect();
+        if cluster != logged {
+            return Err(amphora_api::invalid(
+                "multi-raft shared logs",
+                "the shared logs' voters must be the cluster's voters",
+            ));
+        }
+        if shared_log_config.max_groups < config.group_count {
+            return Err(amphora_api::invalid(
+                "multi-raft shared logs",
+                "the shared logs admit fewer groups than the cluster runs",
+            ));
+        }
         let shared = Arc::new(SharedNodeLogs::open(shared_log_config)?);
         Self::open_inner(config, Some(shared), until)
     }
 
-    fn open_inner(
-        config: ReplicatedGroupsConfig,
-        shared_logs: Option<Arc<SharedNodeLogs>>,
-        until: Instant,
-    ) -> Result<Self, Refusal> {
+    /// Refuses a configuration no cluster can run: no groups, no voters, more voters than the
+    /// wake mask holds, a zero or repeated voter ID.
+    fn validate(config: &ReplicatedGroupsConfig) -> Result<(), Refusal> {
         if config.group_count == 0 {
             return Err(amphora_api::invalid(
                 "multi-raft group count",
@@ -2803,6 +2884,15 @@ impl ReplicatedGroups {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn open_inner(
+        config: ReplicatedGroupsConfig,
+        shared_logs: Option<Arc<SharedNodeLogs>>,
+        until: Instant,
+    ) -> Result<Self, Refusal> {
+        Self::validate(&config)?;
         let first_node = *config
             .voters
             .first()
@@ -2835,7 +2925,7 @@ impl ReplicatedGroups {
 
         let cluster = Self {
             config,
-            directory: RwLock::new(Arc::new(directory)),
+            directory: Arc::new(RwLock::new(Arc::new(directory))),
             groups: groups.into_arc(),
             shared_logs,
         };
@@ -2918,7 +3008,7 @@ impl ReplicatedGroups {
                 let members_epoch = group.members_epoch.load(Ordering::Acquire);
                 let leader_id = group.cached_leader.load(Ordering::Acquire);
                 let db = if leader_id != 0 {
-                    group.member_db(NodeId(leader_id))
+                    group.member_db(NodeId(leader_id)).map(|db| db.downgrade())
                 } else {
                     None
                 };
@@ -3130,7 +3220,7 @@ impl ReplicatedGroups {
     /// Runs `statements` on every Raft group's leader (useful for cluster-wide DDL schema setup).
     pub fn execute_all(&self, statements: Vec<Statement>, until: Instant) -> Result<(), Refusal> {
         for group in self.groups.iter() {
-            let _ = group.execute_with_retry(statements.clone(), until)?;
+            let _ = group.execute_with_retry(&statements, until)?;
         }
         Ok(())
     }
@@ -3184,7 +3274,7 @@ impl ReplicatedGroups {
         let group_id = self.route_with(directory, routing_key)?;
         let idx = usize::try_from(group_id.0).map_err(|_| Refused::Away(Away::Elsewhere))?;
         let group = self.groups.get(idx).ok_or(Refused::Away(Away::Elsewhere))?;
-        let results = group.execute_with_retry(statements, until)?;
+        let results = group.execute_with_retry(&statements, until)?;
         Ok((group_id, results))
     }
 
@@ -3210,9 +3300,10 @@ impl ReplicatedGroups {
     }
 
     /// Opens an [`crate::xgroup::sql::Cluster`] coordinator over all `N` real replicated Raft
-    /// groups using this router's [`Directory`] for key placement, with [`XGroupAnswerAt::Resolved`]
-    /// and [`XGroupOnRefused::Retry`] so multi-group atomic transactions commit or abort atomically
-    /// across real Raft quorums.
+    /// groups, with [`XGroupAnswerAt::Resolved`] and [`XGroupOnRefused::Retry`] so multi-group
+    /// atomic transactions commit or abort atomically across real Raft quorums. Each transaction's
+    /// keys are placed by this router's [`Directory`] as it is when the transaction begins: one
+    /// begun after a [`ReplicatedGroups::route`] goes where that directory places it.
     pub fn open_xgroup(
         &self,
         coordinator_id: u64,
@@ -3226,14 +3317,12 @@ impl ReplicatedGroups {
             prepare_xgroup(&db, until)?;
             members.push(XGroupMember::Local(db));
         }
-        let dir = Arc::clone(
-            &self
-                .directory
-                .read()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        let directory = Arc::clone(&self.directory);
         let route: XGroupRoute = Arc::new(move |key: &[u8]| {
-            dir.owner(reshard::position_of(key))
+            directory
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .owner(reshard::position_of(key))
                 .and_then(|g| u32::try_from(g.0).ok())
                 .unwrap_or(0)
         });
@@ -3436,5 +3525,203 @@ mod tests {
             }
         }
         reopened.close().unwrap();
+    }
+
+    fn result(affected: u64) -> SqlResult {
+        SqlResult {
+            rows: Vec::new(),
+            affected,
+            last_insert_rowid: 0,
+        }
+    }
+
+    fn insert(blob: usize) -> Statement {
+        Statement {
+            sql: "INSERT INTO t VALUES (?1)".to_owned(),
+            params: vec![amphora_api::Value::Blob(vec![0; blob])],
+        }
+    }
+
+    /// A wave of callers holding `counts` statements each, and the replies they wait on.
+    fn wave_of(counts: &[usize]) -> (Vec<PendingSqlItem>, Vec<Arc<CoalescedReply>>) {
+        let until = Instant::now() + Duration::from_secs(60);
+        let mut wave = Vec::new();
+        let mut replies = Vec::new();
+        for &count in counts {
+            let reply = CoalescedReply::new();
+            wave.push(PendingSqlItem {
+                statements: (0..count).map(|_| insert(1)).collect(),
+                until,
+                reply: Arc::clone(&reply),
+                charge: 0,
+            });
+            replies.push(reply);
+        }
+        (wave, replies)
+    }
+
+    fn answer(reply: &CoalescedReply) -> Result<Vec<SqlResult>, Refusal> {
+        reply.wait_until(Instant::now() + Duration::from_secs(60))
+    }
+
+    /// REV-L117-L120 P2 #1 (AC-T1.8.5): a combined wave whose outcome is unknown may have
+    /// committed. Do: settle a 2-caller wave whose combined batch answers each indeterminate
+    /// refusal. Expect: the batch ran once, no caller's statements ran again, and every caller
+    /// hears that refusal.
+    #[test]
+    fn a_wave_that_may_have_committed_is_never_run_again() {
+        for refusal in [
+            Refusal::UnknownOutcome,
+            Refusal::Timeout,
+            Refusal::Unavailable("lost".to_owned()),
+            Refusal::Fenced("disk".to_owned()),
+        ] {
+            let (wave, replies) = wave_of(&[1, 2]);
+            let mut ran = Vec::new();
+            settle_wave(wave, |batch, _| {
+                ran.push(batch.len());
+                Err(refusal.clone())
+            });
+            assert_eq!(ran, vec![3], "{refusal:?} must not be replayed");
+            for reply in &replies {
+                assert_eq!(answer(reply), Err(refusal.clone()));
+            }
+        }
+    }
+
+    /// REV-L117-L120 P2 #1 (AC-T1.8.5): an answer that does not carry one result per statement
+    /// came from a batch that committed. Do: answer a 3-statement wave with 2 results. Expect: it
+    /// ran once and every caller hears UnknownOutcome.
+    #[test]
+    fn a_wave_answered_with_the_wrong_count_is_unknown_to_every_caller() {
+        let (wave, replies) = wave_of(&[1, 2]);
+        let mut ran = 0;
+        settle_wave(wave, |_, _| {
+            ran += 1;
+            Ok(vec![result(1), result(2)])
+        });
+        assert_eq!(ran, 1);
+        for reply in &replies {
+            assert_eq!(answer(reply), Err(Refusal::UnknownOutcome));
+        }
+    }
+
+    /// REV-L117-L120 P2 #1 (AC-T1.8.5): a combined batch refused by SQL wrote nothing. Do: refuse
+    /// the combined batch `Invalid`, then answer each caller alone. Expect: the batch ran, then
+    /// each caller's own statements once, and each caller gets its own answer.
+    #[test]
+    fn a_wave_that_wrote_nothing_runs_again_one_caller_at_a_time() {
+        let (wave, replies) = wave_of(&[1, 2]);
+        let mut ran = Vec::new();
+        settle_wave(wave, |batch, _| {
+            ran.push(batch.len());
+            match batch.len() {
+                3 => Err(amphora_api::invalid("sql", "constraint")),
+                1 => Err(Refusal::Conflict {
+                    family: "t".to_owned(),
+                    key: Vec::new(),
+                    at: None,
+                }),
+                n => Ok((0..n).map(|i| result(u64::try_from(i).unwrap())).collect()),
+            }
+        });
+        assert_eq!(ran, vec![3, 1, 2]);
+        assert!(matches!(answer(&replies[0]), Err(Refusal::Conflict { .. })));
+        assert_eq!(answer(&replies[1]), Ok(vec![result(0), result(1)]));
+    }
+
+    /// CP-T1.8: a combined wave answered in full hands each caller its own statements' results.
+    #[test]
+    fn a_wave_answered_in_full_hands_each_caller_its_own_results() {
+        let (wave, replies) = wave_of(&[1, 2]);
+        settle_wave(wave, |_, _| Ok(vec![result(10), result(20), result(30)]));
+        assert_eq!(answer(&replies[0]), Ok(vec![result(10)]));
+        assert_eq!(answer(&replies[1]), Ok(vec![result(20), result(30)]));
+    }
+
+    /// REV-L117-L120 P2 #3 (T-T1.1.2): the queue's bound counts what it holds. Do: charge two
+    /// statements that differ only in their blob's length, and an empty statement list. Expect:
+    /// their charges differ by exactly the blobs' difference, and the empty list costs its slot.
+    #[test]
+    fn a_queued_callers_charge_counts_its_blobs_and_its_slot() {
+        let small = vec![insert(16)];
+        let big = vec![insert(1 << 20)];
+        let small_charge = GroupWritePipeline::item_bytes(&small, small.capacity());
+        let big_charge = GroupWritePipeline::item_bytes(&big, big.capacity());
+        assert_eq!(big_charge - small_charge, (1 << 20) - 16);
+        assert!(
+            GroupWritePipeline::item_bytes(&[], 0)
+                >= std::mem::size_of::<PendingSqlItem>() + std::mem::size_of::<CoalescedReply>()
+        );
+    }
+
+    /// REV-L117-L120 P2 #3 (T-T1.1.2): a wave's charge is held until it has settled. Do: queue a
+    /// 1 MiB blob behind the turn, fill the bound with it, and drain. Expect: a second blob is
+    /// refused Full while the first is queued and while its wave runs, and admitted after.
+    #[test]
+    fn a_queued_blob_holds_its_charge_until_its_wave_settles() {
+        let big = vec![insert(1 << 20)];
+        let charge = GroupWritePipeline::item_bytes(&big, big.capacity());
+        let pipeline = GroupWritePipeline::new(charge);
+        let far = Instant::now() + Duration::from_secs(60);
+        assert!(matches!(
+            pipeline.admit(Vec::new(), far),
+            Ok(Admitted::Run(_))
+        ));
+        let Ok(Admitted::Wait(reply)) = pipeline.admit(big.clone(), far) else {
+            panic!("a caller behind the turn is queued");
+        };
+        assert_eq!(
+            pipeline.admit(big.clone(), far).err(),
+            Some(Refusal::Full { limit: charge })
+        );
+        let mut refused_while_running = None;
+        pipeline.drain(|batch, _| {
+            refused_while_running = Some(pipeline.admit(big.clone(), far).err());
+            Ok(batch.iter().map(|_| result(1)).collect())
+        });
+        assert_eq!(
+            refused_while_running,
+            Some(Some(Refusal::Full { limit: charge }))
+        );
+        assert_eq!(answer(&reply), Ok(vec![result(1)]));
+        assert!(matches!(
+            pipeline.admit(Vec::new(), far),
+            Ok(Admitted::Run(_))
+        ));
+        assert!(matches!(pipeline.admit(big, far), Ok(Admitted::Wait(_))));
+    }
+
+    /// REV-L117-L120 P3 (CP-T1.8): shared logs that can't serve the cluster are refused before
+    /// any log file opens. Do: open with log voters {1, 2} for cluster voters {1, 2, 3}, with
+    /// fewer admitted groups than the cluster runs, and with no groups. Expect: Invalid each
+    /// time, and the data directory never made.
+    #[test]
+    fn shared_logs_unfit_for_the_cluster_are_refused_before_any_file_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let cluster = |group_count| ReplicatedGroupsConfig {
+            data_dir: data.clone(),
+            voters: vec![NodeId(1), NodeId(2), NodeId(3)],
+            group_count,
+            durability: Durability::Persisted,
+            policy: QuorumPolicy::default(),
+        };
+        let logs = |voters: Vec<NodeId>, max_groups| {
+            SharedLogConfig::for_nodes(data.clone(), voters, max_groups, 64, HyperLogWaits::Never)
+        };
+        let all = vec![NodeId(1), NodeId(2), NodeId(3)];
+        let until = Instant::now() + Duration::from_secs(10);
+        for (config, shared) in [
+            (cluster(2), logs(vec![NodeId(1), NodeId(2)], 2)),
+            (cluster(3), logs(all.clone(), 2)),
+            (cluster(0), logs(all, 2)),
+        ] {
+            assert!(matches!(
+                ReplicatedGroups::open_shared_logs(config, shared, until),
+                Err(Refusal::Invalid { .. })
+            ));
+            assert!(!data.exists(), "a refused open leaves no file behind");
+        }
     }
 }

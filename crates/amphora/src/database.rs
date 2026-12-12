@@ -252,6 +252,29 @@ pub struct Database {
     read_point: ReadPoint,
 }
 
+/// A [`Database`] that keeps nothing open: [`WeakDatabase::upgrade`] answers the database while
+/// an owning handle keeps it open, and `None` once every owning handle has dropped, so a cache of
+/// these never holds a closed database's files or hands its owner to a reopen.
+#[derive(Clone)]
+pub struct WeakDatabase {
+    shared: Weak<Shared>,
+    application: Option<Application>,
+    cluster: Option<Arc<crate::xgroup::sql::Cluster>>,
+    read_point: ReadPoint,
+}
+
+impl WeakDatabase {
+    #[must_use]
+    pub fn upgrade(&self) -> Option<Database> {
+        Some(Database {
+            shared: self.shared.upgrade()?,
+            application: self.application.clone(),
+            cluster: self.cluster.clone(),
+            read_point: self.read_point,
+        })
+    }
+}
+
 struct Shared {
     // Stop accepting before dropping the writer and its asynchronous engine lease.
     transport: Mutex<Option<crate::transport::Owner>>,
@@ -1092,6 +1115,21 @@ pub(crate) fn refused(error: &anyhow::Error) -> Refusal {
     if crate::db::too_old(error) {
         return snapshot_too_old();
     }
+    // A statement that can't parse, names what isn't there or breaks a constraint refuses its
+    // batch whole before anything is submitted: the caller's input, not the store's state.
+    if let Some(
+        engine @ (amphora_engine::LimboError::Constraint(_)
+        | amphora_engine::LimboError::ForeignKeyConstraint(_)
+        | amphora_engine::LimboError::ParseError(_)
+        | amphora_engine::LimboError::LexerError(_)
+        | amphora_engine::LimboError::SqlError(_)),
+    ) = error.downcast_ref::<amphora_engine::LimboError>()
+    {
+        return Refusal::Invalid {
+            what: "statement".to_owned(),
+            why: engine.to_string(),
+        };
+    }
     unavailable(format!("{error:#}"))
 }
 /// A read ended because its snapshot's segment was taken back for writes that needed the room
@@ -1773,16 +1811,17 @@ pub(crate) enum VersionedDirState {
 }
 
 /// Checks whether a `<path>-versioned` directory exists without collapsing metadata errors such as
-/// `EACCES` into absence.
+/// `EACCES`, or an object of another type at that name, into absence: an existing file there is
+/// `NotADirectory`, so every opener refuses before it creates a sibling store.
 pub(crate) fn probe_versioned_dir(dir: &Path) -> std::io::Result<VersionedDirState> {
     match std::fs::metadata(dir) {
         Ok(meta) if meta.is_dir() => Ok(VersionedDirState::Present),
-        Ok(_) => Ok(VersionedDirState::Absent),
+        Ok(_) => Err(not_a_versioned_dir(dir)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             match std::fs::symlink_metadata(dir) {
                 Ok(meta) if meta.file_type().is_symlink() => Ok(VersionedDirState::DanglingSymlink),
                 Ok(meta) if meta.is_dir() => Ok(VersionedDirState::Present),
-                Ok(_) => Ok(VersionedDirState::Absent),
+                Ok(_) => Err(not_a_versioned_dir(dir)),
                 Err(lerr) if lerr.kind() == std::io::ErrorKind::NotFound => {
                     Ok(VersionedDirState::Absent)
                 }
@@ -1791,6 +1830,16 @@ pub(crate) fn probe_versioned_dir(dir: &Path) -> std::io::Result<VersionedDirSta
         }
         Err(err) => Err(err),
     }
+}
+
+fn not_a_versioned_dir(dir: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::NotADirectory,
+        format!(
+            "{} exists and is not a versioned storage directory",
+            dir.display()
+        ),
+    )
 }
 
 /// Result of probing both canonical and raw `<path>-versioned` directories for a database path.
@@ -2445,6 +2494,17 @@ impl Database {
     /// Answers at once when the disk isn't hung.
     pub fn log_disk_held(log_path: &Path, until: Instant) -> Result<u64, Refusal> {
         replicated::disk_held(&resolved_path(log_path)?, until)
+    }
+
+    /// This handle without its ownership ([`WeakDatabase`]).
+    #[must_use]
+    pub fn downgrade(&self) -> WeakDatabase {
+        WeakDatabase {
+            shared: Arc::downgrade(&self.shared),
+            application: self.application.clone(),
+            cluster: self.cluster.clone(),
+            read_point: self.read_point,
+        }
     }
 
     pub fn replica(&self) -> Option<crate::replication::ReplicaHandle> {
@@ -6228,10 +6288,16 @@ mod records_reads {
 
         let regular = dir.path().join("file.db-versioned");
         std::fs::write(&regular, b"not-a-dir").unwrap();
-        assert_eq!(
-            probe_versioned_dir(&regular).unwrap(),
-            VersionedDirState::Absent
-        );
+        let err = probe_versioned_dir(&regular)
+            .expect_err("a file at the versioned name is refused, never taken for absence");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory);
+        match probe_versioned_paths(&dir.path().join("file.db"), &dir.path().join("file.db")) {
+            VersionedPathProbe::Error { versioned_dir, err } => {
+                assert_eq!(versioned_dir, regular);
+                assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory);
+            }
+            other => panic!("a file at the versioned name must be refused, got {other:?}"),
+        }
 
         let present = dir.path().join("real.db-versioned");
         std::fs::create_dir(&present).unwrap();
@@ -6266,6 +6332,13 @@ mod records_reads {
                 VersionedDirState::DanglingSymlink
             );
 
+            let link_to_file = dir.path().join("filelink.db-versioned");
+            symlink(&regular, &link_to_file).unwrap();
+            assert_eq!(
+                probe_versioned_dir(&link_to_file).unwrap_err().kind(),
+                std::io::ErrorKind::NotADirectory
+            );
+
             let volume = dir.path().join("volume");
             let payload = volume.join("payload");
             std::fs::create_dir_all(&payload).unwrap();
@@ -6279,6 +6352,23 @@ mod records_reads {
             );
             assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         }
+    }
+
+    /// REV-L117-L120 P2 #1 (AC-T1.8.5): a statement's own fault is refused `Invalid`, which a
+    /// caller can tell from a store that could not answer. Do: classify a broken constraint, a
+    /// parse error and an I/O failure. Expect: Invalid, Invalid, Unavailable.
+    #[test]
+    fn a_statements_own_fault_is_refused_invalid_not_unavailable() {
+        let constraint = anyhow::Error::new(amphora_engine::LimboError::Constraint(
+            "UNIQUE constraint failed: t.id".to_owned(),
+        ));
+        assert!(matches!(refused(&constraint), Refusal::Invalid { .. }));
+        let parse = anyhow::Error::new(amphora_engine::LimboError::ParseError(
+            "near \"SELEC\": syntax error".to_owned(),
+        ));
+        assert!(matches!(refused(&parse), Refusal::Invalid { .. }));
+        let disk = anyhow::Error::new(std::io::Error::other("disk"));
+        assert!(matches!(refused(&disk), Refusal::Unavailable(_)));
     }
 
     #[cfg(unix)]

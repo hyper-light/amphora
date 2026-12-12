@@ -1438,7 +1438,8 @@ impl Cluster {
 
     /// The group a routing key's row is in: what a database's reads of one key across groups read
     /// (lane split-merge-19, T-T1.9.R24).
-    pub(crate) fn group_of(&self, key: &[u8]) -> GroupId {
+    #[must_use]
+    pub fn group_of(&self, key: &[u8]) -> GroupId {
         (self.route)(key)
     }
 
