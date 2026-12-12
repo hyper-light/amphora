@@ -564,14 +564,17 @@ pub(crate) fn emit_refill_index(
             });
         }
 
-        let order_collations_nulls = physical_columns
+        let mut order_collations_nulls: crate::alloc::Vec<_> = physical_columns
             .iter()
             .map(|c| (c.order, c.collation, c.nulls_order))
             .try_collect()?;
+        if tbl.has_rowid {
+            order_collations_nulls.try_push((SortOrder::Asc, Some(CollationSeq::Binary), None))?;
+        }
         program.emit_insn(Insn::SorterOpen {
             data: Box::new(SorterOpenData {
                 cursor_id: sorter_cursor_id,
-                columns: columns.len(),
+                columns: record_count,
                 order_collations_nulls,
                 comparators: crate::alloc::vec![],
             }),

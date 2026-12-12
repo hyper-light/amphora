@@ -336,7 +336,7 @@ pub struct Sorter {
     /// Sorted chunks stored on disk.
     chunks: Vec<SortedChunk>,
     /// The heap of records consumed from the chunks and their corresponding chunk index.
-    chunk_heap: BinaryHeap<(Reverse<Box<BoxedSortableRecord>>, usize)>,
+    chunk_heap: BinaryHeap<(Reverse<Box<BoxedSortableRecord>>, Reverse<usize>)>,
     /// The maximum size of the in-memory buffer in bytes before the records are flushed to a chunk file.
     max_buffer_size: usize,
     /// The current size of the in-memory buffer in bytes.
@@ -789,7 +789,7 @@ impl Sorter {
         }
 
         // No pending IO - safe to pop from heap
-        if let Some((next_record, chunk_idx)) = self.chunk_heap.pop() {
+        if let Some((next_record, Reverse(chunk_idx))) = self.chunk_heap.pop() {
             if let Some(c) = self.push_to_chunk_heap(chunk_idx)? {
                 self.pending_completion = Some((c, chunk_idx));
             }
@@ -814,7 +814,7 @@ impl Sorter {
                         self.index_key_info.clone(),
                         self.comparators.clone(),
                     )?)),
-                    chunk_idx,
+                    Reverse(chunk_idx),
                 ))?;
                 Ok(None)
             }
@@ -2306,5 +2306,47 @@ mod tests {
                 ValueRef::Null,
             ],
         );
+    }
+
+    #[test]
+    fn spilled_sort_preserves_chunk_order_on_equal_keys() {
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let mut sorter = Sorter::new(
+            &[SortOrder::Asc],
+            try_vec![CollationSeq::Binary].unwrap(),
+            try_vec![None].unwrap(),
+            try_vec![None].unwrap(),
+            256,
+            64,
+            io.clone(),
+            crate::TempStore::Default,
+        )
+        .unwrap();
+        let n = 256i64;
+        for rowid in 1..=n {
+            let record =
+                ImmutableRecord::from_values(&[Value::from_i64(7), Value::from_i64(rowid)], 2)
+                    .unwrap();
+            io.block(|| sorter.insert(&record)).unwrap();
+        }
+        assert!(
+            sorter.chunks.len() >= 2,
+            "test must spill across multiple chunks (chunks={})",
+            sorter.chunks.len()
+        );
+        io.block(|| sorter.sort()).unwrap();
+        let mut seen = Vec::new();
+        while sorter.has_more() {
+            let rec = sorter.record().unwrap();
+            let vals = rec.get_values_range(0..2).unwrap();
+            assert_eq!(vals[0], ValueRef::from_i64(7));
+            let ValueRef::Numeric(crate::numeric::Numeric::Integer(id)) = vals[1] else {
+                panic!("expected integer payload");
+            };
+            seen.push(id);
+            io.block(|| sorter.next()).unwrap();
+        }
+        let expected: Vec<i64> = (1..=n).collect();
+        assert_eq!(seen, expected);
     }
 }
