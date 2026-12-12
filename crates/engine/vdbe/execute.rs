@@ -6625,6 +6625,13 @@ pub fn op_transaction_inner(
                     // pager's header (a cookie, the journal mode, a vacuum), when that program runs,
                     // even inside a transaction that began without it.
                     let versioned = !is_secondary_db && conn.main_versioned().is_some();
+                    if versioned
+                        && !conn.is_nested_stmt()
+                        && (program.writes_pager_header || program.reads_pager_directly)
+                        && !pager.holds_read_lock()
+                    {
+                        pager.begin_read_tx()?;
+                    }
                     let takes_write_lock = if versioned {
                         matches!(new_transaction_state, TransactionState::Write { .. })
                             && !conn.is_nested_stmt()

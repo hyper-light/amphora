@@ -8731,6 +8731,12 @@ impl Clock {
         self.writing_idle.lock().idle.get(&tree).map_or(0, Vec::len)
     }
 
+    /// Lock-free count of active [`Clock::when_unwritten`] waiters across all trees.
+    #[inline]
+    pub(crate) fn has_writing_idle_waiters(&self) -> bool {
+        self.writing_idle_waiters.load(Ordering::Acquire) > 0
+    }
+
     /// The oldest open snapshot's timestamp, or the last commit's with none open: versions older
     /// than the newest one committed at or before it no snapshot can see.
     pub fn low_watermark(&self) -> Ts {

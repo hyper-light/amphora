@@ -1813,9 +1813,8 @@ fn optimistic_leaf_lookup_bytes_u64(
     })
 }
 
-/// Copies the `len` value bytes at `start` into `out` a word at a time, reading on past the
-/// value's end while the page and `out` have room (`out` past `len` is scratch), so a short value
-/// costs whole-word loads and stores instead of variable-length copies.
+/// Copies the `len` value bytes at `start` into `out` via single-pass aligned word loads
+/// (`ReadSnapshot::read_bytes`), avoiding unaligned double-word reloads on every 8-byte step.
 #[inline]
 fn snap_copy_value(
     snap: &ReadSnapshot<'_>,
@@ -1823,27 +1822,9 @@ fn snap_copy_value(
     len: usize,
     out: &mut [u8; page::MAX_CELL],
 ) -> std::result::Result<(), ReadRefused> {
-    const WORD: usize = std::mem::size_of::<u64>();
-    let mut done = 0usize;
-    while done < len {
-        let at = start.checked_add(done).ok_or(ReadRefused::OutOfFrame)?;
-        let next = done.checked_add(WORD).ok_or(ReadRefused::OutOfFrame)?;
-        let in_page = at
-            .checked_add(WORD)
-            .is_some_and(|word_end| word_end <= page::PAGE_SIZE);
-        match out.get_mut(done..next) {
-            Some(dst) if in_page => {
-                dst.copy_from_slice(&snap.read_u64_le(at)?.to_le_bytes());
-                done = next;
-            }
-            _ => {
-                let end = start.checked_add(len).ok_or(ReadRefused::OutOfFrame)?;
-                let dst = out.get_mut(done..len).ok_or(ReadRefused::OutOfFrame)?;
-                snap.read_bytes(at..end, dst)?;
-                return Ok(());
-            }
-        }
-    }
+    let end = start.checked_add(len).ok_or(ReadRefused::OutOfFrame)?;
+    let dst = out.get_mut(..len).ok_or(ReadRefused::OutOfFrame)?;
+    snap.read_bytes(start..end, dst)?;
     Ok(())
 }
 

@@ -441,7 +441,74 @@ impl PointSelectPlan {
             }
         }
         let mut iter: Option<(ValueIterator<'_>, usize)> = None;
-        for (offset, result) in self.results.iter().enumerate() {
+        let mut offset = 0usize;
+        while let Some(result) = self.results.get(offset) {
+            if escrow_overrides.is_empty() && !result.real_affinity {
+                if let PointOutputSource::Column {
+                    column: start_col, ..
+                } = result.source
+                {
+                    let mut run_len = 1usize;
+                    while let Some(next_res) = self.results.get(offset.saturating_add(run_len)) {
+                        if !next_res.real_affinity
+                            && matches!(
+                                next_res.source,
+                                PointOutputSource::Column { column, .. }
+                                    if column == start_col.saturating_add(run_len)
+                            )
+                        {
+                            run_len = run_len.saturating_add(1);
+                        } else {
+                            break;
+                        }
+                    }
+                    if run_len >= 2 {
+                        let dest_start = self
+                            .start_reg
+                            .checked_add(offset)
+                            .ok_or(LimboError::IntegerOverflow)?;
+                        let dest_end = dest_start
+                            .checked_add(run_len)
+                            .ok_or(LimboError::IntegerOverflow)?;
+                        let dest_slice =
+                            registers.get_mut(dest_start..dest_end).ok_or_else(|| {
+                                LimboError::InternalError(
+                                    "direct point select: output register out of range".into(),
+                                )
+                            })?;
+                        let needs_fresh = match &iter {
+                            Some((_, next_col)) => start_col < *next_col,
+                            None => true,
+                        };
+                        if needs_fresh {
+                            iter = Some((ValueIterator::new(record_bytes)?, 0));
+                        }
+                        let Some((it, next_col)) = iter.as_mut() else {
+                            return Err(LimboError::InternalError(
+                                "direct point select: missing record iterator".into(),
+                            ));
+                        };
+                        let skip = start_col.saturating_sub(*next_col);
+                        let decoded = it.decode_into_registers_after(skip, dest_slice)?;
+                        if decoded == run_len {
+                            *next_col = start_col.saturating_add(run_len);
+                        } else {
+                            *next_col = usize::MAX;
+                            for (rem_off, reg) in dest_slice.iter_mut().enumerate().skip(decoded) {
+                                if let Some(ResolvedOutput {
+                                    source: PointOutputSource::Column { default, .. },
+                                    ..
+                                }) = self.results.get(offset.saturating_add(rem_off))
+                                {
+                                    apply_column_default(default, reg)?;
+                                }
+                            }
+                        }
+                        offset = offset.saturating_add(run_len);
+                        continue;
+                    }
+                }
+            }
             let dest = self
                 .start_reg
                 .checked_add(offset)
@@ -490,6 +557,7 @@ impl PointSelectPlan {
             if result.real_affinity {
                 apply_real_affinity(reg);
             }
+            offset = offset.saturating_add(1);
         }
         Ok(())
     }
