@@ -8669,8 +8669,12 @@ impl Statements for Executor {
             self.sync_replicated_catalog();
             self.replicated_lone = None;
             let needs_read_index = match &message {
-                Message::Close(_) => false,
-                Message::Parse { .. } | Message::Describe(_) => self.replicated_spec.is_none(),
+                // A portal's description was fixed when it was bound (`Statements::describe`):
+                // describing one reads nothing a barrier orders.
+                Message::Close(_) | Message::Describe(Object::Portal(_)) => false,
+                Message::Parse { .. } | Message::Describe(Object::Statement(_)) => {
+                    self.replicated_spec.is_none()
+                }
                 Message::Bind { statement, .. } => {
                     if self.is_select(statement) {
                         self.replicated_spec.is_none() || self.renews_in_block()
@@ -11285,5 +11289,148 @@ mod tests {
             run_sync(&mut block);
             run_simple(&mut block, "ROLLBACK");
         }
+    }
+
+    /// CP-T1.8 / AC-T1.8.2 (replication.md, "Decision (W19A)"): describing a bound portal on a
+    /// replica takes no read barrier, its description having been fixed at Bind, while a statement
+    /// that reads still takes its own. Do: over the extended protocol as `pgbench -M prepared`
+    /// sends it, `BEGIN` and then an `UPDATE` each as Bind, Describe(portal), Execute, Sync, then
+    /// `COMMIT`. Expect: `BEGIN`'s messages and the `UPDATE`'s Describe answer at once
+    /// (`Flow::Done`), the `UPDATE`'s Execute waits on its barrier (`Flow::Committing`), and
+    /// another session reads the committed row.
+    #[test]
+    fn w19a_describing_a_portal_takes_no_read_barrier_and_a_statement_that_reads_still_does() {
+        use super::super::runtime::{PgRuntime, ReplicatedPgOpen};
+        use amphora_api::replication::{Durability, QuorumPolicy, ReplicaConfig};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct ThreadWaker(std::thread::Thread);
+        impl Wake for ThreadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        fn settle(exec: &mut Executor, mut flow: Flow, out: &mut Vec<u8>) -> Flow {
+            let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while flow == Flow::Committing {
+                let mut cx = Context::from_waker(&waker);
+                while exec.poll_commit(&mut cx) == Poll::Pending {
+                    assert!(
+                        Instant::now() < deadline,
+                        "a replicated PG message waited out 10 s"
+                    );
+                    std::thread::park_timeout(Duration::from_millis(50));
+                }
+                flow = exec.finish_commit(out).unwrap();
+            }
+            flow
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let budget = crate::memory::process();
+        let until = Instant::now() + Duration::from_secs(15);
+        let runtime = PgRuntime::open_replicated(ReplicatedPgOpen {
+            path: &dir.path().join("postgres.db"),
+            log_path: &dir.path().join("postgres-raft.log"),
+            config: ReplicaConfig {
+                node_id: 1,
+                voters: vec![1],
+                learners: Vec::new(),
+                bootstrap: None,
+            },
+            durability: Durability::Persisted,
+            policy: QuorumPolicy::default(),
+            budget: &budget,
+            require_tls: false,
+            deadline: Duration::from_secs(10),
+            until,
+        })
+        .unwrap();
+        runtime
+            .replica
+            .as_ref()
+            .unwrap()
+            .wait_leader(0, until)
+            .unwrap();
+        let role = SessionRole {
+            name: "alice",
+            superuser: true,
+        };
+        let mut writer = runtime.db.session(role, "UTC", 1).unwrap();
+        let mut reader = runtime.db.session(role, "UTC", 2).unwrap();
+
+        let simple = |exec: &mut Executor, sql: &str| -> Vec<u8> {
+            let mut out = Vec::new();
+            let flow = exec.simple_query(sql, &mut out).unwrap();
+            assert_eq!(settle(exec, flow, &mut out), Flow::Done, "{sql}");
+            assert_eq!(sqlstates(&out), Vec::<String>::new(), "{sql}");
+            out
+        };
+        let extended = |exec: &mut Executor, tag: u8, body: &[u8]| -> Flow {
+            let mut out = Vec::new();
+            let first = exec
+                .extended(Message::read(tag, body).unwrap(), &mut out)
+                .unwrap();
+            assert_eq!(settle(exec, first, &mut out), Flow::Done);
+            assert_eq!(sqlstates(&out), Vec::<String>::new());
+            first
+        };
+        let sync = |exec: &mut Executor| {
+            let mut out = Vec::new();
+            let flow = exec.sync(&mut out).unwrap();
+            assert_eq!(settle(exec, flow, &mut out), Flow::Done);
+            assert_eq!(sqlstates(&out), Vec::<String>::new());
+        };
+        let parse =
+            |name: &str, sql: &str| [name.as_bytes(), b"\0", sql.as_bytes(), b"\0\0\0"].concat();
+        let bind = |statement: &str| [&[0u8][..], statement.as_bytes(), &[0u8; 7]].concat();
+        let describe_portal = b"P\0".to_vec();
+        let execute = b"\0\0\0\0\0".to_vec();
+
+        simple(
+            &mut writer,
+            "CREATE TABLE seen (id bigint NOT NULL, v bigint); ALTER TABLE seen ADD PRIMARY KEY (id)",
+        );
+        simple(&mut writer, "INSERT INTO seen VALUES (1, 10)");
+        for (name, sql) in [
+            ("begin", "BEGIN"),
+            ("upd", "UPDATE seen SET v = 11 WHERE id = 1"),
+            ("commit", "COMMIT"),
+        ] {
+            extended(&mut writer, b'P', &parse(name, sql));
+            sync(&mut writer);
+        }
+
+        let begin = [
+            extended(&mut writer, b'B', &bind("begin")),
+            extended(&mut writer, b'D', &describe_portal),
+            extended(&mut writer, b'E', &execute),
+        ];
+        assert_eq!(
+            begin,
+            [Flow::Done; 3],
+            "BEGIN reads nothing a barrier orders"
+        );
+        sync(&mut writer);
+        assert_eq!(extended(&mut writer, b'B', &bind("upd")), Flow::Done);
+        assert_eq!(
+            extended(&mut writer, b'D', &describe_portal),
+            Flow::Done,
+            "describing the UPDATE's portal reads nothing a barrier orders"
+        );
+        assert_eq!(
+            extended(&mut writer, b'E', &execute),
+            Flow::Committing,
+            "the block's first statement reads at a point its barrier confirms"
+        );
+        sync(&mut writer);
+        extended(&mut writer, b'B', &bind("commit"));
+        extended(&mut writer, b'E', &execute);
+        sync(&mut writer);
+
+        let seen = simple(&mut reader, "SELECT v FROM seen WHERE id = 1");
+        assert_eq!(first_columns(&seen), vec![Some("11".to_owned())]);
     }
 }

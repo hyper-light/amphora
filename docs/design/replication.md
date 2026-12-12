@@ -5054,3 +5054,51 @@ meanwhile, and on one host's shared drive those small waves' flushes queue ahead
 
 A traced run of the gate showing rounds near 16 transactions at 32 clients (then the A/B's noise hid a real gain),
 or a three-host A/B where releasing at the flush's end loses to waiting for the wave ahead.
+
+## Decision (W19A): describing a portal asks no read barrier (2026-12-12, CP-T1.8, AC-T1.8.2; measured, kept)
+
+W18A found each statement before `END` waiting about a round. W19A counted why, with throwaway counters in
+release builds of `e1e3e868` (never committed; `~/.astack/amphora/repros/w19a_stmt_wall/dbg_patch*.py`),
+`pgbench -M prepared -r`, 32 clients, 5 s on fresh three-member clusters, load about 5 to 7.
+
+- **The wall was a follower's.** `repl_ab.find_leader` picks the member whose writes answer soonest, and it
+  picked a follower in each of W19A's first three runs (`pg_is_in_recovery()` true there), as it can have in
+  W18A's. On that follower 7,132 of 7,168 read barriers found no lease (a follower holds none until C3's
+  follower leases), so each was an `Input::ReadIndex` its owner sent to the leader: 5,121 of them, 23.4 ms
+  each on average and 68 ms at most, about 1.4 reads a round. On the leader, where the lease answers a barrier
+  on the caller's thread, the same base did 929 to 1,293 `tpcb_like` transactions a second at 32 clients
+  (median 1,260 over three runs), not 146.
+- **`Describe` asked barriers of its own.** `pgbench -M prepared` sends Bind, Describe of the portal, Execute
+  and Sync for each statement, and `extended()` asked a barrier for any `Describe` outside a transaction's
+  capture, so `BEGIN`'s and the block's first statement's each asked one, though `Statements::describe` answers
+  a portal from what its Bind fixed (`portal.meta`, `portal.formats`) and reads nothing a barrier orders. Of the
+  follower's barriers 2,049 were for a `Describe`, 765 for a Bind and 4,333 for an Execute: seven a `tpcb_like`
+  transaction, two a `point_upsert`.
+- **Decided:** `extended()` asks no barrier to describe a portal. Describing a statement keeps its barrier, as
+  it may analyze the statement afresh against the catalog. `BEGIN` over the extended protocol now asks none, as
+  over the simple one (`is_pure_tx_control`), and a statement that reads still asks its own
+  (`w19a_describing_a_portal_takes_no_read_barrier_and_a_statement_that_reads_still_does`). A `tpcb_like`
+  transaction asks five barriers, `point_upsert` one.
+- **Measured, the change on the leader (one traced run):** `BEGIN` 0.16 ms, each statement before `END` 0.19 to
+  0.23 ms, `END` 21.9 ms; 1,382 `tpcb_like` transactions a second and 1,284 `point_upsert`. The leader's
+  core lease held at 150,849 of 151,552 owner steps and had ended at 700. Two of 6,900 `tpcb_like`
+  transactions were refused at `END` with a serialization failure and rolled back.
+- **A/B, alternating arms, a fresh three-member cluster per arm and round, `-M prepared`, load 6.6 to 12
+  (other lanes and W19A's own test build), transactions a second, medians:** on the leader (`ab.py`, three
+  rounds, 4 s cells) no change past the noise: `tpcb_like` at 32 clients 1,260 (base `e1e3e868`) and 1,169
+  (x0.93, exact one-sided Mann-Whitney p = 0.8), `point_upsert` 1,210 and 974 (p = 0.95), `tpcb_like` at 1
+  client 80 and 82, 8 clients pipelining 128 transactions 304 and 274: there the lease answers each barrier on
+  the caller's thread. On a follower (`follower_ab.py`, two rounds, 4 s cells, 32 clients), where each barrier
+  is a round to the leader: `BEGIN` 13.1 to 13.7 ms before and 0.33 after, `point_upsert` 258 and 342 (x1.33;
+  its statement 112 to 132 ms before, 90 to 94 after), `tpcb_like` 148 and 158 (x1.06). Two rounds can't show
+  significance; they show the direction the barrier count predicts. After every arm the accounts' balances summed
+  to the history's deltas, the tellers' to the branches', and the history held a row for each transaction
+  pgbench committed.
+- **Not done:** the brief's local wait on the leader's apply would save nothing measured here: no barrier on
+  either member waited on an apply (`applied < commit` under a lease: 0 of 7,168). What follows the follower's
+  rounds is C3, a lease a follower holds. The A/B's `ab.py` pins the leader by `pg_is_in_recovery()`.
+
+### Falsified by
+
+An A/B on the leader where the change lowers `tpcb_like` or `point_upsert` at 32 clients below its base, or a
+`Describe` of a portal whose answer depends on a commit made after its Bind.
