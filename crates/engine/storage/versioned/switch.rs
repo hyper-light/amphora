@@ -3511,6 +3511,35 @@ impl Switch {
         parent: Option<Arc<VersionedOverlay>>,
         initial_pg_next_oid: u32,
     ) -> Result<SharedSpeculative> {
+        self.open_speculative(parent, initial_pg_next_oid, None)?
+            .ok_or_else(|| {
+                LimboError::InternalError(
+                    "versioned storage: an unpinned speculative capture found no snapshot".into(),
+                )
+            })
+    }
+
+    /// [`Switch::begin_speculative`] over the commits published through `ts` on generation
+    /// `gen_id`, a point the caller already holds (a replica's published read point), however far
+    /// newer commits have gone past it. `None` when the generation is no longer `gen_id`, `ts`
+    /// can't be pinned, or the schema changed after `ts`: what the caller holds is out of date,
+    /// and it reads its point again.
+    pub fn begin_speculative_at(
+        &self,
+        parent: Option<Arc<VersionedOverlay>>,
+        initial_pg_next_oid: u32,
+        gen_id: u64,
+        ts: Ts,
+    ) -> Result<Option<SharedSpeculative>> {
+        self.open_speculative(parent, initial_pg_next_oid, Some((gen_id, ts)))
+    }
+
+    fn open_speculative(
+        &self,
+        parent: Option<Arc<VersionedOverlay>>,
+        initial_pg_next_oid: u32,
+        at: Option<(u64, Ts)>,
+    ) -> Result<Option<SharedSpeculative>> {
         self.refresh_if_needed();
         let mut state = self.lock_state();
         if !matches!(state.tx, ActiveTx::None) {
@@ -3523,7 +3552,20 @@ impl Switch {
         }
         let gen = self.current_gen();
         let gen_id = gen.gen_id;
-        let snap = gen.db.snapshot()?;
+        let snap = match at {
+            None => gen.db.snapshot()?,
+            Some((held_gen, _)) if held_gen != gen_id => return Ok(None),
+            Some((_, ts)) => {
+                let Some(snap) = gen.db.v.clock.snapshot_at(ts)? else {
+                    return Ok(None);
+                };
+                if gen.db.header_at(snap.start).schema_cookie != gen.db.schema_cookie() {
+                    gen.db.close_snapshot(snap);
+                    return Ok(None);
+                }
+                snap
+            }
+        };
         let base_header = gen.db.header_at(snap.start);
         let live_slots =
             u64::try_from(gen.db.v.root_slots()).map_err(|_| LimboError::IntegerOverflow)?;
@@ -3547,7 +3589,7 @@ impl Switch {
             initial_pg_next_oid,
             verdict_validated: false,
         }));
-        Ok(shared)
+        Ok(Some(shared))
     }
 
     /// Runs the engine's non-publishing commit-verdict checks (poisoned transaction, abandoned

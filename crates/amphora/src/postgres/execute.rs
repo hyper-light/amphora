@@ -3805,7 +3805,11 @@ impl Executor {
     }
 
     /// Opens a speculative capture over what is published now, `overlay` shown over it: the point it
-    /// reads, the schema cookie there and the dialect's next OID.
+    /// reads, the schema cookie there and the dialect's next OID. The capture is pinned at the
+    /// published point itself, so commits the replica applied and hasn't published yet never
+    /// move it. It reads the point again only when that point went out of date: the schema
+    /// changed past it, a snapshot install replaced the storage generation, or garbage
+    /// collection passed it.
     fn open_capture(
         &mut self,
         overlay: Option<&Arc<VersionedOverlay>>,
@@ -3822,25 +3826,19 @@ impl Executor {
         let conn = Arc::clone(self.conn()?);
         for _ in 0..MAX_SCHEMA_RETRY {
             self.sync_replicated_catalog();
-            let (rp_before, _) = rep.published.load();
+            let (at, _) = rep.published.load();
             let orig_schema_cookie = storage.schema_cookie();
             let initial_pg_next_oid = conn.dialect().current_next_oid();
-            let ov = conn
-                .begin_speculative(overlay.map(Arc::clone))
-                .map_err(engine)?;
-            let (rp_after, _) = rep.published.load();
-            let aligned = rp_before == rp_after
-                && ov.lock().as_ref().is_some_and(|overlay| {
-                    overlay.base_gen() == rp_before.gen_id && overlay.base_ts() == rp_before.mvcc_ts
-                });
-            if aligned {
-                return Ok((rp_before, orig_schema_cookie, initial_pg_next_oid, ov));
+            if let Some(ov) = conn
+                .begin_speculative_at(overlay.map(Arc::clone), at.gen_id, at.mvcc_ts)
+                .map_err(engine)?
+            {
+                return Ok((at, orig_schema_cookie, initial_pg_next_oid, ov));
             }
-            let _ = conn.abort_speculative();
         }
         Err(PgError::error(
             SqlState::new("40001"),
-            "concurrent replicated updates prevented starting speculative transaction",
+            "the schema or storage generation changed past the published read point on every try to start a speculative transaction",
         ))
     }
 
@@ -10888,6 +10886,114 @@ mod tests {
         });
         assert!(opened.is_err(), "a standalone database was adopted");
         assert_eq!(names(), before);
+    }
+
+    /// AC-T1.8.6 (CP-T1.8, replication.md "Decision (W17A)"): a write transaction begun while the
+    /// replica has applied a commit to storage and not yet published its read point (one an
+    /// apply batch holds back until its last entry) starts and commits: nothing serializes it
+    /// against a commit it never raced. Do: publish the point before the other session's commit
+    /// again, so storage is ahead of it, then update a different row. Expect: no SQLSTATE, and
+    /// both commits read back.
+    #[test]
+    fn a_write_begun_while_storage_is_ahead_of_the_published_point_commits() {
+        use super::super::runtime::{PgRuntime, ReplicatedPgOpen};
+        use amphora_api::replication::{Durability, QuorumPolicy, ReplicaConfig};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct ThreadWaker(std::thread::Thread);
+        impl Wake for ThreadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        fn run(exec: &mut Executor, sql: &str) -> Vec<u8> {
+            let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut out = Vec::new();
+            let mut flow = exec.simple_query(sql, &mut out).unwrap();
+            while flow == Flow::Committing {
+                let mut cx = Context::from_waker(&waker);
+                while exec.poll_commit(&mut cx) == Poll::Pending {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{sql}: waited past the hang guard"
+                    );
+                    std::thread::park_timeout(Duration::from_millis(50));
+                }
+                flow = exec.finish_commit(&mut out).unwrap();
+            }
+            assert_eq!(flow, Flow::Done, "{sql}");
+            assert_eq!(sqlstates(&out), Vec::<String>::new(), "{sql}");
+            out
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let budget = crate::memory::process();
+        let until = Instant::now() + Duration::from_secs(15);
+        let runtime = PgRuntime::open_replicated(ReplicatedPgOpen {
+            path: &dir.path().join("postgres.db"),
+            log_path: &dir.path().join("postgres-raft.log"),
+            config: ReplicaConfig {
+                node_id: 1,
+                voters: vec![1],
+                learners: Vec::new(),
+                bootstrap: None,
+            },
+            durability: Durability::Persisted,
+            policy: QuorumPolicy::default(),
+            budget: &budget,
+            require_tls: false,
+            deadline: Duration::from_secs(10),
+            until,
+        })
+        .unwrap();
+        runtime
+            .replica
+            .as_ref()
+            .unwrap()
+            .wait_leader(0, until)
+            .unwrap();
+        let role = SessionRole {
+            name: "alice",
+            superuser: true,
+        };
+        let mut writer = runtime.db.session(role, "UTC", 1).unwrap();
+        let mut other = runtime.db.session(role, "UTC", 2).unwrap();
+        run(
+            &mut writer,
+            "CREATE TABLE seen (id bigint NOT NULL, v bigint); ALTER TABLE seen ADD PRIMARY KEY (id)",
+        );
+        run(
+            &mut writer,
+            "INSERT INTO seen VALUES (1, 10), (2, 20), (3, 30)",
+        );
+
+        let published = &writer.replica.as_ref().unwrap().published;
+        let (before, has_closed) = published.load();
+        run(&mut other, "UPDATE seen SET v = 21 WHERE id = 2");
+        let (after, _) = published.load();
+        assert!(
+            after.mvcc_ts > before.mvcc_ts,
+            "the other session's commit published a newer point"
+        );
+        published.publish(before, has_closed);
+
+        run(&mut writer, "BEGIN");
+        run(&mut writer, "UPDATE seen SET v = 31 WHERE id = 3");
+        run(&mut writer, "COMMIT");
+        let rows = run(&mut writer, "SELECT v FROM seen ORDER BY id");
+        assert_eq!(
+            first_columns(&rows),
+            vec![
+                Some("10".to_owned()),
+                Some("21".to_owned()),
+                Some("31".to_owned())
+            ]
+        );
     }
 
     /// T-PG.10.1 / AC-T1.1.1: a READ COMMITTED explicit transaction on a replica that has already

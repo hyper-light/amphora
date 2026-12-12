@@ -3230,15 +3230,48 @@ impl Connection {
         self: &Arc<Connection>,
         parent: Option<Arc<crate::storage::versioned::version::VersionedOverlay>>,
     ) -> Result<crate::storage::versioned::version::SharedSpeculative> {
-        let switch = self.versioned.as_ref().ok_or_else(|| {
+        let shared = self.open_speculative(|switch, next_oid| {
+            switch.begin_speculative(parent, next_oid).map(Some)
+        })?;
+        shared.ok_or_else(|| {
+            LimboError::InternalError("an unpinned speculative capture found no snapshot".into())
+        })
+    }
+
+    /// [`Connection::begin_speculative`] over the commits published through `ts` on storage
+    /// generation `gen_id`, a point the caller holds however far newer commits have gone past it
+    /// ([`Switch::begin_speculative_at`](crate::storage::versioned::switch::Switch::begin_speculative_at)):
+    /// `None` when that point is out of date.
+    pub fn begin_speculative_at(
+        self: &Arc<Connection>,
+        parent: Option<Arc<crate::storage::versioned::version::VersionedOverlay>>,
+        gen_id: u64,
+        ts: u64,
+    ) -> Result<Option<crate::storage::versioned::version::SharedSpeculative>> {
+        self.open_speculative(|switch, next_oid| {
+            switch.begin_speculative_at(parent, next_oid, gen_id, ts)
+        })
+    }
+
+    fn open_speculative(
+        self: &Arc<Connection>,
+        begin: impl FnOnce(
+            &crate::storage::versioned::switch::Switch,
+            u32,
+        )
+            -> Result<Option<crate::storage::versioned::version::SharedSpeculative>>,
+    ) -> Result<Option<crate::storage::versioned::version::SharedSpeculative>> {
+        let switch = self.versioned.as_deref().ok_or_else(|| {
             LimboError::InternalError("speculative capture requires versioned storage".into())
         })?;
         self.sync_versioned_schema_if_idle()?;
         self.maybe_update_schema();
         let next_oid = self.db.dialect().current_next_oid();
         let base_schema = self.schema.read().clone();
-        let shared = switch.begin_speculative(parent, next_oid)?;
-        *self.speculative_base_schema.lock() = Some(base_schema);
+        let shared = begin(switch, next_oid)?;
+        if shared.is_some() {
+            *self.speculative_base_schema.lock() = Some(base_schema);
+        }
         Ok(shared)
     }
 
