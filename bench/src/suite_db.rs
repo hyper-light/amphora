@@ -506,6 +506,28 @@ mod amphora_target {
         Ok(leaked)
     }
 
+    pub(super) fn resolve_amphora_reuse_path(
+        dir: &str,
+        storage: AmphoraStorage,
+    ) -> anyhow::Result<PathBuf> {
+        let path = Path::new(dir).join("suite.db");
+        let versioned_dir = PathBuf::from(format!("{}-versioned", path.display()));
+        let env = amphora_engine::storage::versioned::switch::ENV;
+        match (storage, path.exists(), versioned_dir.is_dir()) {
+            (_, false, false) => anyhow::bail!("--reuse: no database at {}", path.display()),
+            (AmphoraStorage::Versioned, _, false) => anyhow::bail!(
+                "--reuse with {env}=versioned: no versioned storage at {}",
+                versioned_dir.display()
+            ),
+            (AmphoraStorage::Row, _, true) => anyhow::bail!(
+                "--reuse: {} has versioned storage at {}; set {env}=versioned to reopen it",
+                path.display(),
+                versioned_dir.display()
+            ),
+            _ => Ok(path),
+        }
+    }
+
     impl Amphora {
         pub fn open(
             dir: &str,
@@ -513,7 +535,6 @@ mod amphora_target {
             reuse: bool,
             dialect: Dialect,
         ) -> anyhow::Result<Self> {
-            let path = suite_db(dir, reuse)?;
             let sharing = amphora_sharing()?;
             let pool = match &sharing {
                 amphora::db::Sharing::Process => Some(amphora::db::process_pages()),
@@ -521,22 +542,11 @@ mod amphora_target {
                 amphora::db::Sharing::Off => None,
             };
             let storage = AmphoraStorage::from_env()?;
-            if reuse {
-                let versioned_dir = PathBuf::from(format!("{}-versioned", path.display()));
-                let env = amphora_engine::storage::versioned::switch::ENV;
-                match (storage, versioned_dir.is_dir()) {
-                    (AmphoraStorage::Versioned, false) => anyhow::bail!(
-                        "--reuse with {env}=versioned: no versioned storage at {}",
-                        versioned_dir.display()
-                    ),
-                    (AmphoraStorage::Row, true) => anyhow::bail!(
-                        "--reuse: {} has versioned storage at {}; set {env}=versioned to reopen it",
-                        path.display(),
-                        versioned_dir.display()
-                    ),
-                    _ => {}
-                }
-            }
+            let path = if !reuse {
+                fresh(dir)?
+            } else {
+                resolve_amphora_reuse_path(dir, storage)?
+            };
             let db = if dialect == Dialect::AmphoraPostgres {
                 Db::open_postgres_sharing(&path, &sharing)?
             } else {
@@ -2460,6 +2470,59 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(missing.contains("no database"));
+    }
+
+    #[test]
+    fn reuse_reopens_versioned_storage_dir_without_legacy_suite_db_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_str().unwrap();
+
+        // Empty directory fails for both storage modes with "no database".
+        for storage in [AmphoraStorage::Row, AmphoraStorage::Versioned] {
+            let err = super::amphora_target::resolve_amphora_reuse_path(dir_str, storage)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("no database"), "storage={storage:?}: {err}");
+        }
+
+        // Directory with ONLY `suite.db-versioned/` (no legacy `suite.db`) succeeds for Versioned
+        // and rejects Row with an actionable hint.
+        std::fs::create_dir(dir.path().join("suite.db-versioned")).unwrap();
+        let resolved =
+            super::amphora_target::resolve_amphora_reuse_path(dir_str, AmphoraStorage::Versioned)
+                .unwrap();
+        assert_eq!(resolved, dir.path().join("suite.db"));
+        let row_err =
+            super::amphora_target::resolve_amphora_reuse_path(dir_str, AmphoraStorage::Row)
+                .unwrap_err()
+                .to_string();
+        assert!(row_err.contains("has versioned storage"), "{row_err}");
+
+        // Live end-to-end reopen when running under `AMPHORA_STORAGE=versioned`.
+        if expected_env_storage() == "versioned" {
+            let live_dir = tempfile::tempdir().unwrap();
+            let live_str = live_dir.path().to_str().unwrap();
+            {
+                let target = super::open("amphora", live_str, None, 1, false).unwrap();
+                target
+                    .setup(&[
+                        ("CREATE TABLE t(x INTEGER)".to_owned(), vec![]),
+                        ("INSERT INTO t VALUES (?)".to_owned(), vec![P::I(42)]),
+                    ])
+                    .unwrap();
+                target.settle().unwrap();
+            }
+            let legacy = live_dir.path().join("suite.db");
+            if legacy.exists() {
+                std::fs::remove_file(&legacy).unwrap();
+            }
+            let reopened = super::open("amphora", live_str, None, 1, true).unwrap();
+            let mut session = reopened.session().unwrap();
+            let rows = session
+                .answer(&["SELECT x FROM t".to_owned()], &[vec![]])
+                .unwrap();
+            assert_eq!(rows, vec![vec![Some("42".to_owned())]]);
+        }
     }
 
     /// Fairness on durability: the suite's SQLite, both targets, commits through WAL with a sync at
