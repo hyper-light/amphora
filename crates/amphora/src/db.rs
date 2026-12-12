@@ -2526,7 +2526,7 @@ impl Db {
         {
             (gen_id, Some(taken)) => (gen_id, Some(taken.text), taken.statement, taken.validated),
             (_, None) => {
-                let stmt = self.conn.prepare(sql).map_err(fail)?;
+                let stmt = Box::new(self.conn.prepare(sql).map_err(fail)?);
                 (self.conn.local_schema_generation(), None, stmt, false)
             }
         };
@@ -2548,7 +2548,7 @@ impl Db {
         let schema = self.conn.current_schema();
         let (text, stmt, marked) = match self.statements.take(sql, &schema)? {
             Some(taken) => (Some(taken.text), taken.statement, taken.validated),
-            None => (None, self.conn.prepare(sql).map_err(fail)?, false),
+            None => (None, Box::new(self.conn.prepare(sql).map_err(fail)?), false),
         };
         let columns = stmt.num_columns();
         self.statements
@@ -2578,7 +2578,7 @@ impl Db {
         self.statements.schema(&schema)?;
         Ok(Held {
             sql: sql.to_owned(),
-            statement: self.conn.prepare(sql).map_err(fail)?,
+            statement: Box::new(self.conn.prepare(sql).map_err(fail)?),
             schema,
             validated: false,
         })
@@ -2596,7 +2596,7 @@ impl Db {
         let schema = self.conn.current_schema();
         self.statements.schema(&schema)?;
         if !same_schema(&held.schema, &schema) {
-            held.statement = self.conn.prepare(&held.sql).map_err(fail)?;
+            held.statement = Box::new(self.conn.prepare(&held.sql).map_err(fail)?);
             held.schema = schema;
         }
         step(self.io.as_ref(), &mut held.statement, params, each)
@@ -3439,7 +3439,7 @@ impl Db {
 /// and whether the session's validation accepted the text.
 pub(crate) struct Held {
     sql: String,
-    statement: Statement,
+    statement: Box<Statement>,
     schema: Arc<amphora_engine::schema::Schema>,
     validated: bool,
 }

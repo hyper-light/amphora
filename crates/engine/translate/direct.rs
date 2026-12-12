@@ -531,6 +531,27 @@ fn decode_point_outputs(
             }
         }
     }
+    decode_point_outputs_slow(
+        key,
+        rowid,
+        record_bytes,
+        start_reg,
+        results,
+        registers,
+        escrow_overrides,
+    )
+}
+
+#[inline(never)]
+fn decode_point_outputs_slow(
+    key: i64,
+    rowid: i64,
+    record_bytes: &[u8],
+    start_reg: usize,
+    results: &[ResolvedOutput],
+    registers: &mut [Register],
+    escrow_overrides: &[(u16, i64)],
+) -> Result<()> {
     let mut iter: Option<(ValueIterator<'_>, usize)> = None;
     let mut offset = 0usize;
     while let Some(result) = results.get(offset) {

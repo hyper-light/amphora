@@ -354,9 +354,7 @@ pub(crate) fn plan_sql_on(
 
 pub struct Statement {
     pub(crate) program: vdbe::Program,
-    /// Heap-boxed execution state so moving [`Statement`] values across statement caches and
-    /// portals copies a single pointer rather than kilobytes of VDBE scratch state.
-    state: Box<vdbe::ProgramState>,
+    state: vdbe::ProgramState,
     pager: Arc<Pager>,
     /// indicates if the statement is a NORMAL/EXPLAIN/EXPLAIN QUERY PLAN
     query_mode: QueryMode,
@@ -669,7 +667,7 @@ impl Statement {
                 format: EqpFormat::Json,
             } => (EXPLAIN_QUERY_PLAN_JSON_COLUMNS.len(), 0),
         };
-        let state = Box::new(vdbe::ProgramState::new(max_registers, cursor_count));
+        let state = vdbe::ProgramState::new(max_registers, cursor_count);
         Self {
             program,
             state,
@@ -810,7 +808,6 @@ impl Statement {
     fn footprint_with_state_bytes(&self, state_bytes: usize) -> usize {
         [
             size_of::<Self>(),
-            size_of::<vdbe::ProgramState>(),
             self.program.prepared.heap_bytes(),
             self.program.direct_plan_heap_bytes(),
             self.generic
@@ -1004,6 +1001,41 @@ impl Statement {
     /// gated behind cheap flag tests and kept out of line. A row in the middle
     /// of a scan runs only the interpreter call and the result-row bookkeeping.
     fn _step(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
+        if self.cost_sample.is_none()
+            && self.release_wait.is_none()
+            && matches!(self.durable_wait, DurableWaitState::None)
+            && self.custom_run.is_none()
+            && !self.handed_off
+        {
+            match self.fast_rowid_state {
+                FastRowidState::YieldedRow
+                    if !self.state.is_interrupted()
+                        && !self.program.connection.is_interrupted() =>
+                {
+                    self.fast_rowid_state = FastRowidState::Done;
+                    self.state.result_row = None;
+                    self.state.execution_state = ProgramExecutionState::Done;
+                    self.busy = false;
+                    self.program.connection.metrics.record_fast_rowid_point(true);
+                    self.release_active_root_if_counted();
+                    return Ok(StepResult::Done);
+                }
+                FastRowidState::Inactive | FastRowidState::Reset
+                    if self.analyze_refresh.is_none()
+                        && matches!(self.state.execution_state, ProgramExecutionState::Init)
+                        && matches!(
+                            self.program.direct_plan(),
+                            Some(crate::translate::direct::DirectPlan::PointSelect(_))
+                        )
+                        && !self.program.connection.db.cost_fit.is_on() =>
+                {
+                    if let Some(res) = self.try_step_rowid_point_fast()? {
+                        return Ok(res);
+                    }
+                }
+                _ => {}
+            }
+        }
         let timed = self.cost_sample_begin();
         let result = self.step_inner(waker);
         if let Some(began) = timed {
@@ -1041,6 +1073,14 @@ impl Statement {
             {
                 return None;
             }
+        }
+        self.cost_sample_begin_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cost_sample_begin_cold(&mut self) -> Option<std::time::Instant> {
+        if self.cost_sample.is_none() {
             self.cost_sample = Some(CostSample {
                 metrics: self.state.metrics(),
                 page_reads: self.pager.page_file_reads(),
@@ -1060,6 +1100,7 @@ impl Statement {
 
     /// Amphora (PL.7): ends a timed step; at the run's end, gives the fit its counted work and
     /// time. A run that fails or is interrupted is dropped: its work is not all counted.
+    #[cold]
     #[inline(never)]
     fn cost_sample_end(&mut self, began: std::time::Instant, result: &Result<StepResult>) {
         use crate::translate::optimizer::cost_fit::{Counts, Term};
@@ -1152,7 +1193,7 @@ impl Statement {
 
     /// Transaction mode under which a fast point lookup may execute without the VDBE, for a
     /// statement whose caller found it has a [`crate::translate::direct::PointSelectPlan`].
-    #[inline]
+    #[inline(always)]
     fn fast_point_tx_mode(&mut self) -> Option<FastPointTxMode> {
         if !matches!(self.query_mode, QueryMode::Normal)
             || self.origin != StatementOrigin::Root
@@ -2109,7 +2150,7 @@ impl Statement {
     /// instructions on autocommit versioned storage for 0-row misses and unique 1-row hits,
     /// falling back cleanly to VDBE on duplicates, explicit txns, versioned chains, or type
     /// coercions.
-    #[inline]
+    #[inline(never)]
     fn try_step_secondary_point_fast(&mut self) -> Result<Option<StepResult>> {
         use crate::storage::versioned::switch::{
             FastRowidCache, FastRowidOutcome, SecondaryKeyRef,
@@ -2143,7 +2184,7 @@ impl Statement {
             Null,
             Key(SecondaryKeyRef<'a>),
         }
-        let state = &mut *self.state;
+        let state = &mut self.state;
         let params = &state.parameters;
         let registers = &mut state.registers;
         let resolved = match (&plan.key, plan.key_kind) {
@@ -2260,6 +2301,7 @@ impl Statement {
     /// (`CommutativeDeltaUpdate`, `PointUpdate`, `PointDelete`, `PointInsert`) directly on the
     /// versioned storage with zero VDBE instructions, returning `Ok(None)` to fall back cleanly to
     /// VDBE whenever any precondition does not hold (`docs/design/engine.md §16.8`).
+    #[inline(never)]
     fn try_step_direct_write_fast(&mut self, waker: Option<&Waker>) -> Result<Option<StepResult>> {
         use crate::storage::versioned::switch::{
             DirectSkipGuard, DirectWriteOpts, DirectWriteOutcome, FastRowidCache,
@@ -2655,6 +2697,7 @@ impl Statement {
         StepResult::Interrupt
     }
 
+    #[inline(never)]
     fn step_inner(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
         self.release_wait = None;
         if !matches!(self.durable_wait, DurableWaitState::None) {
@@ -3624,6 +3667,8 @@ impl Statement {
 
     /// Amphora (PL.12): the custom run under way has ended (its last row, an error, or a reset
     /// part way): its running is measured to now and recorded.
+    #[cold]
+    #[inline(never)]
     fn close_custom_run(&mut self) {
         let Some(run) = self.custom_run.take() else {
             return;
@@ -3992,6 +4037,7 @@ impl Statement {
         self.program.parameters.index(name)
     }
 
+    #[inline]
     pub fn bind_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
         self.state.bind_at(index, value)?;
         Ok(())

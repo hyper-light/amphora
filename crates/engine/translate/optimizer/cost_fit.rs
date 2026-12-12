@@ -670,6 +670,7 @@ impl DatabaseFit {
         self.on.store(on, Ordering::Release);
     }
 
+    #[inline]
     pub(crate) fn is_on(&self) -> bool {
         self.on.load(Ordering::Acquire)
     }
@@ -684,10 +685,17 @@ impl DatabaseFit {
 
     /// Whether to time the statement starting now; never with the switch off. The clock read is
     /// measured at the first ask.
+    #[inline]
     pub(crate) fn take(&self) -> bool {
         if !self.is_on() {
             return false;
         }
+        self.take_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_cold(&self) -> bool {
         let mut state = self.state.lock();
         let spread = state.0.spread();
         state

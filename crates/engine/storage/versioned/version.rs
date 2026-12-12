@@ -11152,14 +11152,11 @@ impl VTree {
         })
     }
 
-    /// Lock-free seqlock-coupled point read passing the visible payload slice directly to `on_found`
-    /// without intermediate `Vec<u8>` allocations on the unversioned common path (falls back to
-    /// `ctx.scratch` only when resolving an older version from undo/graveyard).
-    #[inline]
     /// Lock-free optimistic secondary-index unique-prefix probe for `DirectPlan::SecondaryPointSelect`:
     /// admits only clean unversioned index trees (zero active heads and no graveyard covering
     /// `snap.start`), re-checking `head_state` after the seqlock-validated leaf read so any concurrent
     /// index mutation fails closed to [`super::blink::SecondaryPrefixProbe::Fallback`].
+    #[inline(never)]
     pub(crate) fn probe_secondary_unique_prefix_fast(
         &self,
         pool: &Pool,
@@ -11187,6 +11184,10 @@ impl VTree {
         Ok(probe)
     }
 
+    /// Lock-free seqlock-coupled point read passing the visible payload slice directly to `on_found`
+    /// without intermediate `Vec<u8>` allocations on the unversioned common path (falls back to
+    /// `ctx.scratch` only when resolving an older version from undo/graveyard).
+    #[inline]
     pub fn read_value_fast<R>(
         &self,
         ctx: FastReadCtx<'_>,

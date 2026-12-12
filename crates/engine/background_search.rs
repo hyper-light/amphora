@@ -477,6 +477,12 @@ impl IdleSearches {
         if self.pending_count.load(Ordering::Acquire) == 0 {
             return;
         }
+        self.run_pending_cold(counters);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_pending_cold(&self, counters: &SearchCounters) {
         if self.running.swap(true, Ordering::AcqRel) {
             return;
         }

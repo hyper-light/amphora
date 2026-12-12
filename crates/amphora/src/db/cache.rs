@@ -46,7 +46,7 @@ impl Default for Limits {
 /// hashes).
 struct Slot {
     text: Arc<str>,
-    statement: Statement,
+    statement: Box<Statement>,
     validated: bool,
     older: Option<usize>,
     newer: Option<usize>,
@@ -229,10 +229,10 @@ impl State {
         &mut self,
         sql: &str,
         text: Option<Arc<str>>,
-        statement: Statement,
+        statement: Box<Statement>,
         validated: bool,
         limits: Limits,
-        retired: &mut Vec<Statement>,
+        retired: &mut Vec<Box<Statement>>,
     ) -> Result<()> {
         // Ultra-fast steady-state return: repeated query returning directly to an empty MRU slot
         // with no older entries incurs 0 SipHash, 0 map probes, 0 Arc clones, and 0 Vec allocs.
@@ -290,7 +290,7 @@ impl State {
 /// validation mark.
 pub(super) struct Taken {
     pub(super) text: Arc<str>,
-    pub(super) statement: Statement,
+    pub(super) statement: Box<Statement>,
     pub(super) validated: bool,
 }
 
@@ -374,7 +374,7 @@ impl Cache {
         &self,
         sql: &str,
         text: Option<Arc<str>>,
-        mut statement: Statement,
+        mut statement: Box<Statement>,
         validated: bool,
         prepared: &Arc<Schema>,
         current: &Arc<Schema>,
@@ -407,7 +407,7 @@ impl Cache {
         &self,
         sql: &str,
         text: Option<Arc<str>>,
-        mut statement: Statement,
+        mut statement: Box<Statement>,
         validated: bool,
         prepared_gen: u64,
         conn: &amphora_engine::Connection,
@@ -478,12 +478,12 @@ mod tests {
 
     fn put(cache: &Cache, db: &crate::db::Db, sql: &str, statement: Statement) -> Result<()> {
         let schema = db.conn.current_schema();
-        cache.put(sql, None, statement, false, &schema, &schema)
+        cache.put(sql, None, Box::new(statement), false, &schema, &schema)
     }
 
     fn take(cache: &Cache, db: &crate::db::Db, sql: &str) -> Result<Option<(Statement, bool)>> {
         let taken = cache.take(sql, &db.conn.current_schema())?;
-        Ok(taken.map(|taken| (taken.statement, taken.validated)))
+        Ok(taken.map(|taken| (*taken.statement, taken.validated)))
     }
 
     #[test]
@@ -612,7 +612,7 @@ mod tests {
         let (gen1, miss) = cache.take_for_conn(sql_a, &db.conn)?;
         assert!(miss.is_none());
         assert_ne!(gen1, 0);
-        let stmt_a = db.conn.prepare(sql_a)?;
+        let stmt_a = Box::new(db.conn.prepare(sql_a)?);
         cache.put_for_conn(sql_a, None, stmt_a, true, gen1, &db.conn)?;
         assert!(cache.locked()?.statements.mru.is_some());
         assert!(cache.locked()?.statements.index.is_empty());
@@ -622,7 +622,7 @@ mod tests {
         let outer = outer.ok_or_else(|| anyhow::anyhow!("MRU hit missing"))?;
         assert!(outer.validated);
         assert!(cache.take_for_conn(sql_a, &db.conn)?.1.is_none());
-        let nested_stmt = db.conn.prepare(sql_a)?;
+        let nested_stmt = Box::new(db.conn.prepare(sql_a)?);
         cache.put_for_conn(sql_a, None, nested_stmt, false, gen2, &db.conn)?;
         cache.put_for_conn(
             sql_a,
@@ -648,7 +648,14 @@ mod tests {
         // Demotion + exact LRU eviction across MRU and intrusive slab.
         let sql_b = "SELECT v FROM t WHERE id = ?1";
         let sql_c = "SELECT id, v FROM t WHERE id = ?1";
-        cache.put_for_conn(sql_b, None, db.conn.prepare(sql_b)?, false, gen2, &db.conn)?;
+        cache.put_for_conn(
+            sql_b,
+            None,
+            Box::new(db.conn.prepare(sql_b)?),
+            false,
+            gen2,
+            &db.conn,
+        )?;
         // Touch sql_a so sql_b becomes LRU and gets evicted by sql_c.
         let (_, hit_a) = cache.take_for_conn(sql_a, &db.conn)?;
         let hit_a = hit_a.ok_or_else(|| anyhow::anyhow!("slab hit missing"))?;
@@ -660,7 +667,14 @@ mod tests {
             gen2,
             &db.conn,
         )?;
-        cache.put_for_conn(sql_c, None, db.conn.prepare(sql_c)?, false, gen2, &db.conn)?;
+        cache.put_for_conn(
+            sql_c,
+            None,
+            Box::new(db.conn.prepare(sql_c)?),
+            false,
+            gen2,
+            &db.conn,
+        )?;
         assert_eq!(cache.locked()?.statements.len(), 2);
         assert!(cache.take_for_conn(sql_b, &db.conn)?.1.is_none());
 
