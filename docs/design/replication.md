@@ -5006,3 +5006,40 @@ transaction").
 A run ending a transaction in 40001 with "the schema or storage generation changed past the published read point"
 while no catalog change or snapshot install ran (seen: see "Measured: not gone"), or a capture that reads a row
 version newer than its base index's (the leader's validation would then accept a write skew it should refuse).
+
+## Decision (W18A): a wave held for the one ahead to apply did not make the waves bigger (2026-12-12, CP-T1.8, AC-T1.8.2; measured, not kept)
+
+W16D found a 32-client round carrying three or four transactions and asked why. The hypothesis tried here: the
+leader releases its waiting `ProposePgPrepared` when its own raft-log flush ends (`leader_log_busy`, "Decision
+(W3D-3a)"), which is before the quorum commits the wave ahead, so each wave carries only the clients answered
+meanwhile, and on one host's shared drive those small waves' flushes queue ahead of the quorum's.
+
+- **Built and tested:** `Actor::pg_wave_out` (a PG or OID-floor waiter in `pg_waiters`) in place of
+  `leader_log_busy` at both `ProposePgPrepared` gates, so writes that come while a wave is out wait for it to be
+  applied and go as the next wave. `w18a_pg_writes_wait_for_the_wave_ahead_to_apply_not_the_leaders_own_flush`
+  (writes arriving after the leader's own flush of the first wave, before any follower has it) failed on the old
+  gate (`pg_waiters` 3, want 1) and passed on the new one.
+- **Measured: no clear gain.** Alternating A/B, a fresh three-member cluster per arm and round, 4 s cells,
+  `-M prepared`, three rounds, host load 6.5 to 13 (other lanes); medians, transactions a second: `tpcb_like` at 32
+  clients 134 (base `6a77f2a8`), 136 (`5cb0e4e1`), 156 (the gate) (x1.15 over `5cb0e4e1`, exact one-sided
+  Mann-Whitney p = 0.35); `point_upsert` at 32 clients 211, 245, 246 (x1.00); 8 clients pipelining 128
+  transactions 53, 76, 92 (x1.21, p = 0.5); `tpcb_like` at 1 client 37, 73, 75 (R1's x2; the gate x1.02). No arm
+  lost a write: after every arm the accounts' balances summed to the history's deltas, the tellers' to the
+  branches', and the history held a row for each transaction pgbench committed. Three rounds can't show a x1.15;
+  they do rule out the x5 the hypothesis predicted (about 16 transactions a round at 75 rounds a second).
+- **Not kept**, because nothing measured pays for what it costs on three hosts, where the leader's and its
+  followers' flushes don't share a drive and releasing at the flush's end pipelines: a wave every flush time `F`,
+  about `1.5F + RTT` a transaction, against two rounds of `F + RTT` when each wave waits for the one ahead. At
+  `F` = 4.3 ms and a LAN's 0.2 ms that models about 4,600 against 3,500 `tpcb_like` transactions a second at 32
+  clients, and more lost across regions (modeled, not measured). The patch and its test are kept beside the
+  measurements (`wall2b_gate_and_test.patch`).
+- **So the small rounds have another cause.** Each client's next commit reaches the leader later than the
+  hypothesis assumed. What to measure next: the `F_FULLFSYNC` count a transaction a member on this gate (W16D's
+  `libiotrace.dylib`, `analyze.py`), which says the round's real size; and where a client's time between its
+  answer and its next commit goes (each statement's read point, `leased_point` or a ReadIndex round, and the
+  executor threads at 32 connections).
+
+### Falsified by
+
+A traced run of the gate showing rounds near 16 transactions at 32 clients (then the A/B's noise hid a real gain),
+or a three-host A/B where releasing at the flush's end loses to waiting for the wave ahead.
