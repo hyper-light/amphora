@@ -599,10 +599,15 @@ impl SelectBatchScratch {
     }
 }
 
-/// Byte offsets of one buffered step inside a complete-buffered `BEGIN..COMMIT` `TxnPlan`.
+/// Byte offsets of one buffered step inside a complete-buffered `BEGIN..COMMIT` `TxnPlan`,
+/// capturing the already-parsed statement name and `Bind` values slice from the lookahead pass so
+/// execution never re-parses frames or re-validates UTF-8.
 #[derive(Clone, Copy)]
 pub(super) struct TxnStepRange {
-    bind_start: usize,
+    stmt_start: usize,
+    stmt_end: usize,
+    values_start: usize,
+    values_end: usize,
     exec_end: usize,
     step_end: usize,
     prep_id: PreparedId,
@@ -3546,6 +3551,15 @@ impl Executor {
         prepared_id: PreparedId,
         values: &mut Values<'_>,
     ) -> Result<(FormatSpec, usize), PgError> {
+        self.bind_header_bytes(statement.as_bytes(), prepared_id, values)
+    }
+
+    fn bind_header_bytes(
+        &mut self,
+        statement_bytes: &[u8],
+        prepared_id: PreparedId,
+        values: &mut Values<'_>,
+    ) -> Result<(FormatSpec, usize), PgError> {
         self.start_command()?;
         let expected = self.prepared_entry(prepared_id)?.params.len();
         let violation = |text: String| PgError::error(SqlState::PROTOCOL_VIOLATION, text);
@@ -3558,6 +3572,7 @@ impl Executor {
             )));
         }
         if count != expected {
+            let statement = std::str::from_utf8(statement_bytes).unwrap_or("");
             return Err(violation(format!(
                 "bind message supplies {count} parameters, but prepared statement \"{statement}\" requires {expected}"
             )));
@@ -7250,13 +7265,29 @@ impl Executor {
                 let Some(prep) = exec.prepared.get(prep_id) else {
                     return Ok(None);
                 };
+                let Some(body_start) = after_bind.checked_sub(body.len()) else {
+                    return Ok(None);
+                };
+                let Some(stmt_start) = body_start.checked_add(1) else {
+                    return Ok(None);
+                };
+                let Some(stmt_end) = stmt_start.checked_add(next_unit.statement.len()) else {
+                    return Ok(None);
+                };
+                let Some(values_start) = stmt_end.checked_add(1) else {
+                    return Ok(None);
+                };
+                let values_end = after_bind;
                 match prep.paired_kind() {
                     Some(PairedKind::Txn(TxnControl::Commit)) => {
                         if !validate_zero_param_bind(next_unit.values) || steps.is_empty() {
                             return Ok(None);
                         }
                         commit_step = Some(TxnStepRange {
-                            bind_start: cursor,
+                            stmt_start,
+                            stmt_end,
+                            values_start,
+                            values_end,
                             exec_end,
                             step_end,
                             prep_id,
@@ -7274,7 +7305,10 @@ impl Executor {
                     .push_charged(
                         &exec,
                         TxnStepRange {
-                            bind_start: cursor,
+                            stmt_start,
+                            stmt_end,
+                            values_start,
+                            values_end,
                             exec_end,
                             step_end,
                             prep_id,
@@ -7333,16 +7367,13 @@ impl Executor {
                 };
                 step
             };
-            let Some((_, body, len)) = whole(rest.get(step.bind_start..).unwrap_or_default())
-            else {
+            let Some(stmt_bytes) = rest.get(step.stmt_start..step.stmt_end) else {
                 break;
             };
-            let after_bind = step.bind_start.saturating_add(len);
-            let Some(step_unit) =
-                Paired::read(body, rest.get(after_bind..).unwrap_or_default(), whole)
-            else {
+            let Some(values_bytes) = rest.get(step.values_start..step.values_end) else {
                 break;
             };
+            let step_values = Values::from_bytes(values_bytes);
             let prepared_id = step.prep_id;
             if (idx == 0 || exec.level == Level::ReadCommitted)
                 && let Err(err) = exec.take_snapshot()
@@ -7363,8 +7394,15 @@ impl Executor {
                 .and_then(Prepared::paired_kind);
             match kind {
                 Some(PairedKind::Select(id)) => {
-                    match exec.run_txn_plan_select(prepared_id, id, step_unit, step_schema_gen, out)
-                    {
+                    match exec.run_txn_plan_select(
+                        prepared_id,
+                        id,
+                        stmt_bytes,
+                        step_values,
+                        step.describe,
+                        step_schema_gen,
+                        out,
+                    ) {
                         Ok(()) => {
                             if step.has_sync {
                                 out.extend_from_slice(&wire::READY_FOR_QUERY_TX);
@@ -7382,7 +7420,9 @@ impl Executor {
                         prepared_id,
                         command,
                         id,
-                        step_unit,
+                        stmt_bytes,
+                        step_values,
+                        step.describe,
                         step_schema_gen,
                         out,
                     ) {
@@ -7459,13 +7499,15 @@ impl Executor {
         &mut self,
         prepared_id: PreparedId,
         id: NodeId,
-        mut unit: Paired<'_>,
+        stmt_bytes: &[u8],
+        mut values: Values<'_>,
+        describe: bool,
         schema_gen: u64,
         out: &mut Vec<u8>,
     ) -> Result<(), PgError> {
         let (param_formats, _count) =
-            self.bind_header(unit.statement, prepared_id, &mut unit.values)?;
-        let values_after_header = unit.values;
+            self.bind_header_bytes(stmt_bytes, prepared_id, &mut values)?;
+        let values_after_header = values;
         let transient = {
             let session = self.analysis(Some(self.began));
             self.ensure_analyzed_at_gen(prepared_id, id, &session, schema_gen)?
@@ -7492,7 +7534,7 @@ impl Executor {
                     transient: &transient,
                     param_formats: &param_formats,
                     values: values_after_header,
-                    describe: unit.describe,
+                    describe,
                     portal_ends: true,
                     keep_portal: false,
                     schema_gen: Some(schema_gen),
@@ -7574,7 +7616,7 @@ impl Executor {
             .saturating_add(formats.heap_bytes());
         let unit_start = out.len();
         out.extend_from_slice(&wire::BIND_COMPLETE);
-        if unit.describe {
+        if describe {
             self.describe_meta(out, analyzed.meta.as_deref(), &formats)?;
         }
         let sent = match program {
@@ -7626,13 +7668,15 @@ impl Executor {
         prepared_id: PreparedId,
         command: Command,
         id: NodeId,
-        mut unit: Paired<'_>,
+        stmt_bytes: &[u8],
+        mut values: Values<'_>,
+        describe: bool,
         schema_gen: u64,
         out: &mut Vec<u8>,
     ) -> Result<(), Stop> {
         let (param_formats, _count) =
-            self.bind_header(unit.statement, prepared_id, &mut unit.values)?;
-        let values_after_header = unit.values;
+            self.bind_header_bytes(stmt_bytes, prepared_id, &mut values)?;
+        let values_after_header = values;
         let transient = {
             let session = self.analysis(Some(self.began));
             self.ensure_analyzed_at_gen(prepared_id, id, &session, schema_gen)?
@@ -7679,7 +7723,7 @@ impl Executor {
                 if !saw_null || tpl.null_safe {
                     self.may_run_command(command)?;
                     out.extend_from_slice(&wire::BIND_COMPLETE);
-                    if unit.describe {
+                    if describe {
                         out.extend_from_slice(&wire::NO_DATA);
                     }
                     let (mut statement, keep) = self.compiled_template_from_scratch_at_gen(
@@ -7856,7 +7900,7 @@ impl Executor {
         match plan {
             GeneralDmlPlan::Template(source, values) => {
                 out.extend_from_slice(&wire::BIND_COMPLETE);
-                if unit.describe {
+                if describe {
                     out.extend_from_slice(&wire::NO_DATA);
                 }
                 let running = self.begin_template_change(
@@ -7890,14 +7934,14 @@ impl Executor {
             }
             GeneralDmlPlan::RefusedAtRun(error) => {
                 out.extend_from_slice(&wire::BIND_COMPLETE);
-                if unit.describe {
+                if describe {
                     out.extend_from_slice(&wire::NO_DATA);
                 }
                 Err(error.into())
             }
             GeneralDmlPlan::Lowered(lowered) => {
                 out.extend_from_slice(&wire::BIND_COMPLETE);
-                if unit.describe {
+                if describe {
                     out.extend_from_slice(&wire::NO_DATA);
                 }
                 let running = self.begin_change(command, lowered.clone(), Some(prepared_id))?;
