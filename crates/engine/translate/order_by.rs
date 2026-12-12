@@ -15,6 +15,7 @@ use crate::{
     vdbe::{
         builder::{CursorType, ProgramBuilder},
         insn::{to_u32, IdxInsertFlags, Insn, SorterOpenData},
+        CursorID,
     },
     Result,
 };
@@ -22,7 +23,7 @@ use crate::{
 use super::{
     emitter::TranslateCtx,
     expr::translate_expr,
-    plan::{Distinctness, Operation, ResultSetColumn, SelectPlan, TableReferences},
+    plan::{Distinctness, Operation, ResultSetColumn, Search, SelectPlan, TableReferences},
     result_row::{emit_offset, emit_result_row_and_limit},
 };
 
@@ -150,6 +151,143 @@ fn reads_only_stored_value(column: &Column, is_strict: bool, schema: &Schema) ->
 }
 
 // Metadata for handling ORDER BY operations
+/// Whether `expr` reads only a stored column or `FROM`-subquery column without computing
+/// arbitrary expressions, running virtual-table modules, or invoking index methods.
+pub(crate) fn expr_is_plain_read(
+    expr: &ast::Expr,
+    table_references: &TableReferences,
+    schema: &Schema,
+) -> bool {
+    match expr {
+        ast::Expr::RowId { table, .. } => table_references
+            .find_table_by_internal_id(*table)
+            .is_some_and(|(_, table)| {
+                matches!(table, Table::BTree(_) | Table::FromClauseSubquery(_))
+            }),
+        ast::Expr::Column { table, column, .. } => {
+            let by_index_method = table_references
+                .find_joined_table_by_internal_id(*table)
+                .is_some_and(|joined| {
+                    matches!(&joined.op, Operation::IndexMethodQuery(method)
+                        if method.covered_columns.contains_key(column))
+                });
+            !by_index_method
+                && table_references
+                    .find_table_by_internal_id(*table)
+                    .is_some_and(|(_, table)| match table {
+                        Table::BTree(_) => table.get_column_at(*column).is_some_and(|col| {
+                            reads_only_stored_value(col, table.is_strict(), schema)
+                        }),
+                        Table::FromClauseSubquery(_) => true,
+                        _ => false,
+                    })
+        }
+        _ => false,
+    }
+}
+
+/// Early outer-loop `SorterRejects` hoist specification for `ORDER BY ... LIMIT` queries whose
+/// sort keys depend only on outer join tables (`0..cut_join_idx`) while every remaining inner
+/// table is an error-free PK `SeekRowid` probe.
+#[derive(Debug, Clone)]
+pub struct EarlySortReject {
+    pub cut_join_idx: usize,
+    pub sort_cursor: CursorID,
+    pub order_by_exprs: Vec<ast::Expr>,
+}
+
+/// Computes an [`EarlySortReject`] cut point when `SorterRejects` can safely run before inner
+/// PK `SeekRowid` lookups without altering error behavior or result semantics.
+pub(crate) fn plan_early_sort_reject(
+    plan: &SelectPlan,
+    t_ctx: &TranslateCtx,
+) -> Option<EarlySortReject> {
+    if plan.group_by.is_some()
+        || !plan.aggregates.is_empty()
+        || plan.window.is_some()
+        || !matches!(plan.distinctness, Distinctness::NonDistinct)
+        || !plan.non_from_clause_subqueries.is_empty()
+        || plan.join_order.len() < 2
+        || plan.order_by.is_empty()
+    {
+        return None;
+    }
+    t_ctx.limit_ctx.as_ref()?;
+    let sort_meta = t_ctx.meta_sort.as_ref()?;
+    if sort_meta.use_heap_sort || sort_meta.has_sequence {
+        return None;
+    }
+    let schema = t_ctx.resolver.schema();
+    if !plan
+        .result_columns
+        .iter()
+        .all(|rc| expr_is_plain_read(&rc.expr, &plan.table_references, schema))
+    {
+        return None;
+    }
+    let mut order_by_exprs = Vec::with_capacity(plan.order_by.len());
+    for (expr, _, _) in &plan.order_by {
+        if !expr_is_plain_read(expr, &plan.table_references, schema) {
+            return None;
+        }
+        order_by_exprs.push((**expr).clone());
+    }
+    // Every non-consumed WHERE term must also be side-effect-free (no inner predicates that could
+    // error before SorterRejects).
+    if plan.where_clause.iter().any(|term| !term.consumed) {
+        return None;
+    }
+    for cut in 1..plan.join_order.len() {
+        let outer_ids: Vec<ast::TableInternalId> = plan
+            .join_order
+            .get(..cut)?
+            .iter()
+            .map(|m| m.table_id)
+            .collect();
+        let all_keys_in_outer = order_by_exprs.iter().all(|e| match e {
+            ast::Expr::Column { table, .. } | ast::Expr::RowId { table, .. } => {
+                outer_ids.contains(table)
+            }
+            _ => false,
+        });
+        if !all_keys_in_outer {
+            continue;
+        }
+        let inner_safe = plan.join_order.get(cut..)?.iter().all(|member| {
+            let Some(joined) = plan
+                .table_references
+                .joined_tables()
+                .get(member.original_idx)
+            else {
+                return false;
+            };
+            if !matches!(joined.table, Table::BTree(_)) {
+                return false;
+            }
+            if joined
+                .join_info
+                .as_ref()
+                .is_some_and(|ji| ji.is_semi_or_anti() || ji.keeps_right_rows())
+            {
+                return false;
+            }
+            matches!(
+                &joined.op,
+                Operation::Search(Search::RowidEq { cmp_expr })
+                    if expr_is_plain_read(cmp_expr, &plan.table_references, schema)
+            )
+        });
+        if inner_safe {
+            return Some(EarlySortReject {
+                cut_join_idx: cut,
+                sort_cursor: sort_meta.sort_cursor,
+                order_by_exprs,
+            });
+        }
+    }
+    None
+}
+
 #[derive(Debug)]
 pub struct SortMetadata {
     // cursor id for the Sorter table where the sorted rows are stored
@@ -632,35 +770,6 @@ impl EmitOrderBy {
         // columns compute may fail or have effects, which every row must show as it would without
         // the LIMIT. A virtual table's column runs its module, an index method's covered column its
         // method, and a stored column may compute (`reads_only_stored_value`).
-        let plain_read = |expr: &ast::Expr| match expr {
-            ast::Expr::RowId { table, .. } => plan
-                .table_references
-                .find_table_by_internal_id(*table)
-                .is_some_and(|(_, table)| {
-                    matches!(table, Table::BTree(_) | Table::FromClauseSubquery(_))
-                }),
-            ast::Expr::Column { table, column, .. } => {
-                let by_index_method = plan
-                    .table_references
-                    .find_joined_table_by_internal_id(*table)
-                    .is_some_and(|joined| {
-                        matches!(&joined.op, Operation::IndexMethodQuery(method)
-                            if method.covered_columns.contains_key(column))
-                    });
-                !by_index_method
-                    && plan
-                        .table_references
-                        .find_table_by_internal_id(*table)
-                        .is_some_and(|(_, table)| match table {
-                            Table::BTree(_) => table.get_column_at(*column).is_some_and(|col| {
-                                reads_only_stored_value(col, table.is_strict(), resolver.schema())
-                            }),
-                            Table::FromClauseSubquery(_) => true,
-                            _ => false,
-                        })
-            }
-            _ => false,
-        };
         let rejected_label = match limit_reg {
             Some(_)
                 if !*use_heap_sort
@@ -670,7 +779,9 @@ impl EmitOrderBy {
                         .iter()
                         .zip(sort_metadata.remappings.iter())
                         .filter(|(_, remapping)| !remapping.deduplicated)
-                        .all(|(rc, _)| plain_read(&rc.expr)) =>
+                        .all(|(rc, _)| {
+                            expr_is_plain_read(&rc.expr, &plan.table_references, resolver.schema())
+                        }) =>
             {
                 let label = program.allocate_label();
                 program.emit_insn(Insn::SorterRejects {

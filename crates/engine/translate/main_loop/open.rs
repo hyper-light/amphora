@@ -125,6 +125,37 @@ impl OpenLoop {
                 });
             }
 
+            if let Some(early) = t_ctx.early_sort_reject.as_ref() {
+                if early.cut_join_idx == join_index {
+                    if let Some(prev_member) =
+                        join_index.checked_sub(1).and_then(|p| join_order.get(p))
+                    {
+                        if let Some(prev_labels) =
+                            t_ctx.labels_main_loop.get(prev_member.original_idx)
+                        {
+                            let prev_next = prev_labels.next;
+                            let key_count = early.order_by_exprs.len();
+                            let key_reg = program.alloc_registers(key_count);
+                            for (i, expr) in early.order_by_exprs.iter().enumerate() {
+                                translate_expr(
+                                    program,
+                                    Some(table_references),
+                                    expr,
+                                    key_reg.saturating_add(i),
+                                    &t_ctx.resolver,
+                                )?;
+                            }
+                            program.emit_insn(Insn::SorterRejects {
+                                cursor_id: early.sort_cursor,
+                                key_reg,
+                                key_count,
+                                target_pc: prev_next,
+                            });
+                        }
+                    }
+                }
+            }
+
             // Each OUTER JOIN has a "match flag" that is initially set to false,
             // and is set to true when a match is found for the OUTER JOIN.
             // This is used to determine whether to emit actual columns or NULLs for the columns of the right table.

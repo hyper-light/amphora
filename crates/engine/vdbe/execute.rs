@@ -11969,9 +11969,14 @@ pub fn op_sorter_rejects(
                 "SorterRejects reads {key_count} registers from r[{key_reg}], past the program's"
             ))
         })?;
-    let mut values = Vec::try_with_capacity_ext(*key_count)?;
+    let mut values: smallvec::SmallVec<[ValueRef<'_>; 4]> = smallvec::SmallVec::new();
+    if *key_count > values.inline_size() {
+        values
+            .try_reserve_exact(key_count.saturating_sub(values.inline_size()))
+            .map_err(|_| Box::new(LimboError::OutOfMemory))?;
+    }
     for register in key {
-        values.try_push(register.get_value().as_value_ref())?;
+        values.push(register.get_value().as_value_ref());
     }
     let rejected = match state.cursors.get_mut(*cursor_id).and_then(Option::as_mut) {
         Some(Cursor::Sorter(sorter)) => sorter.rejects(&values)?,

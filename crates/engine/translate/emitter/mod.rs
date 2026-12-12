@@ -1579,6 +1579,8 @@ pub struct TranslateCtx<'a> {
     pub meta_group_by: Option<GroupByMetadata>,
     // metadata for the order by operator
     pub meta_sort: Option<SortMetadata>,
+    /// Optional outer-loop `SorterRejects` hoist emitted before inner PK `SeekRowid` loops.
+    pub early_sort_reject: Option<super::order_by::EarlySortReject>,
     /// Match state for each JOIN that keeps unmatched left rows.
     ///
     /// Left-row and right-row match state are separate because a FULL JOIN needs both.
@@ -1664,6 +1666,7 @@ impl<'a> TranslateCtx<'a> {
             meta_right_joins: (0..table_count).map(|_| None).collect(),
             meta_semi_anti_joins: (0..table_count).map(|_| None).collect(),
             meta_sort: None,
+            early_sort_reject: None,
             hash_table_contexts: HashMap::default(),
             materialized_build_inputs: HashMap::default(),
             resolver,

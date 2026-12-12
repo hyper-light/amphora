@@ -4546,6 +4546,302 @@ pub(crate) fn aggregate_date_bucket_resident(
         if let (Some(&ts_col), Some(&(0, spec))) =
             (data.group_by.first(), data.date_buckets.first())
         {
+            // Parallel precomputed-boundary fast path for unfiltered non-null positive-divisor
+            // timestamps whose civil-bucket table fits inside `l1d_bytes`: eliminates per-row
+            // 64-bit division, civil calendar math, and FxHashMap probes across all cores.
+            if filters.is_empty() && spec.divisor > 0 {
+                let l1d_bytes = crate::storage::machine_profile::MachineProfile::current()
+                    .ok()
+                    .and_then(|p| p.l1d_bytes)
+                    .map_or(0, std::num::NonZeroUsize::get);
+                let mut all_fast = true;
+                let mut min_ts = i64::MAX;
+                let mut max_ts = i64::MIN;
+                let mut active = 0usize;
+                for placed in &granules {
+                    let g = &placed.granule;
+                    if key_range.excludes(&g.first, &g.last) {
+                        continue;
+                    }
+                    let row_range = key_range.row_range(g);
+                    if row_range.is_empty() {
+                        continue;
+                    }
+                    let ok_col = g
+                        .column(ts_col)
+                        .filter(|v| v.all_valid())
+                        .and_then(|v| v.as_i64_slice())
+                        .is_some();
+                    if !ok_col {
+                        all_fast = false;
+                        break;
+                    }
+                    let Some(sum) = g.summary(ts_col) else {
+                        all_fast = false;
+                        break;
+                    };
+                    let (Some(Cell::Int(lo)), Some(Cell::Int(hi))) = (&sum.min, &sum.max) else {
+                        all_fast = false;
+                        break;
+                    };
+                    min_ts = min_ts.min(*lo);
+                    max_ts = max_ts.max(*hi);
+                    active = active.saturating_add(1);
+                }
+                if all_fast && active > 0 && min_ts <= max_ts && l1d_bytes > 0 {
+                    // Build sorted `(bucket_key, lo_raw, hi_raw)` intervals covering `[min_ts, max_ts]`,
+                    // bounded strictly by `l1d_bytes` per worker.
+                    let entry_bytes = std::mem::size_of::<(i64, i64, i64)>()
+                        .saturating_add(std::mem::size_of::<i64>());
+                    let max_buckets = l1d_bytes.checked_div(entry_bytes.max(1)).unwrap_or(0);
+                    let mut bounds: Vec<(i64, i64, i64)> = Vec::new();
+                    let mut cursor = min_ts;
+                    let mut built_ok = max_buckets > 0;
+                    while built_ok && cursor <= max_ts {
+                        if bounds.len() >= max_buckets {
+                            built_ok = false;
+                            break;
+                        }
+                        let Some(secs) = cursor.checked_div(spec.divisor) else {
+                            built_ok = false;
+                            break;
+                        };
+                        let Some((b, lo_r, hi_r)) = crate::vdbe::morsel::civil_bucket_raw_bounds(
+                            secs,
+                            spec.divisor,
+                            spec.format,
+                        ) else {
+                            built_ok = false;
+                            break;
+                        };
+                        if hi_r < cursor {
+                            built_ok = false;
+                            break;
+                        }
+                        bounds.push((b, lo_r, hi_r));
+                        match hi_r.checked_add(1) {
+                            Some(next) => cursor = next,
+                            None => break,
+                        }
+                    }
+                    if built_ok && !bounds.is_empty() {
+                        let nb = bounds.len();
+                        let max_workers = if program.connection.parallel_mode() == ParallelMode::On
+                            && active >= 2
+                        {
+                            crate::vdbe::morsel::morsel_worker_pool()
+                                .map_or(1, |p| p.cores().get().min(active))
+                        } else {
+                            1
+                        };
+                        struct DateBucketWorkerOut {
+                            counts: Vec<i64>,
+                            rows: u64,
+                            skipped: u64,
+                            fallback: bool,
+                        }
+                        struct DateBucketTask {
+                            granules: Vec<Placed>,
+                            key_range: KeyRange,
+                            ts_col: usize,
+                            bounds: Vec<(i64, i64, i64)>,
+                            next: std::sync::atomic::AtomicUsize,
+                            outs: Vec<Mutex<Option<DateBucketWorkerOut>>>,
+                        }
+                        impl DateBucketTask {
+                            fn work(&self, slot_idx: usize) {
+                                let nb = self.bounds.len();
+                                let mut counts = vec![0i64; nb];
+                                let mut rows = 0u64;
+                                let mut skipped = 0u64;
+                                let mut last_idx = 0usize;
+                                loop {
+                                    let idx = self
+                                        .next
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let Some(placed) = self.granules.get(idx) else {
+                                        break;
+                                    };
+                                    let g = &placed.granule;
+                                    if self.key_range.excludes(&g.first, &g.last) {
+                                        skipped = skipped.saturating_add(as_u64(g.rows));
+                                        continue;
+                                    }
+                                    let row_range = self.key_range.row_range(g);
+                                    if row_range.is_empty() {
+                                        continue;
+                                    }
+                                    let r_len = row_range.len();
+                                    rows = rows.saturating_add(as_u64(r_len));
+                                    if let Some(sum) = g.summary(self.ts_col) {
+                                        if let (Some(Cell::Int(lo)), Some(Cell::Int(hi))) =
+                                            (&sum.min, &sum.max)
+                                        {
+                                            let b_lo = self
+                                                .bounds
+                                                .partition_point(|&(_, _, hi_r)| hi_r < *lo);
+                                            if let Some(&(_, l_r, h_r)) = self.bounds.get(b_lo) {
+                                                if *lo >= l_r && *hi <= h_r {
+                                                    if let Some(c) = counts.get_mut(b_lo) {
+                                                        *c = c.saturating_add(
+                                                            i64::try_from(r_len)
+                                                                .unwrap_or(i64::MAX),
+                                                        );
+                                                    }
+                                                    last_idx = b_lo;
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let Some(slice) = g
+                                        .column(self.ts_col)
+                                        .and_then(|v| v.as_i64_slice())
+                                        .and_then(|s| s.get(row_range))
+                                    else {
+                                        if let Some(out) = self.outs.get(slot_idx) {
+                                            *out.lock() = Some(DateBucketWorkerOut {
+                                                counts: Vec::new(),
+                                                rows,
+                                                skipped,
+                                                fallback: true,
+                                            });
+                                        }
+                                        return;
+                                    };
+                                    let mut cur_lo =
+                                        self.bounds.get(last_idx).map_or(i64::MAX, |b| b.1);
+                                    let mut cur_hi =
+                                        self.bounds.get(last_idx).map_or(i64::MIN, |b| b.2);
+                                    for &v in slice {
+                                        let b_idx = if v >= cur_lo && v <= cur_hi {
+                                            last_idx
+                                        } else {
+                                            let found = self
+                                                .bounds
+                                                .partition_point(|&(_, _, hi_r)| hi_r < v);
+                                            let Some(&(_, l_r, h_r)) = self.bounds.get(found)
+                                            else {
+                                                if let Some(out) = self.outs.get(slot_idx) {
+                                                    *out.lock() = Some(DateBucketWorkerOut {
+                                                        counts: Vec::new(),
+                                                        rows,
+                                                        skipped,
+                                                        fallback: true,
+                                                    });
+                                                }
+                                                return;
+                                            };
+                                            if v < l_r || v > h_r {
+                                                if let Some(out) = self.outs.get(slot_idx) {
+                                                    *out.lock() = Some(DateBucketWorkerOut {
+                                                        counts: Vec::new(),
+                                                        rows,
+                                                        skipped,
+                                                        fallback: true,
+                                                    });
+                                                }
+                                                return;
+                                            }
+                                            last_idx = found;
+                                            cur_lo = l_r;
+                                            cur_hi = h_r;
+                                            found
+                                        };
+                                        if let Some(c) = counts.get_mut(b_idx) {
+                                            *c = c.saturating_add(1);
+                                        }
+                                    }
+                                }
+                                if let Some(out) = self.outs.get(slot_idx) {
+                                    *out.lock() = Some(DateBucketWorkerOut {
+                                        counts,
+                                        rows,
+                                        skipped,
+                                        fallback: false,
+                                    });
+                                }
+                            }
+                        }
+                        impl crate::vdbe::morsel::PoolTask for DateBucketTask {
+                            fn run_worker(&self, helper_slot: usize) {
+                                self.work(helper_slot.saturating_add(1));
+                            }
+                        }
+                        let mut outs = Vec::with_capacity(max_workers);
+                        for _ in 0..max_workers {
+                            outs.push(Mutex::new(None));
+                        }
+                        let task = Arc::new(DateBucketTask {
+                            granules: granules.clone(),
+                            key_range: key_range.clone(),
+                            ts_col,
+                            bounds,
+                            next: std::sync::atomic::AtomicUsize::new(0),
+                            outs,
+                        });
+                        if max_workers >= 2 {
+                            if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
+                                let caller_task = Arc::clone(&task);
+                                if pool
+                                    .run_wave_with_caller(
+                                        Arc::clone(&task),
+                                        max_workers,
+                                        move || {
+                                            caller_task.work(0);
+                                        },
+                                    )
+                                    .is_err()
+                                {
+                                    task.work(0);
+                                }
+                            } else {
+                                task.work(0);
+                            }
+                        } else {
+                            task.work(0);
+                        }
+                        let mut merged = vec![0i64; nb];
+                        let mut scan_counts = Counts::default();
+                        let mut ok = true;
+                        for slot_mu in &task.outs {
+                            let Some(w_out) = slot_mu.lock().take() else {
+                                continue;
+                            };
+                            if w_out.fallback {
+                                ok = false;
+                                break;
+                            }
+                            scan_counts.rows = scan_counts.rows.saturating_add(w_out.rows);
+                            scan_counts.skipped = scan_counts.skipped.saturating_add(w_out.skipped);
+                            for (dst, &src) in merged.iter_mut().zip(w_out.counts.iter()) {
+                                *dst = dst.saturating_add(src);
+                            }
+                        }
+                        if ok {
+                            let mut out = Vec::with_capacity(nb);
+                            for (&(b_key, _, _), &c) in task.bounds.iter().zip(merged.iter()) {
+                                if c == 0 {
+                                    continue;
+                                }
+                                let kv =
+                                    crate::vdbe::morsel::format_date_bucket(b_key, spec.format)
+                                        .map_err(morsel)?;
+                                out.push(vec![kv, Value::from_i64(c)]);
+                            }
+                            if let Some(shared) = shared_txn {
+                                let mut guard = shared.lock();
+                                let txn = guard.as_mut().ok_or_else(ended)?;
+                                db.v.keep_read(txn, tree, None, None)?;
+                            } else if let Some(own) = own_snap {
+                                own.close()?;
+                            }
+                            count_copy(copies, &scan_counts, &sources);
+                            return Ok(Some((out, scan_counts.rows)));
+                        }
+                    }
+                }
+            }
             let mut counts: rustc_hash::FxHashMap<Option<i64>, i64> =
                 rustc_hash::FxHashMap::default();
             let mut mask_words: Vec<u64> = Vec::new();

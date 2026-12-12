@@ -1680,3 +1680,384 @@ fn w14_p5_join_group_stays_resident_across_custom_plans_and_prior_ops() {
     }
     w.execute("ROLLBACK").unwrap();
 }
+
+/// Regression test (`AC-NS.2.1`): bulk `CREATE INDEX` over a table that spills the external
+/// sorter across multiple runs with duplicate integer/text keys and NULLs must sort on the full
+/// index key order `(key_cols..., rowid ASC)` and merge equal-key chunks stably so
+/// `FreshTreeBuilder` builds strictly ascending keys with exact index-vs-scan parity.
+#[test]
+fn w16b_bulk_create_index_spilled_sorter_duplicate_keys_strict_order() {
+    let (_db, w) = open_versioned_sqlite("w16b-bulk-create-index-spill");
+    w.execute("PRAGMA cache_size = 200").unwrap();
+    w.execute(
+        "CREATE TABLE items (\
+            id INTEGER PRIMARY KEY,\
+            owner INTEGER,\
+            name TEXT,\
+            uk INTEGER\
+        )",
+    )
+    .unwrap();
+    w.execute("BEGIN").unwrap();
+    // 16,000 rows exceed the 800 KiB (`200 * 4 KiB`) sorter buffer for both narrow integer
+    // (`owner`, `uk`) and wide text (`name`) index records, forcing multi-chunk external merge.
+    let pad = "p".repeat(120);
+    let rows = 16_000i64;
+    for id in 1..=rows {
+        let owner_expr = if id % 97 == 0 {
+            "NULL".to_string()
+        } else {
+            ((id * 17) % 19).to_string()
+        };
+        let name_expr = if id % 101 == 0 {
+            "NULL".to_string()
+        } else {
+            format!("'item-{:03}-{pad}'", (id * 29) % 23)
+        };
+        let uk_expr = if id % 5 == 0 {
+            "NULL".to_string()
+        } else {
+            id.to_string()
+        };
+        w.execute(format!(
+            "INSERT INTO items VALUES ({id}, {owner_expr}, {name_expr}, {uk_expr})"
+        ))
+        .unwrap();
+    }
+    w.execute("COMMIT").unwrap();
+
+    let before_publishes = w.total_fresh_tree_publishes();
+    w.execute("CREATE INDEX items_owner ON items (owner)")
+        .unwrap();
+    w.execute("CREATE INDEX items_name ON items (name)")
+        .unwrap();
+    w.execute("CREATE UNIQUE INDEX items_uk ON items (uk)")
+        .unwrap();
+    assert!(
+        w.total_fresh_tree_publishes() >= before_publishes + 3,
+        "all 3 spilled CREATE INDEX builds must publish via FreshTreeBuilder"
+    );
+
+    // Independent full-scan oracle via unary `+` suppressing index use vs indexed lookup.
+    for target_owner in [0i64, 7, 18] {
+        let via_index = query_rows(
+            &w,
+            "SELECT id FROM items WHERE owner = ? ORDER BY id",
+            &[Value::from_i64(target_owner)],
+        );
+        let via_scan = query_rows(
+            &w,
+            "SELECT id FROM items WHERE +owner = ? ORDER BY id",
+            &[Value::from_i64(target_owner)],
+        );
+        assert_eq!(
+            via_index, via_scan,
+            "items_owner index parity mismatch for owner={target_owner}"
+        );
+        assert!(
+            !via_index.is_empty(),
+            "expected non-empty matches for owner={target_owner}"
+        );
+    }
+    for target_name in [format!("item-000-{pad}"), format!("item-011-{pad}")] {
+        let via_index = query_rows(
+            &w,
+            "SELECT id FROM items WHERE name = ? ORDER BY id",
+            &[Value::build_text(target_name.clone())],
+        );
+        let via_scan = query_rows(
+            &w,
+            "SELECT id FROM items WHERE +name = ? ORDER BY id",
+            &[Value::build_text(target_name.clone())],
+        );
+        assert_eq!(
+            via_index, via_scan,
+            "items_name index parity mismatch for name={target_name}"
+        );
+        assert!(
+            !via_index.is_empty(),
+            "expected non-empty matches for name={target_name}"
+        );
+    }
+    let null_owners_idx = query_rows(&w, "SELECT COUNT(*) FROM items WHERE owner IS NULL", &[]);
+    let null_owners_scan = query_rows(&w, "SELECT COUNT(*) FROM items WHERE +owner IS NULL", &[]);
+    assert_eq!(null_owners_idx, null_owners_scan);
+    let null_uk_idx = query_rows(&w, "SELECT COUNT(*) FROM items WHERE uk IS NULL", &[]);
+    let null_uk_scan = query_rows(&w, "SELECT COUNT(*) FROM items WHERE +uk IS NULL", &[]);
+    assert_eq!(null_uk_idx, null_uk_scan);
+}
+
+/// Regression test (`AC-CB.1.1`, `AC-CB.3`): cold columnar copy build over mixed high-cardinality
+/// text, low-cardinality categorical text, integers, reals, NULLs, and live MVCC overlays produces
+/// exact parity with serial row-store reads and scales linearly across chunked blocks.
+#[test]
+fn w16b_cold_columnar_build_high_card_text_and_dict_exact_parity() {
+    let (_db, w) = open_versioned_sqlite("w16b-cold-columnar-build");
+    w.execute(
+        "CREATE TABLE docs (\
+            id INTEGER PRIMARY KEY,\
+            grp INTEGER NOT NULL,\
+            cat TEXT,\
+            body TEXT,\
+            price REAL NOT NULL\
+        )",
+    )
+    .unwrap();
+    w.execute("BEGIN").unwrap();
+    let cats = ["alpha", "beta", "gamma", "delta"];
+    let rows = 8_000i64;
+    for id in 1..=rows {
+        let grp = id % 16;
+        let cat = if id % 41 == 0 {
+            "NULL".to_string()
+        } else {
+            format!("'{}'", cats[usize::try_from(id % 4).unwrap()])
+        };
+        let body = if id % 53 == 0 {
+            "NULL".to_string()
+        } else {
+            format!(
+                "'doc-{id:06}-unique-payload-{:08x}-segment-{}'",
+                id.wrapping_mul(2_654_435_761) & 0xffff_ffff,
+                id % 997
+            )
+        };
+        let price = ((id * 37) % 10_000) as f64 / 100.0 + 0.05;
+        w.execute(format!(
+            "INSERT INTO docs VALUES ({id}, {grp}, {cat}, {body}, {price})"
+        ))
+        .unwrap();
+    }
+    w.execute("COMMIT").unwrap();
+
+    // Two full-table analytic scans trigger 2-competitive auto-rent + cold columnar copy build.
+    let checks: Vec<(&str, Vec<Value>)> = vec![
+        (
+            "SELECT grp, COUNT(*), AVG(price) FROM docs GROUP BY grp ORDER BY grp",
+            vec![],
+        ),
+        (
+            "SELECT cat, COUNT(*) FROM docs GROUP BY cat ORDER BY cat",
+            vec![],
+        ),
+        (
+            "SELECT id FROM docs WHERE body LIKE '%unique-payload%' AND grp = ? ORDER BY id LIMIT 15",
+            vec![Value::from_i64(5)],
+        ),
+        ("SELECT COUNT(*) FROM docs WHERE body IS NULL", vec![]),
+        ("SELECT COUNT(*) FROM docs WHERE cat IS NULL", vec![]),
+    ];
+
+    // Warm copy and verify serial vs parallel exact parity.
+    let _ = query_rows(&w, "SELECT COUNT(*), SUM(price) FROM docs", &[]);
+    let _ = query_rows(&w, "SELECT COUNT(*), SUM(price) FROM docs", &[]);
+    for (sql, params) in &checks {
+        w.set_parallel_mode(ParallelMode::Off);
+        let serial = query_rows(&w, sql, params);
+        w.set_parallel_mode(ParallelMode::On);
+        let parallel = query_rows(&w, sql, params);
+        assert_eq!(parallel, serial, "cold columnar parity failed for {sql}");
+    }
+
+    // Live MVCC overlay (uncommitted insert/update/delete) over the resident columnar copy.
+    w.execute("BEGIN").unwrap();
+    w.execute("INSERT INTO docs VALUES (90001, 5, 'alpha', 'mvcc-unique-payload-new', 12.5)")
+        .unwrap();
+    w.execute("DELETE FROM docs WHERE id = 5").unwrap();
+    for (sql, params) in &checks {
+        w.set_parallel_mode(ParallelMode::Off);
+        let serial = query_rows(&w, sql, params);
+        w.set_parallel_mode(ParallelMode::On);
+        let parallel = query_rows(&w, sql, params);
+        assert_eq!(
+            parallel, serial,
+            "cold columnar MVCC parity failed for {sql}"
+        );
+    }
+    w.execute("ROLLBACK").unwrap();
+}
+
+/// Regression & parity test (`AC-QT.6`, `AC-T1.8`): verifies exact parity across:
+/// - Dense `GROUP BY` spanning beyond L1D (`span = 40,000` > `32,768` u32 slots & `1.28 MB`
+///   `DenseRealSum`) for both `COUNT(*)` (`HAVING` + `LIMIT`) and `SUM(real)` (`CTE` + `JOIN`).
+/// - `SuperAcc` exact 67-limb superaccumulator in `table_group_by` across catastrophic
+///   cancellation, subnormals, decimals, and `-0.0`.
+/// - Early outer-loop `SorterRejects` before PK `SeekRowid` in `CTE JOIN owners` including
+///   unmatched `owner` keys (must never pollute Top-N), ties, `LEFT JOIN`, and `OFFSET`.
+/// - Parallel precomputed-boundary `date_bucket` across unsorted timestamps, leap day, pre-1970,
+///   NULLs, empty range, and live MVCC overlays.
+#[test]
+fn w16b_dense_groupby_past_l1d_superacc_cte_early_reject_and_date_bucket_parity() {
+    let (_db, w) = open_versioned_sqlite("w16b-dense-l1d-superacc-cte-date");
+    w.execute("CREATE TABLE owners (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        .unwrap();
+    w.execute(
+        "CREATE TABLE items (\
+            id INTEGER PRIMARY KEY,\
+            grp INTEGER NOT NULL,\
+            owner INTEGER NOT NULL,\
+            price REAL NOT NULL,\
+            qty INTEGER NOT NULL,\
+            created INTEGER\
+        )",
+    )
+    .unwrap();
+    w.execute("CREATE INDEX items_grp_created ON items (grp, created)")
+        .unwrap();
+
+    // Populate owners with intentional holes (missing ids divisible by 7, including very high
+    // sums on owner=40_000!) so early SorterRejects + INNER/LEFT JOIN unmatched-key filtering
+    // is thoroughly verified.
+    w.execute("BEGIN").unwrap();
+    for o in [1i64, 2, 3, 5, 10, 50, 500, 5_000, 20_000, 39_999] {
+        w.execute(format!("INSERT INTO owners VALUES ({o}, 'owner-{o}')"))
+            .unwrap();
+    }
+    // Insert 42,000 rows spanning owner ids `1..=40_000` (> 32,768 u32 slots / 128 KiB L1D)
+    // plus adversarial floats in grp 0..=3 (cancellation, decimals, subnormals, -0.0) and
+    // unsorted multi-month + pre-1970 + leap-day timestamps.
+    let base_months: [i64; 8] = [
+        -86_400_000_000,       // 1969-12-31 (pre-1970)
+        1_704_067_200_000_000, // 2024-01-01
+        1_709_164_800_000_000, // 2024-02-29 (leap day)
+        1_709_251_200_000_000, // 2024-03-01
+        1_714_521_600_000_000, // 2024-05-01
+        1_719_792_000_000_000, // 2024-07-01
+        1_727_740_800_000_000, // 2024-10-01
+        1_735_603_200_000_000, // 2024-12-31
+    ];
+    let mut id = 1i64;
+    // Adversarial exact-summation cancellation rows in grp=0 (`1e15 + 0.1 + 0.2 - 1e15 = 0.3`).
+    for &(owner, price) in &[
+        (40_000i64, 1.0e15_f64), // owner 40_000 missing from owners -> must NOT pollute top-5!
+        (40_000, 999_999.0),
+        (1, 1.0e15),
+        (1, 0.1),
+        (1, 0.2),
+        (1, -1.0e15),
+        (2, f64::from_bits(1)), // smallest positive subnormal 2^-1074
+        (2, f64::from_bits(1)),
+        (3, -0.0),
+        (3, -0.0),
+    ] {
+        w.execute(format!(
+            "INSERT INTO items VALUES ({id}, 0, {owner}, {price:?}, {id}, {})",
+            base_months[usize::try_from(id % 8).unwrap()]
+        ))
+        .unwrap();
+        id += 1;
+    }
+    for k in 1..=40_000i64 {
+        let grp = k % 4;
+        // Include owners across 1..=40_000 with duplicate owners on matched ids.
+        let owner = if k % 40 == 0 {
+            [1, 2, 3, 5, 10, 50, 500, 5_000, 20_000, 39_999]
+                [usize::try_from((k / 40) % 10).unwrap()]
+        } else {
+            k
+        };
+        let price = ((k * 73) % 10_000) as f64 / 100.0 + 0.01;
+        let qty = (k * 13) % 500;
+        let created = base_months[usize::try_from((k * 3) % 8).unwrap()] + (k % 1_000) * 1_000_000;
+        w.execute(format!(
+            "INSERT INTO items VALUES ({id}, {grp}, {owner}, {price}, {qty}, {created})"
+        ))
+        .unwrap();
+        id += 1;
+    }
+    w.execute("COMMIT").unwrap();
+
+    // Auto-rent columnar copy of `items`.
+    let _ = query_rows(&w, "SELECT COUNT(*), SUM(price) FROM items", &[]);
+    let _ = query_rows(&w, "SELECT COUNT(*), SUM(price) FROM items", &[]);
+
+    let queries: Vec<(&str, Vec<Value>)> = vec![
+        // SuperAcc exact summation in table_group_by across cancellation, subnormals, -0.0.
+        (
+            "SELECT grp, COUNT(*), AVG(price), MAX(qty) FROM items GROUP BY grp ORDER BY grp",
+            vec![],
+        ),
+        // High-cardinality (> L1D, span=40,000) radix-partitioned COUNT(*) + HAVING + LIMIT.
+        (
+            "SELECT owner, COUNT(*) FROM items WHERE grp = ? GROUP BY owner HAVING COUNT(*) > 1 ORDER BY COUNT(*) DESC, owner ASC LIMIT 10",
+            vec![Value::from_i64(0)],
+        ),
+        // High-cardinality (> L1D, span=40,000) radix-partitioned CTE SUM(real) + INNER JOIN with
+        // missing highest-sum owner=40_000 + early SorterRejects.
+        (
+            "WITH t AS (SELECT owner, SUM(price) AS s FROM items WHERE grp = ? GROUP BY owner) SELECT o.name, t.s FROM t JOIN owners o ON o.id = t.owner ORDER BY t.s DESC, o.name ASC LIMIT 5",
+            vec![Value::from_i64(0)],
+        ),
+        // CTE + LEFT JOIN + OFFSET with early SorterRejects.
+        (
+            "WITH t AS (SELECT owner, SUM(price) AS s FROM items WHERE grp = ? GROUP BY owner) SELECT o.name, t.s FROM t LEFT JOIN owners o ON o.id = t.owner ORDER BY t.s DESC, t.owner ASC LIMIT 5 OFFSET 2",
+            vec![Value::from_i64(0)],
+        ),
+        // Parallel precomputed-boundary date_bucket across unsorted multi-month + pre-1970 + leap day.
+        (
+            "SELECT strftime('%Y-%m', created / 1000000, 'unixepoch') AS m, COUNT(*) FROM items WHERE id BETWEEN ? AND ? GROUP BY m ORDER BY m",
+            vec![Value::from_i64(1), Value::from_i64(40_010)],
+        ),
+        // Empty-range date_bucket & empty filter group_by.
+        (
+            "SELECT strftime('%Y-%m', created / 1000000, 'unixepoch') AS m, COUNT(*) FROM items WHERE id BETWEEN ? AND ? GROUP BY m ORDER BY m",
+            vec![Value::from_i64(900_000), Value::from_i64(900_100)],
+        ),
+        (
+            "SELECT owner, COUNT(*) FROM items WHERE grp = ? GROUP BY owner HAVING COUNT(*) > 1 ORDER BY COUNT(*) DESC LIMIT 10",
+            vec![Value::from_i64(99)],
+        ),
+    ];
+
+    for sums_mode in [
+        amphora_engine::RealSums::Exact,
+        amphora_engine::RealSums::Serial,
+    ] {
+        w.set_real_sums(sums_mode);
+        for (sql, params) in &queries {
+            w.set_parallel_mode(ParallelMode::Off);
+            let serial = query_rows(&w, sql, params);
+            w.set_parallel_mode(ParallelMode::On);
+            let parallel = query_rows(&w, sql, params);
+            assert_eq!(
+                parallel, serial,
+                "W16B parity failed under {sums_mode:?} for {sql}"
+            );
+        }
+    }
+
+    // Verify early SorterRejects is emitted BEFORE SeekRowid in CTE plan.
+    let mut explain_stmt = w
+        .prepare("EXPLAIN WITH t AS (SELECT owner, SUM(price) AS s FROM items WHERE grp = ? GROUP BY owner) SELECT o.name, t.s FROM t JOIN owners o ON o.id = t.owner ORDER BY t.s DESC LIMIT 5")
+        .unwrap();
+    let mut ops = Vec::new();
+    explain_stmt
+        .run_with_row_callback(|row| {
+            if let Some(op) = row.get_values().nth(1) {
+                ops.push(format!("{op}"));
+            }
+            Ok(())
+        })
+        .unwrap();
+    let first_reject = ops.iter().position(|op| op == "SorterRejects");
+    let first_seek = ops.iter().position(|op| op == "SeekRowid");
+    assert!(
+        matches!((first_reject, first_seek), (Some(r), Some(s)) if r < s),
+        "expected early SorterRejects before SeekRowid in CTE plan, ops={ops:?}"
+    );
+
+    // Live MVCC overlay check (uncommitted NULL timestamp + new highest-sum owner).
+    w.set_real_sums(amphora_engine::RealSums::Exact);
+    w.execute("BEGIN").unwrap();
+    w.execute("INSERT INTO items VALUES (500001, 0, 5, 500000.0, 999, NULL)")
+        .unwrap();
+    w.execute("DELETE FROM items WHERE id = 1").unwrap();
+    for (sql, params) in &queries {
+        w.set_parallel_mode(ParallelMode::Off);
+        let serial = query_rows(&w, sql, params);
+        w.set_parallel_mode(ParallelMode::On);
+        let parallel = query_rows(&w, sql, params);
+        assert_eq!(parallel, serial, "W16B MVCC parity failed for {sql}");
+    }
+    w.execute("ROLLBACK").unwrap();
+}

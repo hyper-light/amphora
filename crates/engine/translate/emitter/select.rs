@@ -302,6 +302,7 @@ pub fn emit_query<'a>(
     }
 
     // Set up main query execution loop
+    t_ctx.early_sort_reject = crate::translate::order_by::plan_early_sort_reject(plan, t_ctx);
     OpenLoop::emit(
         program,
         t_ctx,
@@ -312,6 +313,7 @@ pub fn emit_query<'a>(
         OperationMode::SELECT,
         &mut plan.non_from_clause_subqueries,
     )?;
+    t_ctx.early_sort_reject = None;
 
     // A RIGHT or FULL JOIN can call this row body after the main loops finish.
     // Output subqueries must read the NULL-row state set by that later call.
