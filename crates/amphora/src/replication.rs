@@ -32,7 +32,7 @@ use amphora_engine::storage::versioned::overflow;
 use amphora_engine::storage::versioned::redo::Op;
 pub(crate) use amphora_engine::storage::versioned::switch::AppliedReadPoint;
 use amphora_engine::storage::versioned::switch::{
-    DurableFence, Generation as VersionedGeneration, Storage as VersionedStorage,
+    DurableFence, Generation as VersionedGeneration, HeldSnapshot, Storage as VersionedStorage,
 };
 use amphora_engine::storage::versioned::txn_arena::HeaderDelta;
 use amphora_engine::storage::versioned::version::{
@@ -586,6 +586,24 @@ pub(crate) const fn image_envelope(_budget: usize) -> usize {
 
 /// What the filesystem holding a machine's database has free for this process, in bytes.
 pub(crate) type FreeSpace = Box<dyn FnMut() -> std::io::Result<u64> + Send>;
+
+/// Holds a snapshot at `point` for [`Machine::publish_read_point`]. A refused hold is logged: with
+/// none at or before the point, a capture that loses the point to garbage collection gets its
+/// typed `40001`.
+fn hold_read_point(storage: &VersionedStorage, point: AppliedReadPoint) -> Option<HeldSnapshot> {
+    match storage.hold_snapshot_at(point.gen_id, point.mvcc_ts) {
+        Ok(held) => held,
+        Err(error) => {
+            tracing::warn!(
+                target: "amphora.replication",
+                event = "read_point_unheld",
+                %error,
+                mvcc_ts = point.mvcc_ts,
+            );
+            None
+        }
+    }
+}
 
 /// Lock-free single-writer / multi-reader seqlock publishing the replica's latest
 /// [`AppliedReadPoint`] so caller-thread wait-free reads never acquire locks or bounce `Arc`
@@ -1558,6 +1576,9 @@ pub struct Machine {
     unflushed_bytes: u64,
     /// Lock-free published [`AppliedReadPoint`] shared with caller-thread wait-free readers.
     published: Arc<PublishedReadPoint>,
+    /// A snapshot at or before the published point, so garbage collection never passes a point a
+    /// capture may still pin ([`Machine::publish_read_point`]).
+    published_pin: Option<HeldSnapshot>,
     /// The replicated class (`Durability::Replicated`).
     replicated: bool,
     /// This member's ID.
@@ -2759,6 +2780,7 @@ impl Machine {
             mvcc_ts: storage.latest_sealed(),
             gen_id,
         };
+        let published_pin = hold_read_point(&storage, initial_rp);
         storage.set_applied_read_point(initial_rp);
         let published = Arc::new(PublishedReadPoint::new(initial_rp, time.is_some()));
         let conf_encoded = encode_conf_state(&configuration);
@@ -2774,6 +2796,7 @@ impl Machine {
             watermark_gen: gen_id,
             unflushed_bytes: 0,
             published,
+            published_pin,
             replicated,
             node: node_id,
             configuration,
@@ -2912,7 +2935,12 @@ impl Machine {
         Ok(())
     }
 
-    fn publish_read_point(&self, mvcc_ts: u64) {
+    /// Publishes the point a capture reads, hand over hand with the snapshot that keeps it
+    /// pinnable: the new point is held before it is published, and the previous hold is let go
+    /// only after, so garbage collection never passes the published point. When the new point
+    /// can't be held, the previous hold stays while it is on the same generation: a hold at or
+    /// before the point keeps collection behind it all the same.
+    fn publish_read_point(&mut self, mvcc_ts: u64) {
         let rp = AppliedReadPoint {
             applied_index: self.point.index,
             applied_term: self.point.term,
@@ -2920,8 +2948,17 @@ impl Machine {
             mvcc_ts,
             gen_id: self.storage.storage_gen(),
         };
+        let held = hold_read_point(&self.storage, rp);
         self.storage.set_applied_read_point(rp);
         self.published.publish(rp, self.time.is_some());
+        if held.is_some()
+            || self
+                .published_pin
+                .as_ref()
+                .is_some_and(|pin| pin.gen_id() != rp.gen_id)
+        {
+            self.published_pin = held;
+        }
     }
 
     /// Committed [`PitrClose`] history in strictly increasing `closed_sec` order.
@@ -5340,6 +5377,101 @@ mod batch_tests {
         prepare_at(&mut machine.db, base, overlay, |db| db.exec(sql))
             .unwrap()
             .0
+    }
+
+    /// AC-T1.8.6: garbage collection never passes the point a replica published. After another
+    /// snapshot begun at that point closes by its start, an entry applies and isn't published yet
+    /// (the apply thread mid-batch) and a collection runs, a capture still pins the published
+    /// point; the point published before it is collected past, so the collection ran.
+    #[test]
+    fn collection_never_passes_the_published_read_point() {
+        use amphora_engine::storage::versioned::blink::Descender;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut machine = Machine::open(
+            &dir.path().join("one"),
+            ConfState {
+                voters: vec![1],
+                ..ConfState::default()
+            },
+        )
+        .unwrap();
+        let base = machine.session_base().unwrap();
+        let table = staged(
+            &mut machine,
+            &base,
+            None,
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, n INTEGER)",
+        )
+        .encode()
+        .unwrap();
+        apply(&mut machine, Point { index: 1, term: 1 }, &table).unwrap();
+        let (created, _) = machine.published_read_point().load();
+        let base = machine.session_base().unwrap();
+        let row = staged(&mut machine, &base, None, "INSERT INTO items VALUES (1, 0)")
+            .encode()
+            .unwrap();
+        apply(&mut machine, Point { index: 2, term: 1 }, &row).unwrap();
+        let (published, _) = machine.published_read_point().load();
+        assert!(published.mvcc_ts > created.mvcc_ts);
+        let generation = machine.storage().current_generation();
+        let other = generation.db.snapshot().unwrap();
+        assert_eq!(other.start, published.mvcc_ts);
+        generation.db.close_snapshot(other);
+
+        let base = machine.session_base().unwrap();
+        let update = staged(
+            &mut machine,
+            &base,
+            None,
+            "UPDATE items SET n = 1 WHERE id = 1",
+        )
+        .encode()
+        .unwrap();
+        let mut answers = Vec::new();
+        let mut buf = Vec::new();
+        machine
+            .apply_entry_inner(
+                &EntryRef {
+                    index: 3,
+                    term: 1,
+                    kind: hyper_raft::proto::EntryType::EntryNormal,
+                    context: b"c4",
+                    data: &update,
+                },
+                &mut answers,
+                &mut buf,
+                false,
+            )
+            .unwrap();
+        assert_eq!(machine.published_read_point().load().0, published);
+        assert!(machine.storage().latest_sealed() > published.mvcc_ts);
+        machine.flush_durable().unwrap();
+        machine
+            .storage()
+            .current_generation()
+            .db
+            .collect(&mut Descender::new())
+            .unwrap();
+
+        let conn = machine
+            .engine_database()
+            .connect(
+                amphora_engine::ConnectOpts::new()
+                    .with_memory(Arc::new(crate::memory::StorageMemory(
+                        crate::memory::process(),
+                    )))
+                    .with_versioned_storage(),
+            )
+            .unwrap();
+        let before = conn
+            .begin_speculative_at(None, created.gen_id, created.mvcc_ts)
+            .unwrap();
+        assert!(before.is_none(), "collection passed the earlier point");
+        let at = conn
+            .begin_speculative_at(None, published.gen_id, published.mvcc_ts)
+            .unwrap();
+        assert!(at.is_some(), "a capture pins the published point");
     }
 
     /// C4 (`VersionedOverlay` chaining): staged writes chain frozen `Arc<VersionedOverlay>`s and
