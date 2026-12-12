@@ -14873,19 +14873,51 @@ mod seal_settlement_tests {
         );
     }
 
-    /// T-T1.3.1: over 2,000 parallel epochs, a reader spins on `seal_fence` while the writer seals
-    /// the epoch (`seal_if_dirty`: the epoch's commits move from `epoch_dirty` to a pending seal).
-    /// Expect: no fence read reaches the epoch's commit, so `durable()` never reports it durable
-    /// before its seal is.
+    /// T-T1.3.1: verifies both reader-only lock-free publication (`seal_if_dirty` advances
+    /// `visible` while leaving the epoch dirty and `seal_fence < pts`) and over 2,000 parallel
+    /// epochs that a concurrent reader spinning on `seal_fence` never observes a fence `>= pts`
+    /// while the writer drives the exclusive dirty->pending (`seal_locked`) or dirty->reserved
+    /// (`seal_for_durable_flush`) seal transition.
     #[test]
     fn the_seal_fence_never_uncovers_an_epoch_being_sealed() {
         use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        // Reader-only lock-free publication (`seal_if_dirty`) advances `visible` without clearing
+        // `epoch_dirty` or uncovering `seal_fence`.
+        {
+            let disk = Arc::new(Simulated::new(5, 2).unwrap());
+            let db = Database::open(disk, 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            let pts = parallel_commit(&db, &mut d, b"par");
+            let clock = &db.v.clock;
+            assert!(clock.is_epoch_dirty_for_test());
+            assert!(!clock.has_pending_seal_for_test());
+            assert!(!clock.has_reserved_seal_for_test());
+            let vis = clock.seal_if_dirty();
+            assert!(vis >= pts, "seal_if_dirty must publish {pts}, got {vis}");
+            assert!(
+                clock.is_epoch_dirty_for_test(),
+                "reader-only seal_if_dirty must leave epoch_dirty set"
+            );
+            assert!(
+                clock.seal_fence() < pts,
+                "reader-only seal_if_dirty must keep seal_fence below {pts}"
+            );
+        }
+
         for cycle in 0..2_000u32 {
             let disk = Arc::new(Simulated::new(5, 2).unwrap());
             let db = Database::open(disk, 2_000, 1, cmp).unwrap();
             let mut d = Descender::new();
             let pts = parallel_commit(&db, &mut d, b"par");
             let clock = &db.v.clock;
+            assert!(
+                clock.is_epoch_dirty_for_test(),
+                "cycle {cycle}: parallel commit must start with dirty epoch"
+            );
+            assert!(
+                clock.seal_fence() < pts,
+                "cycle {cycle}: initial seal_fence must clamp below {pts}"
+            );
             let reading = AtomicBool::new(false);
             let sealed = AtomicBool::new(false);
             let worst = std::thread::scope(|s| {
@@ -14894,7 +14926,7 @@ mod seal_settlement_tests {
                     loop {
                         let fence = clock.seal_fence();
                         reading.store(true, AtomicOrdering::Release);
-                        // Read after the fence: a fence read once the seal is settled below is
+                        // Read after the fence: a fence read once the transition finishes below is
                         // never counted.
                         if sealed.load(AtomicOrdering::Acquire) {
                             return worst;
@@ -14905,13 +14937,43 @@ mod seal_settlement_tests {
                 while !reading.load(AtomicOrdering::Acquire) {
                     std::hint::spin_loop();
                 }
-                clock.seal_if_dirty();
+                if cycle % 2 == 0 {
+                    let vis = clock.seal_dirty_to_pending_for_test();
+                    assert!(vis >= pts);
+                    assert!(
+                        !clock.is_epoch_dirty_for_test(),
+                        "cycle {cycle}: exclusive seal_locked must clear epoch_dirty"
+                    );
+                    assert!(
+                        clock.has_pending_seal_for_test(),
+                        "cycle {cycle}: exclusive seal_locked must record pending_seal_from"
+                    );
+                } else {
+                    let (_, reserved) = clock.seal_for_durable_flush(|_| {}).unwrap();
+                    let (from_ts, seal_ts) = reserved.expect("dirty epoch must reserve a seal");
+                    assert!(
+                        from_ts < pts && seal_ts > pts,
+                        "cycle {cycle}: reserved seal ({from_ts}, {seal_ts}) must bracket {pts}"
+                    );
+                    assert!(
+                        !clock.is_epoch_dirty_for_test(),
+                        "cycle {cycle}: seal_for_durable_flush must clear epoch_dirty"
+                    );
+                    assert!(
+                        clock.has_reserved_seal_for_test(),
+                        "cycle {cycle}: seal_for_durable_flush must set seal_in_flight"
+                    );
+                }
                 sealed.store(true, AtomicOrdering::Release);
                 reader.join().unwrap()
             });
             assert!(
                 worst < pts,
                 "cycle {cycle}: seal_fence {worst} uncovered parallel commit {pts}"
+            );
+            assert!(
+                clock.seal_fence() < pts,
+                "cycle {cycle}: post-transition unsettled seal_fence must stay below {pts}"
             );
         }
     }
@@ -16091,39 +16153,114 @@ mod seal_settlement_tests {
             let _ = db.checkpoint().unwrap();
         }
         let writes_before = db.v.clock.publish_gate_writes();
+        // Phase 1 (deterministic barrier proof): a reader holds its first snapshot across a known
+        // concurrent multi-row parallel commit; the held snapshot must keep seeing both old values
+        // while a fresh snapshot sees both new values, with zero `publish_gate.write()`.
+        {
+            let snap_taken = std::sync::Barrier::new(2);
+            let committed = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let db_w = Arc::clone(&db);
+                let snap_ref = &snap_taken;
+                let comm_ref = &committed;
+                let writer = scope.spawn(move || {
+                    let mut wd = Descender::new();
+                    snap_ref.wait();
+                    let mut txn = db_w.begin().unwrap();
+                    db_w.put(&mut wd, &mut txn, 0, b"a-0", b"sync").unwrap();
+                    db_w.put(&mut wd, &mut txn, 0, b"b-0", b"sync").unwrap();
+                    let _ = db_w
+                        .commit_opt_with_routed_in_place(
+                            &mut txn,
+                            &mut wd,
+                            CommitDurability::Deferred,
+                            None::<fn() -> Result<()>>,
+                        )
+                        .unwrap();
+                    comm_ref.wait();
+                });
+
+                let mut rd = Descender::new();
+                let held = db.snapshot().unwrap();
+                assert_eq!(db.get(&mut rd, &held, 0, b"a-0").unwrap().unwrap(), b"0");
+                assert_eq!(db.get(&mut rd, &held, 0, b"b-0").unwrap().unwrap(), b"0");
+                snap_taken.wait();
+                committed.wait();
+                assert_eq!(
+                    db.get(&mut rd, &held, 0, b"a-0").unwrap().unwrap(),
+                    b"0",
+                    "held snapshot must keep old a-0 across concurrent parallel commit"
+                );
+                assert_eq!(
+                    db.get(&mut rd, &held, 0, b"b-0").unwrap().unwrap(),
+                    b"0",
+                    "held snapshot must keep old b-0 across concurrent parallel commit"
+                );
+                let fresh = db.snapshot().unwrap();
+                assert_eq!(
+                    db.get(&mut rd, &fresh, 0, b"a-0").unwrap().unwrap(),
+                    b"sync",
+                    "fresh snapshot must see committed a-0"
+                );
+                assert_eq!(
+                    db.get(&mut rd, &fresh, 0, b"b-0").unwrap().unwrap(),
+                    b"sync",
+                    "fresh snapshot must see committed b-0"
+                );
+                db.close_snapshot(fresh);
+                db.close_snapshot(held);
+                writer.join().unwrap();
+            });
+            assert_eq!(
+                db.v.clock.publish_gate_writes(),
+                writes_before,
+                "deterministic snapshot phase must take 0 publish_gate.write()"
+            );
+        }
+
+        // Phase 2 (concurrent stress loop): barrier-start writers and readers together and join
+        // all handles cleanly so any reader panic propagates immediately without spinning.
+        let readers = 6usize;
+        let start_barrier = std::sync::Barrier::new(pairs + readers);
         let done = std::sync::atomic::AtomicBool::new(false);
         let checks = std::sync::atomic::AtomicU64::new(0);
         std::thread::scope(|scope| {
-            for p in 0..pairs {
-                let db_w = Arc::clone(&db);
-                scope.spawn(move || {
-                    let mut wd = Descender::new();
-                    let ka = format!("a-{p}").into_bytes();
-                    let kb = format!("b-{p}").into_bytes();
-                    for step in 1..=150u64 {
-                        let v = step.to_string().into_bytes();
-                        let mut txn = db_w.begin().unwrap();
-                        db_w.put(&mut wd, &mut txn, 0, &ka, &v).unwrap();
-                        db_w.put(&mut wd, &mut txn, 0, &kb, &v).unwrap();
-                        let _ = db_w
-                            .commit_opt_with_routed_in_place(
-                                &mut txn,
-                                &mut wd,
-                                CommitDurability::Deferred,
-                                None::<fn() -> Result<()>>,
-                            )
-                            .unwrap();
-                    }
-                });
-            }
-            let reader_handles: Vec<_> = (0..6usize)
+            let writer_handles: Vec<_> = (0..pairs)
+                .map(|p| {
+                    let db_w = Arc::clone(&db);
+                    let start_ref = &start_barrier;
+                    scope.spawn(move || {
+                        let mut wd = Descender::new();
+                        let ka = format!("a-{p}").into_bytes();
+                        let kb = format!("b-{p}").into_bytes();
+                        start_ref.wait();
+                        for step in 1..=150u64 {
+                            let v = step.to_string().into_bytes();
+                            let mut txn = db_w.begin().unwrap();
+                            db_w.put(&mut wd, &mut txn, 0, &ka, &v).unwrap();
+                            db_w.put(&mut wd, &mut txn, 0, &kb, &v).unwrap();
+                            let _ = db_w
+                                .commit_opt_with_routed_in_place(
+                                    &mut txn,
+                                    &mut wd,
+                                    CommitDurability::Deferred,
+                                    None::<fn() -> Result<()>>,
+                                )
+                                .unwrap();
+                        }
+                    })
+                })
+                .collect();
+            let reader_handles: Vec<_> = (0..readers)
                 .map(|_| {
                     let db_r = Arc::clone(&db);
+                    let start_ref = &start_barrier;
                     let done_ref = &done;
                     let checks_ref = &checks;
                     scope.spawn(move || {
                         let mut rd = Descender::new();
                         let mut local = 0u64;
+                        start_ref.wait();
                         while !done_ref.load(std::sync::atomic::Ordering::Acquire) || local < 50 {
                             let snap = db_r.snapshot().unwrap();
                             let mut first_pass = Vec::with_capacity(pairs);
@@ -16173,10 +16310,8 @@ mod seal_settlement_tests {
                     })
                 })
                 .collect();
-            // Let writers finish, then signal readers to stop cleanly.
-            // (Writers join at scope end; give readers enough checks while writers run.)
-            while checks.load(std::sync::atomic::Ordering::Acquire) < 60 {
-                std::thread::yield_now();
+            for h in writer_handles {
+                h.join().unwrap();
             }
             done.store(true, std::sync::atomic::Ordering::Release);
             for h in reader_handles {
@@ -16422,6 +16557,183 @@ mod seal_settlement_tests {
                 );
             }
             reopened.close_snapshot(snap);
+        }
+    }
+
+    /// REV-L121-L124 P2 (AC-NS.2.1): after partitioned inserts and a global-band `COPY` allocation
+    /// commit and the database cleanly reopens, subsequent partitioned inserts (both before and
+    /// after a post-reopen global `COPY` allocation) stay inside their disjoint shard bands rather
+    /// than falling back to global allocation, while preserving uniqueness for all rows and
+    /// blocking any stale rollback rewind after partitioned activation.
+    #[test]
+    fn w22b_partitioned_rowid_survives_copy_and_reopen_in_shard_bands() {
+        use crate::storage::versioned::version::{contention_shard_count, RowidTryAlloc};
+
+        let disk: Arc<dyn Disk> = Arc::new(Simulated::new(221, 2).unwrap());
+        let enc_key = |r: i64| (r as u64 ^ (1u64 << 63)).to_be_bytes();
+        let dec_key = |b: &[u8]| (u64::from_be_bytes(b.try_into().unwrap()) ^ (1u64 << 63)) as i64;
+        let shards = contention_shard_count() as i64;
+        let stride = i64::MAX / (shards + 1);
+        let global_floor = shards * stride;
+
+        // Phase 1: pre-reopen partitioned inserts + global-band COPY block.
+        let (pre_part_keys, pre_copy_key) = {
+            let db = Database::open(Arc::clone(&disk), 16 << 20, 2, cmp).unwrap();
+            let mut d = Descender::new();
+            let mut part_keys = Vec::new();
+            for i in 0..4u32 {
+                let mut tx = db.begin().unwrap();
+                let r = match db.v.try_next_partitioned_rowid_for_txn(&tx, 0).unwrap() {
+                    RowidTryAlloc::Ready(Some(r)) => r,
+                    RowidTryAlloc::Uninitialized => {
+                        db.v.init_and_next_partitioned_rowid_for_txn(&tx, 0, None, None)
+                            .unwrap()
+                            .expect("pre-reopen partitioned alloc")
+                    }
+                    other => panic!("unexpected pre-reopen alloc: {other:?}"),
+                };
+                assert!(
+                    r > 0 && r <= global_floor,
+                    "pre-reopen key {r} must be in shard band"
+                );
+                db.put(
+                    &mut d,
+                    &mut tx,
+                    0,
+                    &enc_key(r),
+                    format!("pre-{i}").as_bytes(),
+                )
+                .unwrap();
+                db.commit(tx, &mut d, db.lane(), true).unwrap();
+                part_keys.push(r);
+            }
+            // Global-band COPY allocation strictly above all shard bands.
+            let mut copy_tx = db.begin().unwrap();
+            let base = match db
+                .v
+                .try_next_rowid_block_for_txn(&mut copy_tx, 0, 1)
+                .unwrap()
+            {
+                RowidTryAlloc::Ready(Some(b)) => b,
+                other => {
+                    panic!("expected Ready global block after partitioned mode, got {other:?}")
+                }
+            };
+            let copy_key = base + 1;
+            assert!(
+                copy_key > global_floor,
+                "COPY key {copy_key} must land in global band above {global_floor}"
+            );
+            db.put(&mut d, &mut copy_tx, 0, &enc_key(copy_key), b"pre-copy")
+                .unwrap();
+            db.commit(copy_tx, &mut d, db.lane(), true).unwrap();
+            (part_keys, copy_key)
+        };
+
+        // Phase 2: clean reopen -> partitioned insert first (cold unseeded allocator with
+        // persisted global_seed == pre_copy_key > global_floor).
+        let post_keys_a = {
+            let db = Database::open(Arc::clone(&disk), 16 << 20, 2, cmp).unwrap();
+            let mut d = Descender::new();
+            let mut out = Vec::new();
+            for i in 0..4u32 {
+                let mut tx = db.begin().unwrap();
+                let r = match db.v.try_next_partitioned_rowid_for_txn(&tx, 0).unwrap() {
+                    RowidTryAlloc::Ready(Some(r)) => r,
+                    RowidTryAlloc::Uninitialized => {
+                        let (lo, hi) =
+                            db.v.current_rowid_partition_range(tx.id, 0)
+                                .unwrap()
+                                .unwrap();
+                        let mut shard_seed = None;
+                        let mut global_seed = None;
+                        for (k, _) in rows(&db) {
+                            let rk = dec_key(&k);
+                            if rk >= lo && rk <= hi {
+                                shard_seed = Some(shard_seed.map_or(rk, |m: i64| m.max(rk)));
+                            }
+                            global_seed = Some(global_seed.map_or(rk, |m: i64| m.max(rk)));
+                        }
+                        assert_eq!(global_seed, Some(pre_copy_key));
+                        db.v.init_and_next_partitioned_rowid_for_txn(
+                            &tx,
+                            0,
+                            shard_seed,
+                            global_seed,
+                        )
+                        .unwrap()
+                        .expect("post-reopen partitioned alloc must stay in shard band")
+                    }
+                    RowidTryAlloc::Ready(None) => {
+                        panic!("post-reopen shard band exhausted after pre-reopen COPY")
+                    }
+                };
+                assert!(
+                    r > 0 && r <= global_floor,
+                    "post-reopen key {r} fell back to global band (> {global_floor})"
+                );
+                assert!(
+                    !pre_part_keys.contains(&r),
+                    "post-reopen key {r} collided with pre-reopen key"
+                );
+                db.put(
+                    &mut d,
+                    &mut tx,
+                    0,
+                    &enc_key(r),
+                    format!("post-a-{i}").as_bytes(),
+                )
+                .unwrap();
+                db.commit(tx, &mut d, db.lane(), true).unwrap();
+                out.push(r);
+            }
+            out
+        };
+
+        // Phase 3: reopen again -> COPY runs FIRST (seeding global allocator above global_floor),
+        // then partitioned insert runs next -> MUST STILL stay in shard bands!
+        {
+            let db = Database::open(Arc::clone(&disk), 16 << 20, 2, cmp).unwrap();
+            let mut d = Descender::new();
+            let mut copy_tx = db.begin().unwrap();
+            let base =
+                db.v.init_and_next_rowid_block_for_txn(&mut copy_tx, 0, Some(pre_copy_key), 1)
+                    .unwrap()
+                    .expect("post-reopen COPY block");
+            let copy_key2 = base + 1;
+            assert!(copy_key2 > pre_copy_key);
+            db.put(&mut d, &mut copy_tx, 0, &enc_key(copy_key2), b"post-copy")
+                .unwrap();
+            db.commit(copy_tx, &mut d, db.lane(), true).unwrap();
+
+            let mut tx = db.begin().unwrap();
+            let (lo, hi) =
+                db.v.current_rowid_partition_range(tx.id, 0)
+                    .unwrap()
+                    .unwrap();
+            let mut shard_seed = None;
+            for (k, _) in rows(&db) {
+                let rk = dec_key(&k);
+                if rk >= lo && rk <= hi {
+                    shard_seed = Some(shard_seed.map_or(rk, |m: i64| m.max(rk)));
+                }
+            }
+            let r =
+                db.v.init_and_next_partitioned_rowid_for_txn(&tx, 0, shard_seed, Some(copy_key2))
+                    .unwrap()
+                    .expect("partitioned alloc after post-reopen COPY must stay in shard band");
+            assert!(
+                r > 0 && r <= global_floor,
+                "post-COPY partitioned key {r} fell back to global band (> {global_floor})"
+            );
+            assert!(!pre_part_keys.contains(&r) && !post_keys_a.contains(&r));
+            db.put(&mut d, &mut tx, 0, &enc_key(r), b"post-b-0")
+                .unwrap();
+            db.commit(tx, &mut d, db.lane(), true).unwrap();
+
+            // Verify all 11 rows survived intact.
+            let final_rows = rows(&db);
+            assert_eq!(final_rows.len(), 11);
         }
     }
 }

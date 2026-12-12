@@ -1873,6 +1873,68 @@ impl VersionedCursor {
         Ok(rowid)
     }
 
+    /// The largest committed rowid in `[lo, hi]` visible at `self.snap.start` without recording an
+    /// SSI range read, used to seed a shard's disjoint PostgreSQL anonymous-rowid band across
+    /// reopens and differing core counts.
+    fn largest_committed_rowid_in_range(&mut self, lo: i64, hi: i64) -> Result<Option<i64>> {
+        let _ = self.ensure_unsealed_visible_if_fresh()?;
+        let txn = self.txn.take();
+        let saved_snap = self.snap;
+        self.snap = saved_snap.committed_only();
+        let hi_key = rowid_key(hi);
+        let found = if self.speculative.is_some() {
+            self.speculative_last_before(&Point::Above(&hi_key), 1, false)
+        } else {
+            self.last_before(&Point::Above(&hi_key))
+        };
+        let rowid = match found {
+            Ok(true) => match self.rowid_now()? {
+                Some(r) if r >= lo && r <= hi => Ok(Some(r)),
+                _ => Ok(None),
+            },
+            Ok(false) => Ok(None),
+            Err(error) => Err(error),
+        };
+        self.snap = saved_snap;
+        self.txn = txn;
+        self.record_stale();
+        self.at = At::Nowhere;
+        rowid
+    }
+
+    /// Lock-free per-shard CAS allocation inside this thread's disjoint anonymous-rowid band for
+    /// keyless PostgreSQL heap tables (`no-shared-writes`), falling back cleanly to `Ok(None)`
+    /// under speculative execution or if the shard's `> 10^17` band is exhausted.
+    pub(crate) fn next_partitioned_rowid(&mut self) -> Result<Option<i64>> {
+        if self.speculative.is_some() {
+            return Ok(None);
+        }
+        let shared = self.txn()?;
+        let txn_id = {
+            let guard = shared.lock();
+            let txn = guard.as_ref().ok_or_else(ended)?;
+            match self
+                .db
+                .v
+                .try_next_partitioned_rowid_for_txn(txn, self.tree)?
+            {
+                RowidTryAlloc::Ready(opt) => return Ok(opt),
+                RowidTryAlloc::Uninitialized => txn.id,
+            }
+        };
+        let range = self.db.v.current_rowid_partition_range(txn_id, self.tree)?;
+        let shard_seed = match range {
+            Some((lo, hi)) => self.largest_committed_rowid_in_range(lo, hi)?,
+            None => None,
+        };
+        let global_seed = self.largest_committed_rowid()?;
+        let guard = shared.lock();
+        let txn = guard.as_ref().ok_or_else(ended)?;
+        self.db
+            .v
+            .init_and_next_partitioned_rowid_for_txn(txn, self.tree, shard_seed, global_seed)
+    }
+
     /// Lock-free monotonic rowid allocation backed by the table tree's per-tree `RowidAllocator`,
     /// lazily seeded once from committed rows without recording an SSI tail range read
     /// (`AC-NS.2.1`). Returns `Ok(None)` only at `i64::MAX` for random fallback.
