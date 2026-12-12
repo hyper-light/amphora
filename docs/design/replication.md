@@ -5033,11 +5033,16 @@ meanwhile, and on one host's shared drive those small waves' flushes queue ahead
   `F` = 4.3 ms and a LAN's 0.2 ms that models about 4,600 against 3,500 `tpcb_like` transactions a second at 32
   clients, and more lost across regions (modeled, not measured). The patch and its test are kept beside the
   measurements (`wall2b_gate_and_test.patch`).
-- **So the small rounds have another cause.** Each client's next commit reaches the leader later than the
-  hypothesis assumed. What to measure next: the `F_FULLFSYNC` count a transaction a member on this gate (W16D's
-  `libiotrace.dylib`, `analyze.py`), which says the round's real size; and where a client's time between its
-  answer and its next commit goes (each statement's read point, `leased_point` or a ReadIndex round, and the
-  executor threads at 32 connections).
+- **Traced: the rounds are the same size either way.** W16D's `libiotrace.dylib` over 4 s cells at load 5.4 to
+  5.7: the leader's `postgres-raft.log` took 0.492 `F_FULLFSYNC` a transaction on `5cb0e4e1` and 0.499 on the gate
+  for `tpcb_like` at 32 clients (148 and 163 a second), and 0.301 on both for `point_upsert` (250 and 276). A round
+  carries two to three transactions with the gate as without it, and the three members' flushes, about 205 a
+  second, keep the one drive busy. So at most two or three of the 32 clients reach the commit gate in a round. The
+  others wait upstream of it while the leader's actor and the PG shards sleep (`sample`: `Bell::wait` and
+  `kevent64` in nearly every sample). What to measure next is where a client's time between its answer and its
+  next commit goes: each statement's read point (`leased_point` or a ReadIndex round), the commit's own states
+  before it is proposed (`CommitState::RaftReadIndex`, `RaftOidFloor` in `postgres/execute.rs`), and the
+  executor at 32 connections.
 
 ### Falsified by
 
