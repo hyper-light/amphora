@@ -15861,8 +15861,9 @@ mod tests {
             self.wait_if_moving(relayed, pump);
             self.step();
         }
-        /// Owner `first` campaigns now, every clock standing still, and rounds go on until every
-        /// owner follows one leader with at least `applied` applied. Returns the leader's index.
+        /// Owner `first` campaigns now ([`Driven::campaign`]), and rounds go on, every clock
+        /// standing still, until every owner follows one leader with at least `applied` applied.
+        /// Returns the leader's index.
         fn elect(
             &mut self,
             pump: &mut Pump<'_>,
@@ -15870,14 +15871,20 @@ mod tests {
             first: usize,
             applied: u64,
         ) -> usize {
-            match self.owner_mut(first).clocked().campaign() {
-                // Members that opened with a term keep the window of the longest lease they may
-                // have granted (replication.md, "Decision (W16A-2)"), each from its first clock
-                // reading: every live member's starts now, and every clock here then moves just
-                // through that stated window, as the leases run on these clocks (`open`).
+            self.campaign(first).unwrap();
+            self.follow(pump, clients, applied)
+        }
+        /// Owner `owner` campaigns now, on its lease clock. A member that granted a lease, or that
+        /// opened with a term and so keeps the window of the longest lease it may have granted
+        /// (replication.md, "Decision (W16A-2)"), neither campaigns nor votes until it ends, and
+        /// the leases run on these clocks (`open`), which stand still here. On that refusal every
+        /// live member's window starts at its clock's reading now, every live clock moves just
+        /// through the stated window, and the owner campaigns again.
+        fn campaign(&mut self, owner: usize) -> Result<(), hyper_durable::ReplicaError> {
+            match self.owner_mut(owner).clocked().campaign() {
                 Err(hyper_durable::ReplicaError::Refused(hyper_raft::Error::Granted)) => {
                     let window = Duration::from_nanos(
-                        self.owner(first)
+                        self.owner(owner)
                             .replica
                             .core()
                             .raft
@@ -15885,19 +15892,18 @@ mod tests {
                             .lease_read
                             .map_or(0, |lease| lease.lease_duration_ns),
                     );
-                    for (owner, _) in self.owners.iter_mut().flatten() {
-                        owner.clocked();
+                    for (actor, _) in self.owners.iter_mut().flatten() {
+                        actor.clocked();
                     }
-                    for owner in 0..self.owners.len() {
-                        if self.owners.get(owner).is_some_and(Option::is_some) {
-                            self.advance(owner, window);
+                    for member in 0..self.owners.len() {
+                        if self.owners.get(member).is_some_and(Option::is_some) {
+                            self.advance(member, window);
                         }
                     }
-                    self.owner_mut(first).clocked().campaign().unwrap();
+                    self.owner_mut(owner).clocked().campaign()
                 }
-                campaigned => campaigned.unwrap(),
+                campaigned => campaigned,
             }
-            self.follow(pump, clients, applied)
         }
         /// Rounds, time standing still, until every owner follows one leader with at least
         /// `applied` applied, and each of them past its seed records a class its leader has
@@ -15984,7 +15990,8 @@ mod tests {
         /// lose its election: a change's way out, written after `to` was told to campaign, is an
         /// entry `to` lacks and the voters holding it refuse it their votes. An election timeout
         /// settles that on a running owner; here, with nobody leading and nothing moving, each
-        /// voter in turn campaigns.
+        /// voter in turn campaigns ([`Driven::campaign`], which moves every clock through the
+        /// leases the voters granted the old leader, as they end only as their clocks move).
         fn hand_off(
             &mut self,
             pump: &mut Pump<'_>,
@@ -15995,7 +16002,7 @@ mod tests {
             let id = u64::try_from(to + 1).unwrap();
             let term = self.owner(from).replica.term();
             self.owner_mut(from).replica.transfer(id).unwrap();
-            let (mut still, mut voter) = (0, 0);
+            let (mut still, mut voter, mut refused) = (0, 0, None);
             for _ in 0..ROUNDS {
                 let relayed = pump.drive_until(self.until());
                 self.wait_if_moving(relayed, pump);
@@ -16011,12 +16018,21 @@ mod tests {
                 still = if relayed == 0 { still + 1 } else { 0 };
                 if still >= 64 && states.iter().all(|s| s.leader == 0) {
                     still = 0;
-                    // One that can't lead refuses, and the next is asked.
-                    let _ = self.owner_mut(voter % clients.len()).replica.campaign();
+                    let owner = voter % clients.len();
+                    match self.campaign(owner) {
+                        Ok(()) => {}
+                        Err(hyper_durable::ReplicaError::Fenced(cause)) => {
+                            panic!("owner {owner} is fenced: {cause}")
+                        }
+                        // One that can't lead now refuses, and the next is asked.
+                        Err(refusal) => refused = Some((owner, refusal)),
+                    }
                     voter += 1;
                 }
             }
-            panic!("no lead after the hand-off in {ROUNDS} driven rounds");
+            panic!(
+                "no lead after the hand-off in {ROUNDS} driven rounds; last refused: {refused:?}"
+            );
         }
         /// Rounds, time standing still, until `answer` comes.
         fn answer<T>(
