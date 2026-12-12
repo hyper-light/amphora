@@ -1856,9 +1856,8 @@ struct PendingCompletedAck {
 
 struct Actor<F: BlockFile + 'static = LogDevice> {
     replica: Durable<F>,
-    // Keep the log owner and its exclusive lease until the replica has drained/dropped.
-    _log: hyper_log::Log<F>,
-    _log_owner: File,
+    // Dropped after the replica, whose group handle goes first.
+    log: MemberLog<F>,
     // Drop after the log writer has drained; reopen cannot race its final disk completion.
     _lease: Owned,
     changed: Arc<Changed>,
@@ -3766,6 +3765,33 @@ pub(crate) struct ReplicaOpen<'a> {
     pub until: Instant,
 }
 
+/// [`ReplicaOpen`] with its Raft log wherever it lives ([`RaftLog`]).
+pub(crate) struct MemberOpen<'a> {
+    pub path: &'a Path,
+    pub log: RaftLog<'a>,
+    pub config: ReplicaConfig,
+    pub durability: Durability,
+    pub policy: QuorumPolicy,
+    pub lease: Owned,
+    pub until: Instant,
+}
+
+impl<'a> From<ReplicaOpen<'a>> for MemberOpen<'a> {
+    fn from(open: ReplicaOpen<'a>) -> Self {
+        Self {
+            path: open.path,
+            log: RaftLog::Own(open.log_path),
+            config: open.config,
+            durability: open.durability,
+            policy: open.policy,
+            lease: open.lease,
+            until: open.until,
+        }
+    }
+}
+
+/// [`start_member`] on the member's own log at `log_path`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start(
     path: &Path,
@@ -3777,7 +3803,7 @@ pub(super) fn start(
     lease: Owned,
     until: Instant,
 ) -> Result<Client, Refusal> {
-    let (client, mut actor, receiver) = open_with_dialect(
+    start_member(
         ReplicaOpen {
             path,
             log_path,
@@ -3786,7 +3812,16 @@ pub(super) fn start(
             policy,
             lease,
             until,
-        },
+        }
+        .into(),
+        changed,
+    )
+}
+
+/// Opens a member of a replicated group on its log ([`RaftLog`]) and runs its owner on a thread.
+pub(super) fn start_member(open: MemberOpen<'_>, changed: Arc<Changed>) -> Result<Client, Refusal> {
+    let (client, mut actor, receiver) = open_with_dialect(
+        open,
         changed,
         Arc::new(Instant::now),
         Arc::new(hyper_rt::machine::clock::shard_clock_ns),
@@ -3803,7 +3838,7 @@ pub(super) fn start(
 /// (`postgres.db`) + `open.log_path` (`postgres-raft.log`).
 pub(crate) fn start_postgres(open: ReplicaOpen<'_>) -> Result<ReplicaHandle, Refusal> {
     let (client, mut actor, receiver) = open_with_dialect(
-        open,
+        open.into(),
         Arc::new(Changed::default()),
         Arc::new(Instant::now),
         Arc::new(hyper_rt::machine::clock::shard_clock_ns),
@@ -3842,7 +3877,8 @@ fn open(
             policy,
             lease,
             until,
-        },
+        }
+        .into(),
         changed,
         clock,
         lease_clock,
@@ -3863,15 +3899,15 @@ fn lease_clock_of(clock: &Clock) -> LeaseClock {
 }
 
 fn open_with_dialect(
-    open: ReplicaOpen<'_>,
+    open: MemberOpen<'_>,
     changed: Arc<Changed>,
     clock: Clock,
     lease_clock: LeaseClock,
     dialect: crate::db::MachineDialect,
 ) -> Result<(Client, Actor, mpsc::Receiver<Envelope>), Refusal> {
-    let ReplicaOpen {
+    let MemberOpen {
         path,
-        log_path,
+        log,
         config,
         durability,
         policy,
@@ -3883,9 +3919,22 @@ fn open_with_dialect(
     }
     validate(&config)?;
     validate_durability(&config, &durability)?;
-    let log_owner = exclusive_file_of(log_path, &lease)?;
-    let storage_before = versioned_storage_present(path)?;
-    let log = log_made_before_machine(log_path)?;
+    let opening = match log {
+        RaftLog::Own(log_path) => {
+            let log_owner = exclusive_file_of(log_path, &lease)?;
+            let storage_before = versioned_storage_present(path)?;
+            Opening::Own {
+                log_path,
+                log_owner,
+                storage_before,
+                log: log_made_before_machine(log_path)?,
+            }
+        }
+        RaftLog::Shared { opener, group, .. } => Opening::Shared {
+            opener: opener.clone(),
+            group,
+        },
+    };
     let machine = match crate::replication::Machine::open_with_dialect(
         path,
         ConfState {
@@ -3903,32 +3952,48 @@ fn open_with_dialect(
         Err(refused) => {
             // A log this open made goes again unless the machine made its storage before it
             // refused: that member opens again only with its log beside it (E2).
-            if log == ReplicaLog::Made && (storage_before || !versioned_storage_present(path)?) {
+            if let Opening::Own {
+                log_path,
+                storage_before,
+                log: ReplicaLog::Made,
+                ..
+            } = &opening
+                && (*storage_before || !versioned_storage_present(path)?)
+            {
                 std::fs::remove_file(log_path).map_err(unavailable)?;
                 sync_folder_of(log_path)?;
             }
             return Err(refused);
         }
     };
-    let log_len = match log {
-        ReplicaLog::Found(len) => len,
-        ReplicaLog::Made => 0,
-    };
-    // Streaming snapshots decouple full DB disk size from per-chunk RAM / `wire_room` (`AC-MB.1.2`):
-    // `image_cap` stays unbounded by `first.wire` while staging disk headroom (`flushing.image_disk`)
-    // and per-chunk RAM (`MIN_CHUNK_RAM_BYTES`) enforce both limits independently.
-    if log_len == 0 && machine.durable().index != 0 {
-        return Err(fenced("state exists but its replication log is missing"));
-    }
-    let file = open_raft_log_file(log_path, false)?;
-    let file = LogDevice {
-        file,
-        disk: disk_switch(log_path)?,
+    let log = match opening {
+        Opening::Own {
+            log_path,
+            log_owner,
+            log,
+            ..
+        } => {
+            let log_len = match log {
+                ReplicaLog::Found(len) => len,
+                ReplicaLog::Made => 0,
+            };
+            // Streaming snapshots decouple full DB disk size from per-chunk RAM / `wire_room`
+            // (`AC-MB.1.2`): `image_cap` stays unbounded by `first.wire` while staging disk
+            // headroom (`flushing.image_disk`) and per-chunk RAM (`MIN_CHUNK_RAM_BYTES`) enforce
+            // both limits independently.
+            if log_len == 0 && machine.durable().index != 0 {
+                return Err(fenced("state exists but its replication log is missing"));
+            }
+            LogOpen::Own {
+                file: log_device(log_path, false)?,
+                lease: log_owner,
+            }
+        }
+        Opening::Shared { opener, group } => LogOpen::Shared { opener, group },
     };
     open_on(
         machine,
-        log_owner,
-        file,
+        log,
         config,
         durability,
         policy,
@@ -3938,6 +4003,30 @@ fn open_with_dialect(
         clock,
         lease_clock,
     )
+}
+
+/// A member's log before its machine opens: its own, leased, found or made, its storage there
+/// before or not; or its group of its node's shared log.
+enum Opening<'a> {
+    Own {
+        log_path: &'a Path,
+        log_owner: File,
+        storage_before: bool,
+        log: ReplicaLog,
+    },
+    Shared {
+        opener: hyper_log::LogOpener<LogDevice>,
+        group: u128,
+    },
+}
+
+/// The system's device file at `log_path` under a replicated log, with its disk switch
+/// ([`set_disk`]): a member's own log, or a node's shared one (CP-T1.8).
+pub(crate) fn log_device(log_path: &Path, create: bool) -> Result<LogDevice, Refusal> {
+    Ok(LogDevice {
+        file: open_raft_log_file(log_path, create)?,
+        disk: disk_switch(log_path)?,
+    })
 }
 
 /// Each open replicated log's disk switch, by its path as the open resolved it (CP-T1.13,
@@ -4094,7 +4183,7 @@ pub(super) fn disk_held(log_path: &Path, until: Instant) -> Result<u64, Refusal>
 
 /// The system's device file under a member's log, and its disk switch ([`set_disk`]): every
 /// operation the file's own while the disk is there, one relaxed load past it.
-pub(super) struct LogDevice {
+pub struct LogDevice {
     file: DeviceFile,
     disk: Arc<DiskSwitch>,
 }
@@ -4306,7 +4395,100 @@ fn open_raft_log_file(log_path: &Path, create: bool) -> Result<DeviceFile, Refus
     }
 }
 
+/// Where a member's Raft log lives (CP-T1.8; docs/design/reshard.md, "One log per node").
+#[derive(Clone, Copy)]
+pub(crate) enum RaftLog<'a> {
+    /// The member's own log file, which its open makes and leases.
+    Own(&'a Path),
+    /// Group `group` of its node's shared log open at `path`, which the node made and leases.
+    Shared {
+        path: &'a Path,
+        opener: &'a hyper_log::LogOpener<LogDevice>,
+        group: u128,
+    },
+}
+
+impl<'a> RaftLog<'a> {
+    /// The file under the member's log: its own, or its node's.
+    pub(crate) fn path(&self) -> &'a Path {
+        match self {
+            Self::Own(path) | Self::Shared { path, .. } => path,
+        }
+    }
+
+    /// The same log, its file named by `path` (the open's resolved name for it).
+    pub(crate) fn at<'b>(self, path: &'b Path) -> RaftLog<'b>
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Own(_) => RaftLog::Own(path),
+            Self::Shared { opener, group, .. } => RaftLog::Shared {
+                path,
+                opener,
+                group,
+            },
+        }
+    }
+}
+
+/// A member's Raft log as its owner opens it: its own device and the file leasing it, or its
+/// group of its node's shared log.
+enum LogOpen<F: BlockFile + 'static> {
+    Own {
+        file: F,
+        lease: File,
+    },
+    Shared {
+        opener: hyper_log::LogOpener<F>,
+        group: u128,
+    },
+}
+
+/// What a member's owner holds of its Raft log until its replica has drained.
+enum MemberLog<F: BlockFile + 'static> {
+    /// Its own log, whose threads end as it drops, and the file leasing it.
+    Own {
+        log: hyper_log::Log<F>,
+        _lease: File,
+    },
+    /// Its node's shared log, which the node holds, leases and closes: the member's group handle
+    /// dropping lets go of its group alone.
+    Shared(hyper_log::LogOpener<F>),
+}
+
+impl<F: BlockFile + 'static> MemberLog<F> {
+    fn entry_room(&self) -> Result<usize, hyper_log::LogError> {
+        match self {
+            Self::Own { log, .. } => log.entry_room(),
+            Self::Shared(opener) => opener.entry_room(),
+        }
+    }
+}
+
 fn open_log<F: BlockFile + 'static>(
+    log: LogOpen<F>,
+    node_id: u64,
+    durable_index: u64,
+) -> Result<(MemberLog<F>, GroupStore<F>), Refusal> {
+    match log {
+        LogOpen::Own { file, lease } => {
+            let (log, group) = open_own_log(file, node_id, durable_index)?;
+            Ok((MemberLog::Own { log, _lease: lease }, group))
+        }
+        LogOpen::Shared { opener, group } => {
+            // E2 on a node's log: a member whose state exists finds its group there.
+            if durable_index != 0 && !opener.groups().map_err(unavailable)?.contains(&group) {
+                return Err(fenced("state exists but its replication log is missing"));
+            }
+            let store = GroupStore::claim(&opener, group).map_err(unavailable)?;
+            Ok((MemberLog::Shared(opener), store))
+        }
+    }
+}
+
+/// A member's own log on `file`, made or recovered, and its one group claimed.
+fn open_own_log<F: BlockFile + 'static>(
     file: F,
     node_id: u64,
     durable_index: u64,
@@ -4371,8 +4553,7 @@ fn slot_bounds(election_tick: usize, period: Duration) -> Result<super::slot::Bo
 #[allow(clippy::too_many_arguments)]
 fn open_on<F: BlockFile + 'static>(
     machine: crate::replication::Machine,
-    log_owner: File,
-    file: F,
+    log: LogOpen<F>,
     config: ReplicaConfig,
     durability: Durability,
     policy: QuorumPolicy,
@@ -4412,7 +4593,7 @@ fn open_on<F: BlockFile + 'static>(
     let durable_sub_gen = machine.storage().storage_gen();
     let initial_pitr_history = machine.pitr_history().to_vec();
     let initial_observed = machine.observed_causal_sec().saturating_mul(1_000_000);
-    let (log, group) = open_log(file, config.node_id, machine.durable().index)?;
+    let (log, group) = open_log(log, config.node_id, machine.durable().index)?;
     // The replica's resident bytes (its core's and its shell's) are held to the memory budget's
     // room for queues, the memory its core's limits are derived from (lane constants-20; was a
     // picked 512 MiB).
@@ -4526,8 +4707,7 @@ fn open_on<F: BlockFile + 'static>(
         sessions,
         ran: None,
         replica,
-        _log: log,
-        _log_owner: log_owner,
+        log,
         _lease: lease,
         changed,
         control: Arc::clone(&control),
@@ -11610,7 +11790,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         Ok(())
     }
     fn entry_room(&self, context: usize) -> Result<usize, Refusal> {
-        self._log
+        self.log
             .entry_room()
             .map_err(unavailable)?
             .checked_sub(hyper_durable::ENTRY_OVERHEAD)
@@ -16454,8 +16634,10 @@ mod tests {
             let lease_clock = super::lease_clock_of(&clock);
             let (client, actor, receiver) = super::open_on(
                 machine,
-                log_owner,
-                log,
+                super::LogOpen::Own {
+                    file: log,
+                    lease: log_owner,
+                },
                 ReplicaConfig {
                     node_id,
                     voters,
@@ -26307,8 +26489,10 @@ mod tests {
         };
         let (client, actor, _rx) = super::open_on(
             machine,
-            log_owner,
-            log_file,
+            super::LogOpen::Own {
+                file: log_file,
+                lease: log_owner,
+            },
             ReplicaConfig {
                 node_id: 1,
                 voters: vec![1],
@@ -30128,7 +30312,7 @@ mod tests {
         );
         switch.set(LogDisk::Back).unwrap();
 
-        let (log, group) = open_log(device, 1, 0).unwrap();
+        let (log, group) = open_own_log(device, 1, 0).unwrap();
         drop(group);
         let before = log.stats(None).unwrap();
         for index in 1..=4u64 {
@@ -30197,7 +30381,7 @@ mod tests {
         let base_file =
             DeviceFile::open(&path, true, CachingRequest::Buffered, base_align).unwrap();
         let base_layout = base_file.layout_block();
-        let (log, group) = open_log(base_file, 1, 0).unwrap();
+        let (log, group) = open_own_log(base_file, 1, 0).unwrap();
         drop(group);
         log.write(1, entry(1, 42)).unwrap();
         drop(log.close().unwrap());
@@ -30208,7 +30392,7 @@ mod tests {
             base_layout,
             "open_raft_log_file must preserve base Buffered layout_block"
         );
-        let (log, group) = open_log(upgraded, 1, 1).unwrap();
+        let (log, group) = open_own_log(upgraded, 1, 1).unwrap();
         drop(group);
         let read = log.entries(1, 1, 2, u64::MAX).unwrap();
         assert_eq!(read.len(), 1);
@@ -30219,7 +30403,7 @@ mod tests {
         let rolled_back =
             DeviceFile::open(&path, false, CachingRequest::Buffered, base_align).unwrap();
         assert_eq!(rolled_back.layout_block(), base_layout);
-        let (log, group) = open_log(rolled_back, 1, 2).unwrap();
+        let (log, group) = open_own_log(rolled_back, 1, 2).unwrap();
         drop(group);
         let read = log.entries(1, 1, 3, u64::MAX).unwrap();
         assert_eq!(read.len(), 2);
@@ -30231,14 +30415,14 @@ mod tests {
         let fresh_path = dir.path().join("fresh-rollback.log");
         let fresh = open_raft_log_file(&fresh_path, true).unwrap();
         assert_eq!(fresh.layout_block(), base_layout);
-        let (log, group) = open_log(fresh, 1, 0).unwrap();
+        let (log, group) = open_own_log(fresh, 1, 0).unwrap();
         drop(group);
         log.write(1, entry(1, 0x55)).unwrap();
         drop(log.close().unwrap());
         let base_reopen =
             DeviceFile::open(&fresh_path, false, CachingRequest::Buffered, base_align).unwrap();
         assert_eq!(base_reopen.layout_block(), base_layout);
-        let (log, group) = open_log(base_reopen, 1, 1).unwrap();
+        let (log, group) = open_own_log(base_reopen, 1, 1).unwrap();
         drop(group);
         let read = log.entries(1, 1, 2, u64::MAX).unwrap();
         assert_eq!(read.len(), 1);
@@ -30256,7 +30440,7 @@ mod tests {
                 continue;
             }
             assert_eq!(created.layout_block(), layout);
-            let (log, group) = open_log(created, 1, 0).unwrap();
+            let (log, group) = open_own_log(created, 1, 0).unwrap();
             drop(group);
             log.write(1, entry(1, 0x42)).unwrap();
             drop(log.close().unwrap());
@@ -30266,14 +30450,14 @@ mod tests {
                 DeviceFile::open(&p, false, CachingRequest::PreferDirect, base_align).unwrap();
             assert_eq!(mismatched.layout_block(), base_align);
             assert!(
-                open_log(mismatched, 1, 1).is_err(),
+                open_own_log(mismatched, 1, 1).is_err(),
                 "mismatched 4 KiB direct open must not accept a {block_bytes}-byte log"
             );
 
             // Reopening with the preserved `layout` succeeds, reads entry 1, and appends entry 2.
             let direct = DeviceFile::open(&p, false, CachingRequest::PreferDirect, layout).unwrap();
             assert_eq!(direct.layout_block(), layout);
-            let (log, group) = open_log(direct, 1, 1).unwrap();
+            let (log, group) = open_own_log(direct, 1, 1).unwrap();
             drop(group);
             let read = log.entries(1, 1, 2, u64::MAX).unwrap();
             assert_eq!(read.len(), 1);
@@ -30283,7 +30467,7 @@ mod tests {
 
             let reopened =
                 DeviceFile::open(&p, false, CachingRequest::PreferDirect, layout).unwrap();
-            let (log, group) = open_log(reopened, 1, 2).unwrap();
+            let (log, group) = open_own_log(reopened, 1, 2).unwrap();
             drop(group);
             let read = log.entries(1, 1, 3, u64::MAX).unwrap();
             assert_eq!(read.len(), 2);

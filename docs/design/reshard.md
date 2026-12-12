@@ -1137,11 +1137,11 @@ files (`54` at `N = 18`) serialized 54 independent `F_FULLFSYNC` streams on one 
 
 ### Architecture
 
-Built today: the `GroupRouter`, the per-group pipelines, `xgroup::sql::Cluster` and
-`SharedNodeLogs` with its openers. Planned, not wired: live groups still open one `raft.log` per
-member (`ReplicatedGroup::open_member` calls `Database::open_replicated_with_policy`), so the
-diagram's `SharedNodeLogs` edges and the PostgreSQL sessions as clients are the target integration,
-and the daemon opens its own replicated PostgreSQL group (`daemon.rs`).
+Built today: the `GroupRouter`, the per-group pipelines, `xgroup::sql::Cluster`, `SharedNodeLogs`
+and, since W21A, live groups on it: a cluster opened with `ReplicatedGroups::open_shared_logs`
+opens every member on its group of its node's shared log (see "One log per node" below), so a
+3-node cluster keeps three log files whatever `N` is. Planned, not wired: the PostgreSQL sessions
+as clients; the daemon opens its own replicated PostgreSQL group (`daemon.rs`).
 
 ```mermaid
 flowchart LR
@@ -1149,26 +1149,51 @@ flowchart LR
     R -->|"single-group SQL"| P0["Group 0 Flat-Combining Pipeline"]
     R -->|"single-group SQL"| P1["Group 1..N-1 Flat-Combining Pipelines"]
     R -->|"multi-group 2PC"| XG["xgroup::sql::Cluster"]
-    P0 -.->|planned| L1["Node 1 SharedNodeLogs (1 hyper_log::Log, 2 threads)"]
-    P0 -.->|planned| L2["Node 2 SharedNodeLogs (1 hyper_log::Log, 2 threads)"]
-    P1 -.->|planned| L2
-    P1 -.->|planned| L3["Node 3 SharedNodeLogs (1 hyper_log::Log, 2 threads)"]
+    P0 -->|"member's GroupStore"| L1["Node 1 SharedNodeLogs (1 hyper_log::Log, 2 threads)"]
+    P0 -->|"member's GroupStore"| L2["Node 2 SharedNodeLogs (1 hyper_log::Log, 2 threads)"]
+    P1 -->|"member's GroupStore"| L2
+    P1 -->|"member's GroupStore"| L3["Node 3 SharedNodeLogs (1 hyper_log::Log, 2 threads)"]
     L1 -->|"1 F_FULLFSYNC / frame for all N groups"| D1["node-1/shared-raft.log"]
     L2 -->|"1 F_FULLFSYNC / frame for all N groups"| D2["node-2/shared-raft.log"]
     L3 -->|"1 F_FULLFSYNC / frame for all N groups"| D3["node-3/shared-raft.log"]
 ```
 
 - **Shared per-node WAL pool (`groups::SharedNodeLogs`, `SharedLogConfig::for_nodes`, `ReplicatedGroups::open_shared_logs`):**
-  Opens exactly **one** `hyper_log::Log<DeviceFile>` per voter node under
+  Opens exactly **one** `hyper_log::Log<LogDevice>` per voter node under
   `<data_dir>/node-<id>/shared-raft.log` (`3` logs total across 3 nodes regardless of `N = 1..18+`),
   deriving all segment, retention, cache, and queue parameters strictly via
-  `hyper_log::Config::derive(&Facts)` from `DeviceFile::layout_block()`, process memory limits
-  (`crate::memory::limit`), and `max_groups` (zero picked constants). Exposes
-  `SharedNodeLogs::opener(node)` / `ReplicatedGroups::node_log_opener(node)` (`LogOpener<DeviceFile>`)
-  and `claim_group(node, group)` (`GroupLog<DeviceFile>`) for the planned
-  `Database::open_replicated_on_shared_log` (not built yet). `open_shared_logs` refuses, before it
-  opens any log file, a cluster configuration `open` refuses, shared logs whose voters are not the
-  cluster's, and shared logs admitting fewer groups than the cluster runs.
+  `hyper_log::Config::derive(&Facts)` from the device's `layout_block()`, process memory limits
+  (`crate::memory::limit`), and `max_groups` (zero picked constants). `LogDevice` is the device a
+  member's own log runs on too (`database::replicated::log_device`), so a fire drill's
+  `Database::set_log_disk(<node>/shared-raft.log, ..)` cuts or hangs the disk under every group on
+  that node. The pool holds each node log's exclusive lease (`database::exclusive_file`), and
+  exposes `SharedNodeLogs::opener(node)` / `ReplicatedGroups::node_log_opener(node)`
+  (`LogOpener<LogDevice>`), `claim_group(node, group)` (`GroupLog<LogDevice>`), and
+  `close_node(node)` / `reopen_node(node)`. `open_shared_logs` refuses, before it opens any log
+  file, a cluster configuration `open` refuses, shared logs whose voters are not the cluster's, and
+  shared logs admitting fewer groups than the cluster runs.
+- **One log per node: members on their node's shared log (W21A, built).** A member's Raft log is
+  a `database::replicated::RaftLog`: `Own(path)`, its own file, which its open makes and leases
+  (every single-group open, and `ReplicatedGroups::open`), or `Shared { path, opener, group }`,
+  group `GroupId + 1` of its node's shared log. Both go through one open
+  (`Database::open_replicated_on` -> `replicated::start_member` -> `open_with_dialect` ->
+  `open_log`); the shared arm makes no file, takes no lease of its own, and claims its group
+  (`GroupStore::claim(opener, group)`) instead of a log's group `1`. Its entry room is the shared
+  log's (`MemberLog::entry_room`), so `SharedLogConfig::largest_entry` bounds a member's proposal.
+  - *State without its log fails closed:* a member whose machine has durable state (`durable.index
+    != 0`) and whose group the node's log does not hold is fenced ("state exists but its
+    replication log is missing"), as a member whose own log file is empty is.
+  - *One group's drop lets go of that group alone:* the owner drops its `GroupStore` (its
+    `GroupLog` claim) first and holds only the opener after, so sibling groups on the node's log
+    keep running; the node's log, its threads and its lease belong to `SharedNodeLogs`.
+  - *Node stop and restart:* `ReplicatedGroups::stop_node` drops the node's members in every group
+    and then closes that node's log (`SharedNodeLogs::close_node`: the log's threads joined, its
+    file and lease let go); `restart_node` reopens the log from disk first (`reopen_node`:
+    hyper-log recovery of every group's records), then reopens each member, whose open waits on its
+    predecessor's database lease, so a member reopens only after its old owner — its group claim
+    included — has drained.
+  - *Not built:* charging each group's share of the node log's cache and disk budget to the
+    member's own memory budget (the node log's `cache_bytes` is charged once, per node).
 - **Lock-free `GroupRouter` hot path & zero-alloc streaming routing (`groups.rs`):**
   - `position_of_row_key(namespace, family, key)` computes the exact FNV-1a + `fmix64` hash of
     `reshard::row_key` in one streaming pass with zero heap allocations.
@@ -1201,8 +1226,8 @@ flowchart LR
   admission when its participant no longer holds the span (the coordinator's `Route` is
   infallible; making it fallible reaches callers outside the Multi-Raft lane).
 - **`PgRuntime` Multi-Raft wiring path (planned, not built):**
-  1. `daemon.rs` opens one `SharedNodeLogs` per node (`<pg_data>/node-<id>/shared-raft.log`) and
-     passes `node_log_opener(node)` into `ReplicatedGroups::open_shared_logs(...)`.
+  1. `daemon.rs` opens its groups with `ReplicatedGroups::open_shared_logs(...)`, one shared log per
+     node (`<pg_data>/node-<id>/shared-raft.log`).
   2. Each `PgSession` caches a `GroupRouter` snapshot refreshed when `directory.generation()`
      advances (`Refused::Away` triggers refresh and single retry before replying).
   3. Partitioned single-group prepared `INSERT`/`UPDATE`/`DELETE`/`SELECT` routes directly through

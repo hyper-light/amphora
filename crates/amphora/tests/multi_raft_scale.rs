@@ -67,6 +67,37 @@ fn open_cluster(
     group_count: usize,
     durability: Durability,
 ) -> ReplicatedGroups {
+    open_cluster_on(dir, group_count, durability, Logs::PerMember)
+}
+
+/// Where a cluster's members keep their Raft logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Logs {
+    /// Each member its own log file (`node-<id>/group-<g>/raft.log`).
+    PerMember,
+    /// Each node one log every group on it shares (`shared-wal/node-<id>/shared-raft.log`).
+    SharedPerNode,
+}
+
+impl Logs {
+    fn label(self) -> &'static str {
+        match self {
+            Self::PerMember => "per_member",
+            Self::SharedPerNode => "shared_per_node",
+        }
+    }
+}
+
+/// The largest entry the shared logs of these tests admit: a 256-row batch with its stamp and
+/// framing fits several times over.
+const SHARED_LARGEST_ENTRY: usize = 1 << 20;
+
+fn open_cluster_on(
+    dir: &std::path::Path,
+    group_count: usize,
+    durability: Durability,
+    logs: Logs,
+) -> ReplicatedGroups {
     let cfg = ReplicatedGroupsConfig {
         data_dir: dir.to_path_buf(),
         voters: voters_3(),
@@ -74,7 +105,21 @@ fn open_cluster(
         durability,
         policy: QuorumPolicy::default(),
     };
-    ReplicatedGroups::open(cfg, deadline(60)).expect("open multi-raft cluster")
+    match logs {
+        Logs::PerMember => ReplicatedGroups::open(cfg, deadline(60)),
+        Logs::SharedPerNode => ReplicatedGroups::open_shared_logs(
+            cfg,
+            SharedLogConfig::for_nodes(
+                dir.join("shared-wal"),
+                voters_3(),
+                group_count,
+                SHARED_LARGEST_ENTRY,
+                LogWaits::Never,
+            ),
+            deadline(60),
+        ),
+    }
+    .expect("open multi-raft cluster")
 }
 
 /// CP-T1.8 / CP-T1.9: 3-node, 9-group Multi-Raft cluster spreads leaders evenly (`3, 3, 3`),
@@ -509,8 +554,183 @@ fn multi_raft_leader_failover_and_node_restart_preserves_all_committed_writes() 
     assert_eq!(checked_on_node1, 6);
 }
 
+/// Every file named `name` under `root`, walked with a bounded work list (no recursion).
+fn files_named(root: &std::path::Path, name: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.file_name().and_then(|n| n.to_str()) == Some(name) {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// CP-T1.8 (`docs/design/reshard.md`, "One log per node"): a cluster opened on shared logs keeps
+/// every group's Raft log in its node's one log — three log files for six groups on three
+/// nodes, no member log of its own. Stopping a node drops all six of its members and closes its
+/// log; restarting it reopens that one log from disk and recovers all six groups: every write
+/// committed before and while it was down reads back, on it too, and it commits again.
+#[test]
+fn multi_raft_shared_log_creates_only_one_wal_per_node_and_recovers_all_groups_on_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let groups = 6usize;
+    let cfg = ReplicatedGroupsConfig {
+        data_dir: dir.path().join("groups"),
+        voters: voters_3(),
+        group_count: groups,
+        durability: Durability::Persisted,
+        policy: QuorumPolicy::default(),
+    };
+    let shared_cfg = SharedLogConfig::for_nodes(
+        dir.path().join("shared-wal"),
+        voters_3(),
+        groups,
+        256 * 1024,
+        LogWaits::Never,
+    );
+    let cluster = ReplicatedGroups::open_shared_logs(cfg, shared_cfg, deadline(60)).unwrap();
+    let shared = Arc::clone(cluster.shared_logs().unwrap());
+
+    assert_eq!(
+        files_named(dir.path(), "raft.log"),
+        Vec::<PathBuf>::new(),
+        "no member keeps a log file of its own"
+    );
+    assert_eq!(
+        files_named(dir.path(), "shared-raft.log"),
+        voters_3()
+            .iter()
+            .map(|n| dir
+                .path()
+                .join("shared-wal")
+                .join(format!("node-{}", n.0))
+                .join("shared-raft.log"))
+            .collect::<Vec<_>>(),
+        "one log per node"
+    );
+    for g in 0..6u64 {
+        for node in voters_3() {
+            assert!(
+                cluster
+                    .member_database(GroupId(g), node)
+                    .unwrap()
+                    .replica()
+                    .is_some()
+            );
+        }
+    }
+
+    let router = cluster.router();
+    let mut expected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut touched = BTreeSet::new();
+    for i in 0..60u64 {
+        let k = format!("s1-k-{i:04}").into_bytes();
+        let v = format!("s1-v-{i:04}").into_bytes();
+        let (gid, _) = router
+            .put_record("app", "kv", &k, &v, deadline(20))
+            .unwrap();
+        touched.insert(gid);
+        expected.insert(k, v);
+    }
+    assert_eq!(touched.len(), groups, "non-vacuity: every group commits");
+
+    let node1_before: Vec<WeakDatabase> = (0..6u64)
+        .map(|g| {
+            cluster
+                .member_database(GroupId(g), NodeId(1))
+                .unwrap()
+                .downgrade()
+        })
+        .collect();
+    assert_eq!(cluster.stop_node(NodeId(1)).unwrap(), groups);
+    assert_eq!(
+        node1_before
+            .iter()
+            .filter(|db| db.upgrade().is_some())
+            .count(),
+        0,
+        "a stopped node's databases are all dropped"
+    );
+    assert_eq!(shared.node_count(), 2, "the stopped node's log is closed");
+    assert!(shared.opener(NodeId(1)).is_none());
+    let failover = cluster.wait_all_leaders(deadline(30)).unwrap();
+    assert!(failover.values().all(|&n| n != NodeId(1)), "{failover:?}");
+
+    let mut touched_down = BTreeSet::new();
+    for i in 0..60u64 {
+        let k = format!("s2-k-{i:04}").into_bytes();
+        let v = format!("s2-v-{i:04}").into_bytes();
+        let (gid, _) = router
+            .put_record("app", "kv", &k, &v, deadline(20))
+            .unwrap();
+        touched_down.insert(gid);
+        expected.insert(k, v);
+    }
+    assert_eq!(touched_down.len(), groups);
+
+    assert_eq!(
+        cluster.restart_node(NodeId(1), deadline(60)).unwrap(),
+        groups
+    );
+    assert_eq!(shared.node_count(), 3, "the node's one log reopened");
+    let _ = cluster.rebalance_leaders(deadline(30)).unwrap();
+    let recovered = cluster.leader_distribution(deadline(30)).unwrap();
+    assert_eq!(recovered.get(&NodeId(1)), Some(&2), "{recovered:?}");
+
+    for i in 0..30u64 {
+        let k = format!("s3-k-{i:04}").into_bytes();
+        let v = format!("s3-v-{i:04}").into_bytes();
+        router
+            .put_record("app", "kv", &k, &v, deadline(20))
+            .unwrap();
+        expected.insert(k, v);
+    }
+    for (k, v) in &expected {
+        let (_, row) = router.get_record("app", "kv", k, deadline(20)).unwrap();
+        assert_eq!(row.expect("committed key survives the restart").value, *v);
+    }
+    // Node 1's own replica of each group, opened again on its node's log, holds that group's keys
+    // and no other group's.
+    let mut checked = 0usize;
+    for g in 0..6u64 {
+        let gid = GroupId(g);
+        let ns = cluster
+            .member_database(gid, NodeId(1))
+            .unwrap()
+            .namespace("app")
+            .unwrap();
+        for (k, v) in &expected {
+            let own = cluster
+                .route_key(&reshard::row_key("app", "kv", k).unwrap())
+                .unwrap()
+                == gid;
+            let got = ns
+                .get("kv", k, Consistency::Linearizable, deadline(20))
+                .unwrap();
+            if own {
+                assert_eq!(got.expect("its group's key").value, *v);
+                checked += 1;
+            } else {
+                assert!(got.is_none(), "group {g} holds another group's key");
+            }
+        }
+    }
+    assert_eq!(checked, expected.len());
+    assert_eq!(files_named(dir.path(), "raft.log"), Vec::<PathBuf>::new());
+}
+
 #[derive(Debug)]
 struct ScaleMeasurement {
+    logs: Logs,
+    log_files: usize,
+    shared_flushes: Option<u64>,
     durability: &'static str,
     groups: usize,
     mode: &'static str,
@@ -527,16 +747,23 @@ struct ScaleMeasurement {
 }
 
 fn run_scaling_point(
+    logs: Logs,
     durability: Durability,
-    durability_label: &'static str,
     groups: usize,
     writers_per_group: usize,
     batch_rows: usize,
     mode: &'static str,
     measure_window: Duration,
 ) -> ScaleMeasurement {
+    let durability_label = match durability {
+        Durability::Persisted => "persisted",
+        Durability::Replicated(_) => "replicated",
+    };
     let dir = tempfile::tempdir().unwrap();
-    let cluster = open_cluster(dir.path(), groups, durability);
+    let cluster = open_cluster_on(dir.path(), groups, durability, logs);
+    let flushes_before = cluster
+        .shared_logs()
+        .map(|shared| shared.total_flushes().unwrap());
     let dist = cluster.leader_distribution(deadline(30)).unwrap();
     if groups.is_multiple_of(3) {
         let want = groups / 3;
@@ -673,6 +900,16 @@ fn run_scaling_point(
         .max(1e-6);
     let commits_done = total_commits.load(Ordering::Relaxed);
     let rows_done = total_rows.load(Ordering::Relaxed);
+    let shared_flushes = flushes_before.map(|before| {
+        cluster
+            .shared_logs()
+            .unwrap()
+            .total_flushes()
+            .unwrap()
+            .saturating_sub(before)
+    });
+    let log_files = files_named(dir.path(), "raft.log").len()
+        + files_named(dir.path(), "shared-raft.log").len();
 
     // Prove work actually committed and reads back on every group!
     let mut verified_rows: i64 = 0;
@@ -715,6 +952,9 @@ fn run_scaling_point(
     let leaders = dist.into_iter().map(|(n, c)| (n.0, c)).collect();
 
     let m = ScaleMeasurement {
+        logs,
+        log_files,
+        shared_flushes,
         durability: durability_label,
         groups,
         mode,
@@ -730,7 +970,10 @@ fn run_scaling_point(
         leaders,
     };
     eprintln!(
-        "multi_raft_scale durability={} mode={} N={} wpg={} batch={} commits={} rows={} elapsed={:.3}s commits/s={:.1} rows/s={:.1} p50={}us p99={}us leaders={:?}",
+        "multi_raft_scale logs={} log_files={} shared_flushes={:?} durability={} mode={} N={} wpg={} batch={} commits={} rows={} elapsed={:.3}s commits/s={:.1} rows/s={:.1} p50={}us p99={}us leaders={:?}",
+        m.logs.label(),
+        m.log_files,
+        m.shared_flushes,
         m.durability,
         m.mode,
         m.groups,
@@ -786,8 +1029,8 @@ fn multi_raft_horizontal_scaling_n_1_3_9_18() {
             16
         };
         results.push(run_scaling_point(
+            Logs::PerMember,
             replicated_3(),
-            "replicated",
             n,
             wpg,
             1,
@@ -798,8 +1041,8 @@ fn multi_raft_horizontal_scaling_n_1_3_9_18() {
             // Multi-row single-group atomic SQL batch (64 rows per VALUES batch).
             let batch_wpg = if n >= 18 { 4 } else { 8 };
             results.push(run_scaling_point(
+                Logs::PerMember,
                 replicated_3(),
-                "replicated",
                 n,
                 batch_wpg,
                 64,
@@ -819,8 +1062,8 @@ fn multi_raft_horizontal_scaling_n_1_3_9_18() {
             16
         };
         results.push(run_scaling_point(
+            Logs::PerMember,
             Durability::Persisted,
-            "persisted",
             n,
             wpg,
             1,
@@ -830,8 +1073,8 @@ fn multi_raft_horizontal_scaling_n_1_3_9_18() {
         if full_sweep {
             let batch_wpg = if n >= 18 { 4 } else { 8 };
             results.push(run_scaling_point(
+                Logs::PerMember,
                 Durability::Persisted,
-                "persisted",
                 n,
                 batch_wpg,
                 64,
@@ -859,36 +1102,110 @@ fn multi_raft_horizontal_scaling_n_1_3_9_18() {
     );
 
     if let Some(dir) = metrics_dir {
-        std::fs::create_dir_all(&dir).unwrap();
-        let out_path = dir.join("scaling.jsonl");
-        let mut file = std::fs::File::create(&out_path).unwrap();
-        for m in &results {
-            let leaders_json: String = m
-                .leaders
-                .iter()
-                .map(|(k, v)| format!("\"{k}\":{v}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            writeln!(
-                file,
-                "{{\"durability\":\"{}\",\"mode\":\"{}\",\"groups\":{},\"writers_per_group\":{},\"batch_rows\":{},\"total_commits\":{},\"total_rows\":{},\"elapsed_s\":{:.6},\"commits_per_sec\":{:.2},\"rows_per_sec\":{:.2},\"p50_us\":{},\"p99_us\":{},\"leaders\":{{{}}}}}",
-                m.durability,
-                m.mode,
-                m.groups,
-                m.writers_per_group,
-                m.batch_rows,
-                m.total_commits,
-                m.total_rows,
-                m.elapsed_s,
-                m.commits_per_sec,
-                m.rows_per_sec,
-                m.p50_us,
-                m.p99_us,
-                leaders_json
-            )
-            .unwrap();
+        write_scaling_jsonl(&dir.join("scaling.jsonl"), &results);
+    }
+}
+
+fn write_scaling_jsonl(out_path: &std::path::Path, results: &[ScaleMeasurement]) {
+    if let Some(dir) = out_path.parent() {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let mut file = std::fs::File::create(out_path).unwrap();
+    for m in results {
+        let leaders_json: String = m
+            .leaders
+            .iter()
+            .map(|(k, v)| format!("\"{k}\":{v}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let flushes = m
+            .shared_flushes
+            .map_or_else(|| "null".to_owned(), |f| f.to_string());
+        writeln!(
+            file,
+            "{{\"logs\":\"{}\",\"log_files\":{},\"shared_flushes\":{},\"durability\":\"{}\",\"mode\":\"{}\",\"groups\":{},\"writers_per_group\":{},\"batch_rows\":{},\"total_commits\":{},\"total_rows\":{},\"elapsed_s\":{:.6},\"commits_per_sec\":{:.2},\"rows_per_sec\":{:.2},\"p50_us\":{},\"p99_us\":{},\"leaders\":{{{}}}}}",
+            m.logs.label(),
+            m.log_files,
+            flushes,
+            m.durability,
+            m.mode,
+            m.groups,
+            m.writers_per_group,
+            m.batch_rows,
+            m.total_commits,
+            m.total_rows,
+            m.elapsed_s,
+            m.commits_per_sec,
+            m.rows_per_sec,
+            m.p50_us,
+            m.p99_us,
+            leaders_json
+        )
+        .unwrap();
+    }
+    file.sync_all().unwrap();
+}
+
+/// CP-T1.8 / CP-T1.9 (`docs/design/reshard.md`, "One log per node"): live end-to-end
+/// `ReplicatedGroups` — real `Database`, `Versioned`, hyper-raft — on one shared log per node,
+/// against the same harness on one log per member. Every point's measured rows read back on
+/// every group, and a shared-log cluster keeps exactly three log files whatever `N` is; a
+/// member-log cluster keeps `3 * N`.
+///
+/// When `AMPHORA_MULTI_RAFT_METRICS_DIR` is set, sweeps `N = 1, 3, 9, 18` under both
+/// durabilities at 64- and 256-row batches on both log layouts and writes `scaling_e2e.jsonl`
+/// there; otherwise runs `N = 1, 3` persisted 64-row batches on both layouts.
+#[test]
+fn multi_raft_end_to_end_shared_wal_scaling_n_1_3_9_18() {
+    let metrics_dir = std::env::var("AMPHORA_MULTI_RAFT_METRICS_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let full_sweep = metrics_dir.is_some();
+    let window = if full_sweep {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_millis(600)
+    };
+    let ns: &[usize] = if full_sweep { &[1, 3, 9, 18] } else { &[1, 3] };
+    let batches: &[(usize, &'static str)] = if full_sweep {
+        &[(64, "batch64"), (256, "batch256")]
+    } else {
+        &[(64, "batch64")]
+    };
+    let durabilities = if full_sweep {
+        vec![Durability::Persisted, replicated_3()]
+    } else {
+        vec![Durability::Persisted]
+    };
+    let mut results = Vec::new();
+    for durability in &durabilities {
+        for &(batch, mode) in batches {
+            for &n in ns {
+                for logs in [Logs::SharedPerNode, Logs::PerMember] {
+                    let m = run_scaling_point(logs, durability.clone(), n, 4, batch, mode, window);
+                    let want = match logs {
+                        Logs::SharedPerNode => 3,
+                        Logs::PerMember => 3 * n,
+                    };
+                    assert_eq!(m.log_files, want, "{logs:?} at N={n}");
+                    assert!(
+                        m.total_rows > 0,
+                        "non-vacuity: {logs:?} N={n} committed rows"
+                    );
+                    if logs == Logs::SharedPerNode {
+                        assert!(
+                            m.shared_flushes.unwrap() > 0,
+                            "non-vacuity: the shared logs flushed"
+                        );
+                    }
+                    results.push(m);
+                }
+            }
         }
-        file.sync_all().unwrap();
+    }
+    if let Some(dir) = metrics_dir {
+        write_scaling_jsonl(&dir.join("scaling_e2e.jsonl"), &results);
     }
 }
 
@@ -1130,7 +1447,7 @@ fn run_wal_quorum_point(
     };
 
     let logs_total = if shared_per_node { 3 } else { 3 * groups };
-    let mut group_openers: Vec<[hyper_log::LogOpener<hyper_block::file::DeviceFile>; 3]> =
+    let mut group_openers: Vec<[hyper_log::LogOpener<amphora::database::LogDevice>; 3]> =
         Vec::with_capacity(groups);
     if let Some(ref pool) = shared_pool {
         for _ in 0..groups {

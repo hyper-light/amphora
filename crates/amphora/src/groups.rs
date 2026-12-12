@@ -24,14 +24,14 @@ use std::time::{Duration, Instant};
 use amphora_api::replication::{Durability, QuorumPolicy, ReplicaConfig};
 use amphora_api::{Consistency, Records as _, Refusal, Rev, Row, SqlResult, Statement, Tx, Write};
 use amphora_engine::storage::MachineProfile;
-use hyper_block::buf::Alignment;
-use hyper_block::file::{Caching, CachingRequest, DeviceFile};
+use hyper_block::block::BlockFile;
 use hyper_log::{
     Config as HyperLogConfig, Facts as HyperLogFacts, GroupLog, Log as HyperLog, LogOpener,
     LogStats, Waits as HyperLogWaits,
 };
 
-use crate::database::{AnswerMax, Database, WeakDatabase};
+use crate::database::replicated::RaftLog;
+use crate::database::{AnswerMax, Database, LogDevice, WeakDatabase};
 use crate::meter::Counters;
 use crate::placement::copyset::{DomainKind, FailureDomain};
 use crate::placement::shard_manager::{
@@ -1349,25 +1349,6 @@ impl SharedLogConfig {
     }
 }
 
-fn open_shared_log_device(log_path: &Path, create: bool) -> Result<DeviceFile, Refusal> {
-    let min_block = Alignment::new(4096)
-        .map_err(|e| Refusal::Unavailable(format!("shared log alignment: {e}")))?;
-    let buffered = DeviceFile::open(log_path, create, CachingRequest::Buffered, min_block)
-        .map_err(|e| {
-            Refusal::Unavailable(format!("opening shared log {}: {e}", log_path.display()))
-        })?;
-    let layout = buffered.layout_block();
-    if layout < min_block {
-        return Ok(buffered);
-    }
-    match DeviceFile::open(log_path, false, CachingRequest::PreferDirect, layout) {
-        Ok(direct) if direct.caching() == Caching::Direct && direct.layout_block() == layout => {
-            Ok(direct)
-        }
-        _ => Ok(buffered),
-    }
-}
-
 fn sync_shared_log_parent(path: &Path) -> Result<(), Refusal> {
     #[cfg(unix)]
     {
@@ -1387,10 +1368,10 @@ fn sync_shared_log_parent(path: &Path) -> Result<(), Refusal> {
 }
 
 fn derive_shared_log_config(
-    file: &DeviceFile,
+    file: &LogDevice,
     cfg: &SharedLogConfig,
 ) -> Result<HyperLogConfig, Refusal> {
-    let align = file.layout_block();
+    let align = BlockFile::layout_block(file);
     let entry_u64 = u64::try_from(cfg.largest_entry.max(1)).unwrap_or(u64::MAX);
     let groups_u64 = u64::try_from(cfg.max_groups.max(1)).unwrap_or(1);
     let cadence_bytes = cfg
@@ -1420,14 +1401,26 @@ fn derive_shared_log_config(
     Ok(derived)
 }
 
-/// Shared per-node [`hyper_log::Log`] pool: maintains exactly one `hyper_log::Log<DeviceFile>`
+/// Shared per-node [`hyper_log::Log`] pool: maintains exactly one `hyper_log::Log<LogDevice>`
 /// per voter node (`3` logs total across a 3-node cluster regardless of group count `N`), so
 /// concurrent writes across all `N` groups coalesce into one per-node flush barrier
-/// (`CP-T1.8`, `docs/design/reshard.md`).
+/// (`CP-T1.8`, `docs/design/reshard.md`). Each node's log is leased by the pool, not by the
+/// members on it, and closes and reopens with its node ([`ReplicatedGroups::stop_node`]).
 pub struct SharedNodeLogs {
     config: SharedLogConfig,
-    logs: BTreeMap<NodeId, HyperLog<DeviceFile>>,
-    openers: BTreeMap<NodeId, LogOpener<DeviceFile>>,
+    nodes: Mutex<BTreeMap<NodeId, NodeLog>>,
+}
+
+/// One node's shared log: its file's lease, the log, and the opener its members claim through.
+struct NodeLog {
+    opener: LogOpener<LogDevice>,
+    log: HyperLog<LogDevice>,
+    _lease: std::fs::File,
+}
+
+/// The shared log's group of multi-raft group `group`: hyper-log's groups are non-zero.
+fn shared_log_group(group: GroupId) -> u128 {
+    u128::from(group.0).saturating_add(1)
 }
 
 impl SharedNodeLogs {
@@ -1447,8 +1440,6 @@ impl SharedNodeLogs {
             ));
         }
         let mut seen = BTreeSet::new();
-        let mut logs = BTreeMap::new();
-        let mut openers = BTreeMap::new();
         for &node in &config.voters {
             if node.0 == 0 || !seen.insert(node) {
                 return Err(amphora_api::invalid(
@@ -1456,50 +1447,108 @@ impl SharedNodeLogs {
                     "voter node IDs must be unique and non-zero",
                 ));
             }
-            let dir = config.data_dir.join(format!("node-{}", node.0));
-            std::fs::create_dir_all(&dir).map_err(|e| {
+        }
+        let mut nodes = BTreeMap::new();
+        for &node in &config.voters {
+            nodes.insert(node, Self::open_node_log(&config, node)?);
+        }
+        Ok(Self {
+            config,
+            nodes: Mutex::new(nodes),
+        })
+    }
+
+    /// The file under `node`'s shared log.
+    #[must_use]
+    pub fn log_path(&self, node: NodeId) -> PathBuf {
+        Self::node_log_path(&self.config, node)
+    }
+
+    fn node_log_path(config: &SharedLogConfig, node: NodeId) -> PathBuf {
+        config
+            .data_dir
+            .join(format!("node-{}", node.0))
+            .join("shared-raft.log")
+    }
+
+    fn open_node_log(config: &SharedLogConfig, node: NodeId) -> Result<NodeLog, Refusal> {
+        let path = Self::node_log_path(config, node);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| {
                 Refusal::Unavailable(format!(
                     "creating shared log directory {}: {e}",
                     dir.display()
                 ))
             })?;
-            let path = dir.join("shared-raft.log");
-            let existed = path.exists();
-            let file = open_shared_log_device(&path, !existed)?;
-            let log_cfg = derive_shared_log_config(&file, &config)?;
-            let len = file
-                .len()
-                .map_err(|e| Refusal::Unavailable(format!("shared log length: {e}")))?;
-            let log = if len == 0 {
-                let created = HyperLog::create(file, log_cfg, u128::from(node.0))
-                    .map_err(|e| Refusal::Unavailable(format!("creating shared log: {e}")))?;
-                sync_shared_log_parent(&path)?;
-                created
-            } else {
-                let (reopened, recovery) = HyperLog::open(file, log_cfg, u128::from(node.0))
-                    .map_err(|e| Refusal::Unavailable(format!("reopening shared log: {e}")))?;
-                if !recovery.damaged.is_empty() {
-                    return Err(Refusal::Unavailable(format!(
-                        "shared log for node {} recovered with damaged groups: {:?}",
-                        node.0, recovery.damaged
-                    )));
-                }
-                reopened
-            };
-            openers.insert(node, log.opener());
-            logs.insert(node, log);
         }
-        Ok(Self {
-            config,
-            logs,
-            openers,
+        // Named as a member's open resolves it, so a drill's disk switch finds the node's log.
+        let path = crate::database::resolved_path(&path)?;
+        let lease = crate::database::exclusive_file(&path)?;
+        let file = crate::database::replicated::log_device(&path, true)?;
+        let log_cfg = derive_shared_log_config(&file, config)?;
+        let len = BlockFile::len(&file)
+            .map_err(|e| Refusal::Unavailable(format!("shared log length: {e}")))?;
+        let log = if len == 0 {
+            let created = HyperLog::create(file, log_cfg, u128::from(node.0))
+                .map_err(|e| Refusal::Unavailable(format!("creating shared log: {e}")))?;
+            sync_shared_log_parent(&path)?;
+            created
+        } else {
+            let (reopened, recovery) = HyperLog::open(file, log_cfg, u128::from(node.0))
+                .map_err(|e| Refusal::Unavailable(format!("reopening shared log: {e}")))?;
+            if !recovery.damaged.is_empty() {
+                return Err(Refusal::Unavailable(format!(
+                    "shared log for node {} recovered with damaged groups: {:?}",
+                    node.0, recovery.damaged
+                )));
+            }
+            reopened
+        };
+        Ok(NodeLog {
+            opener: log.opener(),
+            log,
+            _lease: lease,
         })
     }
 
-    /// Number of per-node shared WAL devices opened (`== voters.len()` regardless of `N` groups).
+    fn nodes(&self) -> std::sync::MutexGuard<'_, BTreeMap<NodeId, NodeLog>> {
+        self.nodes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closes `node`'s shared log, its members gone: its file and lease let go until
+    /// [`Self::reopen_node`]. False when it was not open.
+    pub fn close_node(&self, node: NodeId) -> Result<bool, Refusal> {
+        let Some(closing) = self.nodes().remove(&node) else {
+            return Ok(false);
+        };
+        let NodeLog { log, _lease, .. } = closing;
+        log.close().map_err(|e| {
+            Refusal::Unavailable(format!("closing shared log for node {}: {e}", node.0))
+        })?;
+        Ok(true)
+    }
+
+    /// Opens `node`'s shared log again from its file, recovering every group's records. False
+    /// when it is open already.
+    pub fn reopen_node(&self, node: NodeId) -> Result<bool, Refusal> {
+        if !self.config.voters.contains(&node) {
+            return Err(amphora_api::invalid(
+                "shared node logs",
+                "unknown voter node for shared log",
+            ));
+        }
+        let mut nodes = self.nodes();
+        if nodes.contains_key(&node) {
+            return Ok(false);
+        }
+        nodes.insert(node, Self::open_node_log(&self.config, node)?);
+        Ok(true)
+    }
+
+    /// Number of per-node shared WAL devices open (`== voters.len()` regardless of `N` groups).
     #[must_use]
     pub fn node_count(&self) -> usize {
-        self.logs.len()
+        self.nodes().len()
     }
 
     /// Configuration used to open this shared WAL pool.
@@ -1508,10 +1557,10 @@ impl SharedNodeLogs {
         &self.config
     }
 
-    /// Cloneable [`LogOpener`] for `node`, ready to hand to `Database::open_replicated_on_shared_log`.
+    /// Cloneable [`LogOpener`] for `node`'s open shared log, which its members claim through.
     #[must_use]
-    pub fn opener(&self, node: NodeId) -> Option<LogOpener<DeviceFile>> {
-        self.openers.get(&node).cloned()
+    pub fn opener(&self, node: NodeId) -> Option<LogOpener<LogDevice>> {
+        self.nodes().get(&node).map(|n| n.opener.clone())
     }
 
     /// Claims an isolated [`GroupLog`] handle on `node`'s shared WAL for `group`.
@@ -1519,13 +1568,11 @@ impl SharedNodeLogs {
         &self,
         node: NodeId,
         group: GroupId,
-    ) -> Result<GroupLog<DeviceFile>, Refusal> {
-        let opener = self.openers.get(&node).ok_or_else(|| {
+    ) -> Result<GroupLog<LogDevice>, Refusal> {
+        let opener = self.opener(node).ok_or_else(|| {
             amphora_api::invalid("shared node logs", "unknown voter node for shared log")
         })?;
-        // 1-based group identifier so GroupId(0) maps cleanly to non-zero Raft group id 1.
-        let gid = u128::from(group.0).saturating_add(1);
-        opener.group(gid).map_err(|e| {
+        opener.group(shared_log_group(group)).map_err(|e| {
             Refusal::Unavailable(format!(
                 "claiming group {} on node {} shared log: {e}",
                 group.0, node.0
@@ -1535,7 +1582,7 @@ impl SharedNodeLogs {
 
     /// Reads current [`LogStats`] from `node`'s shared WAL without blocking active I/O.
     pub fn stats(&self, node: NodeId) -> Result<Box<LogStats>, Refusal> {
-        let opener = self.openers.get(&node).ok_or_else(|| {
+        let opener = self.opener(node).ok_or_else(|| {
             amphora_api::invalid("shared node logs", "unknown voter node for shared log")
         })?;
         opener
@@ -1546,8 +1593,9 @@ impl SharedNodeLogs {
     /// Reads [`LogStats`] across every node in the shared WAL pool.
     pub fn all_stats(&self) -> Result<BTreeMap<NodeId, Box<LogStats>>, Refusal> {
         let mut out = BTreeMap::new();
-        for (&node, opener) in &self.openers {
-            let st = opener
+        for (&node, open) in self.nodes().iter() {
+            let st = open
+                .opener
                 .stats(None)
                 .map_err(|e| Refusal::Unavailable(format!("reading shared log stats: {e}")))?;
             out.insert(node, st);
@@ -1558,8 +1606,9 @@ impl SharedNodeLogs {
     /// Sum of durable `sync_data` flushes executed across all nodes' shared logs.
     pub fn total_flushes(&self) -> Result<u64, Refusal> {
         let mut total = 0u64;
-        for opener in self.openers.values() {
-            let st = opener
+        for open in self.nodes().values() {
+            let st = open
+                .opener
                 .stats(None)
                 .map_err(|e| Refusal::Unavailable(format!("reading shared log stats: {e}")))?;
             total = total.saturating_add(st.flushes);
@@ -1568,9 +1617,12 @@ impl SharedNodeLogs {
     }
 
     /// Flushes pending answers and closes every node's shared [`hyper_log::Log`] cleanly.
-    pub fn close(mut self) -> Result<(), Refusal> {
-        self.openers.clear();
-        for (node, log) in std::mem::take(&mut self.logs) {
+    pub fn close(self) -> Result<(), Refusal> {
+        let nodes = self
+            .nodes
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (node, NodeLog { log, _lease, .. }) in nodes {
             log.close().map_err(|e| {
                 Refusal::Unavailable(format!("closing shared log for node {}: {e}", node.0))
             })?;
@@ -1920,6 +1972,8 @@ struct ReplicatedGroup {
     pipeline: GroupWritePipeline,
     wake: Arc<GroupWake>,
     relay: Mutex<Option<JoinHandle<()>>>,
+    /// The nodes' shared logs its members' Raft logs live in, when the cluster has them.
+    shared_logs: Option<Arc<SharedNodeLogs>>,
 }
 
 impl ReplicatedGroup {
@@ -1949,14 +2003,36 @@ impl ReplicatedGroup {
             learners: Vec::new(),
             bootstrap: None,
         };
-        let db = Database::open_replicated_with_policy(
-            &db_path,
-            &log_path,
-            cfg,
-            self.durability.clone(),
-            self.policy,
-            until,
-        )?;
+        let db = match &self.shared_logs {
+            Some(shared) => {
+                let opener = shared.opener(node).ok_or_else(|| {
+                    Refusal::Unavailable(format!(
+                        "group {} node {}: the node's shared log is not open",
+                        self.id.0, node.0
+                    ))
+                })?;
+                Database::open_replicated_on(
+                    &db_path,
+                    RaftLog::Shared {
+                        path: &shared.log_path(node),
+                        opener: &opener,
+                        group: shared_log_group(self.id),
+                    },
+                    cfg,
+                    self.durability.clone(),
+                    self.policy,
+                    until,
+                )?
+            }
+            None => Database::open_replicated_on(
+                &db_path,
+                RaftLog::Own(&log_path),
+                cfg,
+                self.durability.clone(),
+                self.policy,
+                until,
+            )?,
+        };
         let handle = db.replica().ok_or_else(|| {
             Refusal::Unavailable(format!(
                 "replicated group {} node {} opened without replica handle",
@@ -1975,6 +2051,7 @@ impl ReplicatedGroup {
         id: GroupId,
         span: Span,
         config: &ReplicatedGroupsConfig,
+        shared_logs: Option<&Arc<SharedNodeLogs>>,
         delivery_window: Duration,
         until: Instant,
     ) -> Result<Arc<Self>, Refusal> {
@@ -1999,6 +2076,7 @@ impl ReplicatedGroup {
             pipeline: GroupWritePipeline::new(pipeline_bytes),
             wake: Arc::new(GroupWake::new()),
             relay: Mutex::new(None),
+            shared_logs: shared_logs.cloned(),
         });
 
         let mut all_bits = 0u64;
@@ -2918,6 +2996,7 @@ impl ReplicatedGroups {
                 group_id,
                 span,
                 &config,
+                shared_logs.as_ref(),
                 delivery_window,
                 until,
             )?);
@@ -2943,7 +3022,7 @@ impl ReplicatedGroups {
     /// Cloneable [`LogOpener`] for `node`'s shared per-node WAL, if opened via
     /// [`Self::open_shared_logs`].
     #[must_use]
-    pub fn node_log_opener(&self, node: NodeId) -> Option<LogOpener<DeviceFile>> {
+    pub fn node_log_opener(&self, node: NodeId) -> Option<LogOpener<LogDevice>> {
         self.shared_logs.as_ref()?.opener(node)
     }
 
@@ -3357,6 +3436,9 @@ impl ReplicatedGroups {
                 stopped = stopped.saturating_add(1);
             }
         }
+        if let Some(shared) = &self.shared_logs {
+            shared.close_node(node)?;
+        }
         Ok(stopped)
     }
 
@@ -3369,6 +3451,9 @@ impl ReplicatedGroups {
                 "multi-raft node",
                 "node is not a voter of this cluster",
             ));
+        }
+        if let Some(shared) = &self.shared_logs {
+            shared.reopen_node(node)?;
         }
         let mut reopened = 0usize;
         for group in self.groups.iter() {
@@ -3394,6 +3479,93 @@ impl Drop for ReplicatedGroups {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Do: open two single-voter members on groups 1 and 2 of one node's shared log, commit to
+    /// both, drop group 1's member, commit to group 2, then open group 1's member again on the
+    /// same open log. Expect: group 2 commits on after group 1's drop (the node's log stays open);
+    /// group 1 reopens on it, its claim let go, holding its own key and not group 2's; neither
+    /// member made a log file of its own (CP-T1.8; docs/design/reshard.md, "One log per node").
+    #[test]
+    fn one_members_drop_lets_go_of_its_group_alone_on_its_nodes_shared_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let until = || Instant::now() + Duration::from_secs(30);
+        let logs = SharedNodeLogs::open(SharedLogConfig::for_nodes(
+            dir.path().join("wal"),
+            vec![NodeId(1)],
+            2,
+            256 * 1024,
+            HyperLogWaits::Never,
+        ))
+        .unwrap();
+        let path = logs.log_path(NodeId(1));
+        let opener = logs.opener(NodeId(1)).unwrap();
+        let open = |group: u64| {
+            let db = Database::open_replicated_on(
+                &dir.path().join(format!("group-{group}.db")),
+                RaftLog::Shared {
+                    path: &path,
+                    opener: &opener,
+                    group: shared_log_group(GroupId(group)),
+                },
+                ReplicaConfig {
+                    node_id: 1,
+                    voters: vec![1],
+                    learners: Vec::new(),
+                    bootstrap: None,
+                },
+                Durability::Persisted,
+                QuorumPolicy::default(),
+                until(),
+            )
+            .unwrap();
+            db.replica().unwrap().wait_leader(0, until()).unwrap();
+            db
+        };
+        let put = |db: &Database, key: &[u8]| {
+            db.namespace("app")
+                .unwrap()
+                .commit(
+                    Tx {
+                        conds: Vec::new(),
+                        writes: vec![Write::Put {
+                            family: "kv".to_owned(),
+                            key: key.to_vec(),
+                            value: key.to_vec(),
+                        }],
+                    },
+                    until(),
+                )
+                .unwrap();
+        };
+        let get = |db: &Database, key: &[u8]| {
+            db.namespace("app")
+                .unwrap()
+                .get("kv", key, Consistency::Linearizable, until())
+                .unwrap()
+                .map(|row| row.value)
+        };
+
+        let first = open(1);
+        let second = open(2);
+        put(&first, b"one");
+        put(&second, b"two");
+        drop(first);
+        put(&second, b"two-after");
+
+        let first = open(1);
+        assert_eq!(get(&first, b"one"), Some(b"one".to_vec()));
+        assert_eq!(get(&first, b"two"), None, "group 1 holds group 2's key");
+        put(&first, b"one-after");
+        assert_eq!(get(&second, b"two-after"), Some(b"two-after".to_vec()));
+        assert_eq!(get(&second, b"one"), None, "group 2 holds group 1's key");
+        let made: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".log"))
+            .collect();
+        assert_eq!(made, Vec::<std::ffi::OsString>::new(), "a member's own log");
+        assert_eq!(logs.node_count(), 1);
+    }
 
     /// Do: run a node's first sixty-four batches of one work with no commit measured anywhere
     /// (so each doubles from the last), each unit holding 4 KiB, under a budget of 1 MiB. Expect:

@@ -56,7 +56,7 @@ pub use across::ReadPoint;
 pub use guards::Guards;
 pub(crate) use guards::Owned;
 pub use online::SchemaChange;
-pub use replicated::{LogDisk, ReadMode, SessionCounters, Token};
+pub use replicated::{LogDevice, LogDisk, ReadMode, SessionCounters, Token};
 pub use restore::Restore;
 pub use watch::Watch;
 
@@ -2347,7 +2347,7 @@ impl Database {
     ) -> Result<Self, Refusal> {
         Self::replicated(
             path,
-            log_path,
+            replicated::RaftLog::Own(log_path),
             config,
             api::replication::Durability::Persisted,
             api::replication::QuorumPolicy::default(),
@@ -2367,7 +2367,7 @@ impl Database {
     ) -> Result<Self, Refusal> {
         Self::replicated(
             path,
-            log_path,
+            replicated::RaftLog::Own(log_path),
             config,
             api::replication::Durability::Persisted,
             api::replication::QuorumPolicy::default(),
@@ -2389,7 +2389,7 @@ impl Database {
     ) -> Result<Self, Refusal> {
         Self::replicated(
             path,
-            log_path,
+            replicated::RaftLog::Own(log_path),
             config,
             durability,
             api::replication::QuorumPolicy::default(),
@@ -2407,12 +2407,34 @@ impl Database {
         policy: api::replication::QuorumPolicy,
         until: Instant,
     ) -> Result<Self, Refusal> {
-        Self::replicated(path, log_path, config, durability, policy, None, until)
+        Self::open_replicated_on(
+            path,
+            replicated::RaftLog::Own(log_path),
+            config,
+            durability,
+            policy,
+            until,
+        )
+    }
+
+    /// [`Database::open_replicated_with_policy`] on its Raft log wherever it lives: its own file,
+    /// or its group of its node's shared log (CP-T1.8; docs/design/reshard.md, "One log per
+    /// node"), which makes no log file of the member's own and lets go of its group alone as it
+    /// drops.
+    pub(crate) fn open_replicated_on(
+        path: &Path,
+        log: replicated::RaftLog<'_>,
+        config: api::replication::ReplicaConfig,
+        durability: api::replication::Durability,
+        policy: api::replication::QuorumPolicy,
+        until: Instant,
+    ) -> Result<Self, Refusal> {
+        Self::replicated(path, log, config, durability, policy, None, until)
     }
 
     fn replicated(
         path: &Path,
-        log_path: &Path,
+        log: replicated::RaftLog<'_>,
         config: api::replication::ReplicaConfig,
         durability: api::replication::Durability,
         policy: api::replication::QuorumPolicy,
@@ -2421,9 +2443,10 @@ impl Database {
     ) -> Result<Self, Refusal> {
         // The log's parent is made by its lease, once this process owns the database.
         let log_path = match guards {
-            Some(_) => existing_path(log_path)?,
-            None => resolved_path(log_path)?,
+            Some(_) => existing_path(log.path())?,
+            None => resolved_path(log.path())?,
         };
+        let log = log.at(&log_path);
         log_path
             .to_str()
             .ok_or_else(|| api::invalid("replica path", "not UTF-8"))?;
@@ -2439,15 +2462,17 @@ impl Database {
             guards,
             |path, owner| {
                 let changed = Arc::new(Changed::default());
-                let client = replicated::start(
-                    path,
-                    &log_path,
-                    config.clone(),
-                    durability.clone(),
-                    policy,
+                let client = replicated::start_member(
+                    replicated::MemberOpen {
+                        path,
+                        log,
+                        config: config.clone(),
+                        durability: durability.clone(),
+                        policy,
+                        lease: owner.clone(),
+                        until,
+                    },
                     Arc::clone(&changed),
-                    owner.clone(),
-                    until,
                 )?;
                 Ok(Self {
                     application: None,
