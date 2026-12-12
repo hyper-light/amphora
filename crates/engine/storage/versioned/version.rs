@@ -653,6 +653,11 @@ pub struct Clock {
     /// against snapshot pinning so a durable snapshot below `gc_floor` always falls back cleanly
     /// to `visible`).
     gc_floor: CachePadded<AtomicU64>,
+    /// Highest low-water mark version reclamation passed (`Clock::advance_gc_floor`): every
+    /// pinned slot, read-only ones included, held it back. `gc_floor` also moves past dropped
+    /// validation history (`Clock::advance_validation_floor`), which read-only snapshots never
+    /// hold back; a read-only pin at a held point checks this one ([`Clock::snapshot_at`]).
+    reclaimed_floor: CachePadded<AtomicU64>,
     /// Monotonic counter incremented under `publish` whenever a commit records an outgoing SSI
     /// `rw`-antidependency (`out_first.is_some()`), enabling safe-snapshot read-only autocommit
     /// validation with zero per-row read tracking (`AC-NS.2.1`).
@@ -6515,6 +6520,7 @@ impl Clock {
             durable_bounded: AtomicBool::new(false),
             deferred_writers: AtomicUsize::new(0),
             gc_floor: CachePadded(AtomicU64::new(0)),
+            reclaimed_floor: CachePadded(AtomicU64::new(0)),
             out_first_seq: CachePadded(AtomicU64::new(0)),
             max_out_first_commit_ts: CachePadded(AtomicU64::new(0)),
             publish_gate: ShardedGate::new(),
@@ -6697,6 +6703,17 @@ impl Clock {
     /// history (`SeqCst` Dekker-paired with durable snapshot pinning).
     #[inline]
     pub(crate) fn advance_gc_floor(&self, ts: Ts) {
+        if ts > self.reclaimed_floor.load(Ordering::Acquire) {
+            self.reclaimed_floor.fetch_max(ts, Ordering::SeqCst);
+        }
+        self.advance_validation_floor(ts);
+    }
+
+    /// Advances `gc_floor` alone, strictly before dropping validation history no open
+    /// transaction began before (`Versioned::let_go_accum`): read-only snapshots don't hold it
+    /// back, so it leaves `reclaimed_floor` where version reclamation put it.
+    #[inline]
+    pub(crate) fn advance_validation_floor(&self, ts: Ts) {
         if ts > self.gc_floor.load(Ordering::Acquire) {
             self.gc_floor.fetch_max(ts, Ordering::SeqCst);
         }
@@ -6890,9 +6907,10 @@ impl Clock {
     /// holds that newer commits may have passed, on its own slot: close it with
     /// [`Clock::close_snapshot_slot`]. The slot is leased, so no [`Clock::close`] of another
     /// snapshot begun at the same timestamp can take it, and closing it takes no other. `None`
-    /// when `ts` isn't published yet or garbage collection reclaimed past it: the pin is checked
-    /// against `gc_floor` after it is stored, `SeqCst` Dekker-paired with
-    /// `Clock::advance_gc_floor` as a durable read pin's is.
+    /// when `ts` isn't published yet or version reclamation passed it: the pin is checked
+    /// against `reclaimed_floor` after it is stored, `SeqCst` Dekker-paired with
+    /// `Clock::advance_gc_floor` as a durable read pin's is. The snapshot reads versions only;
+    /// it is not checked against dropped validation history.
     pub fn snapshot_at(&self, ts: Ts) -> Result<Option<(usize, Snapshot)>> {
         let _ = self.seal_if_dirty();
         if ts > self.visible.load(Ordering::Acquire) {
@@ -6907,7 +6925,7 @@ impl Clock {
                 return Err(error);
             }
         };
-        if start != ts || start < self.gc_floor.load(Ordering::SeqCst) {
+        if start != ts || start < self.reclaimed_floor.load(Ordering::SeqCst) {
             self.snap_workers.release_read_snapshot_slot(slot);
             return Ok(None);
         }
@@ -19519,7 +19537,7 @@ impl Versioned {
             // Dekker handshake with `begin_durable_with_scratch`: publish `gc_floor` before
             // re-sampling `oldest_txn` so no concurrent durable-snapshot transaction pinning
             // `start <= oldest` can miss entries pruned past `durable_visible` (`AC-NS.2.1`).
-            self.clock.advance_gc_floor(oldest);
+            self.clock.advance_validation_floor(oldest);
             oldest = self.clock.oldest_txn().min(oldest);
         }
         let mut dropped_ts = 0u64;
@@ -19532,7 +19550,7 @@ impl Versioned {
             }
         }
         if dropped_ts > 0 {
-            self.clock.advance_gc_floor(dropped_ts);
+            self.clock.advance_validation_floor(dropped_ts);
         }
         let parallel_clear_bound = if durable_bounded {
             oldest.min(dur_vis)
