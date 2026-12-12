@@ -6847,31 +6847,102 @@ fn beat(
 
 /// CP-T1.10, AC-T1.10.3 (C3 (a)): a follower that a read arrived at asks a read sub-lease on its
 /// next heartbeat answer, and the leader, holding its own lease with nothing in flight, grants
-/// it on the next heartbeat. The follower then reads at the commit with no round: no message
-/// goes out for its reads, until the sub-lease ends on its own clock.
+/// it at once on a heartbeat of its own: the follower holds it one round trip after it asked,
+/// with no tick between. It then reads at the commit with no round: no message goes out for its
+/// reads, until the sub-lease ends on its own clock.
 #[test]
 fn c3_a_follower_reads_at_once_under_a_sub_lease_it_asked_for() {
     let (mut leader, mut follower) = leased_pair(10_000);
-    // No read arrived: the follower asks nothing, and holds nothing.
+    // No read arrived: the follower asks nothing, holds nothing, and is granted nothing.
     assert_eq!(beat(&mut leader, &mut follower, 10_200, 10_210, 10_220), 0);
     assert_eq!(follower.raft.read_lease_index_at(10_230), None);
+    let (sent, _) = drain_with_reads(&mut leader);
+    assert!(sent.is_empty(), "no ask, no grant: {sent:?}");
 
     follower.raft.want_read_lease();
     assert_eq!(
         beat(&mut leader, &mut follower, 10_300, 10_310, 10_320),
         10_310
     );
-    // The leader's lease ends 900 past the beat of 10_300, at 11_200: it grants 9/11 of the
-    // 880 left at 10_320 (720), and the follower holds 9/11 of that (589) from its ask.
-    beat(&mut leader, &mut follower, 10_400, 10_410, 10_420);
-    assert_eq!(follower.raft.read_lease_index_at(10_420), Some(1));
-    assert_eq!(follower.raft.read_lease_index_at(10_898), Some(1));
-    assert_eq!(follower.raft.read_lease_index_at(10_899), None);
+    // The leader's lease ends 900 past the beat of 10_300, at 11_200: the follower holds 9/11 of
+    // the 880 left at 10_320 (720) from its ask, to 11_030, granted on the ask's answer.
+    let (sent, _) = drain_with_reads(&mut leader);
+    let grant = sent
+        .into_iter()
+        .find(|m| m.msg_type == MessageType::MsgHeartbeat && m.to == 2)
+        .unwrap();
+    assert_eq!(grant.reject_hint, 11_030);
+    follower.step_at(grant, 10_330).unwrap();
+    assert_eq!(follower.raft.read_lease_index_at(10_330), Some(1));
+    assert_eq!(follower.raft.read_lease_index_at(11_029), Some(1));
+    assert_eq!(follower.raft.read_lease_index_at(11_030), None);
+    let (answers, _) = drain_with_reads(&mut follower);
+    for message in answers {
+        leader.step_at(message, 10_340).unwrap();
+    }
     let (sent, _) = drain_with_reads(&mut follower);
     assert!(
         sent.is_empty(),
         "a read under the sub-lease sends nothing: {sent:?}"
     );
+}
+
+/// CP-T1.10, AC-T1.10.3 (C3 (a)): under reads that never stop, each periodic heartbeat's answer
+/// asks once and the leader grants once, on a heartbeat of its own whose answer asks nothing:
+/// two heartbeats a beat, never a chase of asks and grants a round trip apart. The sub-lease
+/// then holds without a gap from one beat to the next.
+#[test]
+fn c3_reads_that_never_stop_ask_once_a_beat_and_hold_a_sub_lease_without_a_gap() {
+    let (mut leader, mut follower) = leased_pair(10_000);
+    for k in 0..8_u64 {
+        let at = 10_200 + k * 100;
+        if k > 0 {
+            assert_eq!(
+                follower.raft.read_lease_index_at(at + 10),
+                Some(1),
+                "the grant of beat {} still holds at beat {k}",
+                k - 1
+            );
+        }
+        leader.ping_at(at).unwrap();
+        let mut to_follower: Vec<Message> = drain_with_reads(&mut leader)
+            .0
+            .into_iter()
+            .filter(|m| m.to == 2)
+            .collect();
+        let (mut beats, mut asks) = (0, 0);
+        for _ in 0..8 {
+            if to_follower.is_empty() {
+                break;
+            }
+            for message in to_follower.drain(..) {
+                if message.msg_type == MessageType::MsgHeartbeat {
+                    beats += 1;
+                }
+                // A read arrives before every message the follower takes.
+                follower.raft.want_read_lease();
+                follower.step_at(message, at + 10).unwrap();
+            }
+            for message in drain_with_reads(&mut follower).0 {
+                if message.msg_type == MessageType::MsgHeartbeatResponse && message.reject_hint != 0
+                {
+                    asks += 1;
+                }
+                leader.step_at(message, at + 20).unwrap();
+            }
+            to_follower = drain_with_reads(&mut leader)
+                .0
+                .into_iter()
+                .filter(|m| m.to == 2)
+                .collect();
+        }
+        assert!(
+            to_follower.is_empty(),
+            "beat {k}: asks and grants still chase each other: {to_follower:?}"
+        );
+        assert_eq!((beats, asks), (2, 1), "beat {k}");
+        assert_eq!(follower.raft.read_lease_index_at(at + 20), Some(1));
+    }
 }
 
 /// CP-T1.10, AC-T1.10.3 (C3 (b)): a write past the sub-lease's commit is committed only once the
@@ -6919,14 +6990,16 @@ fn c3_a_write_past_a_sub_lease_ends_it_before_the_follower_answers_and_commits_a
 
 /// CP-T1.10, AC-T1.10.3 (C3 (c)): a follower holding a sub-lease is cut off. The leader and the
 /// other follower are a quorum, yet the write past the sub-lease's commit is not committed until
-/// the leader's clock passes the grant's end, which the leader names as the time to wake it; at
-/// that time it commits with no other message, and the cut-off follower's own sub-lease (9/11 of
-/// the grant from its ask) has ended even on a clock 10 % slow against a leader's 10 % fast.
+/// the leader's clock passes the grant's end, the end of its own lease, which the leader names as
+/// the time to wake it; at that time it commits with no other message, and the cut-off
+/// follower's own sub-lease (9/11 of the rest of that lease from its ask) has ended even on a
+/// clock 10 % slow against a leader's 10 % fast.
 #[test]
 fn c3_a_cut_off_follower_holds_back_the_commit_until_its_grant_ends_on_the_leaders_clock() {
     let (mut leader, mut follower) = leased_pair(10_000);
     // Member 3's ask, at 10_310 on its clock, heard at 10_330: the leader's lease runs to 11_200
-    // after the beat of 10_300, so it grants 9/11 of the 870 left (711), to 11_041 on its clock.
+    // after the beat of 10_300, so it holds the commit to 11_200 on its clock and member 3 holds
+    // 9/11 of the 870 left (711) from its ask.
     beat(&mut leader, &mut follower, 10_300, 10_310, 10_320);
     // Member 3 holds the commit: a member that does not is granted nothing.
     let mut held = answer(MessageType::MsgAppendResponse, 3, 1, 1);
@@ -6935,17 +7008,16 @@ fn c3_a_cut_off_follower_holds_back_the_commit_until_its_grant_ends_on_the_leade
     let mut ask = answer(MessageType::MsgHeartbeatResponse, 3, 1, 1);
     ask.reject_hint = 10_310;
     leader.step_at(ask, 10_330).unwrap();
-    leader.ping_at(10_340).unwrap();
     let (sent, _) = drain_with_reads(&mut leader);
     let offer = sent
         .iter()
         .find(|m| m.msg_type == MessageType::MsgHeartbeat && m.to == 3)
         .map(|m| m.reject_hint)
         .unwrap();
-    assert_eq!(offer, 10_310 + 711 * 9 / 11);
-    // Slew: what member 3 holds on a clock 10 % slow lasts 10/9 of it in real time, the grant on
-    // a leader's clock 10 % fast 10/11 of it, and the ask left before the grant.
-    assert!((offer - 10_310) * 10 * 11 <= 711 * 10 * 9);
+    assert_eq!(offer, 10_310 + 870 * 9 / 11);
+    // Slew: what member 3 holds on a clock 10 % slow lasts 10/9 of it in real time, the commit
+    // held on a leader's clock 10 % fast 10/11 of its span, and the ask left before the grant.
+    assert!((offer - 10_310) * 10 * 11 <= (11_200 - 10_330) * 10 * 9);
 
     leader.propose(Vec::new(), b"w".to_vec()).unwrap();
     let others = exchange_pair(&mut leader, &mut follower, 10_400);
@@ -6956,12 +7028,12 @@ fn c3_a_cut_off_follower_holds_back_the_commit_until_its_grant_ends_on_the_leade
         1,
         "held back by member 3's grant"
     );
-    assert_eq!(leader.raft.read_lease_fence_ns(), 11_041);
+    assert_eq!(leader.raft.read_lease_fence_ns(), 11_200);
 
-    leader.tick_at(11_040).unwrap();
+    leader.tick_at(11_199).unwrap();
     drain_with_reads(&mut leader);
     assert_eq!(leader.raft.log().committed(), 1);
-    leader.tick_at(11_041).unwrap();
+    leader.tick_at(11_200).unwrap();
     assert_eq!(leader.raft.log().committed(), 2);
     assert_eq!(leader.raft.read_lease_fence_ns(), 0);
 }
@@ -6978,7 +7050,7 @@ fn c3_a_sub_lease_ends_with_its_term_survives_no_restart_and_holds_back_a_transf
     beat(&mut leader, &mut follower, 10_400, 10_410, 10_420);
     assert_eq!(follower.raft.read_lease_index_at(10_430), Some(1));
 
-    // The transfer's order waits for the grant's end (11_040 on the leader's clock).
+    // The transfer's order waits for the grant's end (11_200 on the leader's clock).
     leader.transfer_leader(3).unwrap();
     let mut caught_up = answer(MessageType::MsgAppendResponse, 3, 1, 1);
     caught_up.index = 1;
@@ -6989,7 +7061,7 @@ fn c3_a_sub_lease_ends_with_its_term_survives_no_restart_and_holds_back_a_transf
             .all(|m| m.msg_type != MessageType::MsgTimeoutNow),
         "{sent:?}"
     );
-    leader.tick_at(11_040).unwrap();
+    leader.tick_at(11_200).unwrap();
     let (sent, _) = drain_with_reads(&mut leader);
     assert!(
         sent.iter()
@@ -7080,4 +7152,59 @@ fn c3_a_transfer_revokes_a_sub_lease_in_one_round_trip_with_the_clocks_standing_
 
     follower.step_at(late, 10_620).unwrap();
     assert_eq!(follower.raft.read_lease_index_at(10_620), None);
+}
+
+/// CP-T1.10, AC-T1.10.3 (C3 (f)): a transfer given up while its order to campaign waits on a
+/// sub-lease orders nothing when that sub-lease ends. The follower holding it is cut off from the
+/// revoke, the transfer runs out its election timeout while the leader keeps its quorum, and the
+/// grant's end on the leader's clock sends no `MsgTimeoutNow`.
+#[test]
+fn c3_a_transfer_given_up_while_it_waits_on_a_sub_lease_orders_no_campaign_when_it_ends() {
+    let (mut leader, mut follower) = leased_pair(10_000);
+    follower.raft.want_read_lease();
+    beat(&mut leader, &mut follower, 10_300, 10_310, 10_320);
+    beat(&mut leader, &mut follower, 10_400, 10_410, 10_420);
+    assert_eq!(follower.raft.read_lease_index_at(10_430), Some(1));
+
+    leader.transfer_leader(3).unwrap();
+    let mut caught_up = answer(MessageType::MsgAppendResponse, 3, 1, 1);
+    caught_up.index = 1;
+    leader.step_at(caught_up, 10_500).unwrap();
+    let (sent, _) = drain_with_reads(&mut leader);
+    assert!(
+        sent.iter()
+            .all(|m| m.msg_type != MessageType::MsgTimeoutNow),
+        "{sent:?}"
+    );
+    assert_eq!(leader.raft.lead_transferee(), Some(3));
+
+    // Member 2 hears nothing more; member 3 answers every beat, so the leader keeps its quorum
+    // while the transfer runs out its election timeout, before the grant's end at 11_200.
+    let election = u64::try_from(leader.raft.config().election_tick).unwrap();
+    for tick in 1..=election {
+        leader.tick_at(10_500 + tick).unwrap();
+        leader
+            .step_at(
+                answer(MessageType::MsgHeartbeatResponse, 3, 1, 1),
+                10_500 + tick,
+            )
+            .unwrap();
+        let (sent, _) = drain_with_reads(&mut leader);
+        assert!(
+            sent.iter()
+                .all(|m| m.msg_type != MessageType::MsgTimeoutNow),
+            "{sent:?}"
+        );
+    }
+    assert_eq!(leader.raft.lead_transferee(), None, "the transfer was given up");
+    assert_eq!(leader.raft.state(), StateRole::Leader);
+
+    leader.tick_at(11_200).unwrap();
+    let (sent, _) = drain_with_reads(&mut leader);
+    assert_eq!(leader.raft.state(), StateRole::Leader);
+    assert!(
+        sent.iter()
+            .all(|m| m.msg_type != MessageType::MsgTimeoutNow),
+        "a transfer given up orders no campaign: {sent:?}"
+    );
 }

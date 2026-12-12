@@ -4928,6 +4928,7 @@ impl<S: Storage> Raft<S> {
             return self.send_request_snapshot();
         }
         let term = self.term;
+        let granted = !message.reject && message.reject_hint != 0;
         if message.reject {
             // Its leader revokes read sub-leases for a transfer: this member drops the one it
             // holds before it answers, and holds and asks none for the rest of the term, so a
@@ -4935,16 +4936,21 @@ impl<S: Storage> Raft<S> {
             if let Some(lease) = self.lease.as_deref_mut() {
                 lease.refuse_reads(term);
             }
-        } else if message.reject_hint != 0 {
+        } else if granted {
             self.hold_read_lease(&message)?;
         }
         let mut answer = proto::message(message.from, MessageType::MsgHeartbeatResponse);
         answer.context = std::mem::take(&mut message.context);
         answer.reject = message.reject;
-        answer.reject_hint = self
-            .lease
-            .as_deref_mut()
-            .map_or(0, |lease| lease.ask_read(term));
+        // A grant's own heartbeat is answered with no ask: the leader sends one on each ask, so
+        // reads that went on meanwhile ask on the next periodic heartbeat's answer, and asks and
+        // grants never chase each other a round trip apart.
+        if !granted {
+            answer.reject_hint = self
+                .lease
+                .as_deref_mut()
+                .map_or(0, |lease| lease.ask_read(term));
+        }
         // Granted only on a durable term past the first, so a restart reopens with it and its
         // window ([`LeaseState::grant_holds`]); a reopen at term 0 arms no window.
         if message.lease_ns != 0 && self.term > 0 && self.vote_durable() {
@@ -5957,10 +5963,12 @@ impl<S: Storage> Raft<S> {
     }
     /// A follower's heartbeat answer asked a read sub-lease at `asked_ns` on its clock (C3):
     /// granted while this leader's own lease holds, nothing is in flight past its commit, no
-    /// change of configuration or transfer is under way, and the member holds the commit. The
-    /// grant is 9/11 of what is left of the lease, counted from now on this clock, and 9/11 of
-    /// that from the ask on the member's: the ask was sent before it was heard here, so delay only
-    /// shortens it, and each 9/11 covers a clock up to 10 % fast against one up to 10 % slow.
+    /// change of configuration or transfer is under way, and the member holds the commit. Its
+    /// commit is held back until this leader's lease ends on this clock, and the member holds
+    /// 9/11 of what is left of that lease from its ask on its own clock: the ask was sent before
+    /// it was heard here, so delay only shortens it, and 9/11 on a clock up to 10 % slow ends
+    /// before the rest on one up to 10 % fast (replication.md, "Decision (W25A)"). The grant
+    /// leaves at once on a heartbeat of its own, one round trip after the ask.
     fn grant_read_lease(&mut self, to: NodeId, asked_ns: u64) -> Result<()> {
         let committed = self.log.committed();
         if self.state != StateRole::Leader
@@ -5979,29 +5987,24 @@ impl<S: Storage> Raft<S> {
         if !self.lease_valid_at(now_ns) {
             return Ok(());
         }
-        let Some(granted) = self
-            .lease_until_ns()
+        let until_ns = self.lease_until_ns();
+        let Some(offer_ns) = until_ns
             .checked_sub(now_ns)
             .and_then(lease::served)
+            .filter(|held| *held != 0)
+            .and_then(|held| asked_ns.checked_add(held))
         else {
             return Ok(());
         };
-        let (Some(until_ns), Some(offer_ns)) = (
-            now_ns.checked_add(granted),
-            lease::served(granted).and_then(|ns| asked_ns.checked_add(ns)),
-        ) else {
-            return Ok(());
-        };
-        if granted == 0 {
-            return Ok(());
-        }
-        if let Some(progress) = self.tracker.get_mut(to)
+        let (mut outbox, tracker) = self.outbox();
+        if let Some(progress) = tracker.get_mut(to)
             && progress.matched >= committed
         {
             let grant = &mut progress.read_lease;
             grant.until_ns = grant.until_ns.max(until_ns);
             grant.commit = committed;
             grant.offer_ns = offer_ns;
+            outbox.heartbeat(to, progress, None)?;
         }
         Ok(())
     }
@@ -6071,12 +6074,18 @@ impl<S: Storage> Raft<S> {
         if self.maybe_commit()? {
             self.bcast_append()?;
         }
-        if !self.read_leases_held()
-            && let Some(order) = self.deferred_order.take()
-        {
-            self.send(order)?;
+        self.send_deferred_order()
+    }
+    /// Once no read sub-lease this leader granted holds, sends the order to campaign a transfer
+    /// deferred, if that transfer is still under way: one given up meanwhile orders nothing.
+    fn send_deferred_order(&mut self) -> Result<()> {
+        if self.read_leases_held() {
+            return Ok(());
         }
-        Ok(())
+        match self.deferred_order.take() {
+            Some(order) if self.lead_transferee == Some(order.to) => self.send(order),
+            _ => Ok(()),
+        }
     }
     /// Past the end of a read sub-lease this leader granted: forgets it and commits what it held
     /// back; once none holds, sends the order to campaign they deferred. Runs before every step
@@ -6101,12 +6110,7 @@ impl<S: Storage> Raft<S> {
         if ended && self.maybe_commit()? {
             self.bcast_append()?;
         }
-        if !self.read_leases_held()
-            && let Some(order) = self.deferred_order.take()
-        {
-            self.send(order)?;
-        }
-        Ok(())
+        self.send_deferred_order()
     }
     /// A read arrived at this follower: its next heartbeat answer asks a read sub-lease (C3).
     pub fn want_read_lease(&mut self) {

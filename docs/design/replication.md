@@ -5118,21 +5118,25 @@ out (hyper-raft change `0041`), and the owner wakes at the fence's end.
   only when unset) for the owner to take at its next step; a leader leaves the mark set, so its readers store
   nothing. A write's barrier (`Replica::read`) marks none. The follower's
   next heartbeat answer asks, carrying its clock's reading `q` (`MsgHeartbeatResponse.reject_hint`, a field that kind
-  never read; all eight wire flag bits are taken, so the layout is unchanged). A group no one reads at a follower holds
-  no sub-lease, and its writes wait on nothing new.
-- **Granted only by a leader whose lease holds, with nothing in flight.** On the answer, read with the leader's clock
-  just after it arrived (`now`), the leader grants when its lease holds, its last index is its commit `c`, no
-  configuration change or transfer is under way, fast acknowledgement is off, and the member holds `c`:
-  `d = 9/11 × (lease end − now)`, recording the grant's end `now + d` on its clock (`Progress::read_lease`). Its next
-  heartbeat carries `q + 9/11 × d`, the end on the follower's clock (`MsgHeartbeat.reject_hint`), with `commit = c`.
+  never read; all eight wire flag bits are taken, so the layout is unchanged), except its answer to a heartbeat that
+  carries a grant (W25A): reads that go on ask on the next periodic heartbeat's answer. A group no one reads at a
+  follower holds no sub-lease, and its writes wait on nothing new.
+- **Granted only by a leader whose lease holds, with nothing in flight, at once.** On the answer, read with the
+  leader's clock just after it arrived (`now`), the leader grants when its lease holds, its last index is its commit
+  `c`, no configuration change or transfer is under way, fast acknowledgement is off, and the member holds `c`. With
+  `R = lease end − now`, it holds its commit back until its lease end, `now + R` on its clock
+  (`Progress::read_lease`), and sends a heartbeat of its own to the member at once carrying `q + 9/11 × R`, the end
+  on the follower's clock (`MsgHeartbeat.reject_hint`), with `commit = c` (W25A).
 - **Held only if it answers this incarnation's asks.** The follower holds it when the heartbeat is its term's
   leader's, its log ends at the heartbeat's commit and has committed it, and the end lies past its first ask of this
   incarnation and within 9/11 of its own longest lease after its latest; it reads at that commit until its clock
   reaches the end (`Raft::read_lease_index_at`, `Raft::read_lease`).
-- **Why the ends are safe.** The ask left at real time `t_q ≤` the grant's real time `t_g`. On a follower clock 10 %
-  slow, `9d/11` of its nanoseconds last `10d/11` real, ending by `t_q + 10d/11`; on a leader clock 10 % fast, `d`
-  of its nanoseconds last `10d/11` real, ending no sooner than `t_g + 10d/11`. And `d ≤ 9/11` of the leader's own
-  lease left, so the follower's sub-lease ends before any voter that granted the leader's lease votes for another.
+- **Why the ends are safe.** The ask left at real time `t_q ≤` the grant's real time `t_g`. Every clock runs at
+  0.9 to 1.1 of real time. On a follower clock 10 % slow, `9R/11` of its nanoseconds last at most `10R/11` real, so
+  the sub-lease ends by `t_q + 10R/11 ≤ t_g + 10R/11`; on a leader clock 10 % fast, `R` of its nanoseconds last at
+  least `10R/11` real, so both the lease and the commit fence end no sooner than `t_g + 10R/11`. The follower stops
+  reading at `c` before the fence lets a write past `c` commit, and before the leader's lease ends, which ends before
+  any voter that granted it votes for another (its own 9/11 of each grant, "Decision (W16A-2)").
 - **The write fence.** While a grant holds on the leader's clock, the leader commits no index past the grant's `c`
   that the member has not acknowledged (`Raft::read_lease_fence`, in the one commit path). The follower drops its
   sub-lease when an append past `c` arrives, before it answers, so a healthy follower's acknowledgement of the
@@ -5158,7 +5162,7 @@ out (hyper-raft change `0041`), and the owner wakes at the fence's end.
 stateDiagram-v2
     [*] --> None
     None --> Asked: owner marks demand (ReadIndex or a leased read)\nnext heartbeat answer asks, stamped q
-    Asked --> Held: heartbeat carries q + 9/11 x d at commit c\nlog ends at c, end within this incarnation's asks
+    Asked --> Held: grant's own heartbeat, sent at once, carries q + 9/11 x R at commit c\nlog ends at c, end within this incarnation's asks
     Asked --> None: leader grants nothing\n(no lease, entries in flight, change or transfer)
     Held --> Held: renewed on an answer that asked again
     Held --> None: append past c arrives (dropped before the answer)
@@ -5172,11 +5176,13 @@ stateDiagram-v2
 ### Evidence
 
 - hyper-raft (`src/tests.rs`, scratch workspace symlinked to this tree): `c3_a_follower_reads_at_once_under_a_sub_lease_it_asked_for`
-  (no ask without a read; held at commit 1 from 10,420 to 10,898 and not at 10,899; no message for its reads),
+  (no ask without a read; the grant leaves on the ask's answer and is held at commit 1 from 10,330 to 11,029 and not
+  at 11,030; no message for its reads),
   `c3_a_write_past_a_sub_lease_ends_it_before_the_follower_answers_and_commits_after` (the sub-lease is gone on the
   append's arrival; the leader commits 2 only on the answer; the next grant reads at 2),
   `c3_a_cut_off_follower_holds_back_the_commit_until_its_grant_ends_on_the_leaders_clock` (a quorum acknowledged, yet
-  the commit waits for 11,041, the fence time it names, and moves on the tick at 11,041 with no other message),
+  the commit waits for 11,200, the lease end and the fence time it names, and moves on the tick at 11,200 with no
+  other message),
   `c3_a_sub_lease_ends_with_its_term_survives_no_restart_and_holds_back_a_transfer` (a member cut off: the order
   waits for the grant's end), and (W24A) `c3_a_transfer_revokes_a_sub_lease_in_one_round_trip_with_the_clocks_standing_still`
   (every clock at 10,610: the revoke leaves at once with no order, the follower reads nothing after it and answers
@@ -5204,4 +5210,55 @@ The revoke round above ends them in one round trip instead, with no change to th
 - A grant delivered to a follower that rebooted since it asked, delayed longer than the follower's uptime before the
   reboot, so its end falls inside the new clock's asks: the check against this incarnation's asks cannot tell it from
   a fresh one. A transport whose connections end with the reboot never delivers it.
+
+## Decision (W25A): a sub-lease is granted at once and held to 9/11 of the rest of the leader's lease (2026-12-12, CP-T1.10, AC-T1.10.3; built on the W25A branch, not merged)
+
+The live 3-node `postgres-raft` A/B on Landing #129 (lead's `ab_c3_follower_reads.json`, 2 rounds) put verified
+followers (`pg_is_in_recovery() = t`) at 35–74k select_only/s beside the leader's 222–239k, and follower TCP c=1 at
+77 µs against the leader's ~16 µs. A follower's reads took the `ReadIndex` round most of the time: its sub-lease
+held for only part of each heartbeat. hyper-raft change `0042` closes the two gaps the grant path left.
+
+- **A grant waited a heartbeat.** `grant_read_lease` recorded the offer and left it for the next periodic heartbeat, so
+  a sub-lease arrived a heartbeat after its ask, ending at `q + X` on the follower's clock. With one ask per heartbeat
+  `H`, the follower held it for `X − H` of each `H`, and never when `X < H`. It now leaves at once on a heartbeat of
+  its own (`Outbox::heartbeat`), one round trip after the ask, and holds without a gap whenever `X > H + RTT`.
+- **No chase.** Reads that never stop would mark demand again inside that round trip, and an answer to the grant that
+  asked would draw another grant a round trip later, and so on. The answer to a heartbeat that carries a grant asks
+  nothing, so each reading follower costs one ask and one extra heartbeat per periodic heartbeat (test:
+  `c3_reads_that_never_stop_ask_once_a_beat_and_hold_a_sub_lease_without_a_gap`, two heartbeats and one ask a beat for
+  eight beats, the sub-lease held at every beat).
+- **9/11 twice, not three times.** A voter's grant `D` becomes the leader's lease by one 9/11 (its clock against the
+  voter's). The old grant then took 9/11 of what was left `R` for the commit fence and 9/11 of that again for the
+  follower, `X = (9/11)² R` (`(9/11)³ D` overall). The fence needs no factor: it runs on the same clock as the lease.
+  Two conditions bound `X`, with the ask at `t_q ≤ t_g` and every clock at 0.9 to 1.1 of real time: the follower
+  must stop before a write past `c` commits, `t_q + X/0.9 ≤ t_g + G/1.1` for a fence of `G`, and before another
+  leader can be elected, `t_q + X/0.9 ≤ t_g + R/1.1`. `X = 9/11 × R` and `G = R` meet both, with equality in the worst
+  case; no larger `X` meets the second. So the follower holds `11/9` as long as before (`(9/11)² D` overall), and a
+  follower cut off holds the commit back until the leader's lease end rather than 9/11 of the way there: a stall of at
+  most what was left of the lease, `≤ 9/11 × D`, against a write that needs that member.
+- **A transfer given up orders nothing.** The order to campaign deferred behind a sub-lease is sent only while its
+  transfer is still under way (`Raft::send_deferred_order`): a transfer that ran out its election timeout, or was
+  replaced, sends no `MsgTimeoutNow` when the sub-lease ends (W24A's side finding; test
+  `c3_a_transfer_given_up_while_it_waits_on_a_sub_lease_orders_no_campaign_when_it_ends`).
+
+Amphora's groups ask `D` = the learned election timeout capped at `lease_duration_ns` (20 start-pace ticks, 200 ms),
+and heartbeat every 2 learned ticks, so `H` grows with a learned pace while `D` stops at the cap: at a learned tick
+of `p`, `X ≈ (9/11)² × min(20p, 200 ms)` against `H = 2p`, which the old two-heartbeat path covered only while
+`X > 2H`. The extra grant heartbeat also reaches Amphora's arrival detector (`pace.rs`, `Link::arrived`) as an
+on-time arrival; that is how a `ReadIndex` round's heartbeat already reaches it.
+
+### Evidence
+
+- hyper-raft lib 205 of 205; each of the five W25A rules fails a C3 test when removed (the grant waiting for the next
+  periodic heartbeat, the grant's answer asking, a given-up transfer ordering, the old `(9/11)³` bound, and an unsafe
+  offer of the whole rest of the lease), and W24A's seven mutations still fail (`~/.astack/amphora/logging/metrics/
+  w25a_c3_99pct_w1_p2/red-mutations.log`).
+- Not measured on a drained host: the live A/B for this change (see the W25A lane report).
+
+### Falsified by
+
+- A follower that holds a sub-lease past the leader's lease end in real time with clocks inside ±10 %: the bound
+  above is wrong.
+- Reads that never stop drawing more than one grant heartbeat per periodic heartbeat per follower.
+- A `MsgTimeoutNow` sent after its transfer was given up.
 
