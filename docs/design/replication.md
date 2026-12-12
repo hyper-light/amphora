@@ -4635,9 +4635,8 @@ SELECT takes the same path a standalone database's does, and a follower, an expi
 and a statement in a block take the replicated path as before. Evidence: the C4 test above, whose reads are that
 shape (no counter tells which path ran; the Observe owner names any new `amphora_*` counter).
 
-The c=32 write loss is not settled. The base of W16A-3's A/B, `d81d0851`, also lacks `e4ac9737` (W15B R4, a
-follower's promise kept through a quiet spell, and E2), a write-path change that is not leases: its arms could not
-tell R4 from leases. A quiet-host A/B must add an arm at `e4ac9737`.
+The c=32 write loss this section first reported was the A/B's pick of a follower for its leader, not leases: on the
+true leader the branch wins `tpcb_like` at c=32 and c=64 in every round ("Decision (W16A-5)").
 
 Falsified by: a driven test whose outcome changes with the host's speed while its clocks stand still; a leased read
 on a test shell judged on a clock its test does not move; the nemesis's last phase seeing no tail at its promotion
@@ -4648,3 +4647,71 @@ Card C1 of the W16 research ("SQLite reads off the session thread") was checked 
 past the group's read barrier (`read_index`), on the replica's local readers (one connection a hardware thread,
 `Local`); the `#[cfg(test)]` `read_linearizable` is a test's name for the same path. Two reads meet inside their
 closures while a write is held on the session worker (`replicated_reads_run_side_by_side_past_a_held_session`).
+
+## Decision (W16A-5): the A/B at the true leader, and the bounds `a28`'s record is sized by (2026-12-12, CP-T1.8; built, not merged)
+
+### The A/B at the true leader
+
+W16A-4's A/B measured partly at a follower. Its `repl_ab.py` (`w16a3_enable_leases_c4_2026_12_11/`) picks the leader
+in `find_leader()` as the member whose 30 timed `INSERT`s average fastest; `F_FULLFSYNC`'s jitter is larger than the
+~0.1 ms hop a follower adds to reach its leader, and the lead found 2 of its 3 picks were followers. With the pick
+fixed to the true leader, three alternating rounds, a fresh 3-node `postgres-raft` cluster for each arm and round,
+pgbench at the leader, base `5c579310` (main) against head `3db153b8` (this branch before its rebase onto it):
+
+| workload | base TPS, rounds 0-2 | head TPS, rounds 0-2 | median ratio | head ahead |
+|---|---|---|---|---|
+| `select_only` TCP c=1 | 5,212 / 6,919 / 6,880 | 59,532 / 58,361 / 66,426 | 8.65x | 3 of 3 |
+| `select_only` TCP c=32 | 31,099 / 34,295 / 33,957 | 157,365 / 176,245 / 166,083 | 4.89x | 3 of 3 |
+| `select_only` UDS c=1 | 6,399 / 7,423 / 7,405 | 64,157 / 174,650 / 169,704 | 22.9x | 3 of 3 |
+| `select_only` UDS c=32 | 47,101 / 46,465 / 45,636 | 351,333 / 342,527 / 283,044 | 7.37x | 3 of 3 |
+| `select_only` `--pg-shm` c=1 | 7,188 / 7,599 / 7,404 | 393,463 / 1,014,904 / 710,297 | 95.9x | 3 of 3 |
+| `select_only` `--pg-shm` c=32 | 41,993 / 49,885 / 48,903 | 1,368,214 / 5,707,455 / 5,217,139 | 106.7x | 3 of 3 |
+| `tpcb_like` TCP c=1 | 40.6 / 40.0 / 37.6 | 40.5 / 45.9 / 41.5 | 1.04x | 2 of 3 |
+| `tpcb_like` TCP c=32 | 376.7 / 395.8 / 382.0 | 462.1 / 501.6 / 440.4 | 1.21x | 3 of 3 |
+| `tpcb_like` TCP c=64 | 680.3 / 731.8 / 595.6 | 950.8 / 960.3 / 939.4 | 1.40x | 3 of 3 |
+
+Raw: `~/.astack/amphora/logging/metrics/w16a5_true_leader_ab_2026_12_12_00_50_12/results.json`; a `sample` of the
+head's `--pg-shm` c=32 server (`sample_r0_head_select_shm_c32.txt`) is in
+`try_bind_paired_select_single_fast` -> `Switch::read_point_on_unique_index` -> `Tree::descend_leaf_u64`, the path
+"Decision (W16A-4)" opened to a leased `SELECT`. The host was not quiet: load1 7.2 to 28.7 across the rounds, so
+these are paired ratios, not a benchmark record (CLAUDE.md section 7 asks load under 2). `tpcb_like` failed 2
+transactions at c=32 and 4 at c=64 on each arm alike. What they settle: the write loss W16A-4 reported (0.69x and
+0.85x at c=32) was the follower pick; at the leader the branch is ahead at c=32 and c=64 in every round and even at
+c=1 (round 0: 40.5 against 40.6).
+
+### `a28`'s record and the bounds it is sized by
+
+What was wrong: `a28_a_record_with_no_room_beside_a_held_call_enters_once_the_call_ended` sized its record once, from
+the queue bounds in force after the member opened, and sent it again after `advance(0, 6 s)`, whose step ticks. A
+tick learns the bounds again (`Actor::rebound` -> `queue_bounds`), and the command queue's bound is the memory
+budget's room for queues (MB.1): its limit less what every other use holds. The test opened the member on `small`,
+the budget its bounds come of, so the member's storage took its caches on `small` too (`StorageMemory(process())`,
+`db.rs` `connect_opts`), on the storage's own threads. Caches given back between the sizing and that tick raised the
+bound; a rise of one envelope (`ENVELOPE_BYTES`) admits the record beside the second call, and the check failed with
+"the second in its place: None". Whether it did depended on when the storage's threads ran: W16A-4 saw it in 2 of 3
+parallel suites and never alone.
+
+Two other causes were ruled out. The deadline boundary: `later = until + 1 s` is where `advance(0, 6 s)` lands, but
+`Driven::step` drains the channel before the owner's last step of the round, and the second call reaches the channel
+only as that step expires the first, so the owner takes it at the next step, 2 s past its deadline. The lease clock
+(`ef918064`): nothing on this path reads it; the bound is the budget's room.
+
+The decision: production is right, since a bound learned of the budget's room follows the room. The test's setup is
+changed and its assertions are not. The member opens on the budget the calls charge, so its storage's caches no
+longer move `small`, and the owner learns its bounds of `small` at one tick before the test reads them. It is a
+change to an existing test, for the lead's countersign.
+
+Evidence, release builds of this branch rebased onto `5c579310`, under `~/.astack/amphora/repros/w16a5-a28-bounds/`:
+- the test before the change: in the full parallel suite (`database::replicated replication::`, load1 10.3) it
+  failed with "the second in its place: None" (`unfixed_suite_1.log`); alone, 8 at a time, it passed 32 of 32.
+- one build, three arms of the same steps (`arms/`): with the member's storage on `small` and `small`'s room
+  raised 8 MiB between the sizing and the advance, as caches given back raise it, 6 of 6 fail with "the second in
+  its place: None"; with the storage apart and its own budget moved the same way, 6 of 6 pass; with the storage
+  apart and `small` itself moved, 6 of 6 fail, so the check still sees a bound that moves under it.
+- a probe that reads the bound at the sizing and at the second check (`natural/`) saw it unmoved in 30 of 30 runs
+  beside a full suite. The suite's failure was not caught in the act: that the storage's caches are what moved
+  `small` there is read from the code, the one charger of `small` besides the owner, not observed.
+- with the change, the test passed in the full parallel suite (`probe_suite.log`).
+
+Falsified by: `a28` failing with the member's storage apart from `small`; `small`'s room for queues moving between
+the record's sizing and its last send with only the owner charging `small`.
