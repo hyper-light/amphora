@@ -214,13 +214,18 @@ impl LeaseState {
         Some(self.read.commit)
     }
 
-    /// The index a held sub-lease reads at, whatever the clock: what an append past it revokes.
-    pub(crate) fn read_commit(&self) -> Option<u64> {
+    /// The end of the read sub-lease held, on this member's clock, and the index it reads at.
+    pub(crate) fn read_lease(&self) -> Option<(u64, u64)> {
         if self.read.until_ns == 0 {
             None
         } else {
-            Some(self.read.commit)
+            Some((self.read.until_ns, self.read.commit))
         }
+    }
+
+    /// The index a held sub-lease reads at, whatever the clock: what an append past it revokes.
+    pub(crate) fn read_commit(&self) -> Option<u64> {
+        self.read_lease().map(|(_, commit)| commit)
     }
 
     /// Drops the read sub-lease held, before this member answers what revoked it.

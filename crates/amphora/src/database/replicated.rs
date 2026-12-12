@@ -9515,17 +9515,21 @@ impl<F: BlockFile + 'static> Actor<F> {
     }
     /// The lease and the commit it covers, published before any message naming that commit leaves
     /// and again once the drive applied: a leased read answers only from a point that applied the
-    /// commit (`PublishedLease::serves`). No lease while the group's first image or this leader's
-    /// class entry is still to apply: `Input::ReadIndex` waits behind both, and a leased read must
-    /// not answer before them.
+    /// commit (`PublishedLease::serves`). A leader publishes its lease at its commit; a follower
+    /// its read sub-lease at the commit it was granted at (C3, replication.md), and an append past
+    /// that commit drops it inside the step, so this publishes none before the answer leaves. No
+    /// lease while the group's first image or this leader's class entry is still to apply:
+    /// `Input::ReadIndex` waits behind both, and a leased read must not answer before them.
     fn publish_lease(&self) {
         let raft = &self.replica.core().raft;
-        let until_ns = if self.replica.machine().bootstrap_pending() || self.class_in_flight() {
-            0
-        } else {
-            raft.lease_until_ns()
-        };
-        self.control.lease.publish(until_ns, raft.log().committed());
+        let (until_ns, commit) =
+            if self.replica.machine().bootstrap_pending() || self.class_in_flight() {
+                (0, raft.log().committed())
+            } else {
+                raft.read_lease()
+                    .unwrap_or_else(|| (raft.lease_until_ns(), raft.log().committed()))
+            };
+        self.control.lease.publish(until_ns, commit);
     }
     /// Queues what the core has for its peers on the host's links.
     fn send(&mut self, messages: Vec<hyper_raft::proto::Message>) -> Result<(), Refusal> {

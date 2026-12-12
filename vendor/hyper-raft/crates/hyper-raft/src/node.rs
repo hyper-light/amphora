@@ -699,6 +699,11 @@ impl<S: Storage> RawNode<S> {
     pub fn read_lease_index_at(&self, now_ns: u64) -> Option<u64> {
         self.raft.read_lease_index_at(now_ns)
     }
+    /// The read sub-lease this follower holds, its end and the index it reads at
+    /// ([`Raft::read_lease`]).
+    pub fn read_lease(&self) -> Option<(u64, u64)> {
+        self.raft.read_lease()
+    }
     /// When this leader's owner wakes it to commit past a read sub-lease's end
     /// ([`Raft::read_lease_fence_ns`]); zero for none.
     pub fn read_lease_fence_ns(&self) -> u64 {
@@ -924,7 +929,6 @@ impl<S: Storage> RawNode<S> {
             return self.operate(|raft| {
                 if let Some(now) = now_ns {
                     raft.set_lease_clock(now);
-                    raft.release_read_leases()?;
                 }
                 raft.step(message)
             });
@@ -939,7 +943,6 @@ impl<S: Storage> RawNode<S> {
         self.operate(|raft| {
             if let Some(now) = now_ns {
                 raft.set_lease_clock(now);
-                raft.release_read_leases()?;
             }
             raft.step(message)
         })
@@ -1039,7 +1042,6 @@ impl<S: Storage> RawNode<S> {
         self.operate(|raft| {
             if let Some(now) = now_ns {
                 raft.set_lease_clock(now);
-                raft.release_read_leases()?;
             }
             raft.step(message)
         })

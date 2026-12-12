@@ -2660,6 +2660,7 @@ impl<S: Storage> Raft<S> {
         if self.watch.is_some() {
             return Err(Error::Settings("elections by suspicion take no ticks"));
         }
+        self.release_read_leases()?;
         match self.state {
             StateRole::Leader => self.tick_heartbeat(),
             _ => self.tick_election(),
@@ -3658,6 +3659,7 @@ impl<S: Storage> Raft<S> {
         {
             return Err(Error::Capacity("messages that wait to be taken"));
         }
+        self.release_read_leases()?;
         // Before the fast track's too: a fast vote of a later term deposes a leader as any
         // message of one does.
         if self.drops(&message) {
@@ -5865,13 +5867,11 @@ impl<S: Storage> Raft<S> {
     /// Updates the monotonic `LeaseRead` clock to `now_ns` and advances one tick ([`Raft::tick`]).
     pub fn tick_at(&mut self, now_ns: u64) -> Result<bool> {
         self.set_lease_clock(now_ns);
-        self.release_read_leases()?;
         self.tick()
     }
     /// Updates the monotonic `LeaseRead` clock to `now_ns` and steps `message` ([`Raft::step`]).
     pub fn step_at(&mut self, message: Message, now_ns: u64) -> Result<()> {
         self.set_lease_clock(now_ns);
-        self.release_read_leases()?;
         self.step(message)
     }
     /// Updates the monotonic `LeaseRead` clock to `now_ns` and asks at which index a read may be
@@ -5979,7 +5979,6 @@ impl<S: Storage> Raft<S> {
             && progress.matched >= committed
         {
             let grant = &mut progress.read_lease;
-            grant.asked_ns = asked_ns;
             grant.until_ns = grant.until_ns.max(until_ns);
             grant.commit = committed;
             grant.offer_ns = offer_ns;
@@ -6025,23 +6024,28 @@ impl<S: Storage> Raft<S> {
         }
         self.send(order)
     }
-    /// Past the end of every read sub-lease this leader granted: commits what they held back, and
-    /// sends the order to campaign they deferred.
+    /// Past the end of a read sub-lease this leader granted: forgets it and commits what it held
+    /// back; once none holds, sends the order to campaign they deferred. Runs before every step
+    /// and tick, so the clock's reading that passes an end releases what it held.
     pub(crate) fn release_read_leases(&mut self) -> Result<()> {
-        if self.state != StateRole::Leader || self.read_lease_fence_ns() != 0 {
-            return Ok(());
-        }
-        let ended = self
+        let granted = self
             .tracker
             .iter()
             .any(|(_, progress)| progress.read_lease.until_ns != 0);
-        if ended && !self.read_leases_held() {
-            for (_, progress) in self.tracker.iter_mut() {
-                progress.read_lease.until_ns = 0;
+        if self.state != StateRole::Leader || (!granted && self.deferred_order.is_none()) {
+            return Ok(());
+        }
+        let now_ns = self.lease.as_deref().and_then(LeaseState::active_clock_ns);
+        let mut ended = false;
+        for (_, progress) in self.tracker.iter_mut() {
+            let grant = &mut progress.read_lease;
+            if grant.until_ns != 0 && grant.bound(now_ns, 0) == u64::MAX {
+                grant.until_ns = 0;
+                ended = true;
             }
-            if self.maybe_commit()? {
-                self.bcast_append()?;
-            }
+        }
+        if ended && self.maybe_commit()? {
+            self.bcast_append()?;
         }
         if !self.read_leases_held()
             && let Some(order) = self.deferred_order.take()
@@ -6063,6 +6067,14 @@ impl<S: Storage> Raft<S> {
             return None;
         }
         self.lease.as_deref()?.read_index_at(now_ns)
+    }
+    /// The read sub-lease this follower holds: its end on this member's clock and the index it
+    /// reads at, for an owner that publishes it to readers on other threads; `None` for none.
+    pub fn read_lease(&self) -> Option<(u64, u64)> {
+        if self.state != StateRole::Follower || self.leader_id == 0 {
+            return None;
+        }
+        self.lease.as_deref()?.read_lease()
     }
     /// Holds the read sub-lease a heartbeat of this member's leader grants, at the heartbeat's
     /// commit, when this log holds nothing past it.
