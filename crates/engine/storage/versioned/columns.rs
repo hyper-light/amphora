@@ -1604,11 +1604,283 @@ fn decode_columnar_wire(data: &[u8], max_rows: usize) -> Result<(u8, ColEncoded)
     ))
 }
 
+fn pack_valid_bitmap(valid: &[bool]) -> Vec<u64> {
+    let word_bits = usize::try_from(u64::BITS).unwrap_or(64);
+    let mut words = Vec::with_capacity(valid.len().div_ceil(word_bits));
+    for chunk in valid.chunks(word_bits) {
+        let mut word = 0u64;
+        for (bit, &on) in chunk.iter().enumerate() {
+            if on {
+                let shift = u32::try_from(bit).unwrap_or(0);
+                word |= 1u64.wrapping_shl(shift);
+            }
+        }
+        words.push(word);
+    }
+    words
+}
+
+fn shift_col_node_children(node: ColNode, offset: usize) -> Option<ColNode> {
+    Some(match node {
+        ColNode::IntRaw(v) => ColNode::IntRaw(v),
+        ColNode::IntOne { value, len } => ColNode::IntOne { value, len },
+        ColNode::IntPacked(p) => ColNode::IntPacked(p),
+        ColNode::IntDelta { bases, deltas } => ColNode::IntDelta { bases, deltas },
+        ColNode::IntRle {
+            len,
+            values,
+            lengths,
+        } => ColNode::IntRle {
+            len,
+            values: values.checked_add(offset)?,
+            lengths: lengths.checked_add(offset)?,
+        },
+        ColNode::IntDict { dict, codes } => ColNode::IntDict {
+            dict: dict.checked_add(offset)?,
+            codes: codes.checked_add(offset)?,
+        },
+        ColNode::DblRaw(v) => ColNode::DblRaw(v),
+        ColNode::DblOne { value, len } => ColNode::DblOne { value, len },
+        ColNode::DblRle {
+            len,
+            values,
+            lengths,
+        } => ColNode::DblRle {
+            len,
+            values: values.checked_add(offset)?,
+            lengths: lengths.checked_add(offset)?,
+        },
+        ColNode::DblDict { dict, codes } => ColNode::DblDict {
+            dict: dict.checked_add(offset)?,
+            codes: codes.checked_add(offset)?,
+        },
+        ColNode::DblDecimal {
+            digits,
+            exponents,
+            patches,
+        } => ColNode::DblDecimal {
+            digits: digits.checked_add(offset)?,
+            exponents: exponents.checked_add(offset)?,
+            patches,
+        },
+        ColNode::StrRaw { bytes, lengths } => ColNode::StrRaw {
+            bytes,
+            lengths: lengths.checked_add(offset)?,
+        },
+        ColNode::StrOne { value, len } => ColNode::StrOne { value, len },
+        ColNode::StrDict { dict, codes } => ColNode::StrDict {
+            dict: dict.checked_add(offset)?,
+            codes: codes.checked_add(offset)?,
+        },
+        ColNode::StrFsst {
+            table,
+            bytes,
+            lengths,
+        } => ColNode::StrFsst {
+            table,
+            bytes,
+            lengths: lengths.checked_add(offset)?,
+        },
+    })
+}
+
+/// Geometry-derived codec selection: `FastLanes` interleaved layout uses 1024-lane vectors
+/// (`col_pack::VECTOR`), while `BtrBlocks` horizontal layout pads to 64-lane groups.
+fn codec_for_chunk_len(len: usize) -> ColCodec {
+    if len >= col_pack::VECTOR {
+        ColCodec::FastLanes
+    } else {
+        ColCodec::BtrBlocks
+    }
+}
+
+/// Single-pass zero-copy fast path for `COL_KIND_TEXT` chunks inside `try_compress_columnar_to_fit`:
+/// detects constant (`StrOne`) or dictionary-compressible (`StrDict`) UTF-8 text chunks directly
+/// over `raw` without copying into `ColStrings` or running per-chunk FSST training. Returns `None`
+/// immediately once distinct strings exceed half the chunk's rows or dictionary bytes reach
+/// `max_total`, delegating cleanly to LZ4.
+fn try_compress_text_columnar_to_fit(raw: &[u8], max_total: usize) -> Option<Vec<u8>> {
+    let mut at = 0usize;
+    let st_len = read_leb(raw, &mut at).ok()?;
+    if st_len == 0 {
+        return None;
+    }
+    let st_end = at.checked_add(st_len)?;
+    let mut hdr = raw.get(at..st_end)?;
+    let mut body = raw.get(st_end..)?;
+
+    // Quick peek at first non-null field: only take this fast path when the chunk starts with TEXT.
+    let mut peek_hdr = hdr;
+    let mut peek_body = body;
+    let mut rows = 0usize;
+    let mut has_null = false;
+    let mut saw_text = false;
+    while !peek_hdr.is_empty() {
+        let (st, slen) = read_varint(peek_hdr).ok()?;
+        let vlen = serial_type_size(st)?;
+        let _val = peek_body.get(..vlen)?;
+        match st {
+            0 => has_null = true,
+            n if n >= 13 && n & 1 == 1 => saw_text = true,
+            _ => return None,
+        }
+        peek_hdr = peek_hdr.get(slen..)?;
+        peek_body = peek_body.get(vlen..)?;
+        rows = rows.checked_add(1)?;
+    }
+    if !peek_body.is_empty() || rows == 0 || !saw_text {
+        return None;
+    }
+
+    let max_distinct = rows.checked_div(2).unwrap_or(0).max(1);
+    let mut map: rustc_hash::FxHashMap<&[u8], i64> = rustc_hash::FxHashMap::default();
+    let mut dict_bytes = Vec::new();
+    let mut dict_lens: Vec<i64> = Vec::new();
+    let mut codes: Vec<i64> = Vec::with_capacity(rows);
+    let mut valid = if has_null {
+        Some(Vec::with_capacity(rows))
+    } else {
+        None
+    };
+    let mut last_valid: &[u8] = &[];
+
+    while !hdr.is_empty() {
+        let (st, slen) = read_varint(hdr).ok()?;
+        let vlen = serial_type_size(st)?;
+        let val = body.get(..vlen)?;
+        let entry = if st == 0 {
+            if let Some(v) = &mut valid {
+                v.push(false);
+            }
+            last_valid
+        } else {
+            crate::types::validate_utf8(val)?;
+            if let Some(v) = &mut valid {
+                v.push(true);
+            }
+            last_valid = val;
+            val
+        };
+        if let Some(&code) = map.get(entry) {
+            codes.push(code);
+        } else {
+            if dict_lens.len() >= max_distinct {
+                return None;
+            }
+            let next_bytes = dict_bytes.len().checked_add(entry.len())?;
+            if next_bytes >= max_total {
+                return None;
+            }
+            let code = i64::try_from(dict_lens.len()).ok()?;
+            let entry_len = i64::try_from(entry.len()).ok()?;
+            map.insert(entry, code);
+            dict_bytes.extend_from_slice(entry);
+            dict_lens.push(entry_len);
+            codes.push(code);
+        }
+        hdr = hdr.get(slen..)?;
+        body = body.get(vlen..)?;
+    }
+
+    let valid_words = valid.as_deref().map(pack_valid_bitmap);
+    let codec = codec_for_chunk_len(rows);
+    let enc = if dict_lens.len() == 1 {
+        ColEncoded {
+            codec,
+            len: rows,
+            valid: valid_words,
+            tree: ColTree {
+                nodes: vec![ColNode::StrOne {
+                    value: dict_bytes,
+                    len: rows,
+                }],
+            },
+        }
+    } else {
+        let len_enc = amphora_columnar::encode(
+            codec_for_chunk_len(dict_lens.len()),
+            &ColColumn {
+                values: ColValues::Int(dict_lens),
+                valid: None,
+            },
+        )
+        .ok()?;
+        let code_enc = amphora_columnar::encode(
+            codec,
+            &ColColumn {
+                values: ColValues::Int(codes),
+                valid: None,
+            },
+        )
+        .ok()?;
+        let len_offset = 2usize;
+        let codes_offset = len_offset.checked_add(len_enc.tree.nodes.len())?;
+        let total_nodes = codes_offset.checked_add(code_enc.tree.nodes.len())?;
+        if total_nodes > COL_MAX_TREE_NODES {
+            return None;
+        }
+        let mut nodes = Vec::with_capacity(total_nodes);
+        nodes.push(ColNode::StrDict {
+            dict: 1,
+            codes: codes_offset,
+        });
+        nodes.push(ColNode::StrRaw {
+            bytes: dict_bytes,
+            lengths: len_offset,
+        });
+        for node in len_enc.tree.nodes {
+            nodes.push(shift_col_node_children(node, len_offset)?);
+        }
+        for node in code_enc.tree.nodes {
+            nodes.push(shift_col_node_children(node, codes_offset)?);
+        }
+        ColEncoded {
+            codec,
+            len: rows,
+            valid: valid_words,
+            tree: ColTree { nodes },
+        }
+    };
+    let mut wire = encode_columnar_wire(COL_KIND_TEXT, &enc)?;
+    if wire.len() <= max_total {
+        wire.shrink_to_fit();
+        Some(wire)
+    } else {
+        None
+    }
+}
+
+/// Peeks the first non-null serial type in a raw column chunk without allocating.
+fn peek_first_non_null_serial_type(raw: &[u8]) -> Option<u64> {
+    let mut at = 0usize;
+    let st_len = read_leb(raw, &mut at).ok()?;
+    if st_len == 0 {
+        return None;
+    }
+    let st_end = at.checked_add(st_len)?;
+    let mut hdr = raw.get(at..st_end)?;
+    while !hdr.is_empty() {
+        let (st, slen) = read_varint(hdr).ok()?;
+        if st != 0 {
+            return Some(st);
+        }
+        hdr = hdr.get(slen..)?;
+    }
+    None
+}
+
 fn try_compress_columnar_to_fit(raw: &[u8], max_total: usize) -> Option<Vec<u8>> {
     if max_total <= LZ4_SIZE_PREFIX || raw.len() <= max_total {
         return None;
     }
+    let first_st = peek_first_non_null_serial_type(raw)?;
+    if first_st >= 13 && first_st & 1 == 1 {
+        return try_compress_text_columnar_to_fit(raw, max_total);
+    }
     let (kind, col) = try_parse_columnar_chunk(raw)?;
+    if kind == COL_KIND_TEXT {
+        return None;
+    }
     let mut best: Option<Vec<u8>> = None;
     for codec in [ColCodec::FastLanes, ColCodec::BtrBlocks] {
         let Ok(enc) = amphora_columnar::encode(codec, &col) else {
