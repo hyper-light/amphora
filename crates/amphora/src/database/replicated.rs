@@ -14574,10 +14574,17 @@ mod tests {
     #[test]
     fn a28_a_record_with_no_room_beside_a_held_call_enters_once_the_call_ended() {
         let dir = tempfile::tempdir().unwrap();
-        // The owner's bounds come of a small budget; what the calls charge, of one that holds them all.
+        // The owner's bounds come of a small budget, which each tick reads again (`Actor::rebound`);
+        // what the calls charge and what the member's storage holds, of one that holds them all: the
+        // storage takes and gives its caches on its own threads, so on `small` they would move the
+        // bounds the record is sized by.
         let (small, budget) = (budget_of(128 << 20), budget_of(1 << 50));
         let mut driven = Driven::new();
-        let client = on_budget(&small, || driven.open(dir.path(), 1, vec![1, 2, 3], None));
+        let client = on_budget(&budget, || driven.open(dir.path(), 1, vec![1, 2, 3], None));
+        on_budget(&small, || {
+            driven.advance_tick(0);
+            driven.step();
+        });
         let handle = client.handle().clone();
         let evaluated = Arc::new(AtomicUsize::new(0));
         let whole = usize::try_from(written(0)).unwrap();
