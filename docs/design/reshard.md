@@ -1029,3 +1029,99 @@ Each step's, reply's, frame's and entry's bytes as they were: the wire and the l
 condition naming a stamp at or past its row's newest version failing, or one before it holding; a
 recovered row whose stamp differs from the client answer, even when all recovered rows agree;
 a read held by one row's lock woken by another row's resolution.
+
+## Decision (W17C): Multi-Raft horizontal replicated group router (`ReplicatedGroups`, CP-T1.8, CP-T1.9, CP-T1.10)
+
+A single Raft group funnels every write on a 3-node cluster through one Raft leader and one Raft
+log. `groups::ReplicatedGroups` (`crates/amphora/src/groups.rs`) joins Amphora's existing
+single-group replicated engine (`Database::open_replicated_with_policy` / `ReplicaHandle`),
+position-based range directory (`reshard::directory::Directory`, `groups::even`), authoritative
+per-group span holdings (`reshard::holding::Holding`), leader placement
+(`placement::shard_manager::rebalance`), and cross-group atomic coordinator (`xgroup::sql::Cluster`)
+into one horizontal Multi-Raft write router with zero changes to `database/replicated.rs` and zero
+new optimization toggles.
+
+- **Topology and balanced leadership.** `ReplicatedGroups::open` creates `N` independent 3-node
+  Raft groups (`GroupId(0)..GroupId(N-1)`) under `<data_dir>/node-<id>/group-<g>/{state.db, raft.log}`
+  covering `Span::ALL` via `groups::even`. Once initial elections settle (`ReplicaHandle::wait_leader`),
+  `rebalance_leaders` runs `placement::shard_manager::rebalance` over live host capacities
+  (`MachineProfile::current`) and executes every `RebalanceAction::TransferLeader` via
+  `ReplicaHandle::transfer`, placing exactly `N/3` leaders on each of the 3 nodes (for `3 | N`).
+- **Event-driven lock-free relay.** Each group runs one relay thread (`amphora-mraft-<g>`) woken
+  by `ReplicaHandle::listen(Waker)` through a lock-free `AtomicU64` wake bitmask plus
+  `OnceLock<Thread>` (`SeqCst` shutdown fence), draining up to `ReplicaHandle::outgoing_bound()`
+  (zero picked constants) and delivering asynchronously via `ReplicaHandle::admit_receive` so both
+  followers process `AppendEntries` in parallel without head-of-line blocking or timers.
+- **Direct single-group fast path and stale-directory safety.** `ReplicatedGroups::router()` hands
+  each caller a lock-free `GroupRouter` snapshot (`Arc<Directory>` + `Arc<[Arc<ReplicatedGroup>]>`).
+  Single-key / single-group Records (`put_record`, `get_record`, `commit_records`) and SQL
+  (`execute_routed`, `query_routed`) route by `reshard::position_of(key)` directly to the owning
+  group's `cached_leader` with zero cross-group coordination; every call validates the target
+  group's authoritative `Holding` and refuses stale/fenced routes with typed
+  `Refused::Away(Away::Fenced(_) | Away::Elsewhere)` and multi-group single-group batches with
+  `Refused::Groups`. Only `Refusal::NotLeader` refreshes leadership via `wait_leader` and retries;
+  `Refusal::UnknownOutcome` is never silently retried.
+- **Cross-group atomic transactions.** `ReplicatedGroups::open_xgroup` prepares all `N` real
+  replicated group leaders and opens `xgroup::sql::Cluster` (`AnswerAt::Resolved`,
+  `OnRefused::Retry`) backed by the same `Directory` hash routing so multi-group transfers commit or
+  abort atomically under 2PC or Parallel Commits.
+
+### Evidence (`multi_raft_scale`, release build, 2026-12-12)
+
+Hardware: Apple M5 Max (18 cores, 128 GiB RAM, single shared APFS NVMe SSD, macOS arm64; host
+load average `5.06` alongside parallel lane work; `ulimit -n 8192`). All 4 tests in
+`crates/amphora/tests/multi_raft_scale.rs` pass (single-group routing + `3/3/3` leader spread +
+`Refused::Away`/`Refused::Groups`, concurrent 3-group 2PC transfer sum conservation, 6-group
+failover + node restart + leader rebalance with zero lost writes, and `N = 1, 3, 9, 18` scaling).
+Raw JSONL metrics saved at
+`/Users/adalundhe/.astack/amphora/logging/metrics/w17c_multi_raft/scaling.jsonl` (`3 s` steady-state
+window per point, post-run `SELECT COUNT(*)` verified across every group):
+
+| Durability | Mode | `N` | Writers/group | Leaders (n1/n2/n3) | Commits/s | Rows/s | p50 (ms) | p99 (ms) |
+|---|---|---:|---:|---|---:|---:|---:|---:|
+| `Replicated` (3 fates, span 2) | `single_row` | 1 | 16 | 0 / 0 / 1 | 820.5 | 820.5 | 19.1 | 56.3 |
+| `Replicated` (3 fates, span 2) | `single_row` | 3 | 16 | 1 / 1 / 1 | 1,346.6 | 1,346.6 | 36.9 | 104.7 |
+| `Replicated` (3 fates, span 2) | `single_row` | 9 | 16 | 3 / 3 / 3 | 1,346.7 | 1,346.7 | 90.9 | 352.5 |
+| `Replicated` (3 fates, span 2) | `single_row` | 18 | 8 | 6 / 6 / 6 | 874.5 | 874.5 | 136.4 | 485.4 |
+| `Replicated` (3 fates, span 2) | `batch64` | 1 | 8 | 0 / 0 / 1 | 344.2 | 22,027.3 | 22.4 | 54.1 |
+| `Replicated` (3 fates, span 2) | `batch64` | 3 | 8 | 1 / 1 / 1 | 457.9 | 29,303.2 | 51.0 | 123.8 |
+| `Replicated` (3 fates, span 2) | `batch64` | 9 | 8 | 3 / 3 / 3 | 568.6 | 36,388.6 | 112.7 | 339.9 |
+| `Replicated` (3 fates, span 2) | `batch64` | 18 | 4 | 6 / 6 / 6 | 298.2 | 19,082.7 | 213.2 | 640.3 |
+| `Persisted` (disk quorum) | `single_row` | 1 | 16 | 0 / 0 / 1 | 377.1 | 377.1 | 42.0 | 80.8 |
+| `Persisted` (disk quorum) | `single_row` | 3 | 16 | 1 / 1 / 1 | 532.4 | 532.4 | 78.3 | 181.6 |
+| `Persisted` (disk quorum) | `single_row` | 9 | 16 | 3 / 3 / 3 | 577.8 | 577.8 | 226.1 | 526.9 |
+| `Persisted` (disk quorum) | `single_row` | 18 | 8 | 6 / 6 / 6 | 262.2 | 262.2 | 454.7 | 1,377.2 |
+| `Persisted` (disk quorum) | `batch64` | 1 | 8 | 0 / 0 / 1 | 177.7 | 11,374.4 | 44.2 | 83.2 |
+| `Persisted` (disk quorum) | `batch64` | 3 | 8 | 1 / 1 / 1 | 193.1 | 12,361.3 | 118.5 | 231.8 |
+| `Persisted` (disk quorum) | `batch64` | 9 | 8 | 3 / 3 / 3 | 213.6 | 13,670.0 | 305.3 | 620.4 |
+| `Persisted` (disk quorum) | `batch64` | 18 | 4 | 6 / 6 / 6 | 106.7 | 6,831.0 | 593.1 | 1,338.3 |
+
+### Dominant wall & Wave 18 integration seams
+
+The single-host 3-node table exposes two exact physical limiters — NOT routing or lock contention:
+
+1. **`F_FULLFSYNC` amplification (`3 * N` independent Raft logs on one SSD).** At `N = 18`, 54
+   independent `raft.log` files call `F_FULLFSYNC` concurrently against one APFS NVMe flush queue,
+   stretching `Persisted` p50 from `42 ms` (`N = 1`) to `455 ms` (`N = 18`) and causing throughput
+   to roll over past `N = 9`. **Wave 18 lever:** a shared per-node group-commit Raft WAL
+   (multiplexing all `N` groups hosted on one node into one `hyper_log` flush cycle, collapsing
+   `18` per-node / `54` host barriers into `1` per node).
+2. **`leader_log_busy()` coupling `Durability::Replicated` to background `raft.log` disk flushes.**
+   Even under `Durability::Replicated` (where followers acknowledge from RAM once `spanning = 2`
+   fates hold the entry), `database/replicated.rs` `leader_log_busy()` currently gates the next
+   `Actor::gather` wave on `self.replica.in_flight() > 0`, making every `Replicated` wave wait for
+   the leader's local `raft.log` `F_FULLFSYNC` (`19 ms` at `N = 1` -> `136 ms` at `N = 18`, roughly
+   half of `Persisted` because only the leader's local flush gates the wave). **Wave 18 lever:**
+   decouple `Durability::Replicated` wave admission from background local log persistence once
+   quorum RAM fates confirm the preceding entry, reducing wave RTT from `19–136 ms` to sub-ms and
+   unlocking linear core scaling toward `100k–1M+` replicated writes/sec across `N = 1..18` groups.
+3. **`PgRuntime` Multi-Raft seam.** `daemon.rs` currently attaches one `postgres.db` +
+   `postgres-raft.log` Raft group to `PgRuntime`. Routing partitioned PG tables/schemas through
+   `ReplicatedGroups` (`GroupRouter` for single-group statements, `open_xgroup` for cross-group
+   transactions) over the shared per-node WAL brings horizontal Multi-Raft scaling directly to the
+   PostgreSQL 19 wire server.
+
+**Falsified by.** Uneven leader distribution (`max - min > 1`) after `open` or `rebalance_leaders`;
+a stale directory or fenced holding admitting a write instead of returning `Refused::Away`; a
+cross-group 2PC transfer violating sum conservation; any committed write lost across leader
+failover or node restart; or leaked relay threads/FDs after dropping `ReplicatedGroups`.

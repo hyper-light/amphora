@@ -15,16 +15,36 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::task::{Wake, Waker};
+use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
+use amphora_api::replication::{Durability, QuorumPolicy, ReplicaConfig};
+use amphora_api::{Consistency, Records as _, Refusal, Rev, Row, SqlResult, Statement, Tx, Write};
+use amphora_engine::storage::MachineProfile;
+
+use crate::database::{AnswerMax, Database};
 use crate::meter::Counters;
+use crate::placement::copyset::{DomainKind, FailureDomain};
+use crate::placement::shard_manager::{
+    Capacity, Ceilings, GroupState, NodeState, Policy as PlacementPolicy, RebalanceAction, Usage,
+    rebalance as rebalance_placement,
+};
+use crate::replication::ReplicaHandle;
 use crate::reshard::directory::{Change, Directory, Proposal};
 use crate::reshard::driver::{Action, Do, Failure, Reply};
 use crate::reshard::holding::{Away, Fenced, Holding};
 use crate::reshard::plan::{GroupLoad, NodeRoom, Weights};
 use crate::reshard::{self, GroupId, NodeId, Pos, Span, position};
 use crate::store::{Config, Engine, Refused, Store, Ticket};
+use crate::xgroup::coordinator::Protocol as XGroupProtocol;
+use crate::xgroup::sql::{
+    AnswerAt as XGroupAnswerAt, Cluster as XGroupCluster, Member as XGroupMember,
+    OnRefused as XGroupOnRefused, Options as XGroupOptions, Route as XGroupRoute,
+    prepare as prepare_xgroup,
+};
 
 /// A group: its store, what it holds, what the copy path's work has cost its writer, and what was
 /// measured of it since [`Groups::measure`] last asked.
@@ -1226,6 +1246,1268 @@ impl<E: Engine> Groups<E> {
     #[must_use]
     pub fn counters(&self) -> Vec<Counters> {
         self.stores().iter().map(Store::counters).collect()
+    }
+}
+
+/// Configuration for a Multi-Raft horizontal replicated group cluster ([`ReplicatedGroups`]):
+/// `group_count` independent Raft groups (`GroupId(0)..GroupId(group_count - 1)`), each backed by
+/// its own `Versioned` [`Database`] and Raft log across `voters`, with leadership distributed
+/// evenly across nodes via [`crate::placement::shard_manager::rebalance`].
+#[derive(Debug, Clone)]
+pub struct ReplicatedGroupsConfig {
+    /// Root storage directory (`<data_dir>/node-<id>/group-<group>/{state.db, raft.log}`).
+    pub data_dir: PathBuf,
+    /// Voter node IDs shared by every Raft group (each non-zero and unique, at most `u64::BITS`).
+    pub voters: Vec<NodeId>,
+    /// Number of independent Raft groups (`>= 1`).
+    pub group_count: usize,
+    /// Commit durability policy for each Raft group (`Replicated` RAM quorum or `Persisted` disk).
+    pub durability: Durability,
+    /// Quorum admission policy for each Raft group.
+    pub policy: QuorumPolicy,
+}
+
+/// Typed refusal returned by routed [`ReplicatedGroups`] operations.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReplicatedGroupError {
+    /// Directory routing or authoritative group [`Holding`] refused the key before proposing to
+    /// Raft (e.g., [`Refused::Away`] on a stale directory or fenced span, or [`Refused::Groups`]
+    /// when a batch spans multiple groups).
+    #[error("group routing refused: {0}")]
+    Routed(#[from] Refused),
+    /// The owning Raft group refused or could not complete the operation.
+    #[error("replica refused: {0}")]
+    Replica(#[from] Refusal),
+}
+
+struct LiveMember {
+    db: Database,
+    handle: ReplicaHandle,
+    bit: u64,
+}
+
+struct GroupWake {
+    ready_mask: AtomicU64,
+    stop: AtomicBool,
+    relay_thread: OnceLock<Thread>,
+}
+
+impl GroupWake {
+    fn new() -> Self {
+        Self {
+            ready_mask: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+            relay_thread: OnceLock::new(),
+        }
+    }
+
+    fn signal(&self, bit: u64) {
+        let prev = self.ready_mask.fetch_or(bit, Ordering::AcqRel);
+        if prev == 0
+            && let Some(thread) = self.relay_thread.get()
+        {
+            thread.unpark();
+        }
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.relay_thread.get() {
+            thread.unpark();
+        }
+    }
+}
+
+struct MemberWaker {
+    bit: u64,
+    wake: Arc<GroupWake>,
+}
+
+impl Wake for MemberWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake.signal(self.bit);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.wake.signal(self.bit);
+    }
+}
+
+struct ReplicatedGroup {
+    id: GroupId,
+    voters: Vec<NodeId>,
+    voter_u64s: Vec<u64>,
+    data_dir: PathBuf,
+    durability: Durability,
+    policy: QuorumPolicy,
+    delivery_window: Duration,
+    holding: RwLock<Holding>,
+    holding_clean: AtomicBool,
+    holding_lo: AtomicU64,
+    holding_hi: AtomicU64,
+    cached_leader: AtomicU64,
+    members_epoch: AtomicU64,
+    members: RwLock<BTreeMap<NodeId, LiveMember>>,
+    wake: Arc<GroupWake>,
+    relay: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ReplicatedGroup {
+    fn member_paths(&self, node: NodeId) -> (PathBuf, PathBuf) {
+        let dir = self
+            .data_dir
+            .join(format!("node-{}", node.0))
+            .join(format!("group-{}", self.id.0));
+        (dir.join("state.db"), dir.join("raft.log"))
+    }
+
+    fn open_member(&self, node: NodeId, bit: u64, until: Instant) -> Result<LiveMember, Refusal> {
+        let (db_path, log_path) = self.member_paths(node);
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                Refusal::Unavailable(format!(
+                    "creating group {} node {} directory {}: {e}",
+                    self.id.0,
+                    node.0,
+                    parent.display()
+                ))
+            })?;
+        }
+        let cfg = ReplicaConfig {
+            node_id: node.0,
+            voters: self.voter_u64s.clone(),
+            learners: Vec::new(),
+            bootstrap: None,
+        };
+        let db = Database::open_replicated_with_policy(
+            &db_path,
+            &log_path,
+            cfg,
+            self.durability.clone(),
+            self.policy,
+            until,
+        )?;
+        let handle = db.replica().ok_or_else(|| {
+            Refusal::Unavailable(format!(
+                "replicated group {} node {} opened without replica handle",
+                self.id.0, node.0
+            ))
+        })?;
+        let waker = Waker::from(Arc::new(MemberWaker {
+            bit,
+            wake: Arc::clone(&self.wake),
+        }));
+        handle.listen(waker)?;
+        Ok(LiveMember { db, handle, bit })
+    }
+
+    fn start(
+        id: GroupId,
+        span: Span,
+        config: &ReplicatedGroupsConfig,
+        delivery_window: Duration,
+        until: Instant,
+    ) -> Result<Arc<Self>, Refusal> {
+        let voter_u64s: Vec<u64> = config.voters.iter().map(|n| n.0).collect();
+        let holding = Holding::owning(Some(span));
+        let group = Arc::new(Self {
+            id,
+            voters: config.voters.clone(),
+            voter_u64s,
+            data_dir: config.data_dir.clone(),
+            durability: config.durability.clone(),
+            policy: config.policy,
+            delivery_window,
+            holding: RwLock::new(holding),
+            holding_clean: AtomicBool::new(true),
+            holding_lo: AtomicU64::new(span.lo()),
+            holding_hi: AtomicU64::new(span.hi()),
+            cached_leader: AtomicU64::new(0),
+            members_epoch: AtomicU64::new(1),
+            members: RwLock::new(BTreeMap::new()),
+            wake: Arc::new(GroupWake::new()),
+            relay: Mutex::new(None),
+        });
+
+        let mut all_bits = 0u64;
+        {
+            let mut members = group
+                .members
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (idx, &node) in config.voters.iter().enumerate() {
+                let shift = u32::try_from(idx).map_err(|_| {
+                    amphora_api::invalid("multi-raft voters", "too many voters for wake bitmask")
+                })?;
+                let bit = 1u64.checked_shl(shift).ok_or_else(|| {
+                    amphora_api::invalid("multi-raft voters", "voter index exceeds wake bitmask")
+                })?;
+                let member = group.open_member(node, bit, until)?;
+                members.insert(node, member);
+                all_bits |= bit;
+            }
+        }
+
+        let relay_group = Arc::clone(&group);
+        let handle = thread::Builder::new()
+            .name(format!("amphora-mraft-{}", id.0))
+            .spawn(move || relay_group.run_relay())
+            .map_err(|e| {
+                Refusal::Unavailable(format!("spawning relay thread for group {}: {e}", id.0))
+            })?;
+        *group.relay.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
+        group.wake.signal(all_bits);
+        Ok(group)
+    }
+
+    fn run_relay(&self) {
+        let _ = self.wake.relay_thread.set(thread::current());
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let mut cached_epoch = 0u64;
+        let mut snapshot: Vec<(NodeId, u64, usize, ReplicaHandle)> = Vec::new();
+        let mut targets: BTreeMap<u64, ReplicaHandle> = BTreeMap::new();
+
+        loop {
+            if self.wake.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let epoch = self.members_epoch.load(Ordering::Acquire);
+            if epoch != cached_epoch {
+                snapshot.clear();
+                targets.clear();
+                let members = self.members.read().unwrap_or_else(PoisonError::into_inner);
+                for (&node, live) in members.iter() {
+                    let bound = live.handle.outgoing_bound().unwrap_or(1).max(1);
+                    snapshot.push((node, live.bit, bound, live.handle.clone()));
+                    targets.insert(node.0, live.handle.clone());
+                }
+                cached_epoch = epoch;
+            }
+
+            let mask = self.wake.ready_mask.swap(0, Ordering::AcqRel);
+            if mask == 0 {
+                if self.wake.stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::park();
+                continue;
+            }
+
+            for &(from, bit, bound, ref handle) in &snapshot {
+                if mask & bit == 0 {
+                    continue;
+                }
+                loop {
+                    if self.wake.stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let Ok(records) = handle.drain(bound) else {
+                        break;
+                    };
+                    let drained = records.len();
+                    if drained == 0 {
+                        break;
+                    }
+                    let now = Instant::now();
+                    let until = now.checked_add(self.delivery_window).unwrap_or(now);
+                    for record in records {
+                        if let Some(target) = targets.get(&record.to) {
+                            let _ = target.admit_receive(from.0, record.bytes, until);
+                        }
+                    }
+                    if drained < bound {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn check_holding(&self, pos: Pos) -> Result<(), Refused> {
+        if self.holding_clean.load(Ordering::Acquire) {
+            let lo = self.holding_lo.load(Ordering::Acquire);
+            let hi = self.holding_hi.load(Ordering::Acquire);
+            return if pos >= lo && pos <= hi {
+                Ok(())
+            } else {
+                Err(Refused::Away(Away::Elsewhere))
+            };
+        }
+        let holding = self.holding.read().unwrap_or_else(PoisonError::into_inner);
+        holding.answers(pos).map_err(Refused::Away)
+    }
+
+    fn set_holding(&self, holding: Holding) {
+        let mut guard = self.holding.write().unwrap_or_else(PoisonError::into_inner);
+        *guard = holding;
+        match (holding.owned(), holding.fenced(), holding.incoming()) {
+            (Some(span), None, None) => {
+                self.holding_lo.store(span.lo(), Ordering::Release);
+                self.holding_hi.store(span.hi(), Ordering::Release);
+                self.holding_clean.store(true, Ordering::Release);
+            }
+            _ => {
+                self.holding_clean.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    fn wait_leader(&self, past_term: u64, until: Instant) -> Result<NodeId, Refusal> {
+        let handles: Vec<ReplicaHandle> = {
+            let members = self.members.read().unwrap_or_else(PoisonError::into_inner);
+            members.values().map(|m| m.handle.clone()).collect()
+        };
+        if handles.is_empty() {
+            return Err(Refusal::Unavailable(format!(
+                "group {} has no running members",
+                self.id.0
+            )));
+        }
+        let mut last_err = Refusal::Unavailable(format!("group {} has no leader", self.id.0));
+        for handle in &handles {
+            match handle.wait_leader(past_term, until) {
+                Ok(status) if status.leader != 0 => {
+                    let leader = NodeId(status.leader);
+                    if self.member_db(leader).is_some() {
+                        self.cached_leader.store(leader.0, Ordering::Release);
+                        return Ok(leader);
+                    }
+                    // The observed leader was stopped; wait for the next term's leader.
+                    if let Ok(next) = handle.wait_leader(status.term, until)
+                        && next.leader != 0
+                        && self.member_db(NodeId(next.leader)).is_some()
+                    {
+                        self.cached_leader.store(next.leader, Ordering::Release);
+                        return Ok(NodeId(next.leader));
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => last_err = err,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn member_db(&self, node: NodeId) -> Option<Database> {
+        let members = self.members.read().unwrap_or_else(PoisonError::into_inner);
+        members.get(&node).map(|m| m.db.clone())
+    }
+
+    fn member_handle(&self, node: NodeId) -> Option<ReplicaHandle> {
+        let members = self.members.read().unwrap_or_else(PoisonError::into_inner);
+        members.get(&node).map(|m| m.handle.clone())
+    }
+
+    fn live_nodes(&self) -> Vec<NodeId> {
+        let members = self.members.read().unwrap_or_else(PoisonError::into_inner);
+        members.keys().copied().collect()
+    }
+
+    fn leader_db(&self, until: Instant) -> Result<(NodeId, Database), Refusal> {
+        let hint = self.cached_leader.load(Ordering::Acquire);
+        if hint != 0
+            && let Some(db) = self.member_db(NodeId(hint))
+        {
+            return Ok((NodeId(hint), db));
+        }
+        let leader = self.wait_leader(0, until)?;
+        let db = self.member_db(leader).ok_or_else(|| {
+            Refusal::Unavailable(format!(
+                "group {} leader node {} is not running",
+                self.id.0, leader.0
+            ))
+        })?;
+        Ok((leader, db))
+    }
+
+    fn refresh_leader(&self, hinted: Option<u64>, until: Instant) -> Result<NodeId, Refusal> {
+        if let Some(id) = hinted
+            && id != 0
+            && self.member_db(NodeId(id)).is_some()
+        {
+            self.cached_leader.store(id, Ordering::Release);
+            return Ok(NodeId(id));
+        }
+        let prev_term = {
+            let hint = self.cached_leader.load(Ordering::Acquire);
+            self.member_handle(NodeId(hint))
+                .and_then(|h| h.status().ok())
+                .map_or(0, |s| s.term)
+        };
+        self.wait_leader(prev_term, until)
+            .or_else(|_| self.wait_leader(0, until))
+    }
+
+    fn transfer_leader(&self, from: NodeId, to: NodeId, until: Instant) -> Result<NodeId, Refusal> {
+        if from == to {
+            return Ok(to);
+        }
+        let Some(from_handle) = self.member_handle(from) else {
+            return self.wait_leader(0, until);
+        };
+        let status = match from_handle.transfer(to.0, until) {
+            Ok(status) => status,
+            Err(Refusal::NotLeader { leader: Some(id) }) if id == to.0 => {
+                self.cached_leader.store(to.0, Ordering::Release);
+                return Ok(to);
+            }
+            Err(Refusal::NotLeader { leader }) => {
+                return self.refresh_leader(leader, until);
+            }
+            Err(err) => return Err(err),
+        };
+        let observed = if status.leader != 0 {
+            status.leader
+        } else {
+            to.0
+        };
+        if let Some(to_handle) = self.member_handle(NodeId(observed)) {
+            let _ = to_handle.wait_leader(status.term.saturating_sub(1), until);
+        }
+        self.cached_leader.store(observed, Ordering::Release);
+        Ok(NodeId(observed))
+    }
+
+    fn stop_node(&self, node: NodeId) -> bool {
+        let removed = {
+            let mut members = self.members.write().unwrap_or_else(PoisonError::into_inner);
+            members.remove(&node)
+        };
+        if removed.is_some() {
+            self.members_epoch.fetch_add(1, Ordering::AcqRel);
+            if self.cached_leader.load(Ordering::Acquire) == node.0 {
+                self.cached_leader.store(0, Ordering::Release);
+            }
+            let remaining_bits: u64 = {
+                let members = self.members.read().unwrap_or_else(PoisonError::into_inner);
+                members.values().fold(0u64, |acc, m| acc | m.bit)
+            };
+            self.wake.signal(remaining_bits);
+            drop(removed);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn restart_node(&self, node: NodeId, until: Instant) -> Result<bool, Refusal> {
+        let Some(idx) = self.voters.iter().position(|v| *v == node) else {
+            return Err(amphora_api::invalid(
+                "multi-raft node",
+                "node is not a voter of this group",
+            ));
+        };
+        if self.member_db(node).is_some() {
+            return Ok(false);
+        }
+        let shift = u32::try_from(idx).map_err(|_| {
+            amphora_api::invalid("multi-raft voters", "voter index exceeds wake bitmask")
+        })?;
+        let bit = 1u64.checked_shl(shift).ok_or_else(|| {
+            amphora_api::invalid("multi-raft voters", "voter index exceeds wake bitmask")
+        })?;
+        let live = self.open_member(node, bit, until)?;
+        let all_bits = {
+            let mut members = self.members.write().unwrap_or_else(PoisonError::into_inner);
+            members.insert(node, live);
+            members.values().fold(0u64, |acc, m| acc | m.bit)
+        };
+        self.members_epoch.fetch_add(1, Ordering::AcqRel);
+        self.wake.signal(all_bits);
+        Ok(true)
+    }
+
+    fn execute_with_retry(
+        &self,
+        statements: Vec<Statement>,
+        until: Instant,
+    ) -> Result<Vec<SqlResult>, Refusal> {
+        let attempts = self.voters.len().saturating_mul(2).max(1);
+        for _ in 0..attempts {
+            let (_, db) = self.leader_db(until)?;
+            match db.execute(statements.clone(), until) {
+                Ok(results) => return Ok(results),
+                Err(Refusal::NotLeader { leader }) => {
+                    self.refresh_leader(leader, until)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(Refusal::Unavailable(format!(
+            "group {} leadership did not stabilize before retry budget",
+            self.id.0
+        )))
+    }
+
+    fn put_record_with_retry(
+        &self,
+        namespace: &str,
+        family: &str,
+        key: &[u8],
+        value: &[u8],
+        until: Instant,
+    ) -> Result<Rev, Refusal> {
+        let attempts = self.voters.len().saturating_mul(2).max(1);
+        let tx = Tx {
+            conds: Vec::new(),
+            writes: vec![Write::Put {
+                family: family.to_owned(),
+                key: key.to_vec(),
+                value: value.to_vec(),
+            }],
+        };
+        for _ in 0..attempts {
+            let (_, db) = self.leader_db(until)?;
+            let ns = db.namespace(namespace)?;
+            match ns.commit(tx.clone(), until) {
+                Ok(rev) => return Ok(rev),
+                Err(Refusal::NotLeader { leader }) => {
+                    self.refresh_leader(leader, until)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(Refusal::Unavailable(format!(
+            "group {} leadership did not stabilize before retry budget",
+            self.id.0
+        )))
+    }
+
+    fn get_record_with_retry(
+        &self,
+        namespace: &str,
+        family: &str,
+        key: &[u8],
+        until: Instant,
+    ) -> Result<Option<Row>, Refusal> {
+        let attempts = self.voters.len().saturating_mul(2).max(1);
+        for _ in 0..attempts {
+            let (_, db) = self.leader_db(until)?;
+            let ns = db.namespace(namespace)?;
+            match ns.get(family, key, Consistency::Linearizable, until) {
+                Ok(row) => return Ok(row),
+                Err(Refusal::NotLeader { leader }) => {
+                    self.refresh_leader(leader, until)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(Refusal::Unavailable(format!(
+            "group {} leadership did not stabilize before retry budget",
+            self.id.0
+        )))
+    }
+    fn shutdown(&self) {
+        self.wake.stop();
+        if let Some(handle) = self
+            .relay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = handle.join();
+        }
+        self.members
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
+impl Drop for ReplicatedGroup {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct StartedGroups(Vec<Arc<ReplicatedGroup>>);
+
+impl StartedGroups {
+    fn into_arc(mut self) -> Arc<[Arc<ReplicatedGroup>]> {
+        Arc::from(std::mem::take(&mut self.0))
+    }
+}
+
+impl Drop for StartedGroups {
+    fn drop(&mut self) {
+        for group in &self.0 {
+            group.wake.stop();
+        }
+        for group in &self.0 {
+            group.shutdown();
+        }
+    }
+}
+
+/// Lock-free per-caller snapshot of [`ReplicatedGroups`]'s directory and group handles so
+/// concurrent writers across `N` Raft groups share zero directory locks (`no-shared-writes`).
+#[derive(Clone)]
+pub struct GroupRouter {
+    directory: Arc<Directory>,
+    groups: Arc<[Arc<ReplicatedGroup>]>,
+}
+
+impl GroupRouter {
+    /// Directory generation captured by this router snapshot.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.directory.generation()
+    }
+
+    /// Routes `key` through this snapshot's [`Directory`] and checks the target group's
+    /// authoritative [`Holding`], returning [`Refused::Away`] if the snapshot is stale or the span
+    /// is fenced.
+    pub fn route_key(&self, key: &[u8]) -> Result<GroupId, Refused> {
+        let pos = reshard::position_of(key);
+        let group_id = self.directory.owner(pos).ok_or(Refused::Groups)?;
+        let idx = usize::try_from(group_id.0).map_err(|_| Refused::Away(Away::Elsewhere))?;
+        let group = self.groups.get(idx).ok_or(Refused::Away(Away::Elsewhere))?;
+        group.check_holding(pos)?;
+        Ok(group_id)
+    }
+
+    fn resolve_group(&self, key: &[u8]) -> Result<(GroupId, &Arc<ReplicatedGroup>), Refused> {
+        let pos = reshard::position_of(key);
+        let group_id = self.directory.owner(pos).ok_or(Refused::Groups)?;
+        let idx = usize::try_from(group_id.0).map_err(|_| Refused::Away(Away::Elsewhere))?;
+        let group = self.groups.get(idx).ok_or(Refused::Away(Away::Elsewhere))?;
+        group.check_holding(pos)?;
+        Ok((group_id, group))
+    }
+
+    /// Routes a single-group Records transaction (`Tx`) directly to the owning Raft group's
+    /// leader, refusing with [`Refused::Groups`] if its keys span more than one group or
+    /// [`Refused::Away`] if the snapshot is stale or the span is fenced.
+    pub fn commit_records(
+        &self,
+        namespace: &str,
+        tx: &Tx,
+        until: Instant,
+    ) -> Result<(GroupId, Rev), ReplicatedGroupError> {
+        let mut target: Option<(GroupId, &Arc<ReplicatedGroup>)> = None;
+        let mut check_key = |family: &str, key: &[u8]| -> Result<(), ReplicatedGroupError> {
+            let routing_key = reshard::row_key(namespace, family, key).ok_or_else(|| {
+                ReplicatedGroupError::Replica(amphora_api::invalid(
+                    "routing key",
+                    "namespace or family exceeds u32 length",
+                ))
+            })?;
+            let (gid, grp) = self.resolve_group(&routing_key)?;
+            match target {
+                None => target = Some((gid, grp)),
+                Some((prev, _)) if prev == gid => {}
+                Some(_) => return Err(ReplicatedGroupError::Routed(Refused::Groups)),
+            }
+            Ok(())
+        };
+        for cond in &tx.conds {
+            let (family, key) = match cond {
+                amphora_api::Cond::At { family, key, .. }
+                | amphora_api::Cond::Absent { family, key } => (family.as_str(), key.as_slice()),
+            };
+            check_key(family, key)?;
+        }
+        for write in &tx.writes {
+            let (family, key) = match write {
+                Write::Put { family, key, .. } | Write::Delete { family, key } => {
+                    (family.as_str(), key.as_slice())
+                }
+            };
+            check_key(family, key)?;
+        }
+        let (group_id, group) = match target {
+            Some(found) => found,
+            None => self.resolve_group(&[])?,
+        };
+        let attempts = group.voters.len().saturating_mul(2).max(1);
+        for _ in 0..attempts {
+            let (_, db) = group.leader_db(until)?;
+            let ns = db.namespace(namespace)?;
+            match ns.commit(tx.clone(), until) {
+                Ok(rev) => return Ok((group_id, rev)),
+                Err(Refusal::NotLeader { leader }) => {
+                    group.refresh_leader(leader, until)?;
+                }
+                Err(err) => return Err(ReplicatedGroupError::Replica(err)),
+            }
+        }
+        Err(ReplicatedGroupError::Replica(Refusal::Unavailable(
+            format!(
+                "group {} leadership did not stabilize before retry budget",
+                group_id.0
+            ),
+        )))
+    }
+
+    /// Routes a single-group Records write directly to the owning Raft group's leader with zero
+    /// cross-group coordination.
+    pub fn put_record(
+        &self,
+        namespace: &str,
+        family: &str,
+        key: &[u8],
+        value: &[u8],
+        until: Instant,
+    ) -> Result<(GroupId, Rev), ReplicatedGroupError> {
+        let routing_key = reshard::row_key(namespace, family, key).ok_or_else(|| {
+            ReplicatedGroupError::Replica(amphora_api::invalid(
+                "routing key",
+                "namespace or family exceeds u32 length",
+            ))
+        })?;
+        let (group_id, group) = self.resolve_group(&routing_key)?;
+        let rev = group.put_record_with_retry(namespace, family, key, value, until)?;
+        Ok((group_id, rev))
+    }
+
+    /// Routes a linearizable single-key Records read directly to the owning Raft group's leader.
+    pub fn get_record(
+        &self,
+        namespace: &str,
+        family: &str,
+        key: &[u8],
+        until: Instant,
+    ) -> Result<(GroupId, Option<Row>), ReplicatedGroupError> {
+        let routing_key = reshard::row_key(namespace, family, key).ok_or_else(|| {
+            ReplicatedGroupError::Replica(amphora_api::invalid(
+                "routing key",
+                "namespace or family exceeds u32 length",
+            ))
+        })?;
+        let (group_id, group) = self.resolve_group(&routing_key)?;
+        let row = group.get_record_with_retry(namespace, family, key, until)?;
+        Ok((group_id, row))
+    }
+
+    /// Routes a single-group SQL statement batch directly to `routing_key`'s owning Raft group
+    /// leader with zero cross-group coordination.
+    pub fn execute_routed(
+        &self,
+        routing_key: &[u8],
+        statements: Vec<Statement>,
+        until: Instant,
+    ) -> Result<(GroupId, Vec<SqlResult>), ReplicatedGroupError> {
+        let (group_id, group) = self.resolve_group(routing_key)?;
+        let results = group.execute_with_retry(statements, until)?;
+        Ok((group_id, results))
+    }
+}
+
+/// Multi-Raft horizontal replicated group router (`CP-T1.8`, `CP-T1.9`, `CP-T1.10`,
+/// `docs/design/reshard.md`): manages `N` independent 3-node replicated Raft groups backed by
+/// [`Directory`], balances group leaders evenly across cluster nodes via
+/// [`crate::placement::shard_manager::rebalance`], routes single-group operations directly to each
+/// group's leader with zero cross-group coordination, and joins multi-group atomic transactions
+/// through [`crate::xgroup::sql::Cluster`].
+pub struct ReplicatedGroups {
+    config: ReplicatedGroupsConfig,
+    directory: RwLock<Arc<Directory>>,
+    groups: Arc<[Arc<ReplicatedGroup>]>,
+}
+
+impl ReplicatedGroups {
+    /// Opens `config.group_count` independent replicated Raft groups across `config.voters`,
+    /// starts pure event-driven per-group Raft relays, waits for initial elections, and balances
+    /// leadership evenly across all nodes via [`crate::placement::shard_manager::rebalance`].
+    pub fn open(config: ReplicatedGroupsConfig, until: Instant) -> Result<Self, Refusal> {
+        if config.group_count == 0 {
+            return Err(amphora_api::invalid(
+                "multi-raft group count",
+                "at least one Raft group is required",
+            ));
+        }
+        if config.voters.is_empty() {
+            return Err(amphora_api::invalid(
+                "multi-raft voters",
+                "at least one voter node is required",
+            ));
+        }
+        let max_voters = usize::try_from(u64::BITS).unwrap_or(64);
+        if config.voters.len() > max_voters {
+            return Err(amphora_api::invalid(
+                "multi-raft voters",
+                "voter count exceeds 64-bit wake mask width",
+            ));
+        }
+        let mut seen_voters = BTreeSet::new();
+        for &voter in &config.voters {
+            if voter.0 == 0 {
+                return Err(amphora_api::invalid(
+                    "multi-raft voter id",
+                    "Raft voter node IDs must be non-zero",
+                ));
+            }
+            if !seen_voters.insert(voter) {
+                return Err(amphora_api::invalid(
+                    "multi-raft voters",
+                    "duplicate voter node ID",
+                ));
+            }
+        }
+        let first_node = *config
+            .voters
+            .first()
+            .ok_or_else(|| amphora_api::invalid("multi-raft voters", "missing voter"))?;
+        let directory = even(first_node, config.group_count).map_err(|e| Refusal::Invalid {
+            what: "multi-raft directory".to_owned(),
+            why: format!("{e}"),
+        })?;
+        let delivery_window = until
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(1));
+
+        let mut groups = StartedGroups(Vec::with_capacity(config.group_count));
+        for idx in 0..config.group_count {
+            let group_id =
+                GroupId(u64::try_from(idx).map_err(|_| {
+                    amphora_api::invalid("multi-raft group id", "group id overflow")
+                })?);
+            let span = directory.span_of(group_id).ok_or_else(|| {
+                amphora_api::invalid("multi-raft directory", "missing group span")
+            })?;
+            groups.0.push(ReplicatedGroup::start(
+                group_id,
+                span,
+                &config,
+                delivery_window,
+                until,
+            )?);
+        }
+
+        let cluster = Self {
+            config,
+            directory: RwLock::new(Arc::new(directory)),
+            groups: groups.into_arc(),
+        };
+        let _ = cluster.wait_all_leaders(until)?;
+        let _ = cluster.rebalance_leaders(until)?;
+        Ok(cluster)
+    }
+
+    /// Number of independent Raft groups managed by this router.
+    #[must_use]
+    pub fn group_count(&self) -> usize {
+        self.groups.len()
+    }
+
+    /// Voter nodes shared across all Raft groups.
+    #[must_use]
+    pub fn voters(&self) -> &[NodeId] {
+        &self.config.voters
+    }
+
+    /// Current routing [`Directory`] snapshot.
+    #[must_use]
+    pub fn directory(&self) -> Directory {
+        (**self
+            .directory
+            .read()
+            .unwrap_or_else(PoisonError::into_inner))
+        .clone()
+    }
+
+    /// Generation of the routing [`Directory`].
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.directory
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .generation()
+    }
+
+    /// Advances this router's [`Directory`] monotonically if `directory` has a newer generation.
+    pub fn route(&self, directory: &Directory) -> Result<(), reshard::Refused> {
+        directory.check()?;
+        let mut guard = self
+            .directory
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if directory.generation() > guard.generation() {
+            *guard = Arc::new(directory.clone());
+        }
+        Ok(())
+    }
+
+    /// Captures a lock-free per-thread [`GroupRouter`] snapshot for zero-contention concurrent
+    /// routed writes and reads.
+    #[must_use]
+    pub fn router(&self) -> GroupRouter {
+        let directory = Arc::clone(
+            &self
+                .directory
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        GroupRouter {
+            directory,
+            groups: Arc::clone(&self.groups),
+        }
+    }
+
+    /// Updates `group`'s authoritative [`Holding`] (e.g., when fencing or transferring a span).
+    pub fn set_holding(&self, group: GroupId, holding: Holding) -> Result<(), reshard::Refused> {
+        let idx = usize::try_from(group.0).map_err(|_| reshard::Refused::NoGroup(group))?;
+        let target = self
+            .groups
+            .get(idx)
+            .ok_or(reshard::Refused::NoGroup(group))?;
+        target.set_holding(holding);
+        Ok(())
+    }
+
+    /// Routes `key` through the current [`Directory`] and validates against the target group's
+    /// authoritative [`Holding`].
+    pub fn route_key(&self, key: &[u8]) -> Result<GroupId, Refused> {
+        let directory = Arc::clone(
+            &self
+                .directory
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        self.route_with(&directory, key)
+    }
+
+    /// Routes `key` using caller-supplied `directory` and verifies the target group's
+    /// authoritative [`Holding`], returning [`Refused::Away`] when `directory` is stale or the
+    /// span is fenced.
+    pub fn route_with(&self, directory: &Directory, key: &[u8]) -> Result<GroupId, Refused> {
+        let pos = reshard::position_of(key);
+        let group_id = directory.owner(pos).ok_or(Refused::Groups)?;
+        let idx = usize::try_from(group_id.0).map_err(|_| Refused::Away(Away::Elsewhere))?;
+        let group = self.groups.get(idx).ok_or(Refused::Away(Away::Elsewhere))?;
+        group.check_holding(pos)?;
+        Ok(group_id)
+    }
+
+    /// Waits event-driven for every Raft group to have a live leader and returns the map of
+    /// `GroupId -> leader NodeId`.
+    pub fn wait_all_leaders(&self, until: Instant) -> Result<BTreeMap<GroupId, NodeId>, Refusal> {
+        let mut leaders = BTreeMap::new();
+        for group in self.groups.iter() {
+            let leader = group.wait_leader(0, until)?;
+            leaders.insert(group.id, leader);
+        }
+        Ok(leaders)
+    }
+
+    /// Current live leader node of `group`.
+    pub fn group_leader(&self, group: GroupId, until: Instant) -> Result<NodeId, Refusal> {
+        let idx = usize::try_from(group.0)
+            .map_err(|_| amphora_api::invalid("multi-raft group", "group id out of range"))?;
+        let target = self
+            .groups
+            .get(idx)
+            .ok_or_else(|| amphora_api::invalid("multi-raft group", "unknown group id"))?;
+        target.leader_db(until).map(|(leader, _)| leader)
+    }
+
+    /// Current leader count per cluster node across all `N` groups.
+    pub fn leader_distribution(&self, until: Instant) -> Result<BTreeMap<NodeId, usize>, Refusal> {
+        let mut counts: BTreeMap<NodeId, usize> = self
+            .config
+            .voters
+            .iter()
+            .copied()
+            .map(|node| (node, 0usize))
+            .collect();
+        for group in self.groups.iter() {
+            let leader = group.wait_leader(0, until)?;
+            if let Some(slot) = counts.get_mut(&leader) {
+                *slot = slot.saturating_add(1);
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Balances leadership across all live voter nodes using
+    /// [`crate::placement::shard_manager::rebalance`], executing each planned
+    /// [`RebalanceAction::TransferLeader`] via [`ReplicaHandle::transfer`]. Returns the number of
+    /// leadership transfers performed.
+    pub fn rebalance_leaders(&self, until: Instant) -> Result<usize, Refusal> {
+        if self.config.voters.len() <= 1 || self.groups.len() <= 1 {
+            return Ok(0);
+        }
+        let profile = MachineProfile::current()
+            .map_err(|e| Refusal::Unavailable(format!("host machine profile: {e}")))?;
+        let cores_u64 = u64::try_from(profile.cores).unwrap_or(1).max(1);
+        let capacity = Capacity::from_profile(
+            &profile,
+            Ceilings {
+                nvme_iops: 1,
+                nvme_bytes_per_s: 1,
+                net_bytes_per_s: 1,
+            },
+        )
+        .map_err(|e| Refusal::Unavailable(format!("host placement capacity: {e}")))?;
+        // Unit leader weight = 0.1% of one host's CPU capacity (1_000 ppm per leader across any
+        // core count: exact unit conversion from 10^9 ns/s / 1_000, never rounds to 0 and never
+        // saturates u32::MAX).
+        let leader_usage = Usage {
+            cpu_ns_per_s: cores_u64.saturating_mul(1_000_000),
+            ..Usage::default()
+        };
+        let policy = PlacementPolicy {
+            level: DomainKind::Host,
+            window: Duration::from_secs(1),
+        };
+
+        let mut total_transfers = 0usize;
+        let max_rounds = self.groups.len();
+        for _ in 0..max_rounds {
+            let mut live_nodes = BTreeSet::new();
+            let mut group_states = Vec::with_capacity(self.groups.len());
+            for group in self.groups.iter() {
+                for node in group.live_nodes() {
+                    live_nodes.insert(node);
+                }
+                let leader = group.wait_leader(0, until)?;
+                group_states.push(GroupState {
+                    group: group.id,
+                    leader,
+                    voters: self.config.voters.clone(),
+                    as_leader: leader_usage,
+                    as_follower: Usage::default(),
+                    bytes: 0,
+                    by_load: None,
+                });
+            }
+            let node_states: Vec<NodeState> = self
+                .config
+                .voters
+                .iter()
+                .copied()
+                .map(|node| NodeState {
+                    node,
+                    capacity,
+                    domain: FailureDomain {
+                        region: 0,
+                        az: 0,
+                        rack: 0,
+                        host: node.0,
+                        switch_fate_id: 0,
+                    },
+                    live: live_nodes.contains(&node),
+                })
+                .collect();
+            let plan = rebalance_placement(&node_states, &group_states, policy)
+                .map_err(|e| Refusal::Unavailable(format!("leader placement rebalance: {e}")))?;
+            let transfers: Vec<(GroupId, NodeId, NodeId)> = plan
+                .actions
+                .into_iter()
+                .filter_map(|action| match action {
+                    RebalanceAction::TransferLeader { group, from, to } => Some((group, from, to)),
+                    RebalanceAction::MoveReplica { .. } | RebalanceAction::SplitRange { .. } => {
+                        None
+                    }
+                })
+                .collect();
+            if transfers.is_empty() {
+                break;
+            }
+            for (group_id, from, to) in transfers {
+                let idx = usize::try_from(group_id.0).map_err(|_| {
+                    amphora_api::invalid("multi-raft group", "group id out of range")
+                })?;
+                if let Some(group) = self.groups.get(idx) {
+                    let _ = group.transfer_leader(from, to, until)?;
+                    total_transfers = total_transfers.saturating_add(1);
+                }
+            }
+        }
+        Ok(total_transfers)
+    }
+
+    /// Returns the leader [`Database`] handle for `group`.
+    pub fn leader_database(&self, group: GroupId, until: Instant) -> Result<Database, Refusal> {
+        let idx = usize::try_from(group.0)
+            .map_err(|_| amphora_api::invalid("multi-raft group", "group id out of range"))?;
+        let target = self
+            .groups
+            .get(idx)
+            .ok_or_else(|| amphora_api::invalid("multi-raft group", "unknown group id"))?;
+        target.leader_db(until).map(|(_, db)| db)
+    }
+
+    /// Returns node `node`'s [`Database`] handle for `group`, if that node is currently running.
+    #[must_use]
+    pub fn member_database(&self, group: GroupId, node: NodeId) -> Option<Database> {
+        let idx = usize::try_from(group.0).ok()?;
+        self.groups.get(idx)?.member_db(node)
+    }
+
+    /// Runs `statements` on every Raft group's leader (useful for cluster-wide DDL schema setup).
+    pub fn execute_all(&self, statements: Vec<Statement>, until: Instant) -> Result<(), Refusal> {
+        for group in self.groups.iter() {
+            let _ = group.execute_with_retry(statements.clone(), until)?;
+        }
+        Ok(())
+    }
+
+    /// Routes a single-group Records write directly by `reshard::row_key(namespace, family, key)`
+    /// to the owning group's leader with zero cross-group coordination.
+    pub fn put_record(
+        &self,
+        namespace: &str,
+        family: &str,
+        key: &[u8],
+        value: &[u8],
+        until: Instant,
+    ) -> Result<(GroupId, Rev), ReplicatedGroupError> {
+        self.router()
+            .put_record(namespace, family, key, value, until)
+    }
+
+    /// Routes a linearizable single-key Records read directly to the owning group's leader.
+    pub fn get_record(
+        &self,
+        namespace: &str,
+        family: &str,
+        key: &[u8],
+        until: Instant,
+    ) -> Result<(GroupId, Option<Row>), ReplicatedGroupError> {
+        self.router().get_record(namespace, family, key, until)
+    }
+
+    /// Routes a single-group SQL write/query directly to `routing_key`'s owning Raft group leader
+    /// with zero cross-group coordination.
+    pub fn execute_routed(
+        &self,
+        routing_key: &[u8],
+        statements: Vec<Statement>,
+        until: Instant,
+    ) -> Result<(GroupId, Vec<SqlResult>), ReplicatedGroupError> {
+        self.router().execute_routed(routing_key, statements, until)
+    }
+
+    /// Routes a single-group SQL write/query using caller-supplied `directory` and verifies the
+    /// target group's authoritative [`Holding`], returning [`ReplicatedGroupError::Routed`] with
+    /// [`Refused::Away`] when `directory` is stale or fenced.
+    pub fn execute_with_directory(
+        &self,
+        directory: &Directory,
+        routing_key: &[u8],
+        statements: Vec<Statement>,
+        until: Instant,
+    ) -> Result<(GroupId, Vec<SqlResult>), ReplicatedGroupError> {
+        let group_id = self.route_with(directory, routing_key)?;
+        let idx = usize::try_from(group_id.0).map_err(|_| Refused::Away(Away::Elsewhere))?;
+        let group = self.groups.get(idx).ok_or(Refused::Away(Away::Elsewhere))?;
+        let results = group.execute_with_retry(statements, until)?;
+        Ok((group_id, results))
+    }
+
+    /// Routes a single-group linearizable [`Database::query`] directly to `routing_key`'s owning
+    /// group leader.
+    pub fn query_routed<R, F>(
+        &self,
+        routing_key: &[u8],
+        until: Instant,
+        answer: AnswerMax<R>,
+        f: F,
+    ) -> Result<(GroupId, R), ReplicatedGroupError>
+    where
+        R: crate::database::AnswerBytes + Send + 'static,
+        F: FnOnce(&mut crate::sql::Connection<'_>) -> anyhow::Result<R> + Send + 'static,
+    {
+        let group_id = self.route_key(routing_key)?;
+        let idx = usize::try_from(group_id.0).map_err(|_| Refused::Away(Away::Elsewhere))?;
+        let group = self.groups.get(idx).ok_or(Refused::Away(Away::Elsewhere))?;
+        let (_, db) = group.leader_db(until)?;
+        let value = db.query(until, answer, f)?;
+        Ok((group_id, value))
+    }
+
+    /// Opens an [`crate::xgroup::sql::Cluster`] coordinator over all `N` real replicated Raft
+    /// groups using this router's [`Directory`] for key placement, with [`XGroupAnswerAt::Resolved`]
+    /// and [`XGroupOnRefused::Retry`] so multi-group atomic transactions commit or abort atomically
+    /// across real Raft quorums.
+    pub fn open_xgroup(
+        &self,
+        coordinator_id: u64,
+        protocol: XGroupProtocol,
+        in_flight: usize,
+        until: Instant,
+    ) -> Result<XGroupCluster, Refusal> {
+        let mut members = Vec::with_capacity(self.groups.len());
+        for group in self.groups.iter() {
+            let (_, db) = group.leader_db(until)?;
+            prepare_xgroup(&db, until)?;
+            members.push(XGroupMember::Local(db));
+        }
+        let dir = Arc::clone(
+            &self
+                .directory
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let route: XGroupRoute = Arc::new(move |key: &[u8]| {
+            dir.owner(reshard::position_of(key))
+                .and_then(|g| u32::try_from(g.0).ok())
+                .unwrap_or(0)
+        });
+        let options = XGroupOptions {
+            on_refused: XGroupOnRefused::Retry,
+            fault: None,
+            answer_at: XGroupAnswerAt::Resolved,
+        };
+        XGroupCluster::open_with(
+            members,
+            route,
+            coordinator_id,
+            protocol,
+            in_flight,
+            options,
+            until,
+        )
+    }
+
+    /// Stops node `node` across all `N` Raft groups, dropping its local replicas so surviving
+    /// quorums elect new leaders for any groups it led. Returns the count of replicas stopped.
+    pub fn stop_node(&self, node: NodeId) -> Result<usize, Refusal> {
+        if !self.config.voters.contains(&node) {
+            return Err(amphora_api::invalid(
+                "multi-raft node",
+                "node is not a voter of this cluster",
+            ));
+        }
+        let mut stopped = 0usize;
+        for group in self.groups.iter() {
+            if group.stop_node(node) {
+                stopped = stopped.saturating_add(1);
+            }
+        }
+        Ok(stopped)
+    }
+
+    /// Restarts node `node` across all `N` Raft groups from its durable on-disk storage and Raft
+    /// logs, reattaching it to every group's event-driven relay. Returns the count of replicas
+    /// reopened.
+    pub fn restart_node(&self, node: NodeId, until: Instant) -> Result<usize, Refusal> {
+        if !self.config.voters.contains(&node) {
+            return Err(amphora_api::invalid(
+                "multi-raft node",
+                "node is not a voter of this cluster",
+            ));
+        }
+        let mut reopened = 0usize;
+        for group in self.groups.iter() {
+            if group.restart_node(node, until)? {
+                reopened = reopened.saturating_add(1);
+            }
+        }
+        Ok(reopened)
+    }
+}
+
+impl Drop for ReplicatedGroups {
+    fn drop(&mut self) {
+        for group in self.groups.iter() {
+            group.wake.stop();
+        }
+        for group in self.groups.iter() {
+            group.shutdown();
+        }
     }
 }
 
