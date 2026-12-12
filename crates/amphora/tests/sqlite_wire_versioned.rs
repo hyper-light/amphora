@@ -1190,6 +1190,7 @@ fn a_frame_trickled_past_the_request_deadline_ends_its_connection() {
 }
 
 /// The whole answer frames in `bytes`, in order.
+#[cfg(unix)]
 fn decode_answers(mut bytes: &[u8]) -> Vec<SqlAnswer> {
     let mut answers = Vec::new();
     while bytes.len() >= 4 {
