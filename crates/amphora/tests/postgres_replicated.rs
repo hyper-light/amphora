@@ -12,10 +12,11 @@
     )
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use amphora::daemon::{ClusterMode, Daemon, PgTlsMode, ServerSpec};
@@ -67,6 +68,7 @@ fn test_roles() -> StoredRoles {
 struct PgClient {
     stream: TcpStream,
     held: Vec<u8>,
+    startup_params: BTreeMap<String, String>,
 }
 
 fn pg_hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
@@ -118,6 +120,15 @@ fn pg_error_fields(body: &[u8]) -> Vec<(u8, String)> {
         .collect()
 }
 
+fn pg_parameter_status(body: &[u8]) -> Option<(String, String)> {
+    let split = body.iter().position(|&b| b == 0)?;
+    let name = std::str::from_utf8(&body[..split]).ok()?.to_owned();
+    let rest = &body[split + 1..];
+    let val_end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    let value = std::str::from_utf8(&rest[..val_end]).ok()?.to_owned();
+    Some((name, value))
+}
+
 fn error_sqlstate(fields: &[(u8, String)]) -> Option<&str> {
     fields
         .iter()
@@ -131,6 +142,7 @@ struct QueryResult {
     rows: Vec<Vec<Option<String>>>,
     tags: Vec<String>,
     errors: Vec<Vec<(u8, String)>>,
+    params: Vec<(String, String)>,
     tx_status: u8,
     /// The type byte of every message, in the order they came.
     order: String,
@@ -193,6 +205,11 @@ fn decode_messages(msgs: Vec<(u8, Vec<u8>)>) -> QueryResult {
             b'E' => {
                 res.errors.push(pg_error_fields(&body));
             }
+            b'S' => {
+                if let Some(pair) = pg_parameter_status(&body) {
+                    res.params.push(pair);
+                }
+            }
             b'Z' => {
                 if let Some(&st) = body.first() {
                     res.tx_status = st;
@@ -217,7 +234,12 @@ impl PgClient {
         Self {
             stream,
             held: Vec::new(),
+            startup_params: BTreeMap::new(),
         }
+    }
+
+    fn startup_param(&self, name: &str) -> Option<&str> {
+        self.startup_params.get(name).map(String::as_str)
     }
 
     fn send(&mut self, bytes: &[u8]) {
@@ -304,14 +326,31 @@ impl PgClient {
         assert_eq!((tag, &body[..4]), (b'R', &12i32.to_be_bytes()[..]));
         let (tag, body) = self.recv().unwrap();
         assert_eq!((tag, body), (b'R', 0i32.to_be_bytes().to_vec()));
+        let mut in_hot_standby_count = 0usize;
         loop {
             match self.recv().unwrap() {
-                (b'S' | b'K', _) => {}
+                (b'S', body) => {
+                    let (name, value) =
+                        pg_parameter_status(&body).expect("valid ParameterStatus frame");
+                    if name == "in_hot_standby" {
+                        assert!(
+                            matches!(value.as_str(), "on" | "off"),
+                            "startup in_hot_standby must be on or off, got {value:?}"
+                        );
+                        in_hot_standby_count += 1;
+                    }
+                    self.startup_params.insert(name, value);
+                }
+                (b'K', _) => {}
                 (b'Z', _) => break,
                 (b'E', err) => return Err(pg_error_fields(&err)),
                 other => panic!("unexpected before ReadyForQuery: {other:?}"),
             }
         }
+        assert_eq!(
+            in_hot_standby_count, 1,
+            "startup must report ParameterStatus in_hot_standby exactly once"
+        );
         Ok(())
     }
 
@@ -2193,6 +2232,12 @@ fn replicated_pg_is_in_recovery_names_the_leader_and_moves_with_a_failover() {
         })
         .collect();
     for (idx, session) in sessions.iter_mut().enumerate() {
+        let want_hot_standby = if idx == leader1 { "off" } else { "on" };
+        assert_eq!(
+            session.startup_param("in_hot_standby"),
+            Some(want_hot_standby),
+            "startup in_hot_standby on member {idx}, leader {leader1}"
+        );
         let expected = if idx == leader1 { "f" } else { "t" };
         assert_eq!(
             in_recovery_answers(session),
@@ -2210,7 +2255,30 @@ fn replicated_pg_is_in_recovery_names_the_leader_and_moves_with_a_failover() {
     }
     let survivors: Vec<usize> = (0..3).filter(|&idx| idx != leader1).collect();
     for (session, idx) in sessions.iter_mut().zip(survivors) {
+        let promoted_first = session.simple("SELECT pg_is_in_recovery()");
+        promoted_first.assert_ok("post-failover pg_is_in_recovery");
+        let expected_updates: Vec<(String, String)> = if idx == leader2 {
+            vec![("in_hot_standby".to_owned(), "off".to_owned())]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            promoted_first.params, expected_updates,
+            "post-failover ParameterStatus update on member {idx}, leader {leader2}"
+        );
         let expected = if idx == leader2 { "f" } else { "t" };
+        assert_eq!(
+            promoted_first.rows[0][0].as_deref(),
+            Some(expected),
+            "post-failover simple query on member {idx}, leader {leader2}"
+        );
+        let second = session.simple("SELECT pg_is_in_recovery()");
+        second.assert_ok("second post-failover pg_is_in_recovery");
+        assert!(
+            second.params.is_empty(),
+            "unchanged in_hot_standby must not be reported again on member {idx}: {:?}",
+            second.params
+        );
         assert_eq!(
             in_recovery_answers(session),
             [expected; 3].map(str::to_owned),
@@ -2218,6 +2286,259 @@ fn replicated_pg_is_in_recovery_names_the_leader_and_moves_with_a_failover() {
         );
     }
     drop(sessions);
+    cluster.shutdown_all();
+}
+
+fn find_psql() -> Option<PathBuf> {
+    for candidate in [
+        "/opt/homebrew/opt/postgresql@19/bin/psql",
+        "/opt/homebrew/bin/psql",
+        "psql",
+    ] {
+        if Command::new(candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return Some(PathBuf::from(candidate));
+        }
+    }
+    None
+}
+
+fn psql_multi_host_conninfo(addrs: &[SocketAddr], target_session_attrs: &str) -> String {
+    let hosts: Vec<&str> = vec!["127.0.0.1"; addrs.len()];
+    let ports: Vec<String> = addrs.iter().map(|a| a.port().to_string()).collect();
+    format!(
+        "host={} port={} user={} dbname={} target_session_attrs={} connect_timeout=10",
+        hosts.join(","),
+        ports.join(","),
+        USER_ALICE,
+        USER_ALICE,
+        target_session_attrs,
+    )
+}
+
+fn run_psql(
+    psql: &PathBuf,
+    addrs: &[SocketAddr],
+    target_session_attrs: &str,
+    sql: &str,
+) -> std::process::Output {
+    let conninfo = psql_multi_host_conninfo(addrs, target_session_attrs);
+    Command::new(psql)
+        .args([
+            "-X",
+            "-q",
+            "-t",
+            "-A",
+            "-v",
+            "ON_ERROR_STOP=1",
+            &conninfo,
+            "-c",
+            sql,
+        ])
+        .env("PGPASSWORD", PASS_ALICE)
+        .output()
+        .expect("spawn psql")
+}
+
+/// AC-PG.1.3, AC-T1.8.4 (PostgreSQL 19 libpq `target_session_attrs=primary|standby` reads the
+/// startup `in_hot_standby` ParameterStatus, `fe-connect.c:4466-4496`). Do: on a 3-node daemon
+/// cluster, connect with stock PostgreSQL 19 `psql` passing followers first for `primary` and the
+/// leader first for `standby`, plus negative follower-only/leader-only lists; then kill the leader
+/// and repeat against the full 3-host list (dead leader first). Expect: `primary` lands on the
+/// leader (`pg_is_in_recovery() = f`), `standby` lands on a follower (`t`), negative lists fail,
+/// and both re-route cleanly after failover.
+#[test]
+fn replicated_pg_libpq_target_session_attrs_routes_primary_and_standby_across_failover() {
+    let mut cluster = PgCluster::start();
+    let (leader1, term1) = cluster.wait_pg_leader(Duration::from_secs(15));
+    let until = Instant::now() + Duration::from_secs(15);
+    for idx in 0..3 {
+        assert!(cluster.names_leader(idx, (leader1 as u64) + 1, term1, until));
+    }
+
+    let addrs: [SocketAddr; 3] = [cluster.pg_addr(0), cluster.pg_addr(1), cluster.pg_addr(2)];
+    for (idx, &addr) in addrs.iter().enumerate() {
+        let client = PgClient::log_in_alice(addr);
+        let want = if idx == leader1 { "off" } else { "on" };
+        assert_eq!(
+            client.startup_param("in_hot_standby"),
+            Some(want),
+            "startup in_hot_standby on member {idx}, leader {leader1}"
+        );
+    }
+
+    let followers1 = cluster.followers_of(leader1);
+    assert_eq!(followers1.len(), 2);
+    let psql = find_psql();
+
+    if let Some(ref psql) = psql {
+        let followers_first = [addrs[followers1[0]], addrs[followers1[1]], addrs[leader1]];
+        let primary_out = run_psql(
+            psql,
+            &followers_first,
+            "primary",
+            "SELECT pg_is_in_recovery()",
+        );
+        assert!(
+            primary_out.status.success(),
+            "psql primary failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&primary_out.stdout),
+            String::from_utf8_lossy(&primary_out.stderr),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&primary_out.stdout).trim(),
+            "f",
+            "target_session_attrs=primary must land on leader"
+        );
+
+        let leader_first = [addrs[leader1], addrs[followers1[0]], addrs[followers1[1]]];
+        let standby_out = run_psql(psql, &leader_first, "standby", "SELECT pg_is_in_recovery()");
+        assert!(
+            standby_out.status.success(),
+            "psql standby failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&standby_out.stdout),
+            String::from_utf8_lossy(&standby_out.stderr),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&standby_out.stdout).trim(),
+            "t",
+            "target_session_attrs=standby must land on follower"
+        );
+
+        let write_out = run_psql(
+            psql,
+            &followers_first,
+            "primary",
+            "CREATE TABLE tsa_route (id bigint NOT NULL); \
+             ALTER TABLE tsa_route ADD PRIMARY KEY (id); \
+             INSERT INTO tsa_route VALUES (1);",
+        );
+        assert!(
+            write_out.status.success(),
+            "psql primary write failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&write_out.stdout),
+            String::from_utf8_lossy(&write_out.stderr),
+        );
+
+        let read_standby = run_psql(
+            psql,
+            &leader_first,
+            "standby",
+            "SELECT count(*) FROM tsa_route",
+        );
+        assert!(
+            read_standby.status.success(),
+            "psql standby read failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&read_standby.stdout),
+            String::from_utf8_lossy(&read_standby.stderr),
+        );
+        assert_eq!(String::from_utf8_lossy(&read_standby.stdout).trim(), "1");
+
+        let no_primary = run_psql(
+            psql,
+            &[addrs[followers1[0]], addrs[followers1[1]]],
+            "primary",
+            "SELECT pg_is_in_recovery()",
+        );
+        assert!(
+            !no_primary.status.success(),
+            "target_session_attrs=primary against followers-only must fail"
+        );
+
+        let no_standby = run_psql(
+            psql,
+            &[addrs[leader1]],
+            "standby",
+            "SELECT pg_is_in_recovery()",
+        );
+        assert!(
+            !no_standby.status.success(),
+            "target_session_attrs=standby against leader-only must fail"
+        );
+    }
+
+    cluster.kill_node(leader1);
+    let (leader2, term2) = cluster.wait_new_pg_leader(leader1, term1, Duration::from_secs(20));
+    let until = Instant::now() + Duration::from_secs(15);
+    let followers2 = cluster.followers_of(leader2);
+    assert_eq!(followers2.len(), 1);
+    let survivor_follower = followers2[0];
+    for idx in [leader2, survivor_follower] {
+        assert!(cluster.names_leader(idx, (leader2 as u64) + 1, term2, until));
+        let client = PgClient::log_in_alice(addrs[idx]);
+        let want = if idx == leader2 { "off" } else { "on" };
+        assert_eq!(
+            client.startup_param("in_hot_standby"),
+            Some(want),
+            "post-failover startup in_hot_standby on member {idx}, leader {leader2}"
+        );
+    }
+
+    if let Some(ref psql) = psql {
+        let post_primary_list = [addrs[leader1], addrs[survivor_follower], addrs[leader2]];
+        let post_primary = run_psql(
+            psql,
+            &post_primary_list,
+            "primary",
+            "INSERT INTO tsa_route VALUES (2); SELECT pg_is_in_recovery();",
+        );
+        assert!(
+            post_primary.status.success(),
+            "post-failover psql primary failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&post_primary.stdout),
+            String::from_utf8_lossy(&post_primary.stderr),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&post_primary.stdout).trim(),
+            "f",
+            "post-failover target_session_attrs=primary must land on new leader"
+        );
+
+        let post_standby_list = [addrs[leader1], addrs[leader2], addrs[survivor_follower]];
+        let post_standby = run_psql(
+            psql,
+            &post_standby_list,
+            "standby",
+            "SELECT pg_is_in_recovery(), count(*) FROM tsa_route",
+        );
+        assert!(
+            post_standby.status.success(),
+            "post-failover psql standby failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&post_standby.stdout),
+            String::from_utf8_lossy(&post_standby.stderr),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&post_standby.stdout).trim(),
+            "t|2",
+            "post-failover target_session_attrs=standby must land on surviving follower with replicated rows"
+        );
+
+        let post_no_primary = run_psql(
+            psql,
+            &[addrs[leader1], addrs[survivor_follower]],
+            "primary",
+            "SELECT pg_is_in_recovery()",
+        );
+        assert!(
+            !post_no_primary.status.success(),
+            "post-failover primary against dead+follower must fail"
+        );
+
+        let post_no_standby = run_psql(
+            psql,
+            &[addrs[leader1], addrs[leader2]],
+            "standby",
+            "SELECT pg_is_in_recovery()",
+        );
+        assert!(
+            !post_no_standby.status.success(),
+            "post-failover standby against dead+leader must fail"
+        );
+    }
+
     cluster.shutdown_all();
 }
 

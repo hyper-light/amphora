@@ -73,7 +73,11 @@ protocol 3.0 and 3.2 as PostgreSQL 19 does:
   `client_encoding`, `DateStyle`, `default_transaction_read_only`, `in_hot_standby`,
   `integer_datetimes`, `IntervalStyle`, `is_superuser`, `scram_iterations`, `search_path`,
   `server_encoding`, `server_version`, `session_authorization`, `standard_conforming_strings`,
-  `TimeZone`; flagged `GUC_REPORT` in `src/backend/utils/misc/guc_parameters.dat`). BackendKeyData
+  `TimeZone`; flagged `GUC_REPORT` in `src/backend/utils/misc/guc_parameters.dat`). `in_hot_standby`
+  reflects live recovery state (`off` on standalone and the replicated leader, `on` on followers,
+  learners, fenced or leaderless members, forwarded through `ObservedStatements` in the daemon) and
+  re-reports before `ReadyForQuery` whenever that state changes (`docs/design/replication.md`,
+  `W16C-D1`). BackendKeyData
   with a 4-byte key at 3.0 and PostgreSQL's 32 bytes at 3.2 (`MAX_CANCEL_KEY_LENGTH`,
   `src/include/storage/procsignal.h:63`, `src/backend/tcop/postgres.c:4364`). ReadyForQuery with
   `I`, `T` or `E`.

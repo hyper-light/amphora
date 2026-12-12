@@ -1182,6 +1182,10 @@ impl Statements for ObservedStatements {
         self.inner.status()
     }
 
+    fn in_recovery(&self) -> bool {
+        self.inner.in_recovery()
+    }
+
     fn simple_query(&mut self, sql: &str, out: &mut Vec<u8>) -> Result<Flow, PgError> {
         if !self.begin_op(out)? {
             return Ok(Flow::Fatal);
@@ -1323,6 +1327,10 @@ impl Statements for ObservedStatements {
             Poll::Ready(Err(_)) | Poll::Pending => {}
         }
         polled
+    }
+
+    fn park(&mut self) {
+        self.inner.park();
     }
 
     fn can_migrate(&self) -> bool {

@@ -4809,14 +4809,16 @@ whose owner ended are in recovery. A standalone database never is.
 
 Evidence: `pg_is_in_recovery_answers_what_the_sessions_database_is_each_time_it_runs` (pg-analysis, red before:
 `0A000 function pg_is_in_recovery() is not supported yet`),
-`in_hot_standby_is_reported_at_startup_and_before_the_ready_for_query_after_it_changed` (`postgres::session`), and
-`replicated_pg_is_in_recovery_names_the_leader_and_moves_with_a_failover` (`postgres_replicated`: `f` on the
-leader and `t` on both followers, by Simple Query and by a statement prepared before a leader kill; `f` on the new
-leader and `t` on the surviving follower after it).
-
-Not yet: the daemon's PostgreSQL sessions report `in_hot_standby` as `off` on every member, since
-`daemon.rs`'s `ObservedStatements` wraps each executor and doesn't pass `Statements::in_recovery` on. Until it
-does, a client finds the leader by `pg_is_in_recovery()`, not by `in_hot_standby`.
+`in_hot_standby_is_reported_at_startup_and_before_the_ready_for_query_after_it_changed` (`postgres::session`),
+`replicated_pg_is_in_recovery_names_the_leader_and_moves_with_a_failover` (`postgres_replicated`: startup
+`in_hot_standby` is `off` on the leader and `on` on both followers, `pg_is_in_recovery()` answers `f` on the
+leader and `t` on both followers by Simple Query and by a statement prepared before a leader kill, and after
+failover the promoted member emits `ParameterStatus(in_hot_standby=off)` before `ReadyForQuery` once and answers
+`f` while the surviving follower stays `t`), and
+`replicated_pg_libpq_target_session_attrs_routes_primary_and_standby_across_failover` (`postgres_replicated`:
+stock PostgreSQL 19 `psql` with `target_session_attrs=primary` and `target_session_attrs=standby` routes cleanly
+to the leader and follower through the daemon's `ObservedStatements::in_recovery` forward before and after a
+leader kill).
 
 Falsified by: `pg_is_in_recovery()` answering `f` on a member whose published status names another leader, or
 `t` on the leader after its status names it and the epoch moved; a session told `in_hot_standby` once more
