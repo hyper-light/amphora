@@ -294,15 +294,15 @@ pub enum OuterJoinProbe {
     Kept = 1,
 }
 
-/// Amphora (audit 3, lane G8): how SUM, AVG and TOTAL add REALs (`Connection::set_real_sums`), the
-/// two designs Ada decides between by their A/B kept beside today's. Read when a statement runs.
+/// Amphora (audit 3, lane G8): how SUM, AVG and TOTAL add REALs (`Connection::set_real_sums`).
+/// Read when a statement runs; new connections default to [`RealSums::Exact`] (`database.rs`).
 #[derive(Debug, AtomicEnum, Clone, Copy, PartialEq, Eq)]
 pub enum RealSums {
-    /// Today's, the default: SQLite's compensated sum (Kahan-Babuska-Neumaier) in row order, on
-    /// the serial loop only; a statement whose workers meet a REAL to sum goes back to it.
+    /// SQLite's compensated sum (Kahan-Babuska-Neumaier) in row order, on the serial loop only;
+    /// a statement whose workers meet a REAL to sum goes back to it.
     Serial = 0,
-    /// Arm (b): every path sums exactly and rounds once (`morsel::ExactSum`), the serial loop
-    /// included, so the workers' answer is the serial loop's at any worker count.
+    /// The default (`database.rs`): every path sums exactly and rounds once (`morsel::ExactSum`),
+    /// the serial loop included, so the workers' answer is the serial loop's at any worker count.
     Exact = 1,
     /// Arm (a), lane G9: the workers keep each SUM, AVG and TOTAL input with its row's position,
     /// and the serial loop's own steps fold them in row order, so the answer is the serial loop's

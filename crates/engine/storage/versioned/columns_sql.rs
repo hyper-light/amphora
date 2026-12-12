@@ -3006,13 +3006,15 @@ fn read_count_distinct(ctx: &ReadCtx<'_>) -> Result<(Handed, bool)> {
                             if max_workers >= 2 {
                                 if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
                                     let caller_task = Arc::clone(&task);
-                                    let _ = pool.run_wave_with_caller(
-                                        Arc::clone(&task),
-                                        max_workers,
-                                        move || {
-                                            caller_task.work(0);
-                                        },
-                                    );
+                                    let _ = pool
+                                        .run_wave_with_caller(
+                                            Arc::clone(&task),
+                                            max_workers,
+                                            move || {
+                                                caller_task.work(0);
+                                            },
+                                        )
+                                        .map_err(morsel)?;
                                 } else {
                                     task.work(0);
                                 }
@@ -3635,10 +3637,11 @@ pub(crate) fn aggregate_raw_rows_resident(
                         if workers > 1 {
                             if let Some(p) = pool {
                                 let caller_task = Arc::clone(&task);
-                                let _ =
-                                    p.run_wave_with_caller(Arc::clone(&task), workers, move || {
+                                let _ = p
+                                    .run_wave_with_caller(Arc::clone(&task), workers, move || {
                                         caller_task.work();
-                                    });
+                                    })
+                                    .map_err(morsel)?;
                             } else {
                                 task.work();
                             }
@@ -4783,7 +4786,7 @@ pub(crate) fn aggregate_date_bucket_resident(
                         if max_workers >= 2 {
                             if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
                                 let caller_task = Arc::clone(&task);
-                                if pool
+                                let _ = pool
                                     .run_wave_with_caller(
                                         Arc::clone(&task),
                                         max_workers,
@@ -4791,10 +4794,7 @@ pub(crate) fn aggregate_date_bucket_resident(
                                             caller_task.work(0);
                                         },
                                     )
-                                    .is_err()
-                                {
-                                    task.work(0);
-                                }
+                                    .map_err(morsel)?;
                             } else {
                                 task.work(0);
                             }
@@ -5540,9 +5540,11 @@ pub(crate) fn join_direct_aggregate_resident(
         if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
             let workers = pool.cores().get().min(n_granules);
             let caller_task = Arc::clone(&task);
-            let _ = pool.run_wave_with_caller(Arc::clone(&task), workers, move || {
-                caller_task.work();
-            });
+            let _ = pool
+                .run_wave_with_caller(Arc::clone(&task), workers, move || {
+                    caller_task.work();
+                })
+                .map_err(morsel)?;
         } else {
             task.work();
         }

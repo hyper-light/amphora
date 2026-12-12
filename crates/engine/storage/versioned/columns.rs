@@ -1696,9 +1696,10 @@ fn codec_for_chunk_len(len: usize) -> ColCodec {
 
 /// Single-pass zero-copy fast path for `COL_KIND_TEXT` chunks inside `try_compress_columnar_to_fit`:
 /// detects constant (`StrOne`) or dictionary-compressible (`StrDict`) UTF-8 text chunks directly
-/// over `raw` without copying into `ColStrings` or running per-chunk FSST training. Returns `None`
-/// immediately once distinct strings exceed half the chunk's rows or dictionary bytes reach
-/// `max_total`, delegating cleanly to LZ4.
+/// over `raw` without copying into `ColStrings` or running per-chunk FSST training. Dictionary
+/// eligibility is derived from `crates/columnar/src/cascade.rs`'s exact `Scheme::Dict` vs
+/// `Scheme::Raw` bit-cost and 8-byte word-op decode model plus the exact wire-size lower bound
+/// against `max_total` (which `compress_column_to_fit` tightens to LZ4's byte length when LZ4 fits).
 fn try_compress_text_columnar_to_fit(raw: &[u8], max_total: usize) -> Option<Vec<u8>> {
     let mut at = 0usize;
     let st_len = read_leb(raw, &mut at).ok()?;
@@ -1709,10 +1710,11 @@ fn try_compress_text_columnar_to_fit(raw: &[u8], max_total: usize) -> Option<Vec
     let mut hdr = raw.get(at..st_end)?;
     let mut body = raw.get(st_end..)?;
 
-    // Quick peek at first non-null field: only take this fast path when the chunk starts with TEXT.
+    // Quick peek at serial types: only take this fast path when the chunk is pure TEXT (+ NULLs).
     let mut peek_hdr = hdr;
     let mut peek_body = body;
     let mut rows = 0usize;
+    let mut max_len = 0usize;
     let mut has_null = false;
     let mut saw_text = false;
     while !peek_hdr.is_empty() {
@@ -1721,7 +1723,10 @@ fn try_compress_text_columnar_to_fit(raw: &[u8], max_total: usize) -> Option<Vec
         let _val = peek_body.get(..vlen)?;
         match st {
             0 => has_null = true,
-            n if n >= 13 && n & 1 == 1 => saw_text = true,
+            n if n >= 13 && n & 1 == 1 => {
+                saw_text = true;
+                max_len = max_len.max(vlen);
+            }
             _ => return None,
         }
         peek_hdr = peek_hdr.get(slen..)?;
@@ -1732,7 +1737,20 @@ fn try_compress_text_columnar_to_fit(raw: &[u8], max_total: usize) -> Option<Vec
         return None;
     }
 
-    let max_distinct = rows.checked_div(2).unwrap_or(0).max(1);
+    let valid_wire_bytes = if has_null {
+        let bits_per_word = usize::try_from(u64::BITS).ok()?;
+        rows.div_ceil(bits_per_word)
+            .checked_mul(std::mem::size_of::<u64>())?
+    } else {
+        0
+    };
+    let max_len_bits = f64::from(col_pack::width_of(u64::try_from(max_len).ok()?));
+    let rows_f = rows as f64;
+    let total_bytes_f = body.len() as f64;
+    let word_bytes = MAX_SYMBOL_LEN as f64;
+    let raw_cost_bits = total_bytes_f * 8.0 + rows_f * max_len_bits;
+    let raw_word_ops = (2.0 * (total_bytes_f / word_bytes) + 2.0 * rows_f).max(1.0);
+
     let mut map: rustc_hash::FxHashMap<&[u8], i64> = rustc_hash::FxHashMap::default();
     let mut dict_bytes = Vec::new();
     let mut dict_lens: Vec<i64> = Vec::new();
@@ -1764,12 +1782,23 @@ fn try_compress_text_columnar_to_fit(raw: &[u8], max_total: usize) -> Option<Vec
         if let Some(&code) = map.get(entry) {
             codes.push(code);
         } else {
-            if dict_lens.len() >= max_distinct {
+            let next_dn = dict_lens.len().checked_add(1)?;
+            let next_bytes = dict_bytes.len().checked_add(entry.len())?;
+            if next_bytes.checked_add(valid_wire_bytes)? >= max_total {
                 return None;
             }
-            let next_bytes = dict_bytes.len().checked_add(entry.len())?;
-            if next_bytes >= max_total {
-                return None;
+            if next_dn >= 2 {
+                let dn_f = next_dn as f64;
+                let dict_bytes_f = next_bytes as f64;
+                let code_bits = f64::from(col_pack::width_of(
+                    u64::try_from(next_dn.saturating_sub(1)).ok()?,
+                ));
+                let est_total_bits = dict_bytes_f * 8.0 + dn_f * max_len_bits + rows_f * code_bits;
+                let dict_word_ops = 2.0 * (dict_bytes_f / word_bytes) + 2.0 * dn_f;
+                let decode_cost = 1.0 + dict_word_ops / raw_word_ops;
+                if est_total_bits * decode_cost >= raw_cost_bits {
+                    return None;
+                }
             }
             let code = i64::try_from(dict_lens.len()).ok()?;
             let entry_len = i64::try_from(entry.len()).ok()?;
@@ -2228,18 +2257,18 @@ impl Chunk {
         Self::Raw(raw)
     }
 
-    /// Compresses a column chunk with both `amphora-columnar` (`FastLanes` / `BtrBlocks` FSST)
-    /// and LZ4, returning whichever representation fits `<= max_total` in the fewest bytes
-    /// (preferring `Chunk::Columnar` on equal byte length to enable fused compressed filters).
+    /// Compresses a column chunk with both LZ4 and `amphora-columnar` (`FastLanes` / `BtrBlocks`
+    /// for numeric columns, `StrOne` / `StrDict` for text), returning whichever representation
+    /// fits `<= max_total` in the fewest bytes (preferring `Chunk::Columnar` on equal byte length
+    /// to enable fused compressed filters). Running LZ4 first passes its tight compressed byte
+    /// length as `col_cap` so non-dictionary text chunks abort early without scanning every row.
     fn compress_column_to_fit(raw: &[u8], max_total: usize) -> Option<Self> {
-        let columnar = try_compress_columnar_to_fit(raw, max_total);
-        let lz4_cap = columnar
-            .as_ref()
-            .map_or(max_total, |c| c.len().saturating_sub(1));
-        if let Some(lz4) = Self::compress_to_fit(raw, lz4_cap) {
-            return Some(Self::Lz4(lz4));
+        let lz4 = Self::compress_to_fit(raw, max_total);
+        let col_cap = lz4.as_ref().map_or(max_total, Vec::len);
+        if let Some(columnar) = try_compress_columnar_to_fit(raw, col_cap) {
+            return Some(Self::Columnar(columnar));
         }
-        columnar.map(Self::Columnar)
+        lz4.map(Self::Lz4)
     }
 
     fn compress_column(mut raw: Vec<u8>) -> Self {
@@ -14563,6 +14592,138 @@ mod tests {
         assert!(
             rows_msg.contains(&expected_detail),
             "rows error `{rows_msg}` must carry CodecError detail `{expected_detail}`"
+        );
+    }
+
+    /// Verifies (`AC-CS.3.1`, `no-picked-constants`): `try_compress_text_columnar_to_fit` derives
+    /// dictionary eligibility from `crates/columnar/src/cascade.rs`'s `Scheme::Dict` vs
+    /// `Scheme::Raw` cost model and `max_total` instead of a fixed `rows / 2` cutoff, encoding
+    /// cost-effective dictionaries above `rows / 2` distinct strings while yielding to LZ4 on
+    /// high-cardinality text chunks and round-tripping bit-exact in every case.
+    #[test]
+    fn w16d_text_dict_cutoff_derived_from_cascade_cost_and_lz4_footprint() {
+        fn build_raw_text_chunk(strings: &[&str]) -> Vec<u8> {
+            let mut st_buf = Vec::new();
+            let mut val_buf = Vec::new();
+            for s in strings {
+                let st = (s.len() as u64) * 2 + 13;
+                push_sqlite_varint(&mut st_buf, st);
+                val_buf.extend_from_slice(s.as_bytes());
+            }
+            let mut raw = Vec::new();
+            push_leb(&mut raw, st_buf.len());
+            raw.extend_from_slice(&st_buf);
+            raw.extend_from_slice(&val_buf);
+            raw
+        }
+
+        // Case 1: 55 distinct 40-byte strings across 100 rows (> rows/2!) where 45 rows repeat
+        // earlier distinct entries and no intra-string redundancy favors LZ4 over StrDict.
+        let mut dict_above_half: Vec<String> = Vec::with_capacity(100);
+        for i in 0..55usize {
+            let mut s = String::with_capacity(40);
+            let mut x = (i as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(1);
+            for _ in 0..40 {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let ch = b'a' + ((x >> 33) % 26) as u8;
+                s.push(ch as char);
+            }
+            dict_above_half.push(s);
+        }
+        for i in 0..45usize {
+            dict_above_half.push(dict_above_half[i].clone());
+        }
+        let refs1: Vec<&str> = dict_above_half.iter().map(String::as_str).collect();
+        let raw1 = build_raw_text_chunk(&refs1);
+        let dict_only1 = try_compress_text_columnar_to_fit(&raw1, raw1.len() - 1)
+            .expect("cascade cost model must admit cost-effective StrDict above rows/2");
+        let mut decoded1 = Vec::new();
+        decompress_columnar_chunk_to_raw(&dict_only1, refs1.len(), &mut decoded1).unwrap();
+        assert_eq!(decoded1, raw1);
+        let chosen1 = Chunk::compress_column(raw1.clone());
+        assert!(chosen1.as_bytes().len() < raw1.len());
+
+        // Case 2: High-cardinality structured text chunk (~4 KiB, matching items.name in 1M bench)
+        // — compare LZ4, full cascade (StrFsst), and chosen chunk sizes, verifying exact round-trip.
+        let high_card: Vec<String> = (0..220usize)
+            .map(|i| format!("item-order-record-{i:06}"))
+            .collect();
+        let refs2: Vec<&str> = high_card.iter().map(String::as_str).collect();
+        let raw2 = build_raw_text_chunk(&refs2);
+        let lz4_2 = Chunk::compress_to_fit(&raw2, raw2.len() - 1).unwrap();
+        let (_, col2) = try_parse_columnar_chunk(&raw2).unwrap();
+        let fsst_enc2 = amphora_columnar::encode(ColCodec::BtrBlocks, &col2).unwrap();
+        let fsst_wire2 = encode_columnar_wire(COL_KIND_TEXT, &fsst_enc2).unwrap();
+        let chosen2 = Chunk::compress_column(raw2.clone());
+        assert!(
+            matches!(chosen2, Chunk::Lz4(_)),
+            "high-cardinality structured text should pick LZ4"
+        );
+        let mut decoded2 = Vec::new();
+        chosen2.decompress_into(refs2.len(), &mut decoded2).unwrap();
+        assert_eq!(decoded2, raw2);
+
+        // Case 3: High-cardinality English-like prose chunk (~4 KiB) — compare LZ4 vs StrFsst.
+        let words = [
+            "customer",
+            "invoice",
+            "warehouse",
+            "shipment",
+            "payment",
+            "analytics",
+            "quarterly",
+            "settlement",
+            "inventory",
+            "dispatch",
+            "schedule",
+            "merchant",
+            "regional",
+            "delivery",
+            "account",
+            "tracking",
+        ];
+        let prose: Vec<String> = (0..110usize)
+            .map(|i| {
+                format!(
+                    "{} {} {} #{:04}",
+                    words[i % words.len()],
+                    words[(i * 7 + 3) % words.len()],
+                    words[(i * 11 + 5) % words.len()],
+                    i
+                )
+            })
+            .collect();
+        let refs3: Vec<&str> = prose.iter().map(String::as_str).collect();
+        let raw3 = build_raw_text_chunk(&refs3);
+        let lz4_3 = Chunk::compress_to_fit(&raw3, raw3.len() - 1).unwrap();
+        let (_, col3) = try_parse_columnar_chunk(&raw3).unwrap();
+        let fsst_enc3 = amphora_columnar::encode(ColCodec::BtrBlocks, &col3).unwrap();
+        let fsst_wire3 = encode_columnar_wire(COL_KIND_TEXT, &fsst_enc3).unwrap();
+        let chosen3 = Chunk::compress_column(raw3.clone());
+        let mut decoded3 = Vec::new();
+        chosen3.decompress_into(refs3.len(), &mut decoded3).unwrap();
+        assert_eq!(decoded3, raw3);
+
+        // Ensure chosen chunk never exceeds LZ4 on either high-cardinality shape.
+        assert!(chosen2.as_bytes().len() <= lz4_2.len());
+        assert!(chosen3.as_bytes().len() <= lz4_3.len());
+        eprintln!(
+            "W16D_TEXT_FOOTPRINT dict55: raw={} strdict={} chosen={} | structured220: raw={} lz4={} fsst={} chosen={} | prose110: raw={} lz4={} fsst={} chosen={}",
+            raw1.len(),
+            dict_only1.len(),
+            chosen1.as_bytes().len(),
+            raw2.len(),
+            lz4_2.len(),
+            fsst_wire2.len(),
+            chosen2.as_bytes().len(),
+            raw3.len(),
+            lz4_3.len(),
+            fsst_wire3.len(),
+            chosen3.as_bytes().len(),
         );
     }
 }

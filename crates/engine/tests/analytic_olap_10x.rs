@@ -1877,7 +1877,7 @@ fn w16b_cold_columnar_build_high_card_text_and_dict_exact_parity() {
     w.execute("ROLLBACK").unwrap();
 }
 
-/// Regression & parity test (`AC-QT.6`, `AC-T1.8`): verifies exact parity across:
+/// Regression & parity test (`AC-QT.6.4`, `AC-CB.4.7`): verifies exact parity across:
 /// - Dense `GROUP BY` spanning beyond L1D (`span = 40,000` > `32,768` u32 slots & `1.28 MB`
 ///   `DenseRealSum`) for both `COUNT(*)` (`HAVING` + `LIMIT`) and `SUM(real)` (`CTE` + `JOIN`).
 /// - Compact 40-byte `DenseRealAcc` (inline zero-alloc Knuth TwoSum + Shewchuk fallback) in

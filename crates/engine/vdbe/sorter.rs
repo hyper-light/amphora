@@ -2308,6 +2308,8 @@ mod tests {
         );
     }
 
+    /// Regression test (`AC-NS.2.1`): spilled external k-way merge preserves chunk order on equal
+    /// keys so duplicate index keys stay strictly ascending by trailing rowid.
     #[test]
     fn spilled_sort_preserves_chunk_order_on_equal_keys() {
         let io = Arc::new(PlatformIO::new().unwrap());
