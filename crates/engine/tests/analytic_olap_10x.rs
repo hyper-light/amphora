@@ -2114,3 +2114,158 @@ fn w16b_early_sort_reject_preserves_inner_custom_type_decode_error() {
         "expected no SorterRejects with inner custom-type DECODE, ops={ops:?}"
     );
 }
+
+/// Regression & parity test (`AC-QT.6.4`, `AC-CB.4.7`): verifies exact serial-vs-parallel parity
+/// across inline `HAVING` + bounded `ORDER BY ... LIMIT` Top-N pushdown in `try_run_dense_int_groupby`
+/// (adaptive sparse/dense `COUNT`, LSB radix-sort `SUM`/`AVG`, and past-L1D radix partitions) and
+/// fused CTE PK-join lazy Top-N probing (`shape_cte_pk_join` + `pk_star_join_aggregate_resident`),
+/// including missing-PK holes, `OFFSET`, `LIMIT 0`, ties, `RealSums::Serial`, and live MVCC overlays
+/// on both fact and dimension tables.
+#[test]
+fn w16d_having_topn_pushdown_and_cte_pk_join_lazy_topn_parity() {
+    let (_db, w) = open_versioned_sqlite("w16d-having-topn-cte-pk-join");
+    w.execute("CREATE TABLE owners (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        .unwrap();
+    w.execute(
+        "CREATE TABLE items (\
+            id INTEGER PRIMARY KEY,\
+            grp INTEGER NOT NULL,\
+            owner INTEGER NOT NULL,\
+            price REAL NOT NULL\
+        )",
+    )
+    .unwrap();
+    w.execute("CREATE INDEX items_grp ON items (grp)").unwrap();
+
+    w.execute("BEGIN").unwrap();
+    // Leave intentional holes at every multiple of 5 (including owner 40_000 which gets huge sum!)
+    // so lazy Top-N PK probing must skip missing keys across multiple heap batches.
+    for o in 1i64..=40_000 {
+        if o % 5 != 0 {
+            w.execute(format!("INSERT INTO owners VALUES ({o}, 'own-{o}')"))
+                .unwrap();
+        }
+    }
+    let mut id = 1i64;
+    // Group 7: dense sparse-selectivity slice across 40,000 owners (> L1D for u32) + holes.
+    for i in 0..1200i64 {
+        let owner = ((i * 37) % 40_000) + 1;
+        let price = if owner == 40_000 {
+            999_999.5
+        } else if owner % 5 == 0 {
+            500_000.25
+        } else {
+            ((i % 97) as f64) * 1.125 + 0.5
+        };
+        w.execute(format!(
+            "INSERT INTO items VALUES ({id}, 7, {owner}, {price})"
+        ))
+        .unwrap();
+        id += 1;
+    }
+    // Add repeated owners for grp=7 so HAVING COUNT(*) > 1 has plenty of ties and survivors.
+    for _ in 0..8i64 {
+        for o in [1i64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 39_999, 40_000] {
+            let p = if o % 5 == 0 {
+                100_000.0
+            } else {
+                (o % 13) as f64 + 1.25
+            };
+            w.execute(format!("INSERT INTO items VALUES ({id}, 7, {o}, {p})"))
+                .unwrap();
+            id += 1;
+        }
+    }
+    // Other groups so grp=7 is a low-selectivity slice (exercising adaptive Offsets + LSB radix).
+    for i in 0..8000i64 {
+        let grp = (i % 20) + 10;
+        let owner = (i % 500) + 1;
+        let price = ((i % 41) as f64) * 0.75;
+        w.execute(format!(
+            "INSERT INTO items VALUES ({id}, {grp}, {owner}, {price})"
+        ))
+        .unwrap();
+        id += 1;
+    }
+    w.execute("COMMIT").unwrap();
+
+    // Warm up and auto-rent items column copy.
+    for _ in 0..3 {
+        let _ = query_rows(&w, "SELECT COUNT(*) FROM items", &[]);
+    }
+
+    let queries: Vec<(&str, Vec<Value>)> = vec![
+        (
+            "SELECT owner, COUNT(*) FROM items WHERE grp = ? GROUP BY owner HAVING COUNT(*) > 1 ORDER BY COUNT(*) DESC, owner ASC LIMIT 10",
+            vec![Value::from_i64(7)],
+        ),
+        (
+            "SELECT owner, COUNT(*) FROM items WHERE grp = ? GROUP BY owner HAVING COUNT(*) > 2 ORDER BY COUNT(*) DESC, owner ASC LIMIT 5 OFFSET 2",
+            vec![Value::from_i64(7)],
+        ),
+        (
+            "SELECT owner, COUNT(*) FROM items WHERE grp = ? GROUP BY owner HAVING COUNT(*) > 1 ORDER BY COUNT(*) DESC LIMIT 0",
+            vec![Value::from_i64(7)],
+        ),
+        (
+            "SELECT owner, COUNT(*) FROM items WHERE grp = ? GROUP BY owner HAVING COUNT(*) > 1 ORDER BY COUNT(*) DESC LIMIT 10",
+            vec![Value::from_i64(999)],
+        ),
+        (
+            "WITH t AS (SELECT owner, SUM(price) AS s FROM items WHERE grp = ? GROUP BY owner) SELECT o.name, t.s FROM t JOIN owners o ON o.id = t.owner ORDER BY t.s DESC, t.owner ASC LIMIT 5",
+            vec![Value::from_i64(7)],
+        ),
+        (
+            "WITH t AS (SELECT owner, SUM(price) AS s FROM items WHERE grp = ? GROUP BY owner) SELECT o.name, t.s FROM t JOIN owners o ON o.id = t.owner ORDER BY t.s DESC, t.owner ASC LIMIT 5 OFFSET 3",
+            vec![Value::from_i64(7)],
+        ),
+        (
+            "WITH t AS (SELECT owner, AVG(price) AS a FROM items WHERE grp = ? GROUP BY owner) SELECT o.name, t.a FROM t JOIN owners o ON o.id = t.owner ORDER BY t.a DESC, t.owner ASC LIMIT 5",
+            vec![Value::from_i64(7)],
+        ),
+        (
+            "WITH t AS (SELECT owner, COUNT(*) AS c FROM items WHERE grp = ? GROUP BY owner) SELECT o.name, t.c FROM t JOIN owners o ON o.id = t.owner ORDER BY t.c DESC, t.owner ASC LIMIT 5",
+            vec![Value::from_i64(7)],
+        ),
+        (
+            "WITH t AS (SELECT owner, SUM(price) AS s FROM items WHERE grp = ? GROUP BY owner) SELECT o.name, t.s FROM t JOIN owners o ON o.id = t.owner ORDER BY t.s DESC LIMIT 0",
+            vec![Value::from_i64(7)],
+        ),
+        (
+            "WITH t AS (SELECT owner, SUM(price) AS s FROM items WHERE grp = ? GROUP BY owner) SELECT o.name, t.s FROM t JOIN owners o ON o.id = t.owner ORDER BY t.s DESC LIMIT 5",
+            vec![Value::from_i64(999)],
+        ),
+    ];
+
+    for sums in [
+        amphora_engine::RealSums::Exact,
+        amphora_engine::RealSums::Serial,
+    ] {
+        w.set_real_sums(sums);
+        for (sql, params) in &queries {
+            w.set_parallel_mode(ParallelMode::Off);
+            let serial = query_rows(&w, sql, params);
+            w.set_parallel_mode(ParallelMode::On);
+            let parallel = query_rows(&w, sql, params);
+            assert_eq!(parallel, serial, "parity mismatch under {sums:?} for {sql}");
+        }
+    }
+    w.set_real_sums(amphora_engine::RealSums::Exact);
+
+    // Live uncommitted MVCC overlay on BOTH items (new highest sum on valid owner 2) and owners
+    // (deleting owner 39_999 and renaming owner 2).
+    w.execute("BEGIN").unwrap();
+    w.execute("INSERT INTO items VALUES (999901, 7, 2, 777777.5)")
+        .unwrap();
+    w.execute("DELETE FROM owners WHERE id = 39999").unwrap();
+    w.execute("UPDATE owners SET name = 'own-2-mvcc' WHERE id = 2")
+        .unwrap();
+    for (sql, params) in &queries {
+        w.set_parallel_mode(ParallelMode::Off);
+        let serial = query_rows(&w, sql, params);
+        w.set_parallel_mode(ParallelMode::On);
+        let parallel = query_rows(&w, sql, params);
+        assert_eq!(parallel, serial, "MVCC overlay parity mismatch for {sql}");
+    }
+    w.execute("ROLLBACK").unwrap();
+}

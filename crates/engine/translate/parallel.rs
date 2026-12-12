@@ -179,7 +179,10 @@ pub(crate) fn emit_morsel_hook_with_dest(
                 if let Some(data) = shape_semi_anti(plan, &window) {
                     (data, None)
                 } else {
-                    match shape_join(plan, resolver.outer_probe(), searched_links, &window)
+                    match shape_cte_pk_join(plan, resolver, &window)
+                        .or_else(|| {
+                            shape_join(plan, resolver.outer_probe(), searched_links, &window)
+                        })
                         .or_else(|| shape_chain(plan, resolver.outer_probe(), searched_links))
                     {
                         Some((data, looped)) => (data, Some(looped)),
@@ -1243,10 +1246,34 @@ fn emit_body(
     looped: &BodyPlan,
     body: &MorselBody,
 ) -> crate::Result<()> {
+    let overflow = || crate::LimboError::InternalError("register overflow".into());
+    // When every output is a direct stored column/rowid read with no residual body terms (including
+    // fused CTE PK-join plans whose probe table lives in the CTE's own `TableReferences`), emit
+    // direct `Insn::Copy` instructions without resolving against the outer `plan.table_references`.
+    if let Some(direct) = body.direct.as_deref() {
+        program.preassign_label_to_next_insn(body.start);
+        for (at, slot_opt) in direct.iter().enumerate() {
+            let dst_reg = body.out_start.checked_add(at).ok_or_else(overflow)?;
+            let src_reg = match slot_opt {
+                None => body.rowid,
+                Some(col) => body.columns_start.checked_add(*col).ok_or_else(overflow)?,
+            };
+            program.emit_insn(Insn::Copy {
+                src_reg,
+                dst_reg,
+                extra_amount: 0,
+            });
+        }
+        program.emit_insn(Insn::Noop);
+        program.preassign_label_to_next_insn(body.keep);
+        program.emit_insn(Insn::Noop);
+        program.preassign_label_to_next_insn(body.skip);
+        program.emit_insn(Insn::Noop);
+        return Ok(());
+    }
     let mut resolver = resolver.fork();
     resolver.enable_expr_to_reg_cache();
     let mut reads = Vec::new();
-    let overflow = || crate::LimboError::InternalError("register overflow".into());
     let place = |id: TableInternalId| looped.places.iter().find(|p| p.id == id);
     for expr in looped
         .links_on
@@ -3555,6 +3582,355 @@ fn non_unique_outer_seek(op: &Operation, at: usize, rows_mode: bool, searched_li
         }) => !(idx.unique && matches!(seek_def.start.op, SeekOp::GE { eq_only: true })),
         _ => false,
     }
+}
+
+/// Fuses a grouped single-table CTE/subquery joined on an `INTEGER PRIMARY KEY` dimension table
+/// with bounded `ORDER BY <cte_col> LIMIT N` (`WITH t AS (SELECT fk, AGG(v) FROM fact WHERE ...
+/// GROUP BY fk) SELECT dim.col, t.agg FROM t JOIN dim ON dim.pk = t.fk ORDER BY t.agg DESC LIMIT
+/// N`) into a unified 1-link PK star-join [`MorselAggregateData`], enabling resident columnar
+/// dense/radix aggregation + lazy Top-N PK lookup (`pk_star_join_aggregate_resident`) without
+/// materializing all `G` CTE rows through VDBE.
+fn shape_cte_pk_join<'p>(
+    plan: &'p SelectPlan,
+    resolver: &Resolver,
+    window: &Window,
+) -> Option<(MorselAggregateData, BodyPlan<'p>)> {
+    if !matches!(plan.query_destination, QueryDestination::ResultRows)
+        || plan.group_by.is_some()
+        || !plan.aggregates.is_empty()
+        || plan.window.is_some()
+        || !matches!(plan.distinctness, Distinctness::NonDistinct)
+        || !plan.non_from_clause_subqueries.is_empty()
+        || plan.order_by.is_empty()
+    {
+        return None;
+    }
+    let lim = window.limit?;
+    let top_n = usize::try_from(lim.saturating_add(window.offset)).ok()?;
+    let [t0, t1] = plan.table_references.joined_tables() else {
+        return None;
+    };
+    let is_inner = |jt: &JoinedTable| {
+        matches!(
+            jt.join_info.as_ref().map(|j| &j.join_type),
+            None | Some(JoinType::Inner)
+        )
+    };
+    if !is_inner(t0) || !is_inner(t1) {
+        return None;
+    }
+    let (sub_jt, sub_tbl, dim_jt) = match (&t0.table, &t1.table) {
+        (Table::FromClauseSubquery(sub), Table::BTree(_)) => (t0, sub, t1),
+        (Table::BTree(_), Table::FromClauseSubquery(sub)) => (t1, sub, t0),
+        _ => return None,
+    };
+    if sub_jt.database_id != crate::MAIN_DB_ID || dim_jt.database_id != crate::MAIN_DB_ID {
+        return None;
+    }
+    let dim_bt = stored(dim_jt)?;
+    let dim_pk = rowid_alias(dim_bt)?;
+    if dim_bt.root_page <= 1 || !defaults(dim_bt).is_empty() {
+        return None;
+    }
+    let crate::translate::plan::Plan::Select(sub_plan) = sub_tbl.plan.as_ref() else {
+        return None;
+    };
+    if sub_plan.limit.is_some()
+        || sub_plan.offset.is_some()
+        || sub_plan.window.is_some()
+        || !matches!(sub_plan.distinctness, Distinctness::NonDistinct)
+        || !sub_plan.non_from_clause_subqueries.is_empty()
+        || sub_plan
+            .group_by
+            .as_ref()
+            .is_none_or(|g| g.having.is_some() || g.exprs.len() != 1)
+    {
+        return None;
+    }
+    let [fact_jt] = sub_plan.table_references.joined_tables() else {
+        return None;
+    };
+    if fact_jt.database_id != crate::MAIN_DB_ID || fact_jt.internal_id == dim_jt.internal_id {
+        return None;
+    }
+    let fact_bt = stored(fact_jt)?;
+    if fact_bt.root_page <= 1
+        || !defaults(fact_bt).is_empty()
+        || (!fact_bt.columnar && resolver.table_has_skipping(fact_bt.root_page))
+    {
+        return None;
+    }
+    let sub_data = shape(
+        sub_plan,
+        false,
+        &Window {
+            limit: None,
+            offset: 0,
+        },
+    )?;
+    if sub_data.group_by.len() != 1
+        || sub_data.aggregates.len() != 1
+        || !sub_data.date_buckets.is_empty()
+        || !sub_data.having_filters.is_empty()
+        || !sub_data.defaults.is_empty()
+    {
+        return None;
+    }
+    let fact_gb_col = *sub_data.group_by.first()?;
+    if fact_bt.columns().get(fact_gb_col)?.affinity() != Affinity::Integer {
+        return None;
+    }
+    let sub_agg = *sub_data.aggregates.first()?;
+    if !matches!(
+        sub_agg,
+        Aggregate::CountStar | Aggregate::Count(_) | Aggregate::Sum(_) | Aggregate::Avg(_)
+    ) {
+        return None;
+    }
+    let sub_gb_expr = sub_plan.group_by.as_ref()?.exprs.first()?;
+    let sub_agg_arg_expr: Option<&'p Expr> = match sub_agg {
+        Aggregate::CountStar => None,
+        Aggregate::Count(_) | Aggregate::Sum(_) | Aggregate::Avg(_) => {
+            let agg_def = sub_plan.aggregates.first()?;
+            if agg_def.distinctness.is_distinct() || agg_def.args.len() != 1 {
+                return None;
+            }
+            agg_def.args.first()
+        }
+        _ => return None,
+    };
+
+    // Map each subquery output column index to either group key (0) or the single aggregate (1).
+    let sub_col_kind = |col_idx: usize| -> Option<usize> {
+        let mapped = *sub_data.result_map.get(col_idx)?;
+        if mapped <= 1 {
+            Some(mapped)
+        } else {
+            None
+        }
+    };
+
+    // Outer WHERE clause must contain ONLY the single equi-join `dim.pk = sub.<group_key>`.
+    let is_dim_pk = |e: &Expr| match e {
+        Expr::RowId { table, .. } => *table == dim_jt.internal_id,
+        Expr::Column { table, column, .. } => *table == dim_jt.internal_id && *column == dim_pk,
+        _ => false,
+    };
+    let is_sub_gk = |e: &Expr| match e {
+        Expr::Column { table, column, .. } => {
+            *table == sub_jt.internal_id && sub_col_kind(*column) == Some(0)
+        }
+        _ => false,
+    };
+    if plan.where_clause.len() != 1 {
+        return None;
+    }
+    let join_term = plan.where_clause.first()?;
+    let Expr::Binary(lhs, amphora_engine_parser::ast::Operator::Equals, rhs) = &join_term.expr
+    else {
+        return None;
+    };
+    if !((is_dim_pk(lhs) && is_sub_gk(rhs)) || (is_sub_gk(lhs) && is_dim_pk(rhs))) {
+        return None;
+    }
+
+    // Collect distinct referenced dimension columns and map outer `result_columns`.
+    let mut dim_exprs: Vec<&'p Expr> = Vec::new();
+    let mut dim_col_ids: Vec<usize> = Vec::new();
+    enum OuterSrc {
+        GroupKey,
+        DimSlot(usize),
+        Agg,
+    }
+    let mut outer_srcs: Vec<OuterSrc> = Vec::with_capacity(plan.result_columns.len());
+    for rc in &plan.result_columns {
+        match &rc.expr {
+            Expr::Column { table, column, .. } if *table == sub_jt.internal_id => {
+                match sub_col_kind(*column)? {
+                    0 => outer_srcs.push(OuterSrc::GroupKey),
+                    1 => outer_srcs.push(OuterSrc::Agg),
+                    _ => return None,
+                }
+            }
+            Expr::Column { table, column, .. } if *table == dim_jt.internal_id => {
+                let slot = if let Some(pos) = dim_col_ids.iter().position(|&c| c == *column) {
+                    pos
+                } else {
+                    let pos = dim_col_ids.len();
+                    dim_col_ids.push(*column);
+                    dim_exprs.push(&rc.expr);
+                    pos
+                };
+                outer_srcs.push(OuterSrc::DimSlot(slot));
+            }
+            Expr::RowId { table, .. } if *table == dim_jt.internal_id => {
+                let slot = if let Some(pos) = dim_col_ids.iter().position(|&c| c == dim_pk) {
+                    pos
+                } else {
+                    let pos = dim_col_ids.len();
+                    dim_col_ids.push(dim_pk);
+                    dim_exprs.push(&rc.expr);
+                    pos
+                };
+                outer_srcs.push(OuterSrc::DimSlot(slot));
+            }
+            _ => return None,
+        }
+    }
+
+    // Build `outs`: `[fact_gb_expr, dim_exprs..., optional sub_agg_arg_expr]`.
+    let group_count = 1usize.checked_add(dim_exprs.len())?;
+    let mut outs: Vec<&'p Expr> = Vec::with_capacity(group_count.saturating_add(1));
+    outs.push(sub_gb_expr);
+    outs.extend(dim_exprs.iter().copied());
+    let mut no_real = Vec::new();
+    let body_agg = match sub_agg {
+        Aggregate::CountStar => Aggregate::CountStar,
+        Aggregate::Count(_) => {
+            outs.push(sub_agg_arg_expr?);
+            Aggregate::Count(group_count)
+        }
+        Aggregate::Sum(_) => {
+            outs.push(sub_agg_arg_expr?);
+            no_real.push(group_count);
+            Aggregate::Sum(group_count)
+        }
+        Aggregate::Avg(_) => {
+            outs.push(sub_agg_arg_expr?);
+            no_real.push(group_count);
+            Aggregate::Avg(group_count)
+        }
+        _ => return None,
+    };
+
+    let group_by: Vec<usize> = (0..group_count).collect();
+    let aggregates = vec![body_agg];
+    let agg_pipeline_slot = group_count;
+    let mut result_map = Vec::with_capacity(outer_srcs.len());
+    for src in outer_srcs {
+        match src {
+            OuterSrc::GroupKey => result_map.push(0),
+            OuterSrc::DimSlot(s) => result_map.push(1usize.checked_add(s)?),
+            OuterSrc::Agg => result_map.push(agg_pipeline_slot),
+        }
+    }
+
+    // Every outer `ORDER BY` expression must reference a CTE column (group key or aggregate) with
+    // binary/unset collation so lazy Top-N PK probing is order-exact.
+    let mut result_order = Vec::with_capacity(plan.order_by.len());
+    for (expr, sort, nulls) in &plan.order_by {
+        let Expr::Column { table, column, .. } = expr.as_ref() else {
+            return None;
+        };
+        if *table != sub_jt.internal_id {
+            return None;
+        }
+        let slot = match sub_col_kind(*column)? {
+            0 => 0,
+            1 => agg_pipeline_slot,
+            _ => return None,
+        };
+        result_order.push((
+            slot,
+            KeyInfo {
+                sort_order: *sort,
+                collation: CollationSeq::Binary,
+                nulls_order: *nulls,
+            },
+        ));
+    }
+
+    let fact_cols = fact_bt.columns().len();
+    let dim_cols = dim_bt.columns().len();
+    let width = fact_cols.checked_add(dim_cols)?;
+    let places = vec![
+        BodyTable {
+            id: fact_jt.internal_id,
+            table: fact_bt,
+            offset: 0,
+            rowid: RowidAt::Own,
+        },
+        BodyTable {
+            id: dim_jt.internal_id,
+            table: dim_bt,
+            offset: fact_cols,
+            rowid: RowidAt::Column(dim_pk),
+        },
+    ];
+    for (at, expr) in outs.iter().enumerate() {
+        if no_real.contains(&at) {
+            body_reads_numeric(&[*expr], &places, true)?;
+        } else {
+            body_reads(&[*expr], &places)?;
+        }
+    }
+
+    let rowid_range = if sub_data.rowid_range != (None, None) {
+        sub_data.rowid_range
+    } else {
+        (Some(i64::MIN), None)
+    };
+    let joins = vec![MorselJoinData {
+        root_page: dim_bt.root_page,
+        columns: dim_cols,
+        rowid_alias: Some(dim_pk),
+        defaults: Vec::new(),
+        rowid_range: (None, None),
+        filter: Vec::new(),
+        probe_key: vec![fact_gb_col],
+        build_key: vec![dim_pk],
+        keeps: MorselKeeps::default(),
+        searched: true,
+    }];
+    let data = MorselAggregateData {
+        root_page: fact_bt.root_page,
+        columns: fact_cols,
+        rowid_alias: rowid_alias(fact_bt),
+        reals: reals(fact_bt),
+        defaults: Vec::new(),
+        rowid_range,
+        filter: sub_data.filter,
+        group_by: group_by.clone(),
+        group_order: Vec::new(),
+        aggregates: aggregates.clone(),
+        result_map: result_map.clone(),
+        joins,
+        joined_rows: None,
+        body: None,
+        outer: None,
+        date_buckets: Vec::new(),
+        result_order: result_order.clone(),
+        result_top_n: Some(top_n),
+        having_filters: Vec::new(),
+        raw_rows: None,
+        semi_anti: None,
+        index_seek: None,
+        columnar_only: false,
+        coroutine_slot: None,
+        target_pc_serial: crate::vdbe::BranchOffset::Placeholder,
+    };
+    let looped = BodyPlan {
+        table: fact_bt,
+        places,
+        width,
+        on: Vec::new(),
+        links_on: Vec::new(),
+        filter: Vec::new(),
+        outs,
+        group_by,
+        aggregates,
+        no_real,
+        result_map,
+        agg_filters: Vec::new(),
+        rowid_range,
+        sorted: None,
+        order_key_info: Vec::new(),
+        result_order,
+        result_top_n: Some(top_n),
+        index_seek: None,
+        rows: false,
+    };
+    Some((data, looped))
 }
 
 fn shape_join<'p>(

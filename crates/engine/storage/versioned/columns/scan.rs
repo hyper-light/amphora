@@ -3450,6 +3450,488 @@ impl Ord for Key {
     }
 }
 
+/// Optional post-aggregation `HAVING` predicates and bounded `ORDER BY ... LIMIT` Top-N pushdown
+/// evaluated directly inside `try_run_dense_int_groupby` before allocating `Vec<Cell>` rows.
+#[derive(Clone, Debug)]
+pub(crate) struct PostAgg {
+    pub having: Vec<Filter>,
+    pub result_order: Vec<(usize, crate::types::KeyInfo)>,
+    pub result_top_n: Option<usize>,
+    pub group_order: Vec<crate::types::KeyInfo>,
+}
+
+/// Flat primitive single-aggregate group output for PK star-join lazy Top-N probing.
+pub(crate) enum DenseSingleAggOut {
+    IntPairs(Vec<(i64, i64)>),
+    RealPairs(Vec<(i64, f64)>),
+}
+
+#[derive(Clone, Copy)]
+struct PairOrderSpec {
+    primary_is_agg: bool,
+    primary_desc: bool,
+    tie_desc: bool,
+    top_n: usize,
+}
+
+impl PairOrderSpec {
+    fn from_post(post: Option<&PostAgg>) -> Option<Self> {
+        let post = post?;
+        let top_n = post.result_top_n?;
+        let &(first_slot, first_key) = post.result_order.first()?;
+        if first_slot > 1 || post.result_order.len() > 2 {
+            return None;
+        }
+        let binary_ok = |k: &crate::types::KeyInfo| {
+            matches!(
+                k.collation,
+                crate::translate::collate::CollationSeq::Binary
+                    | crate::translate::collate::CollationSeq::Unset
+            )
+        };
+        if !binary_ok(&first_key) {
+            return None;
+        }
+        let tie_desc = if let Some(&(second_slot, second_key)) = post.result_order.get(1) {
+            if second_slot > 1 || second_slot == first_slot || !binary_ok(&second_key) {
+                return None;
+            }
+            second_key.sort_order == amphora_engine_parser::ast::SortOrder::Desc
+        } else if let Some(gk) = post.group_order.first() {
+            if post.group_order.len() > 1 || !binary_ok(gk) {
+                return None;
+            }
+            gk.sort_order == amphora_engine_parser::ast::SortOrder::Desc
+        } else {
+            false
+        };
+        Some(Self {
+            primary_is_agg: first_slot == 1,
+            primary_desc: first_key.sort_order == amphora_engine_parser::ast::SortOrder::Desc,
+            tie_desc,
+            top_n,
+        })
+    }
+
+    #[inline]
+    fn cmp_int(&self, a: (i64, i64), b: (i64, i64)) -> Ordering {
+        let p = if self.primary_is_agg {
+            a.1.cmp(&b.1)
+        } else {
+            a.0.cmp(&b.0)
+        };
+        let p = if self.primary_desc { p.reverse() } else { p };
+        if p.is_ne() {
+            return p;
+        }
+        let s = if self.primary_is_agg {
+            a.0.cmp(&b.0)
+        } else {
+            a.1.cmp(&b.1)
+        };
+        if self.tie_desc {
+            s.reverse()
+        } else {
+            s
+        }
+    }
+
+    #[inline]
+    fn cmp_real(&self, a: (i64, f64), b: (i64, f64)) -> Ordering {
+        let p = if self.primary_is_agg {
+            reals(a.1, b.1)
+        } else {
+            a.0.cmp(&b.0)
+        };
+        let p = if self.primary_desc { p.reverse() } else { p };
+        if p.is_ne() {
+            return p;
+        }
+        let s = if self.primary_is_agg {
+            a.0.cmp(&b.0)
+        } else {
+            reals(a.1, b.1)
+        };
+        if self.tie_desc {
+            s.reverse()
+        } else {
+            s
+        }
+    }
+}
+
+#[inline]
+fn cmp_op_holds(op: Op, ord: Ordering) -> bool {
+    match op {
+        Op::Lt => ord == Ordering::Less,
+        Op::Le => ord != Ordering::Greater,
+        Op::Eq => ord == Ordering::Equal,
+        Op::Ne => ord != Ordering::Equal,
+        Op::Gt => ord == Ordering::Greater,
+        Op::Ge => ord != Ordering::Less,
+    }
+}
+
+#[inline]
+fn having_holds_int_pair(having: &[Filter], key: i64, val: i64) -> bool {
+    for f in having {
+        match f {
+            Filter::IsNull(_) => return false,
+            Filter::NotNull(col) => {
+                if *col > 1 {
+                    return false;
+                }
+            }
+            Filter::Cmp { col, op, lit } => {
+                if matches!(lit, Cell::Null) || *col > 1 {
+                    return false;
+                }
+                let lhs = if *col == 0 { key } else { val };
+                let ord = match lit {
+                    Cell::Int(lv) => lhs.cmp(lv),
+                    _ => order(&Cell::Int(lhs), lit),
+                };
+                if !cmp_op_holds(*op, ord) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn having_holds_real_pair(having: &[Filter], key: i64, val: f64) -> bool {
+    for f in having {
+        match f {
+            Filter::IsNull(_) => return false,
+            Filter::NotNull(col) => {
+                if *col > 1 {
+                    return false;
+                }
+            }
+            Filter::Cmp { col, op, lit } => {
+                if matches!(lit, Cell::Null) || *col > 1 {
+                    return false;
+                }
+                let ord = if *col == 0 {
+                    match lit {
+                        Cell::Int(lv) => key.cmp(lv),
+                        _ => order(&Cell::Int(key), lit),
+                    }
+                } else {
+                    match lit {
+                        Cell::Real(lv) => reals(val, *lv),
+                        _ => order(&Cell::Real(val), lit),
+                    }
+                };
+                if !cmp_op_holds(*op, ord) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Bounded Top-N heap storing the `top_n` best `(key, i64)` entries with the worst kept entry at
+/// the root so non-qualifying groups are rejected in O(1) without allocating `Vec<Cell>`.
+struct TopNIntHeap {
+    spec: PairOrderSpec,
+    heap: std::collections::BinaryHeap<TopNIntEntry>,
+}
+
+struct TopNIntEntry {
+    pair: (i64, i64),
+    spec: PairOrderSpec,
+}
+
+impl PartialEq for TopNIntEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.spec.cmp_int(self.pair, other.pair) == Ordering::Equal
+    }
+}
+impl Eq for TopNIntEntry {}
+impl PartialOrd for TopNIntEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for TopNIntEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Max-heap on `cmp_int` places the WORST kept element at `peek()`.
+        self.spec.cmp_int(self.pair, other.pair)
+    }
+}
+
+impl TopNIntHeap {
+    fn new(spec: PairOrderSpec) -> Self {
+        Self {
+            spec,
+            heap: std::collections::BinaryHeap::with_capacity(spec.top_n),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, key: i64, val: i64) {
+        if self.spec.top_n == 0 {
+            return;
+        }
+        let pair = (key, val);
+        if self.heap.len() < self.spec.top_n {
+            self.heap.push(TopNIntEntry {
+                pair,
+                spec: self.spec,
+            });
+            return;
+        }
+        if let Some(mut worst) = self.heap.peek_mut() {
+            if self.spec.cmp_int(pair, worst.pair) == Ordering::Less {
+                worst.pair = pair;
+            }
+        }
+    }
+
+    fn into_pairs(self) -> Vec<(i64, i64)> {
+        self.heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|e| e.pair)
+            .collect()
+    }
+}
+
+struct TopNRealHeap {
+    spec: PairOrderSpec,
+    heap: std::collections::BinaryHeap<TopNRealEntry>,
+}
+
+struct TopNRealEntry {
+    pair: (i64, f64),
+    spec: PairOrderSpec,
+}
+
+impl PartialEq for TopNRealEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.spec.cmp_real(self.pair, other.pair) == Ordering::Equal
+    }
+}
+impl Eq for TopNRealEntry {}
+impl PartialOrd for TopNRealEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for TopNRealEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.spec.cmp_real(self.pair, other.pair)
+    }
+}
+
+impl TopNRealHeap {
+    fn new(spec: PairOrderSpec) -> Self {
+        Self {
+            spec,
+            heap: std::collections::BinaryHeap::with_capacity(spec.top_n),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, key: i64, val: f64) {
+        if self.spec.top_n == 0 {
+            return;
+        }
+        let pair = (key, val);
+        if self.heap.len() < self.spec.top_n {
+            self.heap.push(TopNRealEntry {
+                pair,
+                spec: self.spec,
+            });
+            return;
+        }
+        if let Some(mut worst) = self.heap.peek_mut() {
+            if self.spec.cmp_real(pair, worst.pair) == Ordering::Less {
+                worst.pair = pair;
+            }
+        }
+    }
+
+    fn into_pairs(self) -> Vec<(i64, f64)> {
+        self.heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|e| e.pair)
+            .collect()
+    }
+}
+
+/// LSB 8-bit counting radix sort on `(u32, f64)` pairs; pass count is derived from `span`.
+fn radix_sort_u32_f64(
+    pairs: &mut Vec<(u32, f64)>,
+    span: usize,
+) -> std::result::Result<(), MorselError> {
+    if pairs.len() <= 1 || span <= 1 {
+        return Ok(());
+    }
+    let max_off = u64::try_from(span.saturating_sub(1)).unwrap_or(u64::MAX);
+    let bit_width = usize::try_from(amphora_columnar::pack::width_of(max_off)).unwrap_or(32);
+    let passes = bit_width.div_ceil(8).clamp(1, 4);
+    let mut scratch: Vec<(u32, f64)> = Vec::new();
+    scratch.try_reserve_exact(pairs.len())?;
+    scratch.resize(pairs.len(), (0u32, 0.0f64));
+    for pass in 0..passes {
+        let shift = u32::try_from(pass.saturating_mul(8)).unwrap_or(0);
+        let mut counts = [0usize; 256];
+        for &(k, _) in pairs.iter() {
+            let bin = usize::try_from((k >> shift) & 0xff).unwrap_or(0);
+            if let Some(c) = counts.get_mut(bin) {
+                *c = c.saturating_add(1);
+            }
+        }
+        let mut sum = 0usize;
+        for c in &mut counts {
+            let n = *c;
+            *c = sum;
+            sum = sum.saturating_add(n);
+        }
+        for &item in pairs.iter() {
+            let bin = usize::try_from((item.0 >> shift) & 0xff).unwrap_or(0);
+            if let Some(pos) = counts.get_mut(bin) {
+                let dst = *pos;
+                *pos = dst.saturating_add(1);
+                if let Some(slot) = scratch.get_mut(dst) {
+                    *slot = item;
+                }
+            }
+        }
+        std::mem::swap(pairs, &mut scratch);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct DenseRealAcc {
+    hi: f64,
+    lo: f64,
+    slow: Option<Box<ExactSum>>,
+}
+
+impl DenseRealAcc {
+    #[inline]
+    fn add(&mut self, value: f64) -> std::result::Result<(), MorselError> {
+        if value != 0.0 && value.abs() < EXACT_CARRY_UNIT {
+            let s = self.hi + value;
+            let v = s - self.hi;
+            let e1 = (self.hi - (s - v)) + (value - v);
+            let lo_s = self.lo + e1;
+            let lo_v = lo_s - self.lo;
+            let e2 = (self.lo - (lo_s - lo_v)) + (e1 - lo_v);
+            if s.abs() < EXACT_CARRY_UNIT && lo_s.abs() < EXACT_CARRY_UNIT {
+                self.hi = s;
+                self.lo = lo_s;
+                if e2 == 0.0 {
+                    return Ok(());
+                }
+                return self.add_slow(e2);
+            }
+            self.flush_fast()?;
+        } else if value == 0.0 {
+            // `finish_total` normalizes `-0.0 -> +0.0` (matching SQLite/`exact_total`),
+            // so both `+0.0` and `-0.0` are exact additive identities.
+            return Ok(());
+        }
+        self.add_slow(value)
+    }
+
+    #[cold]
+    fn flush_fast(&mut self) -> std::result::Result<(), MorselError> {
+        let hi = self.hi;
+        let lo = self.lo;
+        self.hi = 0.0;
+        self.lo = 0.0;
+        if hi != 0.0 {
+            self.add_slow(hi)?;
+        }
+        if lo != 0.0 {
+            self.add_slow(lo)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn add_slow(&mut self, value: f64) -> std::result::Result<(), MorselError> {
+        let slow = self
+            .slow
+            .get_or_insert_with(|| Box::new(ExactSum::default()));
+        slow.add(value)
+    }
+
+    fn merge_owned(&mut self, other: Self) -> std::result::Result<(), MorselError> {
+        if other.hi != 0.0 {
+            self.add(other.hi)?;
+        }
+        if other.lo != 0.0 {
+            self.add(other.lo)?;
+        }
+        if let Some(os) = other.slow {
+            if let Some(dst_slow) = &mut self.slow {
+                dst_slow.merge(&os)?;
+            } else {
+                self.slow = Some(os);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_total(&self) -> std::result::Result<f64, MorselError> {
+        let Some(slow) = self.slow.as_deref() else {
+            return Ok((self.hi + self.lo) + 0.0);
+        };
+        let mut all = slow.clone();
+        if self.hi != 0.0 {
+            all.add(self.hi)?;
+        }
+        if self.lo != 0.0 {
+            all.add(self.lo)?;
+        }
+        Ok(all.value() + 0.0)
+    }
+}
+
+#[derive(Clone, Default)]
+struct DenseRealSum {
+    acc: DenseRealAcc,
+    count: u64,
+}
+
+impl DenseRealSum {
+    #[inline]
+    fn add(&mut self, value: f64) -> std::result::Result<(), MorselError> {
+        self.count = self
+            .count
+            .checked_add(1)
+            .ok_or(MorselError::IntegerOverflow)?;
+        self.acc.add(value)
+    }
+
+    fn finish_total(&self) -> std::result::Result<f64, MorselError> {
+        self.acc.finish_total()
+    }
+}
+
+struct BudgetRefund<'a> {
+    budget: &'a MemoryBudget,
+    bytes: usize,
+}
+
+impl Drop for BudgetRefund<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget.release(self.bytes);
+        }
+    }
+}
+
 /// An analytic statement over one table: rows passing every filter, grouped by the `group`
 /// columns (none: one group), each group's aggregates.
 #[derive(Clone, Debug, PartialEq)]
@@ -4524,12 +5006,23 @@ impl Plan<'_> {
         costs: &mut MachineCosts,
         budget: &MemoryBudget,
     ) -> std::result::Result<(Vec<Vec<Cell>>, Counts, RunStats), MorselError> {
+        self.run_on_cores_with_post_agg(mode, sums, costs, budget, None)
+    }
+
+    pub(crate) fn run_on_cores_with_post_agg(
+        &self,
+        mode: ParallelMode,
+        sums: crate::RealSums,
+        costs: &mut MachineCosts,
+        budget: &MemoryBudget,
+        post: Option<&PostAgg>,
+    ) -> std::result::Result<(Vec<Vec<Cell>>, Counts, RunStats), MorselError> {
         if self.query.in_row_order() {
             return Err(MorselError::Unsupported {
                 kind: "a sum in row order, which runs on one thread",
             });
         }
-        if let Some(res) = self.try_run_dense_int_groupby(mode, sums, budget)? {
+        if let Some(res) = self.try_run_dense_int_groupby(mode, sums, budget, post)? {
             return Ok(res);
         }
         let owned = std::sync::Arc::new(OwnedPlan {
@@ -4552,10 +5045,1301 @@ impl Plan<'_> {
         Ok((rows, counts, stats))
     }
 
+    /// Unified L1D-bounded dense single-integer `GROUP BY` execution returning flat primitive
+    /// `(key, agg)` pairs for PK star-join lazy Top-N probing (`cte`), avoiding per-group
+    /// `Vec<Cell>` allocations.
+    pub(crate) fn try_run_dense_int_single_agg_raw(
+        &self,
+        mode: ParallelMode,
+        sums: crate::RealSums,
+        budget: &MemoryBudget,
+        having: &[Filter],
+    ) -> std::result::Result<Option<(DenseSingleAggOut, Counts)>, MorselError> {
+        let Some((out, counts, _)) =
+            self.try_run_dense_int_filtered_single(mode, sums, budget, having, None)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((out, counts)))
+    }
+
+    fn try_run_dense_int_filtered_single(
+        &self,
+        mode: ParallelMode,
+        sums: crate::RealSums,
+        budget: &MemoryBudget,
+        having: &[Filter],
+        top_spec: Option<PairOrderSpec>,
+    ) -> std::result::Result<Option<(DenseSingleAggOut, Counts, RunStats)>, MorselError> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let [group_col] = self.query.group.as_slice() else {
+            return Ok(None);
+        };
+        let group_col = *group_col;
+        let [single_agg] = self.query.aggs.as_slice() else {
+            return Ok(None);
+        };
+        if !matches!(
+            single_agg,
+            Agg::Count | Agg::CountOf(_) | Agg::Sum(_) | Agg::Avg(_)
+        ) {
+            return Ok(None);
+        }
+        let Some(l1d_bytes) = crate::storage::machine_profile::MachineProfile::current()
+            .ok()
+            .and_then(|p| p.l1d_bytes)
+            .map(std::num::NonZeroUsize::get)
+        else {
+            return Ok(None);
+        };
+
+        let mut min_k = i64::MAX;
+        let mut max_k = i64::MIN;
+        let mut active_granules = 0usize;
+        let mut total_rows = 0usize;
+        let mut skipped_granules = 0u64;
+        for placed in &self.granules {
+            let g = &placed.granule;
+            if self.query.keys.excludes(&g.first, &g.last)
+                || self.query.filters.iter().any(|f| f.excludes(g))
+            {
+                skipped_granules = skipped_granules.saturating_add(1);
+                continue;
+            }
+            if g.rows == 0 {
+                continue;
+            }
+            let Some(gv) = g.column(group_col) else {
+                return Ok(None);
+            };
+            if gv.valid.is_some() || !matches!(gv.data, Data::Int(_)) {
+                return Ok(None);
+            }
+            let Some(sum) = g.summary(group_col) else {
+                return Ok(None);
+            };
+            let (Some(Cell::Int(lo)), Some(Cell::Int(hi))) = (&sum.min, &sum.max) else {
+                return Ok(None);
+            };
+            min_k = min_k.min(*lo);
+            max_k = max_k.max(*hi);
+            match *single_agg {
+                Agg::Count => {}
+                Agg::CountOf(c) => {
+                    if g.column(c).is_none_or(|v| v.valid.is_some()) {
+                        return Ok(None);
+                    }
+                }
+                Agg::Sum(c) | Agg::Avg(c) => {
+                    let Some(v) = g.column(c) else {
+                        return Ok(None);
+                    };
+                    if v.valid.is_some() || !matches!(v.data, Data::Real(_)) {
+                        return Ok(None);
+                    }
+                }
+                _ => return Ok(None),
+            }
+            active_granules = active_granules.saturating_add(1);
+            total_rows = total_rows.saturating_add(g.rows);
+        }
+        if active_granules == 0 || min_k > max_k {
+            let counts = Counts {
+                skipped: skipped_granules,
+                ..Counts::default()
+            };
+            let empty = match single_agg {
+                Agg::Count | Agg::CountOf(_) => DenseSingleAggOut::IntPairs(Vec::new()),
+                _ => DenseSingleAggOut::RealPairs(Vec::new()),
+            };
+            return Ok(Some((empty, counts, RunStats::default())));
+        }
+        let Some(span_u64) = max_k.abs_diff(min_k).checked_add(1) else {
+            return Ok(None);
+        };
+        let Ok(span) = usize::try_from(span_u64) else {
+            return Ok(None);
+        };
+        let per_slot_bytes = match single_agg {
+            Agg::Count | Agg::CountOf(_) => std::mem::size_of::<u32>(),
+            Agg::Sum(_) | Agg::Avg(_) => std::mem::size_of::<DenseRealSum>(),
+            _ => 1,
+        };
+        let l1d_slots = l1d_bytes.checked_div(per_slot_bytes.max(1)).unwrap_or(1);
+        if span > total_rows.max(l1d_slots) {
+            return Ok(None);
+        }
+        let max_workers = if mode == ParallelMode::On && active_granules >= 2 {
+            crate::vdbe::morsel::morsel_worker_pool()
+                .map_or(1, |p| p.cores().get().min(active_granules))
+        } else {
+            1
+        };
+
+        // Fast path 1: single `COUNT(*)` / `COUNT(non-null)` (`group_by_having`).
+        if matches!(single_agg, Agg::Count | Agg::CountOf(_))
+            && total_rows <= usize::try_from(u32::MAX).unwrap_or(usize::MAX)
+        {
+            let Some(one_cnt_bytes) = span.checked_mul(std::mem::size_of::<u32>()) else {
+                return Ok(None);
+            };
+            if one_cnt_bytes > self.query.budget {
+                return Ok(None);
+            }
+
+            // Case 1a: L1D-resident direct fold with adaptive sparse-offset / dense per-worker
+            // buffer switching at exact byte-size equality (`offsets.len() == span`).
+            let direct_total = one_cnt_bytes.checked_mul(max_workers);
+            if one_cnt_bytes <= l1d_bytes && direct_total.is_some_and(|t| t <= self.query.budget) {
+                let total_charge = direct_total.unwrap_or(one_cnt_bytes);
+                if budget.charge(total_charge).is_err() {
+                    return Ok(None);
+                }
+                let _guard = BudgetRefund {
+                    budget,
+                    bytes: total_charge,
+                };
+                enum WorkerCountBuf {
+                    Offsets(Vec<u32>),
+                    Dense(Vec<u32>),
+                }
+                impl WorkerCountBuf {
+                    #[inline]
+                    fn push_offset(&mut self, off: usize, span: usize) -> bool {
+                        match self {
+                            Self::Dense(cnts) => {
+                                if let Some(c) = cnts.get_mut(off) {
+                                    *c = c.wrapping_add(1);
+                                }
+                                true
+                            }
+                            Self::Offsets(offs) => {
+                                if offs.len() < span {
+                                    if let Ok(o32) = u32::try_from(off) {
+                                        offs.push(o32);
+                                    }
+                                    return true;
+                                }
+                                let mut dense = Vec::new();
+                                if dense.try_reserve_exact(span).is_err() {
+                                    return false;
+                                }
+                                dense.resize(span, 0u32);
+                                for &prev in offs.iter() {
+                                    let idx = usize::try_from(prev).unwrap_or(0);
+                                    if let Some(c) = dense.get_mut(idx) {
+                                        *c = c.wrapping_add(1);
+                                    }
+                                }
+                                if let Some(c) = dense.get_mut(off) {
+                                    *c = c.wrapping_add(1);
+                                }
+                                *self = Self::Dense(dense);
+                                true
+                            }
+                        }
+                    }
+                }
+                struct DirectCountWorkerOut {
+                    buf: WorkerCountBuf,
+                    stats: Counts,
+                    fallback: bool,
+                }
+                struct DirectCountTask {
+                    granules: Vec<Placed>,
+                    keys: KeyRange,
+                    filters: Vec<Filter>,
+                    group_col: usize,
+                    min_k: i64,
+                    span: usize,
+                    next: AtomicUsize,
+                    outs: Vec<crate::sync::Mutex<Option<DirectCountWorkerOut>>>,
+                }
+                impl DirectCountTask {
+                    fn work(&self, slot_idx: usize) {
+                        let mut buf = WorkerCountBuf::Offsets(Vec::new());
+                        let mut mask_words = Vec::new();
+                        let bits = word_bits();
+                        let mut stats = Counts::default();
+                        loop {
+                            let idx = self.next.fetch_add(1, Ordering::Relaxed);
+                            let Some(placed) = self.granules.get(idx) else {
+                                break;
+                            };
+                            let g = &placed.granule;
+                            if self.keys.excludes(&g.first, &g.last)
+                                || self.filters.iter().any(|f| f.excludes(g))
+                            {
+                                stats.skipped = stats.skipped.saturating_add(1);
+                                continue;
+                            }
+                            let row_range = self.keys.row_range(g);
+                            let r_start = row_range.start;
+                            let r_end = row_range.end;
+                            let range_len = row_range.len();
+                            stats.granules = stats.granules.saturating_add(1);
+                            stats.rows = stats
+                                .rows
+                                .saturating_add(u64::try_from(g.rows).unwrap_or(u64::MAX));
+                            if range_len == 0 {
+                                continue;
+                            }
+                            let Some(gs) = g.column(self.group_col).and_then(|v| v.as_i64_slice())
+                            else {
+                                if let Some(out) = self.outs.get(slot_idx) {
+                                    *out.lock() = Some(DirectCountWorkerOut {
+                                        buf: WorkerCountBuf::Offsets(Vec::new()),
+                                        stats,
+                                        fallback: true,
+                                    });
+                                }
+                                return;
+                            };
+                            if self.filters.is_empty() {
+                                stats.selected = stats
+                                    .selected
+                                    .saturating_add(u64::try_from(range_len).unwrap_or(u64::MAX));
+                                for row_idx in r_start..r_end {
+                                    let Some(&k) = gs.get(row_idx) else {
+                                        continue;
+                                    };
+                                    let Some(off) = direct_offset(k, self.min_k, self.span) else {
+                                        continue;
+                                    };
+                                    if !buf.push_offset(off, self.span) {
+                                        return;
+                                    }
+                                }
+                                continue;
+                            }
+                            let (selected, used_simd) =
+                                eval_filter_mask_u64(&self.filters, g, row_range, &mut mask_words);
+                            if used_simd {
+                                stats.simd_granules = stats.simd_granules.saturating_add(1);
+                                stats.simd_rows = stats
+                                    .simd_rows
+                                    .saturating_add(u64::try_from(range_len).unwrap_or(u64::MAX));
+                            }
+                            if selected == 0 {
+                                continue;
+                            }
+                            stats.selected = stats
+                                .selected
+                                .saturating_add(u64::try_from(selected).unwrap_or(u64::MAX));
+                            for (wi, &w_init) in mask_words.iter().enumerate() {
+                                let mut m = w_init;
+                                let base = r_start.saturating_add(wi.saturating_mul(bits));
+                                while m != 0 {
+                                    let tz = usize::try_from(m.trailing_zeros()).unwrap_or(0);
+                                    m &= m.wrapping_sub(1);
+                                    let row_idx = base.saturating_add(tz);
+                                    if row_idx >= r_end {
+                                        break;
+                                    }
+                                    let Some(&k) = gs.get(row_idx) else {
+                                        continue;
+                                    };
+                                    let Some(off) = direct_offset(k, self.min_k, self.span) else {
+                                        continue;
+                                    };
+                                    if !buf.push_offset(off, self.span) {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(out) = self.outs.get(slot_idx) {
+                            *out.lock() = Some(DirectCountWorkerOut {
+                                buf,
+                                stats,
+                                fallback: false,
+                            });
+                        }
+                    }
+                }
+                impl crate::vdbe::morsel::PoolTask for DirectCountTask {
+                    fn run_worker(&self, helper_slot: usize) {
+                        self.work(helper_slot.saturating_add(1));
+                    }
+                }
+                let mut outs = Vec::new();
+                outs.try_reserve_exact(max_workers)?;
+                for _ in 0..max_workers {
+                    outs.push(crate::sync::Mutex::new(None));
+                }
+                let task = Arc::new(DirectCountTask {
+                    granules: self.granules.clone(),
+                    keys: self.query.keys.clone(),
+                    filters: self.query.filters.clone(),
+                    group_col,
+                    min_k,
+                    span,
+                    next: AtomicUsize::new(0),
+                    outs,
+                });
+                let mut workers_used = 1usize;
+                if max_workers >= 2 {
+                    if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
+                        let caller_task = Arc::clone(&task);
+                        let (_, participated) =
+                            pool.run_wave_with_caller(Arc::clone(&task), max_workers, move || {
+                                caller_task.work(0);
+                            })?;
+                        workers_used = participated;
+                    } else {
+                        task.work(0);
+                    }
+                } else {
+                    task.work(0);
+                }
+                let mut counts_stat = Counts::default();
+                let mut dense_vecs: Vec<Vec<u32>> = Vec::new();
+                let mut offset_vecs: Vec<Vec<u32>> = Vec::new();
+                for slot_mu in &task.outs {
+                    let Some(w_out) = slot_mu.lock().take() else {
+                        continue;
+                    };
+                    if w_out.fallback {
+                        return Ok(None);
+                    }
+                    counts_stat.granules =
+                        counts_stat.granules.saturating_add(w_out.stats.granules);
+                    counts_stat.skipped = counts_stat.skipped.saturating_add(w_out.stats.skipped);
+                    counts_stat.rows = counts_stat.rows.saturating_add(w_out.stats.rows);
+                    counts_stat.selected =
+                        counts_stat.selected.saturating_add(w_out.stats.selected);
+                    counts_stat.simd_granules = counts_stat
+                        .simd_granules
+                        .saturating_add(w_out.stats.simd_granules);
+                    counts_stat.simd_rows =
+                        counts_stat.simd_rows.saturating_add(w_out.stats.simd_rows);
+                    match w_out.buf {
+                        WorkerCountBuf::Dense(v) => dense_vecs.push(v),
+                        WorkerCountBuf::Offsets(v) => {
+                            if !v.is_empty() {
+                                offset_vecs.push(v);
+                            }
+                        }
+                    }
+                }
+                if dense_vecs.is_empty() && offset_vecs.is_empty() {
+                    return Ok(Some((
+                        DenseSingleAggOut::IntPairs(Vec::new()),
+                        counts_stat,
+                        RunStats {
+                            workers: workers_used,
+                            morsels: active_granules,
+                            morsel_rows: 1,
+                            pilot_rows: 0,
+                        },
+                    )));
+                }
+                let mut grp_counts = if let Some(first_dense) = dense_vecs.pop() {
+                    first_dense
+                } else {
+                    let mut v = Vec::new();
+                    v.try_reserve_exact(span)?;
+                    v.resize(span, 0u32);
+                    v
+                };
+                for other in dense_vecs {
+                    for (d, &s) in grp_counts.iter_mut().zip(other.iter()) {
+                        *d = d.wrapping_add(s);
+                    }
+                }
+                for offs in offset_vecs {
+                    for o32 in offs {
+                        let idx = usize::try_from(o32).unwrap_or(0);
+                        if let Some(c) = grp_counts.get_mut(idx) {
+                            *c = c.wrapping_add(1);
+                        }
+                    }
+                }
+                let pairs = if let Some(spec) = top_spec {
+                    let mut heap = TopNIntHeap::new(spec);
+                    for (off, &c) in grp_counts.iter().enumerate() {
+                        if c == 0 {
+                            continue;
+                        }
+                        let Ok(k_off) = i64::try_from(off) else {
+                            return Ok(None);
+                        };
+                        let Some(key) = min_k.checked_add(k_off) else {
+                            return Ok(None);
+                        };
+                        let cv = i64::from(c);
+                        if !having.is_empty() && !having_holds_int_pair(having, key, cv) {
+                            continue;
+                        }
+                        heap.push(key, cv);
+                    }
+                    heap.into_pairs()
+                } else {
+                    let mut pairs = Vec::new();
+                    for (off, &c) in grp_counts.iter().enumerate() {
+                        if c == 0 {
+                            continue;
+                        }
+                        let Ok(k_off) = i64::try_from(off) else {
+                            return Ok(None);
+                        };
+                        let Some(key) = min_k.checked_add(k_off) else {
+                            return Ok(None);
+                        };
+                        let cv = i64::from(c);
+                        if !having.is_empty() && !having_holds_int_pair(having, key, cv) {
+                            continue;
+                        }
+                        pairs.push((key, cv));
+                    }
+                    pairs
+                };
+                return Ok(Some((
+                    DenseSingleAggOut::IntPairs(pairs),
+                    counts_stat,
+                    RunStats {
+                        workers: workers_used,
+                        morsels: active_granules,
+                        morsel_rows: 1,
+                        pilot_rows: 0,
+                    },
+                )));
+            }
+
+            // Case 1b: Past L1D — two-phase L1D radix-partitioned parallel scatter-gather with
+            // inline HAVING + per-partition Top-N selection.
+            if budget.charge(one_cnt_bytes).is_err() {
+                return Ok(None);
+            }
+            let _guard = BudgetRefund {
+                budget,
+                bytes: one_cnt_bytes,
+            };
+            let parts = one_cnt_bytes
+                .div_ceil(l1d_bytes.max(std::mem::size_of::<u32>()))
+                .max(max_workers)
+                .min(span)
+                .max(1);
+            let part_width = span.div_ceil(parts).max(1);
+
+            struct RadixCountScatterOut {
+                buckets: Vec<Vec<u32>>,
+                stats: Counts,
+                fallback: bool,
+            }
+            struct RadixCountScatterTask {
+                granules: Vec<Placed>,
+                keys: KeyRange,
+                filters: Vec<Filter>,
+                group_col: usize,
+                min_k: i64,
+                span: usize,
+                parts: usize,
+                part_width: usize,
+                next: AtomicUsize,
+                outs: Vec<crate::sync::Mutex<Option<RadixCountScatterOut>>>,
+            }
+            impl RadixCountScatterTask {
+                fn work(&self, slot_idx: usize) {
+                    let mut buckets = Vec::with_capacity(self.parts);
+                    for _ in 0..self.parts {
+                        buckets.push(Vec::new());
+                    }
+                    let mut mask_words = Vec::new();
+                    let bits = word_bits();
+                    let mut stats = Counts::default();
+                    loop {
+                        let idx = self.next.fetch_add(1, Ordering::Relaxed);
+                        let Some(placed) = self.granules.get(idx) else {
+                            break;
+                        };
+                        let g = &placed.granule;
+                        if self.keys.excludes(&g.first, &g.last)
+                            || self.filters.iter().any(|f| f.excludes(g))
+                        {
+                            stats.skipped = stats.skipped.saturating_add(1);
+                            continue;
+                        }
+                        let row_range = self.keys.row_range(g);
+                        let r_start = row_range.start;
+                        let r_end = row_range.end;
+                        let range_len = row_range.len();
+                        stats.granules = stats.granules.saturating_add(1);
+                        stats.rows = stats
+                            .rows
+                            .saturating_add(u64::try_from(g.rows).unwrap_or(u64::MAX));
+                        if range_len == 0 {
+                            continue;
+                        }
+                        let Some(gs) = g.column(self.group_col).and_then(|v| v.as_i64_slice())
+                        else {
+                            if let Some(out) = self.outs.get(slot_idx) {
+                                *out.lock() = Some(RadixCountScatterOut {
+                                    buckets: Vec::new(),
+                                    stats,
+                                    fallback: true,
+                                });
+                            }
+                            return;
+                        };
+                        if self.filters.is_empty() {
+                            stats.selected = stats
+                                .selected
+                                .saturating_add(u64::try_from(range_len).unwrap_or(u64::MAX));
+                            for row_idx in r_start..r_end {
+                                let Some(&k) = gs.get(row_idx) else {
+                                    continue;
+                                };
+                                let Some(off) = direct_offset(k, self.min_k, self.span) else {
+                                    continue;
+                                };
+                                let p = off.checked_div(self.part_width).unwrap_or(0);
+                                let local_off =
+                                    off.saturating_sub(p.saturating_mul(self.part_width));
+                                if let (Some(buf), Ok(lo32)) =
+                                    (buckets.get_mut(p), u32::try_from(local_off))
+                                {
+                                    buf.push(lo32);
+                                }
+                            }
+                            continue;
+                        }
+                        let (selected, used_simd) =
+                            eval_filter_mask_u64(&self.filters, g, row_range, &mut mask_words);
+                        if used_simd {
+                            stats.simd_granules = stats.simd_granules.saturating_add(1);
+                            stats.simd_rows = stats
+                                .simd_rows
+                                .saturating_add(u64::try_from(range_len).unwrap_or(u64::MAX));
+                        }
+                        if selected == 0 {
+                            continue;
+                        }
+                        stats.selected = stats
+                            .selected
+                            .saturating_add(u64::try_from(selected).unwrap_or(u64::MAX));
+                        for (wi, &w_init) in mask_words.iter().enumerate() {
+                            let mut m = w_init;
+                            let base = r_start.saturating_add(wi.saturating_mul(bits));
+                            while m != 0 {
+                                let tz = usize::try_from(m.trailing_zeros()).unwrap_or(0);
+                                m &= m.wrapping_sub(1);
+                                let row_idx = base.saturating_add(tz);
+                                if row_idx >= r_end {
+                                    break;
+                                }
+                                let Some(&k) = gs.get(row_idx) else {
+                                    continue;
+                                };
+                                let Some(off) = direct_offset(k, self.min_k, self.span) else {
+                                    continue;
+                                };
+                                let p = off.checked_div(self.part_width).unwrap_or(0);
+                                let local_off =
+                                    off.saturating_sub(p.saturating_mul(self.part_width));
+                                if let (Some(buf), Ok(lo32)) =
+                                    (buckets.get_mut(p), u32::try_from(local_off))
+                                {
+                                    buf.push(lo32);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(out) = self.outs.get(slot_idx) {
+                        *out.lock() = Some(RadixCountScatterOut {
+                            buckets,
+                            stats,
+                            fallback: false,
+                        });
+                    }
+                }
+            }
+            impl crate::vdbe::morsel::PoolTask for RadixCountScatterTask {
+                fn run_worker(&self, helper_slot: usize) {
+                    self.work(helper_slot.saturating_add(1));
+                }
+            }
+            let mut outs = Vec::new();
+            outs.try_reserve_exact(max_workers)?;
+            for _ in 0..max_workers {
+                outs.push(crate::sync::Mutex::new(None));
+            }
+            let scatter = Arc::new(RadixCountScatterTask {
+                granules: self.granules.clone(),
+                keys: self.query.keys.clone(),
+                filters: self.query.filters.clone(),
+                group_col,
+                min_k,
+                span,
+                parts,
+                part_width,
+                next: AtomicUsize::new(0),
+                outs,
+            });
+            let mut workers_used = 1usize;
+            if max_workers >= 2 {
+                if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
+                    let caller_task = Arc::clone(&scatter);
+                    let (_, participated) =
+                        pool.run_wave_with_caller(Arc::clone(&scatter), max_workers, move || {
+                            caller_task.work(0);
+                        })?;
+                    workers_used = participated;
+                } else {
+                    scatter.work(0);
+                }
+            } else {
+                scatter.work(0);
+            }
+            let mut counts_stat = Counts::default();
+            let mut worker_buckets: Vec<Vec<Vec<u32>>> = Vec::new();
+            for slot_mu in &scatter.outs {
+                let Some(w_out) = slot_mu.lock().take() else {
+                    continue;
+                };
+                if w_out.fallback {
+                    return Ok(None);
+                }
+                counts_stat.granules = counts_stat.granules.saturating_add(w_out.stats.granules);
+                counts_stat.skipped = counts_stat.skipped.saturating_add(w_out.stats.skipped);
+                counts_stat.rows = counts_stat.rows.saturating_add(w_out.stats.rows);
+                counts_stat.selected = counts_stat.selected.saturating_add(w_out.stats.selected);
+                counts_stat.simd_granules = counts_stat
+                    .simd_granules
+                    .saturating_add(w_out.stats.simd_granules);
+                counts_stat.simd_rows = counts_stat.simd_rows.saturating_add(w_out.stats.simd_rows);
+                worker_buckets.push(w_out.buckets);
+            }
+            type RadixCountPartSlot = crate::sync::Mutex<Option<Vec<(i64, i64)>>>;
+            struct RadixCountFoldTask {
+                worker_buckets: Vec<Vec<Vec<u32>>>,
+                min_k: i64,
+                span: usize,
+                parts: usize,
+                part_width: usize,
+                having: Vec<Filter>,
+                top_spec: Option<PairOrderSpec>,
+                next_part: AtomicUsize,
+                part_pairs: Vec<RadixCountPartSlot>,
+            }
+            impl RadixCountFoldTask {
+                fn work(&self) {
+                    loop {
+                        let p = self.next_part.fetch_add(1, Ordering::Relaxed);
+                        if p >= self.parts {
+                            break;
+                        }
+                        let lo = p.saturating_mul(self.part_width);
+                        let hi = lo.saturating_add(self.part_width).min(self.span);
+                        let part_len = hi.saturating_sub(lo);
+                        if part_len == 0 {
+                            continue;
+                        }
+                        let mut local = Vec::new();
+                        if local.try_reserve_exact(part_len).is_err() {
+                            continue;
+                        }
+                        local.resize(part_len, 0u32);
+                        for wb in &self.worker_buckets {
+                            if let Some(offs) = wb.get(p) {
+                                for &o32 in offs {
+                                    let idx = usize::try_from(o32).unwrap_or(0);
+                                    if let Some(c) = local.get_mut(idx) {
+                                        *c = c.wrapping_add(1);
+                                    }
+                                }
+                            }
+                        }
+                        let pairs = if let Some(spec) = self.top_spec {
+                            let mut heap = TopNIntHeap::new(spec);
+                            for (local_i, &c) in local.iter().enumerate() {
+                                if c == 0 {
+                                    continue;
+                                }
+                                let off = lo.saturating_add(local_i);
+                                if let Ok(k_off) = i64::try_from(off) {
+                                    if let Some(key) = self.min_k.checked_add(k_off) {
+                                        let cv = i64::from(c);
+                                        if self.having.is_empty()
+                                            || having_holds_int_pair(&self.having, key, cv)
+                                        {
+                                            heap.push(key, cv);
+                                        }
+                                    }
+                                }
+                            }
+                            heap.into_pairs()
+                        } else {
+                            let mut pairs = Vec::new();
+                            for (local_i, &c) in local.iter().enumerate() {
+                                if c == 0 {
+                                    continue;
+                                }
+                                let off = lo.saturating_add(local_i);
+                                if let Ok(k_off) = i64::try_from(off) {
+                                    if let Some(key) = self.min_k.checked_add(k_off) {
+                                        let cv = i64::from(c);
+                                        if self.having.is_empty()
+                                            || having_holds_int_pair(&self.having, key, cv)
+                                        {
+                                            pairs.push((key, cv));
+                                        }
+                                    }
+                                }
+                            }
+                            pairs
+                        };
+                        if let Some(slot) = self.part_pairs.get(p) {
+                            *slot.lock() = Some(pairs);
+                        }
+                    }
+                }
+            }
+            impl crate::vdbe::morsel::PoolTask for RadixCountFoldTask {
+                fn run_worker(&self, _helper_slot: usize) {
+                    self.work();
+                }
+            }
+            let mut part_pairs = Vec::new();
+            part_pairs.try_reserve_exact(parts)?;
+            for _ in 0..parts {
+                part_pairs.push(crate::sync::Mutex::new(None));
+            }
+            let fold = Arc::new(RadixCountFoldTask {
+                worker_buckets,
+                min_k,
+                span,
+                parts,
+                part_width,
+                having: having.to_vec(),
+                top_spec,
+                next_part: AtomicUsize::new(0),
+                part_pairs,
+            });
+            let fold_workers = max_workers.min(parts);
+            if fold_workers >= 2 {
+                if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
+                    let caller_fold = Arc::clone(&fold);
+                    let _ =
+                        pool.run_wave_with_caller(Arc::clone(&fold), fold_workers, move || {
+                            caller_fold.work();
+                        })?;
+                } else {
+                    fold.work();
+                }
+            } else {
+                fold.work();
+            }
+            let pairs = if let Some(spec) = top_spec {
+                let mut heap = TopNIntHeap::new(spec);
+                for slot in &fold.part_pairs {
+                    if let Some(part) = slot.lock().take() {
+                        for (k, v) in part {
+                            heap.push(k, v);
+                        }
+                    }
+                }
+                heap.into_pairs()
+            } else {
+                let mut pairs = Vec::new();
+                for slot in &fold.part_pairs {
+                    if let Some(part) = slot.lock().take() {
+                        pairs.extend(part);
+                    }
+                }
+                pairs
+            };
+            return Ok(Some((
+                DenseSingleAggOut::IntPairs(pairs),
+                counts_stat,
+                RunStats {
+                    workers: workers_used,
+                    morsels: active_granules,
+                    morsel_rows: 1,
+                    pilot_rows: 0,
+                },
+            )));
+        }
+
+        // Fast path 2: single `SUM(real)` or `AVG(real)` (`cte`).
+        // Wave 1 collects ONE flat `Vec<(u32, f64)>` per worker (zero bucket-division / zero
+        // `workers * parts` Vec storm). Then branches on exact byte volume:
+        // - `total_pairs * size_of::<(u32, f64)>() <= one_sum_bytes`: LSB 8-bit radix sort +
+        //   single linear fold with ONE stack `DenseRealSum` (zero 640 KiB table zeroing, zero
+        //   2nd pool wave!).
+        // - Otherwise: two-phase L1D radix-partitioned parallel fold.
+        if let Agg::Sum(val_col) | Agg::Avg(val_col) = *single_agg {
+            let is_avg = matches!(single_agg, Agg::Avg(_));
+            let Some(one_sum_bytes) = span.checked_mul(std::mem::size_of::<DenseRealSum>()) else {
+                return Ok(None);
+            };
+            if one_sum_bytes > self.query.budget || budget.charge(one_sum_bytes).is_err() {
+                return Ok(None);
+            }
+            let _guard = BudgetRefund {
+                budget,
+                bytes: one_sum_bytes,
+            };
+
+            struct FlatSumScanOut {
+                pairs: Vec<(u32, f64)>,
+                stats: Counts,
+                fallback: bool,
+            }
+            struct FlatSumScanTask {
+                granules: Vec<Placed>,
+                keys: KeyRange,
+                filters: Vec<Filter>,
+                group_col: usize,
+                val_col: usize,
+                min_k: i64,
+                span: usize,
+                next: AtomicUsize,
+                outs: Vec<crate::sync::Mutex<Option<FlatSumScanOut>>>,
+            }
+            impl FlatSumScanTask {
+                fn work(&self, slot_idx: usize) {
+                    let mut pairs = Vec::new();
+                    let mut mask_words = Vec::new();
+                    let bits = word_bits();
+                    let mut stats = Counts::default();
+                    loop {
+                        let idx = self.next.fetch_add(1, Ordering::Relaxed);
+                        let Some(placed) = self.granules.get(idx) else {
+                            break;
+                        };
+                        let g = &placed.granule;
+                        if self.keys.excludes(&g.first, &g.last)
+                            || self.filters.iter().any(|f| f.excludes(g))
+                        {
+                            stats.skipped = stats.skipped.saturating_add(1);
+                            continue;
+                        }
+                        let row_range = self.keys.row_range(g);
+                        let r_start = row_range.start;
+                        let r_end = row_range.end;
+                        let range_len = row_range.len();
+                        stats.granules = stats.granules.saturating_add(1);
+                        stats.rows = stats
+                            .rows
+                            .saturating_add(u64::try_from(g.rows).unwrap_or(u64::MAX));
+                        if range_len == 0 {
+                            continue;
+                        }
+                        let (Some(gs), Some(vs)) = (
+                            g.column(self.group_col).and_then(|v| v.as_i64_slice()),
+                            g.column(self.val_col).and_then(|v| v.as_f64_slice()),
+                        ) else {
+                            if let Some(out) = self.outs.get(slot_idx) {
+                                *out.lock() = Some(FlatSumScanOut {
+                                    pairs: Vec::new(),
+                                    stats,
+                                    fallback: true,
+                                });
+                            }
+                            return;
+                        };
+                        if self.filters.is_empty() {
+                            stats.selected = stats
+                                .selected
+                                .saturating_add(u64::try_from(range_len).unwrap_or(u64::MAX));
+                            for row_idx in r_start..r_end {
+                                let (Some(&k), Some(&v)) = (gs.get(row_idx), vs.get(row_idx))
+                                else {
+                                    continue;
+                                };
+                                let Some(off) = direct_offset(k, self.min_k, self.span) else {
+                                    continue;
+                                };
+                                if let Ok(o32) = u32::try_from(off) {
+                                    pairs.push((o32, v));
+                                }
+                            }
+                            continue;
+                        }
+                        let (selected, used_simd) =
+                            eval_filter_mask_u64(&self.filters, g, row_range, &mut mask_words);
+                        if used_simd {
+                            stats.simd_granules = stats.simd_granules.saturating_add(1);
+                            stats.simd_rows = stats
+                                .simd_rows
+                                .saturating_add(u64::try_from(range_len).unwrap_or(u64::MAX));
+                        }
+                        if selected == 0 {
+                            continue;
+                        }
+                        stats.selected = stats
+                            .selected
+                            .saturating_add(u64::try_from(selected).unwrap_or(u64::MAX));
+                        for (wi, &w_init) in mask_words.iter().enumerate() {
+                            let mut m = w_init;
+                            let base = r_start.saturating_add(wi.saturating_mul(bits));
+                            while m != 0 {
+                                let tz = usize::try_from(m.trailing_zeros()).unwrap_or(0);
+                                m &= m.wrapping_sub(1);
+                                let row_idx = base.saturating_add(tz);
+                                if row_idx >= r_end {
+                                    break;
+                                }
+                                let (Some(&k), Some(&v)) = (gs.get(row_idx), vs.get(row_idx))
+                                else {
+                                    continue;
+                                };
+                                let Some(off) = direct_offset(k, self.min_k, self.span) else {
+                                    continue;
+                                };
+                                if let Ok(o32) = u32::try_from(off) {
+                                    pairs.push((o32, v));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(out) = self.outs.get(slot_idx) {
+                        *out.lock() = Some(FlatSumScanOut {
+                            pairs,
+                            stats,
+                            fallback: false,
+                        });
+                    }
+                }
+            }
+            impl crate::vdbe::morsel::PoolTask for FlatSumScanTask {
+                fn run_worker(&self, helper_slot: usize) {
+                    self.work(helper_slot.saturating_add(1));
+                }
+            }
+            let mut outs = Vec::new();
+            outs.try_reserve_exact(max_workers)?;
+            for _ in 0..max_workers {
+                outs.push(crate::sync::Mutex::new(None));
+            }
+            let scan_task = Arc::new(FlatSumScanTask {
+                granules: self.granules.clone(),
+                keys: self.query.keys.clone(),
+                filters: self.query.filters.clone(),
+                group_col,
+                val_col,
+                min_k,
+                span,
+                next: AtomicUsize::new(0),
+                outs,
+            });
+            let mut workers_used = 1usize;
+            if max_workers >= 2 {
+                if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
+                    let caller_task = Arc::clone(&scan_task);
+                    let (_, participated) = pool.run_wave_with_caller(
+                        Arc::clone(&scan_task),
+                        max_workers,
+                        move || {
+                            caller_task.work(0);
+                        },
+                    )?;
+                    workers_used = participated;
+                } else {
+                    scan_task.work(0);
+                }
+            } else {
+                scan_task.work(0);
+            }
+            let mut counts_stat = Counts::default();
+            let mut worker_pairs: Vec<Vec<(u32, f64)>> = Vec::new();
+            let mut total_pairs = 0usize;
+            for slot_mu in &scan_task.outs {
+                let Some(w_out) = slot_mu.lock().take() else {
+                    continue;
+                };
+                if w_out.fallback {
+                    return Ok(None);
+                }
+                counts_stat.granules = counts_stat.granules.saturating_add(w_out.stats.granules);
+                counts_stat.skipped = counts_stat.skipped.saturating_add(w_out.stats.skipped);
+                counts_stat.rows = counts_stat.rows.saturating_add(w_out.stats.rows);
+                counts_stat.selected = counts_stat.selected.saturating_add(w_out.stats.selected);
+                counts_stat.simd_granules = counts_stat
+                    .simd_granules
+                    .saturating_add(w_out.stats.simd_granules);
+                counts_stat.simd_rows = counts_stat.simd_rows.saturating_add(w_out.stats.simd_rows);
+                if !w_out.pairs.is_empty() {
+                    total_pairs = total_pairs.saturating_add(w_out.pairs.len());
+                    worker_pairs.push(w_out.pairs);
+                }
+            }
+            if total_pairs == 0 {
+                return Ok(Some((
+                    DenseSingleAggOut::RealPairs(Vec::new()),
+                    counts_stat,
+                    RunStats {
+                        workers: workers_used,
+                        morsels: active_granules,
+                        morsel_rows: 1,
+                        pilot_rows: 0,
+                    },
+                )));
+            }
+
+            // Compact radix-sort-and-fold when surviving `(u32, f64)` pairs occupy less than the
+            // dense `DenseRealSum` table (`total_pairs * 16 <= span * 32`): avoids zeroing `span`
+            // accumulators and avoids launching a second thread-pool wave.
+            let pair_bytes = total_pairs.saturating_mul(std::mem::size_of::<(u32, f64)>());
+            if pair_bytes <= one_sum_bytes
+                && span <= usize::try_from(u32::MAX).unwrap_or(usize::MAX)
+            {
+                let mut all_pairs: Vec<(u32, f64)> = Vec::new();
+                all_pairs.try_reserve_exact(total_pairs)?;
+                for wp in worker_pairs {
+                    all_pairs.extend_from_slice(&wp);
+                }
+                radix_sort_u32_f64(&mut all_pairs, span)?;
+                let mut out_pairs = Vec::new();
+                let mut top_heap = top_spec.map(TopNRealHeap::new);
+                let mut i = 0usize;
+                while i < all_pairs.len() {
+                    let Some(&(cur_off, first_v)) = all_pairs.get(i) else {
+                        break;
+                    };
+                    let mut acc = DenseRealSum::default();
+                    acc.add(first_v)?;
+                    i = i.saturating_add(1);
+                    while let Some(&(next_off, next_v)) = all_pairs.get(i) {
+                        if next_off != cur_off {
+                            break;
+                        }
+                        acc.add(next_v)?;
+                        i = i.saturating_add(1);
+                    }
+                    if is_avg
+                        && sums != crate::RealSums::Exact
+                        && u128::from(acc.count) >= crate::vdbe::morsel::DOUBLE_EXACT
+                    {
+                        return Err(MorselError::Unsupported {
+                            kind: "an average past a double's exact integers",
+                        });
+                    }
+                    if let Some(key) = min_k.checked_add(i64::from(cur_off)) {
+                        let total = acc.finish_total()?;
+                        let val = if is_avg {
+                            total / acc.count as f64
+                        } else {
+                            total
+                        };
+                        if !having.is_empty() && !having_holds_real_pair(having, key, val) {
+                            continue;
+                        }
+                        if let Some(heap) = top_heap.as_mut() {
+                            heap.push(key, val);
+                        } else {
+                            out_pairs.push((key, val));
+                        }
+                    }
+                }
+                let final_pairs = if let Some(heap) = top_heap {
+                    heap.into_pairs()
+                } else {
+                    out_pairs
+                };
+                return Ok(Some((
+                    DenseSingleAggOut::RealPairs(final_pairs),
+                    counts_stat,
+                    RunStats {
+                        workers: workers_used,
+                        morsels: active_granules,
+                        morsel_rows: 1,
+                        pilot_rows: 0,
+                    },
+                )));
+            }
+
+            // High-volume path: partition surviving pairs into `parts` L1D-sized ranges and fold
+            // in parallel.
+            let parts = one_sum_bytes
+                .div_ceil(l1d_bytes.max(std::mem::size_of::<DenseRealSum>()))
+                .max(max_workers)
+                .min(span)
+                .max(1);
+            let part_width = span.div_ceil(parts).max(1);
+            let mut part_buckets: Vec<Vec<(u32, f64)>> = Vec::new();
+            part_buckets.try_reserve_exact(parts)?;
+            for _ in 0..parts {
+                part_buckets.push(Vec::new());
+            }
+            for wp in worker_pairs {
+                for (o32, v) in wp {
+                    let off = usize::try_from(o32).unwrap_or(0);
+                    let p = off.checked_div(part_width).unwrap_or(0);
+                    let local_off = off.saturating_sub(p.saturating_mul(part_width));
+                    if let (Some(buf), Ok(lo32)) =
+                        (part_buckets.get_mut(p), u32::try_from(local_off))
+                    {
+                        buf.push((lo32, v));
+                    }
+                }
+            }
+            type RadixSumPartSlot =
+                crate::sync::Mutex<Option<std::result::Result<Vec<(i64, f64)>, MorselError>>>;
+            struct RadixSumFoldTask {
+                part_buckets: Vec<Vec<(u32, f64)>>,
+                min_k: i64,
+                span: usize,
+                parts: usize,
+                part_width: usize,
+                is_avg: bool,
+                sums: crate::RealSums,
+                having: Vec<Filter>,
+                top_spec: Option<PairOrderSpec>,
+                next_part: AtomicUsize,
+                part_rows: Vec<RadixSumPartSlot>,
+            }
+            impl RadixSumFoldTask {
+                fn work(&self) {
+                    loop {
+                        let p = self.next_part.fetch_add(1, Ordering::Relaxed);
+                        if p >= self.parts {
+                            break;
+                        }
+                        let res = self.fold_part(p);
+                        if let Some(slot) = self.part_rows.get(p) {
+                            *slot.lock() = Some(res);
+                        }
+                    }
+                }
+                fn fold_part(&self, p: usize) -> std::result::Result<Vec<(i64, f64)>, MorselError> {
+                    let lo = p.saturating_mul(self.part_width);
+                    let hi = lo.saturating_add(self.part_width).min(self.span);
+                    let part_len = hi.saturating_sub(lo);
+                    if part_len == 0 {
+                        return Ok(Vec::new());
+                    }
+                    let mut grp_sums = Vec::new();
+                    grp_sums.try_reserve_exact(part_len)?;
+                    grp_sums.resize_with(part_len, DenseRealSum::default);
+                    if let Some(pairs) = self.part_buckets.get(p) {
+                        for &(o32, v) in pairs {
+                            let idx = usize::try_from(o32).unwrap_or(0);
+                            if let Some(s) = grp_sums.get_mut(idx) {
+                                s.add(v)?;
+                            }
+                        }
+                    }
+                    let mut out = Vec::new();
+                    let mut top_heap = self.top_spec.map(TopNRealHeap::new);
+                    for (local_i, s) in grp_sums.iter().enumerate() {
+                        if s.count == 0 {
+                            continue;
+                        }
+                        if self.is_avg
+                            && self.sums != crate::RealSums::Exact
+                            && u128::from(s.count) >= crate::vdbe::morsel::DOUBLE_EXACT
+                        {
+                            return Err(MorselError::Unsupported {
+                                kind: "an average past a double's exact integers",
+                            });
+                        }
+                        let off = lo.saturating_add(local_i);
+                        if let Ok(k_off) = i64::try_from(off) {
+                            if let Some(key) = self.min_k.checked_add(k_off) {
+                                let total = s.finish_total()?;
+                                let val = if self.is_avg {
+                                    total / s.count as f64
+                                } else {
+                                    total
+                                };
+                                if !self.having.is_empty()
+                                    && !having_holds_real_pair(&self.having, key, val)
+                                {
+                                    continue;
+                                }
+                                if let Some(heap) = top_heap.as_mut() {
+                                    heap.push(key, val);
+                                } else {
+                                    out.push((key, val));
+                                }
+                            }
+                        }
+                    }
+                    Ok(if let Some(heap) = top_heap {
+                        heap.into_pairs()
+                    } else {
+                        out
+                    })
+                }
+            }
+            impl crate::vdbe::morsel::PoolTask for RadixSumFoldTask {
+                fn run_worker(&self, _helper_slot: usize) {
+                    self.work();
+                }
+            }
+            let mut part_rows = Vec::new();
+            part_rows.try_reserve_exact(parts)?;
+            for _ in 0..parts {
+                part_rows.push(crate::sync::Mutex::new(None));
+            }
+            let fold = Arc::new(RadixSumFoldTask {
+                part_buckets,
+                min_k,
+                span,
+                parts,
+                part_width,
+                is_avg,
+                sums,
+                having: having.to_vec(),
+                top_spec,
+                next_part: AtomicUsize::new(0),
+                part_rows,
+            });
+            let fold_workers = max_workers.min(parts);
+            if fold_workers >= 2 {
+                if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
+                    let caller_fold = Arc::clone(&fold);
+                    let _ =
+                        pool.run_wave_with_caller(Arc::clone(&fold), fold_workers, move || {
+                            caller_fold.work();
+                        })?;
+                } else {
+                    fold.work();
+                }
+            } else {
+                fold.work();
+            }
+            let pairs = if let Some(spec) = top_spec {
+                let mut heap = TopNRealHeap::new(spec);
+                for slot in &fold.part_rows {
+                    if let Some(res) = slot.lock().take() {
+                        for (k, v) in res? {
+                            heap.push(k, v);
+                        }
+                    }
+                }
+                heap.into_pairs()
+            } else {
+                let mut pairs = Vec::new();
+                for slot in &fold.part_rows {
+                    if let Some(res) = slot.lock().take() {
+                        pairs.extend(res?);
+                    }
+                }
+                pairs
+            };
+            return Ok(Some((
+                DenseSingleAggOut::RealPairs(pairs),
+                counts_stat,
+                RunStats {
+                    workers: workers_used,
+                    morsels: active_granules,
+                    morsel_rows: 1,
+                    pilot_rows: 0,
+                },
+            )));
+        }
+        Ok(None)
+    }
+
     /// Unified L1D-bounded dense single-integer `GROUP BY` execution for non-row-order queries
     /// (`RealSums::Exact` or order-independent aggregates):
-    /// - Filtered queries (`group_by_having`, `cte`) filter granules in parallel with SIMD and
-    ///   fold only surviving rows into ONE L1D dense array (zero per-worker hash/realloc storm).
+    /// - Single-aggregate queries (`group_by_having`, `cte`) run through
+    ///   [`Self::try_run_dense_int_filtered_single`] with adaptive sparse/dense buffers, LSB radix
+    ///   sort, and inline `HAVING` + Top-N evaluation.
     /// - Unfiltered low-cardinality queries (`table_group_by`) pre-allocate one flat L1D array per
     ///   worker and fold `(group, agg...)` in a single fused pass (zero `alloc_slot`/`realloc`).
     fn try_run_dense_int_groupby(
@@ -4563,8 +6347,38 @@ impl Plan<'_> {
         mode: ParallelMode,
         sums: crate::RealSums,
         budget: &MemoryBudget,
+        post: Option<&PostAgg>,
     ) -> std::result::Result<Option<CoreRunOutput>, MorselError> {
         use std::sync::atomic::{AtomicUsize, Ordering};
+
+        if self.query.aggs.len() == 1 {
+            let having = post.map_or(&[][..], |p| p.having.as_slice());
+            let top_spec = PairOrderSpec::from_post(post);
+            if let Some((out, counts, stats)) =
+                self.try_run_dense_int_filtered_single(mode, sums, budget, having, top_spec)?
+            {
+                let rows = match out {
+                    DenseSingleAggOut::IntPairs(pairs) => {
+                        let mut rows = Vec::new();
+                        rows.try_reserve_exact(pairs.len())?;
+                        for (k, v) in pairs {
+                            rows.push(vec![Cell::Int(k), Cell::Int(v)]);
+                        }
+                        rows
+                    }
+                    DenseSingleAggOut::RealPairs(pairs) => {
+                        let mut rows = Vec::new();
+                        rows.try_reserve_exact(pairs.len())?;
+                        for (k, v) in pairs {
+                            rows.push(vec![Cell::Int(k), Cell::Real(v)]);
+                        }
+                        rows
+                    }
+                };
+                return Ok(Some((rows, counts, stats)));
+            }
+            return Ok(None);
+        }
 
         let [group_col] = self.query.group.as_slice() else {
             return Ok(None);
@@ -4668,126 +6482,6 @@ impl Plan<'_> {
             return Ok(None);
         };
 
-        #[derive(Clone, Default)]
-        struct DenseRealAcc {
-            hi: f64,
-            lo: f64,
-            slow: Option<Box<ExactSum>>,
-        }
-        impl DenseRealAcc {
-            #[inline]
-            fn add(&mut self, value: f64) -> std::result::Result<(), MorselError> {
-                if value != 0.0 && value.abs() < EXACT_CARRY_UNIT {
-                    let s = self.hi + value;
-                    let v = s - self.hi;
-                    let e1 = (self.hi - (s - v)) + (value - v);
-                    let lo_s = self.lo + e1;
-                    let lo_v = lo_s - self.lo;
-                    let e2 = (self.lo - (lo_s - lo_v)) + (e1 - lo_v);
-                    if s.abs() < EXACT_CARRY_UNIT && lo_s.abs() < EXACT_CARRY_UNIT {
-                        self.hi = s;
-                        self.lo = lo_s;
-                        if e2 == 0.0 {
-                            return Ok(());
-                        }
-                        return self.add_slow(e2);
-                    }
-                    self.flush_fast()?;
-                } else if value == 0.0 {
-                    // `finish_total` normalizes `-0.0 -> +0.0` (matching SQLite/`exact_total`),
-                    // so both `+0.0` and `-0.0` are exact additive identities.
-                    return Ok(());
-                }
-                self.add_slow(value)
-            }
-
-            #[cold]
-            fn flush_fast(&mut self) -> std::result::Result<(), MorselError> {
-                let hi = self.hi;
-                let lo = self.lo;
-                self.hi = 0.0;
-                self.lo = 0.0;
-                if hi != 0.0 {
-                    self.add_slow(hi)?;
-                }
-                if lo != 0.0 {
-                    self.add_slow(lo)?;
-                }
-                Ok(())
-            }
-
-            #[cold]
-            fn add_slow(&mut self, value: f64) -> std::result::Result<(), MorselError> {
-                let slow = self
-                    .slow
-                    .get_or_insert_with(|| Box::new(ExactSum::default()));
-                slow.add(value)
-            }
-
-            fn merge_owned(&mut self, other: Self) -> std::result::Result<(), MorselError> {
-                if other.hi != 0.0 {
-                    self.add(other.hi)?;
-                }
-                if other.lo != 0.0 {
-                    self.add(other.lo)?;
-                }
-                if let Some(os) = other.slow {
-                    if let Some(dst_slow) = &mut self.slow {
-                        dst_slow.merge(&os)?;
-                    } else {
-                        self.slow = Some(os);
-                    }
-                }
-                Ok(())
-            }
-
-            fn finish_total(&self) -> std::result::Result<f64, MorselError> {
-                let Some(slow) = self.slow.as_deref() else {
-                    return Ok((self.hi + self.lo) + 0.0);
-                };
-                let mut all = slow.clone();
-                if self.hi != 0.0 {
-                    all.add(self.hi)?;
-                }
-                if self.lo != 0.0 {
-                    all.add(self.lo)?;
-                }
-                Ok(all.value() + 0.0)
-            }
-        }
-
-        #[derive(Clone, Default)]
-        struct DenseRealSum {
-            acc: DenseRealAcc,
-            count: u64,
-        }
-        impl DenseRealSum {
-            #[inline]
-            fn add(&mut self, value: f64) -> std::result::Result<(), MorselError> {
-                self.count = self
-                    .count
-                    .checked_add(1)
-                    .ok_or(MorselError::IntegerOverflow)?;
-                self.acc.add(value)
-            }
-
-            fn finish_total(&self) -> std::result::Result<f64, MorselError> {
-                self.acc.finish_total()
-            }
-        }
-
-        struct BudgetRefund<'a> {
-            budget: &'a MemoryBudget,
-            bytes: usize,
-        }
-        impl Drop for BudgetRefund<'_> {
-            fn drop(&mut self) {
-                if self.bytes > 0 {
-                    self.budget.release(self.bytes);
-                }
-            }
-        }
-
         let per_slot_bytes = self.query.aggs.iter().fold(1usize, |acc, &a| {
             let add = match a {
                 Agg::Count | Agg::CountOf(_) => std::mem::size_of::<u32>(),
@@ -4810,870 +6504,7 @@ impl Plan<'_> {
             1
         };
 
-        // Branch A: Filtered single-int GROUP BY (`group_by_having`, `cte`).
-        // - `COUNT` fitting L1D per worker: single-wave fused parallel SIMD filter + L1D fold.
-        // - Larger `COUNT` or `SUM`/`AVG`: two-phase L1D radix-partitioned parallel scatter-gather
-        //   so every fold array stays `<= l1d_bytes` with zero serial bottleneck and zero merge.
         if !self.query.filters.is_empty() {
-            // Fast path 1: single `COUNT(*)` / `COUNT(non-null)` (`group_by_having`).
-            if matches!(self.query.aggs.as_slice(), [Agg::Count | Agg::CountOf(_)])
-                && total_rows <= usize::try_from(u32::MAX).unwrap_or(usize::MAX)
-            {
-                let Some(one_cnt_bytes) = span.checked_mul(std::mem::size_of::<u32>()) else {
-                    return Ok(None);
-                };
-                if one_cnt_bytes > self.query.budget {
-                    return Ok(None);
-                }
-
-                // Case 1a: L1D-resident per-worker direct fold (single parallel wave, zero scatter).
-                let direct_total = one_cnt_bytes.checked_mul(max_workers);
-                if one_cnt_bytes <= l1d_bytes
-                    && direct_total.is_some_and(|t| t <= self.query.budget)
-                {
-                    let total_charge = direct_total.unwrap_or(one_cnt_bytes);
-                    if budget.charge(total_charge).is_err() {
-                        return Ok(None);
-                    }
-                    let _guard = BudgetRefund {
-                        budget,
-                        bytes: total_charge,
-                    };
-                    struct DirectCountWorkerOut {
-                        counts: Vec<u32>,
-                        stats: Counts,
-                        fallback: bool,
-                    }
-                    struct DirectCountTask {
-                        granules: Vec<Placed>,
-                        keys: KeyRange,
-                        filters: Vec<Filter>,
-                        group_col: usize,
-                        min_k: i64,
-                        span: usize,
-                        next: AtomicUsize,
-                        outs: Vec<crate::sync::Mutex<Option<DirectCountWorkerOut>>>,
-                    }
-                    impl DirectCountTask {
-                        fn work(&self, slot_idx: usize) {
-                            let mut local = Vec::new();
-                            if local.try_reserve_exact(self.span).is_err() {
-                                return;
-                            }
-                            local.resize(self.span, 0u32);
-                            let mut mask_words = Vec::new();
-                            let bits = word_bits();
-                            let mut stats = Counts::default();
-                            loop {
-                                let idx = self.next.fetch_add(1, Ordering::Relaxed);
-                                let Some(placed) = self.granules.get(idx) else {
-                                    break;
-                                };
-                                let g = &placed.granule;
-                                if self.keys.excludes(&g.first, &g.last)
-                                    || self.filters.iter().any(|f| f.excludes(g))
-                                {
-                                    stats.skipped = stats.skipped.saturating_add(1);
-                                    continue;
-                                }
-                                let row_range = self.keys.row_range(g);
-                                let r_start = row_range.start;
-                                let r_end = row_range.end;
-                                let range_len = row_range.len();
-                                stats.granules = stats.granules.saturating_add(1);
-                                stats.rows = stats
-                                    .rows
-                                    .saturating_add(u64::try_from(g.rows).unwrap_or(u64::MAX));
-                                if range_len == 0 {
-                                    continue;
-                                }
-                                let (selected, used_simd) = eval_filter_mask_u64(
-                                    &self.filters,
-                                    g,
-                                    row_range,
-                                    &mut mask_words,
-                                );
-                                if used_simd {
-                                    stats.simd_granules = stats.simd_granules.saturating_add(1);
-                                    stats.simd_rows = stats.simd_rows.saturating_add(
-                                        u64::try_from(range_len).unwrap_or(u64::MAX),
-                                    );
-                                }
-                                if selected == 0 {
-                                    continue;
-                                }
-                                stats.selected = stats
-                                    .selected
-                                    .saturating_add(u64::try_from(selected).unwrap_or(u64::MAX));
-                                let Some(gs) =
-                                    g.column(self.group_col).and_then(|v| v.as_i64_slice())
-                                else {
-                                    if let Some(out) = self.outs.get(slot_idx) {
-                                        *out.lock() = Some(DirectCountWorkerOut {
-                                            counts: Vec::new(),
-                                            stats,
-                                            fallback: true,
-                                        });
-                                    }
-                                    return;
-                                };
-                                for (wi, &w_init) in mask_words.iter().enumerate() {
-                                    let mut m = w_init;
-                                    let base = r_start.saturating_add(wi.saturating_mul(bits));
-                                    while m != 0 {
-                                        let tz = usize::try_from(m.trailing_zeros()).unwrap_or(0);
-                                        m &= m.wrapping_sub(1);
-                                        let row_idx = base.saturating_add(tz);
-                                        if row_idx >= r_end {
-                                            break;
-                                        }
-                                        let Some(&k) = gs.get(row_idx) else {
-                                            continue;
-                                        };
-                                        let Some(off) = direct_offset(k, self.min_k, self.span)
-                                        else {
-                                            continue;
-                                        };
-                                        if let Some(c) = local.get_mut(off) {
-                                            *c = c.wrapping_add(1);
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(out) = self.outs.get(slot_idx) {
-                                *out.lock() = Some(DirectCountWorkerOut {
-                                    counts: local,
-                                    stats,
-                                    fallback: false,
-                                });
-                            }
-                        }
-                    }
-                    impl crate::vdbe::morsel::PoolTask for DirectCountTask {
-                        fn run_worker(&self, helper_slot: usize) {
-                            self.work(helper_slot.saturating_add(1));
-                        }
-                    }
-                    let mut outs = Vec::new();
-                    outs.try_reserve_exact(max_workers)?;
-                    for _ in 0..max_workers {
-                        outs.push(crate::sync::Mutex::new(None));
-                    }
-                    let task = Arc::new(DirectCountTask {
-                        granules: self.granules.clone(),
-                        keys: self.query.keys.clone(),
-                        filters: self.query.filters.clone(),
-                        group_col,
-                        min_k,
-                        span,
-                        next: AtomicUsize::new(0),
-                        outs,
-                    });
-                    let mut workers_used = 1usize;
-                    if max_workers >= 2 {
-                        if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
-                            let caller_task = Arc::clone(&task);
-                            let (_, participated) = pool.run_wave_with_caller(
-                                Arc::clone(&task),
-                                max_workers,
-                                move || {
-                                    caller_task.work(0);
-                                },
-                            )?;
-                            workers_used = participated;
-                        } else {
-                            task.work(0);
-                        }
-                    } else {
-                        task.work(0);
-                    }
-                    let mut merged: Option<Vec<u32>> = None;
-                    let mut counts_stat = Counts::default();
-                    for slot_mu in &task.outs {
-                        let Some(w_out) = slot_mu.lock().take() else {
-                            continue;
-                        };
-                        if w_out.fallback {
-                            return Ok(None);
-                        }
-                        counts_stat.granules =
-                            counts_stat.granules.saturating_add(w_out.stats.granules);
-                        counts_stat.skipped =
-                            counts_stat.skipped.saturating_add(w_out.stats.skipped);
-                        counts_stat.rows = counts_stat.rows.saturating_add(w_out.stats.rows);
-                        counts_stat.selected =
-                            counts_stat.selected.saturating_add(w_out.stats.selected);
-                        counts_stat.simd_granules = counts_stat
-                            .simd_granules
-                            .saturating_add(w_out.stats.simd_granules);
-                        counts_stat.simd_rows =
-                            counts_stat.simd_rows.saturating_add(w_out.stats.simd_rows);
-                        match &mut merged {
-                            None => merged = Some(w_out.counts),
-                            Some(dst) => {
-                                for (d, &s) in dst.iter_mut().zip(w_out.counts.iter()) {
-                                    *d = d.wrapping_add(s);
-                                }
-                            }
-                        }
-                    }
-                    let grp_counts = merged.unwrap_or_default();
-                    let mut rows = Vec::new();
-                    for (off, &c) in grp_counts.iter().enumerate() {
-                        if c == 0 {
-                            continue;
-                        }
-                        let Ok(k_off) = i64::try_from(off) else {
-                            return Ok(None);
-                        };
-                        let Some(key) = min_k.checked_add(k_off) else {
-                            return Ok(None);
-                        };
-                        rows.push(vec![Cell::Int(key), Cell::Int(i64::from(c))]);
-                    }
-                    return Ok(Some((
-                        rows,
-                        counts_stat,
-                        RunStats {
-                            workers: workers_used,
-                            morsels: active_granules,
-                            morsel_rows: 1,
-                            pilot_rows: 0,
-                        },
-                    )));
-                }
-
-                // Case 1b: Past L1D — two-phase L1D radix-partitioned parallel scatter-gather.
-                if budget.charge(one_cnt_bytes).is_err() {
-                    return Ok(None);
-                }
-                let _guard = BudgetRefund {
-                    budget,
-                    bytes: one_cnt_bytes,
-                };
-                let parts = one_cnt_bytes
-                    .div_ceil(l1d_bytes.max(std::mem::size_of::<u32>()))
-                    .max(max_workers)
-                    .min(span)
-                    .max(1);
-                let part_width = span.div_ceil(parts).max(1);
-
-                struct RadixCountScatterOut {
-                    buckets: Vec<Vec<u32>>,
-                    stats: Counts,
-                    fallback: bool,
-                }
-                struct RadixCountScatterTask {
-                    granules: Vec<Placed>,
-                    keys: KeyRange,
-                    filters: Vec<Filter>,
-                    group_col: usize,
-                    min_k: i64,
-                    span: usize,
-                    parts: usize,
-                    part_width: usize,
-                    next: AtomicUsize,
-                    outs: Vec<crate::sync::Mutex<Option<RadixCountScatterOut>>>,
-                }
-                impl RadixCountScatterTask {
-                    fn work(&self, slot_idx: usize) {
-                        let mut buckets = Vec::with_capacity(self.parts);
-                        for _ in 0..self.parts {
-                            buckets.push(Vec::new());
-                        }
-                        let mut mask_words = Vec::new();
-                        let bits = word_bits();
-                        let mut stats = Counts::default();
-                        loop {
-                            let idx = self.next.fetch_add(1, Ordering::Relaxed);
-                            let Some(placed) = self.granules.get(idx) else {
-                                break;
-                            };
-                            let g = &placed.granule;
-                            if self.keys.excludes(&g.first, &g.last)
-                                || self.filters.iter().any(|f| f.excludes(g))
-                            {
-                                stats.skipped = stats.skipped.saturating_add(1);
-                                continue;
-                            }
-                            let row_range = self.keys.row_range(g);
-                            let r_start = row_range.start;
-                            let r_end = row_range.end;
-                            let range_len = row_range.len();
-                            stats.granules = stats.granules.saturating_add(1);
-                            stats.rows = stats
-                                .rows
-                                .saturating_add(u64::try_from(g.rows).unwrap_or(u64::MAX));
-                            if range_len == 0 {
-                                continue;
-                            }
-                            let (selected, used_simd) =
-                                eval_filter_mask_u64(&self.filters, g, row_range, &mut mask_words);
-                            if used_simd {
-                                stats.simd_granules = stats.simd_granules.saturating_add(1);
-                                stats.simd_rows = stats
-                                    .simd_rows
-                                    .saturating_add(u64::try_from(range_len).unwrap_or(u64::MAX));
-                            }
-                            if selected == 0 {
-                                continue;
-                            }
-                            stats.selected = stats
-                                .selected
-                                .saturating_add(u64::try_from(selected).unwrap_or(u64::MAX));
-                            let Some(gs) = g.column(self.group_col).and_then(|v| v.as_i64_slice())
-                            else {
-                                if let Some(out) = self.outs.get(slot_idx) {
-                                    *out.lock() = Some(RadixCountScatterOut {
-                                        buckets: Vec::new(),
-                                        stats,
-                                        fallback: true,
-                                    });
-                                }
-                                return;
-                            };
-                            for (wi, &w_init) in mask_words.iter().enumerate() {
-                                let mut m = w_init;
-                                let base = r_start.saturating_add(wi.saturating_mul(bits));
-                                while m != 0 {
-                                    let tz = usize::try_from(m.trailing_zeros()).unwrap_or(0);
-                                    m &= m.wrapping_sub(1);
-                                    let row_idx = base.saturating_add(tz);
-                                    if row_idx >= r_end {
-                                        break;
-                                    }
-                                    let Some(&k) = gs.get(row_idx) else {
-                                        continue;
-                                    };
-                                    let Some(off) = direct_offset(k, self.min_k, self.span) else {
-                                        continue;
-                                    };
-                                    let p = off.checked_div(self.part_width).unwrap_or(0);
-                                    let local_off =
-                                        off.saturating_sub(p.saturating_mul(self.part_width));
-                                    if let (Some(buf), Ok(lo32)) =
-                                        (buckets.get_mut(p), u32::try_from(local_off))
-                                    {
-                                        buf.push(lo32);
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(out) = self.outs.get(slot_idx) {
-                            *out.lock() = Some(RadixCountScatterOut {
-                                buckets,
-                                stats,
-                                fallback: false,
-                            });
-                        }
-                    }
-                }
-                impl crate::vdbe::morsel::PoolTask for RadixCountScatterTask {
-                    fn run_worker(&self, helper_slot: usize) {
-                        self.work(helper_slot.saturating_add(1));
-                    }
-                }
-                let mut outs = Vec::new();
-                outs.try_reserve_exact(max_workers)?;
-                for _ in 0..max_workers {
-                    outs.push(crate::sync::Mutex::new(None));
-                }
-                let scatter = Arc::new(RadixCountScatterTask {
-                    granules: self.granules.clone(),
-                    keys: self.query.keys.clone(),
-                    filters: self.query.filters.clone(),
-                    group_col,
-                    min_k,
-                    span,
-                    parts,
-                    part_width,
-                    next: AtomicUsize::new(0),
-                    outs,
-                });
-                let mut workers_used = 1usize;
-                if max_workers >= 2 {
-                    if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
-                        let caller_task = Arc::clone(&scatter);
-                        let (_, participated) = pool.run_wave_with_caller(
-                            Arc::clone(&scatter),
-                            max_workers,
-                            move || {
-                                caller_task.work(0);
-                            },
-                        )?;
-                        workers_used = participated;
-                    } else {
-                        scatter.work(0);
-                    }
-                } else {
-                    scatter.work(0);
-                }
-                let mut counts_stat = Counts::default();
-                let mut worker_buckets: Vec<Vec<Vec<u32>>> = Vec::new();
-                for slot_mu in &scatter.outs {
-                    let Some(w_out) = slot_mu.lock().take() else {
-                        continue;
-                    };
-                    if w_out.fallback {
-                        return Ok(None);
-                    }
-                    counts_stat.granules =
-                        counts_stat.granules.saturating_add(w_out.stats.granules);
-                    counts_stat.skipped = counts_stat.skipped.saturating_add(w_out.stats.skipped);
-                    counts_stat.rows = counts_stat.rows.saturating_add(w_out.stats.rows);
-                    counts_stat.selected =
-                        counts_stat.selected.saturating_add(w_out.stats.selected);
-                    counts_stat.simd_granules = counts_stat
-                        .simd_granules
-                        .saturating_add(w_out.stats.simd_granules);
-                    counts_stat.simd_rows =
-                        counts_stat.simd_rows.saturating_add(w_out.stats.simd_rows);
-                    worker_buckets.push(w_out.buckets);
-                }
-                struct RadixCountFoldTask {
-                    worker_buckets: Vec<Vec<Vec<u32>>>,
-                    min_k: i64,
-                    span: usize,
-                    parts: usize,
-                    part_width: usize,
-                    next_part: AtomicUsize,
-                    part_rows: Vec<crate::sync::Mutex<Option<Vec<Vec<Cell>>>>>,
-                }
-                impl RadixCountFoldTask {
-                    fn work(&self) {
-                        loop {
-                            let p = self.next_part.fetch_add(1, Ordering::Relaxed);
-                            if p >= self.parts {
-                                break;
-                            }
-                            let lo = p.saturating_mul(self.part_width);
-                            let hi = lo.saturating_add(self.part_width).min(self.span);
-                            let part_len = hi.saturating_sub(lo);
-                            if part_len == 0 {
-                                continue;
-                            }
-                            let mut local = Vec::new();
-                            if local.try_reserve_exact(part_len).is_err() {
-                                continue;
-                            }
-                            local.resize(part_len, 0u32);
-                            for wb in &self.worker_buckets {
-                                if let Some(offs) = wb.get(p) {
-                                    for &o32 in offs {
-                                        let idx = usize::try_from(o32).unwrap_or(0);
-                                        if let Some(c) = local.get_mut(idx) {
-                                            *c = c.wrapping_add(1);
-                                        }
-                                    }
-                                }
-                            }
-                            let mut rows = Vec::new();
-                            for (local_i, &c) in local.iter().enumerate() {
-                                if c == 0 {
-                                    continue;
-                                }
-                                let off = lo.saturating_add(local_i);
-                                if let Ok(k_off) = i64::try_from(off) {
-                                    if let Some(key) = self.min_k.checked_add(k_off) {
-                                        rows.push(vec![Cell::Int(key), Cell::Int(i64::from(c))]);
-                                    }
-                                }
-                            }
-                            if let Some(slot) = self.part_rows.get(p) {
-                                *slot.lock() = Some(rows);
-                            }
-                        }
-                    }
-                }
-                impl crate::vdbe::morsel::PoolTask for RadixCountFoldTask {
-                    fn run_worker(&self, _helper_slot: usize) {
-                        self.work();
-                    }
-                }
-                let mut part_rows = Vec::new();
-                part_rows.try_reserve_exact(parts)?;
-                for _ in 0..parts {
-                    part_rows.push(crate::sync::Mutex::new(None));
-                }
-                let fold = Arc::new(RadixCountFoldTask {
-                    worker_buckets,
-                    min_k,
-                    span,
-                    parts,
-                    part_width,
-                    next_part: AtomicUsize::new(0),
-                    part_rows,
-                });
-                let fold_workers = max_workers.min(parts);
-                if fold_workers >= 2 {
-                    if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
-                        let caller_fold = Arc::clone(&fold);
-                        let _ = pool.run_wave_with_caller(
-                            Arc::clone(&fold),
-                            fold_workers,
-                            move || {
-                                caller_fold.work();
-                            },
-                        )?;
-                    } else {
-                        fold.work();
-                    }
-                } else {
-                    fold.work();
-                }
-                let mut rows = Vec::new();
-                for slot in &fold.part_rows {
-                    if let Some(part) = slot.lock().take() {
-                        rows.extend(part);
-                    }
-                }
-                return Ok(Some((
-                    rows,
-                    counts_stat,
-                    RunStats {
-                        workers: workers_used,
-                        morsels: active_granules,
-                        morsel_rows: 1,
-                        pilot_rows: 0,
-                    },
-                )));
-            }
-
-            // Fast path 2: single `SUM(real)` or `AVG(real)` (`cte`).
-            // Two-phase L1D radix-partitioned parallel scatter-gather keeps every fold table
-            // `<= l1d_bytes` across 200k, 1M, and larger spans with zero serial fold and zero merge.
-            if let [agg @ (Agg::Sum(val_col) | Agg::Avg(val_col))] = self.query.aggs.as_slice() {
-                let is_avg = matches!(agg, Agg::Avg(_));
-                let val_col = *val_col;
-                let Some(one_sum_bytes) = span.checked_mul(std::mem::size_of::<DenseRealSum>())
-                else {
-                    return Ok(None);
-                };
-                if one_sum_bytes > self.query.budget || budget.charge(one_sum_bytes).is_err() {
-                    return Ok(None);
-                }
-                let _guard = BudgetRefund {
-                    budget,
-                    bytes: one_sum_bytes,
-                };
-                let parts = one_sum_bytes
-                    .div_ceil(l1d_bytes.max(std::mem::size_of::<DenseRealSum>()))
-                    .max(max_workers)
-                    .min(span)
-                    .max(1);
-                let part_width = span.div_ceil(parts).max(1);
-
-                struct RadixSumScatterOut {
-                    buckets: Vec<Vec<(u32, f64)>>,
-                    stats: Counts,
-                    fallback: bool,
-                }
-                struct RadixSumScatterTask {
-                    granules: Vec<Placed>,
-                    keys: KeyRange,
-                    filters: Vec<Filter>,
-                    group_col: usize,
-                    val_col: usize,
-                    min_k: i64,
-                    span: usize,
-                    parts: usize,
-                    part_width: usize,
-                    next: AtomicUsize,
-                    outs: Vec<crate::sync::Mutex<Option<RadixSumScatterOut>>>,
-                }
-                impl RadixSumScatterTask {
-                    fn work(&self, slot_idx: usize) {
-                        let mut buckets = Vec::with_capacity(self.parts);
-                        for _ in 0..self.parts {
-                            buckets.push(Vec::new());
-                        }
-                        let mut mask_words = Vec::new();
-                        let bits = word_bits();
-                        let mut stats = Counts::default();
-                        loop {
-                            let idx = self.next.fetch_add(1, Ordering::Relaxed);
-                            let Some(placed) = self.granules.get(idx) else {
-                                break;
-                            };
-                            let g = &placed.granule;
-                            if self.keys.excludes(&g.first, &g.last)
-                                || self.filters.iter().any(|f| f.excludes(g))
-                            {
-                                stats.skipped = stats.skipped.saturating_add(1);
-                                continue;
-                            }
-                            let row_range = self.keys.row_range(g);
-                            let r_start = row_range.start;
-                            let r_end = row_range.end;
-                            let range_len = row_range.len();
-                            stats.granules = stats.granules.saturating_add(1);
-                            stats.rows = stats
-                                .rows
-                                .saturating_add(u64::try_from(g.rows).unwrap_or(u64::MAX));
-                            if range_len == 0 {
-                                continue;
-                            }
-                            let (selected, used_simd) =
-                                eval_filter_mask_u64(&self.filters, g, row_range, &mut mask_words);
-                            if used_simd {
-                                stats.simd_granules = stats.simd_granules.saturating_add(1);
-                                stats.simd_rows = stats
-                                    .simd_rows
-                                    .saturating_add(u64::try_from(range_len).unwrap_or(u64::MAX));
-                            }
-                            if selected == 0 {
-                                continue;
-                            }
-                            stats.selected = stats
-                                .selected
-                                .saturating_add(u64::try_from(selected).unwrap_or(u64::MAX));
-                            let (Some(gs), Some(vs)) = (
-                                g.column(self.group_col).and_then(|v| v.as_i64_slice()),
-                                g.column(self.val_col).and_then(|v| v.as_f64_slice()),
-                            ) else {
-                                if let Some(out) = self.outs.get(slot_idx) {
-                                    *out.lock() = Some(RadixSumScatterOut {
-                                        buckets: Vec::new(),
-                                        stats,
-                                        fallback: true,
-                                    });
-                                }
-                                return;
-                            };
-                            for (wi, &w_init) in mask_words.iter().enumerate() {
-                                let mut m = w_init;
-                                let base = r_start.saturating_add(wi.saturating_mul(bits));
-                                while m != 0 {
-                                    let tz = usize::try_from(m.trailing_zeros()).unwrap_or(0);
-                                    m &= m.wrapping_sub(1);
-                                    let row_idx = base.saturating_add(tz);
-                                    if row_idx >= r_end {
-                                        break;
-                                    }
-                                    let (Some(&k), Some(&v)) = (gs.get(row_idx), vs.get(row_idx))
-                                    else {
-                                        continue;
-                                    };
-                                    let Some(off) = direct_offset(k, self.min_k, self.span) else {
-                                        continue;
-                                    };
-                                    let p = off.checked_div(self.part_width).unwrap_or(0);
-                                    let local_off =
-                                        off.saturating_sub(p.saturating_mul(self.part_width));
-                                    if let (Some(buf), Ok(lo32)) =
-                                        (buckets.get_mut(p), u32::try_from(local_off))
-                                    {
-                                        buf.push((lo32, v));
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(out) = self.outs.get(slot_idx) {
-                            *out.lock() = Some(RadixSumScatterOut {
-                                buckets,
-                                stats,
-                                fallback: false,
-                            });
-                        }
-                    }
-                }
-                impl crate::vdbe::morsel::PoolTask for RadixSumScatterTask {
-                    fn run_worker(&self, helper_slot: usize) {
-                        self.work(helper_slot.saturating_add(1));
-                    }
-                }
-                let mut outs = Vec::new();
-                outs.try_reserve_exact(max_workers)?;
-                for _ in 0..max_workers {
-                    outs.push(crate::sync::Mutex::new(None));
-                }
-                let scatter = Arc::new(RadixSumScatterTask {
-                    granules: self.granules.clone(),
-                    keys: self.query.keys.clone(),
-                    filters: self.query.filters.clone(),
-                    group_col,
-                    val_col,
-                    min_k,
-                    span,
-                    parts,
-                    part_width,
-                    next: AtomicUsize::new(0),
-                    outs,
-                });
-                let mut workers_used = 1usize;
-                if max_workers >= 2 {
-                    if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
-                        let caller_task = Arc::clone(&scatter);
-                        let (_, participated) = pool.run_wave_with_caller(
-                            Arc::clone(&scatter),
-                            max_workers,
-                            move || {
-                                caller_task.work(0);
-                            },
-                        )?;
-                        workers_used = participated;
-                    } else {
-                        scatter.work(0);
-                    }
-                } else {
-                    scatter.work(0);
-                }
-                let mut counts_stat = Counts::default();
-                let mut worker_buckets: Vec<Vec<Vec<(u32, f64)>>> = Vec::new();
-                for slot_mu in &scatter.outs {
-                    let Some(w_out) = slot_mu.lock().take() else {
-                        continue;
-                    };
-                    if w_out.fallback {
-                        return Ok(None);
-                    }
-                    counts_stat.granules =
-                        counts_stat.granules.saturating_add(w_out.stats.granules);
-                    counts_stat.skipped = counts_stat.skipped.saturating_add(w_out.stats.skipped);
-                    counts_stat.rows = counts_stat.rows.saturating_add(w_out.stats.rows);
-                    counts_stat.selected =
-                        counts_stat.selected.saturating_add(w_out.stats.selected);
-                    counts_stat.simd_granules = counts_stat
-                        .simd_granules
-                        .saturating_add(w_out.stats.simd_granules);
-                    counts_stat.simd_rows =
-                        counts_stat.simd_rows.saturating_add(w_out.stats.simd_rows);
-                    worker_buckets.push(w_out.buckets);
-                }
-
-                type RadixSumPartSlot =
-                    crate::sync::Mutex<Option<std::result::Result<Vec<Vec<Cell>>, MorselError>>>;
-                struct RadixSumFoldTask {
-                    worker_buckets: Vec<Vec<Vec<(u32, f64)>>>,
-                    min_k: i64,
-                    span: usize,
-                    parts: usize,
-                    part_width: usize,
-                    is_avg: bool,
-                    sums: crate::RealSums,
-                    next_part: AtomicUsize,
-                    part_rows: Vec<RadixSumPartSlot>,
-                }
-                impl RadixSumFoldTask {
-                    fn work(&self) {
-                        loop {
-                            let p = self.next_part.fetch_add(1, Ordering::Relaxed);
-                            if p >= self.parts {
-                                break;
-                            }
-                            let res = self.fold_part(p);
-                            if let Some(slot) = self.part_rows.get(p) {
-                                *slot.lock() = Some(res);
-                            }
-                        }
-                    }
-                    fn fold_part(
-                        &self,
-                        p: usize,
-                    ) -> std::result::Result<Vec<Vec<Cell>>, MorselError> {
-                        let lo = p.saturating_mul(self.part_width);
-                        let hi = lo.saturating_add(self.part_width).min(self.span);
-                        let part_len = hi.saturating_sub(lo);
-                        if part_len == 0 {
-                            return Ok(Vec::new());
-                        }
-                        let mut grp_sums = Vec::new();
-                        grp_sums.try_reserve_exact(part_len)?;
-                        grp_sums.resize_with(part_len, DenseRealSum::default);
-                        for wb in &self.worker_buckets {
-                            if let Some(pairs) = wb.get(p) {
-                                for &(o32, v) in pairs {
-                                    let idx = usize::try_from(o32).unwrap_or(0);
-                                    if let Some(s) = grp_sums.get_mut(idx) {
-                                        s.add(v)?;
-                                    }
-                                }
-                            }
-                        }
-                        let mut rows = Vec::new();
-                        for (local_i, s) in grp_sums.iter().enumerate() {
-                            if s.count == 0 {
-                                continue;
-                            }
-                            if self.is_avg
-                                && self.sums != crate::RealSums::Exact
-                                && u128::from(s.count) >= crate::vdbe::morsel::DOUBLE_EXACT
-                            {
-                                return Err(MorselError::Unsupported {
-                                    kind: "an average past a double's exact integers",
-                                });
-                            }
-                            let off = lo.saturating_add(local_i);
-                            if let Ok(k_off) = i64::try_from(off) {
-                                if let Some(key) = self.min_k.checked_add(k_off) {
-                                    let total = s.finish_total()?;
-                                    let val = if self.is_avg {
-                                        Cell::Real(total / s.count as f64)
-                                    } else {
-                                        Cell::Real(total)
-                                    };
-                                    rows.push(vec![Cell::Int(key), val]);
-                                }
-                            }
-                        }
-                        Ok(rows)
-                    }
-                }
-                impl crate::vdbe::morsel::PoolTask for RadixSumFoldTask {
-                    fn run_worker(&self, _helper_slot: usize) {
-                        self.work();
-                    }
-                }
-                let mut part_rows = Vec::new();
-                part_rows.try_reserve_exact(parts)?;
-                for _ in 0..parts {
-                    part_rows.push(crate::sync::Mutex::new(None));
-                }
-                let fold = Arc::new(RadixSumFoldTask {
-                    worker_buckets,
-                    min_k,
-                    span,
-                    parts,
-                    part_width,
-                    is_avg,
-                    sums,
-                    next_part: AtomicUsize::new(0),
-                    part_rows,
-                });
-                let fold_workers = max_workers.min(parts);
-                if fold_workers >= 2 {
-                    if let Some(pool) = crate::vdbe::morsel::morsel_worker_pool() {
-                        let caller_fold = Arc::clone(&fold);
-                        let _ = pool.run_wave_with_caller(
-                            Arc::clone(&fold),
-                            fold_workers,
-                            move || {
-                                caller_fold.work();
-                            },
-                        )?;
-                    } else {
-                        fold.work();
-                    }
-                } else {
-                    fold.work();
-                }
-                let mut rows = Vec::new();
-                for slot in &fold.part_rows {
-                    if let Some(res) = slot.lock().take() {
-                        rows.extend(res?);
-                    }
-                }
-                return Ok(Some((
-                    rows,
-                    counts_stat,
-                    RunStats {
-                        workers: workers_used,
-                        morsels: active_granules,
-                        morsel_rows: 1,
-                        pilot_rows: 0,
-                    },
-                )));
-            }
             return Ok(None);
         }
 

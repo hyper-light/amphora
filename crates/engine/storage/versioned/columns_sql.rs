@@ -45,8 +45,9 @@
 use super::blink::Descender;
 use super::columns::scan::{
     cell_to_value, eval_filter_mask_u64, order, scan_matching_rows, select_granule_rows, Agg,
-    BloomPushdown, Cache, Cell, Counts, Data, Decode, Filter, Granule, KbnAvg, KbnSum, KeyRange,
-    Op, OverlayScope, Placed, Plan, Query, RecordTransform, Records, Sources, Summary, Wanted,
+    BloomPushdown, Cache, Cell, Counts, Data, Decode, DenseSingleAggOut, Filter, Granule, KbnAvg,
+    KbnSum, KeyRange, Op, OverlayScope, Placed, Plan, PostAgg, Query, RecordTransform, Records,
+    Sources, Summary, Wanted,
 };
 use super::columns::{
     as_u64, sized_for_retry, Block, Columns, Feed, Packed, RowSink, Rows, Rowset,
@@ -1582,6 +1583,7 @@ struct OnCores<'a> {
     sums: crate::RealSums,
     costs: &'a Mutex<Option<MachineCosts>>,
     budget: &'a MemoryBudget,
+    post: Option<PostAgg>,
     declined: std::cell::Cell<bool>,
     zone_map_refused: std::cell::Cell<bool>,
 }
@@ -1780,7 +1782,13 @@ impl<B: Block> CopyScan<B> for OnCores<'_> {
             Some(costs) => costs,
             None => MachineCosts::measure().map_err(morsel)?,
         };
-        let ran = plan.run_on_cores(self.mode, self.sums, &mut costs, self.budget);
+        let ran = plan.run_on_cores_with_post_agg(
+            self.mode,
+            self.sums,
+            &mut costs,
+            self.budget,
+            self.post.as_ref(),
+        );
         *self.costs.lock() = Some(costs);
         match ran {
             Ok((answer, counts, _)) => Ok(Scanned {
@@ -5821,8 +5829,27 @@ pub(crate) fn pk_star_join_aggregate_resident(
     let copies = &gen.copies;
     let db: &VDatabase = &gen.db;
     let probe_tree = tree_of(data.root_page)?;
-    let Some(copy) = copies.resident_ready(probe_tree) else {
-        return Ok(None);
+    let copy = match copies.resident_ready(probe_tree) {
+        Some(c) => c,
+        None => {
+            // Full-table CTE-PK-join scans (`rowid_range == (Some(i64::MIN), None)`) pay
+            // 2-competitive rent on scan 1 and buy/build on scan 2, strictly bounded by `room`.
+            if data.rowid_range == (Some(i64::MIN), None) {
+                if let Some(bought) = copies.for_statement(db, probe_tree, true)? {
+                    if copies.inner.keeps(probe_tree, &bought) {
+                        upkeep(&copies.inner, db, &bought, probe_tree, false)?;
+                    }
+                    match copies.resident_ready(probe_tree) {
+                        Some(ready) => ready,
+                        None => return Ok(None),
+                    }
+                } else {
+                    return Ok(None);
+                }
+            } else {
+                return Ok(None);
+            }
+        }
     };
     let mut link_trees = Vec::with_capacity(data.joins.len());
     for j in &data.joins {
@@ -5942,6 +5969,400 @@ pub(crate) fn pk_star_join_aggregate_resident(
         Err(LimboError::MemoryBudget(_)) => return Ok(None),
         Err(err) => return Err(err),
     };
+
+    // Fast path for single-link PK-join Top-N grouped CTEs (`WITH t AS (SELECT fk, AGG(v) FROM
+    // fact WHERE ... GROUP BY fk) SELECT dim.col, t.agg FROM t JOIN dim ON dim.pk = t.fk ORDER BY
+    // t.agg DESC LIMIT N`): aggregate `fact` in parallel via `try_run_dense_int_single_agg_raw`,
+    // heapify groups in O(G), and probe ONLY the top batches of PKs in `dim` until `top_n` rows
+    // match `dim` (zero full-table dimension scan, exact missing-PK hole handling).
+    if let (Some(top_n), [join], [ltree], [Some((0, Some(probe_key_col)))], [agg_src_opt]) = (
+        data.result_top_n,
+        data.joins.as_slice(),
+        link_trees.as_slice(),
+        link_probe_srcs
+            .first()
+            .map(|&(t, c)| Some((t, Some(c))))
+            .as_slice(),
+        agg_srcs.as_slice(),
+    ) {
+        let group_key_is_probe_fk = group_srcs.first() == Some(&(0, Some(*probe_key_col)))
+            && group_srcs
+                .iter()
+                .skip(1)
+                .all(|&(tbl, col)| tbl == 1 && col.is_some());
+        let agg_slot = group_srcs.len();
+        let single_dense_agg: Option<Agg> = match agg_src_opt {
+            None => Some(Agg::Count),
+            Some((0, Some(c), Aggregate::Count(_))) => Some(Agg::CountOf(*c)),
+            Some((0, Some(c), Aggregate::Sum(_))) if sums == crate::RealSums::Exact => {
+                Some(Agg::Sum(*c))
+            }
+            Some((0, Some(c), Aggregate::Avg(_))) if sums == crate::RealSums::Exact => {
+                Some(Agg::Avg(*c))
+            }
+            _ => None,
+        };
+        let binary_ok = |k: &crate::types::KeyInfo| {
+            matches!(
+                k.collation,
+                crate::translate::collate::CollationSeq::Binary
+                    | crate::translate::collate::CollationSeq::Unset
+            )
+        };
+        let order_spec: Option<(bool, bool, bool)> =
+            if let Some(&(s0, k0)) = data.result_order.first() {
+                if (s0 == 0 || s0 == agg_slot) && data.result_order.len() <= 2 && binary_ok(&k0) {
+                    let tie_desc = if let Some(&(s1, k1)) = data.result_order.get(1) {
+                        if (s1 == 0 || s1 == agg_slot) && s1 != s0 && binary_ok(&k1) {
+                            Some(k1.sort_order == amphora_engine_parser::ast::SortOrder::Desc)
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some(data.group_order.first().is_some_and(|gk| {
+                            gk.sort_order == amphora_engine_parser::ast::SortOrder::Desc
+                        }))
+                    };
+                    tie_desc.map(|td| {
+                        (
+                            s0 == agg_slot,
+                            k0.sort_order == amphora_engine_parser::ast::SortOrder::Desc,
+                            td,
+                        )
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let mapped_having: Option<Vec<Filter>> = if data.having_filters.is_empty() {
+            Some(Vec::new())
+        } else {
+            predicates_to_filters(&data.having_filters)
+                .ok()
+                .and_then(|fs| {
+                    let mut out = Vec::with_capacity(fs.len());
+                    for f in fs {
+                        let remap = |c: usize| -> Option<usize> {
+                            if c == 0 {
+                                Some(0)
+                            } else if c == agg_slot {
+                                Some(1)
+                            } else {
+                                None
+                            }
+                        };
+                        match f {
+                            Filter::Cmp { col, op, lit } => out.push(Filter::Cmp {
+                                col: remap(col)?,
+                                op,
+                                lit,
+                            }),
+                            Filter::IsNull(col) => out.push(Filter::IsNull(remap(col)?)),
+                            Filter::NotNull(col) => out.push(Filter::NotNull(remap(col)?)),
+                        }
+                    }
+                    Some(out)
+                })
+        };
+        if let (
+            true,
+            Some(single_agg),
+            Some((primary_is_agg, primary_desc, tie_desc)),
+            Some(having),
+        ) = (
+            group_key_is_probe_fk,
+            single_dense_agg,
+            order_spec,
+            mapped_having,
+        ) {
+            let dense_q = Query {
+                filters: filters.clone(),
+                group: vec![*probe_key_col],
+                aggs: vec![single_agg],
+                budget: statement_memory,
+                keys: key_range.clone(),
+            };
+            let dense_plan = Plan {
+                granules: granules.clone(),
+                query: &dense_q,
+            };
+            if let Ok(Some((agg_out, agg_counts))) = dense_plan.try_run_dense_int_single_agg_raw(
+                program.connection.parallel_mode(),
+                sums,
+                &budget,
+                &having,
+            ) {
+                if top_n == 0 {
+                    if let Some(shared) = shared_txn {
+                        let mut guard = shared.lock();
+                        let txn = guard.as_mut().ok_or_else(ended)?;
+                        db.v.keep_read(txn, probe_tree, None, None)?;
+                        db.v.keep_read(txn, *ltree, None, None)?;
+                    } else if let Some(own) = own_snap {
+                        own.close()?;
+                    }
+                    count_copy(copies, &agg_counts, &sources);
+                    return Ok(Some((Vec::new(), agg_counts.selected)));
+                }
+                let dim_cols: Vec<usize> =
+                    group_srcs.iter().skip(1).filter_map(|&(_, c)| c).collect();
+                let link_reals = schema_reals_for_root(program, join.root_page);
+
+                enum AggScalar {
+                    Int(i64),
+                    Real(f64),
+                }
+                impl AggScalar {
+                    fn cmp_val(&self, other: &Self) -> std::cmp::Ordering {
+                        match (self, other) {
+                            (Self::Int(a), Self::Int(b)) => a.cmp(b),
+                            (Self::Real(a), Self::Real(b)) => {
+                                order(&Cell::Real(*a), &Cell::Real(*b))
+                            }
+                            _ => std::cmp::Ordering::Equal,
+                        }
+                    }
+                    fn into_value(self) -> Value {
+                        match self {
+                            Self::Int(i) => Value::from_i64(i),
+                            Self::Real(f) => Value::from_f64(f),
+                        }
+                    }
+                }
+                struct BestGroup {
+                    key: i64,
+                    val: AggScalar,
+                    primary_is_agg: bool,
+                    primary_desc: bool,
+                    tie_desc: bool,
+                }
+                impl BestGroup {
+                    fn cmp_best(&self, other: &Self) -> std::cmp::Ordering {
+                        let p = if self.primary_is_agg {
+                            self.val.cmp_val(&other.val)
+                        } else {
+                            self.key.cmp(&other.key)
+                        };
+                        let p = if self.primary_desc { p.reverse() } else { p };
+                        if p.is_ne() {
+                            return p;
+                        }
+                        let s = if self.primary_is_agg {
+                            self.key.cmp(&other.key)
+                        } else {
+                            self.val.cmp_val(&other.val)
+                        };
+                        if self.tie_desc {
+                            s.reverse()
+                        } else {
+                            s
+                        }
+                    }
+                }
+                impl PartialEq for BestGroup {
+                    fn eq(&self, other: &Self) -> bool {
+                        self.cmp_best(other) == std::cmp::Ordering::Equal
+                    }
+                }
+                impl Eq for BestGroup {}
+                impl PartialOrd for BestGroup {
+                    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                        Some(self.cmp(other))
+                    }
+                }
+                impl Ord for BestGroup {
+                    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                        // Max-heap on reversed `cmp_best` pops the BEST group first in O(log G).
+                        self.cmp_best(other).reverse()
+                    }
+                }
+
+                let entries: Vec<BestGroup> = match agg_out {
+                    DenseSingleAggOut::IntPairs(ps) => ps
+                        .into_iter()
+                        .map(|(key, v)| BestGroup {
+                            key,
+                            val: AggScalar::Int(v),
+                            primary_is_agg,
+                            primary_desc,
+                            tie_desc,
+                        })
+                        .collect(),
+                    DenseSingleAggOut::RealPairs(ps) => ps
+                        .into_iter()
+                        .map(|(key, v)| BestGroup {
+                            key,
+                            val: AggScalar::Real(v),
+                            primary_is_agg,
+                            primary_desc,
+                            tie_desc,
+                        })
+                        .collect(),
+                };
+                // Floyd O(G) heapify — avoids sorting all G groups when only `top_n` are needed.
+                let mut heap = std::collections::BinaryHeap::from(entries);
+                let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(top_n);
+                let mut decode_failed = false;
+
+                while out_rows.len() < top_n && !heap.is_empty() {
+                    let want_now = top_n.saturating_sub(out_rows.len());
+                    let mut batch: Vec<BestGroup> = Vec::with_capacity(want_now);
+                    let mut pks: Vec<i64> = Vec::with_capacity(want_now);
+                    for _ in 0..want_now {
+                        let Some(item) = heap.pop() else {
+                            break;
+                        };
+                        pks.push(item.key);
+                        batch.push(item);
+                    }
+                    pks.sort_unstable();
+                    pks.dedup();
+                    let mut found: rustc_hash::FxHashMap<i64, Vec<Value>> =
+                        rustc_hash::FxHashMap::with_capacity_and_hasher(
+                            pks.len(),
+                            Default::default(),
+                        );
+                    let mut decode_err: Option<LimboError> = None;
+                    super::version::scan_versioned_rowid_list_raw(
+                        db,
+                        &snap,
+                        *ltree,
+                        &pks,
+                        |rowid, payload| {
+                            use crate::vdbe::row_header::{locate_raw_column, RawColumn};
+                            let mut vals = Vec::with_capacity(dim_cols.len());
+                            for &c in &dim_cols {
+                                if join.rowid_alias == Some(c) {
+                                    vals.push(Value::from_i64(rowid));
+                                    continue;
+                                }
+                                match locate_raw_column(payload, c) {
+                                    Ok(RawColumn::Null | RawColumn::PastEnd) => {
+                                        vals.push(Value::Null);
+                                    }
+                                    Ok(RawColumn::Text(bytes)) => {
+                                        match std::str::from_utf8(bytes) {
+                                            Ok(s) => vals.push(Value::build_text(s.to_owned())),
+                                            Err(_) => {
+                                                decode_err = Some(LimboError::Corrupt(
+                                                    "non-utf8 text in star join link".into(),
+                                                ));
+                                                return Ok(false);
+                                            }
+                                        }
+                                    }
+                                    Ok(RawColumn::Numeric {
+                                        serial_type,
+                                        data: raw,
+                                    }) => {
+                                        let decoded_int: Option<i64> = match serial_type {
+                                            8 => Some(0),
+                                            9 => Some(1),
+                                            1 => raw
+                                                .first()
+                                                .map(|&b| i64::from(i8::from_be_bytes([b]))),
+                                            2 => <[u8; 2]>::try_from(raw)
+                                                .ok()
+                                                .map(|b| i64::from(i16::from_be_bytes(b))),
+                                            3 => {
+                                                <[u8; 3]>::try_from(raw).ok().map(|[b0, b1, b2]| {
+                                                    let sign =
+                                                        if (b0 & 0x80) != 0 { 0xff } else { 0x00 };
+                                                    i64::from(i32::from_be_bytes([
+                                                        sign, b0, b1, b2,
+                                                    ]))
+                                                })
+                                            }
+                                            4 => <[u8; 4]>::try_from(raw)
+                                                .ok()
+                                                .map(|b| i64::from(i32::from_be_bytes(b))),
+                                            5 => <[u8; 6]>::try_from(raw).ok().map(
+                                                |[b0, b1, b2, b3, b4, b5]| {
+                                                    let sign =
+                                                        if (b0 & 0x80) != 0 { 0xff } else { 0x00 };
+                                                    i64::from_be_bytes([
+                                                        sign, sign, b0, b1, b2, b3, b4, b5,
+                                                    ])
+                                                },
+                                            ),
+                                            6 => <[u8; 8]>::try_from(raw)
+                                                .ok()
+                                                .map(i64::from_be_bytes),
+                                            _ => None,
+                                        };
+                                        let v = if let Some(i) = decoded_int {
+                                            if link_reals.contains(&c) {
+                                                Value::from_f64(i as f64)
+                                            } else {
+                                                Value::from_i64(i)
+                                            }
+                                        } else if serial_type == 7 {
+                                            let Ok(b) = <[u8; 8]>::try_from(raw) else {
+                                                decode_err = Some(LimboError::Corrupt(
+                                                    "truncated f64 in star join link".into(),
+                                                ));
+                                                return Ok(false);
+                                            };
+                                            Value::from_f64(f64::from_be_bytes(b))
+                                        } else {
+                                            decode_err = Some(LimboError::Corrupt(
+                                                "unexpected numeric serial type in star join link"
+                                                    .into(),
+                                            ));
+                                            return Ok(false);
+                                        };
+                                        vals.push(v);
+                                    }
+                                    Ok(RawColumn::Blob) => {
+                                        decode_err = Some(LimboError::InternalError(
+                                            "blob column in pk star join".into(),
+                                        ));
+                                        return Ok(false);
+                                    }
+                                    Err(e) => {
+                                        decode_err = Some(e);
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                            found.insert(rowid, vals);
+                            Ok(true)
+                        },
+                    )?;
+                    if decode_err.is_some() {
+                        decode_failed = true;
+                        break;
+                    }
+                    for item in batch {
+                        if let Some(dim_vals) = found.remove(&item.key) {
+                            let mut row = Vec::with_capacity(group_srcs.len().saturating_add(1));
+                            row.push(Value::from_i64(item.key));
+                            row.extend(dim_vals);
+                            row.push(item.val.into_value());
+                            out_rows.push(row);
+                            if out_rows.len() >= top_n {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !decode_failed {
+                    if let Some(shared) = shared_txn {
+                        let mut guard = shared.lock();
+                        let txn = guard.as_mut().ok_or_else(ended)?;
+                        db.v.keep_read(txn, probe_tree, None, None)?;
+                        db.v.keep_read(txn, *ltree, None, None)?;
+                    } else if let Some(own) = own_snap {
+                        own.close()?;
+                    }
+                    count_copy(copies, &agg_counts, &sources);
+                    return Ok(Some((out_rows, agg_counts.selected)));
+                }
+            }
+        }
+    }
 
     // Collect surviving `(g_idx, row_idx)` probe positions in exact ascending rowid order.
     let mut probe_rows: Vec<(usize, usize)> = Vec::new();
@@ -6480,6 +6901,20 @@ fn read(ctx: &ReadCtx<'_>, q: &Query) -> Result<(Handed, bool)> {
             let budget = MemoryBudget::new(q.budget);
             let (_, _, blocks) = copy.columns.shape();
             let gen_id = copy.columns.live().into_iter().max();
+            let post = if !data.having_filters.is_empty()
+                || (data.result_top_n.is_some() && !data.result_order.is_empty())
+            {
+                predicates_to_filters(&data.having_filters)
+                    .ok()
+                    .map(|having| PostAgg {
+                        having,
+                        result_order: data.result_order.clone(),
+                        result_top_n: data.result_top_n,
+                        group_order: data.group_order.clone(),
+                    })
+            } else {
+                None
+            };
             let scan = OnCores {
                 cache: &copy.cache,
                 zone_maps: &copy.zone_maps,
@@ -6490,6 +6925,7 @@ fn read(ctx: &ReadCtx<'_>, q: &Query) -> Result<(Handed, bool)> {
                 sums: connection.real_sums(),
                 costs: &connection.morsel_costs,
                 budget: &budget,
+                post,
                 declined: std::cell::Cell::new(false),
                 zone_map_refused: std::cell::Cell::new(false),
             };
