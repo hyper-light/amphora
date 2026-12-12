@@ -753,10 +753,13 @@ impl PgTransport {
         }
     }
 
-    /// Waits for the client's next bytes while the parked session holds zero heap buffer: TCP and
-    /// Unix domain sockets await readiness and complete one `PQ_RECV_BUFFER_SIZE` read into a
-    /// shard-pooled buffer ([`read_when_ready`]); shared-memory rings read into `peek`; TLS awaits
-    /// readiness.
+    /// Waits for the client's next bytes while the parked session holds zero heap buffer: on Linux,
+    /// plaintext TCP completes an `IORING_OP_RECV` of at most `WAKE_PEEK_BYTES` (128 B) into inline
+    /// `peek` (falling back to `EpollDriver` when `io_uring` is unavailable; when `peek` fills, the
+    /// session drains further bytes with `try_read(inbox.spare())`); non-Linux plaintext TCP and Unix
+    /// domain sockets await readiness and complete one read into `peek` or a shard-pooled
+    /// `PQ_RECV_BUFFER_SIZE` buffer ([`read_when_ready`]); shared-memory rings read into `peek`;
+    /// TLS awaits readiness.
     async fn wait_readable(
         &mut self,
         peek: &mut [u8],
@@ -1759,29 +1762,24 @@ async fn drive_pg_session(
             conn.write(&out).await.map_err(map_tls_err)?;
             out.clear();
             fences.cycle = 0;
-            request.over(true, std::mem::take(&mut fences.waited_ns));
-            park(
-                &mut inbox,
-                &mut held,
-                &mut out,
-                &mut out_held,
-                &mut fences,
-                conn,
+            if let Some(leaving) = finish_turn_and_maybe_migrate(
+                true,
+                total,
+                true,
+                &mut request,
+                TurnBuffers {
+                    inbox: &mut inbox,
+                    held: &mut held,
+                    out: &mut out,
+                    out_held: &mut out_held,
+                    fences: &mut fences,
+                },
+                &mut transport,
                 session,
-            );
-            drive = Drive::Await(total);
-            if let Some(placement) = request.placement
-                && let Some(target) = placement.shed_target()
-                && session.can_migrate()
-                && let Some(transport) = transport.take()
-            {
-                return Ok(Leaving {
-                    transport,
-                    placement,
-                    target,
-                    total,
-                });
+            ) {
+                return Ok(leaving);
             }
+            drive = Drive::Await(total);
             continue 'session;
         }
         fences.answered(&out, at);
@@ -2093,32 +2091,26 @@ async fn drive_pg_session(
                         continue 'session;
                     }
                 }
-                request.over(whole, std::mem::take(&mut fences.waited_ns));
-                park(
-                    &mut inbox,
-                    &mut held,
-                    &mut out,
-                    &mut out_held,
-                    &mut fences,
-                    conn,
+                let can_migrate =
+                    inbox.is_empty() && fences.waits.is_empty() && auth_timer.is_none();
+                if let Some(leaving) = finish_turn_and_maybe_migrate(
+                    whole,
+                    total,
+                    can_migrate,
+                    &mut request,
+                    TurnBuffers {
+                        inbox: &mut inbox,
+                        held: &mut held,
+                        out: &mut out,
+                        out_held: &mut out_held,
+                        fences: &mut fences,
+                    },
+                    &mut transport,
                     session,
-                );
-                drive = Drive::Await(total);
-                if inbox.is_empty()
-                    && fences.waits.is_empty()
-                    && auth_timer.is_none()
-                    && let Some(placement) = request.placement
-                    && let Some(target) = placement.shed_target()
-                    && session.can_migrate()
-                    && let Some(transport) = transport.take()
-                {
-                    return Ok(Leaving {
-                        transport,
-                        placement,
-                        target,
-                        total,
-                    });
+                ) {
+                    return Ok(leaving);
                 }
+                drive = Drive::Await(total);
             }
             Next::StartTls | Next::StartDirectTls => {
                 let direct = matches!(effective_next, Next::StartDirectTls);
@@ -2467,6 +2459,53 @@ async fn wait_readable_or_durable(
     let took = now_ns().saturating_sub(began);
     fences.waited_ns = fences.waited_ns.saturating_add(took);
     outcome
+}
+
+struct TurnBuffers<'a, 'b> {
+    inbox: &'a mut Inbox,
+    held: &'a mut Option<ShardCharge<'b>>,
+    out: &'a mut Vec<u8>,
+    out_held: &'a mut Option<ShardCharge<'b>>,
+    fences: &'a mut Fences,
+}
+
+/// Closes one answered request turn, parks idle session buffers, and returns a [`Leaving`] handoff
+/// when the shard's [`SocketPlacement`] wants to migrate this session to a target shard.
+fn finish_turn_and_maybe_migrate(
+    whole: bool,
+    total: usize,
+    can_migrate: bool,
+    request: &mut Request,
+    bufs: TurnBuffers<'_, '_>,
+    transport: &mut Option<PgTransport>,
+    session: &mut Session,
+) -> Option<Leaving> {
+    request.over(whole, std::mem::take(&mut bufs.fences.waited_ns));
+    if let Some(conn) = transport.as_mut() {
+        park(
+            bufs.inbox,
+            bufs.held,
+            bufs.out,
+            bufs.out_held,
+            bufs.fences,
+            conn,
+            session,
+        );
+    }
+    if can_migrate
+        && let Some(placement) = request.placement
+        && let Some(target) = placement.shed_target()
+        && session.can_migrate()
+        && let Some(transport) = transport.take()
+    {
+        return Some(Leaving {
+            transport,
+            placement,
+            target,
+            total,
+        });
+    }
+    None
 }
 
 /// A session about to wait holds no buffer it is not using (AC-MB.1.2): the receive buffer and

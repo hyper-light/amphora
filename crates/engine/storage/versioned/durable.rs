@@ -16221,11 +16221,12 @@ mod seal_settlement_tests {
         let writes_before = db.v.clock.publish_gate_writes();
         let open_snap = db.snapshot().unwrap();
         assert!(open_snap.start >= ts_v1);
-        let (pin_slot, pin_snap) =
+        let pin =
             db.v.clock
                 .snapshot_at(open_snap.start)
                 .unwrap()
                 .expect("snapshot_at must pin newly visible parallel ts");
+        let pin_snap = pin.snapshot();
         assert_eq!(db.v.clock.publish_gate_writes(), writes_before);
 
         // Overwrite `hot` 80 times in parallel commits interleaved with lock-free seals & GC.
@@ -16266,7 +16267,7 @@ mod seal_settlement_tests {
 
         // Release `pin_snap`: now GC reclaims past `ts_v1`, and `snapshot_at(ts_v1)` returns None.
         let pinned_ts = pin_snap.start;
-        db.v.clock.close_snapshot_slot(pin_slot);
+        drop(pin);
         db.flush_durable_through(db.v.clock.newest_committed())
             .unwrap();
         let _ = db.v.collect(&mut d).unwrap();

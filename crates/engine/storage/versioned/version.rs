@@ -7019,14 +7019,14 @@ impl Clock {
     }
 
     /// A read-only snapshot of the commits published through `ts`, a point the caller already
-    /// holds that newer commits may have passed, on its own slot: close it with
-    /// [`Clock::close_snapshot_slot`]. The slot is leased, so no [`Clock::close`] of another
-    /// snapshot begun at the same timestamp can take it, and closing it takes no other. `None`
-    /// when `ts` isn't published yet or version reclamation passed it: the pin is checked
-    /// against `reclaimed_floor` after it is stored, `SeqCst` Dekker-paired with
-    /// `Clock::advance_gc_floor` as a durable read pin's is. The snapshot reads versions only;
-    /// it is not checked against dropped validation history.
-    pub fn snapshot_at(&self, ts: Ts) -> Result<Option<(usize, Snapshot)>> {
+    /// holds that newer commits may have passed, pinned on its own leased slot. Dropping the
+    /// returned [`SnapshotPin`] releases that exact leased slot on this [`Clock`] automatically,
+    /// so no [`Clock::close`] of another snapshot begun at the same timestamp can take it and
+    /// closing it takes no other. `None` when `ts` isn't published yet or version reclamation
+    /// passed it: the pin is checked against `reclaimed_floor` after it is stored, `SeqCst`
+    /// Dekker-paired with `Clock::advance_gc_floor` as a durable read pin's is. The snapshot reads
+    /// versions only; it is not checked against dropped validation history.
+    pub fn snapshot_at(&self, ts: Ts) -> Result<Option<SnapshotPin>> {
         let _ = self.seal_if_dirty();
         if ts > self.visible.load(Ordering::Acquire) {
             return Ok(None);
@@ -7044,7 +7044,11 @@ impl Clock {
             self.snap_workers.release_read_snapshot_slot(slot);
             return Ok(None);
         }
-        Ok(Some((slot, Snapshot { start, own: None })))
+        Ok(Some(SnapshotPin {
+            workers: Arc::clone(&self.snap_workers),
+            slot,
+            snapshot: Snapshot { start, own: None },
+        }))
     }
 
     /// Pins a lightweight read-only durable snapshot (`Access::Read`) into a hinted `WorkerSlot`
@@ -24394,6 +24398,40 @@ pub(crate) fn scan_versioned_rowid_list_raw(
     Ok(())
 }
 
+/// Owned RAII guard for a read-only snapshot acquired at a specific timestamp via
+/// [`Clock::snapshot_at`]. Dropping it releases its exact leased worker slot on the originating
+/// [`Clock`], preventing slot leaks and holding back GC strictly for its lifetime.
+#[must_use = "dropping a SnapshotPin immediately releases the snapshot pin"]
+pub struct SnapshotPin {
+    workers: Arc<WorkerTable>,
+    slot: usize,
+    snapshot: Snapshot,
+}
+
+impl SnapshotPin {
+    /// The pinned read-only snapshot.
+    #[inline]
+    #[must_use]
+    pub fn snapshot(&self) -> Snapshot {
+        self.snapshot
+    }
+}
+
+impl std::fmt::Debug for SnapshotPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotPin")
+            .field("slot", &self.slot)
+            .field("snapshot", &self.snapshot)
+            .finish()
+    }
+}
+
+impl Drop for SnapshotPin {
+    fn drop(&mut self) {
+        self.workers.release_read_snapshot_slot(self.slot);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -29998,5 +30036,83 @@ mod kept_write_sets {
         );
         let mut d = Descender::new();
         v.abort(txn, &mut d).unwrap();
+    }
+
+    /// REV-L117-L120 P2 #7: dropping a `SnapshotPin` returned by public `Clock::snapshot_at`
+    /// releases its exact leased worker slot without disturbing sibling pins at the same timestamp
+    /// or leaking slots across repeated acquisitions past `WorkerTable::capacity()`.
+    #[test]
+    fn w20b_snapshot_at_pin_drop_releases_exact_leased_slot() {
+        let v = Versioned::new(64, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b))).unwrap();
+        let tree0 = v.tree(0).unwrap();
+        let mut d = Descender::new();
+
+        let mut t1 = v.clock.begin().unwrap();
+        tree0
+            .put(&v.pool, &mut d, &v.clock, &mut t1, b"k", b"v1")
+            .unwrap();
+        let ts1 = v.commit(t1, &mut d).unwrap();
+
+        let regular = v.clock.snapshot().unwrap();
+        assert_eq!(regular.start, ts1);
+        let pin_a = v
+            .clock
+            .snapshot_at(ts1)
+            .unwrap()
+            .expect("snapshot_at must pin ts1");
+        let pin_b = v
+            .clock
+            .snapshot_at(ts1)
+            .unwrap()
+            .expect("second snapshot_at must acquire its own leased slot");
+        assert_eq!(pin_a.snapshot().start, ts1);
+        assert_eq!(pin_b.snapshot().start, ts1);
+        assert_ne!(pin_a.slot, pin_b.slot);
+
+        let mut t2 = v.clock.begin().unwrap();
+        tree0
+            .put(&v.pool, &mut d, &v.clock, &mut t2, b"k", b"v2")
+            .unwrap();
+        let ts2 = v.commit(t2, &mut d).unwrap();
+        assert!(ts2 > ts1);
+
+        // Closing the regular snapshot leaves both leased pins intact.
+        v.clock.close(regular.start);
+        assert_eq!(v.clock.low_watermark(), ts1);
+
+        // Dropping `pin_a` releases only `pin_a`'s slot; `pin_b` still pins `ts1`.
+        let freed_slot = pin_a.slot;
+        let held_slot = pin_b.slot;
+        drop(pin_a);
+        assert_eq!(v.clock.low_watermark(), ts1);
+        assert!(
+            !v.clock.snap_workers.slot(freed_slot).unwrap().is_in_use(),
+            "dropping pin_a must release its exact leased slot"
+        );
+        assert!(
+            v.clock.snap_workers.slot(held_slot).unwrap().is_in_use(),
+            "dropping pin_a must not release pin_b's leased slot"
+        );
+
+        // Dropping `pin_b` releases the final pin so low_watermark advances to `ts2`.
+        drop(pin_b);
+        assert!(!v.clock.snap_workers.slot(held_slot).unwrap().is_in_use());
+        assert!(
+            v.clock.low_watermark() >= ts2,
+            "after dropping all SnapshotPins, GC floor must advance past ts1"
+        );
+
+        // Acquiring and dropping strictly more SnapshotPins than WorkerTable capacity must never
+        // exhaust worker slots.
+        let rounds = v.clock.snap_workers.capacity().saturating_add(16);
+        for _ in 0..rounds {
+            let pin = v
+                .clock
+                .snapshot_at(ts2)
+                .unwrap()
+                .expect("snapshot_at must succeed without leaking slots");
+            assert_eq!(pin.snapshot().start, ts2);
+            drop(pin);
+        }
     }
 }

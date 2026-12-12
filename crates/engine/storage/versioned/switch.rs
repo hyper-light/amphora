@@ -370,8 +370,10 @@ impl Drop for Generation {
 /// A read snapshot [`Storage::hold_snapshot_at`] pinned on one generation; dropping it closes the
 /// snapshot on that generation, whichever generation is active by then.
 pub struct HeldSnapshot {
+    // Field order matters: `_pin` drops before `gen` so the worker slot is released while the
+    // owning `Generation` is still alive.
+    _pin: super::version::SnapshotPin,
     gen: Arc<Generation>,
-    slot: usize,
 }
 
 impl HeldSnapshot {
@@ -379,12 +381,6 @@ impl HeldSnapshot {
     #[must_use]
     pub fn gen_id(&self) -> u64 {
         self.gen.gen_id
-    }
-}
-
-impl Drop for HeldSnapshot {
-    fn drop(&mut self) {
-        self.gen.db.v.clock.close_snapshot_slot(self.slot);
     }
 }
 
@@ -1081,10 +1077,10 @@ impl Storage {
         if gen.gen_id != gen_id {
             return Ok(None);
         }
-        let Some((slot, _)) = gen.db.v.clock.snapshot_at(ts)? else {
+        let Some(pin) = gen.db.v.clock.snapshot_at(ts)? else {
             return Ok(None);
         };
-        Ok(Some(HeldSnapshot { gen, slot }))
+        Ok(Some(HeldSnapshot { _pin: pin, gen }))
     }
 
     /// Wait-free guard to the active published generation's [`VDatabase`].
@@ -2708,9 +2704,9 @@ impl Opening {
 /// (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.2).
 struct SpeculativeActive {
     snap: Snapshot,
-    /// The slot a capture pinned at a held point owns ([`Clock::snapshot_at`]); `None` for one
+    /// RAII pin a capture acquired at a held point ([`Clock::snapshot_at`]); `None` for one
     /// pinned at what is published now, closed by its start.
-    slot: Option<usize>,
+    pin: Option<super::version::SnapshotPin>,
     overlay: SharedSpeculative,
     root_savepoint: OverlaySavepoint,
     statements: Vec<(OverlaySavepoint, Mark)>,
@@ -2720,10 +2716,9 @@ struct SpeculativeActive {
 }
 
 impl SpeculativeActive {
-    fn close_snapshot(&self, db: &VDatabase) {
-        match self.slot {
-            Some(slot) => db.v.clock.close_snapshot_slot(slot),
-            None => db.close_snapshot(self.snap),
+    fn close_snapshot(&mut self, db: &VDatabase) {
+        if self.pin.take().is_none() {
+            db.close_snapshot(self.snap);
         }
     }
 }
@@ -3257,7 +3252,7 @@ impl Drop for Switch {
                 }
                 ReadOnlySnapPin::BorrowedClosure => {}
             },
-            ActiveTx::Speculative(spec) => {
+            ActiveTx::Speculative(mut spec) => {
                 let _ = spec.overlay.lock().take();
                 spec.close_snapshot(db);
             }
@@ -3600,18 +3595,19 @@ impl Switch {
         }
         let gen = self.current_gen();
         let gen_id = gen.gen_id;
-        let (snap, slot) = match at {
+        let (snap, pin) = match at {
             None => (gen.db.snapshot()?, None),
             Some((held_gen, _)) if held_gen != gen_id => return Ok(None),
             Some((_, ts)) => {
-                let Some((slot, snap)) = gen.db.v.clock.snapshot_at(ts)? else {
+                let Some(pin) = gen.db.v.clock.snapshot_at(ts)? else {
                     return Ok(None);
                 };
+                let snap = pin.snapshot();
                 if gen.db.header_at(snap.start).schema_cookie != gen.db.schema_cookie() {
-                    gen.db.v.clock.close_snapshot_slot(slot);
+                    drop(pin);
                     return Ok(None);
                 }
-                (snap, Some(slot))
+                (snap, Some(pin))
             }
         };
         let base_header = gen.db.header_at(snap.start);
@@ -3630,7 +3626,7 @@ impl Switch {
         let shared: SharedSpeculative = Arc::new(Mutex::new(Some(overlay)));
         state.tx = ActiveTx::Speculative(Box::new(SpeculativeActive {
             snap,
-            slot,
+            pin,
             overlay: Arc::clone(&shared),
             root_savepoint,
             statements: Vec::new(),
@@ -3671,7 +3667,7 @@ impl Switch {
         dialect_next_oid: u32,
     ) -> Result<ResolvedCommit> {
         self.validate_commit_verdict(conn)?;
-        let (spec, pinned_write_trees, unpinned_shard) = {
+        let (mut spec, pinned_write_trees, unpinned_shard) = {
             let mut state = self.lock_state();
             if !matches!(state.tx, ActiveTx::Speculative(_)) {
                 return Err(LimboError::TxError(
@@ -3716,7 +3712,7 @@ impl Switch {
     /// any local redo `advance_pg_next_oid` write, and returning the highest `spent_pg_next_oid`
     /// observed (`§1.2`).
     pub fn abort_speculative(&self, dialect_next_oid: u32) -> Result<u32> {
-        let (spec, pinned_write_trees, unpinned_shard) = {
+        let (mut spec, pinned_write_trees, unpinned_shard) = {
             let mut state = self.lock_state();
             if !matches!(state.tx, ActiveTx::Speculative(_)) {
                 return Err(LimboError::TxError(

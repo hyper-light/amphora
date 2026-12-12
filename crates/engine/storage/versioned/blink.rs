@@ -50,7 +50,10 @@ pub const MAX_LEVELS: usize = 32;
 /// root splits, the new root (the module's comment). What a pool's frames bound the writers by.
 pub const WRITER_LATCHES: usize = 3;
 
-/// Copies of inner pages a descender keeps at most; past it, it forgets them all.
+/// Combined inner-page entry cap one [`Descender`] keeps across raw page `copies`, parsed fast
+/// non-root `pages`, and per-tree `saved` root states (plus at most one active `root_entry`);
+/// past it, the descender clears the filled tier(s) so `copies.len() + pages.len() + saved.len()
+/// <= COPIES` always holds.
 const COPIES: usize = 1024;
 
 /// Most slots a [`CoreCoroScheduler`] holds: one bit each in its `u64` masks.
@@ -583,11 +586,26 @@ impl FastInnerCache {
         self.root_entry.insert(FastInnerPage::empty())
     }
 
+    #[inline]
+    fn cached_inner_count(&self) -> usize {
+        self.pages.len().saturating_add(self.saved.len())
+    }
+
     #[cold]
     #[inline(never)]
-    fn insert_empty_page_cold(&mut self, page: u64) -> &mut FastInnerPage {
-        if self.pages.len() >= COPIES {
+    fn insert_empty_page_cold(
+        &mut self,
+        page: u64,
+        raw_copies: &mut FxHashMap<u64, (u64, Vec<u8>)>,
+    ) -> &mut FastInnerPage {
+        if self.cached_inner_count().saturating_add(raw_copies.len()) >= COPIES {
             self.pages.clear();
+            if self.saved.len().saturating_add(raw_copies.len()) >= COPIES {
+                self.saved.clear();
+                if raw_copies.len() >= COPIES {
+                    raw_copies.clear();
+                }
+            }
         }
         self.pages.entry(page).or_insert_with(FastInnerPage::empty)
     }
@@ -611,16 +629,28 @@ impl FastInnerCache {
     }
 
     #[inline(always)]
-    fn sync_epoch(&mut self, tree_uid: u64, epoch: u64, root_page: u64) -> bool {
+    fn sync_epoch(
+        &mut self,
+        tree_uid: u64,
+        epoch: u64,
+        root_page: u64,
+        raw_copies: &mut FxHashMap<u64, (u64, Vec<u8>)>,
+    ) -> bool {
         if self.tree_uid == tree_uid && self.root_page == root_page && self.epoch == epoch {
             return false;
         }
-        self.sync_epoch_slow(tree_uid, epoch, root_page)
+        self.sync_epoch_slow(tree_uid, epoch, root_page, raw_copies)
     }
 
     #[cold]
     #[inline(never)]
-    fn sync_epoch_slow(&mut self, tree_uid: u64, epoch: u64, root_page: u64) -> bool {
+    fn sync_epoch_slow(
+        &mut self,
+        tree_uid: u64,
+        epoch: u64,
+        root_page: u64,
+        raw_copies: &mut FxHashMap<u64, (u64, Vec<u8>)>,
+    ) -> bool {
         if self.tree_uid != tree_uid {
             let outgoing = SavedTreeFast {
                 tree_uid: self.tree_uid,
@@ -643,8 +673,14 @@ impl FastInnerCache {
                 self.last_read_leaf = incoming.last_read_leaf;
                 self.last_write_leaf = incoming.last_write_leaf;
             } else {
-                if self.saved.len() >= COPIES {
+                if self.cached_inner_count().saturating_add(raw_copies.len()) >= COPIES {
                     self.saved.clear();
+                    if self.pages.len().saturating_add(raw_copies.len()) >= COPIES {
+                        self.pages.clear();
+                        if raw_copies.len() >= COPIES {
+                            raw_copies.clear();
+                        }
+                    }
                 }
                 self.saved.push(outgoing);
                 self.tree_uid = tree_uid;
@@ -784,14 +820,13 @@ impl Descender {
 
     #[cold]
     #[inline(never)]
-    fn init_fast_inner_cold(
-        &mut self,
+    fn init_fast_inner_slot_cold(
+        slot: &mut Option<Box<FastInnerCache>>,
         tree_uid: u64,
         epoch: u64,
         root_page: u64,
     ) -> &mut FastInnerCache {
-        self.fast_inner
-            .insert(Box::new(FastInnerCache::new(tree_uid, epoch, root_page)))
+        slot.insert(Box::new(FastInnerCache::new(tree_uid, epoch, root_page)))
     }
 
     #[inline]
@@ -938,8 +973,18 @@ impl Descender {
                     *existing = page_buf.to_vec();
                 }
             } else {
-                if self.copies.len() >= COPIES {
+                let fast_count = self
+                    .fast_inner
+                    .as_ref()
+                    .map_or(0, |cache| cache.cached_inner_count());
+                if self.copies.len().saturating_add(fast_count) >= COPIES {
                     self.copies.clear();
+                    if let Some(cache) = self.fast_inner.as_mut() {
+                        if cache.cached_inner_count() >= COPIES {
+                            cache.pages.clear();
+                            cache.saved.clear();
+                        }
+                    }
                 }
                 self.copies.insert(page, (version, page_buf.to_vec()));
             }
@@ -2689,11 +2734,12 @@ impl Tree {
         target_be: u64,
     ) -> Result<Option<LeafDescent>> {
         let root = self.root();
+        let raw_copies = &mut d.copies;
         let cache = match d.fast_inner.as_deref_mut() {
             Some(c) => c,
             None => {
                 let epoch = self.inner_epoch.load(Ordering::Acquire);
-                d.init_fast_inner_cold(self.uid, epoch, root)
+                Descender::init_fast_inner_slot_cold(&mut d.fast_inner, self.uid, epoch, root)
             }
         };
         if cache.tree_uid == self.uid && cache.root_page == root {
@@ -2716,11 +2762,11 @@ impl Tree {
             }
             let epoch = self.inner_epoch.load(Ordering::Acquire);
             if cache.epoch != epoch {
-                cache.sync_epoch_slow(self.uid, epoch, root);
+                cache.sync_epoch_slow(self.uid, epoch, root, raw_copies);
             }
         } else {
             let epoch = self.inner_epoch.load(Ordering::Acquire);
-            let epoch_changed = cache.sync_epoch_slow(self.uid, epoch, root);
+            let epoch_changed = cache.sync_epoch_slow(self.uid, epoch, root, raw_copies);
             if let Some(cached) = cache.last_read_leaf {
                 if cached.contains_bounds(target_be) && (cached.high_be.is_some() || !epoch_changed)
                 {
@@ -2757,7 +2803,7 @@ impl Tree {
                 } else {
                     let entry = match cache.pages.get_mut(&page) {
                         Some(existing) => existing,
-                        None => cache.insert_empty_page_cold(page),
+                        None => cache.insert_empty_page_cold(page, raw_copies),
                     };
                     if !ensure_fast_inner_page(pool, self.uid, page, vgen, entry)? {
                         cache.pages.remove(&page);
@@ -2817,11 +2863,12 @@ impl Tree {
         target_be: u64,
     ) -> Result<Option<(u64, Path, Fences)>> {
         let root = self.root();
+        let raw_copies = &mut d.copies;
         let cache = match d.fast_inner.as_deref_mut() {
             Some(c) => c,
             None => {
                 let epoch = self.inner_epoch.load(Ordering::Acquire);
-                d.init_fast_inner_cold(self.uid, epoch, root)
+                Descender::init_fast_inner_slot_cold(&mut d.fast_inner, self.uid, epoch, root)
             }
         };
         // Fast leaf-bounds check BEFORE touching `self.inner_epoch`: under B-link monotonicity
@@ -2843,11 +2890,11 @@ impl Tree {
             }
             let epoch = self.inner_epoch.load(Ordering::Acquire);
             if cache.epoch != epoch {
-                cache.sync_epoch_slow(self.uid, epoch, root);
+                cache.sync_epoch_slow(self.uid, epoch, root, raw_copies);
             }
         } else {
             let epoch = self.inner_epoch.load(Ordering::Acquire);
-            let epoch_changed = cache.sync_epoch_slow(self.uid, epoch, root);
+            let epoch_changed = cache.sync_epoch_slow(self.uid, epoch, root, raw_copies);
             if let Some(cached) = cache.last_leaf {
                 if cached.contains_bounds(target_be) && (cached.high_be.is_some() || !epoch_changed)
                 {
@@ -2879,7 +2926,7 @@ impl Tree {
                 } else {
                     let entry = match cache.pages.get_mut(&page) {
                         Some(existing) => existing,
-                        None => cache.insert_empty_page_cold(page),
+                        None => cache.insert_empty_page_cold(page, raw_copies),
                     };
                     if !ensure_fast_inner_page(pool, self.uid, page, vgen, entry)? {
                         cache.pages.remove(&page);
@@ -3239,11 +3286,12 @@ impl Tree {
         }
         let root = self.root();
         let epoch = self.inner_epoch.load(Ordering::Acquire);
+        let raw_copies = &mut d.copies;
         let cache = match d.fast_inner.as_deref_mut() {
             Some(c) => c,
-            None => d.init_fast_inner_cold(self.uid, epoch, root),
+            None => Descender::init_fast_inner_slot_cold(&mut d.fast_inner, self.uid, epoch, root),
         };
-        cache.sync_epoch(self.uid, epoch, root);
+        cache.sync_epoch(self.uid, epoch, root, raw_copies);
         let vgen = cache.validation_gen;
 
         let root_ok = {
@@ -3310,7 +3358,7 @@ impl Tree {
                 } else {
                     let entry = match cache.pages.get_mut(&page) {
                         Some(existing) => existing,
-                        None => cache.insert_empty_page_cold(page),
+                        None => cache.insert_empty_page_cold(page, raw_copies),
                     };
                     if !ensure_fast_inner_page(pool, self.uid, page, vgen, entry)? {
                         cache.pages.remove(&page);
@@ -3416,7 +3464,7 @@ impl Tree {
                 let routed = loop {
                     let entry = match cache.pages.get_mut(&p.page) {
                         Some(existing) => existing,
-                        None => cache.insert_empty_page_cold(p.page),
+                        None => cache.insert_empty_page_cold(p.page, raw_copies),
                     };
                     if !ensure_fast_inner_page(pool, self.uid, p.page, vgen, entry)? {
                         cache.pages.remove(&p.page);
@@ -7429,5 +7477,38 @@ mod tests {
                 .as_deref(),
             Some(val_h.as_slice())
         );
+    }
+
+    /// REV-L117-L120 P4: combined inner-page entries across `copies` + `fast_inner.pages` +
+    /// `fast_inner.saved` never exceed `COPIES`.
+    #[test]
+    fn w20b_descender_combined_copies_pages_saved_respects_copies_bound() {
+        let mut d = Descender::new();
+        for p in 0..(COPIES / 2) as u64 {
+            d.copies.insert(p, (1, vec![0u8; page::PAGE_SIZE]));
+        }
+        let cache = Descender::init_fast_inner_slot_cold(&mut d.fast_inner, 1, 0, 1);
+        for p in 0..(COPIES * 2) as u64 {
+            let _ = cache.insert_empty_page_cold(p, &mut d.copies);
+            let total = d.copies.len() + cache.pages.len() + cache.saved.len();
+            assert!(
+                total <= COPIES,
+                "insert_empty_page_cold exceeded COPIES: copies={} pages={} saved={}",
+                d.copies.len(),
+                cache.pages.len(),
+                cache.saved.len()
+            );
+        }
+        for uid in 2..(COPIES * 2) as u64 {
+            let _ = cache.sync_epoch_slow(uid, 0, uid, &mut d.copies);
+            let total = d.copies.len() + cache.pages.len() + cache.saved.len();
+            assert!(
+                total <= COPIES,
+                "sync_epoch_slow exceeded COPIES: copies={} pages={} saved={}",
+                d.copies.len(),
+                cache.pages.len(),
+                cache.saved.len()
+            );
+        }
     }
 }
