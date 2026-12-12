@@ -8902,6 +8902,11 @@ struct RowidShard {
     committed_max: RowidMax,
     /// Explicit rowids live transactions on this shard inserted, kept until a sole-user rewind.
     observed_max: RowidMax,
+    /// Whether this shard's disjoint anonymous-rowid band has been seeded against the tree.
+    part_seeded: AtomicBool,
+    /// Monotonic high-water mark inside `[band_lo - 1 ..= band_hi]` for PostgreSQL anonymous
+    /// auto-rowid inserts so concurrent shards write disjoint B-link leaves (`no-shared-writes`).
+    part_next: AtomicI64,
 }
 
 impl RowidShard {
@@ -8910,6 +8915,8 @@ impl RowidShard {
             state: AtomicU64::new(0),
             committed_max: RowidMax::new(),
             observed_max: RowidMax::new(),
+            part_seeded: AtomicBool::new(false),
+            part_next: AtomicI64::new(0),
         }
     }
 }
@@ -9018,6 +9025,12 @@ struct RowidAllocator {
     max_rowid: CachePadded<AtomicI64>,
     /// Seed/rewind monotonic floor of committed rowids on this tree.
     committed_max: CachePadded<RowidMax>,
+    /// Activated once any shard allocates from its disjoint PostgreSQL anonymous-rowid band,
+    /// keeping global `max_rowid >= S * stride` strictly above every shard band.
+    partitioned: AtomicBool,
+    /// Highest global `max_rowid` handed out immediately before `partitioned` lifted `max_rowid`
+    /// to `S * stride`, so shards seeding after activation skip any in-flight global rowids.
+    pre_partition_max: AtomicI64,
 }
 
 impl RowidAllocator {
@@ -9032,6 +9045,145 @@ impl RowidAllocator {
             shards,
             max_rowid: CachePadded(AtomicI64::new(0)),
             committed_max: CachePadded(RowidMax::new()),
+            partitioned: AtomicBool::new(false),
+            pre_partition_max: AtomicI64::new(0),
+        }
+    }
+
+    /// Computes `(band_lo, band_hi, global_floor)` for `shard` out of `self.shards.len() + 1`
+    /// equal positive bands of `1..=i64::MAX` (`no-picked-constants`).
+    #[inline]
+    fn partition_bounds(&self, shard: usize) -> Option<(i64, i64, i64)> {
+        let count = self.shards.len();
+        if shard >= count {
+            return None;
+        }
+        let total_bands = i64::try_from(count.checked_add(1)?).ok()?;
+        let stride = i64::MAX.checked_div(total_bands)?;
+        if stride <= 0 {
+            return None;
+        }
+        let shard_i64 = i64::try_from(shard).ok()?;
+        let base = shard_i64.checked_mul(stride)?;
+        let band_lo = base.checked_add(1)?;
+        let band_hi = base.checked_add(stride)?;
+        let global_floor = i64::try_from(count).ok()?.checked_mul(stride)?;
+        Some((band_lo, band_hi, global_floor))
+    }
+
+    /// Atomically raises `self.max_rowid` to at least `floor` and returns the prior `max_rowid`
+    /// observed before the raise.
+    #[inline]
+    fn raise_global_max_rowid_returning_prev(&self, floor: i64) -> i64 {
+        loop {
+            let cur = self.max_rowid.load(Ordering::Acquire);
+            if cur >= floor {
+                return cur;
+            }
+            if self
+                .max_rowid
+                .compare_exchange_weak(cur, floor, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return cur;
+            }
+        }
+    }
+
+    /// Wait-free per-shard allocation inside this thread's disjoint anonymous-rowid band once
+    /// seeded. Returns `Ok(RowidTryAlloc::Uninitialized)` on the first call per shard (before the
+    /// caller probes the band's persisted high-water mark), or `Ok(RowidTryAlloc::Ready(None))` if
+    /// the shard's `> 10^17` band is exhausted (caller falls back to global `allocate_cas`).
+    #[inline]
+    fn try_allocate_partitioned(&self) -> Result<RowidTryAlloc<i64>> {
+        let shard = thread_stripe_index(self.shards.len());
+        let Some((_band_lo, band_hi, _global_floor)) = self.partition_bounds(shard) else {
+            return Ok(RowidTryAlloc::Ready(None));
+        };
+        let slot = self.shards.get(shard).ok_or_else(|| {
+            LimboError::InternalError("versioned storage: missing rowid allocator shard".into())
+        })?;
+        if !slot.part_seeded.load(Ordering::Acquire) {
+            return Ok(RowidTryAlloc::Uninitialized);
+        }
+        Ok(RowidTryAlloc::Ready(Self::bump_shard_band(slot, band_hi)))
+    }
+
+    /// Returns `(band_lo, band_hi)` for the current thread's shard so the caller can probe the
+    /// persisted tree for any existing rows in this shard's band before seeding.
+    #[inline]
+    fn current_partition_range(&self) -> Option<(i64, i64)> {
+        let shard = thread_stripe_index(self.shards.len());
+        self.partition_bounds(shard).map(|(lo, hi, _)| (lo, hi))
+    }
+
+    /// One-time cold seeding of this thread's disjoint anonymous-rowid band (lifting global
+    /// `max_rowid` strictly above all shard bands) followed by one allocation.
+    fn init_and_allocate_partitioned(
+        &self,
+        shard_seed: Option<i64>,
+        global_seed: Option<i64>,
+    ) -> Result<Option<i64>> {
+        let user_shard = self.enter_user()?;
+        let res = (|| {
+            let Some((band_lo, band_hi, global_floor)) = self.partition_bounds(user_shard) else {
+                return Ok(None);
+            };
+            let slot = self.shards.get(user_shard).ok_or_else(|| {
+                LimboError::InternalError("versioned storage: missing rowid allocator shard".into())
+            })?;
+            if !slot.part_seeded.load(Ordering::Acquire) {
+                let _guard = self.init_lock.lock();
+                if !self.partitioned.load(Ordering::Acquire) {
+                    // Seed global `max_rowid` while still under `init_lock` without re-locking.
+                    if !self.is_initialized() {
+                        if let Some(seed) = global_seed {
+                            self.committed_max.raise(seed);
+                        }
+                        self.set_state(RowidSeeding::Seeding, Ordering::SeqCst);
+                        self.max_rowid
+                            .store(self.folded_recorded_max().unwrap_or(0), Ordering::Release);
+                        self.set_state(RowidSeeding::Ready, Ordering::Release);
+                    } else if let Some(seed) = global_seed {
+                        self.committed_max.raise(seed);
+                        self.raise_global_max_rowid(seed);
+                    }
+                    let pre_global = self.raise_global_max_rowid_returning_prev(global_floor);
+                    self.pre_partition_max.store(pre_global, Ordering::Release);
+                    self.partitioned.store(true, Ordering::Release);
+                }
+                if !slot.part_seeded.load(Ordering::Acquire) {
+                    let base = band_lo.saturating_sub(1);
+                    let mut init = shard_seed.map_or(base, |k| k.max(base));
+                    let pre_global = self.pre_partition_max.load(Ordering::Acquire);
+                    if pre_global >= band_lo {
+                        init = init.max(pre_global.min(band_hi));
+                    }
+                    slot.part_next.store(init, Ordering::Release);
+                    slot.part_seeded.store(true, Ordering::Release);
+                }
+            }
+            Ok(Self::bump_shard_band(slot, band_hi))
+        })();
+        let leave_res = self.leave_user(user_shard);
+        res.and_then(|val| leave_res.map(|()| val))
+    }
+
+    #[inline]
+    fn bump_shard_band(slot: &RowidShard, band_hi: i64) -> Option<i64> {
+        loop {
+            let cur = slot.part_next.load(Ordering::Acquire);
+            let next = cur.checked_add(1)?;
+            if next > band_hi {
+                return None;
+            }
+            if slot
+                .part_next
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(next);
+            }
         }
     }
 
@@ -9323,7 +9475,7 @@ impl RowidAllocator {
         baseline: RowidBaseline,
         has_bump: bool,
     ) -> Result<()> {
-        if !has_bump {
+        if !has_bump || self.partitioned.load(Ordering::Acquire) {
             return self.leave_user(shard);
         }
         let Some(_rewind_lock) = self.rewind_lock.try_lock() else {
@@ -9382,6 +9534,9 @@ impl RowidAllocator {
         baseline: RowidBaseline,
         saved_max_touched: Option<i64>,
     ) -> bool {
+        if self.partitioned.load(Ordering::Acquire) {
+            return false;
+        }
         let Some(_rewind_lock) = self.rewind_lock.try_lock() else {
             return false;
         };
@@ -15819,6 +15974,56 @@ impl Versioned {
             LimboError::InternalError(
                 "versioned storage: rowid tree track missing after push".into(),
             )
+        })
+    }
+
+    /// Wait-free per-shard anonymous-rowid allocation for PostgreSQL heap tables without an
+    /// explicit rowid alias (`no-shared-writes`), isolating each concurrent writer shard onto its
+    /// own B-link leaf partition.
+    #[inline]
+    pub(crate) fn try_next_partitioned_rowid_for_txn(
+        &self,
+        txn: &Txn,
+        tree_id: u64,
+    ) -> Result<RowidTryAlloc<i64>> {
+        if txn.has_staged_fresh_tree(tree_id) {
+            return Ok(RowidTryAlloc::Ready(None));
+        }
+        self.with_tree_for_txn(tree_id, txn.id, |vt| {
+            vt.rowid_alloc.try_allocate_partitioned()
+        })
+    }
+
+    /// Returns the `[band_lo, band_hi]` rowid range owned by the current thread's shard on
+    /// `tree_id` so the caller can seed its persisted high-water mark before partitioned
+    /// allocation begins.
+    #[inline]
+    pub(crate) fn current_rowid_partition_range(
+        &self,
+        txn_id: u64,
+        tree_id: u64,
+    ) -> Result<Option<(i64, i64)>> {
+        self.with_tree_for_txn(tree_id, txn_id, |vt| {
+            Ok(vt.rowid_alloc.current_partition_range())
+        })
+    }
+
+    /// Seeds the current thread's disjoint anonymous-rowid band on `tree_id` from `shard_seed`
+    /// (and lifts global `max_rowid` strictly above all shard bands using `global_seed`) and
+    /// allocates the shard's next rowid.
+    pub(crate) fn init_and_next_partitioned_rowid_for_txn(
+        &self,
+        txn: &Txn,
+        tree_id: u64,
+        shard_seed: Option<i64>,
+        global_seed: Option<i64>,
+    ) -> Result<Option<i64>> {
+        if txn.has_staged_fresh_tree(tree_id) {
+            return Ok(None);
+        }
+        self.with_tree_for_txn(tree_id, txn.id, |vt| {
+            vt.rowid_alloc
+                .init_and_allocate_partitioned(shard_seed, global_seed)
         })
     }
 
@@ -30114,5 +30319,87 @@ mod kept_write_sets {
             assert_eq!(pin.snapshot().start, ts2);
             drop(pin);
         }
+    }
+
+    /// W20B-D3: shard-partitioned PostgreSQL anonymous auto-rowids hand each worker thread a
+    /// strictly monotonic, pairwise-disjoint key band strictly below global `allocate_cas`, skip
+    /// pre-existing/in-flight global rowids, and remain collision-free under concurrent threads
+    /// and rewind resistance.
+    #[test]
+    fn w20b_partitioned_rowid_allocator_disjoint_bands_and_global_isolation() {
+        let v =
+            Arc::new(Versioned::new(256, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b))).unwrap());
+        // Simulate pre-existing global VDBE allocation (1..=5) BEFORE partitioned mode starts.
+        let mut init_txn = v.clock.begin().unwrap();
+        let pre = v
+            .init_and_next_rowid_block_for_txn(&mut init_txn, 0, None, 5)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pre, 0);
+
+        let threads = 8usize;
+        let per_thread = 250usize;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let v = Arc::clone(&v);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let txn = v.clock.begin().unwrap();
+                let mut got = Vec::with_capacity(per_thread);
+                for _ in 0..per_thread {
+                    let r = match v.try_next_partitioned_rowid_for_txn(&txn, 0).unwrap() {
+                        RowidTryAlloc::Ready(Some(r)) => r,
+                        RowidTryAlloc::Uninitialized => v
+                            .init_and_next_partitioned_rowid_for_txn(&txn, 0, Some(3), Some(5))
+                            .unwrap()
+                            .expect("partitioned init must allocate"),
+                        RowidTryAlloc::Ready(None) => panic!("band unexpectedly exhausted"),
+                    };
+                    got.push(r);
+                }
+                let mut d = Descender::new();
+                v.abort(txn, &mut d).unwrap();
+                got
+            }));
+        }
+        let mut all = std::collections::HashSet::new();
+        for h in handles {
+            let ids = h.join().unwrap();
+            assert_eq!(ids.len(), per_thread);
+            for w in ids.windows(2) {
+                assert!(
+                    w[1] > w[0],
+                    "each thread's partitioned rowids must rise strictly"
+                );
+            }
+            for id in ids {
+                assert!(
+                    id > 5,
+                    "must skip pre-existing global rowids 1..=5, got {id}"
+                );
+                assert!(all.insert(id), "duplicate partitioned rowid {id}");
+            }
+        }
+        assert_eq!(all.len(), threads * per_thread);
+
+        // Aborting the pre-partition global txn must NOT rewind `max_rowid` back into shard bands,
+        // and any subsequent global VDBE allocation must stay strictly above all shard bands.
+        let mut d = Descender::new();
+        v.abort(init_txn, &mut d).unwrap();
+        let mut global_txn = v.clock.begin().unwrap();
+        let (g1, _) = match v
+            .try_next_rowid_after_for_txn(&mut global_txn, 0, None)
+            .unwrap()
+        {
+            RowidTryAlloc::Ready(Some(pair)) => pair,
+            other => panic!("expected Ready global rowid after partitioned mode, got {other:?}"),
+        };
+        assert!(
+            all.iter().all(|&id| g1 > id),
+            "global allocation {g1} must stay strictly above every shard partition"
+        );
+        v.abort(global_txn, &mut d).unwrap();
     }
 }

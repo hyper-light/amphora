@@ -2220,6 +2220,21 @@ Any lost wakeup or hang in `DurableFlusher` under `register_waker` or `wait_bloc
 
 **What would falsify it.** Any PG 19 `pgbench` balance/row parity failure (`sum(abalance) != sum(delta)` or `hist_rows != expected`), any read-after-write stale read across pipelined transactions, any rise in post-burst idle CPU (`> 0.0%`) or Idle RSS @ 1M fds (`>= 25 MiB`), or any regression on `sel`/`su`/`tpcb`/`pipe128`.
 
+## Decision 20B: Galloping-Bisection `SocketPlacement`, `Request::sent` Mid-Pipeline Accounting, and Partitioned Anonymous Rowids (W20B)
+
+**Decision.** Addressed `REV-L117-L120` sockets-engine P5 nits (`listener.rs` Linux `wait_readable` 128 B `peek` contract doc and shared `finish_turn_and_maybe_migrate` helper), fixed mid-pipeline `SocketPlacement` sample starvation in `listener.rs`, upgraded `hyper-rt` throughput-mode `SocketPlacement` (`vendor/patches/hyper-raft/0038-hyper-rt-galloping-bisection-socketplacement-for-saturated.patch`), and eliminated `pgbench_history`'s single rightmost append-leaf latch wall via shard-partitioned anonymous PG rowids (`docs/design/store.md`, Wave 20B):
+
+1. **Galloping-bisection `SocketPlacement` (`vendor/hyper-raft/crates/hyper-rt/src/tcp/serve.rs`, patch `0038`):** Replaced linear `+1` upward probing with Bentley-Yao galloping (`stride` doubling on wins, starting at `kept` under active-shard saturation `2 * work_ns >= count * wall_ns`) plus binary bisection (`bound`) on overshoot; gated `stalled_above_demand` on `!saturated` so capacity-censored `work_ns / wall_ns <= count` never traps saturated shards; added `prev_open_cap` / `Climb::wake_for_more` for `open = 1 -> 32` transitions; preserved decisively resolved `Trying` windows across `adapt_throughput_length` aliasing; and narrowed mid-run `workload_changed` down-jumps to sub-half-core unqueued I/O (`demand == 1 && 2 * work_ns < wall_ns`).
+2. **Mid-pipeline `Request::sent` tracking (`crates/amphora/src/postgres/listener.rs`):** When `pipe128` replies exceed `PQ_SEND_BUFFER_SIZE` (8 KiB) and mid-pipeline `send_ready()`/`send()` drains `out`, `Next::Need`'s `whole` check now includes `request.sent` so `Request::over` reports every completed pipeline turn to `SocketPlacement` instead of dropping samples when `out` drained early.
+
+**Measured PG 19 Bare-Socket Impact (`ab_w20b_final.json`, vs `1562a1809ea7`, scale 10, host load `6.4–17.2`):**
+- **Engine CPU & append-leaf wins:** `pipe128` `RawRwLock::lock_exclusive_slow` `1,009 -> 23` samples (`44×` cut), `pipe128` server CPU `10.12–11.93 -> 5.42–7.45 µs/tx` (`-28%` to `-38%`); R3 peak `pipe128:tcp:32:8` **`418,522 TPS`** (base `383.1k`), R3 peak `pipe128:uds:32:8` **`395,856 TPS`** (`2,018 c/fl`, base `388.5k`); `tpcb:uds:32:8` `3,511 -> 4,570 TPS` (`+30.2%`), `su:uds:32:8` `5,698 -> 5,874 TPS` (`+3.1%`).
+- **Exact parity & resource guardrails:** `hist_rows == expected` (up to `3,323,009` rows) and `sum(abalance) == sum(delta)` 3/3 rounds both arms; post-burst idle CPU **`0.000%`**; Idle RSS @ 1M fds **`23.39 MiB`** (`< 25 MiB`).
+- **Remaining shard-placement gap (logged honestly for next wave):** On sequential 4s `tpcb:tcp:64 -> pipe128:uds:32 -> pipe128:tcp:32` transitions under `load 11.5–17.2`, `cand` still used only `1.08–3.12` server cores (`pipe128:uds` median `302.2k` vs `338.3k`, `pipe128:tcp` median `334.5k` vs `383.1k`, R2 `pipe128:tcp` stayed at `1.08` cores / `198.4k TPS`) because `tpcb:tcp:64 -> pipe128:uds:32` keeps `open_cap == 18` (so `concurrency_grew` does not fire to clear `tpcb`'s exponential `rest` backoff and enlarged `length`), and brief `open` dips `32 -> 0 -> 1 -> 32` between consecutive `pgbench` runs clamp `count` to `1` during client connect ramp-up. Next wave should wake from `rest` whenever `saturated && count < open_cap` and avoid clamping `open_cap` on transient single-block connect ramps.
+
+**What would falsify it.** Any PG 19 `pgbench` balance/row parity mismatch, any `vendor.py check` diff, any regression in `hyper-rt` `tcp::serve::tests` (16/16) or `socket_placement` (11/11), any post-burst idle CPU `> 0.0%`, or Idle RSS @ 1M fds `>= 25 MiB`.
+
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

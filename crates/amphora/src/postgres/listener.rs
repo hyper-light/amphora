@@ -536,6 +536,10 @@ struct Request {
     placement: Option<SocketPlacement>,
     ready_ns: Option<u64>,
     start_ns: u64,
+    /// True once any reply bytes of this turn have already been flushed mid-pipeline (e.g. when
+    /// `out` exceeded `PQ_SEND_BUFFER_SIZE`), so `Next::Need` still reports the completed turn
+    /// even if `out` was already drained before parking.
+    sent: bool,
 }
 
 impl Request {
@@ -543,6 +547,7 @@ impl Request {
     /// (`ready_ns`, capturing sibling queueing on this shard) and when this session starts
     /// executing (`start_ns`, capturing its non-overlapping active work) in one clock read.
     fn came(&mut self) {
+        self.sent = false;
         if let Some(placement) = self.placement {
             let (ready, start) = placement.ready_and_now_ns();
             self.ready_ns = Some(ready);
@@ -553,10 +558,16 @@ impl Request {
     /// The session found the request itself while looking since `began`, capturing the active
     /// shard time spent reading/looking without counting sibling queueing.
     fn found_since(&mut self, began: u64) {
+        self.sent = false;
         if self.placement.is_some() {
             self.ready_ns = Some(began);
             self.start_ns = began;
         }
+    }
+
+    /// Records that reply bytes for the current turn were flushed before parking.
+    fn note_sent(&mut self) {
+        self.sent = true;
     }
 
     /// The session waits for its client. Where it `answered` the request whole, reports its active
@@ -564,8 +575,9 @@ impl Request {
     /// [`SocketPlacement::record_served`] so shard scaling optimizes aggregate wall-clock
     /// throughput and burst-aware active-core demand.
     fn over(&mut self, answered: bool, waited_ns: u64) {
+        let had_sent = std::mem::take(&mut self.sent);
         if let (Some(ready_ns), Some(placement)) = (self.ready_ns.take(), self.placement)
-            && answered
+            && (answered || had_sent)
         {
             let took = now_ns()
                 .saturating_sub(self.start_ns)
@@ -1595,6 +1607,7 @@ async fn drive_pg_session(
         placement: transport_init.placement(),
         ready_ns: None,
         start_ns: 0,
+        sent: false,
     };
     let mut transport = Some(transport_init);
     let mut inbox = Inbox::default();
@@ -1791,14 +1804,18 @@ async fn drive_pg_session(
         if out.len() >= PQ_SEND_BUFFER_SIZE
             && let Some(conn) = transport.as_mut()
         {
-            send_ready(conn, &mut out, &mut fences, session).await?;
+            if send_ready(conn, &mut out, &mut fences, session).await? {
+                request.note_sent();
+            }
             if out.is_empty() {
                 release_oversized_out(&mut out, &mut out_held, &mut fences);
             } else if out.len() >= PQ_SEND_BUFFER_SIZE {
                 let needed = out_budget_bytes(&out, &fences);
                 let room = !policy.charge_frames || charge_out(budget, &mut out_held, needed);
                 if !room {
-                    send(conn, &mut out, &mut fences, session).await?;
+                    if send(conn, &mut out, &mut fences, session).await? {
+                        request.note_sent();
+                    }
                     release_oversized_out(&mut out, &mut out_held, &mut fences);
                 }
             }
@@ -1827,7 +1844,9 @@ async fn drive_pg_session(
             Next::Continue => {}
             Next::Flush => {
                 if let Some(conn) = transport.as_mut() {
-                    send(conn, &mut out, &mut fences, session).await?;
+                    if send(conn, &mut out, &mut fences, session).await? {
+                        request.note_sent();
+                    }
                     release_oversized_out(&mut out, &mut out_held, &mut fences);
                 }
             }
@@ -1838,7 +1857,9 @@ async fn drive_pg_session(
             // likes, a flush already asked for ends on its own.
             Next::Wait => {
                 if let Some(conn) = transport.as_mut() {
-                    send(conn, &mut out, &mut fences, session).await?;
+                    if send(conn, &mut out, &mut fences, session).await? {
+                        request.note_sent();
+                    }
                     park(
                         &mut inbox,
                         &mut held,
@@ -1938,7 +1959,7 @@ async fn drive_pg_session(
                 // in-flight durability flush, race OS socket readiness against earliest fence
                 // durability (pure event-driven, zero polling) so incoming pipeline bytes join
                 // the same flush wave.
-                let whole = inbox.is_empty() && !out.is_empty();
+                let whole = inbox.is_empty() && (!out.is_empty() || request.sent);
                 if fences.waits.is_empty() {
                     if !out.is_empty() {
                         conn.write(&out).await.map_err(map_tls_err)?;
@@ -1949,7 +1970,9 @@ async fn drive_pg_session(
                 } else {
                     let mut read_more = false;
                     loop {
-                        send_ready(conn, &mut out, &mut fences, session).await?;
+                        if send_ready(conn, &mut out, &mut fences, session).await? {
+                            request.note_sent();
+                        }
                         if out.is_empty() {
                             release_oversized_out(&mut out, &mut out_held, &mut fences);
                             break;
@@ -1968,7 +1991,9 @@ async fn drive_pg_session(
                             true
                         };
                         if !room {
-                            send(conn, &mut out, &mut fences, session).await?;
+                            if send(conn, &mut out, &mut fences, session).await? {
+                                request.note_sent();
+                            }
                             release_oversized_out(&mut out, &mut out_held, &mut fences);
                             break;
                         }
@@ -2194,7 +2219,7 @@ async fn drive_pg_session(
             Next::Close => {
                 return Err(match transport.as_mut() {
                     Some(conn) => match send(conn, &mut out, &mut fences, session).await {
-                        Ok(()) => {
+                        Ok(_) => {
                             let _ = conn.shutdown(PQ_RECV_BUFFER_SIZE).await;
                             Ended::Closed
                         }
@@ -2657,12 +2682,15 @@ async fn send(
     out: &mut Vec<u8>,
     fences: &mut Fences,
     session: &mut Session,
-) -> Result<(), Ended> {
+) -> Result<bool, Ended> {
+    let mut wrote = false;
     loop {
-        send_ready(conn, out, fences, session).await?;
+        if send_ready(conn, out, fences, session).await? {
+            wrote = true;
+        }
         // A fence left with nothing after it yet holds back the answers still to come.
         let Some(ts) = fences.waiting_on().filter(|_| !out.is_empty()) else {
-            return Ok(());
+            return Ok(wrote);
         };
         let durable = std::future::poll_fn(|cx| session.poll_durable(ts, cx));
         match fences.waited(durable).await {
@@ -2687,7 +2715,7 @@ async fn send_ready(
     out: &mut Vec<u8>,
     fences: &mut Fences,
     session: &mut Session,
-) -> Result<(), Ended> {
+) -> Result<bool, Ended> {
     while let Some(ts) = fences
         .holding(out.len())
         .filter(|&ts| session.durable() >= ts)
@@ -2713,8 +2741,9 @@ async fn send_ready(
             out.drain(..ready);
             fences.sent(ready);
         }
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Waits until the statement `session` stopped at can go on: its holder's end, or the first of 19's two
