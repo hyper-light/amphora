@@ -4686,9 +4686,9 @@ the queue bounds in force after the member opened, and sent it again after `adva
 tick learns the bounds again (`Actor::rebound` -> `queue_bounds`), and the command queue's bound is the memory
 budget's room for queues (MB.1): its limit less what every other use holds. The test opened the member on `small`,
 the budget its bounds come of, so the member's storage took its caches on `small` too (`StorageMemory(process())`,
-`db.rs` `connect_opts`), on the storage's own threads. Caches given back between the sizing and that tick raised the
-bound; a rise of one envelope (`ENVELOPE_BYTES`) admits the record beside the second call, and the check failed with
-"the second in its place: None". Whether it did depended on when the storage's threads ran: W16A-4 saw it in 2 of 3
+`db.rs` `connect_opts`), on the storage's own threads. Caches given back between the sizing and that tick raise the
+bound; a rise of one envelope (`ENVELOPE_BYTES`) admits the record beside the second call, and the check fails with
+"the second in its place: None", the message the suite showed. Whether it did depended on when the storage's threads ran: W16A-4 saw it in 2 of 3
 parallel suites and never alone.
 
 Two other causes were ruled out. The deadline boundary: `later = until + 1 s` is where `advance(0, 6 s)` lands, but
