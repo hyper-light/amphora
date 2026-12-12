@@ -3708,10 +3708,17 @@ impl Executor {
         let Some(rep) = &self.replica else {
             return;
         };
+        let epoch = rep.catalog_epoch.load(AtomicOrdering::Acquire);
         if self.replicated_spec.is_some() {
+            // Whether this member leads changes under an open transaction too, and the same
+            // reply's `in_hot_standby` reads it live once the epoch moved
+            // (`Statements::in_recovery`), so `pg_is_in_recovery()` must not answer from before
+            // a failover the transaction outlived.
+            if epoch != self.replicated_catalog_epoch {
+                self.catalog.in_recovery = rep.handle.in_recovery();
+            }
             return;
         }
-        let epoch = rep.catalog_epoch.load(AtomicOrdering::Acquire);
         let gen_id = self.storage.as_ref().map_or(0, |s| s.storage_gen());
         if epoch == self.replicated_catalog_epoch && gen_id == self.replicated_storage_gen {
             return;

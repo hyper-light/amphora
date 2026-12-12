@@ -4896,6 +4896,7 @@ impl<F: BlockFile + 'static> Drop for Actor<F> {
         // And hosts waiting for a leader (under its lock, so none misses it): they find the
         // local reads released, as the owner's end.
         if let Ok(status) = self.control.status.lock() {
+            self.control.catalog_epoch.fetch_add(1, Ordering::AcqRel);
             self.control.led.notify_all();
             drop(status);
         }
@@ -5117,7 +5118,9 @@ impl<F: BlockFile + 'static> Actor<F> {
         self.control.fenced.store(true, Ordering::Release);
         if let Ok(mut status) = self.control.status.lock() {
             *status = Err(reason.clone());
-            // Hosts waiting for a leader hear it ended.
+            // Hosts waiting for a leader hear it ended, and sessions ask again whether this
+            // member is in recovery (`ReplicaHandle::in_recovery`).
+            self.control.catalog_epoch.fetch_add(1, Ordering::AcqRel);
             self.control.led.notify_all();
         }
         if let Ok(mut flapping) = self.control.flapping.lock() {
