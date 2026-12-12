@@ -1194,6 +1194,45 @@ flowchart LR
     included — has drained.
   - *Not built:* charging each group's share of the node log's cache and disk budget to the
     member's own memory budget (the node log's `cache_bytes` is charged once, per node).
+  - *Evidence (W21A, `multi_raft_end_to_end_shared_wal_scaling_n_1_3_9_18`, release, 2026-12-12,
+    built at `80aebca1`):* live `ReplicatedGroups` — real `Database`, `Versioned`, hyper-raft,
+    `GroupRouter::execute_routed` of one `INSERT OR REPLACE` of `64` or `256` rows per commit, 4
+    writers per group, a 3-second window per point — on one shared log per node against the same
+    harness on one log per member, alternated point by point. Apple M5 Max, macOS arm64, one APFS
+    NVMe SSD, `ulimit -n 8192`; **not a quiet host**: other lanes were building (load average
+    `15.5` before, `9.1` after), and each point is one run, so no point has a measured spread.
+    Every point's measured rows read back on every group; a shared-log cluster kept 3 log files at
+    every `N`, a member-log cluster `3 * N`. Raw JSONL:
+    `/Users/adalundhe/.astack/amphora/logging/metrics/w21a_shared_wal_multiraft/scaling_e2e.jsonl`.
+    Flushes are the three node logs' `F_FULLFSYNC`s per commit.
+
+    | Durability | Rows/commit | `N` | Shared `rows/s` | Member-log `rows/s` | Shared / member | Shared flushes/commit | Shared p50 / p99 (ms) | Member-log p50 / p99 (ms) |
+    |---|---:|---:|---:|---:|---:|---:|---:|---:|
+    | persisted | 64 | 1 | 10,147 | 9,911 | 1.02 | 1.55 | 24.4 / 42.0 | 24.5 / 44.1 |
+    | persisted | 64 | 3 | 13,660 | 10,727 | 1.27 | 0.94 | 55.6 / 110.1 | 68.8 / 121.5 |
+    | persisted | 64 | 9 | 34,808 | 12,649 | 2.75 | 0.36 | 65.1 / 104.7 | 166.5 / 379.2 |
+    | persisted | 64 | 18 | **61,180** | 13,140 | **4.66** | 0.22 | 71.2 / 128.3 | 314.2 / 801.9 |
+    | persisted | 256 | 1 | 31,157 | 39,759 | 0.78 | 1.74 | 30.9 / 50.3 | 24.4 / 44.8 |
+    | persisted | 256 | 3 | 60,593 | 52,209 | 1.16 | 1.08 | 49.9 / 83.3 | 56.6 / 106.0 |
+    | persisted | 256 | 9 | 149,143 | 44,619 | 3.34 | 0.38 | 55.8 / 135.4 | 190.1 / 378.4 |
+    | persisted | 256 | 18 | **278,341** | 49,919 | **5.58** | 0.20 | 58.0 / 175.1 | 333.4 / 704.2 |
+    | replicated | 64 | 1 | 9,708 | 11,179 | 0.87 | 1.54 | 27.1 / 49.9 | 24.1 / 42.6 |
+    | replicated | 64 | 3 | 23,738 | 14,388 | 1.65 | 0.64 | 32.6 / 69.8 | 53.5 / 109.1 |
+    | replicated | 64 | 9 | 62,926 | 14,756 | 4.26 | 0.25 | 36.7 / 77.8 | 140.1 / 365.1 |
+    | replicated | 64 | 18 | **104,977** | 15,528 | **6.76** | 0.14 | 42.5 / 105.0 | 265.2 / 708.9 |
+    | replicated | 256 | 1 | 45,075 | 53,435 | 0.84 | 1.17 | 21.2 / 56.3 | 19.2 / 42.3 |
+    | replicated | 256 | 3 | 91,166 | 54,914 | 1.66 | 0.66 | 34.3 / 72.0 | 57.3 / 110.2 |
+    | replicated | 256 | 9 | 185,575 | 72,954 | 2.54 | 0.27 | 48.4 / 112.3 | 115.5 / 315.2 |
+    | replicated | 256 | 18 | **303,515** | 71,484 | **4.25** | 0.16 | 54.5 / 269.4 | 234.0 / 601.6 |
+
+    On shared logs every configuration's throughput rises at each step of `N`; on member logs it
+    flattens from `N = 3` or `N = 9`, the `3 * N` logs' flushes queued on one SSD. Open: at
+    `N = 1` the shared layout measured 13-22% below a member's own log in three of the four
+    configurations (one run each, on a loaded host): rerun alternated with a measured spread
+    before reading it as real, and if it holds, compare the derived node-log parameters
+    (`derive_shared_log_config`) with a member log's own (`open_own_log`). The W18B harness's
+    `81,864 rows/s` at `N = 18` measured the log alone; the live path above adds SQL execution,
+    the replica's apply and its database's own log.
 - **Lock-free `GroupRouter` hot path & zero-alloc streaming routing (`groups.rs`):**
   - `position_of_row_key(namespace, family, key)` computes the exact FNV-1a + `fmix64` hash of
     `reshard::row_key` in one streaming pass with zero heap allocations.
