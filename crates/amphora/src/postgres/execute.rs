@@ -8742,6 +8742,7 @@ impl Statements for Executor {
         if self.conn.is_none() || self.fused.is_some() || self.block == Block::Failed {
             return Ok(None);
         }
+        self.sync_replicated_catalog();
         let Some(prepared_id) = self.prepared.lookup_cached(unit.statement) else {
             return Ok(None);
         };
