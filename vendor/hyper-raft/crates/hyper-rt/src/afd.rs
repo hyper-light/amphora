@@ -156,6 +156,15 @@ pub(crate) struct Reclaimed {
     pub(crate) outcome: Outcome,
 }
 
+/// Result of arming one `IOCTL_AFD_POLL`: either pending on the IOCP port or completed
+/// synchronously without queueing a completion packet (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`).
+pub(crate) enum PollStart {
+    /// Armed asynchronously; kernel will post `block` to the completion port.
+    Pending(*mut Block),
+    /// Completed synchronously and reclaimed immediately; no IOCP packet will arrive.
+    Immediate(Reclaimed),
+}
+
 impl Block {
     /// A poll block for `base` socket watching `events`, on behalf of `user_data`, in `spare`'s allocation
     /// when given (a block reclaimed before) or a new one, leaked to a raw pointer the kernel holds until
@@ -269,6 +278,7 @@ unsafe extern "system" {
 /// port so a poll's completion lands there. One per driver; closed on drop.
 pub(crate) struct Afd {
     handle: HANDLE,
+    skip_on_success: bool,
 }
 
 impl Afd {
@@ -325,7 +335,42 @@ impl Afd {
         if status != STATUS_SUCCESS {
             return Err(nt_error("NtCreateFile(\\Device\\Afd)", status));
         }
-        Ok(Afd { handle })
+        Ok(Afd {
+            handle,
+            skip_on_success: false,
+        })
+    }
+
+    /// Enables `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE` on this
+    /// AFD handle (after IOCP association) so already-ready `IOCTL_AFD_POLL` calls complete
+    /// synchronously without an IOCP round-trip. Falls back cleanly if unavailable (e.g., Wine).
+    pub(crate) fn enable_skip_on_success(&mut self) {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        /// Format: `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE`.
+        const SKIP_FLAGS: u8 = 0x1 | 0x2;
+        type SetModesFn = unsafe extern "system" fn(HANDLE, u8) -> i32;
+        let kernel32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+        // SAFETY: NUL-terminated wide string; `kernel32.dll` is loaded in every Win32 process.
+        let module = unsafe { GetModuleHandleW(kernel32.as_ptr()) };
+        if module.is_null() {
+            return;
+        }
+        // SAFETY: NUL-terminated export name in `kernel32.dll`.
+        let Some(sym) = (unsafe {
+            GetProcAddress(
+                module,
+                c"SetFileCompletionNotificationModes".as_ptr().cast(),
+            )
+        }) else {
+            return;
+        };
+        // SAFETY: `SetFileCompletionNotificationModes` has signature `BOOL (HANDLE, UCHAR)`.
+        let set_modes: SetModesFn =
+            unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, SetModesFn>(sym) };
+        // SAFETY: `self.handle` is our open AFD handle associated with the IOCP port.
+        if unsafe { set_modes(self.handle, SKIP_FLAGS) } != 0 {
+            self.skip_on_success = true;
+        }
     }
 
     /// The device handle, for the caller to associate with its completion port.
@@ -334,29 +379,28 @@ impl Afd {
     }
 
     /// Arms a one-shot poll for `events` on `base` (a *base* socket handle, see [`base_socket`]) on
-    /// behalf of `user_data`, leaking a [`Block`] (in `spare`'s allocation when given) the port delivers
-    /// back on completion. Returns the raw
-    /// block pointer so the driver can track and reclaim it. A poll that fails to arm reclaims its block
-    /// and returns the error; one that completes synchronously (the socket is already ready) still posts
-    /// to the port, so the driver's wait handles both the pending and immediate cases uniformly.
+    /// behalf of `user_data`, leaking a [`Block`] (in `spare`'s allocation when given). When
+    /// `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` is active and `NtDeviceIoControlFile` returns
+    /// `STATUS_SUCCESS`, the block is reclaimed immediately into `spares` and returned as
+    /// [`PollStart::Immediate`] with zero IOCP packet round-trip.
     ///
     /// # Safety
     /// `self.handle` must be associated with the caller's completion port before any poll is armed, so
-    /// the delivered `OVERLAPPED` is the leaked block. The caller reclaims the returned pointer exactly
-    /// once, when the port delivers it.
+    /// the delivered `OVERLAPPED` is the leaked block. Any [`PollStart::Pending`] pointer must be
+    /// reclaimed exactly once when the port delivers it.
     pub(crate) unsafe fn poll(
         &self,
         spare: Option<Box<Block>>,
         base: SOCKET,
         events: u32,
         user_data: u64,
-    ) -> Result<*mut Block, RtError> {
+        spares: &mut Spares<Block>,
+    ) -> Result<PollStart, RtError> {
         let block = Block::leak(spare, base, events, user_data);
         let info_len = u32::try_from(size_of::<AfdPollInfo>()).unwrap_or(0);
         // SAFETY: `block` is a fresh leaked `Block`; its `overlapped` head aliases the IO_STATUS_BLOCK the
         // IOCTL fills, and its `poll_info` is the in/out buffer. The AFD handle is associated with the
-        // port (contract above), so a null event/APC posts the completion to the port on the block's
-        // overlapped. On synchronous completion the status is SUCCESS and the packet is still posted.
+        // port (contract above).
         let status = unsafe {
             let overlapped = std::ptr::addr_of_mut!((*block).overlapped);
             let info = std::ptr::addr_of_mut!((*block).poll_info);
@@ -373,8 +417,17 @@ impl Afd {
                 info_len,
             )
         };
-        if status == STATUS_PENDING || status == STATUS_SUCCESS {
-            Ok(block)
+        if status == STATUS_PENDING {
+            Ok(PollStart::Pending(block))
+        } else if status == STATUS_SUCCESS {
+            if self.skip_on_success {
+                // SAFETY: `STATUS_SUCCESS` with `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` guarantees no
+                // completion packet will be posted to the port; reclaim the block once here.
+                let reclaimed = unsafe { Block::reclaim(block, spares) };
+                Ok(PollStart::Immediate(reclaimed))
+            } else {
+                Ok(PollStart::Pending(block))
+            }
         } else {
             // The poll never armed: reclaim the block here (no completion will), and report the error.
             // SAFETY: `block` was just leaked and no completion will be delivered for a failed arm.

@@ -103,6 +103,10 @@ mod epoll_state;
 pub mod iocp;
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub mod kqueue;
+#[cfg(target_os = "linux")]
+pub mod uring;
+#[cfg(any(target_os = "linux", test))]
+mod uring_state;
 
 pub use driver::{Driver, DriverKind};
 pub use error::RtError;

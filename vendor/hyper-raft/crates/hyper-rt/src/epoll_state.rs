@@ -307,7 +307,6 @@ impl EdgeTable {
 
     /// Takes back the entry whose registration `data` the kernel refused in a later call than
     /// [`EdgeTable::arm`]'s, giving the tag its waits are known by; `None` once the socket is gone.
-    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn refuse(&mut self, raw: i32, data: u64) -> Option<u64> {
         let (slot_u32, ev_gen) = unpack_data(data);
         let tag = self
@@ -317,6 +316,60 @@ impl EdgeTable {
             .tag;
         self.rollback_add(raw, data);
         Some(tag)
+    }
+
+    /// The user word of socket `(raw, tag)`'s registration.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn word_of(&self, raw: i32, tag: u64) -> Option<u64> {
+        self.word_where(raw, |held| held == tag)
+    }
+
+    /// The user word of the registration another socket left at `raw`, its number this one's now.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn other_at(&self, raw: i32, tag: u64) -> Option<u64> {
+        self.word_where(raw, |held| held != tag)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn word_where(&self, raw: i32, is: impl Fn(u64) -> bool) -> Option<u64> {
+        let slot = self.find_slot(raw)?;
+        let entry = self.entries.get(slot).filter(|entry| is(entry.tag))?;
+        Some(pack_data(u32::try_from(slot).ok()?, entry.entry_gen))
+    }
+
+    /// The socket whose registration carries `data`, unless it has gone since.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn raw_of(&self, data: u64) -> Option<i32> {
+        let (slot, entry_gen) = unpack_data(data);
+        self.entries
+            .get(usize::try_from(slot).ok()?)
+            .filter(|entry| entry.occupied && entry.entry_gen == entry_gen)
+            .map(|entry| entry.raw)
+    }
+
+    /// How many places the table has, taken or not.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn slots(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Gives the registration at `slot` a new user word, so nothing told of the old one counts.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn renew(&mut self, slot: usize) -> Option<(i32, u64, u64)> {
+        let at = u32::try_from(slot).ok()?;
+        let entry = self.entries.get_mut(slot).filter(|entry| entry.occupied)?;
+        let before = pack_data(at, entry.entry_gen);
+        entry.entry_gen = next_entry_gen(entry.entry_gen);
+        Some((entry.raw, before, pack_data(at, entry.entry_gen)))
+    }
+
+    /// Every registration's user word.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn words(&self) -> impl Iterator<Item = u64> + '_ {
+        self.entries
+            .iter()
+            .zip(0u32..)
+            .filter_map(|(entry, slot)| entry.occupied.then(|| pack_data(slot, entry.entry_gen)))
     }
 
     /// Clears `wanted` when all waits on `raw` were withdrawn/cancelled while keeping the persistent
@@ -364,18 +417,33 @@ impl EdgeTable {
         fired: Readiness,
         ended: Readiness,
     ) -> Option<Completion> {
-        let (slot_u32, ev_gen) = unpack_data(data);
-        let slot = usize::try_from(slot_u32).ok()?;
-        let entry = self.entries.get_mut(slot)?;
-        if !entry.occupied || entry.entry_gen != ev_gen {
+        self.note(data, fired, ended);
+        self.deliver(data)
+    }
+
+    /// Takes the news of a kernel event, for [`EdgeTable::deliver`] to tell.
+    pub(crate) fn note(&mut self, data: u64, fired: Readiness, ended: Readiness) {
+        if let Some(entry) = self.registered(data) {
+            entry.ready = entry.ready.union(fired);
+            entry.ended = entry.ended.union(ended);
+        } else {
             #[cfg(test)]
             {
                 self.stats.stale_events = self.stats.stale_events.saturating_add(1);
             }
-            return None;
         }
-        entry.ready = entry.ready.union(fired);
-        entry.ended = entry.ended.union(ended);
+    }
+
+    fn registered(&mut self, data: u64) -> Option<&mut EdgeEntry> {
+        let (slot, entry_gen) = unpack_data(data);
+        self.entries
+            .get_mut(usize::try_from(slot).ok()?)
+            .filter(|entry| entry.occupied && entry.entry_gen == entry_gen)
+    }
+
+    /// The directions waited for that are ready, told once.
+    pub(crate) fn deliver(&mut self, data: u64) -> Option<Completion> {
+        let entry = self.registered(data)?;
         let deliverable = entry.wanted.intersection(entry.ready);
         if deliverable.is_empty() {
             return None;

@@ -407,23 +407,35 @@ impl Shard {
         driver.set_timer_slack_ns(config.timer_tick_ns.max(1))?;
         registry::bind_cleanup_thread(seed.holder)?;
         let is_sim = driver.kind() == DriverKind::Simulation;
-        let persistent_sockets = matches!(driver.kind(), DriverKind::Epoll | DriverKind::Kqueue);
+        let persistent_sockets = matches!(
+            driver.kind(),
+            DriverKind::IoUring | DriverKind::Epoll | DriverKind::Kqueue | DriverKind::Iocp
+        );
         let generation_base = registry::entry(seed.id).map_or(0, |entry| entry.generation_base);
-        let desk = Box::new(ShardContext::new(
-            seed.id,
-            &DeskShape {
-                tasks: config.tasks_per_shard,
-                timers: config.timers_per_shard,
-                interests: config.interests_per_shard,
-                generation_base,
-                // The wheel's own tick (`Wheel::new` takes at least a nanosecond).
-                timer_tick_ns: config.timer_tick_ns.max(1),
-                page_bytes: config.page_bytes,
-            },
-            is_sim,
-            persistent_sockets,
-            driver.clock(),
-        ));
+        let desk = {
+            let desk_inner = ShardContext::new(
+                seed.id,
+                &DeskShape {
+                    tasks: config.tasks_per_shard,
+                    timers: config.timers_per_shard,
+                    interests: config.interests_per_shard,
+                    generation_base,
+                    // The wheel's own tick (`Wheel::new` takes at least a nanosecond).
+                    timer_tick_ns: config.timer_tick_ns.max(1),
+                    page_bytes: config.page_bytes,
+                },
+                is_sim,
+                persistent_sockets,
+                driver.clock(),
+            );
+            #[cfg(target_os = "linux")]
+            let mut desk = Box::new(desk_inner);
+            #[cfg(target_os = "linux")]
+            desk.set_tcp_io(driver.tcp_io());
+            #[cfg(not(target_os = "linux"))]
+            let desk = Box::new(desk_inner);
+            desk
+        };
         desk.grow_first()?;
         let times_wakes = config.wake_tracking.is_some() && !is_sim;
         if times_wakes && let Some(entry) = registry::entry(seed.id) {

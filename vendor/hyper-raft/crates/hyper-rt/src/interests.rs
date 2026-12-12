@@ -63,7 +63,7 @@ pub(crate) fn socket_tag_of_gen(raw: i32, generation: u32) -> u64 {
 }
 
 /// The 30-bit per-socket generation carried by a socket tag, or 0 for an untagged handle.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) fn socket_gen_of(tag: u64) -> u32 {
     u32::try_from((tag >> SOCKET_GEN_SHIFT) & u64::from(SOCKET_GEN_MASK)).unwrap_or(0)
 }

@@ -23,7 +23,9 @@ pub struct Completion {
 /// Which driver a shard runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverKind {
-    /// Linux epoll with an eventfd kick.
+    /// Linux io_uring with an eventfd kick.
+    IoUring,
+    /// Linux epoll with an eventfd kick, where the machine gives no ring.
     Epoll,
     /// macOS / BSD kqueue with an `EVFILT_USER` kick.
     Kqueue,
@@ -37,6 +39,7 @@ impl DriverKind {
     /// The name as the profile and the counters print it.
     pub const fn name(self) -> &'static str {
         match self {
+            Self::IoUring => "io_uring",
             Self::Epoll => "epoll",
             Self::Kqueue => "kqueue",
             Self::Iocp => "iocp",
@@ -233,6 +236,13 @@ pub trait Driver {
     fn is_sim(&self) -> bool {
         false
     }
+
+    /// Shard-local handle to completion-based TCP `io_uring` operations (Linux `UringDriver` only;
+    /// `None` on epoll fallback so TCP stays on readiness transparently).
+    #[cfg(target_os = "linux")]
+    fn tcp_io(&self) -> Option<crate::uring::TcpIo> {
+        None
+    }
 }
 
 /// The clock a shard's tasks read ([`crate::shard::ShardContext::now_ns`]): the driver's own, read live,
@@ -279,17 +289,19 @@ impl std::fmt::Debug for Prepared {
     }
 }
 
-/// Prepares the OS driver for this platform: epoll over the kick eventfd (io_uring is not carried,
-/// docs/runtime.md §3.7).
+/// Prepares the OS driver for this platform over the kick eventfd: `io_uring` where this thread is
+/// granted a ring, falling back automatically to `epoll` on `ENOSYS`/`EPERM`/`ENOMEM`/`EINVAL` or
+/// older kernels lacking `IORING_SETUP_DEFER_TASKRUN`.
 #[cfg(target_os = "linux")]
 pub fn os_driver(_ring_entries: u32) -> Result<Prepared, RtError> {
     let efd = crate::epoll::prepare_eventfd()?;
     Ok(Prepared {
         kick_fd: Some(efd),
         seed: Box::new(|kick| match kick {
-            Kick::Eventfd(efd) => {
-                Ok(Box::new(crate::epoll::EpollDriver::with_eventfd(efd)?) as Box<dyn Driver>)
-            }
+            Kick::Eventfd(efd) => Ok(match crate::uring::UringDriver::with_eventfd(efd) {
+                Ok(ring) => Box::new(ring) as Box<dyn Driver>,
+                Err(_) => Box::new(crate::epoll::EpollDriver::with_eventfd(efd)?),
+            }),
             _ => Err(RtError::DriverRefused {
                 call: "epoll driver without its eventfd",
                 code: None,

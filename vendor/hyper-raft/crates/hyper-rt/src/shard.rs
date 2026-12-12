@@ -518,6 +518,9 @@ pub struct ShardContext {
     pub(crate) frames: crate::frames::Frames,
     /// A simulated shard's sockets (docs/runtime.md §11); `None` on an OS driver.
     pub(crate) sim: Option<crate::sim::SimSockets>,
+    /// Shard-local Linux `io_uring` completion-based TCP bridge (`None` on epoll fallback).
+    #[cfg(target_os = "linux")]
+    tcp_io: Option<crate::uring::TcpIo>,
 }
 
 impl std::fmt::Debug for ShardContext {
@@ -632,7 +635,19 @@ impl ShardContext {
             generation_high: Cell::new(shape.generation_base),
             live: crate::shard_loop::LiveCounters::default(),
             sim: None,
+            #[cfg(target_os = "linux")]
+            tcp_io: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_tcp_io(&mut self, io: Option<crate::uring::TcpIo>) {
+        self.tcp_io = io;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn tcp_io(&self) -> Option<crate::uring::TcpIo> {
+        self.tcp_io.clone()
     }
 
     /// Moves a `block_on` root's output to where its runtime takes it.

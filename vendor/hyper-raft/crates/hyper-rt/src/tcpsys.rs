@@ -933,14 +933,14 @@ mod imp {
     }
 }
 
-#[cfg(unix)]
-pub(crate) use imp::{set_reuseaddr, set_reuseport};
 pub(crate) use imp::{
     OwnedStream, Stream, accept, acknowledge, adopt, bind, connect, into_owned, listen, local_addr,
     nodelay, notsent_lowat, peer_addr, read, read_vectored, set_no_sigpipe, set_notsent_lowat,
     set_options, set_user_timeout, shutdown, stream_socket, take_error, user_timeout_ms, write,
     write_vectored,
 };
+#[cfg(unix)]
+pub(crate) use imp::{set_reuseaddr, set_reuseport};
 
 /// A stream socket of `addr`'s family, bound to it.
 pub(crate) fn bound(addr: SocketAddr, reuseport: bool) -> Result<Stream, RtError> {

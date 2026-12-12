@@ -1,0 +1,2979 @@
+Subject: hyper-rt: Linux io_uring completion TCP fast path with epoll fallback and Windows IOCP tightening
+Why: W16C D3: add Linux io_uring driver with provided-buffer OP_RECV and batched OP_SEND exclusively for TcpStream (keeping Linux AF_UNIX LocalStream on readiness to avoid io-wq overhead) with automatic EpollDriver fallback and 4K/64K page sizing; tighten Windows IOCP with FILE_SKIP_COMPLETION_PORT_ON_SUCCESS, generation-cached SIO_BASE_HANDLE, reusable completion scratch, and bounded burst drain without deprecated SIO_LOOPBACK_FAST_PATH.
+
+diff --git a/crates/hyper-rt/src/afd.rs b/crates/hyper-rt/src/afd.rs
+index b7574b14ccf2cc8d76f773da7edc1c6dd03fcb13..78291cccd248b38cbb3b044f68d3c8d7e9a9f67c 100644
+--- a/crates/hyper-rt/src/afd.rs
++++ b/crates/hyper-rt/src/afd.rs
+@@ -156,6 +156,15 @@ pub(crate) struct Reclaimed {
+     pub(crate) outcome: Outcome,
+ }
+ 
++/// Result of arming one `IOCTL_AFD_POLL`: either pending on the IOCP port or completed
++/// synchronously without queueing a completion packet (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`).
++pub(crate) enum PollStart {
++    /// Armed asynchronously; kernel will post `block` to the completion port.
++    Pending(*mut Block),
++    /// Completed synchronously and reclaimed immediately; no IOCP packet will arrive.
++    Immediate(Reclaimed),
++}
++
+ impl Block {
+     /// A poll block for `base` socket watching `events`, on behalf of `user_data`, in `spare`'s allocation
+     /// when given (a block reclaimed before) or a new one, leaked to a raw pointer the kernel holds until
+@@ -269,6 +278,7 @@ unsafe extern "system" {
+ /// port so a poll's completion lands there. One per driver; closed on drop.
+ pub(crate) struct Afd {
+     handle: HANDLE,
++    skip_on_success: bool,
+ }
+ 
+ impl Afd {
+@@ -325,7 +335,42 @@ impl Afd {
+         if status != STATUS_SUCCESS {
+             return Err(nt_error("NtCreateFile(\\Device\\Afd)", status));
+         }
+-        Ok(Afd { handle })
++        Ok(Afd {
++            handle,
++            skip_on_success: false,
++        })
++    }
++
++    /// Enables `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE` on this
++    /// AFD handle (after IOCP association) so already-ready `IOCTL_AFD_POLL` calls complete
++    /// synchronously without an IOCP round-trip. Falls back cleanly if unavailable (e.g., Wine).
++    pub(crate) fn enable_skip_on_success(&mut self) {
++        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
++        /// Format: `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE`.
++        const SKIP_FLAGS: u8 = 0x1 | 0x2;
++        type SetModesFn = unsafe extern "system" fn(HANDLE, u8) -> i32;
++        let kernel32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
++        // SAFETY: NUL-terminated wide string; `kernel32.dll` is loaded in every Win32 process.
++        let module = unsafe { GetModuleHandleW(kernel32.as_ptr()) };
++        if module.is_null() {
++            return;
++        }
++        // SAFETY: NUL-terminated export name in `kernel32.dll`.
++        let Some(sym) = (unsafe {
++            GetProcAddress(
++                module,
++                c"SetFileCompletionNotificationModes".as_ptr().cast(),
++            )
++        }) else {
++            return;
++        };
++        // SAFETY: `SetFileCompletionNotificationModes` has signature `BOOL (HANDLE, UCHAR)`.
++        let set_modes: SetModesFn =
++            unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, SetModesFn>(sym) };
++        // SAFETY: `self.handle` is our open AFD handle associated with the IOCP port.
++        if unsafe { set_modes(self.handle, SKIP_FLAGS) } != 0 {
++            self.skip_on_success = true;
++        }
+     }
+ 
+     /// The device handle, for the caller to associate with its completion port.
+@@ -334,29 +379,28 @@ impl Afd {
+     }
+ 
+     /// Arms a one-shot poll for `events` on `base` (a *base* socket handle, see [`base_socket`]) on
+-    /// behalf of `user_data`, leaking a [`Block`] (in `spare`'s allocation when given) the port delivers
+-    /// back on completion. Returns the raw
+-    /// block pointer so the driver can track and reclaim it. A poll that fails to arm reclaims its block
+-    /// and returns the error; one that completes synchronously (the socket is already ready) still posts
+-    /// to the port, so the driver's wait handles both the pending and immediate cases uniformly.
++    /// behalf of `user_data`, leaking a [`Block`] (in `spare`'s allocation when given). When
++    /// `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` is active and `NtDeviceIoControlFile` returns
++    /// `STATUS_SUCCESS`, the block is reclaimed immediately into `spares` and returned as
++    /// [`PollStart::Immediate`] with zero IOCP packet round-trip.
+     ///
+     /// # Safety
+     /// `self.handle` must be associated with the caller's completion port before any poll is armed, so
+-    /// the delivered `OVERLAPPED` is the leaked block. The caller reclaims the returned pointer exactly
+-    /// once, when the port delivers it.
++    /// the delivered `OVERLAPPED` is the leaked block. Any [`PollStart::Pending`] pointer must be
++    /// reclaimed exactly once when the port delivers it.
+     pub(crate) unsafe fn poll(
+         &self,
+         spare: Option<Box<Block>>,
+         base: SOCKET,
+         events: u32,
+         user_data: u64,
+-    ) -> Result<*mut Block, RtError> {
++        spares: &mut Spares<Block>,
++    ) -> Result<PollStart, RtError> {
+         let block = Block::leak(spare, base, events, user_data);
+         let info_len = u32::try_from(size_of::<AfdPollInfo>()).unwrap_or(0);
+         // SAFETY: `block` is a fresh leaked `Block`; its `overlapped` head aliases the IO_STATUS_BLOCK the
+         // IOCTL fills, and its `poll_info` is the in/out buffer. The AFD handle is associated with the
+-        // port (contract above), so a null event/APC posts the completion to the port on the block's
+-        // overlapped. On synchronous completion the status is SUCCESS and the packet is still posted.
++        // port (contract above).
+         let status = unsafe {
+             let overlapped = std::ptr::addr_of_mut!((*block).overlapped);
+             let info = std::ptr::addr_of_mut!((*block).poll_info);
+@@ -373,8 +417,17 @@ impl Afd {
+                 info_len,
+             )
+         };
+-        if status == STATUS_PENDING || status == STATUS_SUCCESS {
+-            Ok(block)
++        if status == STATUS_PENDING {
++            Ok(PollStart::Pending(block))
++        } else if status == STATUS_SUCCESS {
++            if self.skip_on_success {
++                // SAFETY: `STATUS_SUCCESS` with `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` guarantees no
++                // completion packet will be posted to the port; reclaim the block once here.
++                let reclaimed = unsafe { Block::reclaim(block, spares) };
++                Ok(PollStart::Immediate(reclaimed))
++            } else {
++                Ok(PollStart::Pending(block))
++            }
+         } else {
+             // The poll never armed: reclaim the block here (no completion will), and report the error.
+             // SAFETY: `block` was just leaked and no completion will be delivered for a failed arm.
+diff --git a/crates/hyper-rt/src/driver.rs b/crates/hyper-rt/src/driver.rs
+index 0936e4df9839bbd71db7054d6d188ff38fd4c753..36cc15cc87ca091e5dbc291b869f69dbb41a4b90 100644
+--- a/crates/hyper-rt/src/driver.rs
++++ b/crates/hyper-rt/src/driver.rs
+@@ -23,7 +23,9 @@ pub struct Completion {
+ /// Which driver a shard runs on.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum DriverKind {
+-    /// Linux epoll with an eventfd kick.
++    /// Linux io_uring with an eventfd kick.
++    IoUring,
++    /// Linux epoll with an eventfd kick, where the machine gives no ring.
+     Epoll,
+     /// macOS / BSD kqueue with an `EVFILT_USER` kick.
+     Kqueue,
+@@ -37,6 +39,7 @@ impl DriverKind {
+     /// The name as the profile and the counters print it.
+     pub const fn name(self) -> &'static str {
+         match self {
++            Self::IoUring => "io_uring",
+             Self::Epoll => "epoll",
+             Self::Kqueue => "kqueue",
+             Self::Iocp => "iocp",
+@@ -233,6 +236,13 @@ pub trait Driver {
+     fn is_sim(&self) -> bool {
+         false
+     }
++
++    /// Shard-local handle to completion-based TCP `io_uring` operations (Linux `UringDriver` only;
++    /// `None` on epoll fallback so TCP stays on readiness transparently).
++    #[cfg(target_os = "linux")]
++    fn tcp_io(&self) -> Option<crate::uring::TcpIo> {
++        None
++    }
+ }
+ 
+ /// The clock a shard's tasks read ([`crate::shard::ShardContext::now_ns`]): the driver's own, read live,
+@@ -279,17 +289,19 @@ impl std::fmt::Debug for Prepared {
+     }
+ }
+ 
+-/// Prepares the OS driver for this platform: epoll over the kick eventfd (io_uring is not carried,
+-/// docs/runtime.md §3.7).
++/// Prepares the OS driver for this platform over the kick eventfd: `io_uring` where this thread is
++/// granted a ring, falling back automatically to `epoll` on `ENOSYS`/`EPERM`/`ENOMEM`/`EINVAL` or
++/// older kernels lacking `IORING_SETUP_DEFER_TASKRUN`.
+ #[cfg(target_os = "linux")]
+ pub fn os_driver(_ring_entries: u32) -> Result<Prepared, RtError> {
+     let efd = crate::epoll::prepare_eventfd()?;
+     Ok(Prepared {
+         kick_fd: Some(efd),
+         seed: Box::new(|kick| match kick {
+-            Kick::Eventfd(efd) => {
+-                Ok(Box::new(crate::epoll::EpollDriver::with_eventfd(efd)?) as Box<dyn Driver>)
+-            }
++            Kick::Eventfd(efd) => Ok(match crate::uring::UringDriver::with_eventfd(efd) {
++                Ok(ring) => Box::new(ring) as Box<dyn Driver>,
++                Err(_) => Box::new(crate::epoll::EpollDriver::with_eventfd(efd)?),
++            }),
+             _ => Err(RtError::DriverRefused {
+                 call: "epoll driver without its eventfd",
+                 code: None,
+diff --git a/crates/hyper-rt/src/epoll.rs b/crates/hyper-rt/src/epoll.rs
+index 9601e53ad35a9b9c65d17140a4ab5a6b5b62cc32..e5283c895ebb789d4eb0ad3b7d0c568c3e30120e 100644
+--- a/crates/hyper-rt/src/epoll.rs
++++ b/crates/hyper-rt/src/epoll.rs
+@@ -53,7 +53,7 @@ enum Precise {
+ /// The kernel's `struct __kernel_timespec`, sixty-four-bit fields on every architecture, which
+ /// `epoll_pwait2(2)` reads (include/uapi/linux/time_types.h).
+ #[repr(C)]
+-struct KernelTimespec {
++pub(crate) struct KernelTimespec {
+     tv_sec: i64,
+     tv_nsec: i64,
+ }
+@@ -75,16 +75,30 @@ pub struct EpollDriver {
+     nops: Vec<u64>,
+     edges: EdgeTable,
+     precise: Precise,
+-    /// The timer slack the shard's thread had before [`Driver::set_timer_slack_ns`] set its own,
+-    /// restored when the driver goes (the thread may outlive the shard: `block_on`).
+-    slack_before: Option<u64>,
++    slack: Slack,
+ }
+ 
+-impl Drop for EpollDriver {
++/// The timer slack the shard's thread had before [`Driver::set_timer_slack_ns`] set its own
++/// (`prctl(PR_SET_TIMERSLACK)`), restored when the driver drops.
++#[derive(Debug, Default)]
++pub(crate) struct Slack {
++    before: Option<u64>,
++}
++
++impl Slack {
++    pub(crate) fn set(&mut self, slack_ns: u64) -> Result<(), RtError> {
++        let before = rustix::thread::current_timer_slack()
++            .map_err(|e| refused("prctl(PR_GET_TIMERSLACK)", e))?;
++        rustix::thread::set_current_timer_slack(std::num::NonZeroU64::new(slack_ns))
++            .map_err(|e| refused("prctl(PR_SET_TIMERSLACK)", e))?;
++        self.before.get_or_insert(before);
++        Ok(())
++    }
++}
++
++impl Drop for Slack {
+     fn drop(&mut self) {
+-        if let Some(before) = self.slack_before.take() {
+-            // The thread's own setting, put back; a refusal leaves the shard's, which only ends
+-            // its sleeps sooner.
++        if let Some(before) = self.before.take() {
+             let _ = rustix::thread::set_current_timer_slack(std::num::NonZeroU64::new(before));
+         }
+     }
+@@ -119,7 +133,7 @@ impl EpollDriver {
+             nops: Vec::new(),
+             edges: EdgeTable::new(),
+             precise,
+-            slack_before: None,
++            slack: Slack::default(),
+         })
+     }
+ 
+@@ -359,16 +373,8 @@ impl Driver for EpollDriver {
+         !self.nops.is_empty() || self.edges.has_pending()
+     }
+ 
+-    /// The calling thread's timer slack (prctl(2) `PR_SET_TIMERSLACK`), which the kernel adds to
+-    /// every timed wait of the thread for coalescing: 50 µs by default, or a thousandth of the
+-    /// timeout (fs/select.c `select_estimate_accuracy`).
+     fn set_timer_slack_ns(&mut self, slack_ns: u64) -> Result<(), RtError> {
+-        let before = rustix::thread::current_timer_slack()
+-            .map_err(|e| refused("prctl(PR_GET_TIMERSLACK)", e))?;
+-        rustix::thread::set_current_timer_slack(std::num::NonZeroU64::new(slack_ns))
+-            .map_err(|e| refused("prctl(PR_SET_TIMERSLACK)", e))?;
+-        self.slack_before.get_or_insert(before);
+-        Ok(())
++        self.slack.set(slack_ns)
+     }
+ }
+ 
+@@ -451,7 +457,7 @@ fn timespec(ns: u64) -> rustix::event::Timespec {
+     }
+ }
+ 
+-fn kernel_timespec(ns: u64) -> KernelTimespec {
++pub(crate) fn kernel_timespec(ns: u64) -> KernelTimespec {
+     KernelTimespec {
+         tv_sec: i64::try_from(ns / NANOS_PER_SECOND).unwrap_or(i64::MAX),
+         tv_nsec: i64::try_from(ns % NANOS_PER_SECOND).unwrap_or(0),
+diff --git a/crates/hyper-rt/src/epoll_state.rs b/crates/hyper-rt/src/epoll_state.rs
+index e945deccffd31baf9f97347cae5516743b8a3447..9b9539b4540b3fef80da779e2a5d4804dd0eae51 100644
+--- a/crates/hyper-rt/src/epoll_state.rs
++++ b/crates/hyper-rt/src/epoll_state.rs
+@@ -307,7 +307,6 @@ impl EdgeTable {
+ 
+     /// Takes back the entry whose registration `data` the kernel refused in a later call than
+     /// [`EdgeTable::arm`]'s, giving the tag its waits are known by; `None` once the socket is gone.
+-    #[cfg(any(target_os = "macos", test))]
+     pub(crate) fn refuse(&mut self, raw: i32, data: u64) -> Option<u64> {
+         let (slot_u32, ev_gen) = unpack_data(data);
+         let tag = self
+@@ -319,6 +318,60 @@ impl EdgeTable {
+         Some(tag)
+     }
+ 
++    /// The user word of socket `(raw, tag)`'s registration.
++    #[cfg(target_os = "linux")]
++    pub(crate) fn word_of(&self, raw: i32, tag: u64) -> Option<u64> {
++        self.word_where(raw, |held| held == tag)
++    }
++
++    /// The user word of the registration another socket left at `raw`, its number this one's now.
++    #[cfg(target_os = "linux")]
++    pub(crate) fn other_at(&self, raw: i32, tag: u64) -> Option<u64> {
++        self.word_where(raw, |held| held != tag)
++    }
++
++    #[cfg(target_os = "linux")]
++    fn word_where(&self, raw: i32, is: impl Fn(u64) -> bool) -> Option<u64> {
++        let slot = self.find_slot(raw)?;
++        let entry = self.entries.get(slot).filter(|entry| is(entry.tag))?;
++        Some(pack_data(u32::try_from(slot).ok()?, entry.entry_gen))
++    }
++
++    /// The socket whose registration carries `data`, unless it has gone since.
++    #[cfg(target_os = "linux")]
++    pub(crate) fn raw_of(&self, data: u64) -> Option<i32> {
++        let (slot, entry_gen) = unpack_data(data);
++        self.entries
++            .get(usize::try_from(slot).ok()?)
++            .filter(|entry| entry.occupied && entry.entry_gen == entry_gen)
++            .map(|entry| entry.raw)
++    }
++
++    /// How many places the table has, taken or not.
++    #[cfg(target_os = "linux")]
++    pub(crate) fn slots(&self) -> usize {
++        self.entries.len()
++    }
++
++    /// Gives the registration at `slot` a new user word, so nothing told of the old one counts.
++    #[cfg(target_os = "linux")]
++    pub(crate) fn renew(&mut self, slot: usize) -> Option<(i32, u64, u64)> {
++        let at = u32::try_from(slot).ok()?;
++        let entry = self.entries.get_mut(slot).filter(|entry| entry.occupied)?;
++        let before = pack_data(at, entry.entry_gen);
++        entry.entry_gen = next_entry_gen(entry.entry_gen);
++        Some((entry.raw, before, pack_data(at, entry.entry_gen)))
++    }
++
++    /// Every registration's user word.
++    #[cfg(target_os = "linux")]
++    pub(crate) fn words(&self) -> impl Iterator<Item = u64> + '_ {
++        self.entries
++            .iter()
++            .zip(0u32..)
++            .filter_map(|(entry, slot)| entry.occupied.then(|| pack_data(slot, entry.entry_gen)))
++    }
++
+     /// Clears `wanted` when all waits on `raw` were withdrawn/cancelled while keeping the persistent
+     /// kernel registration intact so the next await still makes no kernel change.
+     pub(crate) fn disarm(&mut self, raw: i32) {
+@@ -364,18 +417,33 @@ impl EdgeTable {
+         fired: Readiness,
+         ended: Readiness,
+     ) -> Option<Completion> {
+-        let (slot_u32, ev_gen) = unpack_data(data);
+-        let slot = usize::try_from(slot_u32).ok()?;
+-        let entry = self.entries.get_mut(slot)?;
+-        if !entry.occupied || entry.entry_gen != ev_gen {
++        self.note(data, fired, ended);
++        self.deliver(data)
++    }
++
++    /// Takes the news of a kernel event, for [`EdgeTable::deliver`] to tell.
++    pub(crate) fn note(&mut self, data: u64, fired: Readiness, ended: Readiness) {
++        if let Some(entry) = self.registered(data) {
++            entry.ready = entry.ready.union(fired);
++            entry.ended = entry.ended.union(ended);
++        } else {
+             #[cfg(test)]
+             {
+                 self.stats.stale_events = self.stats.stale_events.saturating_add(1);
+             }
+-            return None;
+         }
+-        entry.ready = entry.ready.union(fired);
+-        entry.ended = entry.ended.union(ended);
++    }
++
++    fn registered(&mut self, data: u64) -> Option<&mut EdgeEntry> {
++        let (slot, entry_gen) = unpack_data(data);
++        self.entries
++            .get_mut(usize::try_from(slot).ok()?)
++            .filter(|entry| entry.occupied && entry.entry_gen == entry_gen)
++    }
++
++    /// The directions waited for that are ready, told once.
++    pub(crate) fn deliver(&mut self, data: u64) -> Option<Completion> {
++        let entry = self.registered(data)?;
+         let deliverable = entry.wanted.intersection(entry.ready);
+         if deliverable.is_empty() {
+             return None;
+diff --git a/crates/hyper-rt/src/interests.rs b/crates/hyper-rt/src/interests.rs
+index 83f4bcf49d198e76cb84909199f84af7b33ae180..8716e9702493dafad012fc4fe51dad844c6aa56f 100644
+--- a/crates/hyper-rt/src/interests.rs
++++ b/crates/hyper-rt/src/interests.rs
+@@ -63,7 +63,7 @@ pub(crate) fn socket_tag_of_gen(raw: i32, generation: u32) -> u64 {
+ }
+ 
+ /// The 30-bit per-socket generation carried by a socket tag, or 0 for an untagged handle.
+-#[cfg(any(target_os = "linux", test))]
++#[cfg(any(target_os = "linux", target_os = "windows", test))]
+ pub(crate) fn socket_gen_of(tag: u64) -> u32 {
+     u32::try_from((tag >> SOCKET_GEN_SHIFT) & u64::from(SOCKET_GEN_MASK)).unwrap_or(0)
+ }
+diff --git a/crates/hyper-rt/src/iocp.rs b/crates/hyper-rt/src/iocp.rs
+index 81d0eceea3addebaaea9c1d3bb107d13b1d43bf4..3d762dc13adc369c134d49e3f59f96040c09c85a 100644
+--- a/crates/hyper-rt/src/iocp.rs
++++ b/crates/hyper-rt/src/iocp.rs
+@@ -17,11 +17,14 @@ use windows_sys::Win32::System::IO::{
+     PostQueuedCompletionStatus,
+ };
+ 
+-use crate::afd::{Afd, Block, Outcome, READABLE_EVENTS, WRITABLE_EVENTS, base_socket};
++use crate::afd::{
++    AFD_POLL_LOCAL_CLOSE, Afd, Block, Outcome, PollStart, READABLE_EVENTS, Reclaimed,
++    WRITABLE_EVENTS, base_socket,
++};
+ use crate::driver::Spares;
+ use crate::driver::{Completion, Driver, DriverKind, Kick, KickPort, nanos_since};
+ use crate::error::RtError;
+-use crate::interests::Readiness;
++use crate::interests::{Readiness, is_socket_tag, socket_gen_of};
+ use std::collections::HashMap;
+ 
+ /// Format: the completion key that marks a kick.
+@@ -220,6 +223,9 @@ impl Drop for Precise {
+ 
+ /// Shape: entries drained per wait (see the kqueue driver for the reasoning).
+ const EVENTS_PER_WAIT: usize = 64;
++/// Shape: maximum non-blocking follow-up `GetQueuedCompletionStatusEx` drain rounds per wait when
++/// a full batch arrives, amortizing burst drains without starving timers or tasks.
++const MAX_DRAIN_ROUNDS: usize = 4;
+ 
+ /// A completion port the registry slot owns (§4.3, D-8), closed when the slot retires its
+ /// registration — after the shard's thread has ended and every foreign kick borrowing it has returned —
+@@ -283,6 +289,14 @@ pub struct IocpDriver {
+     in_flight: usize,
+     /// A timed wait's timer, where this Windows carries one ([`Precise`]).
+     precise: Option<Precise>,
++    /// Generation-validated `SIO_BASE_HANDLE` cache for crate-owned sockets, evicted in
++    /// [`Driver::deregister`] and on local close so `arm()` avoids per-`WSAEWOULDBLOCK` `WSAIoctl`.
++    base_sockets: HashMap<i32, (u64, SOCKET)>,
++    /// Immediate synchronous AFD completions (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`) queued for
++    /// the next [`Driver::wait`] without an IOCP round-trip.
++    ready_now: Vec<Completion>,
++    /// Reusable scratch list of completed AFD poll blocks per `wait`, avoiding per-wait heap allocs.
++    completed_buf: Vec<*mut Block>,
+ }
+ 
+ /// Cited: how long a dropped driver waits for completions the kernel still owes it — the I/O manager's own
+@@ -345,16 +359,19 @@ impl IocpDriver {
+             spares: Spares::new(),
+             in_flight: 0,
+             precise: Precise::make(),
++            base_sockets: HashMap::new(),
++            ready_now: Vec::new(),
++            completed_buf: Vec::with_capacity(EVENTS_PER_WAIT),
+         })
+     }
+ 
+-    /// The AFD readiness device, opened and associated with this port on first use (§4.6). Lazily,
+-    /// because a driver that never awaits a socket needs no AFD handle.
+-    fn afd(&mut self) -> Result<&Afd, RtError> {
+-        if let Some(ref afd) = self.afd {
+-            return Ok(afd);
++    /// Ensures the AFD readiness device is opened, associated with this port under `AFD_KEY`, and
++    /// configured with `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` where supported.
++    fn ensure_afd(&mut self) -> Result<(), RtError> {
++        if self.afd.is_some() {
++            return Ok(());
+         }
+-        let afd = Afd::open()?;
++        let mut afd = Afd::open()?;
+         // Associate the AFD device with this port so its polls complete here under `AFD_KEY`.
+         // SAFETY: both handles are live and ours; `CreateIoCompletionPort` with an existing `port`
+         // associates `afd.handle()` with it and returns the port (null on failure).
+@@ -362,8 +379,47 @@ impl IocpDriver {
+         if associated.is_null() {
+             return Err(RtError::os("CreateIoCompletionPort(AFD)"));
+         }
+-        // `insert` stores the device and hands back a reference to it — no `expect` on a re-read.
+-        Ok(self.afd.insert(afd))
++        afd.enable_skip_on_success();
++        self.afd = Some(afd);
++        Ok(())
++    }
++
++    fn resolve_base_socket(&mut self, raw: i32, tag: u64) -> Result<SOCKET, RtError> {
++        let cacheable = is_socket_tag(tag) && socket_gen_of(tag) != 0;
++        if cacheable
++            && let Some(&(cached_tag, cached_base)) = self.base_sockets.get(&raw)
++            && cached_tag == tag
++        {
++            return Ok(cached_base);
++        }
++        let socket = SOCKET::try_from(u32::from_ne_bytes(raw.to_ne_bytes())).unwrap_or(SOCKET::MAX);
++        let base = base_socket(socket)?;
++        if cacheable && self.base_sockets.try_reserve(1).is_ok() {
++            self.base_sockets.insert(raw, (tag, base));
++        }
++        Ok(base)
++    }
++
++    fn readiness_from_reclaimed(&mut self, raw: i32, reclaimed: Reclaimed) -> Readiness {
++        match reclaimed.outcome {
++            Outcome::Cancelled | Outcome::Failed => {
++                self.base_sockets.remove(&raw);
++                Readiness::READ.union(Readiness::WRITE)
++            }
++            Outcome::Fired(events) => {
++                if events & AFD_POLL_LOCAL_CLOSE != 0 {
++                    self.base_sockets.remove(&raw);
++                }
++                let mut fired = Readiness::NONE;
++                if events & READABLE_EVENTS != 0 {
++                    fired = fired.union(Readiness::READ);
++                }
++                if events & WRITABLE_EVENTS != 0 {
++                    fired = fired.union(Readiness::WRITE);
++                }
++                fired
++            }
++        }
+     }
+ 
+     /// Arms a one-shot AFD poll for `events` on the socket `raw` names, waking `user_data` when it
+@@ -388,8 +444,20 @@ impl IocpDriver {
+                     code: None,
+                 })
+             })?;
+-            let block = self.issue(raw, events, tag)?;
+-            self.outstanding.insert(raw, Watch { block, widen: None });
++            match self.issue(raw, events, tag)? {
++                PollStart::Pending(block) => {
++                    self.outstanding.insert(raw, Watch { block, widen: None });
++                }
++                PollStart::Immediate(reclaimed) => {
++                    let fired = self.readiness_from_reclaimed(raw, reclaimed);
++                    if fired != Readiness::NONE {
++                        self.ready_now.push(Completion {
++                            user_data: reclaimed.user_data,
++                            result: fired.bits(),
++                        });
++                    }
++                }
++            }
+             return Ok(());
+         };
+         if let Some((wanted, _)) = watch.widen.as_mut() {
+@@ -411,8 +479,9 @@ impl IocpDriver {
+         Ok(())
+     }
+ 
+-    /// Issues a poll for `events` on `raw`'s base socket: its block, in flight.
+-    fn issue(&mut self, raw: i32, events: u32, tag: u64) -> Result<*mut Block, RtError> {
++    /// Issues a poll for `events` on `raw`'s base socket: pending on the port, or completed
++    /// synchronously (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`).
++    fn issue(&mut self, raw: i32, events: u32, tag: u64) -> Result<PollStart, RtError> {
+         #[cfg(test)]
+         if tests::FAIL_NEXT_ISSUE.with(|fail| fail.replace(false)) {
+             return Err(RtError::DriverRefused {
+@@ -420,16 +489,19 @@ impl IocpDriver {
+                 code: None,
+             });
+         }
+-        // The inverse of `netsys::Socket::raw_id`: the `i32`'s 32 bits, widened to the pointer-width `SOCKET`.
+-        let socket = SOCKET::try_from(u32::from_ne_bytes(raw.to_ne_bytes())).unwrap_or(SOCKET::MAX);
+-        let base = base_socket(socket)?;
++        let base = self.resolve_base_socket(raw, tag)?;
++        self.ensure_afd()?;
+         let spare = self.spares.take();
+-        let afd = self.afd()?;
+-        // SAFETY: `afd()` associated the device with this port before returning it, so the poll's
+-        // completion is delivered here and the block is reclaimed exactly once (`wait`, or the drop's drain).
+-        let block = unsafe { afd.poll(spare, base, events, tag)? };
+-        self.in_flight = self.in_flight.saturating_add(1);
+-        Ok(block)
++        let Some(afd) = self.afd.as_ref() else {
++            return Err(RtError::DriverLost);
++        };
++        // SAFETY: `ensure_afd()` associated the device with this port before returning; any
++        // `PollStart::Pending` block is reclaimed once in `wait` or drop's drain.
++        let started = unsafe { afd.poll(spare, base, events, tag, &mut self.spares)? };
++        if matches!(started, PollStart::Pending(_)) {
++            self.in_flight = self.in_flight.saturating_add(1);
++        }
++        Ok(started)
+     }
+ 
+     /// Takes a poll's completion: reclaims its block and, unless it was cancelled, the readiness it carried.
+@@ -460,6 +532,9 @@ impl IocpDriver {
+             // hardening of finding 1).
+             Outcome::Cancelled | Outcome::Failed => Readiness::READ.union(Readiness::WRITE),
+             Outcome::Fired(events) => {
++                if events & AFD_POLL_LOCAL_CLOSE != 0 {
++                    self.base_sockets.remove(&raw);
++                }
+                 let mut fired = Readiness::NONE;
+                 if events & READABLE_EVENTS != 0 {
+                     fired = fired.union(Readiness::READ);
+@@ -472,7 +547,7 @@ impl IocpDriver {
+         };
+         if let Some((events, tag)) = widen {
+             match self.issue(raw, events, tag) {
+-                Ok(wider) => {
++                Ok(PollStart::Pending(wider)) => {
+                     self.outstanding.insert(
+                         raw,
+                         Watch {
+@@ -481,6 +556,9 @@ impl IocpDriver {
+                         },
+                     );
+                 }
++                Ok(PollStart::Immediate(reclaimed)) => {
++                    fired = fired.union(self.readiness_from_reclaimed(raw, reclaimed));
++                }
+                 Err(_) => fired = Readiness::READ.union(Readiness::WRITE),
+             }
+         }
+@@ -590,86 +668,97 @@ impl Driver for IocpDriver {
+         const NANOS_PER_MILLI: u64 = 1_000_000;
+         /// Format: INFINITE.
+         const INFINITE: u32 = u32::MAX;
+-        let mut timeout_ms = timeout_ns.map_or(INFINITE, |ns| {
+-            u32::try_from(ns.div_ceil(NANOS_PER_MILLI)).unwrap_or(INFINITE - 1)
+-        });
+-        match (timeout_ns, self.precise.as_mut()) {
+-            // A zero timeout needs no timer.
+-            (Some(0), _) | (_, None) => {}
+-            // The timer ends a timed wait when due; the wait's own timeout only backs it.
+-            (Some(ns), Some(precise)) => {
+-                if let Armed::Signaled = precise.arm(self.port, ns) {
+-                    timeout_ms = 0;
++        let mut timeout_ms = if !self.ready_now.is_empty() {
++            out.extend(self.ready_now.drain(..));
++            0
++        } else {
++            timeout_ns.map_or(INFINITE, |ns| {
++                u32::try_from(ns.div_ceil(NANOS_PER_MILLI)).unwrap_or(INFINITE - 1)
++            })
++        };
++        if timeout_ms != 0 {
++            match (timeout_ns, self.precise.as_mut()) {
++                // A zero timeout needs no timer.
++                (Some(0), _) | (_, None) => {}
++                // The timer ends a timed wait when due; the wait's own timeout only backs it.
++                (Some(ns), Some(precise)) => {
++                    if let Armed::Signaled = precise.arm(self.port, ns) {
++                        timeout_ms = 0;
++                    }
+                 }
++                // An untimed wait first disarms what an earlier one left, or that timer would end it.
++                (None, Some(precise)) => precise.disarm(),
+             }
+-            // An untimed wait first disarms what an earlier one left, or that timer would end it.
+-            (None, Some(precise)) => precise.disarm(),
+         }
+-        let mut count: u32 = 0;
+         let capacity = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
+-        // SAFETY: the entry buffer holds `capacity` records and `count` is writable.
+-        let ok = unsafe {
+-            GetQueuedCompletionStatusEx(
+-                self.port,
+-                self.entries.as_mut_ptr(),
+-                capacity,
+-                &raw mut count,
+-                timeout_ms,
+-                0,
+-            )
+-        };
+-        if ok == 0 {
+-            let code = std::io::Error::last_os_error().raw_os_error();
+-            return if code == Some(i32::try_from(WAIT_TIMEOUT).unwrap_or(0)) {
+-                Ok(())
+-            } else {
+-                Err(RtError::DriverRefused {
++        for round in 0..MAX_DRAIN_ROUNDS {
++            let wait_ms = if round == 0 { timeout_ms } else { 0 };
++            let mut count: u32 = 0;
++            // SAFETY: the entry buffer holds `capacity` records and `count` is writable.
++            let ok = unsafe {
++                GetQueuedCompletionStatusEx(
++                    self.port,
++                    self.entries.as_mut_ptr(),
++                    capacity,
++                    &raw mut count,
++                    wait_ms,
++                    0,
++                )
++            };
++            if ok == 0 {
++                let code = std::io::Error::last_os_error().raw_os_error();
++                if code == Some(i32::try_from(WAIT_TIMEOUT).unwrap_or(0)) {
++                    break;
++                }
++                return Err(RtError::DriverRefused {
+                     call: "GetQueuedCompletionStatusEx",
+                     code,
+-                })
+-            };
+-        }
+-        let mut completed: Vec<*mut Block> = Vec::new();
+-        for entry in self
+-            .entries
+-            .iter()
+-            .take(usize::try_from(count).unwrap_or(0))
+-        {
+-            match entry.lpCompletionKey {
+-                KICK_KEY => {}
+-                // A timed wait's timer fired: the shard's clock tells which timers are due.
+-                TIMER_KEY => {
+-                    if let Some(precise) = self.precise.as_mut() {
+-                        precise.armed = false;
++                });
++            }
++            let taken = usize::try_from(count).unwrap_or(0);
++            self.completed_buf.clear();
++            for entry in self.entries.iter().take(taken) {
++                match entry.lpCompletionKey {
++                    KICK_KEY => {}
++                    // A timed wait's timer fired: the shard's clock tells which timers are due.
++                    TIMER_KEY => {
++                        if let Some(precise) = self.precise.as_mut() {
++                            precise.armed = false;
++                        }
+                     }
+-                }
+-                NOP_KEY => out.push(Completion {
+-                    user_data: u64::try_from(entry.lpOverlapped.addr()).unwrap_or(0),
+-                    result: 0,
+-                }),
+-                AFD_KEY => {
+-                    // A socket's poll completed: the overlapped pointer is the leaked poll block (its head is
+-                    // the `OVERLAPPED`). A cancelled poll (replaced by a wider one) delivers nothing.
+-                    if !entry.lpOverlapped.is_null() {
+-                        completed.push(entry.lpOverlapped.cast::<Block>());
++                    NOP_KEY => out.push(Completion {
++                        user_data: u64::try_from(entry.lpOverlapped.addr()).unwrap_or(0),
++                        result: 0,
++                    }),
++                    AFD_KEY => {
++                        if !entry.lpOverlapped.is_null() {
++                            self.completed_buf.push(entry.lpOverlapped.cast::<Block>());
++                        }
+                     }
++                    key => out.push(Completion {
++                        user_data: u64::try_from(key).unwrap_or(0),
++                        result: i32::try_from(entry.dwNumberOfBytesTransferred).unwrap_or(i32::MAX),
++                    }),
+                 }
+-                key => out.push(Completion {
+-                    user_data: u64::try_from(key).unwrap_or(0),
+-                    result: i32::try_from(entry.dwNumberOfBytesTransferred).unwrap_or(i32::MAX),
+-                }),
+             }
+-        }
+-        for block in completed {
+-            if let Some(completion) = self.complete(block) {
+-                out.push(completion);
++            let mut idx = 0usize;
++            while idx < self.completed_buf.len() {
++                if let Some(&block) = self.completed_buf.get(idx)
++                    && let Some(completion) = self.complete(block)
++                {
++                    out.push(completion);
++                }
++                idx = idx.saturating_add(1);
++            }
++            if count < capacity {
++                break;
+             }
+         }
+         Ok(())
+     }
+ 
+     fn has_pending(&self) -> bool {
+-        false
++        !self.ready_now.is_empty()
+     }
+ 
+     fn submit_nop(&mut self, user_data: u64) -> Result<(), RtError> {
+@@ -691,6 +780,15 @@ impl Driver for IocpDriver {
+         }
+     }
+ 
++    fn deregister(&mut self, raw: i32, tag: u64) {
++        if let Some(&(cached_tag, _)) = self.base_sockets.get(&raw)
++            && cached_tag == tag
++        {
++            self.base_sockets.remove(&raw);
++        }
++        self.disarm(raw);
++    }
++
+     fn reserve_handles(&mut self, handles: usize) -> Result<(), RtError> {
+         let refused = RtError::Capacity {
+             what: "AFD polls",
+diff --git a/crates/hyper-rt/src/lib.rs b/crates/hyper-rt/src/lib.rs
+index 755896f7fbbc43e360254b9fbe5101206ce17c53..8a72edb0d1661283c4b0df210c6fcf76f7edf584 100644
+--- a/crates/hyper-rt/src/lib.rs
++++ b/crates/hyper-rt/src/lib.rs
+@@ -103,6 +103,10 @@ mod epoll_state;
+ pub mod iocp;
+ #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+ pub mod kqueue;
++#[cfg(target_os = "linux")]
++pub mod uring;
++#[cfg(any(target_os = "linux", test))]
++mod uring_state;
+ 
+ pub use driver::{Driver, DriverKind};
+ pub use error::RtError;
+diff --git a/crates/hyper-rt/src/shard.rs b/crates/hyper-rt/src/shard.rs
+index 5e3758a6e8ddad91d39b35c8cfb35569f9a23e56..6b218073a189447d8d03816294d6786688cbea09 100644
+--- a/crates/hyper-rt/src/shard.rs
++++ b/crates/hyper-rt/src/shard.rs
+@@ -518,6 +518,9 @@ pub struct ShardContext {
+     pub(crate) frames: crate::frames::Frames,
+     /// A simulated shard's sockets (docs/runtime.md §11); `None` on an OS driver.
+     pub(crate) sim: Option<crate::sim::SimSockets>,
++    /// Shard-local Linux `io_uring` completion-based TCP bridge (`None` on epoll fallback).
++    #[cfg(target_os = "linux")]
++    tcp_io: Option<crate::uring::TcpIo>,
+ }
+ 
+ impl std::fmt::Debug for ShardContext {
+@@ -632,9 +635,21 @@ impl ShardContext {
+             generation_high: Cell::new(shape.generation_base),
+             live: crate::shard_loop::LiveCounters::default(),
+             sim: None,
++            #[cfg(target_os = "linux")]
++            tcp_io: None,
+         }
+     }
+ 
++    #[cfg(target_os = "linux")]
++    pub(crate) fn set_tcp_io(&mut self, io: Option<crate::uring::TcpIo>) {
++        self.tcp_io = io;
++    }
++
++    #[cfg(target_os = "linux")]
++    pub(crate) fn tcp_io(&self) -> Option<crate::uring::TcpIo> {
++        self.tcp_io.clone()
++    }
++
+     /// Moves a `block_on` root's output to where its runtime takes it.
+     pub(crate) fn put_root_output(&self, output: Box<dyn std::any::Any>) {
+         self.root_output.set(Some(output));
+diff --git a/crates/hyper-rt/src/shard_loop.rs b/crates/hyper-rt/src/shard_loop.rs
+index ac8034419f4eb53217c1021a4d797fe0ff73bda2..4654f3410c89d9f882eb4f4dd39ca357cab93a1f 100644
+--- a/crates/hyper-rt/src/shard_loop.rs
++++ b/crates/hyper-rt/src/shard_loop.rs
+@@ -407,23 +407,35 @@ impl Shard {
+         driver.set_timer_slack_ns(config.timer_tick_ns.max(1))?;
+         registry::bind_cleanup_thread(seed.holder)?;
+         let is_sim = driver.kind() == DriverKind::Simulation;
+-        let persistent_sockets = matches!(driver.kind(), DriverKind::Epoll | DriverKind::Kqueue);
++        let persistent_sockets = matches!(
++            driver.kind(),
++            DriverKind::IoUring | DriverKind::Epoll | DriverKind::Kqueue | DriverKind::Iocp
++        );
+         let generation_base = registry::entry(seed.id).map_or(0, |entry| entry.generation_base);
+-        let desk = Box::new(ShardContext::new(
+-            seed.id,
+-            &DeskShape {
+-                tasks: config.tasks_per_shard,
+-                timers: config.timers_per_shard,
+-                interests: config.interests_per_shard,
+-                generation_base,
+-                // The wheel's own tick (`Wheel::new` takes at least a nanosecond).
+-                timer_tick_ns: config.timer_tick_ns.max(1),
+-                page_bytes: config.page_bytes,
+-            },
+-            is_sim,
+-            persistent_sockets,
+-            driver.clock(),
+-        ));
++        let desk = {
++            let desk_inner = ShardContext::new(
++                seed.id,
++                &DeskShape {
++                    tasks: config.tasks_per_shard,
++                    timers: config.timers_per_shard,
++                    interests: config.interests_per_shard,
++                    generation_base,
++                    // The wheel's own tick (`Wheel::new` takes at least a nanosecond).
++                    timer_tick_ns: config.timer_tick_ns.max(1),
++                    page_bytes: config.page_bytes,
++                },
++                is_sim,
++                persistent_sockets,
++                driver.clock(),
++            );
++            #[cfg(target_os = "linux")]
++            let mut desk = Box::new(desk_inner);
++            #[cfg(target_os = "linux")]
++            desk.set_tcp_io(driver.tcp_io());
++            #[cfg(not(target_os = "linux"))]
++            let desk = Box::new(desk_inner);
++            desk
++        };
+         desk.grow_first()?;
+         let times_wakes = config.wake_tracking.is_some() && !is_sim;
+         if times_wakes && let Some(entry) = registry::entry(seed.id) {
+diff --git a/crates/hyper-rt/src/tcp/mod.rs b/crates/hyper-rt/src/tcp/mod.rs
+index e5911c9ea90fcdcd3a00271ef730048c82b05f22..a6f05eeaf2db25066d34ba79856c3bb91af30714 100644
+--- a/crates/hyper-rt/src/tcp/mod.rs
++++ b/crates/hyper-rt/src/tcp/mod.rs
+@@ -520,10 +520,47 @@ impl TcpStream {
+     /// Reads into `buf`, awaiting readability when nothing is ready: the byte count, or zero at end of
+     /// stream (the peer closed its write half).
+     pub async fn read(&self, buf: &mut [u8]) -> Result<usize, RtError> {
++        #[cfg(target_os = "linux")]
++        if self.unanswered.is_some()
++            && !buf.is_empty()
++            && let Some(n) = self.read_uring_tcp(buf).await?
++        {
++            return Ok(n);
++        }
+         self.read_with(buf.len(), || tcpsys::read(&self.stream, buf))
+             .await
+     }
+ 
++    /// Completion-based Linux `io_uring` `IORING_OP_RECV` (`IOSQE_BUFFER_SELECT`) fast path, gated
++    /// strictly to TCP (`self.unanswered.is_some()`; Linux `AF_UNIX` `LocalStream` stays on
++    /// readiness to avoid `io-wq` fallback overhead). Returns `Ok(None)` to fall back to readiness.
++    #[cfg(target_os = "linux")]
++    async fn read_uring_tcp(&self, buf: &mut [u8]) -> Result<Option<usize>, RtError> {
++        let Some(io) = crate::registry::with_current(|ctx| ctx.tcp_io()).flatten() else {
++            return Ok(None);
++        };
++        if !self.stream.drained(Readiness::READ) {
++            match tcpsys::read(&self.stream, buf)? {
++                Io::Ready(n) => {
++                    self.note_read(n, buf.len());
++                    return Ok(Some(n));
++                }
++                Io::WouldBlock => self.stream.note_eagain(Readiness::READ),
++                Io::Interrupted | Io::Astray => {}
++            }
++        }
++        // Bind socket ownership to this shard so Drop/migration cancels any in-flight recv.
++        let _ = self.stream.target(Readiness::READ);
++        if self.set_unanswered(false) {
++            tcpsys::acknowledge(&self.stream);
++        }
++        let Some(n) = crate::uring::TcpRecvFuture::new(io, self.stream.raw_id(), buf).await? else {
++            return Ok(None);
++        };
++        self.note_read(n, buf.len());
++        Ok(Some(n))
++    }
++
+     /// Reads into `bufs` in order, in one call, awaiting readability when nothing is ready.
+     pub async fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize, RtError> {
+         let room = bufs
+@@ -647,6 +684,18 @@ impl TcpStream {
+ 
+     /// Writes from `buf`, awaiting writability while the send buffer is full: the bytes the kernel took.
+     pub async fn write(&self, buf: &[u8]) -> Result<usize, RtError> {
++        #[cfg(target_os = "linux")]
++        if self.unanswered.is_some()
++            && !buf.is_empty()
++            && let Some(io) = crate::registry::with_current(|ctx| ctx.tcp_io()).flatten()
++        {
++            let _ = self.stream.target(Readiness::WRITE);
++            if let Some(n) = crate::uring::TcpSendFuture::new(io, self.stream.raw_id(), buf).await?
++            {
++                self.note_written(n);
++                return Ok(n);
++            }
++        }
+         loop {
+             match tcpsys::write(&self.stream, buf)? {
+                 Io::Ready(n) => {
+diff --git a/crates/hyper-rt/src/tcpsys.rs b/crates/hyper-rt/src/tcpsys.rs
+index 63d104318eea8cfee1e46b9536bdf850b916836f..fd210f827a7da88b23a944fe77039b19a097922d 100644
+--- a/crates/hyper-rt/src/tcpsys.rs
++++ b/crates/hyper-rt/src/tcpsys.rs
+@@ -933,14 +933,14 @@ mod imp {
+     }
+ }
+ 
+-#[cfg(unix)]
+-pub(crate) use imp::{set_reuseaddr, set_reuseport};
+ pub(crate) use imp::{
+     OwnedStream, Stream, accept, acknowledge, adopt, bind, connect, into_owned, listen, local_addr,
+     nodelay, notsent_lowat, peer_addr, read, read_vectored, set_no_sigpipe, set_notsent_lowat,
+     set_options, set_user_timeout, shutdown, stream_socket, take_error, user_timeout_ms, write,
+     write_vectored,
+ };
++#[cfg(unix)]
++pub(crate) use imp::{set_reuseaddr, set_reuseport};
+ 
+ /// A stream socket of `addr`'s family, bound to it.
+ pub(crate) fn bound(addr: SocketAddr, reuseport: bool) -> Result<Stream, RtError> {
+diff --git a/crates/hyper-rt/src/uring.rs b/crates/hyper-rt/src/uring.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f31ac1d4fc875932faa84e9a40f5667daab0b2b5
+--- /dev/null
++++ b/crates/hyper-rt/src/uring.rs
+@@ -0,0 +1,1348 @@
++//! The Linux `io_uring` driver (Linux 6.1+, where permitted; automatic fallback to
++//! [`crate::epoll::EpollDriver`] on `ENOSYS`/`EPERM`/`ENOMEM`/`EINVAL` or kernels lacking
++//! `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`).
++//!
++//! Combines two paths on one per-shard ring:
++//! 1. **Persistent readiness polls** (`IORING_POLL_ADD_MULTI`) for general sockets, listeners,
++//!    and **all Linux `AF_UNIX` `LocalStream` sockets** (keeping UDS off `io_uring` recv/send to
++//!    avoid the Linux `AF_UNIX` `io-wq` fallback penalty).
++//! 2. **Completion-based TCP `IORING_OP_RECV` (provided buffer ring, `IOSQE_BUFFER_SELECT`) and
++//!    batched `IORING_OP_SEND` (`MSG_NOSIGNAL`)**, reached exclusively by `TcpStream` via the
++//!    shard-local [`TcpBridge`]. Pending TCP recv/send SQEs batch directly into the shard's
++//!    `io_uring_enter` alongside polls, collapsing N per-socket syscalls into one submit+reap turn.
++//!
++//! The provided buffer ring is allocated lazily on the first TCP completion op (0 bytes on idle or
++//! UDS-only servers) and sized from `rustix::param::page_size()` so both 4 KiB and 64 KiB Linux
++//! x86_64/aarch64 kernels satisfy kernel page-alignment and stay within ~1 MiB per active shard.
++#![allow(unsafe_code)]
++
++use std::cell::RefCell;
++use std::collections::VecDeque;
++use std::future::Future;
++use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
++use std::pin::Pin;
++use std::ptr::NonNull;
++use std::rc::Rc;
++use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
++use std::task::{Context, Poll};
++
++use rustix::io::Errno;
++
++use crate::driver::{Completion, Driver, DriverKind, Kick, KickFd, nanos_since, refused};
++use crate::epoll::{KernelTimespec, Slack, kernel_timespec};
++use crate::epoll_state::{ArmAction, EdgeTable};
++use crate::error::RtError;
++use crate::interests::{HandleNews, Readiness, Refusal, is_socket_tag, socket_gen_of};
++use crate::uring_state::{
++    BufReg, BufRingEntry, Cqe, GetEventsArg, KICK_WORD, OneShots, POLLIN, POLLOUT, POLLRDHUP,
++    Params, Sqe, Word, edge_of, pbuf_ring_shape, place, tcp_recv_word, tcp_send_word,
++};
++use crate::waker::polling_task;
++
++/// Format: `IORING_SETUP_CLAMP`, `IORING_SETUP_SUBMIT_ALL`, `IORING_SETUP_TASKRUN_FLAG`,
++/// `IORING_SETUP_SINGLE_ISSUER` and `IORING_SETUP_DEFER_TASKRUN`.
++const SETUP_FLAGS: u32 = (1 << 4) | (1 << 7) | (1 << 9) | (1 << 12) | (1 << 13);
++/// Format: `IORING_FEAT_SINGLE_MMAP`, `IORING_FEAT_NODROP` and `IORING_FEAT_EXT_ARG`.
++const FEATURES: u32 = 1 | (1 << 1) | (1 << 8);
++/// Format: `IORING_ENTER_GETEVENTS`.
++const ENTER_GETEVENTS: u32 = 1;
++/// Format: `IORING_ENTER_EXT_ARG`.
++const ENTER_EXT_ARG: u32 = 1 << 3;
++/// Format: `IORING_REGISTER_PBUF_RING` (Linux 5.19+).
++const REGISTER_PBUF_RING: u32 = 22;
++/// Format: `IORING_UNREGISTER_PBUF_RING`.
++const UNREGISTER_PBUF_RING: u32 = 23;
++/// Format: provided buffer group ID used by TCP `IORING_OP_RECV`.
++const TCP_BGID: u16 = 0;
++/// Format: `IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN`.
++const SQ_OWES: u32 = (1 << 1) | (1 << 2);
++/// Format: `IORING_OFF_SQ_RING`.
++const OFF_RINGS: libc::off_t = 0;
++/// Format: `IORING_OFF_SQES`.
++const OFF_SQES: libc::off_t = 0x1000_0000;
++/// What a socket's persistent poll watches.
++const SOCKET_EVENTS: u32 = POLLIN | POLLOUT | POLLRDHUP;
++/// Offset of `tail: AtomicU16` inside `struct io_uring_buf_ring` (entry 0's `resv` field).
++const BUF_RING_TAIL_OFFSET: usize = 14;
++/// Maximum pooled send buffers retained per shard to bound idle memory.
++const MAX_SEND_POOL: usize = 64;
++
++/// Pages mapped with `mmap`, unmapped on drop.
++#[derive(Debug)]
++struct Shared {
++    base: NonNull<u8>,
++    bytes: usize,
++}
++
++impl Shared {
++    fn map(ring: &OwnedFd, bytes: usize, offset: libc::off_t) -> Result<Self, RtError> {
++        // SAFETY: mapping the ring's shared pages; checked against MAP_FAILED before use.
++        let base = unsafe {
++            libc::mmap(
++                std::ptr::null_mut(),
++                bytes,
++                libc::PROT_READ | libc::PROT_WRITE,
++                libc::MAP_SHARED | libc::MAP_POPULATE,
++                ring.as_raw_fd(),
++                offset,
++            )
++        };
++        if base == libc::MAP_FAILED {
++            return Err(RtError::os("mmap(io_uring)"));
++        }
++        let base = NonNull::new(base.cast::<u8>()).ok_or(RtError::DriverRefused {
++            call: "mmap(io_uring)",
++            code: None,
++        })?;
++        Ok(Self { base, bytes })
++    }
++
++    fn map_anon(bytes: usize) -> Result<Self, RtError> {
++        // SAFETY: fresh anonymous private mapping, page-aligned; checked against MAP_FAILED.
++        let base = unsafe {
++            libc::mmap(
++                std::ptr::null_mut(),
++                bytes,
++                libc::PROT_READ | libc::PROT_WRITE,
++                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++                -1,
++                0,
++            )
++        };
++        if base == libc::MAP_FAILED {
++            return Err(RtError::os("mmap(io_uring pbuf)"));
++        }
++        let base = NonNull::new(base.cast::<u8>()).ok_or(RtError::DriverRefused {
++            call: "mmap(io_uring pbuf)",
++            code: None,
++        })?;
++        Ok(Self { base, bytes })
++    }
++
++    fn at<T>(&self, offset: u32, count: u32) -> Result<NonNull<T>, RtError> {
++        let outside = RtError::DriverRefused {
++            call: "io_uring_setup's offsets",
++            code: None,
++        };
++        let (Ok(offset), Ok(count)) = (usize::try_from(offset), usize::try_from(count)) else {
++            return Err(outside);
++        };
++        let end = count
++            .checked_mul(size_of::<T>())
++            .and_then(|bytes| bytes.checked_add(offset));
++        if end.is_none_or(|end| end > self.bytes) || !offset.is_multiple_of(align_of::<T>()) {
++            return Err(outside);
++        }
++        // SAFETY: `offset` is inside the page-aligned mapping and aligned for `T`.
++        Ok(unsafe { self.base.add(offset) }.cast::<T>())
++    }
++}
++
++impl Drop for Shared {
++    fn drop(&mut self) {
++        // SAFETY: `base`/`bytes` came from `Shared::map` or `Shared::map_anon` and are unmapped once.
++        unsafe { libc::munmap(self.base.as_ptr().cast::<libc::c_void>(), self.bytes) };
++    }
++}
++
++/// Kernel-registered provided buffer ring (`IORING_REGISTER_PBUF_RING`) for zero-copy-to-kernel
++/// `IORING_OP_RECV` buffer selection.
++#[derive(Debug)]
++struct BufRing {
++    ring: Shared,
++    backing: Shared,
++    entries: u32,
++    mask: u16,
++    buf_bytes: usize,
++    tail: u16,
++}
++
++impl BufRing {
++    fn register(ring_fd: i32) -> Result<Self, RtError> {
++        let page = rustix::param::page_size().max(4096);
++        let (buf_bytes, entries) = pbuf_ring_shape(page);
++        let entries_usize = usize::try_from(entries).unwrap_or(16);
++        let ring_bytes = entries_usize
++            .saturating_mul(size_of::<BufRingEntry>())
++            .max(page);
++        let backing_bytes = entries_usize.saturating_mul(buf_bytes);
++        let ring = Shared::map_anon(ring_bytes)?;
++        let backing = Shared::map_anon(backing_bytes)?;
++        let reg = BufReg {
++            ring_addr: u64::try_from(ring.base.as_ptr().addr()).unwrap_or(0),
++            ring_entries: entries,
++            bgid: TCP_BGID,
++            flags: 0,
++            resv: [0; 3],
++        };
++        // SAFETY: `ring_fd` is our open io_uring fd; `reg` points to our page-aligned mapping.
++        let rc = unsafe {
++            libc::syscall(
++                libc::SYS_io_uring_register,
++                ring_fd,
++                REGISTER_PBUF_RING,
++                &raw const reg,
++                1u32,
++            )
++        };
++        if rc < 0 {
++            return Err(RtError::os("io_uring_register(PBUF_RING)"));
++        }
++        let mask = u16::try_from(entries.saturating_sub(1)).unwrap_or(0);
++        let mut pbuf = Self {
++            ring,
++            backing,
++            entries,
++            mask,
++            buf_bytes,
++            tail: 0,
++        };
++        for bid in 0..u16::try_from(entries).unwrap_or(0) {
++            pbuf.recycle(bid);
++        }
++        Ok(pbuf)
++    }
++
++    fn buf_bytes(&self) -> usize {
++        self.buf_bytes
++    }
++
++    fn slice_of(&self, bid: u16, len: usize) -> Option<&[u8]> {
++        let idx = usize::from(bid);
++        if idx >= usize::try_from(self.entries).unwrap_or(0) {
++            return None;
++        }
++        let off = idx.checked_mul(self.buf_bytes)?;
++        let take = len.min(self.buf_bytes);
++        if off.checked_add(take)? > self.backing.bytes {
++            return None;
++        }
++        // SAFETY: `off..off+take` is within `self.backing`; the kernel handed ownership of `bid`
++        // back to user space via CQE until `recycle(bid)` advances `tail`.
++        Some(unsafe { std::slice::from_raw_parts(self.backing.base.as_ptr().add(off), take) })
++    }
++
++    fn recycle(&mut self, bid: u16) {
++        let idx = usize::from(bid);
++        if idx >= usize::try_from(self.entries).unwrap_or(0) {
++            return;
++        }
++        let Some(off) = idx.checked_mul(self.buf_bytes) else {
++            return;
++        };
++        if off.saturating_add(self.buf_bytes) > self.backing.bytes {
++            return;
++        }
++        let slot = usize::from(self.tail & self.mask);
++        // SAFETY: `off` is within `self.backing`; `slot` is `< self.entries` within `self.ring`.
++        let addr = unsafe { self.backing.base.as_ptr().add(off) }.addr();
++        let entry = BufRingEntry {
++            addr: u64::try_from(addr).unwrap_or(0),
++            len: u32::try_from(self.buf_bytes).unwrap_or(4096),
++            bid,
++            resv: 0,
++        };
++        // SAFETY: `slot` is inside the ring mapping; `tail` is written with Release below.
++        unsafe {
++            let entries_ptr = self.ring.base.as_ptr().cast::<BufRingEntry>();
++            entries_ptr.add(slot).write(entry);
++            let tail_ptr = self
++                .ring
++                .base
++                .as_ptr()
++                .add(BUF_RING_TAIL_OFFSET)
++                .cast::<AtomicU16>();
++            self.tail = self.tail.wrapping_add(1);
++            (*tail_ptr).store(self.tail, Ordering::Release);
++        }
++    }
++
++    fn unregister(self, ring_fd: i32) {
++        let reg = BufReg {
++            ring_addr: 0,
++            ring_entries: 0,
++            bgid: TCP_BGID,
++            flags: 0,
++            resv: [0; 3],
++        };
++        // SAFETY: `ring_fd` is our open io_uring fd; unregister before unmapping `self.ring`/`self.backing`.
++        let _ = unsafe {
++            libc::syscall(
++                libc::SYS_io_uring_register,
++                ring_fd,
++                UNREGISTER_PBUF_RING,
++                &raw const reg,
++                1u32,
++            )
++        };
++    }
++}
++
++/// Outcome of one completion-based TCP `OP_RECV`.
++#[derive(Debug)]
++enum RecvState {
++    Pending { task_word: u64 },
++    Ready { res: i32, bid: Option<u16> },
++    Cancelled,
++}
++
++#[derive(Debug)]
++struct RecvOp {
++    raw: i32,
++    word: u64,
++    state: RecvState,
++}
++
++/// Outcome of one completion-based TCP `OP_SEND`.
++#[derive(Debug)]
++enum SendState {
++    Pending { task_word: u64 },
++    Ready { res: i32 },
++    Cancelled,
++}
++
++#[derive(Debug)]
++struct SendOp {
++    raw: i32,
++    word: u64,
++    /// Owned heap buffer pinned for the kernel's `OP_SEND` read until its CQE lands.
++    buf: Vec<u8>,
++    state: SendState,
++}
++
++/// Opaque shard-local handle to the `io_uring` completion-based TCP fast path (never used by
++/// `LocalStream`).
++#[derive(Clone, Debug)]
++pub struct TcpIo(Rc<RefCell<TcpBridge>>);
++
++impl TcpIo {
++    fn new(bridge: TcpBridge) -> Self {
++        Self(Rc::new(RefCell::new(bridge)))
++    }
++
++    fn borrow(&self) -> std::cell::Ref<'_, TcpBridge> {
++        self.0.borrow()
++    }
++
++    fn borrow_mut(&self) -> std::cell::RefMut<'_, TcpBridge> {
++        self.0.borrow_mut()
++    }
++}
++
++/// Bridges shard-local `TcpStream` futures with [`UringDriver`]'s SQ/CQ without extra syscalls.
++#[derive(Debug)]
++struct TcpBridge {
++    ring_fd: i32,
++    pbuf: Option<BufRing>,
++    pbuf_failed: bool,
++    pending_sqes: VecDeque<Sqe>,
++    recvs: Vec<Option<RecvOp>>,
++    free_recvs: Vec<u32>,
++    sends: Vec<Option<SendOp>>,
++    free_sends: Vec<u32>,
++    send_pool: Vec<Vec<u8>>,
++    serial: u32,
++}
++
++impl TcpBridge {
++    fn new(ring_fd: i32) -> Self {
++        Self {
++            ring_fd,
++            pbuf: None,
++            pbuf_failed: false,
++            pending_sqes: VecDeque::new(),
++            recvs: Vec::new(),
++            free_recvs: Vec::new(),
++            sends: Vec::new(),
++            free_sends: Vec::new(),
++            send_pool: Vec::new(),
++            serial: 0,
++        }
++    }
++
++    fn ensure_pbuf(&mut self) -> Option<&BufRing> {
++        if self.pbuf.is_none() && !self.pbuf_failed {
++            match BufRing::register(self.ring_fd) {
++                Ok(ring) => self.pbuf = Some(ring),
++                Err(_) => self.pbuf_failed = true,
++            }
++        }
++        self.pbuf.as_ref()
++    }
++
++    fn has_pending_sqes(&self) -> bool {
++        !self.pending_sqes.is_empty()
++    }
++
++    fn next_serial(&mut self) -> u32 {
++        self.serial = self.serial.wrapping_add(1);
++        self.serial
++    }
++
++    fn start_recv(&mut self, raw: i32, max_len: usize, task_word: u64) -> Option<(u32, u64)> {
++        let cap = self.ensure_pbuf()?.buf_bytes();
++        let ask = u32::try_from(max_len.min(cap)).unwrap_or(u32::MAX);
++        if ask == 0 {
++            return None;
++        }
++        let slot = if let Some(free) = self.free_recvs.pop() {
++            free
++        } else {
++            let idx = u32::try_from(self.recvs.len()).ok()?;
++            self.recvs.push(None);
++            idx
++        };
++        let word = tcp_recv_word(slot, self.next_serial());
++        let idx = usize::try_from(slot).ok()?;
++        if let Some(cell) = self.recvs.get_mut(idx) {
++            *cell = Some(RecvOp {
++                raw,
++                word,
++                state: RecvState::Pending { task_word },
++            });
++        }
++        self.pending_sqes
++            .push_back(Sqe::tcp_recv(raw, ask, TCP_BGID, word));
++        Some((slot, word))
++    }
++
++    fn poll_recv(
++        &mut self,
++        slot: u32,
++        word: u64,
++        dst: &mut [u8],
++        task_word: u64,
++    ) -> Poll<Result<Option<usize>, RtError>> {
++        let Ok(idx) = usize::try_from(slot) else {
++            return Poll::Ready(Ok(None));
++        };
++        let Some(Some(op)) = self.recvs.get_mut(idx) else {
++            return Poll::Ready(Ok(None));
++        };
++        if op.word != word {
++            return Poll::Ready(Ok(None));
++        }
++        match op.state {
++            RecvState::Pending {
++                task_word: ref mut tw,
++            } => {
++                *tw = task_word;
++                Poll::Pending
++            }
++            RecvState::Ready { res, bid } => {
++                if let Some(cell) = self.recvs.get_mut(idx) {
++                    *cell = None;
++                }
++                self.free_recvs.push(slot);
++                let out = if res > 0 {
++                    let got = usize::try_from(res).unwrap_or(0);
++                    let copied = if let (Some(b), Some(pbuf)) = (bid, self.pbuf.as_ref()) {
++                        if let Some(src) = pbuf.slice_of(b, got) {
++                            let n = src.len().min(dst.len());
++                            if let (Some(d), Some(s)) = (dst.get_mut(..n), src.get(..n)) {
++                                d.copy_from_slice(s);
++                            }
++                            n
++                        } else {
++                            0
++                        }
++                    } else {
++                        0
++                    };
++                    if let (Some(b), Some(pbuf)) = (bid, self.pbuf.as_mut()) {
++                        pbuf.recycle(b);
++                    }
++                    Ok(Some(copied))
++                } else if res == 0 {
++                    if let (Some(b), Some(pbuf)) = (bid, self.pbuf.as_mut()) {
++                        pbuf.recycle(b);
++                    }
++                    Ok(Some(0))
++                } else {
++                    if let (Some(b), Some(pbuf)) = (bid, self.pbuf.as_mut()) {
++                        pbuf.recycle(b);
++                    }
++                    let code = res.saturating_neg();
++                    let errno = Errno::from_raw_os_error(code);
++                    if matches!(
++                        errno,
++                        Errno::NOBUFS | Errno::AGAIN | Errno::INTR | Errno::CANCELED
++                    ) {
++                        // Fall back cleanly to readiness path without failing the socket.
++                        Ok(None)
++                    } else {
++                        Err(refused("io_uring_recv", errno))
++                    }
++                };
++                Poll::Ready(out)
++            }
++            RecvState::Cancelled => Poll::Ready(Ok(None)),
++        }
++    }
++
++    fn cancel_recv(&mut self, slot: u32, word: u64) {
++        let Ok(idx) = usize::try_from(slot) else {
++            return;
++        };
++        let Some(Some(op)) = self.recvs.get_mut(idx) else {
++            return;
++        };
++        if op.word != word {
++            return;
++        }
++        match op.state {
++            RecvState::Ready { bid, .. } => {
++                if let (Some(b), Some(pbuf)) = (bid, self.pbuf.as_mut()) {
++                    pbuf.recycle(b);
++                }
++                if let Some(cell) = self.recvs.get_mut(idx) {
++                    *cell = None;
++                }
++                self.free_recvs.push(slot);
++            }
++            RecvState::Pending { .. } => {
++                op.state = RecvState::Cancelled;
++                self.pending_sqes.push_back(Sqe::async_cancel(word));
++            }
++            RecvState::Cancelled => {}
++        }
++    }
++
++    fn start_send(&mut self, raw: i32, src: &[u8], task_word: u64) -> Option<(u32, u64)> {
++        if src.is_empty() {
++            return None;
++        }
++        let max_chunk = rustix::param::page_size().max(4096);
++        let take = src.len().min(max_chunk);
++        let slice = src.get(..take)?;
++        let mut buf = self
++            .send_pool
++            .pop()
++            .unwrap_or_else(|| Vec::with_capacity(take));
++        buf.clear();
++        buf.extend_from_slice(slice);
++        let addr = u64::try_from(buf.as_ptr().addr()).unwrap_or(0);
++        let len = u32::try_from(buf.len()).unwrap_or(0);
++        if addr == 0 || len == 0 {
++            self.return_send_buf(buf);
++            return None;
++        }
++        let slot = if let Some(free) = self.free_sends.pop() {
++            free
++        } else {
++            let idx = u32::try_from(self.sends.len()).ok()?;
++            self.sends.push(None);
++            idx
++        };
++        let word = tcp_send_word(slot, self.next_serial());
++        let idx = usize::try_from(slot).ok()?;
++        if let Some(cell) = self.sends.get_mut(idx) {
++            *cell = Some(SendOp {
++                raw,
++                word,
++                buf,
++                state: SendState::Pending { task_word },
++            });
++        }
++        self.pending_sqes
++            .push_back(Sqe::tcp_send(raw, addr, len, word));
++        Some((slot, word))
++    }
++
++    fn poll_send(
++        &mut self,
++        slot: u32,
++        word: u64,
++        task_word: u64,
++    ) -> Poll<Result<Option<usize>, RtError>> {
++        let Ok(idx) = usize::try_from(slot) else {
++            return Poll::Ready(Ok(None));
++        };
++        let Some(Some(op)) = self.sends.get_mut(idx) else {
++            return Poll::Ready(Ok(None));
++        };
++        if op.word != word {
++            return Poll::Ready(Ok(None));
++        }
++        match op.state {
++            SendState::Pending {
++                task_word: ref mut tw,
++            } => {
++                *tw = task_word;
++                Poll::Pending
++            }
++            SendState::Ready { res } => {
++                let buf = self
++                    .sends
++                    .get_mut(idx)
++                    .and_then(Option::take)
++                    .map(|op| op.buf);
++                self.free_sends.push(slot);
++                if let Some(b) = buf {
++                    self.return_send_buf(b);
++                }
++                if res >= 0 {
++                    Poll::Ready(Ok(Some(usize::try_from(res).unwrap_or(0))))
++                } else {
++                    let errno = Errno::from_raw_os_error(res.saturating_neg());
++                    if matches!(errno, Errno::AGAIN | Errno::INTR | Errno::CANCELED) {
++                        Poll::Ready(Ok(None))
++                    } else {
++                        Poll::Ready(Err(refused("io_uring_send", errno)))
++                    }
++                }
++            }
++            SendState::Cancelled => Poll::Ready(Ok(None)),
++        }
++    }
++
++    fn cancel_send(&mut self, slot: u32, word: u64) {
++        let Ok(idx) = usize::try_from(slot) else {
++            return;
++        };
++        let Some(Some(op)) = self.sends.get_mut(idx) else {
++            return;
++        };
++        if op.word != word {
++            return;
++        }
++        match op.state {
++            SendState::Ready { .. } => {
++                let buf = self
++                    .sends
++                    .get_mut(idx)
++                    .and_then(Option::take)
++                    .map(|op| op.buf);
++                self.free_sends.push(slot);
++                if let Some(b) = buf {
++                    self.return_send_buf(b);
++                }
++            }
++            SendState::Pending { .. } => {
++                // Keep `op.buf` alive in `self.sends[idx]` until the kernel completes the send CQE!
++                op.state = SendState::Cancelled;
++                self.pending_sqes.push_back(Sqe::async_cancel(word));
++            }
++            SendState::Cancelled => {}
++        }
++    }
++
++    fn return_send_buf(&mut self, mut buf: Vec<u8>) {
++        if self.send_pool.len() < MAX_SEND_POOL {
++            buf.clear();
++            self.send_pool.push(buf);
++        }
++    }
++
++    fn complete_recv(&mut self, slot: u32, cqe: Cqe) -> Option<u64> {
++        let idx = usize::try_from(slot).ok()?;
++        let op = self.recvs.get_mut(idx)?.as_mut()?;
++        if op.word != cqe.user_data {
++            if let (Some(b), Some(pbuf)) = (cqe.buffer_id(), self.pbuf.as_mut()) {
++                pbuf.recycle(b);
++            }
++            return None;
++        }
++        match op.state {
++            RecvState::Pending { task_word } => {
++                op.state = RecvState::Ready {
++                    res: cqe.res,
++                    bid: cqe.buffer_id(),
++                };
++                Some(task_word)
++            }
++            RecvState::Cancelled => {
++                if let (Some(b), Some(pbuf)) = (cqe.buffer_id(), self.pbuf.as_mut()) {
++                    pbuf.recycle(b);
++                }
++                if let Some(cell) = self.recvs.get_mut(idx) {
++                    *cell = None;
++                }
++                self.free_recvs.push(slot);
++                None
++            }
++            RecvState::Ready { .. } => None,
++        }
++    }
++
++    fn complete_send(&mut self, slot: u32, cqe: Cqe) -> Option<u64> {
++        let idx = usize::try_from(slot).ok()?;
++        let op = self.sends.get_mut(idx)?.as_mut()?;
++        if op.word != cqe.user_data {
++            return None;
++        }
++        match op.state {
++            SendState::Pending { task_word } => {
++                op.state = SendState::Ready { res: cqe.res };
++                Some(task_word)
++            }
++            SendState::Cancelled => {
++                let buf = self
++                    .sends
++                    .get_mut(idx)
++                    .and_then(Option::take)
++                    .map(|op| op.buf);
++                self.free_sends.push(slot);
++                if let Some(b) = buf {
++                    self.return_send_buf(b);
++                }
++                None
++            }
++            SendState::Ready { .. } => None,
++        }
++    }
++
++    fn cancel_fd(&mut self, raw: i32) {
++        for op in self.recvs.iter_mut().flatten() {
++            if op.raw == raw && matches!(op.state, RecvState::Pending { .. }) {
++                op.state = RecvState::Cancelled;
++                self.pending_sqes.push_back(Sqe::async_cancel(op.word));
++            }
++        }
++        for op in self.sends.iter_mut().flatten() {
++            if op.raw == raw && matches!(op.state, SendState::Pending { .. }) {
++                op.state = SendState::Cancelled;
++                self.pending_sqes.push_back(Sqe::async_cancel(op.word));
++            }
++        }
++    }
++
++    fn collect_cancel_words(&mut self) -> Vec<u64> {
++        let mut out = Vec::new();
++        for op in self.recvs.iter_mut().flatten() {
++            if !matches!(op.state, RecvState::Ready { .. }) {
++                op.state = RecvState::Cancelled;
++                out.push(op.word);
++            }
++        }
++        for op in self.sends.iter_mut().flatten() {
++            if !matches!(op.state, SendState::Ready { .. }) {
++                op.state = SendState::Cancelled;
++                out.push(op.word);
++            }
++        }
++        out
++    }
++
++    fn shutdown(&mut self, ring_fd: i32) {
++        if let Some(pbuf) = self.pbuf.take() {
++            pbuf.unregister(ring_fd);
++        }
++        self.pending_sqes.clear();
++        self.recvs.clear();
++        self.sends.clear();
++        self.send_pool.clear();
++    }
++}
++
++/// Future awaiting one completion-based `IORING_OP_RECV` (`IOSQE_BUFFER_SELECT`) for a TCP socket.
++/// Returns `Ok(Some(n))` on completion, or `Ok(None)` when the caller should fall back to readiness.
++pub(crate) struct TcpRecvFuture<'a> {
++    io: TcpIo,
++    raw: i32,
++    dst: &'a mut [u8],
++    armed: Option<(u32, u64)>,
++}
++
++impl<'a> TcpRecvFuture<'a> {
++    pub(crate) fn new(io: TcpIo, raw: i32, dst: &'a mut [u8]) -> Self {
++        Self {
++            io,
++            raw,
++            dst,
++            armed: None,
++        }
++    }
++}
++
++impl Future for TcpRecvFuture<'_> {
++    type Output = Result<Option<usize>, RtError>;
++
++    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
++        let Some(task) = polling_task(cx.waker()) else {
++            return Poll::Ready(Ok(None));
++        };
++        let task_word = task.word();
++        let this = self.get_mut();
++        let mut bridge = this.io.borrow_mut();
++        if let Some((slot, word)) = this.armed {
++            let res = bridge.poll_recv(slot, word, this.dst, task_word);
++            if res.is_ready() {
++                this.armed = None;
++            }
++            return res;
++        }
++        let Some((slot, word)) = bridge.start_recv(this.raw, this.dst.len(), task_word) else {
++            return Poll::Ready(Ok(None));
++        };
++        this.armed = Some((slot, word));
++        Poll::Pending
++    }
++}
++
++impl Drop for TcpRecvFuture<'_> {
++    fn drop(&mut self) {
++        if let Some((slot, word)) = self.armed.take() {
++            self.io.borrow_mut().cancel_recv(slot, word);
++        }
++    }
++}
++
++/// Future awaiting one batched `IORING_OP_SEND` (`MSG_NOSIGNAL`) for a TCP socket.
++pub(crate) struct TcpSendFuture<'a> {
++    io: TcpIo,
++    raw: i32,
++    src: &'a [u8],
++    armed: Option<(u32, u64)>,
++}
++
++impl<'a> TcpSendFuture<'a> {
++    pub(crate) fn new(io: TcpIo, raw: i32, src: &'a [u8]) -> Self {
++        Self {
++            io,
++            raw,
++            src,
++            armed: None,
++        }
++    }
++}
++
++impl Future for TcpSendFuture<'_> {
++    type Output = Result<Option<usize>, RtError>;
++
++    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
++        let Some(task) = polling_task(cx.waker()) else {
++            return Poll::Ready(Ok(None));
++        };
++        let task_word = task.word();
++        let this = self.get_mut();
++        let mut bridge = this.io.borrow_mut();
++        if let Some((slot, word)) = this.armed {
++            let res = bridge.poll_send(slot, word, task_word);
++            if res.is_ready() {
++                this.armed = None;
++            }
++            return res;
++        }
++        let Some((slot, word)) = bridge.start_send(this.raw, this.src, task_word) else {
++            return Poll::Ready(Ok(None));
++        };
++        this.armed = Some((slot, word));
++        Poll::Pending
++    }
++}
++
++impl Drop for TcpSendFuture<'_> {
++    fn drop(&mut self) {
++        if let Some((slot, word)) = self.armed.take() {
++            self.io.borrow_mut().cancel_send(slot, word);
++        }
++    }
++}
++
++/// One thread's submission and completion rings.
++#[derive(Debug)]
++struct Ring {
++    fd: OwnedFd,
++    sq_head: NonNull<AtomicU32>,
++    sq_tail: NonNull<AtomicU32>,
++    sq_flags: NonNull<AtomicU32>,
++    sq_array: NonNull<AtomicU32>,
++    sqes: NonNull<Sqe>,
++    sq_mask: u32,
++    sq_next: u32,
++    cq_head: NonNull<AtomicU32>,
++    cq_tail: NonNull<AtomicU32>,
++    cqes: NonNull<Cqe>,
++    cq_mask: u32,
++    cq_next: u32,
++    _rings: Shared,
++    _requests: Shared,
++}
++
++impl Ring {
++    fn new() -> Result<Self, RtError> {
++        let entries = rustix::param::page_size()
++            .checked_div(size_of::<Sqe>())
++            .and_then(|entries| u32::try_from(entries).ok())
++            .unwrap_or(64)
++            .max(64);
++        let mut params = Params::asking(SETUP_FLAGS);
++        // SAFETY: `params` is the kernel's `struct io_uring_params` (layout tested in `uring_state`).
++        let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, entries, &raw mut params) };
++        let Some(fd) = i32::try_from(fd).ok().filter(|fd| *fd >= 0) else {
++            return Err(RtError::os("io_uring_setup"));
++        };
++        // SAFETY: fresh close-on-exec io_uring fd owned exclusively here.
++        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
++        if params.features & FEATURES != FEATURES {
++            return Err(refused("io_uring_setup's features", Errno::OPNOTSUPP));
++        }
++        let (sq, cq) = (params.sq_off, params.cq_off);
++        let span = |offset: u32, count: u32, each: usize| {
++            usize::try_from(count)
++                .ok()
++                .and_then(|count| count.checked_mul(each))
++                .zip(usize::try_from(offset).ok())
++                .and_then(|(bytes, offset)| bytes.checked_add(offset))
++                .ok_or(refused("io_uring_setup's sizes", Errno::OVERFLOW))
++        };
++        let rings = Shared::map(
++            &fd,
++            span(sq.array, params.sq_entries, size_of::<u32>())?.max(span(
++                cq.cqes,
++                params.cq_entries,
++                size_of::<Cqe>(),
++            )?),
++            OFF_RINGS,
++        )?;
++        let requests = Shared::map(&fd, span(0, params.sq_entries, size_of::<Sqe>())?, OFF_SQES)?;
++        let cq_head = rings.at::<AtomicU32>(cq.head, 1)?;
++        Ok(Self {
++            sq_head: rings.at(sq.head, 1)?,
++            sq_tail: rings.at(sq.tail, 1)?,
++            sq_flags: rings.at(sq.flags, 1)?,
++            sq_array: rings.at(sq.array, params.sq_entries)?,
++            sqes: requests.at(0, params.sq_entries)?,
++            sq_mask: params.sq_entries.saturating_sub(1),
++            sq_next: 0,
++            cq_head,
++            cq_tail: rings.at(cq.tail, 1)?,
++            cqes: rings.at(cq.cqes, params.cq_entries)?,
++            cq_mask: params.cq_entries.saturating_sub(1),
++            cq_next: 0,
++            fd,
++            _rings: rings,
++            _requests: requests,
++        })
++    }
++
++    fn word(at: &NonNull<AtomicU32>) -> &AtomicU32 {
++        // SAFETY: validated inside `Shared::at` and kept alive by `_rings`.
++        unsafe { at.as_ref() }
++    }
++
++    fn unsubmitted(&self) -> u32 {
++        self.sq_next
++            .wrapping_sub(Self::word(&self.sq_head).load(Ordering::Acquire))
++    }
++
++    fn completed(&self) -> bool {
++        Self::word(&self.cq_tail).load(Ordering::Acquire) != self.cq_next
++    }
++
++    fn owed(&self) -> bool {
++        Self::word(&self.sq_flags).load(Ordering::Acquire) & SQ_OWES != 0
++    }
++
++    fn push(&mut self, request: Sqe) -> Result<(), RtError> {
++        if self.unsubmitted() > self.sq_mask {
++            self.enter(0, 0, None)
++                .map_err(|e| refused("io_uring_enter(submit)", e))?;
++            if self.unsubmitted() > self.sq_mask {
++                return Err(refused("io_uring_enter(submit)", Errno::BUSY));
++            }
++        }
++        let at = place(self.sq_next, self.sq_mask);
++        // SAFETY: `at <= sq_mask`, inside both mappings; kernel only reads after `sq_tail` Release.
++        unsafe {
++            self.sqes.add(at).write(request);
++            self.sq_array
++                .add(at)
++                .as_ref()
++                .store(u32::try_from(at).unwrap_or(0), Ordering::Relaxed);
++        }
++        self.sq_next = self.sq_next.wrapping_add(1);
++        Self::word(&self.sq_tail).store(self.sq_next, Ordering::Release);
++        Ok(())
++    }
++
++    fn peek(&self) -> Option<Cqe> {
++        self.completed().then(|| {
++            // SAFETY: `place(cq_next, cq_mask)` is inside `cqes` and published by kernel `cq_tail`.
++            unsafe { self.cqes.add(place(self.cq_next, self.cq_mask)).read() }
++        })
++    }
++
++    fn take(&mut self) -> Option<Cqe> {
++        let cqe = self.peek()?;
++        self.cq_next = self.cq_next.wrapping_add(1);
++        Self::word(&self.cq_head).store(self.cq_next, Ordering::Release);
++        Some(cqe)
++    }
++
++    fn enter(&self, least: u32, flags: u32, timeout: Option<&KernelTimespec>) -> Result<(), Errno> {
++        let arg = timeout.map(|ts| {
++            GetEventsArg::until(u64::try_from(std::ptr::from_ref(ts).addr()).unwrap_or(0))
++        });
++        let (arg_at, arg_bytes, flags) = match &arg {
++            Some(arg) => (
++                std::ptr::from_ref(arg),
++                size_of::<GetEventsArg>(),
++                flags | ENTER_EXT_ARG,
++            ),
++            None => (std::ptr::null(), 0, flags),
++        };
++        // SAFETY: `self.fd` is open; `arg` and `ts` live across the call; pinned send/pbuf buffers
++        // stay owned by `TcpBridge` until their CQEs are reaped.
++        let taken = unsafe {
++            libc::syscall(
++                libc::SYS_io_uring_enter,
++                self.fd.as_raw_fd(),
++                self.unsubmitted(),
++                least,
++                flags,
++                arg_at,
++                arg_bytes,
++            )
++        };
++        if taken < 0 {
++            let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
++            return Err(Errno::from_raw_os_error(code));
++        }
++        Ok(())
++    }
++}
++
++/// The Linux `io_uring` shard driver (readiness + completion-based TCP).
++#[derive(Debug)]
++pub struct UringDriver {
++    ring: Ring,
++    efd: KickFd,
++    epoch: u64,
++    nops: Vec<u64>,
++    edges: EdgeTable,
++    once: OneShots,
++    touched: Vec<u64>,
++    late: Vec<u64>,
++    slack: Slack,
++    tcp_io: TcpIo,
++}
++
++impl UringDriver {
++    /// Builds the driver over its registry-owned eventfd on the shard thread. Returns an error on
++    /// kernels < 6.1, seccomp restrictions, `kernel.io_uring_disabled`, or memory limits so
++    /// [`crate::driver::os_driver`] automatically falls back to [`crate::epoll::EpollDriver`].
++    pub fn with_eventfd(efd: KickFd) -> Result<Self, RtError> {
++        let ring = Ring::new()?;
++        let ring_fd = ring.fd.as_raw_fd();
++        let tcp_io = TcpIo::new(TcpBridge::new(ring_fd));
++        let mut driver = Self {
++            ring,
++            efd,
++            epoch: crate::machine::clock::shard_clock_ns(),
++            nops: Vec::new(),
++            edges: EdgeTable::new(),
++            once: OneShots::default(),
++            touched: Vec::new(),
++            late: Vec::new(),
++            slack: Slack::default(),
++            tcp_io,
++        };
++        driver.watch_kick()?;
++        driver
++            .ring
++            .enter(0, ENTER_GETEVENTS, None)
++            .map_err(|e| refused("io_uring_enter", e))?;
++        match driver.ring.peek().map(|cqe| cqe.outcome()) {
++            Some(Err(code)) => Err(RtError::DriverRefused {
++                call: "io_uring poll",
++                code: Some(code),
++            }),
++            _ => Ok(driver),
++        }
++    }
++
++    fn watch_kick(&mut self) -> Result<(), RtError> {
++        let raw = self.efd.raw().ok_or(RtError::DriverLost)?;
++        self.ring.push(Sqe::poll_edges(raw, POLLIN, KICK_WORD))
++    }
++
++    fn take_back(&mut self, word: u64) {
++        if self.ring.push(Sqe::removal(word)).is_err() {
++            self.late.push(word);
++        }
++    }
++
++    fn drain_tcp_sqes(&mut self) -> Result<(), RtError> {
++        let mut bridge = self.tcp_io.borrow_mut();
++        while let Some(sqe) = bridge.pending_sqes.pop_front() {
++            if let Err(err) = self.ring.push(sqe) {
++                bridge.pending_sqes.push_front(sqe);
++                return Err(err);
++            }
++        }
++        Ok(())
++    }
++
++    fn harvest(&mut self, out: &mut Vec<Completion>) -> Result<(), RtError> {
++        while let Some(cqe) = self.ring.take() {
++            match Word::of(cqe.user_data) {
++                Word::Removal | Word::Cancel => {}
++                Word::Kick if cqe.outcome() == Err(Errno::CANCELED.raw_os_error()) => {}
++                Word::Kick if cqe.goes_on() => {}
++                Word::Kick => self.watch_kick().map_err(|_| RtError::DriverLost)?,
++                Word::TcpRecv(slot) => {
++                    if let Some(task_word) = self.tcp_io.borrow_mut().complete_recv(slot, cqe) {
++                        out.push(Completion {
++                            user_data: task_word,
++                            result: 0,
++                        });
++                    }
++                }
++                Word::TcpSend(slot) => {
++                    if let Some(task_word) = self.tcp_io.borrow_mut().complete_send(slot, cqe) {
++                        out.push(Completion {
++                            user_data: task_word,
++                            result: 0,
++                        });
++                    }
++                }
++                Word::Once(raw) => {
++                    if let Some(tag) = self.once.completed(raw, cqe.user_data) {
++                        let news = match cqe.outcome() {
++                            Ok(bits) => HandleNews {
++                                fired: edge_of(bits).0,
++                                refused: None,
++                            },
++                            Err(code) => refusal(code),
++                        };
++                        out.push(Completion {
++                            user_data: tag,
++                            result: news.result(),
++                        });
++                    }
++                }
++                Word::Socket => self.socket_told(cqe, out),
++            }
++        }
++        for word in self.touched.drain(..) {
++            out.extend(self.edges.deliver(word));
++        }
++        Ok(())
++    }
++
++    fn socket_told(&mut self, cqe: Cqe, out: &mut Vec<Completion>) {
++        let word = cqe.user_data;
++        let Some(raw) = self.edges.raw_of(word) else {
++            return;
++        };
++        let told = cqe.outcome().and_then(|bits| {
++            let (fired, ended) = edge_of(bits);
++            self.edges.note(word, fired, ended);
++            self.touched.push(word);
++            if cqe.goes_on() {
++                return Ok(());
++            }
++            self.ring
++                .push(Sqe::poll_edges(raw, SOCKET_EVENTS, word))
++                .map_err(|_| Errno::BUSY.raw_os_error())
++        });
++        if let Err(code) = told
++            && let Some(tag) = self.edges.refuse(raw, word)
++        {
++            out.push(Completion {
++                user_data: tag,
++                result: refusal(code).result(),
++            });
++        }
++    }
++
++    fn renew(&mut self, out: &mut Vec<Completion>) -> Result<(), RtError> {
++        self.take_back(KICK_WORD);
++        self.watch_kick()?;
++        for slot in 0..self.edges.slots() {
++            if let Some((raw, before, word)) = self.edges.renew(slot) {
++                self.take_back(before);
++                self.ring.push(Sqe::poll_edges(raw, SOCKET_EVENTS, word))?;
++            }
++        }
++        for (word, tag) in self.once.take_all() {
++            self.take_back(word);
++            out.push(Completion {
++                user_data: tag,
++                result: BOTH.bits(),
++            });
++        }
++        Ok(())
++    }
++}
++
++const BOTH: Readiness = Readiness::READ.union(Readiness::WRITE);
++
++fn refusal(code: i32) -> HandleNews {
++    HandleNews {
++        fired: Readiness::NONE,
++        refused: Some(Refusal {
++            directions: BOTH,
++            code,
++        }),
++    }
++}
++
++impl Drop for UringDriver {
++    fn drop(&mut self) {
++        let mut words = std::mem::take(&mut self.late);
++        words.extend(self.edges.words());
++        words.extend(self.once.take_all().map(|(word, _)| word));
++        words.push(KICK_WORD);
++        for &word in &words {
++            if self.ring.push(Sqe::removal(word)).is_err() {
++                break;
++            }
++        }
++        let cancels = self.tcp_io.borrow_mut().collect_cancel_words();
++        for &word in &cancels {
++            if self.ring.push(Sqe::async_cancel(word)).is_err() {
++                break;
++            }
++        }
++        let total = words.len().saturating_add(cancels.len());
++        for _ in 0..=total {
++            if self.ring.enter(0, ENTER_GETEVENTS, None).is_err() {
++                break;
++            }
++            while self.ring.take().is_some() {}
++            if self.ring.unsubmitted() == 0 && !self.ring.owed() {
++                break;
++            }
++        }
++        self.tcp_io.borrow_mut().shutdown(self.ring.fd.as_raw_fd());
++    }
++}
++
++impl Driver for UringDriver {
++    fn kind(&self) -> DriverKind {
++        DriverKind::IoUring
++    }
++
++    fn kick_handle(&self) -> Kick {
++        Kick::Eventfd(self.efd)
++    }
++
++    fn now_ns(&self) -> u64 {
++        nanos_since(self.epoch)
++    }
++
++    fn clock(&self) -> crate::driver::Clock {
++        crate::driver::Clock::Since(self.epoch)
++    }
++
++    fn tcp_io(&self) -> Option<TcpIo> {
++        Some(self.tcp_io.clone())
++    }
++
++    fn wait(&mut self, timeout_ns: Option<u64>, out: &mut Vec<Completion>) -> Result<(), RtError> {
++        let mut at_once = timeout_ns == Some(0);
++        if !self.nops.is_empty() {
++            out.extend(self.nops.drain(..).map(|user_data| Completion {
++                user_data,
++                result: 0,
++            }));
++            at_once = true;
++        }
++        at_once |= self.edges.drain_pending(out);
++        for word in std::mem::take(&mut self.late) {
++            self.take_back(word);
++        }
++        self.drain_tcp_sqes()?;
++        let asked = if !at_once && !self.ring.completed() {
++            let timeout = timeout_ns.map(kernel_timespec);
++            self.ring.enter(1, ENTER_GETEVENTS, timeout.as_ref())
++        } else if self.ring.unsubmitted() > 0 || self.ring.owed() {
++            self.ring.enter(0, ENTER_GETEVENTS, None)
++        } else {
++            Ok(())
++        };
++        let outcome = match asked {
++            Ok(()) | Err(Errno::INTR | Errno::TIME) => Ok(()),
++            Err(Errno::BADF) => return Err(RtError::DriverLost),
++            Err(Errno::BADR) => self.renew(out),
++            Err(other) => Err(refused("io_uring_enter", other)),
++        };
++        self.harvest(out)?;
++        outcome
++    }
++
++    fn submit_nop(&mut self, user_data: u64) -> Result<(), RtError> {
++        self.nops.push(user_data);
++        Ok(())
++    }
++
++    fn arm(&mut self, raw: i32, want: Readiness, tag: u64) -> Result<(), RtError> {
++        if raw < 0 {
++            return Err(refused("io_uring poll", Errno::BADF));
++        }
++        if is_socket_tag(tag) && socket_gen_of(tag) != 0 {
++            let stale = self.edges.other_at(raw, tag);
++            return match self.edges.arm(raw, want, tag)? {
++                ArmAction::None => Ok(()),
++                ArmAction::Add { data } | ArmAction::Replace { data } => {
++                    if let Some(stale) = stale {
++                        self.take_back(stale);
++                    }
++                    self.ring
++                        .push(Sqe::poll_edges(raw, SOCKET_EVENTS, data))
++                        .inspect_err(|_| self.edges.rollback_add(raw, data))
++                }
++            };
++        }
++        let mut events = 0;
++        if want.contains(Readiness::READ) {
++            events |= POLLIN;
++        }
++        if want.contains(Readiness::WRITE) {
++            events |= POLLOUT;
++        }
++        let (word, before) = self.once.arm(raw, tag);
++        if let Some(before) = before {
++            self.take_back(before);
++        }
++        self.ring
++            .push(Sqe::poll_once(raw, events, word))
++            .inspect_err(|_| {
++                let _ = self.once.disarm(raw);
++            })
++    }
++
++    fn disarm(&mut self, raw: i32) {
++        self.edges.disarm(raw);
++        if let Some(word) = self.once.disarm(raw) {
++            self.take_back(word);
++        }
++    }
++
++    fn clear_readiness(&mut self, raw: i32, direction: Readiness, tag: u64) {
++        if is_socket_tag(tag) && socket_gen_of(tag) != 0 {
++            self.edges.clear_readiness(raw, direction, tag);
++        }
++    }
++
++    fn deregister(&mut self, raw: i32, tag: u64) {
++        if let Some(word) = self.edges.word_of(raw, tag)
++            && self.edges.deregister(raw, tag)
++        {
++            self.take_back(word);
++        }
++        self.tcp_io.borrow_mut().cancel_fd(raw);
++    }
++
++    fn reserve_handles(&mut self, handles: usize) -> Result<(), RtError> {
++        self.edges.reserve_handles(handles);
++        Ok(())
++    }
++
++    fn has_pending(&self) -> bool {
++        !self.nops.is_empty()
++            || self.edges.has_pending()
++            || self.ring.completed()
++            || self.ring.owed()
++            || self.ring.unsubmitted() > 0
++            || !self.late.is_empty()
++            || self.tcp_io.borrow().has_pending_sqes()
++    }
++
++    fn set_timer_slack_ns(&mut self, slack_ns: u64) -> Result<(), RtError> {
++        self.slack.set(slack_ns)
++    }
++}
+diff --git a/crates/hyper-rt/src/uring_state.rs b/crates/hyper-rt/src/uring_state.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a0f36e8bf7d1702cf6cc8802193a082c22ef98a
+--- /dev/null
++++ b/crates/hyper-rt/src/uring_state.rs
+@@ -0,0 +1,617 @@
++//! io_uring's formats and its user words, apart from its system calls, so every host tests them
++//! ([`crate::uring`] makes the calls).
++//!
++//! The layouts are the kernel's (`include/uapi/linux/io_uring.h`), covering persistent edge polls,
++//! one-shot polls, provided buffer rings (`IORING_REGISTER_PBUF_RING`), and completion-based TCP
++//! `IORING_OP_RECV` / `IORING_OP_SEND` / `IORING_OP_ASYNC_CANCEL`.
++//!
++//! Disjoint user-word partition (`u64`):
++//! - bit 63 = `0`: persistent socket poll (`EdgeTable` packed `(slot, gen)`).
++//! - bits 63..62 = `10`: one-shot handle poll (`OneShots`, bits 61..32 serial, bits 31..0 fd).
++//! - bits 63..61 = `110`: completion TCP `OP_RECV` (`slot` + 29-bit generation).
++//! - bits 63..61 = `111`: completion TCP `OP_SEND` (`slot` + 29-bit generation, capped below
++//!   the three reserved words `u64::MAX - 2..=u64::MAX`).
++//! - `u64::MAX`: kick eventfd poll (`KICK_WORD`).
++//! - `u64::MAX - 1`: poll removal (`REMOVAL_WORD`).
++//! - `u64::MAX - 2`: async cancel (`CANCEL_WORD`).
++
++use std::collections::HashMap;
++
++use crate::interests::{HANDLE_TAG, Readiness};
++
++/// Format: `IORING_OP_POLL_ADD`.
++const OP_POLL_ADD: u8 = 6;
++/// Format: `IORING_OP_POLL_REMOVE`.
++const OP_POLL_REMOVE: u8 = 7;
++/// Format: `IORING_OP_ASYNC_CANCEL`.
++const OP_ASYNC_CANCEL: u8 = 14;
++/// Format: `IORING_OP_SEND`.
++const OP_SEND: u8 = 26;
++/// Format: `IORING_OP_RECV`.
++const OP_RECV: u8 = 27;
++
++/// Format: `IOSQE_BUFFER_SELECT` — select a receive buffer from `buf_group` upon readiness.
++pub(crate) const IOSQE_BUFFER_SELECT: u8 = 1 << 5;
++/// Format: `IORING_POLL_ADD_MULTI`: the poll completes at each edge until removed (Linux 5.13).
++const POLL_ADD_MULTI: u32 = 1;
++/// Format: `MSG_NOSIGNAL` on Linux (identical across x86_64 and aarch64).
++pub(crate) const MSG_NOSIGNAL: u32 = 0x4000;
++/// Format: `IORING_CQE_F_BUFFER`: `flags >> 16` carries the provided buffer ID `bid`.
++const CQE_F_BUFFER: u32 = 1 << 0;
++/// Format: `IORING_CQE_F_MORE`: the request goes on to make completions after this one.
++const CQE_F_MORE: u32 = 1 << 1;
++/// Format: `IORING_CQE_BUFFER_SHIFT`.
++const CQE_BUFFER_SHIFT: u32 = 16;
++
++/// Format: poll(2)'s bits, the same on every Linux architecture this crate runs on.
++pub(crate) const POLLIN: u32 = 0x1;
++const POLLPRI: u32 = 0x2;
++pub(crate) const POLLOUT: u32 = 0x4;
++const POLLERR: u32 = 0x8;
++const POLLHUP: u32 = 0x10;
++pub(crate) const POLLRDHUP: u32 = 0x2000;
++
++/// Format: the user word of the kick eventfd's poll.
++pub(crate) const KICK_WORD: u64 = u64::MAX;
++/// Format: the user word of every poll removal.
++const REMOVAL_WORD: u64 = u64::MAX - 1;
++/// Format: the user word of every async cancel.
++const CANCEL_WORD: u64 = u64::MAX - 2;
++
++/// Format: bit 62 separates TCP completion words (`11x`) from one-shot handle polls (`10x`).
++const TCP_OP_BIT: u64 = 1u64 << 62;
++/// Format: bit 61 distinguishes TCP `OP_SEND` (`111`) from TCP `OP_RECV` (`110`).
++const TCP_SEND_BIT: u64 = 1u64 << 61;
++/// Format: prefix bits for TCP completion `OP_RECV` (`110`).
++const TCP_RECV_PREFIX: u64 = HANDLE_TAG | TCP_OP_BIT;
++/// Format: prefix bits for TCP completion `OP_SEND` (`111`).
++const TCP_SEND_PREFIX: u64 = HANDLE_TAG | TCP_OP_BIT | TCP_SEND_BIT;
++/// Format: 29-bit generation mask for TCP ops (capped below `0x1FFF_FFFD` so send words never
++/// collide with `CANCEL_WORD`, `REMOVAL_WORD`, or `KICK_WORD`).
++const TCP_GEN_MASK: u32 = (1u32 << 29) - 1;
++/// Format: highest valid TCP op generation (leaves top 3 values free for reserved words).
++const TCP_GEN_MAX: u32 = TCP_GEN_MASK - 3;
++
++/// Format: where a one-shot's serial stands in its user word, between bits 63..62 and the
++/// 32-bit descriptor.
++const SERIAL_SHIFT: u32 = 32;
++/// Format: 30-bit serial for one-shot handle polls (bit 62 stays clear).
++const SERIAL_MASK: u32 = (1 << 30) - 1;
++
++/// Packs a TCP `OP_RECV` user word from `(slot, serial)` (`serial` is normalized into `1..=TCP_GEN_MAX`).
++pub(crate) fn tcp_recv_word(slot: u32, serial: u32) -> u64 {
++    let g = (serial % TCP_GEN_MAX).saturating_add(1);
++    TCP_RECV_PREFIX | (u64::from(g) << SERIAL_SHIFT) | u64::from(slot)
++}
++
++/// Packs a TCP `OP_SEND` user word from `(slot, serial)` (`serial` is normalized into `1..=TCP_GEN_MAX`).
++pub(crate) fn tcp_send_word(slot: u32, serial: u32) -> u64 {
++    let g = (serial % TCP_GEN_MAX).saturating_add(1);
++    TCP_SEND_PREFIX | (u64::from(g) << SERIAL_SHIFT) | u64::from(slot)
++}
++
++/// `struct io_uring_sqe` (64 bytes, `include/uapi/linux/io_uring.h`).
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct Sqe {
++    opcode: u8,
++    flags: u8,
++    ioprio: u16,
++    fd: i32,
++    off: u64,
++    /// Pointer to buffer (for `OP_SEND`) or target `user_data` (for `OP_POLL_REMOVE` / `OP_ASYNC_CANCEL`).
++    addr: u64,
++    /// Byte length (`OP_RECV` / `OP_SEND`) or `IORING_POLL_*` flags (`OP_POLL_ADD`).
++    len: u32,
++    /// `poll32_events` (`OP_POLL_ADD`), `msg_flags` (`OP_SEND`/`OP_RECV`), or `cancel_flags`.
++    op_flags: u32,
++    user_data: u64,
++    /// Provided buffer group ID (`buf_group` / `buf_index`, offset 40).
++    buf_group: u16,
++    personality: u16,
++    splice_fd_in: i32,
++    addr3: u64,
++    pad2: u64,
++}
++
++impl Sqe {
++    /// A poll of `fd` for `events` that completes at every edge, the state it finds first included.
++    pub(crate) fn poll_edges(fd: i32, events: u32, word: u64) -> Self {
++        Self {
++            len: POLL_ADD_MULTI,
++            ..Self::poll_once(fd, events, word)
++        }
++    }
++
++    /// A poll of `fd` for `events` that completes once.
++    pub(crate) fn poll_once(fd: i32, events: u32, word: u64) -> Self {
++        Self {
++            opcode: OP_POLL_ADD,
++            fd,
++            op_flags: swahw(events),
++            user_data: word,
++            ..Self::default()
++        }
++    }
++
++    /// Takes back the poll whose user word is `word`, whose file the kernel then lets go of.
++    pub(crate) fn removal(word: u64) -> Self {
++        Self {
++            opcode: OP_POLL_REMOVE,
++            fd: -1,
++            addr: word,
++            user_data: REMOVAL_WORD,
++            ..Self::default()
++        }
++    }
++
++    /// One-shot `IORING_OP_RECV` selecting a buffer from provided buffer group `bgid`, capped at `len`.
++    #[cfg(any(target_os = "linux", test))]
++    pub(crate) fn tcp_recv(fd: i32, len: u32, bgid: u16, word: u64) -> Self {
++        Self {
++            opcode: OP_RECV,
++            flags: IOSQE_BUFFER_SELECT,
++            fd,
++            len,
++            user_data: word,
++            buf_group: bgid,
++            ..Self::default()
++        }
++    }
++
++    /// Batched `IORING_OP_SEND` (`MSG_NOSIGNAL`) from a pinned heap buffer at `addr` of `len` bytes.
++    #[cfg(any(target_os = "linux", test))]
++    pub(crate) fn tcp_send(fd: i32, addr: u64, len: u32, word: u64) -> Self {
++        Self {
++            opcode: OP_SEND,
++            fd,
++            addr,
++            len,
++            op_flags: MSG_NOSIGNAL,
++            user_data: word,
++            ..Self::default()
++        }
++    }
++
++    /// Cancels an in-flight async operation identified by `target_word`.
++    #[cfg(any(target_os = "linux", test))]
++    pub(crate) fn async_cancel(target_word: u64) -> Self {
++        Self {
++            opcode: OP_ASYNC_CANCEL,
++            fd: -1,
++            addr: target_word,
++            user_data: CANCEL_WORD,
++            ..Self::default()
++        }
++    }
++}
++
++/// `poll32_events` as the kernel reads it: its halves swapped on a big-endian machine (`io_uring_enter(2)`).
++const fn swahw(events: u32) -> u32 {
++    if cfg!(target_endian = "big") {
++        events.rotate_left(16)
++    } else {
++        events
++    }
++}
++
++/// `struct io_uring_cqe` (16 bytes).
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct Cqe {
++    pub(crate) user_data: u64,
++    pub(crate) res: i32,
++    pub(crate) flags: u32,
++}
++
++impl Cqe {
++    /// Whether the request continues producing completions (`IORING_CQE_F_MORE`).
++    #[cfg(any(target_os = "linux", test))]
++    pub(crate) fn goes_on(&self) -> bool {
++        self.flags & CQE_F_MORE != 0
++    }
++
++    /// The positive byte/poll-bit count, or the negated Linux errno.
++    #[cfg(any(target_os = "linux", test))]
++    pub(crate) fn outcome(&self) -> Result<u32, i32> {
++        u32::try_from(self.res).map_err(|_| self.res.saturating_neg())
++    }
++
++    /// Provided buffer ID selected by the kernel for `IOSQE_BUFFER_SELECT` (`IORING_CQE_F_BUFFER`).
++    #[cfg(any(target_os = "linux", test))]
++    pub(crate) fn buffer_id(&self) -> Option<u16> {
++        (self.flags & CQE_F_BUFFER != 0)
++            .then(|| u16::try_from(self.flags >> CQE_BUFFER_SHIFT).unwrap_or(0))
++    }
++}
++
++/// `struct io_uring_buf` (16 bytes); entry 0's `resv` at offset 14 aliases the ring's `tail: u16`.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct BufRingEntry {
++    pub(crate) addr: u64,
++    pub(crate) len: u32,
++    pub(crate) bid: u16,
++    pub(crate) resv: u16,
++}
++
++/// `struct io_uring_buf_reg` (40 bytes) for `IORING_REGISTER_PBUF_RING` / `IORING_UNREGISTER_PBUF_RING`.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct BufReg {
++    pub(crate) ring_addr: u64,
++    pub(crate) ring_entries: u32,
++    pub(crate) bgid: u16,
++    pub(crate) flags: u16,
++    pub(crate) resv: [u64; 3],
++}
++
++/// `struct io_sqring_offsets` (40 bytes).
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub(crate) struct SqOffsets {
++    pub(crate) head: u32,
++    pub(crate) tail: u32,
++    pub(crate) ring_mask: u32,
++    pub(crate) ring_entries: u32,
++    pub(crate) flags: u32,
++    pub(crate) dropped: u32,
++    pub(crate) array: u32,
++    resv1: u32,
++    user_addr: u64,
++}
++
++/// `struct io_cqring_offsets` (40 bytes).
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub(crate) struct CqOffsets {
++    pub(crate) head: u32,
++    pub(crate) tail: u32,
++    pub(crate) ring_mask: u32,
++    pub(crate) ring_entries: u32,
++    pub(crate) overflow: u32,
++    pub(crate) cqes: u32,
++    pub(crate) flags: u32,
++    resv1: u32,
++    user_addr: u64,
++}
++
++/// `struct io_uring_params` (120 bytes).
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub(crate) struct Params {
++    pub(crate) sq_entries: u32,
++    pub(crate) cq_entries: u32,
++    flags: u32,
++    sq_thread_cpu: u32,
++    sq_thread_idle: u32,
++    pub(crate) features: u32,
++    wq_fd: u32,
++    resv: [u32; 3],
++    pub(crate) sq_off: SqOffsets,
++    pub(crate) cq_off: CqOffsets,
++}
++
++impl Params {
++    /// What `io_uring_setup` is asked for: a ring with these `IORING_SETUP_*` flags.
++    #[cfg(target_os = "linux")]
++    pub(crate) fn asking(flags: u32) -> Self {
++        Self {
++            flags,
++            ..Self::default()
++        }
++    }
++}
++
++/// `struct io_uring_getevents_arg` (24 bytes), carrying a wait's timeout into `io_uring_enter`.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub(crate) struct GetEventsArg {
++    sigmask: u64,
++    sigmask_sz: u32,
++    pad: u32,
++    /// The address of a `struct __kernel_timespec`.
++    ts: u64,
++}
++
++impl GetEventsArg {
++    /// A wait that ends with the timeout at address `ts`.
++    #[cfg(target_os = "linux")]
++    pub(crate) fn until(ts: u64) -> Self {
++        Self {
++            ts,
++            ..Self::default()
++        }
++    }
++}
++
++/// Where the next entry of a ring of `mask + 1` goes, for a cursor that only grows and wraps.
++pub(crate) fn place(cursor: u32, mask: u32) -> usize {
++    usize::try_from(cursor & mask).unwrap_or(0)
++}
++
++/// Sizes a power-of-two provided buffer ring from the host `page_size` so both 4 KiB and 64 KiB
++/// Linux kernels keep per-shard provided-buffer memory bounded (at most ~1 MiB per active shard,
++/// at least 16 entries, power of two).
++pub(crate) fn pbuf_ring_shape(page_size: usize) -> (usize, u32) {
++    let buf_bytes = page_size.max(4096);
++    let target_entries = (1_048_576usize / buf_bytes).clamp(16, 256);
++    let entries = target_entries.next_power_of_two().min(256);
++    (buf_bytes, u32::try_from(entries).unwrap_or(16))
++}
++
++/// The directions poll(2)'s `bits` tell are ready, and those of them that have ended for good.
++pub(crate) fn edge_of(bits: u32) -> (Readiness, Readiness) {
++    let any = |of: u32| bits & of != 0;
++    let mut fired = Readiness::NONE;
++    if any(POLLIN | POLLPRI | POLLRDHUP | POLLERR | POLLHUP) {
++        fired = fired.union(Readiness::READ);
++    }
++    if any(POLLOUT | POLLERR | POLLHUP) {
++        fired = fired.union(Readiness::WRITE);
++    }
++    let mut ended = Readiness::NONE;
++    if any(POLLRDHUP | POLLHUP) {
++        ended = ended.union(Readiness::READ);
++    }
++    if any(POLLHUP) {
++        ended = ended.union(Readiness::WRITE);
++    }
++    (fired, ended)
++}
++
++/// What a completion is of, by its user word.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Word {
++    /// The kick eventfd's poll.
++    Kick,
++    /// A poll removal's own.
++    Removal,
++    /// An async cancellation's own.
++    Cancel,
++    /// A completion-based TCP `OP_RECV` (`slot`, full `word`).
++    TcpRecv(u32),
++    /// A completion-based TCP `OP_SEND` (`slot`, full `word`).
++    TcpSend(u32),
++    /// A one-shot poll of this descriptor.
++    Once(i32),
++    /// A socket's persistent poll.
++    Socket,
++}
++
++impl Word {
++    pub(crate) fn of(word: u64) -> Self {
++        match word {
++            KICK_WORD => Self::Kick,
++            REMOVAL_WORD => Self::Removal,
++            CANCEL_WORD => Self::Cancel,
++            w if w & TCP_SEND_PREFIX == TCP_SEND_PREFIX => {
++                Self::TcpSend(u32::try_from(w & u64::from(u32::MAX)).unwrap_or(0))
++            }
++            w if w & TCP_RECV_PREFIX == TCP_RECV_PREFIX => {
++                Self::TcpRecv(u32::try_from(w & u64::from(u32::MAX)).unwrap_or(0))
++            }
++            w if w & HANDLE_TAG != 0 => {
++                let low = u32::try_from(w & u64::from(u32::MAX)).unwrap_or(0);
++                Self::Once(i32::from_ne_bytes(low.to_ne_bytes()))
++            }
++            _ => Self::Socket,
++        }
++    }
++}
++
++/// The one-shot polls outstanding on handles this crate did not open, at most one a handle.
++#[derive(Debug, Default)]
++pub(crate) struct OneShots {
++    armed: HashMap<i32, (u64, u64)>,
++    serial: u32,
++}
++
++impl OneShots {
++    /// The user word of a new poll of `raw`, whose completions the loop knows by `tag`, and the
++    /// word of the one it takes the place of.
++    pub(crate) fn arm(&mut self, raw: i32, tag: u64) -> (u64, Option<u64>) {
++        self.serial = self.serial.wrapping_add(1) & SERIAL_MASK;
++        let low = u64::from(u32::from_ne_bytes(raw.to_ne_bytes()));
++        let word = HANDLE_TAG | (u64::from(self.serial) << SERIAL_SHIFT) | low;
++        let before = self.armed.insert(raw, (word, tag));
++        (word, before.map(|(word, _)| word))
++    }
++
++    /// Takes `raw`'s poll back: its user word, if one is outstanding.
++    pub(crate) fn disarm(&mut self, raw: i32) -> Option<u64> {
++        self.armed.remove(&raw).map(|(word, _)| word)
++    }
++
++    /// The poll of `raw` with this user word completed: the tag the loop knows it by, or `None`
++    /// for one taken back before.
++    pub(crate) fn completed(&mut self, raw: i32, word: u64) -> Option<u64> {
++        let (_, tag) = self.armed.get(&raw).filter(|(armed, _)| *armed == word)?;
++        let tag = *tag;
++        self.armed.remove(&raw);
++        Some(tag)
++    }
++
++    /// Takes back every outstanding poll: its user word and the tag the loop knows it by.
++    pub(crate) fn take_all(&mut self) -> impl Iterator<Item = (u64, u64)> + use<> {
++        std::mem::take(&mut self.armed).into_values()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::interests::tag_of;
++    use std::mem::{offset_of, size_of};
++
++    /// T-T1-RT-URING-1: kernel ABI layouts (`include/uapi/linux/io_uring.h`).
++    #[test]
++    fn the_records_have_the_kernels_layout() {
++        assert_eq!(size_of::<Sqe>(), 64);
++        assert_eq!(offset_of!(Sqe, fd), 4);
++        assert_eq!(offset_of!(Sqe, off), 8);
++        assert_eq!(offset_of!(Sqe, addr), 16);
++        assert_eq!(offset_of!(Sqe, len), 24);
++        assert_eq!(offset_of!(Sqe, op_flags), 28);
++        assert_eq!(offset_of!(Sqe, user_data), 32);
++        assert_eq!(offset_of!(Sqe, buf_group), 40);
++        assert_eq!(size_of::<Cqe>(), 16);
++        assert_eq!(offset_of!(Cqe, res), 8);
++        assert_eq!(offset_of!(Cqe, flags), 12);
++        assert_eq!(size_of::<BufRingEntry>(), 16);
++        assert_eq!(offset_of!(BufRingEntry, len), 8);
++        assert_eq!(offset_of!(BufRingEntry, bid), 12);
++        assert_eq!(offset_of!(BufRingEntry, resv), 14);
++        assert_eq!(size_of::<BufReg>(), 40);
++        assert_eq!(offset_of!(BufReg, ring_entries), 8);
++        assert_eq!(offset_of!(BufReg, bgid), 12);
++        assert_eq!(size_of::<SqOffsets>(), 40);
++        assert_eq!(offset_of!(SqOffsets, array), 24);
++        assert_eq!(size_of::<CqOffsets>(), 40);
++        assert_eq!(offset_of!(CqOffsets, cqes), 20);
++        assert_eq!(size_of::<Params>(), 120);
++        assert_eq!(offset_of!(Params, features), 20);
++        assert_eq!(offset_of!(Params, sq_off), 40);
++        assert_eq!(offset_of!(Params, cq_off), 80);
++        assert_eq!(size_of::<GetEventsArg>(), 24);
++        assert_eq!(offset_of!(GetEventsArg, ts), 16);
++    }
++
++    /// T-T1-RT-URING-2: request builders for poll, removal, TCP recv/send, and cancel.
++    #[test]
++    fn the_requests_say_what_they_ask() {
++        let edges = Sqe::poll_edges(7, POLLIN | POLLRDHUP, 42);
++        assert_eq!(
++            (
++                edges.opcode,
++                edges.fd,
++                edges.len,
++                edges.op_flags,
++                edges.user_data
++            ),
++            (6, 7, 1, 0x2001, 42)
++        );
++        let once = Sqe::poll_once(7, POLLOUT, 43);
++        assert_eq!(
++            (once.opcode, once.len, once.op_flags, once.user_data),
++            (6, 0, 4, 43)
++        );
++        let removal = Sqe::removal(42);
++        assert_eq!((removal.opcode, removal.addr, removal.off), (7, 42, 0));
++        assert_eq!(Word::of(removal.user_data), Word::Removal);
++
++        let rw = tcp_recv_word(11, 5);
++        let recv = Sqe::tcp_recv(9, 4096, 0, rw);
++        assert_eq!(
++            (
++                recv.opcode,
++                recv.flags,
++                recv.fd,
++                recv.len,
++                recv.buf_group,
++                Word::of(recv.user_data)
++            ),
++            (27, IOSQE_BUFFER_SELECT, 9, 4096, 0, Word::TcpRecv(11))
++        );
++
++        let sw = tcp_send_word(13, u32::MAX);
++        let send = Sqe::tcp_send(9, 0x1000, 128, sw);
++        assert_eq!(
++            (
++                send.opcode,
++                send.fd,
++                send.addr,
++                send.len,
++                send.op_flags,
++                Word::of(send.user_data)
++            ),
++            (26, 9, 0x1000, 128, MSG_NOSIGNAL, Word::TcpSend(13))
++        );
++
++        let cancel = Sqe::async_cancel(rw);
++        assert_eq!(
++            (cancel.opcode, cancel.addr, Word::of(cancel.user_data)),
++            (14, rw, Word::Cancel)
++        );
++    }
++
++    /// T-T1-RT-URING-3: CQE outcome, continuation, and provided buffer ID decoding.
++    #[test]
++    fn a_completion_tells_its_bits_its_refusal_its_buffer_and_its_end() {
++        let cqe = |res, flags| Cqe {
++            user_data: 0,
++            res,
++            flags,
++        };
++        assert_eq!(cqe(5, 2).outcome(), Ok(5));
++        assert!(cqe(5, 2).goes_on());
++        assert!(!cqe(5, 0).goes_on());
++        assert_eq!(
++            cqe(64, CQE_F_BUFFER | (7u32 << CQE_BUFFER_SHIFT)).buffer_id(),
++            Some(7)
++        );
++        assert_eq!(cqe(64, 0).buffer_id(), None);
++        assert_eq!(cqe(-9, 0).outcome(), Err(9));
++        assert_eq!(cqe(i32::MIN, 0).outcome(), Err(i32::MAX));
++    }
++
++    /// T-T1-RT-URING-4: poll bit translation.
++    #[test]
++    fn poll_bits_name_the_directions_ready_and_ended() {
++        let both = Readiness::READ.union(Readiness::WRITE);
++        assert_eq!(edge_of(0x1), (Readiness::READ, Readiness::NONE));
++        assert_eq!(edge_of(0x4), (Readiness::WRITE, Readiness::NONE));
++        assert_eq!(edge_of(0x2001), (Readiness::READ, Readiness::READ));
++        assert_eq!(edge_of(0x10), (both, both));
++        assert_eq!(edge_of(0x8), (both, Readiness::NONE));
++        assert_eq!(edge_of(0), (Readiness::NONE, Readiness::NONE));
++    }
++
++    /// T-T1-RT-URING-5: one-shot, TCP completion, and reserved words never collide.
++    #[test]
++    fn a_one_shot_taken_back_completes_to_no_one() {
++        let mut shots = OneShots::default();
++        let tag = tag_of(9);
++        let (first, none) = shots.arm(9, tag);
++        assert_eq!((none, Word::of(first)), (None, Word::Once(9)));
++        let (second, replaced) = shots.arm(9, tag);
++        assert_eq!(replaced, Some(first));
++        assert_ne!(first, second);
++        assert_eq!(shots.completed(9, first), None);
++        assert_eq!(shots.completed(9, second), Some(tag));
++        assert_eq!(shots.completed(9, second), None);
++        let (third, _) = shots.arm(9, tag);
++        assert_eq!(shots.disarm(9), Some(third));
++        assert_eq!(shots.disarm(9), None);
++        let (fourth, _) = shots.arm(9, tag);
++        assert_eq!(shots.take_all().collect::<Vec<_>>(), vec![(fourth, tag)]);
++        assert_eq!(shots.completed(9, fourth), None);
++        assert_eq!(Word::of(KICK_WORD), Word::Kick);
++        assert_eq!(Word::of(REMOVAL_WORD), Word::Removal);
++        assert_eq!(Word::of(CANCEL_WORD), Word::Cancel);
++        assert_eq!(Word::of(42), Word::Socket);
++        assert_eq!(Word::of(tcp_recv_word(3, 0)), Word::TcpRecv(3));
++        assert_eq!(Word::of(tcp_send_word(3, TCP_GEN_MAX)), Word::TcpSend(3));
++    }
++
++    /// T-T1-RT-URING-6: 4 KiB and 64 KiB Linux page sizing both produce power-of-two <= 1 MiB rings.
++    #[test]
++    fn pbuf_ring_shape_fits_both_4k_and_64k_pages() {
++        for page in [4096usize, 16_384, 65_536] {
++            let (buf_bytes, entries) = pbuf_ring_shape(page);
++            assert!(buf_bytes >= page);
++            assert!(entries.is_power_of_two());
++            assert!(entries >= 16);
++            assert!(buf_bytes.saturating_mul(usize::try_from(entries).unwrap_or(0)) <= 1_048_576);
++        }
++    }
++
++    /// T-T1-RT-URING-7: wrapping ring cursor.
++    #[test]
++    fn a_cursor_goes_round_the_ring_past_its_own_end() {
++        let places: Vec<usize> = (0..5u32)
++            .map(|step| place(u32::MAX.wrapping_sub(1).wrapping_add(step), 3))
++            .collect();
++        assert_eq!(places, vec![2, 3, 0, 1, 2]);
++    }
++}

@@ -520,8 +520,45 @@ impl TcpStream {
     /// Reads into `buf`, awaiting readability when nothing is ready: the byte count, or zero at end of
     /// stream (the peer closed its write half).
     pub async fn read(&self, buf: &mut [u8]) -> Result<usize, RtError> {
+        #[cfg(target_os = "linux")]
+        if self.unanswered.is_some()
+            && !buf.is_empty()
+            && let Some(n) = self.read_uring_tcp(buf).await?
+        {
+            return Ok(n);
+        }
         self.read_with(buf.len(), || tcpsys::read(&self.stream, buf))
             .await
+    }
+
+    /// Completion-based Linux `io_uring` `IORING_OP_RECV` (`IOSQE_BUFFER_SELECT`) fast path, gated
+    /// strictly to TCP (`self.unanswered.is_some()`; Linux `AF_UNIX` `LocalStream` stays on
+    /// readiness to avoid `io-wq` fallback overhead). Returns `Ok(None)` to fall back to readiness.
+    #[cfg(target_os = "linux")]
+    async fn read_uring_tcp(&self, buf: &mut [u8]) -> Result<Option<usize>, RtError> {
+        let Some(io) = crate::registry::with_current(|ctx| ctx.tcp_io()).flatten() else {
+            return Ok(None);
+        };
+        if !self.stream.drained(Readiness::READ) {
+            match tcpsys::read(&self.stream, buf)? {
+                Io::Ready(n) => {
+                    self.note_read(n, buf.len());
+                    return Ok(Some(n));
+                }
+                Io::WouldBlock => self.stream.note_eagain(Readiness::READ),
+                Io::Interrupted | Io::Astray => {}
+            }
+        }
+        // Bind socket ownership to this shard so Drop/migration cancels any in-flight recv.
+        let _ = self.stream.target(Readiness::READ);
+        if self.set_unanswered(false) {
+            tcpsys::acknowledge(&self.stream);
+        }
+        let Some(n) = crate::uring::TcpRecvFuture::new(io, self.stream.raw_id(), buf).await? else {
+            return Ok(None);
+        };
+        self.note_read(n, buf.len());
+        Ok(Some(n))
     }
 
     /// Reads into `bufs` in order, in one call, awaiting readability when nothing is ready.
@@ -647,6 +684,18 @@ impl TcpStream {
 
     /// Writes from `buf`, awaiting writability while the send buffer is full: the bytes the kernel took.
     pub async fn write(&self, buf: &[u8]) -> Result<usize, RtError> {
+        #[cfg(target_os = "linux")]
+        if self.unanswered.is_some()
+            && !buf.is_empty()
+            && let Some(io) = crate::registry::with_current(|ctx| ctx.tcp_io()).flatten()
+        {
+            let _ = self.stream.target(Readiness::WRITE);
+            if let Some(n) = crate::uring::TcpSendFuture::new(io, self.stream.raw_id(), buf).await?
+            {
+                self.note_written(n);
+                return Ok(n);
+            }
+        }
         loop {
             match tcpsys::write(&self.stream, buf)? {
                 Io::Ready(n) => {

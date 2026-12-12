@@ -53,7 +53,7 @@ enum Precise {
 /// The kernel's `struct __kernel_timespec`, sixty-four-bit fields on every architecture, which
 /// `epoll_pwait2(2)` reads (include/uapi/linux/time_types.h).
 #[repr(C)]
-struct KernelTimespec {
+pub(crate) struct KernelTimespec {
     tv_sec: i64,
     tv_nsec: i64,
 }
@@ -75,16 +75,30 @@ pub struct EpollDriver {
     nops: Vec<u64>,
     edges: EdgeTable,
     precise: Precise,
-    /// The timer slack the shard's thread had before [`Driver::set_timer_slack_ns`] set its own,
-    /// restored when the driver goes (the thread may outlive the shard: `block_on`).
-    slack_before: Option<u64>,
+    slack: Slack,
 }
 
-impl Drop for EpollDriver {
+/// The timer slack the shard's thread had before [`Driver::set_timer_slack_ns`] set its own
+/// (`prctl(PR_SET_TIMERSLACK)`), restored when the driver drops.
+#[derive(Debug, Default)]
+pub(crate) struct Slack {
+    before: Option<u64>,
+}
+
+impl Slack {
+    pub(crate) fn set(&mut self, slack_ns: u64) -> Result<(), RtError> {
+        let before = rustix::thread::current_timer_slack()
+            .map_err(|e| refused("prctl(PR_GET_TIMERSLACK)", e))?;
+        rustix::thread::set_current_timer_slack(std::num::NonZeroU64::new(slack_ns))
+            .map_err(|e| refused("prctl(PR_SET_TIMERSLACK)", e))?;
+        self.before.get_or_insert(before);
+        Ok(())
+    }
+}
+
+impl Drop for Slack {
     fn drop(&mut self) {
-        if let Some(before) = self.slack_before.take() {
-            // The thread's own setting, put back; a refusal leaves the shard's, which only ends
-            // its sleeps sooner.
+        if let Some(before) = self.before.take() {
             let _ = rustix::thread::set_current_timer_slack(std::num::NonZeroU64::new(before));
         }
     }
@@ -119,7 +133,7 @@ impl EpollDriver {
             nops: Vec::new(),
             edges: EdgeTable::new(),
             precise,
-            slack_before: None,
+            slack: Slack::default(),
         })
     }
 
@@ -359,16 +373,8 @@ impl Driver for EpollDriver {
         !self.nops.is_empty() || self.edges.has_pending()
     }
 
-    /// The calling thread's timer slack (prctl(2) `PR_SET_TIMERSLACK`), which the kernel adds to
-    /// every timed wait of the thread for coalescing: 50 µs by default, or a thousandth of the
-    /// timeout (fs/select.c `select_estimate_accuracy`).
     fn set_timer_slack_ns(&mut self, slack_ns: u64) -> Result<(), RtError> {
-        let before = rustix::thread::current_timer_slack()
-            .map_err(|e| refused("prctl(PR_GET_TIMERSLACK)", e))?;
-        rustix::thread::set_current_timer_slack(std::num::NonZeroU64::new(slack_ns))
-            .map_err(|e| refused("prctl(PR_SET_TIMERSLACK)", e))?;
-        self.slack_before.get_or_insert(before);
-        Ok(())
+        self.slack.set(slack_ns)
     }
 }
 
@@ -451,7 +457,7 @@ fn timespec(ns: u64) -> rustix::event::Timespec {
     }
 }
 
-fn kernel_timespec(ns: u64) -> KernelTimespec {
+pub(crate) fn kernel_timespec(ns: u64) -> KernelTimespec {
     KernelTimespec {
         tv_sec: i64::try_from(ns / NANOS_PER_SECOND).unwrap_or(i64::MAX),
         tv_nsec: i64::try_from(ns % NANOS_PER_SECOND).unwrap_or(0),

@@ -17,11 +17,14 @@ use windows_sys::Win32::System::IO::{
     PostQueuedCompletionStatus,
 };
 
-use crate::afd::{Afd, Block, Outcome, READABLE_EVENTS, WRITABLE_EVENTS, base_socket};
+use crate::afd::{
+    AFD_POLL_LOCAL_CLOSE, Afd, Block, Outcome, PollStart, READABLE_EVENTS, Reclaimed,
+    WRITABLE_EVENTS, base_socket,
+};
 use crate::driver::Spares;
 use crate::driver::{Completion, Driver, DriverKind, Kick, KickPort, nanos_since};
 use crate::error::RtError;
-use crate::interests::Readiness;
+use crate::interests::{Readiness, is_socket_tag, socket_gen_of};
 use std::collections::HashMap;
 
 /// Format: the completion key that marks a kick.
@@ -220,6 +223,9 @@ impl Drop for Precise {
 
 /// Shape: entries drained per wait (see the kqueue driver for the reasoning).
 const EVENTS_PER_WAIT: usize = 64;
+/// Shape: maximum non-blocking follow-up `GetQueuedCompletionStatusEx` drain rounds per wait when
+/// a full batch arrives, amortizing burst drains without starving timers or tasks.
+const MAX_DRAIN_ROUNDS: usize = 4;
 
 /// A completion port the registry slot owns (§4.3, D-8), closed when the slot retires its
 /// registration — after the shard's thread has ended and every foreign kick borrowing it has returned —
@@ -283,6 +289,14 @@ pub struct IocpDriver {
     in_flight: usize,
     /// A timed wait's timer, where this Windows carries one ([`Precise`]).
     precise: Option<Precise>,
+    /// Generation-validated `SIO_BASE_HANDLE` cache for crate-owned sockets, evicted in
+    /// [`Driver::deregister`] and on local close so `arm()` avoids per-`WSAEWOULDBLOCK` `WSAIoctl`.
+    base_sockets: HashMap<i32, (u64, SOCKET)>,
+    /// Immediate synchronous AFD completions (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`) queued for
+    /// the next [`Driver::wait`] without an IOCP round-trip.
+    ready_now: Vec<Completion>,
+    /// Reusable scratch list of completed AFD poll blocks per `wait`, avoiding per-wait heap allocs.
+    completed_buf: Vec<*mut Block>,
 }
 
 /// Cited: how long a dropped driver waits for completions the kernel still owes it — the I/O manager's own
@@ -345,16 +359,19 @@ impl IocpDriver {
             spares: Spares::new(),
             in_flight: 0,
             precise: Precise::make(),
+            base_sockets: HashMap::new(),
+            ready_now: Vec::new(),
+            completed_buf: Vec::with_capacity(EVENTS_PER_WAIT),
         })
     }
 
-    /// The AFD readiness device, opened and associated with this port on first use (§4.6). Lazily,
-    /// because a driver that never awaits a socket needs no AFD handle.
-    fn afd(&mut self) -> Result<&Afd, RtError> {
-        if let Some(ref afd) = self.afd {
-            return Ok(afd);
+    /// Ensures the AFD readiness device is opened, associated with this port under `AFD_KEY`, and
+    /// configured with `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` where supported.
+    fn ensure_afd(&mut self) -> Result<(), RtError> {
+        if self.afd.is_some() {
+            return Ok(());
         }
-        let afd = Afd::open()?;
+        let mut afd = Afd::open()?;
         // Associate the AFD device with this port so its polls complete here under `AFD_KEY`.
         // SAFETY: both handles are live and ours; `CreateIoCompletionPort` with an existing `port`
         // associates `afd.handle()` with it and returns the port (null on failure).
@@ -362,8 +379,47 @@ impl IocpDriver {
         if associated.is_null() {
             return Err(RtError::os("CreateIoCompletionPort(AFD)"));
         }
-        // `insert` stores the device and hands back a reference to it — no `expect` on a re-read.
-        Ok(self.afd.insert(afd))
+        afd.enable_skip_on_success();
+        self.afd = Some(afd);
+        Ok(())
+    }
+
+    fn resolve_base_socket(&mut self, raw: i32, tag: u64) -> Result<SOCKET, RtError> {
+        let cacheable = is_socket_tag(tag) && socket_gen_of(tag) != 0;
+        if cacheable
+            && let Some(&(cached_tag, cached_base)) = self.base_sockets.get(&raw)
+            && cached_tag == tag
+        {
+            return Ok(cached_base);
+        }
+        let socket = SOCKET::try_from(u32::from_ne_bytes(raw.to_ne_bytes())).unwrap_or(SOCKET::MAX);
+        let base = base_socket(socket)?;
+        if cacheable && self.base_sockets.try_reserve(1).is_ok() {
+            self.base_sockets.insert(raw, (tag, base));
+        }
+        Ok(base)
+    }
+
+    fn readiness_from_reclaimed(&mut self, raw: i32, reclaimed: Reclaimed) -> Readiness {
+        match reclaimed.outcome {
+            Outcome::Cancelled | Outcome::Failed => {
+                self.base_sockets.remove(&raw);
+                Readiness::READ.union(Readiness::WRITE)
+            }
+            Outcome::Fired(events) => {
+                if events & AFD_POLL_LOCAL_CLOSE != 0 {
+                    self.base_sockets.remove(&raw);
+                }
+                let mut fired = Readiness::NONE;
+                if events & READABLE_EVENTS != 0 {
+                    fired = fired.union(Readiness::READ);
+                }
+                if events & WRITABLE_EVENTS != 0 {
+                    fired = fired.union(Readiness::WRITE);
+                }
+                fired
+            }
+        }
     }
 
     /// Arms a one-shot AFD poll for `events` on the socket `raw` names, waking `user_data` when it
@@ -388,8 +444,20 @@ impl IocpDriver {
                     code: None,
                 })
             })?;
-            let block = self.issue(raw, events, tag)?;
-            self.outstanding.insert(raw, Watch { block, widen: None });
+            match self.issue(raw, events, tag)? {
+                PollStart::Pending(block) => {
+                    self.outstanding.insert(raw, Watch { block, widen: None });
+                }
+                PollStart::Immediate(reclaimed) => {
+                    let fired = self.readiness_from_reclaimed(raw, reclaimed);
+                    if fired != Readiness::NONE {
+                        self.ready_now.push(Completion {
+                            user_data: reclaimed.user_data,
+                            result: fired.bits(),
+                        });
+                    }
+                }
+            }
             return Ok(());
         };
         if let Some((wanted, _)) = watch.widen.as_mut() {
@@ -411,8 +479,9 @@ impl IocpDriver {
         Ok(())
     }
 
-    /// Issues a poll for `events` on `raw`'s base socket: its block, in flight.
-    fn issue(&mut self, raw: i32, events: u32, tag: u64) -> Result<*mut Block, RtError> {
+    /// Issues a poll for `events` on `raw`'s base socket: pending on the port, or completed
+    /// synchronously (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`).
+    fn issue(&mut self, raw: i32, events: u32, tag: u64) -> Result<PollStart, RtError> {
         #[cfg(test)]
         if tests::FAIL_NEXT_ISSUE.with(|fail| fail.replace(false)) {
             return Err(RtError::DriverRefused {
@@ -420,16 +489,19 @@ impl IocpDriver {
                 code: None,
             });
         }
-        // The inverse of `netsys::Socket::raw_id`: the `i32`'s 32 bits, widened to the pointer-width `SOCKET`.
-        let socket = SOCKET::try_from(u32::from_ne_bytes(raw.to_ne_bytes())).unwrap_or(SOCKET::MAX);
-        let base = base_socket(socket)?;
+        let base = self.resolve_base_socket(raw, tag)?;
+        self.ensure_afd()?;
         let spare = self.spares.take();
-        let afd = self.afd()?;
-        // SAFETY: `afd()` associated the device with this port before returning it, so the poll's
-        // completion is delivered here and the block is reclaimed exactly once (`wait`, or the drop's drain).
-        let block = unsafe { afd.poll(spare, base, events, tag)? };
-        self.in_flight = self.in_flight.saturating_add(1);
-        Ok(block)
+        let Some(afd) = self.afd.as_ref() else {
+            return Err(RtError::DriverLost);
+        };
+        // SAFETY: `ensure_afd()` associated the device with this port before returning; any
+        // `PollStart::Pending` block is reclaimed once in `wait` or drop's drain.
+        let started = unsafe { afd.poll(spare, base, events, tag, &mut self.spares)? };
+        if matches!(started, PollStart::Pending(_)) {
+            self.in_flight = self.in_flight.saturating_add(1);
+        }
+        Ok(started)
     }
 
     /// Takes a poll's completion: reclaims its block and, unless it was cancelled, the readiness it carried.
@@ -460,6 +532,9 @@ impl IocpDriver {
             // hardening of finding 1).
             Outcome::Cancelled | Outcome::Failed => Readiness::READ.union(Readiness::WRITE),
             Outcome::Fired(events) => {
+                if events & AFD_POLL_LOCAL_CLOSE != 0 {
+                    self.base_sockets.remove(&raw);
+                }
                 let mut fired = Readiness::NONE;
                 if events & READABLE_EVENTS != 0 {
                     fired = fired.union(Readiness::READ);
@@ -472,7 +547,7 @@ impl IocpDriver {
         };
         if let Some((events, tag)) = widen {
             match self.issue(raw, events, tag) {
-                Ok(wider) => {
+                Ok(PollStart::Pending(wider)) => {
                     self.outstanding.insert(
                         raw,
                         Watch {
@@ -480,6 +555,9 @@ impl IocpDriver {
                             widen: None,
                         },
                     );
+                }
+                Ok(PollStart::Immediate(reclaimed)) => {
+                    fired = fired.union(self.readiness_from_reclaimed(raw, reclaimed));
                 }
                 Err(_) => fired = Readiness::READ.union(Readiness::WRITE),
             }
@@ -590,86 +668,97 @@ impl Driver for IocpDriver {
         const NANOS_PER_MILLI: u64 = 1_000_000;
         /// Format: INFINITE.
         const INFINITE: u32 = u32::MAX;
-        let mut timeout_ms = timeout_ns.map_or(INFINITE, |ns| {
-            u32::try_from(ns.div_ceil(NANOS_PER_MILLI)).unwrap_or(INFINITE - 1)
-        });
-        match (timeout_ns, self.precise.as_mut()) {
-            // A zero timeout needs no timer.
-            (Some(0), _) | (_, None) => {}
-            // The timer ends a timed wait when due; the wait's own timeout only backs it.
-            (Some(ns), Some(precise)) => {
-                if let Armed::Signaled = precise.arm(self.port, ns) {
-                    timeout_ms = 0;
-                }
-            }
-            // An untimed wait first disarms what an earlier one left, or that timer would end it.
-            (None, Some(precise)) => precise.disarm(),
-        }
-        let mut count: u32 = 0;
-        let capacity = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
-        // SAFETY: the entry buffer holds `capacity` records and `count` is writable.
-        let ok = unsafe {
-            GetQueuedCompletionStatusEx(
-                self.port,
-                self.entries.as_mut_ptr(),
-                capacity,
-                &raw mut count,
-                timeout_ms,
-                0,
-            )
+        let mut timeout_ms = if !self.ready_now.is_empty() {
+            out.extend(self.ready_now.drain(..));
+            0
+        } else {
+            timeout_ns.map_or(INFINITE, |ns| {
+                u32::try_from(ns.div_ceil(NANOS_PER_MILLI)).unwrap_or(INFINITE - 1)
+            })
         };
-        if ok == 0 {
-            let code = std::io::Error::last_os_error().raw_os_error();
-            return if code == Some(i32::try_from(WAIT_TIMEOUT).unwrap_or(0)) {
-                Ok(())
-            } else {
-                Err(RtError::DriverRefused {
+        if timeout_ms != 0 {
+            match (timeout_ns, self.precise.as_mut()) {
+                // A zero timeout needs no timer.
+                (Some(0), _) | (_, None) => {}
+                // The timer ends a timed wait when due; the wait's own timeout only backs it.
+                (Some(ns), Some(precise)) => {
+                    if let Armed::Signaled = precise.arm(self.port, ns) {
+                        timeout_ms = 0;
+                    }
+                }
+                // An untimed wait first disarms what an earlier one left, or that timer would end it.
+                (None, Some(precise)) => precise.disarm(),
+            }
+        }
+        let capacity = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
+        for round in 0..MAX_DRAIN_ROUNDS {
+            let wait_ms = if round == 0 { timeout_ms } else { 0 };
+            let mut count: u32 = 0;
+            // SAFETY: the entry buffer holds `capacity` records and `count` is writable.
+            let ok = unsafe {
+                GetQueuedCompletionStatusEx(
+                    self.port,
+                    self.entries.as_mut_ptr(),
+                    capacity,
+                    &raw mut count,
+                    wait_ms,
+                    0,
+                )
+            };
+            if ok == 0 {
+                let code = std::io::Error::last_os_error().raw_os_error();
+                if code == Some(i32::try_from(WAIT_TIMEOUT).unwrap_or(0)) {
+                    break;
+                }
+                return Err(RtError::DriverRefused {
                     call: "GetQueuedCompletionStatusEx",
                     code,
-                })
-            };
-        }
-        let mut completed: Vec<*mut Block> = Vec::new();
-        for entry in self
-            .entries
-            .iter()
-            .take(usize::try_from(count).unwrap_or(0))
-        {
-            match entry.lpCompletionKey {
-                KICK_KEY => {}
-                // A timed wait's timer fired: the shard's clock tells which timers are due.
-                TIMER_KEY => {
-                    if let Some(precise) = self.precise.as_mut() {
-                        precise.armed = false;
-                    }
-                }
-                NOP_KEY => out.push(Completion {
-                    user_data: u64::try_from(entry.lpOverlapped.addr()).unwrap_or(0),
-                    result: 0,
-                }),
-                AFD_KEY => {
-                    // A socket's poll completed: the overlapped pointer is the leaked poll block (its head is
-                    // the `OVERLAPPED`). A cancelled poll (replaced by a wider one) delivers nothing.
-                    if !entry.lpOverlapped.is_null() {
-                        completed.push(entry.lpOverlapped.cast::<Block>());
-                    }
-                }
-                key => out.push(Completion {
-                    user_data: u64::try_from(key).unwrap_or(0),
-                    result: i32::try_from(entry.dwNumberOfBytesTransferred).unwrap_or(i32::MAX),
-                }),
+                });
             }
-        }
-        for block in completed {
-            if let Some(completion) = self.complete(block) {
-                out.push(completion);
+            let taken = usize::try_from(count).unwrap_or(0);
+            self.completed_buf.clear();
+            for entry in self.entries.iter().take(taken) {
+                match entry.lpCompletionKey {
+                    KICK_KEY => {}
+                    // A timed wait's timer fired: the shard's clock tells which timers are due.
+                    TIMER_KEY => {
+                        if let Some(precise) = self.precise.as_mut() {
+                            precise.armed = false;
+                        }
+                    }
+                    NOP_KEY => out.push(Completion {
+                        user_data: u64::try_from(entry.lpOverlapped.addr()).unwrap_or(0),
+                        result: 0,
+                    }),
+                    AFD_KEY => {
+                        if !entry.lpOverlapped.is_null() {
+                            self.completed_buf.push(entry.lpOverlapped.cast::<Block>());
+                        }
+                    }
+                    key => out.push(Completion {
+                        user_data: u64::try_from(key).unwrap_or(0),
+                        result: i32::try_from(entry.dwNumberOfBytesTransferred).unwrap_or(i32::MAX),
+                    }),
+                }
+            }
+            let mut idx = 0usize;
+            while idx < self.completed_buf.len() {
+                if let Some(&block) = self.completed_buf.get(idx)
+                    && let Some(completion) = self.complete(block)
+                {
+                    out.push(completion);
+                }
+                idx = idx.saturating_add(1);
+            }
+            if count < capacity {
+                break;
             }
         }
         Ok(())
     }
 
     fn has_pending(&self) -> bool {
-        false
+        !self.ready_now.is_empty()
     }
 
     fn submit_nop(&mut self, user_data: u64) -> Result<(), RtError> {
@@ -689,6 +778,15 @@ impl Driver for IocpDriver {
             // cancelled, still arrives and is reclaimed in `wait` (or the drop's drain).
             unsafe { afd.cancel(block) };
         }
+    }
+
+    fn deregister(&mut self, raw: i32, tag: u64) {
+        if let Some(&(cached_tag, _)) = self.base_sockets.get(&raw)
+            && cached_tag == tag
+        {
+            self.base_sockets.remove(&raw);
+        }
+        self.disarm(raw);
     }
 
     fn reserve_handles(&mut self, handles: usize) -> Result<(), RtError> {
