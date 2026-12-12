@@ -367,6 +367,27 @@ impl Drop for Generation {
     }
 }
 
+/// A read snapshot [`Storage::hold_snapshot_at`] pinned on one generation; dropping it closes the
+/// snapshot on that generation, whichever generation is active by then.
+pub struct HeldSnapshot {
+    gen: Arc<Generation>,
+    slot: usize,
+}
+
+impl HeldSnapshot {
+    /// The generation the snapshot is pinned on.
+    #[must_use]
+    pub fn gen_id(&self) -> u64 {
+        self.gen.gen_id
+    }
+}
+
+impl Drop for HeldSnapshot {
+    fn drop(&mut self) {
+        self.gen.db.v.clock.close_snapshot_slot(self.slot);
+    }
+}
+
 /// Wait-free guard giving zero-lock, zero-`Arc::clone` access to a [`VDatabase`] handle from
 /// [`Storage`].
 pub(crate) struct GenDbGuard(arc_swap::Guard<Arc<Generation>>);
@@ -1049,6 +1070,21 @@ impl Storage {
     #[inline]
     pub fn set_applied_read_point(&self, point: AppliedReadPoint) {
         self.current_gen.load().set_applied_point(point);
+    }
+
+    /// Holds a read snapshot of the commits published through `ts` on generation `gen_id`, so
+    /// garbage collection there never reclaims what `ts` reads while the [`HeldSnapshot`] lives.
+    /// `None` when the active generation is no longer `gen_id`, or `ts` can't be pinned
+    /// ([`super::version::Clock::snapshot_at`]).
+    pub fn hold_snapshot_at(&self, gen_id: u64, ts: Ts) -> Result<Option<HeldSnapshot>> {
+        let gen = self.current_gen.load_full();
+        if gen.gen_id != gen_id {
+            return Ok(None);
+        }
+        let Some((slot, _)) = gen.db.v.clock.snapshot_at(ts)? else {
+            return Ok(None);
+        };
+        Ok(Some(HeldSnapshot { gen, slot }))
     }
 
     /// Wait-free guard to the active published generation's [`VDatabase`].
@@ -2672,12 +2708,24 @@ impl Opening {
 /// (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.2).
 struct SpeculativeActive {
     snap: Snapshot,
+    /// The slot a capture pinned at a held point owns ([`Clock::snapshot_at`]); `None` for one
+    /// pinned at what is published now, closed by its start.
+    slot: Option<usize>,
     overlay: SharedSpeculative,
     root_savepoint: OverlaySavepoint,
     statements: Vec<(OverlaySavepoint, Mark)>,
     named: Vec<(String, OverlaySavepoint, Mark)>,
     initial_pg_next_oid: u32,
     verdict_validated: bool,
+}
+
+impl SpeculativeActive {
+    fn close_snapshot(&self, db: &VDatabase) {
+        match self.slot {
+            Some(slot) => db.v.clock.close_snapshot_slot(slot),
+            None => db.close_snapshot(self.snap),
+        }
+    }
 }
 
 /// Ownership of an active [`ActiveTx::ReadOnlySnap`] snapshot slot (`no-implicit-states`).
@@ -3211,7 +3259,7 @@ impl Drop for Switch {
             },
             ActiveTx::Speculative(spec) => {
                 let _ = spec.overlay.lock().take();
-                db.close_snapshot(spec.snap);
+                spec.close_snapshot(db);
             }
             ActiveTx::None | ActiveTx::Txn(_) => {}
         }
@@ -3552,18 +3600,18 @@ impl Switch {
         }
         let gen = self.current_gen();
         let gen_id = gen.gen_id;
-        let snap = match at {
-            None => gen.db.snapshot()?,
+        let (snap, slot) = match at {
+            None => (gen.db.snapshot()?, None),
             Some((held_gen, _)) if held_gen != gen_id => return Ok(None),
             Some((_, ts)) => {
-                let Some(snap) = gen.db.v.clock.snapshot_at(ts)? else {
+                let Some((slot, snap)) = gen.db.v.clock.snapshot_at(ts)? else {
                     return Ok(None);
                 };
                 if gen.db.header_at(snap.start).schema_cookie != gen.db.schema_cookie() {
-                    gen.db.close_snapshot(snap);
+                    gen.db.v.clock.close_snapshot_slot(slot);
                     return Ok(None);
                 }
-                snap
+                (snap, Some(slot))
             }
         };
         let base_header = gen.db.header_at(snap.start);
@@ -3582,6 +3630,7 @@ impl Switch {
         let shared: SharedSpeculative = Arc::new(Mutex::new(Some(overlay)));
         state.tx = ActiveTx::Speculative(Box::new(SpeculativeActive {
             snap,
+            slot,
             overlay: Arc::clone(&shared),
             root_savepoint,
             statements: Vec::new(),
@@ -3655,7 +3704,7 @@ impl Switch {
         };
         self.storage
             .release_write_pins(&pinned_write_trees, unpinned_shard);
-        self.db().close_snapshot(spec.snap);
+        spec.close_snapshot(&self.db());
         let mut overlay = spec.overlay.lock().take().ok_or_else(|| {
             LimboError::TxError("versioned storage: speculative overlay already consumed".into())
         })?;
@@ -3700,7 +3749,7 @@ impl Switch {
         };
         self.storage
             .release_write_pins(&pinned_write_trees, unpinned_shard);
-        self.db().close_snapshot(spec.snap);
+        spec.close_snapshot(&self.db());
         let overlay = spec.overlay.lock().take();
         let spent = overlay
             .as_ref()

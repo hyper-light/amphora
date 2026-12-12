@@ -4917,7 +4917,7 @@ A trace of one-client writes after R1 showing more than one raft-log `F_FULLFSYN
 a 32-client round carrying near 32 transactions on `4111e4efa` (then batching is not a wall); or N groups on the
 same members not raising the cluster's write rate while each group's log is below its ceiling.
 
-## Decision (W17A): a speculative capture is pinned at the published read point (2026-12-12, CP-T1.8; built, 40001s reduced not gone)
+## Decision (W17A): a speculative capture is pinned at the published read point, which the replica holds (2026-12-12, CP-T1.8; built, 40001s not gone)
 
 A replicated write's capture (`open_capture` in `postgres/execute.rs`) reads at a point the replica has published:
 `(applied_index, applied_term, gen_id, mvcc_ts)` in `PublishedReadPoint`. The capture used to take storage's newest
@@ -4935,23 +4935,56 @@ transaction").
   and `Connection::begin_speculative_at` open the capture over that snapshot. Commits applied past the point and
   not yet published never move the capture: they are entries after its base, and the leader validates the batch
   against them as it validates any batch against what committed after its base.
-- **It reads the point again only when the point went out of date:** the storage generation is no longer the
-  point's (a snapshot install replaced it), the schema changed after the point (the connection's catalog would no
-  longer match what the snapshot holds), or garbage collection passed it. Each of those needs the replica to have
-  moved on; the 50-try bound now counts only those, as SQLite's bound counts schema changes during a prepare.
-- **Refused with 40001** only if every one of those tries found the point out of date.
-- **Measured, not yet zero.** Three 10 s `fail_probe.py` runs of `tpcb_like` at 32 clients on three fresh members
-  (load average 54 to 66, other lanes building): 0 of 1,100, 5 of 1,558 and 1 of 1,400 transactions ended in
-  40001, every one with this change's message, against R1's 7 of 1,541 before it. So the pin itself is refused in
-  that window. No catalog change runs in `tpcb_like` and no snapshot is installed, which leaves garbage
-  collection: the collector's low-water mark is the oldest pin or, when nothing is pinned older, `visible`
-  (`Clock::gc_clock_source`), and the apply thread's own commits prune while a batch is half applied, so
-  `gc_floor` can pass a published point no capture holds yet (read in the code, not yet run). The next step is
-  for the replica to hold a pin at the point it publishes (pin the new point, publish it, close the old pin), so
-  the floor never passes a published point and a capture's pin fails only when a newer point was published.
+- **The replica holds the point it publishes.** The collector's low-water mark is the oldest pin or, with none
+  older, `visible` (`Clock::gc_clock_source`), and the apply thread's own commits prune while a batch is half
+  applied. With pins only on captures, `gc_floor` could pass a published point before any capture pinned it:
+  three 10 s `tpcb_like` runs at 32 clients still ended 6 of 4,058 transactions in 40001 that way.
+  `Machine::publish_read_point` (`replication.rs`) now holds a snapshot at each point it publishes
+  (`Storage::hold_snapshot_at` in `engine/storage/versioned/switch.rs`, a `HeldSnapshot` closed on drop), hand over
+  hand: the new point is held before it is published, and the previous hold is let go only after. Some hold at or
+  before the published point exists at every instant, so `gc_floor` never passes it. A hold that can't be taken
+  leaves the previous one on the same generation, which still keeps collection behind the new point; a refused
+  hold is logged (`amphora.replication`, `event = "read_point_unheld"`). The hold costs one read-snapshot slot per
+  replica and keeps versions back to the published point, at most one batch behind `visible`. Read-only snapshot
+  slots don't count as open transactions (`WorkerTable::oldest_txn_ts`), so SSI's safe-snapshot test is unchanged.
+- **Held and captured points sit on slots only their owner releases.** `WorkerTable::close_read_snapshot(start)`
+  frees any slot whose `read_closable` is `start`, and a slot pinned through `pin_read_snapshot_slot` carries its
+  start there even when its owner frees it by index, as the sealed and durable read pins do. So a close by
+  timestamp at the published point, which every capture made, could free a reader's slot, or the replica's hold;
+  the reader's later free by index then took whatever slot that index held by then. With the hold pinned that way,
+  three 10 s `tpcb_like` runs at 32 clients ended 14 of 4,491 transactions in 40001 and `simple_update` 3 of 1,933,
+  no fewer than without it. `Clock::snapshot_at` now pins on a leased slot, whose `read_closable` stays unpinned,
+  and returns the slot: the hold and the capture (`SpeculativeActive::close_snapshot`) free it by index, so no close
+  by timestamp takes theirs and theirs takes no other.
+- **It reads the point again only when the point went out of date:** the replica published past it and let it go,
+  the storage generation is no longer the point's (a snapshot install replaced it), or the schema changed after
+  it (the connection's catalog would no longer match what the snapshot holds). Each try after the first is owed to
+  a publish made since the one before, not to a count: the 50 tries of SQLite's `SQLITE_MAX_SCHEMA_RETRY` spanned
+  microseconds once a refused pin returned at once, and outlived no window.
+- **Refused with 40001** only when a try finds the same point refused again: a catalog change or an install the
+  replica has applied and not yet published. A catalog change publishes as soon as it applies
+  (`schema_or_header_changed` in `Machine::apply_entry_inner`), so that window spans one entry's apply.
+
+- **Measured: not gone.** `fail_probe.py`, 10 s at 32 clients on three fresh members, load average 6 to 10:
+  `tpcb_like` ended 0 of 1,572 and 9 of 1,512 transactions in 40001 (a third run lost its `pgbench -i` to a
+  leadership change during `ADD PRIMARY KEY`), `simple_update` 0 of 1,901. The capture pinned by start without the
+  hold had 6 of 4,058 and 1 of 1,621. Every one carries this decision's message, so a pin at the published point is
+  still refused with no publish between two tries, while no catalog change or install runs: the falsifier below
+  holds. `replication::batch_tests::collection_never_passes_the_published_read_point` fails the same way, at once
+  and every run: one entry applied and not published, and a capture can no longer pin the published point.
+- **Why, read in the code and not yet run:** `gc_floor` has two writers. Version reclamation advances it to
+  `Clock::low_watermark`, which counts every pinned slot, the hold's included. `Versioned::let_go_accum` advances it
+  too, to the newest validation-history commit it drops (`advance_gc_floor(dropped_ts)`), and drops up to
+  `Clock::oldest_txn`, which counts open transactions only (`WorkerTable::oldest_txn_ts` excludes read-only
+  snapshots). So with no read-write transaction open, every commit moves `gc_floor` to its own timestamp whatever
+  is held, and `Clock::snapshot_at`'s `start < gc_floor` refuses the published point from the apply thread's next
+  commit until the next publish. A capture never needs the local validation history (the leader validates it
+  against the log after its base); it needs the versions at its point, which the hold keeps. The next step is a
+  floor only version reclamation advances, checked by `Clock::snapshot_at`, with `gc_floor` left to the
+  validation history and the transactions that read it.
 
 ### Falsified by
 
-A run with the replica holding its published point's pin still ending a transaction in 40001 with "the schema
-or storage generation changed past the published read point", or a capture that reads a row version newer than
-its base index's (the leader's validation would then accept a write skew it should refuse).
+A run ending a transaction in 40001 with "the schema or storage generation changed past the published read point"
+while no catalog change or snapshot install ran (seen: see "Measured: not gone"), or a capture that reads a row
+version newer than its base index's (the leader's validation would then accept a write skew it should refuse).

@@ -3814,9 +3814,11 @@ impl Executor {
     /// Opens a speculative capture over what is published now, `overlay` shown over it: the point it
     /// reads, the schema cookie there and the dialect's next OID. The capture is pinned at the
     /// published point itself, so commits the replica applied and hasn't published yet never
-    /// move it. It reads the point again only when that point went out of date: the schema
-    /// changed past it, a snapshot install replaced the storage generation, or garbage
-    /// collection passed it.
+    /// move it, and the replica holds a snapshot there, so garbage collection never passes it
+    /// (`Machine::publish_read_point`). A pin fails only once the point went out of date: the
+    /// replica published past it and let it go, the schema changed past it, or a snapshot install
+    /// replaced the storage generation. Each try after the first is owed to a publish made since
+    /// the one before; a try that finds the same point refused again is the typed `40001`.
     fn open_capture(
         &mut self,
         overlay: Option<&Arc<VersionedOverlay>>,
@@ -3831,9 +3833,16 @@ impl Executor {
             .cloned()
             .ok_or_else(|| internal("replicated postgres requires versioned storage"))?;
         let conn = Arc::clone(self.conn()?);
-        for _ in 0..MAX_SCHEMA_RETRY {
+        let mut refused: Option<AppliedReadPoint> = None;
+        loop {
             self.sync_replicated_catalog();
             let (at, _) = rep.published.load();
+            if refused == Some(at) {
+                return Err(PgError::error(
+                    SqlState::new("40001"),
+                    "the schema or storage generation changed past the published read point before the replica published the next one",
+                ));
+            }
             let orig_schema_cookie = storage.schema_cookie();
             let initial_pg_next_oid = conn.dialect().current_next_oid();
             if let Some(ov) = conn
@@ -3842,11 +3851,8 @@ impl Executor {
             {
                 return Ok((at, orig_schema_cookie, initial_pg_next_oid, ov));
             }
+            refused = Some(at);
         }
-        Err(PgError::error(
-            SqlState::new("40001"),
-            "the schema or storage generation changed past the published read point on every try to start a speculative transaction",
-        ))
     }
 
     /// The next statement's snapshot under READ COMMITTED (`GetTransactionSnapshot`,

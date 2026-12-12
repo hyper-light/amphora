@@ -6887,22 +6887,31 @@ impl Clock {
     }
 
     /// A read-only snapshot of the commits published through `ts`, a point the caller already
-    /// holds that newer commits may have passed; [`Clock::close`] it. `None` when `ts` isn't
-    /// published yet or garbage collection reclaimed past it: the pin is checked against
-    /// `gc_floor` after it is stored, `SeqCst` Dekker-paired with `Clock::advance_gc_floor` as a
-    /// durable read pin's is.
-    pub fn snapshot_at(&self, ts: Ts) -> Result<Option<Snapshot>> {
+    /// holds that newer commits may have passed, on its own slot: close it with
+    /// [`Clock::close_snapshot_slot`]. The slot is leased, so no [`Clock::close`] of another
+    /// snapshot begun at the same timestamp can take it, and closing it takes no other. `None`
+    /// when `ts` isn't published yet or garbage collection reclaimed past it: the pin is checked
+    /// against `gc_floor` after it is stored, `SeqCst` Dekker-paired with
+    /// `Clock::advance_gc_floor` as a durable read pin's is.
+    pub fn snapshot_at(&self, ts: Ts) -> Result<Option<(usize, Snapshot)>> {
         let _ = self.seal_if_dirty();
         if ts > self.visible.load(Ordering::Acquire) {
             return Ok(None);
         }
         let held = AtomicU64::new(ts);
-        let (slot, start) = self.snap_workers.pin_read_snapshot_slot(&held, None)?;
+        let slot = self.snap_workers.acquire_leased_read_slot(None)?;
+        let start = match self.snap_workers.pin_leased_read_snapshot(slot, &held) {
+            Ok(start) => start,
+            Err(error) => {
+                self.snap_workers.release_read_snapshot_slot(slot);
+                return Err(error);
+            }
+        };
         if start != ts || start < self.gc_floor.load(Ordering::SeqCst) {
             self.snap_workers.release_read_snapshot_slot(slot);
             return Ok(None);
         }
-        Ok(Some(Snapshot { start, own: None }))
+        Ok(Some((slot, Snapshot { start, own: None })))
     }
 
     /// Pins a lightweight read-only durable snapshot (`Access::Read`) into a hinted `WorkerSlot`
