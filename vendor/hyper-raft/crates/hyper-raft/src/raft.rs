@@ -897,6 +897,9 @@ pub struct Raft<S> {
     pub(crate) watch: Option<Box<Watch>>,
     /// Opt-in leader lease tracker ([`Config::lease_read`]); `None` when disabled.
     pub(crate) lease: Option<Box<LeaseState>>,
+    /// An order to campaign at once that waits for the read sub-leases this leader granted to end
+    /// ([`Raft::order_campaign`]).
+    deferred_order: Option<Message>,
     /// The settings, behind a pointer: read where they are used and never written after the
     /// member opens, a quarter kilobyte inline in every member a host holds (focal's session,
     /// whose inline size its debug stacks on Windows bound).
@@ -1449,8 +1452,15 @@ impl<S: Storage> Outbox<'_, S> {
         }
         Ok(())
     }
-    fn heartbeat(&mut self, to: NodeId, progress: &Progress, context: Option<&[u8]>) -> Result<()> {
+    fn heartbeat(
+        &mut self,
+        to: NodeId,
+        progress: &mut Progress,
+        context: Option<&[u8]>,
+    ) -> Result<()> {
         let mut message = proto::message(to, MessageType::MsgHeartbeat);
+        // A read sub-lease granted since the last heartbeat, once (C3).
+        message.reject_hint = std::mem::take(&mut progress.read_lease.offer_ns);
         // Never a commit the member may not hold, nor a classic one.
         message.commit = progress.matched.min(self.log.committed());
         message.classic = Some(progress.matched.min(self.classic));
@@ -1618,6 +1628,7 @@ impl<S: Storage> Raft<S> {
                         initial.hard_state.term > 0,
                     ))
                 }),
+            deferred_order: None,
             config: Box::new(config.clone()),
         };
         raft.conf_before = conf_before;
@@ -2379,7 +2390,8 @@ impl<S: Storage> Raft<S> {
         // The first of the classic quorum and a held one commits (R-8, `docs/raft.md` §3.7).
         let before = self.log.committed();
         let held = self.held_quorum_index()?;
-        let classic = self.log.maybe_commit(index.max(held), term)?;
+        let fenced = self.read_lease_fence(index.max(held));
+        let classic = self.log.maybe_commit(fenced, term)?;
         if classic {
             // What the commit moved through the classic quorum's index it holds; past it, only
             // the held quorum did.
@@ -2946,7 +2958,7 @@ impl<S: Storage> Raft<S> {
         if if_elected_without {
             order.context = proto::IF_ELECTED_WITHOUT.to_vec();
         }
-        self.send(order)
+        self.order_campaign(order)
     }
     /// The owner's detectors saw `member`'s node start again: it is
     /// trusted, and leads nothing it led before it stopped. A follower that
@@ -4216,7 +4228,7 @@ impl<S: Storage> Raft<S> {
                 .is_some_and(|progress| progress.matched == last)
         {
             self.block_lease_for_term();
-            self.send(proto::message(message.from, MessageType::MsgTimeoutNow))?;
+            self.order_campaign(proto::message(message.from, MessageType::MsgTimeoutNow))?;
         }
         Ok(())
     }
@@ -4322,6 +4334,9 @@ impl<S: Storage> Raft<S> {
             &message.context,
             message.lease_ns,
         );
+        if message.reject_hint != 0 {
+            self.grant_read_lease(message.from, message.reject_hint)?;
+        }
         // A round's answer names the round and the last read it asked for.
         let Some((context, round)) = ReadOnly::of_round(&message.context) else {
             return Ok(());
@@ -4381,7 +4396,7 @@ impl<S: Storage> Raft<S> {
             .get(target)
             .is_some_and(|progress| progress.matched == last)
         {
-            self.send(proto::message(target, MessageType::MsgTimeoutNow))
+            self.order_campaign(proto::message(target, MessageType::MsgTimeoutNow))
         } else {
             self.send_append(target)
         }
@@ -4580,6 +4595,17 @@ impl<S: Storage> Raft<S> {
         self.send(message)
     }
     fn handle_append_entries(&mut self, mut message: Message) -> Result<()> {
+        // An append past the commit a read sub-lease reads at ends it before any answer, so its
+        // leader commits past that commit only once this member reads no more at it (C3).
+        if let Some(lease) = self.lease.as_deref_mut()
+            && let Some(commit) = lease.read_commit()
+            && message
+                .entries
+                .last()
+                .is_some_and(|entry| entry.index > commit)
+        {
+            lease.revoke_read();
+        }
         if self.pending_request_snapshot != 0 {
             return self.send_request_snapshot();
         }
@@ -4891,8 +4917,12 @@ impl<S: Storage> Raft<S> {
         if self.pending_request_snapshot != 0 {
             return self.send_request_snapshot();
         }
+        if message.reject_hint != 0 {
+            self.hold_read_lease(&message)?;
+        }
         let mut answer = proto::message(message.from, MessageType::MsgHeartbeatResponse);
         answer.context = std::mem::take(&mut message.context);
+        answer.reject_hint = self.lease.as_deref_mut().map_or(0, LeaseState::ask_read);
         // Granted only on a durable term past the first, so a restart reopens with it and its
         // window ([`LeaseState::grant_holds`]); a reopen at term 0 arms no window.
         if message.lease_ns != 0 && self.term > 0 && self.vote_durable() {
@@ -4954,6 +4984,9 @@ impl<S: Storage> Raft<S> {
         Ok(())
     }
     fn handle_snapshot(&mut self, mut message: Message) -> Result<()> {
+        if let Some(lease) = self.lease.as_deref_mut() {
+            lease.revoke_read();
+        }
         let snapshot = message
             .snapshot
             .take()
@@ -5204,7 +5237,9 @@ impl<S: Storage> Raft<S> {
                 .map(|(member, _)| member)
                 .next();
             match heir {
-                Some(heir) => self.send(proto::message(heir, MessageType::MsgTimeoutNow))?,
+                Some(heir) => {
+                    self.order_campaign(proto::message(heir, MessageType::MsgTimeoutNow))?;
+                }
                 // By suspicion its followers trust its node, which lives: none
                 // would campaign. The voter that holds the most is told to.
                 None if self.watch.is_some() => self.hand_over(false)?,
@@ -5631,7 +5666,7 @@ impl<S: Storage> Raft<S> {
             return Ok(());
         }
         let (mut outbox, tracker) = self.outbox();
-        if let Some(progress) = tracker.get(message.from) {
+        if let Some(progress) = tracker.get_mut(message.from) {
             outbox.heartbeat(message.from, progress, None)?;
         }
         Ok(())
@@ -5830,11 +5865,13 @@ impl<S: Storage> Raft<S> {
     /// Updates the monotonic `LeaseRead` clock to `now_ns` and advances one tick ([`Raft::tick`]).
     pub fn tick_at(&mut self, now_ns: u64) -> Result<bool> {
         self.set_lease_clock(now_ns);
+        self.release_read_leases()?;
         self.tick()
     }
     /// Updates the monotonic `LeaseRead` clock to `now_ns` and steps `message` ([`Raft::step`]).
     pub fn step_at(&mut self, message: Message, now_ns: u64) -> Result<()> {
         self.set_lease_clock(now_ns);
+        self.release_read_leases()?;
         self.step(message)
     }
     /// Updates the monotonic `LeaseRead` clock to `now_ns` and asks at which index a read may be
@@ -5893,8 +5930,155 @@ impl<S: Storage> Raft<S> {
             } else {
                 lease.revoke();
             }
+            lease.revoke_read();
         }
+        self.deferred_order = None;
         self.clear_peer_lease_anchors();
+    }
+    /// A follower's heartbeat answer asked a read sub-lease at `asked_ns` on its clock (C3):
+    /// granted while this leader's own lease holds, nothing is in flight past its commit, no
+    /// change of configuration or transfer is under way, and the member holds the commit. The
+    /// grant is 9/11 of what is left of the lease, counted from now on this clock, and 9/11 of
+    /// that from the ask on the member's: the ask was sent before it was heard here, so delay only
+    /// shortens it, and each 9/11 covers a clock up to 10 % fast against one up to 10 % slow.
+    fn grant_read_lease(&mut self, to: NodeId, asked_ns: u64) -> Result<()> {
+        let committed = self.log.committed();
+        if self.state != StateRole::Leader
+            || to == self.id
+            || self.config.fast
+            || self.lead_transferee.is_some()
+            || self.tracker.configuration().is_joint()
+            || self.pending_conf_index > committed
+            || self.log.last_index()? != committed
+        {
+            return Ok(());
+        }
+        let Some(now_ns) = self.lease.as_deref().and_then(LeaseState::active_clock_ns) else {
+            return Ok(());
+        };
+        if !self.lease_valid_at(now_ns) {
+            return Ok(());
+        }
+        let Some(granted) = self
+            .lease_until_ns()
+            .checked_sub(now_ns)
+            .and_then(lease::served)
+        else {
+            return Ok(());
+        };
+        let (Some(until_ns), Some(offer_ns)) = (
+            now_ns.checked_add(granted),
+            lease::served(granted).and_then(|ns| asked_ns.checked_add(ns)),
+        ) else {
+            return Ok(());
+        };
+        if granted == 0 {
+            return Ok(());
+        }
+        if let Some(progress) = self.tracker.get_mut(to)
+            && progress.matched >= committed
+        {
+            let grant = &mut progress.read_lease;
+            grant.asked_ns = asked_ns;
+            grant.until_ns = grant.until_ns.max(until_ns);
+            grant.commit = committed;
+            grant.offer_ns = offer_ns;
+        }
+        Ok(())
+    }
+    /// The highest index this leader may commit of `index`: none past the commit of a read
+    /// sub-lease it granted, while that holds on its clock, that the member has not acknowledged.
+    fn read_lease_fence(&self, index: u64) -> u64 {
+        let now_ns = self.lease.as_deref().and_then(LeaseState::active_clock_ns);
+        self.tracker.iter().fold(index, |bound, (_, progress)| {
+            bound.min(progress.read_lease.bound(now_ns, progress.matched))
+        })
+    }
+    /// Whether a read sub-lease this leader granted holds on its clock.
+    fn read_leases_held(&self) -> bool {
+        let now_ns = self.lease.as_deref().and_then(LeaseState::active_clock_ns);
+        self.tracker
+            .iter()
+            .any(|(_, progress)| progress.read_lease.bound(now_ns, 0) != u64::MAX)
+    }
+    /// The earliest end, on this leader's clock, of a read sub-lease that holds back its commit:
+    /// when its owner wakes it ([`Raft::tick_at`]) to commit past it. Zero for none.
+    pub fn read_lease_fence_ns(&self) -> u64 {
+        let Ok(last) = self.log.last_index() else {
+            return 0;
+        };
+        let now_ns = self.lease.as_deref().and_then(LeaseState::active_clock_ns);
+        self.tracker
+            .iter()
+            .filter(|(_, progress)| progress.read_lease.bound(now_ns, progress.matched) < last)
+            .map(|(_, progress)| progress.read_lease.until_ns)
+            .min()
+            .unwrap_or(0)
+    }
+    /// An order to campaign at once (`MsgTimeoutNow`) elects a voter its voters do not refuse for
+    /// a lease they granted: it waits until no read sub-lease this leader granted holds, so no
+    /// follower reads at a commit the next leader moves past (C3).
+    fn order_campaign(&mut self, order: Message) -> Result<()> {
+        if self.read_leases_held() {
+            self.deferred_order = Some(order);
+            return Ok(());
+        }
+        self.send(order)
+    }
+    /// Past the end of every read sub-lease this leader granted: commits what they held back, and
+    /// sends the order to campaign they deferred.
+    pub(crate) fn release_read_leases(&mut self) -> Result<()> {
+        if self.state != StateRole::Leader || self.read_lease_fence_ns() != 0 {
+            return Ok(());
+        }
+        let ended = self
+            .tracker
+            .iter()
+            .any(|(_, progress)| progress.read_lease.until_ns != 0);
+        if ended && !self.read_leases_held() {
+            for (_, progress) in self.tracker.iter_mut() {
+                progress.read_lease.until_ns = 0;
+            }
+            if self.maybe_commit()? {
+                self.bcast_append()?;
+            }
+        }
+        if !self.read_leases_held()
+            && let Some(order) = self.deferred_order.take()
+        {
+            self.send(order)?;
+        }
+        Ok(())
+    }
+    /// A read arrived at this follower: its next heartbeat answer asks a read sub-lease (C3).
+    pub fn want_read_lease(&mut self) {
+        if let Some(lease) = self.lease.as_deref_mut() {
+            lease.want_read();
+        }
+    }
+    /// The index this follower reads at under its read sub-lease at `now_ns`, its clock read when
+    /// the read arrived: `None` when it is no follower of a leader or holds none that holds.
+    pub fn read_lease_index_at(&self, now_ns: u64) -> Option<u64> {
+        if self.state != StateRole::Follower || self.leader_id == 0 {
+            return None;
+        }
+        self.lease.as_deref()?.read_index_at(now_ns)
+    }
+    /// Holds the read sub-lease a heartbeat of this member's leader grants, at the heartbeat's
+    /// commit, when this log holds nothing past it.
+    fn hold_read_lease(&mut self, message: &Message) -> Result<()> {
+        if self.state != StateRole::Follower
+            || message.from != self.leader_id
+            || message.term != self.term
+            || self.log.committed() < message.commit
+            || self.log.last_index()? != message.commit
+        {
+            return Ok(());
+        }
+        if let Some(lease) = self.lease.as_deref_mut() {
+            lease.hold_read(message.reject_hint, message.commit);
+        }
+        Ok(())
     }
     fn block_lease_for_term(&mut self) {
         if let Some(lease) = self.lease.as_deref_mut() {

@@ -689,6 +689,21 @@ impl<S: Storage> RawNode<S> {
     pub fn lease_until_ns(&self) -> u64 {
         self.raft.lease_until_ns()
     }
+    /// A read arrived at this follower: its next heartbeat answer asks a read sub-lease
+    /// ([`Raft::want_read_lease`]).
+    pub fn want_read_lease(&mut self) {
+        self.raft.want_read_lease();
+    }
+    /// The index this follower reads at under its read sub-lease at `now_ns`
+    /// ([`Raft::read_lease_index_at`]).
+    pub fn read_lease_index_at(&self, now_ns: u64) -> Option<u64> {
+        self.raft.read_lease_index_at(now_ns)
+    }
+    /// When this leader's owner wakes it to commit past a read sub-lease's end
+    /// ([`Raft::read_lease_fence_ns`]); zero for none.
+    pub fn read_lease_fence_ns(&self) -> u64 {
+        self.raft.read_lease_fence_ns()
+    }
     /// Where catching up the learner `member` stands, for its owner to
     /// promote it once ready ([`Raft::catch_up`], `crate::CatchUp`).
     pub fn catch_up(&mut self, member: NodeId) -> Result<crate::CatchUp> {
@@ -909,6 +924,7 @@ impl<S: Storage> RawNode<S> {
             return self.operate(|raft| {
                 if let Some(now) = now_ns {
                     raft.set_lease_clock(now);
+                    raft.release_read_leases()?;
                 }
                 raft.step(message)
             });
@@ -923,6 +939,7 @@ impl<S: Storage> RawNode<S> {
         self.operate(|raft| {
             if let Some(now) = now_ns {
                 raft.set_lease_clock(now);
+                raft.release_read_leases()?;
             }
             raft.step(message)
         })
@@ -935,6 +952,7 @@ impl<S: Storage> RawNode<S> {
     pub fn ping_at(&mut self, now_ns: u64) -> Result<()> {
         self.operate(|raft| {
             raft.set_lease_clock(now_ns);
+            raft.release_read_leases()?;
             raft.ping()
         })
     }
@@ -1021,6 +1039,7 @@ impl<S: Storage> RawNode<S> {
         self.operate(|raft| {
             if let Some(now) = now_ns {
                 raft.set_lease_clock(now);
+                raft.release_read_leases()?;
             }
             raft.step(message)
         })
