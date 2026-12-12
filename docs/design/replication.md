@@ -5099,20 +5099,24 @@ release builds of `e1e3e868` (never committed; `~/.astack/amphora/repros/w19a_st
 An A/B on the leader where the change lowers `tpcb_like` or `point_upsert` at 32 clients below its base, or a
 `Describe` of a portal whose answer depends on a commit made after its Bind.
 
-## Decision (W23A): a follower's read sub-lease, fenced by the leader's writes (2026-12-12, CP-T1.8, CP-T1.10, AC-T1.10.3; hyper-raft core built, not on in Amphora's groups, not merged; not measured)
+## Decision (W23A, W24A): a follower's read sub-lease, fenced by the leader's writes (2026-12-12, CP-T1.8, CP-T1.10, AC-T1.10.3; built and on in Amphora's groups on the W24A branch, not merged; not measured)
 
 A follower answered a linearizable read only after a `ReadIndex` round to its leader. Under the person's Option A
 (RULES 2026-12-11T18:50Z) a leader that holds its own lease may lend part of it to a follower that is reading, so the
 follower answers on the caller's thread with no round, and stays linearizable because the leader acknowledges no
 write while a follower could still read before it. hyper-raft change `0040` builds it. Amphora publishes a held
 sub-lease through the same `PublishedLease` a leader's lease uses, so `leased_point()` and every path behind it
-(`ReplicaHandle::read_index`, `Executor::reads_under_lease`, the paired PostgreSQL path) would serve a leased follower
-unchanged; but no Amphora owner marks demand yet, so no follower asks and nothing changes in Amphora's groups
-("Not built", below).
+(`ReplicaHandle::read_index`, `Executor::reads_under_lease`, the paired PostgreSQL path) serves a leased follower
+unchanged. W24A turns it on: a follower's owner marks demand, a transfer revokes the sub-leases it would otherwise wait
+out (hyper-raft change `0041`), and the owner wakes at the fence's end.
 
 ### The rules, as built
 
-- **Asked only on demand.** The owner marks demand when a read arrives (`Raft::want_read_lease`); the follower's
+- **Asked only on demand.** The owner marks demand when a read arrives (`Raft::want_read_lease`, through
+  `hyper_durable::Replica::want_read_lease`): a follower's `Input::ReadIndex`, which no sub-lease answered, and every
+  read `leased_point()` answers on a caller's thread, which sets `Control::read_demand` (a relaxed load, then a store
+  only when unset) for the owner to take at its next step; a leader leaves the mark set, so its readers store
+  nothing. A write's barrier (`Replica::read`) marks none. The follower's
   next heartbeat answer asks, carrying its clock's reading `q` (`MsgHeartbeatResponse.reject_hint`, a field that kind
   never read; all eight wire flag bits are taken, so the layout is unchanged). A group no one reads at a follower holds
   no sub-lease, and its writes wait on nothing new.
@@ -5134,23 +5138,35 @@ unchanged; but no Amphora owner marks demand yet, so no follower asks and nothin
   sub-lease when an append past `c` arrives, before it answers, so a healthy follower's acknowledgement of the
   write's append, in the write's own round, lifts the fence. A follower cut off holds the commit back until the
   leader's clock passes the grant's end; every step and tick releases what ended, and `Raft::read_lease_fence_ns`
-  names that time for an owner to wake at. Amphora publishes the lease after the core stepped and before the drive's
-  messages leave (`Actor::publish_lease`), so a dropped sub-lease is unpublished before its answer is sent.
-- **A transfer waits.** Voters grant a transfer's vote whatever leases they granted, so every `MsgTimeoutNow` (a
-  transfer, a hand-off, a suspicion's order) waits until no grant holds.
+  names that time: Amphora's owner wakes then (`Actor::read_lease_fence`, one of `deadline`'s times) and releases it
+  between ticks (`Replica::release_read_leases`). Amphora publishes the lease after the core stepped and before the
+  drive's messages leave (`Actor::publish_lease`), so a dropped sub-lease is unpublished before its answer is sent.
+- **A transfer revokes, in one round trip.** Voters grant a transfer's vote whatever leases they granted, so every
+  `MsgTimeoutNow` (a transfer, a hand-off, a suspicion's order) waits until no grant holds. The leader does not wait
+  them out: it marks each grant that holds as revoking (`ReadGrant::revoking`) and heartbeats each such member at
+  once, and every heartbeat to it carries the revoke (`MsgHeartbeat.reject`, a flag that kind never read) in place of
+  an offer. The member drops its sub-lease before it answers and holds and asks none for the rest of the term
+  (`ReadLease::revoked_term`), so a grant sent before the revoke and heard after it is refused; its answer says so
+  (`MsgHeartbeatResponse.reject`), and the leader ends the grant, commits what it held back, and sends the order once
+  none holds. A member that answers ends its grant in one round trip whatever the clocks read; one cut off ends it at
+  its end on the leader's clock, as before. A transfer that is abandoned leaves those members without sub-leases
+  until the next term: their reads take the round.
 - **It ends at once** on a newer term or any role change (`Raft::reset`), a snapshot, or a clock that runs back; it is
   volatile, and a restarted member holds none and refuses grants it did not ask for.
 
 ```mermaid
 stateDiagram-v2
     [*] --> None
-    None --> Asked: a read forwarded (MsgReadIndex)\nnext heartbeat answer asks, stamped q
+    None --> Asked: owner marks demand (ReadIndex or a leased read)\nnext heartbeat answer asks, stamped q
     Asked --> Held: heartbeat carries q + 9/11 x d at commit c\nlog ends at c, end within this incarnation's asks
     Asked --> None: leader grants nothing\n(no lease, entries in flight, change or transfer)
     Held --> Held: renewed on an answer that asked again
     Held --> None: append past c arrives (dropped before the answer)
     Held --> None: follower clock reaches the end
     Held --> None: newer term, role change, snapshot, clock ran back
+    Held --> Revoked: heartbeat carries a revoke (transfer)\ndropped before the answer, which says so
+    Asked --> Revoked: heartbeat carries a revoke (transfer)
+    Revoked --> None: newer term\n(no ask, no grant held in the revoked term)
 ```
 
 ### Evidence
@@ -5161,23 +5177,23 @@ stateDiagram-v2
   append's arrival; the leader commits 2 only on the answer; the next grant reads at 2),
   `c3_a_cut_off_follower_holds_back_the_commit_until_its_grant_ends_on_the_leaders_clock` (a quorum acknowledged, yet
   the commit waits for 11,041, the fence time it names, and moves on the tick at 11,041 with no other message),
-  `c3_a_sub_lease_ends_with_its_term_survives_no_restart_and_holds_back_a_transfer`. Each fails with its rule removed
-  (no fence, no drop before the answer, no wait for `MsgTimeoutNow`). Lib suite 202 of 202.
+  `c3_a_sub_lease_ends_with_its_term_survives_no_restart_and_holds_back_a_transfer` (a member cut off: the order
+  waits for the grant's end), and (W24A) `c3_a_transfer_revokes_a_sub_lease_in_one_round_trip_with_the_clocks_standing_still`
+  (every clock at 10,610: the revoke leaves at once with no order, the follower reads nothing after it and answers
+  with no ask, the order leaves on that answer, and a grant sent before the revoke and heard after it is refused).
+  Each fails with its rule removed (no fence, no drop before the answer, no wait for `MsgTimeoutNow`; and for the
+  revoke: the follower keeping its sub-lease, forgetting the revoke for the term, the leader keeping the grant on the
+  answer, or sending no revoke). Lib suite 203 of 203.
+- Amphora (W24A): `c3_a_follower_that_reads_answers_on_the_callers_thread_under_its_sub_lease` (a Driven group of
+  three: a follower's read through its owner, two beats, then a read whose deadline already passed answers on the
+  caller's thread at the last write; a write ends it; a hand-off with every clock standing still completes).
 - Not measured: no A/B of follower, aggregate or write throughput was run for this change.
 
-### Not built
+### What W23A tried first
 
-- **Demand in Amphora.** An owner marks demand through `hyper_durable::Replica`, which has no `want_read_lease`
-  yet; a read the sub-lease answers never reaches the core either, so renewing needs the read path to tell the owner.
-  Marking demand on every forwarded `MsgReadIndex` inside the core was tried: five Driven tests that hand the lead on
-  with every clock standing still then never finished (`a_raise_beside_a_change_holds_through_a_lost_lead`,
-  `every_falsifier_of_the_floor_holds_under_a_nemesis`, `follower_origin_captures_hold_through_an_election_at_each_step`,
-  `seed_and_delta_hold_through_an_election_at_each_step`,
-  `session_worker::c4_follower_batch_respects_wire_room_closes_slot_via_forwarded_and_recovers_on_drop`): a transfer's
-  order waits for the grants to end on a clock that never moves. Turning it on needs either those hand-offs to move
-  the clock past the grants (a harness change the lead countersigns) or a revoke round a transfer waits on instead of
-  the grants' ends.
-- A wake at `read_lease_fence_ns`: the owner's tick releases an ended grant, at most one tick late.
+Marking demand on every forwarded `MsgReadIndex` inside the core made five Driven tests that hand the lead on with
+every clock standing still never finish: a transfer's order waited for grants to end on a clock that never moves.
+The revoke round above ends them in one round trip instead, with no change to those tests.
 
 ### Falsified by
 

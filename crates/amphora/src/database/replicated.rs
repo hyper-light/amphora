@@ -774,6 +774,10 @@ struct Control {
     /// This member's read lease while it leads, published before any message naming its commit
     /// leaves; a read checks it on the caller's thread ([`ReplicaHandle::leased_point`]).
     lease: crate::replication::PublishedLease,
+    /// A read answered under the published lease since the owner last looked: a follower's owner
+    /// renews its read sub-lease on its next heartbeat answer (C3). Readers set it, the owner
+    /// clears it.
+    read_demand: std::sync::atomic::AtomicBool,
     /// Shared engine [`amphora_engine::Database`] handle for replicated PG 19 wire sessions.
     engine_db: Arc<amphora_engine::Database>,
     /// Lock-free monotonic catalog/leader invalidation epoch observed by PG sessions.
@@ -3526,14 +3530,17 @@ impl ReplicaHandle {
             return None;
         }
         let (point, _) = shared.published.load();
-        if shared
+        if !shared
             .lease
             .serves((shared.lease_clock)(), point.applied_index)
         {
-            Some(point)
-        } else {
-            None
+            return None;
         }
+        // Loaded first, so reads under a lease already marked store nothing to the shared line.
+        if !shared.read_demand.load(Ordering::Relaxed) {
+            shared.read_demand.store(true, Ordering::Relaxed);
+        }
+        Some(point)
     }
 
     /// Shared engine [`amphora_engine::Database`] handle for opening PG wire connections directly
@@ -4681,6 +4688,7 @@ fn open_on<F: BlockFile + 'static>(
         bell: Arc::clone(&bell),
         published: published_read_point,
         lease: crate::replication::PublishedLease::default(),
+        read_demand: std::sync::atomic::AtomicBool::new(false),
         engine_db,
         catalog_epoch,
         closed: Mutex::new(Closed {
@@ -5526,8 +5534,22 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.pg_waiters.values().map(|w| w.until).min(),
             self.pitr_close_waiters.values().map(|w| w.until).min(),
             self.pitr_pending_closes.iter().map(|w| w.until).min(),
+            self.read_lease_fence(),
         ];
         held.into_iter().flatten().fold(tick, Instant::min)
+    }
+    /// When the read sub-lease this leader granted that holds back its commit ends, on the
+    /// owner's clock: the owner wakes then and the core commits past it (C3), not a tick later.
+    /// None once it passed: the next step releases it, or, while the outgoing queue holds the
+    /// owner back, the step its draining wakes, so a passed end never wakes an owner that cannot
+    /// act on it.
+    fn read_lease_fence(&self) -> Option<Instant> {
+        let fence_ns = self.replica.core().raft.read_lease_fence_ns();
+        let left = fence_ns.checked_sub((self.control.lease_clock)())?;
+        if left == 0 {
+            return None;
+        }
+        (self.control.clock)().checked_add(Duration::from_nanos(left))
     }
     /// The core with its lease clock read now, just before it steps, ticks or judges a read: a
     /// grant starts no earlier than the heartbeat it answers arrived, and a lease is judged at the
@@ -5582,6 +5604,15 @@ impl<F: BlockFile + 'static> Actor<F> {
                 None => input,
             }
         };
+        // Reads a follower's sub-lease answered on callers' threads since the last step: its next
+        // heartbeat answer renews it (C3). A leader leaves the mark set, so its readers store
+        // nothing.
+        if !self.replica.is_leader()
+            && self.control.read_demand.load(Ordering::Relaxed)
+            && self.control.read_demand.swap(false, Ordering::Relaxed)
+        {
+            self.replica.want_read_lease();
+        }
         if let Some(envelope) = input {
             // The command queue's reader is this intake (QB.1).
             let bytes = u64::try_from(envelope._reservation.bytes).unwrap_or(u64::MAX);
@@ -5633,6 +5664,14 @@ impl<F: BlockFile + 'static> Actor<F> {
             #[cfg(test)]
             if let Some(stalls) = &self.stalls {
                 locked(stalls)?.ticked(at);
+            }
+        }
+        // The lease clock passed the end of a read sub-lease this leader granted that held back
+        // its commit: the core releases it now, between ticks (`read_lease_fence`).
+        if !paused {
+            let fence_ns = self.replica.core().raft.read_lease_fence_ns();
+            if fence_ns != 0 && (self.control.lease_clock)() >= fence_ns {
+                self.clocked().release_read_leases().map_err(raft_error)?;
             }
         }
         // One drive a step, which takes at most one `Ready` (hyper-durable's own quantum: its
@@ -7782,6 +7821,9 @@ impl<F: BlockFile + 'static> Actor<F> {
                         }
                         return Err(refusal);
                     }
+                    // A follower's read that no sub-lease answered: its next heartbeat answer asks
+                    // one, so the reads after it answer on the caller's thread (C3).
+                    self.replica.want_read_lease();
                     match self.clocked().read_leased(context.clone()) {
                         Ok(()) => {
                             self.read_index_waiters.insert(context, waiters);
@@ -31018,6 +31060,124 @@ mod tests {
             clients[follower].read_index(Instant::now()),
             Err(Refusal::Timeout)
         ));
+    }
+
+    /// CP-T1.10, AC-T1.10.3 (C3, replication.md "Decision (W24A)"). Do: a follower's read goes
+    /// through its owner, then the leader beats twice. Expect: the follower's next read answers
+    /// on the caller's thread under its sub-lease (asked with its deadline past, which the owner's
+    /// path refuses) at a point holding the last write; a write past that point ends the
+    /// sub-lease before the follower answers its append; and, with a sub-lease held again, a
+    /// hand-off with every clock standing still completes, ending it.
+    #[test]
+    fn c3_a_follower_that_reads_answers_on_the_callers_thread_under_its_sub_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let clients: Vec<Client> = (1..=3)
+            .map(|n| driven.open(dir.path(), n, vec![1, 2, 3], None))
+            .collect();
+        let mut pump = Pump::new(&clients);
+        let leader = driven.elect(&mut pump, &clients, 0, 1);
+        let (follower, heir) = ((leader + 1) % 3, (leader + 2) % 3);
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("CREATE TABLE items(v INTEGER PRIMARY KEY)")?;
+                db.exec("INSERT INTO items VALUES (7)")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+        let read_max = |client: &Client, point| -> i64 {
+            client
+                .read_local_at(
+                    Some(point),
+                    Instant::now() + Duration::from_secs(10),
+                    |db| {
+                        let mut v = 0;
+                        db.query("SELECT max(v) FROM items", [], |r| {
+                            v = r.get(0)?;
+                            Ok(false)
+                        })?;
+                        Ok(v)
+                    },
+                )
+                .unwrap()
+        };
+        // A read through the follower's owner, then the leader's ticks until the follower holds
+        // a sub-lease: the answer to the first heartbeat after the read asks, and the next
+        // heartbeat grants, so two heartbeat periods bound it.
+        fn ask(driven: &mut Driven, pump: &mut Pump<'_>, clients: &[Client], at: (usize, usize)) {
+            let (leader, follower) = at;
+            let waiter = clients[follower]
+                .handle
+                .read_index_async(driven.until())
+                .unwrap();
+            let beats = driven
+                .owner(leader)
+                .replica
+                .core()
+                .raft
+                .config()
+                .heartbeat_tick;
+            for _ in 0..beats.saturating_mul(2) {
+                driven.tick(pump, leader);
+                if driven
+                    .owner(follower)
+                    .replica
+                    .core()
+                    .raft
+                    .read_lease()
+                    .is_some()
+                {
+                    break;
+                }
+            }
+            waiter
+                .reply
+                .state
+                .lock()
+                .unwrap()
+                .result
+                .take()
+                .expect("the owner's read is answered")
+                .expect("the owner's read succeeds");
+        }
+        assert!(matches!(
+            clients[follower].read_index(Instant::now()),
+            Err(Refusal::Timeout)
+        ));
+
+        ask(&mut driven, &mut pump, &clients, (leader, follower));
+        let point = clients[follower]
+            .read_index(Instant::now())
+            .expect("a read under the follower's sub-lease takes no owner step");
+        assert_eq!(read_max(&clients[follower], point), 7);
+
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("INSERT INTO items VALUES (8)")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+        assert!(matches!(
+            clients[follower].read_index(Instant::now()),
+            Err(Refusal::Timeout)
+        ));
+
+        ask(&mut driven, &mut pump, &clients, (leader, follower));
+        let point = clients[follower]
+            .read_index(Instant::now())
+            .expect("the next sub-lease reads at the write");
+        assert_eq!(read_max(&clients[follower], point), 8);
+
+        let led = driven.hand_off(&mut pump, &clients, leader, heir);
+        assert_eq!(led, heir);
+        assert!(matches!(
+            clients[follower].read_index(Instant::now()),
+            Err(Refusal::Timeout)
+        ));
+        driven.drain(&mut pump);
+        pump.finish();
     }
 
     /// CP-T1.8 (C2, replication.md "Decision (W16A-3)"): a leader publishes no lease while its
