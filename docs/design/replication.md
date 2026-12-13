@@ -5278,7 +5278,8 @@ timeout is longer than a flush and a round trip", and counted every tick since t
 while the follower's own answer waited for its own write to be durable. Members sharing one drive have their flushes
 served in turn (memory note: overlapped `F_FULLFSYNC` is slower on the M5 Max; the brief's 3-process probe: 7.80 ms
 bare, 10.97 ms with barrier and confirm), so that wait alone can outlast the learned election timeout (20 learned
-ticks). The spell then ended in the middle of a write, the promise dropped, and the next write paid a flush too.
+ticks). The spell could then end in the middle of a write, drop the promise, and cost the next write a flush too.
+Measured since, that is not what makes the bimodal split (Evidence, below).
 
 ### The decision
 
@@ -5302,7 +5303,15 @@ R-8's loss bound are unchanged: a held answer still leaves only under a durable 
   (`~/.astack/amphora/logging/metrics/w27a_w1_raft_subms/d1-red-run-mutation.log`). The spell's older test,
   `a_follower_answers_for_memory_only_under_a_durable_promise`, passes unchanged.
 - Not measured on a drained host: the host's load was 6-12 during this lane, so no `replicated:1` latency here is a
-  result (see the W27A lane report).
+  result (see the W27A lane report). Paired A/Bs at load 8-12 showed no difference: `replicated:1` stayed at about
+  80 w/s, with a quarter of its writes under 2 ms on both arms.
+- What does make the split (measured: a trace of one 3-process `replicated:1` cell at load 10,
+  `~/.astack/amphora/logging/metrics/w27a_w1_raft_subms/held-promise-trace-replicated-w1_2026_12_13_02_50/`):
+  - Quiet spells: 0 and 1 per follower. The misses (310-360 per follower in 4 s) sit one entry past the cover.
+  - `held_durable` sets `ahead = came` whenever the served promise wasn't reached. `came` is measured while the
+    short reach itself stalls the writes, so `ahead` doubles up to 64-192, then collapses to 1-4. The 2-3
+    promises in flight stated with it then pin `held_cover` one behind the log.
+  - That rule is the next fix, not this one.
 
 ### Falsified by
 
