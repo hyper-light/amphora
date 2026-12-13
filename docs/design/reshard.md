@@ -1171,7 +1171,12 @@ flowchart LR
   (`LogOpener<LogDevice>`), `claim_group(node, group)` (`GroupLog<LogDevice>`), and
   `close_node(node)` / `reopen_node(node)`. `open_shared_logs` refuses, before it opens any log
   file, a cluster configuration `open` refuses, shared logs whose voters are not the cluster's, and
-  shared logs admitting fewer groups than the cluster runs.
+  shared logs admitting fewer groups than the cluster runs. `ReplicatedGroups` holds the pool's
+  only owning handle; each group holds a non-owning one (`Weak`), so dropping the cluster drains
+  its members and then closes every node log and lets go of its lease, whatever `GroupRouter`
+  snapshots callers keep, and the same directory opens again at once. A member open on a group
+  whose cluster dropped is refused (`Unavailable`: "the cluster's shared logs closed")
+  (REV-L125-L127 P2 #5, W25A; test `a_router_kept_past_its_cluster_holds_no_shared_log_lease`).
 - **One log per node: members on their node's shared log (W21A, built).** A member's Raft log is
   a `database::replicated::RaftLog`: `Own(path)`, its own file, which its open makes and leases
   (every single-group open, and `ReplicatedGroups::open`), or `Shared { path, opener, group }`,
@@ -1191,7 +1196,13 @@ flowchart LR
     file and lease let go); `restart_node` reopens the log from disk first (`reopen_node`:
     hyper-log recovery of every group's records), then reopens each member, whose open waits on its
     predecessor's database lease, so a member reopens only after its old owner — its group claim
-    included — has drained.
+    included — has drained. *Open (REV-L125-L127 P2 #4):* a caller that keeps a member's
+    `Database` across the stop (a `member_database` clone, or a leader `open_xgroup` stored) keeps
+    that old owner live, and `Database::owner` hands it back to the restart's open, since it
+    matches on path, node, configuration, durability and policy but not on which incarnation of
+    the node's log it claimed; `restart_node` then counts a member whose log closed. The fix
+    carries the shared log's incarnation into that check and counts a member only once it claims
+    the current log.
   - *Not built:* charging each group's share of the node log's cache and disk budget to the
     member's own memory budget (the node log's `cache_bytes` is charged once, per node).
   - *Evidence (W21A, `multi_raft_end_to_end_shared_wal_scaling_n_1_3_9_18`, release, 2026-12-12,

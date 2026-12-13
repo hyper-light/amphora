@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::task::{Wake, Waker};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
@@ -1986,8 +1986,10 @@ struct ReplicatedGroup {
     pipeline: GroupWritePipeline,
     wake: Arc<GroupWake>,
     relay: Mutex<Option<JoinHandle<()>>>,
-    /// The nodes' shared logs its members' Raft logs live in, when the cluster has them.
-    shared_logs: Option<Arc<SharedNodeLogs>>,
+    /// The nodes' shared logs its members' Raft logs live in, when the cluster has them. Not
+    /// owned: [`ReplicatedGroups`] holds the only owning handle, so a [`GroupRouter`] kept past its
+    /// cluster keeps no log or WAL lease open (REV-L125-L127 P2 #5).
+    shared_logs: Option<Weak<SharedNodeLogs>>,
 }
 
 impl ReplicatedGroup {
@@ -2019,6 +2021,12 @@ impl ReplicatedGroup {
         };
         let db = match &self.shared_logs {
             Some(shared) => {
+                let shared = shared.upgrade().ok_or_else(|| {
+                    Refusal::Unavailable(format!(
+                        "group {} node {}: the cluster's shared logs closed",
+                        self.id.0, node.0
+                    ))
+                })?;
                 let opener = shared.opener(node).ok_or_else(|| {
                     Refusal::Unavailable(format!(
                         "group {} node {}: the node's shared log is not open",
@@ -2090,7 +2098,7 @@ impl ReplicatedGroup {
             pipeline: GroupWritePipeline::new(pipeline_bytes),
             wake: Arc::new(GroupWake::new()),
             relay: Mutex::new(None),
-            shared_logs: shared_logs.cloned(),
+            shared_logs: shared_logs.map(Arc::downgrade),
         });
 
         let mut all_bits = 0u64;

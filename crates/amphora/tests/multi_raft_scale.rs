@@ -577,6 +577,37 @@ fn files_named(root: &std::path::Path, name: &str) -> Vec<PathBuf> {
 /// nodes, no member log of its own. Stopping a node drops all six of its members and closes its
 /// log; restarting it reopens that one log from disk and recovers all six groups: every write
 /// committed before and while it was down reads back, on it too, and it commits again.
+/// REV-L125-L127 P2 #5 (CP-T1.8, AC-T1.8.5): a router kept past its cluster holds none of the
+/// nodes' shared logs. Do: open a cluster on shared per-node logs, write through it, keep
+/// `cluster.router()`, drop the cluster, and open the same directory on shared logs again while
+/// the router lives. Expect: the second open succeeds and reads the first's write, its WAL leases
+/// let go with the first cluster; the kept router's write is refused, served by no member.
+#[test]
+fn a_router_kept_past_its_cluster_holds_no_shared_log_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = open_cluster_on(dir.path(), 2, Durability::Persisted, Logs::SharedPerNode);
+    cluster
+        .put_record("app", "kv", b"kept", b"v1", deadline(20))
+        .unwrap();
+    let router = cluster.router();
+    drop(cluster);
+
+    let reopened = open_cluster_on(dir.path(), 2, Durability::Persisted, Logs::SharedPerNode);
+    let (_, row) = reopened
+        .get_record("app", "kv", b"kept", deadline(20))
+        .unwrap();
+    assert_eq!(
+        row.expect("the first cluster's write").value,
+        b"v1".to_vec()
+    );
+    assert!(
+        router
+            .put_record("app", "kv", b"late", b"v2", deadline(1))
+            .is_err(),
+        "a member of the dropped cluster served the kept router"
+    );
+}
+
 #[test]
 fn multi_raft_shared_log_creates_only_one_wal_per_node_and_recovers_all_groups_on_restart() {
     let dir = tempfile::tempdir().unwrap();
