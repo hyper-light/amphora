@@ -2236,7 +2236,7 @@ fn snap_copy_value(
 /// `0..=max_col` (returns `(val_start, copied_len)`), falling back cleanly to copying all `vlen`
 /// bytes on multi-byte header size, >2-byte serial types, reserved serial types, or malformed/torn
 /// bytes. Never called on cells that may overflow (`vlen >= inline_len`).
-#[inline]
+#[inline(never)]
 fn snap_copy_value_prefix(
     snap: &ReadSnapshot<'_>,
     vstart: usize,
