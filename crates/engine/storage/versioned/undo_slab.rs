@@ -1705,6 +1705,125 @@ impl UndoSlabBank {
         self.total_records.load(Ordering::Acquire)
     }
 
+    /// Whether any worker lane holds at least one sealed (full or rotated) live segment that can
+    /// be dropped or compacted, derived from each lane's `segment_bytes` rollover state.
+    #[inline]
+    pub fn has_sealed_segments(&self) -> bool {
+        self.workers.iter().any(|lane| {
+            let first = lane.first_live_segment.load(Ordering::Acquire);
+            let next = lane.next_segment_id.load(Ordering::Acquire);
+            if first >= next {
+                return false;
+            }
+            let active = lane.active_segment_id.load(Ordering::Acquire);
+            let live_count = next.saturating_sub(first);
+            live_count > 1 || (live_count == 1 && active == NO_ACTIVE_SEGMENT)
+        })
+    }
+
+    /// Snapshots per-worker exclusive upper bounds for already-sealed immutable segments: any
+    /// segment `< bound` on worker `w` cannot receive future appends.
+    pub fn sealed_segment_bounds(&self) -> Vec<u32> {
+        self.workers
+            .iter()
+            .map(|lane| {
+                let next = lane.next_segment_id.load(Ordering::Acquire);
+                let active = lane.active_segment_id.load(Ordering::Acquire);
+                if active != NO_ACTIVE_SEGMENT && active < next {
+                    active
+                } else {
+                    next
+                }
+            })
+            .collect()
+    }
+
+    /// Marks every `(worker_id, segment_id)` reachable along `head`'s undo chain in `referenced`.
+    pub fn mark_chain_segments(
+        &self,
+        head: VersionHandle,
+        referenced: &mut FxHashSet<(usize, u32)>,
+    ) -> Result<()> {
+        let max_steps = self.total_records.load(Ordering::Acquire).max(1);
+        let mut steps = 0u64;
+        let mut cur = head;
+        while cur.is_some() {
+            if steps >= max_steps {
+                return Err(corrupt("undo version chain cycle detected"));
+            }
+            let (w, seg, _) = cur
+                .unpack()
+                .ok_or_else(|| corrupt("invalid undo handle while marking live segments"))?;
+            if let Ok(seg_u32) = u32::try_from(seg) {
+                referenced.insert((w, seg_u32));
+            }
+            let delta = self.get(cur)?;
+            if delta.prev == cur {
+                return Err(corrupt("self-referential handle in undo version chain"));
+            }
+            cur = delta.prev;
+            steps = steps.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Reclaims every sealed segment `< sealed_bounds[w]` not present in `referenced` without
+    /// rewriting surviving chains or blocking concurrent head-shard writers on active segments.
+    pub fn drop_unreferenced_sealed_segments(
+        &mut self,
+        referenced: &FxHashSet<(usize, u32)>,
+        sealed_bounds: &[u32],
+    ) -> (usize, u64) {
+        let mut segments_reclaimed = 0usize;
+        let mut bytes_reclaimed = 0u64;
+
+        for (w_idx, lane) in self.workers.iter_mut().enumerate() {
+            let Some(&bound) = sealed_bounds.get(w_idx) else {
+                continue;
+            };
+            let first = lane.first_live_segment.load(Ordering::Acquire);
+            let next = lane.next_segment_id.load(Ordering::Acquire);
+            let active = lane.active_segment_id.load(Ordering::Acquire);
+            let limit = next.min(bound);
+            if first >= limit {
+                continue;
+            }
+            let mut new_first = first;
+            let mut advancing_prefix = true;
+
+            let mut seg_id = first;
+            while seg_id < limit {
+                if seg_id != active && !referenced.contains(&(w_idx, seg_id)) {
+                    if let Some(seg) = lane.take_segment(seg_id) {
+                        let cap = seg.capacity_bytes();
+                        let recs = u64::from(seg.record_count.load(Ordering::Acquire));
+                        drop(seg);
+                        self.budget.give(cap);
+                        self.live_segments.fetch_sub(1, Ordering::AcqRel);
+                        self.total_records.fetch_sub(recs, Ordering::AcqRel);
+                        segments_reclaimed = segments_reclaimed.saturating_add(1);
+                        bytes_reclaimed = bytes_reclaimed.saturating_add(cap);
+                    }
+                    if advancing_prefix {
+                        new_first = seg_id.saturating_add(1);
+                    }
+                } else if lane.get_segment(seg_id).is_none() {
+                    if advancing_prefix {
+                        new_first = seg_id.saturating_add(1);
+                    }
+                } else {
+                    advancing_prefix = false;
+                }
+                seg_id = seg_id.saturating_add(1);
+            }
+            if new_first > first {
+                lane.first_live_segment.store(new_first, Ordering::Release);
+            }
+        }
+
+        (segments_reclaimed, bytes_reclaimed)
+    }
+
     /// Returns timestamp bounds and occupancy metadata for `(worker_id, segment_id)` if live.
     pub fn segment_meta(&self, worker_id: u16, segment_id: u32) -> Option<SegmentMeta> {
         self.workers
@@ -2753,6 +2872,32 @@ impl GraveyardIndex {
     /// `UndoSlabBank` and updates `specs` in place), and rewrites every graveyard `prev_handle`
     /// while continuously holding the graveyard write lock so no concurrent reader or pruner can
     /// observe stale pre-compaction handles or shift entry order.
+    /// Visits every non-empty `prev_handle` currently held in the graveyard under a shared read
+    /// lock so sealed-segment reclamation never blocks concurrent readers.
+    pub fn for_each_prev_handle(
+        &self,
+        mut visit: impl FnMut(VersionHandle) -> Result<()>,
+    ) -> Result<()> {
+        let inner = self.inner.read();
+        for tombstones in inner.entries.values() {
+            match tombstones {
+                KeyTombstones::One(entry) => {
+                    if entry.prev_handle.is_some() {
+                        visit(entry.prev_handle)?;
+                    }
+                }
+                KeyTombstones::Many(vec) => {
+                    for entry in vec {
+                        if entry.prev_handle.is_some() {
+                            visit(entry.prev_handle)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn compact_with_lock<F>(&self, specs: &mut Vec<PerHeadCompaction>, compact: F) -> Result<()>
     where
         F: FnOnce(&mut [PerHeadCompaction]) -> Result<()>,

@@ -2280,6 +2280,22 @@ Any lost wakeup or hang in `DurableFlusher` under `register_waker` or `wait_bloc
 
 **What would falsify it.** Any standalone PG alias opening an empty store or creating a raw `-versioned/` sibling; any populated legacy `postgres.db` or `postgres.db-wal` silently shadowed by an empty PG store; or any refused start leaving newly created `daemon.lock`, `secret`, or database files behind or modifying any pre-existing file.
 
+## Decision 25B–26B: Post-Yield Ready-Queue Accounting in `listener.rs` for Sustained `pipe128` Core Scaling (W25B–W26B)
+
+**Decision.** Eliminated W25B's `pipe128:64` shard-count collapse (`srv_cores` falling `7.07c -> 1.89c` despite `-47% srv_us`) by fixing post-yield ready-queue delay accounting in `crates/amphora/src/postgres/listener.rs` (`Request::run_await_with_clock`, `Request::found_after_yield`, and `read_when_ready`), alongside W25B's allocation-free portal/prepared-statement hot path (`crates/amphora/src/postgres/portal.rs`) and W26B's engine lock-free background GC + parallel commit publication (`docs/design/store.md` Wave 25B–26B), with zero new toggles and zero picked constants:
+
+1. **Exact post-yield ready-queue attribution (`listener.rs`):** `SocketPlacement::demand_shards` scales shards from `ceil((work_ns + 2 * queue_ns) / wall_ns)`. Previously, `Request::run_await_with_clock` only recorded `queue_ns` on initial turn arrival (`found_since`), not when a session resumed after yielding inside `wait_readable_or_durable` (after every ~4 ms `F_FULLFSYNC` group flush) or across multi-poll `socket.look()` reads (`read_when_ready`). Once W25B cut per-tx `work_ns` by `-47%`, `pipe128` turns accumulated near-zero `queue_ns` while waiting behind dozens of sibling sessions woken simultaneously by the same flush, causing `SocketPlacement` to under-estimate shard demand and collapse onto 1–2 shards. `Request::run_await_with_clock` now adds `start.saturating_sub(ready)` from `placement.ready_and_now_ns()` on post-yield resumes (`yielded == true`), and `read_when_ready` calls `Request::found_after_yield` whenever `socket.look()` yielded (`look_polls > 1`).
+
+**Evidence (`w26b_pipe128_1m_sql_3m`, vs `63f9d755571e`, Apple M5 Max 18c, full `F_FULLFSYNC`):**
+- **997 Hz `sample` (`prof_w1_pipe128_tcp_64.sample.txt`):** Active shards expanded from a collapsed 1–2 shard staircase to 8–12 balanced shards (`shard-0..4` 76–78% active, `shard-5..8` 43–69% active, ~7.1 active cores even at host load 19).
+- **3-round alternating PG A/B (`ab_pg_w26b.json`, `scale=10`, host load `10.2–15.1`):**
+  - `pipe128:uds:64`: `510,552 -> 612,985 TPS` (**`+20.1%`, `1.20×`**, r3 peak **`683,963 TPS`**, `c/fl 2,440.6 -> 2,877.6`).
+  - `pipe128:tcp:64`: `540,657 -> 564,295 TPS` (**`+4.4%`, `1.04×`**, r1 peak **`627,834 TPS`**, `c/fl 2,533.4 -> 2,945.6` **`+16.3%`**).
+  - `sel:uds:32` `+1.6%`, `su:tcp:32` `+5.6%`, `tpcb:uds:32` `+2.2%`, `tpcb:tcp:64` `+0.1%`; noisy load-skewed cells `sel:uds:1` `-3.4%`, `sel:tcp:32` `-7.2%`, `pipe128:tcp:32` `-13.9%` (r3 cand load `13.5–15.1` vs base `10.5–11.5`; needs drained-host Clamber confirmation).
+  - **100% exact parity & resource guardrails:** `hist_rows == expected` (up to `7,887,716` rows) and `sum(abalance) == sum(delta)` 6/6 runs; post-burst idle CPU **`0.000%`**; Idle @ 1M fds **`23.58 MiB`** RSS (`< 25 MiB`, base `23.70 MiB`) and **`0.000%`** CPU.
+
+**What would falsify it.** Any `pipe128:64` shard-count collapse to `1–2` shards under sustained load, any `sel:uds:1` failure to stay compact, any post-burst or 1M-fd idle CPU `> 0.0%` or idle RSS `>= 25 MiB`, or any PG 19 balance/row parity or `pg_uds_and_select_fast` failure.
+
 
 ## Decision 38A: the replicated class answers a commit from the quorum's memory (W37A, W38A)
 

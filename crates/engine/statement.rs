@@ -2043,7 +2043,7 @@ impl Statement {
         self.try_step_rowid_point_inner(tx_mode, key)
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn try_step_rowid_point_inner(
         &mut self,
         tx_mode: FastPointTxMode,
@@ -2296,7 +2296,7 @@ impl Statement {
         self.try_step_secondary_point_inner(None)
     }
 
-    #[inline]
+    #[inline(never)]
     fn try_step_secondary_point_inner(
         &mut self,
         direct_param: Option<Option<&Value>>,
