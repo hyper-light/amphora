@@ -621,6 +621,10 @@ struct ParEpochLane {
     /// Highest commit timestamp stamped by this lane in the active parallel epoch (`0` when idle
     /// or after [`Clock::seal_locked`] folds the epoch into `visible`).
     committed_max: AtomicU64,
+    /// Highest commit timestamp whose status-publish Dekker window (`committing_ts`) has already
+    /// cleared to [`PAR_COMMIT_IDLE`], avoiding self-inflicted [`Clock::wait_par_lane_past`]
+    /// collisions on hot `seal_if_dirty()` calls while preserving strict post-return linearizability.
+    published_max: AtomicU64,
     /// Lower bound `lo` (`< PAR_COMMIT_IDLE`) while a writer holds this lane across the
     /// `[min_parallel_ts load .. commit_pending_open]` Dekker window, or [`PAR_COMMIT_IDLE`] when
     /// idle. Bit 63 ([`PAR_COMMIT_WAITER`]) is armed by event-driven waiters.
@@ -639,6 +643,7 @@ impl ParEpochLane {
         Self {
             next_ts: AtomicU64::new(u64::try_from(lane_idx).unwrap_or(0)),
             committed_max: AtomicU64::new(0),
+            published_max: AtomicU64::new(0),
             committing_ts: AtomicU64::new(PAR_COMMIT_IDLE),
             commits: AtomicU64::new(0),
             wait_lock: parking_lot::Mutex::new(()),
@@ -7607,7 +7612,7 @@ impl Clock {
     /// start of each statement (docs/design/postgres.md section 8). Lock-free Dekker fence on the
     /// transaction's worker slot ensures collection sees the old one or the new, never neither.
     pub fn renew(&self, txn: &mut Txn) -> Result<()> {
-        let _ = self.seal_if_dirty();
+        let _ = self.seal_if_dirty_committed();
         self.renew_at_visible(txn)?;
         txn.seal_deferred = false;
         txn.force_seal_on_renew = false;
@@ -7787,8 +7792,9 @@ impl Clock {
     fn claim_parallel_lane(&self) -> Result<ParLaneClaim<'_>> {
         let len = self.par_lanes.len();
         let preferred = thread_stripe_index(len);
-        let lo = self.min_parallel_ts.load(Ordering::Acquire);
+        let min_ts = self.min_parallel_ts.load(Ordering::Acquire);
         if let Some(lane) = self.par_lanes.get(preferred) {
+            let lo = min_ts.max(lane.next_ts.load(Ordering::Acquire));
             if lane
                 .committing_ts
                 .compare_exchange(PAR_COMMIT_IDLE, lo, Ordering::SeqCst, Ordering::Acquire)
@@ -7814,7 +7820,7 @@ impl Clock {
             ));
         }
         loop {
-            let lo = self.min_parallel_ts.load(Ordering::Acquire);
+            let min_ts = self.min_parallel_ts.load(Ordering::Acquire);
             for off in 0..len {
                 let raw = preferred.saturating_add(off);
                 let idx = if raw >= len {
@@ -7825,6 +7831,7 @@ impl Clock {
                 let Some(lane) = self.par_lanes.get(idx) else {
                     continue;
                 };
+                let lo = min_ts.max(lane.next_ts.load(Ordering::Acquire));
                 if lane
                     .committing_ts
                     .compare_exchange(PAR_COMMIT_IDLE, lo, Ordering::SeqCst, Ordering::Acquire)
@@ -7874,13 +7881,14 @@ impl Clock {
     #[inline]
     fn commit_parallel_status(&self, txn_id: u64) -> Result<Ts> {
         let claim = self.claim_parallel_lane()?;
+        let lane = claim.lane;
         let min_ts = self.min_parallel_ts.load(Ordering::SeqCst).max(claim.lo);
-        let (ts, next_candidate) = self.next_lane_ts(claim.lane, claim.lane_idx, min_ts)?;
+        let (ts, next_candidate) = self.next_lane_ts(lane, claim.lane_idx, min_ts)?;
         // Publish `epoch_dirty`, `any_parallel`, and `committed_max` before `commit_pending_open`
         // while `claim` holds `committing_ts <= ts`:
         // - `seal_fence()` always sees `epoch_dirty == true` before `visible` can reach `ts`.
         // - Any reader observing `Writer::Committed(ts)` via `NewerCommitted` or `follow` is
-        //   guaranteed to observe `committed_max >= ts` in `seal_if_dirty()`.
+        //   guaranteed to observe `committed_max >= ts` in `seal_if_dirty_committed()`.
         // - Concurrent `seal_if_dirty()` waits for `claim` to drop before publishing `visible >= ts`.
         if !self.epoch_dirty.load(Ordering::Acquire) {
             self.epoch_dirty.store(true, Ordering::Release);
@@ -7888,15 +7896,17 @@ impl Clock {
         if !self.any_parallel.load(Ordering::Acquire) {
             self.any_parallel.store(true, Ordering::Release);
         }
-        claim.lane.next_ts.store(next_candidate, Ordering::Relaxed);
-        let prev_max = claim.lane.committed_max.load(Ordering::Relaxed);
-        claim.lane.committed_max.store(ts, Ordering::Release);
+        lane.next_ts.store(next_candidate, Ordering::Relaxed);
+        let prev_max = lane.committed_max.load(Ordering::Relaxed);
+        lane.committed_max.store(ts, Ordering::Release);
         if let Err(e) = self.statuses.commit_pending_open(txn_id ^ TX, ts) {
-            claim.lane.committed_max.store(prev_max, Ordering::Release);
+            lane.committed_max.store(prev_max, Ordering::Release);
             return Err(e);
         }
-        let commits = claim.lane.commits.load(Ordering::Relaxed).saturating_add(1);
-        claim.lane.commits.store(commits, Ordering::Release);
+        let commits = lane.commits.load(Ordering::Relaxed).saturating_add(1);
+        lane.commits.store(commits, Ordering::Release);
+        drop(claim);
+        lane.published_max.fetch_max(ts, Ordering::Release);
         Ok(ts)
     }
 
@@ -7904,12 +7914,15 @@ impl Clock {
     #[cfg(test)]
     fn allocate_parallel_ts(&self) -> Result<Ts> {
         let claim = self.claim_parallel_lane()?;
+        let lane = claim.lane;
         let min_ts = self.min_parallel_ts.load(Ordering::SeqCst).max(claim.lo);
-        let (ts, next_candidate) = self.next_lane_ts(claim.lane, claim.lane_idx, min_ts)?;
-        claim.lane.next_ts.store(next_candidate, Ordering::Relaxed);
-        claim.lane.committed_max.store(ts, Ordering::Release);
-        let commits = claim.lane.commits.load(Ordering::Relaxed).saturating_add(1);
-        claim.lane.commits.store(commits, Ordering::Release);
+        let (ts, next_candidate) = self.next_lane_ts(lane, claim.lane_idx, min_ts)?;
+        lane.next_ts.store(next_candidate, Ordering::Relaxed);
+        lane.committed_max.store(ts, Ordering::Release);
+        let commits = lane.commits.load(Ordering::Relaxed).saturating_add(1);
+        lane.commits.store(commits, Ordering::Release);
+        drop(claim);
+        lane.published_max.fetch_max(ts, Ordering::Release);
         Ok(ts)
     }
 
@@ -7960,6 +7973,7 @@ impl Clock {
             // zeroed while `visible` still lacks its commits.
             for lane in &self.par_lanes {
                 lane.committed_max.store(0, Ordering::Release);
+                lane.published_max.store(0, Ordering::Release);
             }
             self.epoch_dirty.store(false, Ordering::Release);
         }
@@ -7967,22 +7981,38 @@ impl Clock {
     }
 
     /// Advances `visible` lock-free to a prefix-complete watermark covering every parallel commit
-    /// that completed before this call began (1 `Acquire` load when clean; zero
-    /// `publish_gate.write()` acquisitions when dirty). Preserves `epoch_dirty` and `epoch_base`
-    /// so [`Clock::seal_fence`] keeps clamping `durable_visible` until
+    /// whose status-publish Dekker window completed before this call began (1 `Acquire` load when
+    /// clean; zero `publish_gate.write()` acquisitions when dirty). Preserves `epoch_dirty` and
+    /// `epoch_base` so [`Clock::seal_fence`] keeps clamping `durable_visible` until
     /// [`Clock::seal_for_durable_flush`] writes and syncs `Op::EpochSeal`.
     #[inline]
     pub(crate) fn seal_if_dirty(&self) -> Ts {
         if !self.epoch_dirty.load(Ordering::Acquire) {
             return self.visible.load(Ordering::Acquire);
         }
-        self.seal_if_dirty_lock_free()
+        self.seal_if_dirty_lock_free(false)
     }
 
-    fn seal_if_dirty_lock_free(&self) -> Ts {
+    /// Like [`Clock::seal_if_dirty`], also covering in-flight parallel commits whose status was
+    /// already stamped (`committed_max`) before their Dekker window closed (used by conflict
+    /// `renew` and EPQ `follow` after observing `Writer::Committed(ts)` directly).
+    #[inline]
+    pub(crate) fn seal_if_dirty_committed(&self) -> Ts {
+        if !self.epoch_dirty.load(Ordering::Acquire) {
+            return self.visible.load(Ordering::Acquire);
+        }
+        self.seal_if_dirty_lock_free(true)
+    }
+
+    fn seal_if_dirty_lock_free(&self, include_in_flight: bool) -> Ts {
         let mut target = 0u64;
         for lane in &self.par_lanes {
-            target = target.max(lane.committed_max.load(Ordering::Acquire));
+            let lane_ts = if include_in_flight {
+                lane.committed_max.load(Ordering::Acquire)
+            } else {
+                lane.published_max.load(Ordering::Acquire)
+            };
+            target = target.max(lane_ts);
         }
         let vis = self.visible.load(Ordering::Acquire);
         if target <= vis {
@@ -7996,6 +8026,10 @@ impl Clock {
         for lane in &self.par_lanes {
             let raw = lane.committing_ts.load(Ordering::Acquire);
             if (raw & !PAR_COMMIT_WAITER) <= target {
+                let vis_now = self.visible.load(Ordering::Acquire);
+                if vis_now >= target {
+                    return vis_now;
+                }
                 self.wait_par_lane_past(lane, target);
             }
         }
@@ -8008,8 +8042,16 @@ impl Clock {
     #[cold]
     #[inline(never)]
     fn wait_par_lane_past(&self, lane: &ParEpochLane, target: Ts) {
+        if self.visible.load(Ordering::Acquire) >= target
+            || (lane.committing_ts.load(Ordering::Acquire) & !PAR_COMMIT_WAITER) > target
+        {
+            return;
+        }
         let mut lock = lane.wait_lock.lock();
         loop {
+            if self.visible.load(Ordering::Acquire) >= target {
+                return;
+            }
             let cur = lane.committing_ts.load(Ordering::Acquire);
             if (cur & !PAR_COMMIT_WAITER) > target {
                 return;
@@ -8130,12 +8172,10 @@ impl Clock {
     /// the statement's snapshot (docs/design/postgres.md section 8). The snapshot stays open, so no
     /// version it sees is collected, until the next statement's ([`Clock::renew`]) or the end.
     fn follow(&self, txn: &mut Txn) -> Result<()> {
-        // Drains and seals any in-flight parallel commit whose status was finalized before its
-        // timestamp became visible so what `take` found is guaranteed published in `self.visible`.
-        let guard = self.publish_gate.write();
-        self.publish_gate_writes.0.fetch_add(1, Ordering::Relaxed);
-        let _ = self.seal_locked(&guard);
-        drop(guard);
+        // Publishes any in-flight parallel commit whose status was finalized before its timestamp
+        // became visible so what `take` found is guaranteed published in `self.visible` without
+        // taking `publish_gate.write()`.
+        let _ = self.seal_if_dirty_committed();
         let has_epq = txn.reading.is_some();
         let cur_snap = txn.start;
         let new_start =
@@ -15254,6 +15294,17 @@ fn pool_budget(pool: &Pool) -> Budget {
     }
 }
 
+/// Policy governing Step 5 (`UndoSlabBank` per-head compaction) during [`Versioned::collect_with_gate_mode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UndoCompaction {
+    /// Compact whenever any undo record or segment exists (explicit `collect` / memory pressure).
+    Full,
+    /// Compact only once at least one worker lane has filled and sealed a segment
+    /// (`segment_bytes` rollover), keeping background collection off the 512-shard exclusive
+    /// barrier during active parallel bursts.
+    SealedOnly,
+}
+
 impl Versioned {
     /// `trees` empty trees in a pool of `frames` pages, tree `i` ordered by `cmp(i)`.
     pub fn new(
@@ -20933,6 +20984,19 @@ impl Versioned {
         d: &mut Descender,
         gate: Option<&ShardedGate>,
     ) -> Result<usize> {
+        self.collect_with_gate_mode(d, gate, UndoCompaction::Full)
+    }
+
+    /// [`Versioned::collect_with_gate`] with an explicit [`UndoCompaction`] policy: explicit
+    /// collection and memory-pressure sweeps run [`UndoCompaction::Full`], whereas background
+    /// idle sweeps run [`UndoCompaction::SealedOnly`] so active parallel writers are never
+    /// frozen behind a 512-shard exclusive sweep while every worker is still on its open segment.
+    pub(super) fn collect_with_gate_mode(
+        &self,
+        d: &mut Descender,
+        gate: Option<&ShardedGate>,
+        undo_mode: UndoCompaction,
+    ) -> Result<usize> {
         let chunk_len = crate::storage::MachineProfile::current()
             .ok()
             .and_then(|p| p.l1d_bytes)
@@ -21168,60 +21232,111 @@ impl Versioned {
                 }
             }
 
-            // 5. Per-head Steam interval compaction of UndoSlabBank under canonical lock order
-            //    `heads[0..SHARDS] -> graveyard -> undo.bank.write()`.
+            // 5. UndoSlabBank reclamation: background idle collection drops unreferenced sealed
+            //    segments using per-shard `shard.read()` scans (zero `HeadShard::write()` locks,
+            //    zero segment rewrites), whereas explicit `Full` collection runs full per-head
+            //    Steam interval compaction under `heads[0..SHARDS] -> graveyard -> undo.bank.write()`.
             if let Some(undo) = t.undo.get() {
-                let mut shard_guards: Vec<_> = t.heads.iter().map(|s| s.write()).collect();
-                let mut specs: Vec<PerHeadCompaction> = Vec::new();
-                let mut head_locations: Vec<(usize, Vec<u8>)> = Vec::new();
-                for (shard_idx, guard) in shard_guards.iter().enumerate() {
-                    for (key, head) in guard.iter() {
-                        if head.undo_head.is_none() {
-                            continue;
-                        }
-                        let cell_ts = match self.clock.resolve_head(head)? {
-                            Writer::Committed(ts) => Some(ts),
-                            Writer::Open(_) | Writer::Aborted => None,
+                match undo_mode {
+                    UndoCompaction::SealedOnly => {
+                        let sealed_bounds = {
+                            let bank = undo.bank.read();
+                            if bank.has_sealed_segments() {
+                                Some(bank.sealed_segment_bounds())
+                            } else {
+                                None
+                            }
                         };
-                        specs.push(PerHeadCompaction {
-                            head: head.undo_head,
-                            cell_ts,
-                            kept_count: head.older_len,
-                        });
-                        head_locations.push((shard_idx, key.to_vec()));
+                        if let Some(bounds) = sealed_bounds {
+                            let mut referenced: rustc_hash::FxHashSet<(usize, u32)> =
+                                rustc_hash::FxHashSet::default();
+                            for shard in &t.heads {
+                                if shard.len.load(Ordering::Acquire) == 0 {
+                                    continue;
+                                }
+                                let heads = shard.read();
+                                let mut bank_guard = None;
+                                for head in heads.values() {
+                                    if head.undo_head.is_some() {
+                                        let bank =
+                                            bank_guard.get_or_insert_with(|| undo.bank.read());
+                                        bank.mark_chain_segments(head.undo_head, &mut referenced)?;
+                                    }
+                                }
+                            }
+                            if let Some(gy) = t.graveyard.get() {
+                                gy.for_each_prev_handle(|handle| {
+                                    let bank = undo.bank.read();
+                                    bank.mark_chain_segments(handle, &mut referenced)
+                                })?;
+                            }
+                            let mut bank = undo.bank.write();
+                            let _ = bank.drop_unreferenced_sealed_segments(&referenced, &bounds);
+                        }
                     }
-                }
-                let head_spec_count = specs.len();
-                let mut compacted = false;
-                if let Some(gy) = t.graveyard.get() {
-                    gy.compact_with_lock(&mut specs, |all_specs| {
-                        let mut bank = undo.bank.write();
-                        let stats =
-                            bank.compact_for_per_head_snapshots(&open, visible, all_specs)?;
-                        compacted = !all_specs.is_empty() && stats.records_dropped > 0;
-                        Ok(())
-                    })?;
-                } else {
-                    let mut bank = undo.bank.write();
-                    let stats = bank.compact_for_per_head_snapshots(&open, visible, &mut specs)?;
-                    compacted = !specs.is_empty() && stats.records_dropped > 0;
-                }
-                if compacted {
-                    t.last_compacted_ts.fetch_max(visible, Ordering::Release);
-                }
+                    UndoCompaction::Full => {
+                        let has_undo = {
+                            let bank = undo.bank.read();
+                            bank.live_records() > 0 || bank.live_segments() > 0
+                        };
+                        if has_undo {
+                            let mut shard_guards: Vec<_> =
+                                t.heads.iter().map(|s| s.write()).collect();
+                            let mut specs: Vec<PerHeadCompaction> = Vec::new();
+                            let mut head_locations: Vec<(usize, Vec<u8>)> = Vec::new();
+                            for (shard_idx, guard) in shard_guards.iter().enumerate() {
+                                for (key, head) in guard.iter() {
+                                    if head.undo_head.is_none() {
+                                        continue;
+                                    }
+                                    let cell_ts = match self.clock.resolve_head(head)? {
+                                        Writer::Committed(ts) => Some(ts),
+                                        Writer::Open(_) | Writer::Aborted => None,
+                                    };
+                                    specs.push(PerHeadCompaction {
+                                        head: head.undo_head,
+                                        cell_ts,
+                                        kept_count: head.older_len,
+                                    });
+                                    head_locations.push((shard_idx, key.to_vec()));
+                                }
+                            }
+                            let head_spec_count = specs.len();
+                            let mut compacted = false;
+                            if let Some(gy) = t.graveyard.get() {
+                                gy.compact_with_lock(&mut specs, |all_specs| {
+                                    let mut bank = undo.bank.write();
+                                    let stats = bank.compact_for_per_head_snapshots(
+                                        &open, visible, all_specs,
+                                    )?;
+                                    compacted = !all_specs.is_empty() && stats.records_dropped > 0;
+                                    Ok(())
+                                })?;
+                            } else {
+                                let mut bank = undo.bank.write();
+                                let stats = bank
+                                    .compact_for_per_head_snapshots(&open, visible, &mut specs)?;
+                                compacted = !specs.is_empty() && stats.records_dropped > 0;
+                            }
+                            if compacted {
+                                t.last_compacted_ts.fetch_max(visible, Ordering::Release);
+                            }
 
-                for ((shard_idx, key), spec) in head_locations
-                    .iter()
-                    .zip(specs.iter().take(head_spec_count))
-                {
-                    if let Some(guard) = shard_guards.get_mut(*shard_idx) {
-                        if let Some(head) = guard.get_mut(key.as_slice()) {
-                            head.undo_head = spec.head;
-                            head.older_len = spec.kept_count;
+                            for ((shard_idx, key), spec) in head_locations
+                                .iter()
+                                .zip(specs.iter().take(head_spec_count))
+                            {
+                                if let Some(guard) = shard_guards.get_mut(*shard_idx) {
+                                    if let Some(head) = guard.get_mut(key.as_slice()) {
+                                        head.undo_head = spec.head;
+                                        head.older_len = spec.kept_count;
+                                    }
+                                }
+                            }
+                            drop(shard_guards);
                         }
                     }
                 }
-                drop(shard_guards);
             }
 
             // 6. Contract sparse head shards (CLRS §17.4.2) and clear `any_heads` when clean.

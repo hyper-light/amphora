@@ -508,16 +508,22 @@ async fn read_when_ready(
     request: &mut Request,
 ) -> Result<WakeRead, TlsIoError> {
     let mut look_began: Option<u64> = None;
+    let mut look_polls = 0u32;
     let looked = socket
         .look(|| {
             // Re-stamp on every poll of `look` so sibling session work between yields is never
             // charged to this turn's active CPU time.
+            look_polls = look_polls.saturating_add(1);
             look_began = Some(now_ns());
             take_ready(socket, peek)
         })
         .await;
     if let Some(read) = looked.map_err(TlsIoError::Socket)? {
-        request.found_since(look_began.unwrap_or_else(now_ns));
+        if look_polls > 1 {
+            request.found_after_yield(look_began.unwrap_or_else(now_ns));
+        } else {
+            request.found_since(look_began.unwrap_or_else(now_ns));
+        }
         return Ok(read);
     }
     loop {
@@ -602,6 +608,22 @@ impl Request {
         }
     }
 
+    /// The session found the request after yielding at least once inside `socket.look`, capturing
+    /// the shard's ready-queue delay behind earlier sibling sessions woken in the same wait.
+    fn found_after_yield(&mut self, began: u64) {
+        self.sent = false;
+        self.work_ns = 0;
+        self.queue_ns = 0;
+        self.poll_start_ns = None;
+        self.active = false;
+        if let Some(placement) = self.placement {
+            let (ready, _) = placement.ready_and_now_ns();
+            self.active = true;
+            self.queue_ns = began.saturating_sub(ready);
+            self.poll_start_ns = Some(began);
+        }
+    }
+
     /// Records that reply bytes for the current turn were flushed before parking.
     fn note_sent(&mut self) {
         self.sent = true;
@@ -638,13 +660,21 @@ impl Request {
             return fut.await;
         }
         let mut fut = std::pin::pin!(fut);
+        let mut yielded = false;
         std::future::poll_fn(|cx| {
             if self.poll_start_ns.is_none() {
-                self.poll_start_ns = Some(clock());
+                if yielded && let Some(placement) = self.placement {
+                    let (ready, start) = placement.ready_and_now_ns();
+                    self.queue_ns = self.queue_ns.saturating_add(start.saturating_sub(ready));
+                    self.poll_start_ns = Some(start);
+                } else {
+                    self.poll_start_ns = Some(clock());
+                }
             }
             match fut.as_mut().poll(cx) {
                 Poll::Ready(out) => Poll::Ready(out),
                 Poll::Pending => {
+                    yielded = true;
                     self.pause_at(clock());
                     Poll::Pending
                 }
