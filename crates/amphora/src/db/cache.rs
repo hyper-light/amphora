@@ -106,6 +106,7 @@ impl StatementMap {
             text: slot.text,
             statement: slot.statement,
             validated: slot.validated,
+            taken_epoch: 0,
         })
     }
 
@@ -177,8 +178,18 @@ struct State {
     /// Connection schema generation matching `schema` (`0` when unset or aligned without a
     /// connection generation).
     schema_gen: u64,
+    /// Monotonic mutation epoch bumped on every statement checkout, admission, eviction, or
+    /// schema reset (`0` reserved for "no epoch match").
+    epoch: u64,
 }
 impl State {
+    #[inline]
+    fn bump_epoch(&mut self) -> u64 {
+        let next = self.epoch.wrapping_add(1);
+        self.epoch = if next == 0 { 1 } else { next };
+        self.epoch
+    }
+
     /// Takes `sql`'s statement out with its kept text and mark, checking the O(1) MRU hot slot
     /// before touching the hash map or slab.
     #[inline]
@@ -189,20 +200,22 @@ impl State {
             .as_ref()
             .is_some_and(|hot| hot.text.as_ref() == sql)
         {
-            let taken = self.statements.mru.take().ok_or(Error::Accounting)?;
+            let mut taken = self.statements.mru.take().ok_or(Error::Accounting)?;
             self.sql_bytes = self
                 .sql_bytes
                 .checked_sub(taken.text.len())
                 .ok_or(Error::Accounting)?;
+            taken.taken_epoch = self.bump_epoch();
             return Ok(Some(taken));
         }
-        let Some(taken) = self.statements.remove_from_slots(sql)? else {
+        let Some(mut taken) = self.statements.remove_from_slots(sql)? else {
             return Ok(None);
         };
         self.sql_bytes = self
             .sql_bytes
             .checked_sub(taken.text.len())
             .ok_or(Error::Accounting)?;
+        taken.taken_epoch = self.bump_epoch();
         Ok(Some(taken))
     }
 
@@ -228,24 +241,34 @@ impl State {
     fn admit(
         &mut self,
         sql: &str,
-        text: Option<Arc<str>>,
+        cached: Option<(Arc<str>, u64)>,
         statement: Box<Statement>,
         validated: bool,
         limits: Limits,
         retired: &mut Vec<Taken>,
     ) -> Result<()> {
-        // Ultra-fast steady-state return: repeated query returning directly to an empty MRU slot
-        // with no older entries incurs 0 SipHash, 0 map probes, 0 Arc clones, and 0 Vec allocs.
-        if self.statements.mru.is_none() && self.statements.index.is_empty() {
+        let (text, taken_epoch) = match cached {
+            Some((text, epoch)) => (Some(text), epoch),
+            None => (None, 0),
+        };
+        // O(1) steady-state return: when `mru` is empty and either no older statements exist in
+        // `index` OR the cache epoch is unchanged since this exact entry was checked out (proving
+        // `sql` is disjoint from `index` even when setup/other queries sit in `index`), return it
+        // directly to `mru` with 0 SipHash, 0 map probes, 0 Arc clones, and 0 Vec allocs.
+        if self.statements.mru.is_none()
+            && (self.statements.index.is_empty() || (taken_epoch != 0 && self.epoch == taken_epoch))
+        {
             let bytes = self
                 .sql_bytes
                 .checked_add(sql.len())
                 .ok_or(Error::Accounting)?;
-            if self.statements.live_slots == 0 && limits.entries >= 1 && bytes <= limits.sql_bytes {
+            if self.statements.len() < limits.entries && bytes <= limits.sql_bytes {
+                self.bump_epoch();
                 self.statements.mru = Some(Taken {
                     text: text.unwrap_or_else(|| Arc::from(sql)),
                     statement,
                     validated,
+                    taken_epoch: 0,
                 });
                 self.sql_bytes = bytes;
                 return Ok(());
@@ -266,10 +289,12 @@ impl State {
                 .checked_add(sql.len())
                 .ok_or(Error::Accounting)?;
             if self.statements.len() < limits.entries && bytes <= limits.sql_bytes {
+                self.bump_epoch();
                 self.statements.mru = Some(Taken {
                     text: text.unwrap_or_else(|| Arc::from(sql)),
                     statement,
                     validated,
+                    taken_epoch: 0,
                 });
                 self.sql_bytes = bytes;
                 return Ok(());
@@ -286,12 +311,13 @@ impl State {
 }
 
 /// A statement taken out of the cache: the text it was kept under (handed back to
-/// [`Cache::put`] so a return keys it without copying the text again), the statement, and its
-/// validation mark.
+/// [`Cache::put`] so a return keys it without copying the text again), the statement, its
+/// validation mark, and the cache epoch at checkout for O(1) uncontended return.
 pub(super) struct Taken {
     pub(super) text: Arc<str>,
     pub(super) statement: Box<Statement>,
     pub(super) validated: bool,
+    pub(super) taken_epoch: u64,
 }
 
 #[derive(Default)]
@@ -394,7 +420,14 @@ impl Cache {
         {
             let mut state = self.locked()?;
             previous = state.align(current, 0);
-            state.admit(sql, text, statement, validated, self.limits, &mut retired)?;
+            state.admit(
+                sql,
+                text.map(|t| (t, 0)),
+                statement,
+                validated,
+                self.limits,
+                &mut retired,
+            )?;
         }
         // Finalization can touch the engine; no engine work happens while holding the mutex.
         drop(retired);
@@ -406,7 +439,7 @@ impl Cache {
     pub(super) fn put_for_conn(
         &self,
         sql: &str,
-        text: Option<Arc<str>>,
+        cached: Option<(Arc<str>, u64)>,
         mut statement: Box<Statement>,
         validated: bool,
         prepared_gen: u64,
@@ -420,8 +453,10 @@ impl Cache {
             drop(statement);
             return Ok(());
         }
-        statement.reset().map_err(|e| Error::Reset(e.to_string()))?;
-        statement.clear_bindings();
+        if !statement.is_clean_for_cache_return() {
+            statement.reset().map_err(|e| Error::Reset(e.to_string()))?;
+            statement.clear_bindings();
+        }
         if self.limits.entries == 0 || sql.len() > self.limits.sql_bytes {
             let needs_align = self.locked()?.schema_gen != cur_gen;
             if needs_align {
@@ -435,7 +470,7 @@ impl Cache {
         {
             let mut state = self.locked()?;
             if state.schema_gen == cur_gen {
-                state.admit(sql, text, statement, validated, self.limits, &mut retired)?;
+                state.admit(sql, cached, statement, validated, self.limits, &mut retired)?;
                 drop(state);
                 drop(retired);
                 return Ok(());
@@ -452,7 +487,7 @@ impl Cache {
         {
             let mut state = self.locked()?;
             previous = state.align(&current, stable_gen);
-            state.admit(sql, text, statement, validated, self.limits, &mut retired)?;
+            state.admit(sql, cached, statement, validated, self.limits, &mut retired)?;
         }
         drop(retired);
         drop(previous);
@@ -626,7 +661,7 @@ mod tests {
         cache.put_for_conn(sql_a, None, nested_stmt, false, gen2, &db.conn)?;
         cache.put_for_conn(
             sql_a,
-            Some(outer.text),
+            Some((outer.text, outer.taken_epoch)),
             outer.statement,
             outer.validated,
             gen2,
@@ -638,7 +673,7 @@ mod tests {
         assert!(back.validated);
         cache.put_for_conn(
             sql_a,
-            Some(back.text),
+            Some((back.text, back.taken_epoch)),
             back.statement,
             back.validated,
             gen2,
@@ -656,12 +691,28 @@ mod tests {
             gen2,
             &db.conn,
         )?;
+        // O(1) epoch-matched MRU round-trip while older entries live in `index`.
+        assert!(!cache.locked()?.statements.index.is_empty());
+        let (_, hot_b) = cache.take_for_conn(sql_b, &db.conn)?;
+        let hot_b = hot_b.ok_or_else(|| anyhow::anyhow!("MRU hit with populated index missing"))?;
+        assert_ne!(hot_b.taken_epoch, 0);
+        assert_eq!(cache.locked()?.epoch, hot_b.taken_epoch);
+        cache.put_for_conn(
+            sql_b,
+            Some((hot_b.text, hot_b.taken_epoch)),
+            hot_b.statement,
+            hot_b.validated,
+            gen2,
+            &db.conn,
+        )?;
+        assert_eq!(cache.locked()?.statements.len(), 2);
+        assert_eq!(cache.locked()?.statements.index.len(), 1);
         // Touch sql_a so sql_b becomes LRU and gets evicted by sql_c.
         let (_, hit_a) = cache.take_for_conn(sql_a, &db.conn)?;
         let hit_a = hit_a.ok_or_else(|| anyhow::anyhow!("slab hit missing"))?;
         cache.put_for_conn(
             sql_a,
-            Some(hit_a.text),
+            Some((hit_a.text, hit_a.taken_epoch)),
             hit_a.statement,
             hit_a.validated,
             gen2,
