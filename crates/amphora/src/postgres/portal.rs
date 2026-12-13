@@ -615,6 +615,13 @@ pub(super) struct TxnStepRange {
     has_sync: bool,
 }
 
+/// Borrowed pre-parsed `Bind` payload for one inner step of a buffered `TxnPlan`.
+struct TxnStepBind<'a> {
+    stmt_bytes: &'a [u8],
+    values: Values<'a>,
+    describe: bool,
+}
+
 /// Reusable scratch owned by [`Executor`] for complete-buffered `TxnPlan` step offsets,
 /// persistently charged for its exact backing capacity (`AC-MB.1.2`).
 #[derive(Default)]
@@ -7392,17 +7399,14 @@ impl Executor {
                 .prepared
                 .get(prepared_id)
                 .and_then(Prepared::paired_kind);
+            let bind = TxnStepBind {
+                stmt_bytes,
+                values: step_values,
+                describe: step.describe,
+            };
             match kind {
                 Some(PairedKind::Select(id)) => {
-                    match exec.run_txn_plan_select(
-                        prepared_id,
-                        id,
-                        stmt_bytes,
-                        step_values,
-                        step.describe,
-                        step_schema_gen,
-                        out,
-                    ) {
+                    match exec.run_txn_plan_select(prepared_id, id, bind, step_schema_gen, out) {
                         Ok(()) => {
                             if step.has_sync {
                                 out.extend_from_slice(&wire::READY_FOR_QUERY_TX);
@@ -7420,9 +7424,7 @@ impl Executor {
                         prepared_id,
                         command,
                         id,
-                        stmt_bytes,
-                        step_values,
-                        step.describe,
+                        bind,
                         step_schema_gen,
                         out,
                     ) {
@@ -7499,12 +7501,15 @@ impl Executor {
         &mut self,
         prepared_id: PreparedId,
         id: NodeId,
-        stmt_bytes: &[u8],
-        mut values: Values<'_>,
-        describe: bool,
+        bind: TxnStepBind<'_>,
         schema_gen: u64,
         out: &mut Vec<u8>,
     ) -> Result<(), PgError> {
+        let TxnStepBind {
+            stmt_bytes,
+            mut values,
+            describe,
+        } = bind;
         let (param_formats, _count) =
             self.bind_header_bytes(stmt_bytes, prepared_id, &mut values)?;
         let values_after_header = values;
@@ -7668,12 +7673,15 @@ impl Executor {
         prepared_id: PreparedId,
         command: Command,
         id: NodeId,
-        stmt_bytes: &[u8],
-        mut values: Values<'_>,
-        describe: bool,
+        bind: TxnStepBind<'_>,
         schema_gen: u64,
         out: &mut Vec<u8>,
     ) -> Result<(), Stop> {
+        let TxnStepBind {
+            stmt_bytes,
+            mut values,
+            describe,
+        } = bind;
         let (param_formats, _count) =
             self.bind_header_bytes(stmt_bytes, prepared_id, &mut values)?;
         let values_after_header = values;

@@ -757,18 +757,23 @@ impl FastInnerCache {
     }
 }
 
+/// Scratch buffer capacity: holds any cell up to `page::MAX_CELL` bytes placed at its
+/// in-page 8-byte alignment offset (`rem = start & 7`) and rounded up to whole 8-byte words
+/// for zero-shift [`ReadSnapshot::read_bytes_aligned`] copies.
+const SCRATCH_BUF_LEN: usize = (page::MAX_CELL + 7).div_ceil(8) * 8;
+
 /// Reusable key/value scratch buffers owned inline by [`Descender`] to avoid 1–2 KiB stack
 /// zero-fills and heap allocations on every optimistic descent, leaf lookup, and direct leaf write.
 struct ScratchBufs {
-    key: [u8; page::MAX_CELL],
-    val: [u8; page::MAX_CELL],
+    key: [u8; SCRATCH_BUF_LEN],
+    val: [u8; SCRATCH_BUF_LEN],
 }
 
 impl Default for ScratchBufs {
     fn default() -> Self {
         Self {
-            key: [0u8; page::MAX_CELL],
-            val: [0u8; page::MAX_CELL],
+            key: [0u8; SCRATCH_BUF_LEN],
+            val: [0u8; SCRATCH_BUF_LEN],
         }
     }
 }
@@ -830,7 +835,7 @@ impl Descender {
     }
 
     #[inline]
-    fn scratch_mut(&mut self) -> (&mut [u8; page::MAX_CELL], &mut [u8; page::MAX_CELL]) {
+    fn scratch_mut(&mut self) -> (&mut [u8; SCRATCH_BUF_LEN], &mut [u8; SCRATCH_BUF_LEN]) {
         (&mut self.scratch.key, &mut self.scratch.val)
     }
 
@@ -1288,7 +1293,7 @@ fn snap_slot_offset(snap: &ReadSnapshot<'_>, i: usize) -> std::result::Result<us
 fn snap_key_at(
     snap: &ReadSnapshot<'_>,
     at: usize,
-    key_buf: &mut [u8; page::MAX_CELL],
+    key_buf: &mut [u8; SCRATCH_BUF_LEN],
 ) -> std::result::Result<(page::Flags, usize, usize), ReadRefused> {
     let hdr = snap_u16(snap, at)?;
     let flags = page::Flags::from_bits(hdr);
@@ -1317,7 +1322,7 @@ fn optimistic_inner_step(
     snap: &ReadSnapshot<'_>,
     key: &[u8],
     cmp: Compare<'_>,
-    key_buf: &mut [u8; page::MAX_CELL],
+    key_buf: &mut [u8; SCRATCH_BUF_LEN],
 ) -> std::result::Result<InnerStep, ReadRefused> {
     let hdr = snap_header(snap)?;
     if hdr.kind != KIND_LEAF && hdr.kind != KIND_INNER {
@@ -1429,6 +1434,7 @@ enum LeafProbe {
     Cell {
         flags: page::Flags,
         inline_writer: Option<u64>,
+        val_start: usize,
         val_len: usize,
     },
 }
@@ -1440,8 +1446,8 @@ fn optimistic_leaf_lookup(
     snap: &ReadSnapshot<'_>,
     key: &[u8],
     cmp: Compare<'_>,
-    key_buf: &mut [u8; page::MAX_CELL],
-    val_buf: &mut [u8; page::MAX_CELL],
+    key_buf: &mut [u8; SCRATCH_BUF_LEN],
+    val_buf: &mut [u8; SCRATCH_BUF_LEN],
 ) -> std::result::Result<LeafProbe, ReadRefused> {
     let hdr = snap_header(snap)?;
     if hdr.kind != KIND_LEAF || hdr.level != 0 {
@@ -1474,6 +1480,7 @@ fn optimistic_leaf_lookup(
                     return Ok(LeafProbe::Cell {
                         flags,
                         inline_writer: None,
+                        val_start: 0,
                         val_len: 0,
                     });
                 }
@@ -1495,12 +1502,11 @@ fn optimistic_leaf_lookup(
                 if vend > page::PAGE_SIZE {
                     return Err(ReadRefused::Changed);
                 }
-                if vlen > 0 {
-                    snap.read_bytes(vstart..vend, val_buf)?;
-                }
+                let val_start = snap_copy_value(snap, vstart, vlen, val_buf)?;
                 return Ok(LeafProbe::Cell {
                     flags,
                     inline_writer,
+                    val_start,
                     val_len: vlen,
                 });
             }
@@ -1518,7 +1524,7 @@ fn snap_cmp_key_bytes(
     at: usize,
     target: &[u8],
     target_u64: Option<u64>,
-    key_buf: &mut [u8; page::MAX_CELL],
+    key_buf: &mut [u8; SCRATCH_BUF_LEN],
 ) -> std::result::Result<(page::Flags, Order, usize), ReadRefused> {
     let hdr = snap.read_u16(at)?;
     let flags = page::Flags::from_bits(hdr);
@@ -1537,8 +1543,10 @@ fn snap_cmp_key_bytes(
             return Ok((flags, cell_be.cmp(&target_be), end));
         }
     }
-    snap.read_bytes(start..end, key_buf)?;
-    let cell_key = key_buf.get(..klen).ok_or(ReadRefused::OutOfFrame)?;
+    let rem = snap.read_bytes_aligned(start, klen, key_buf)?;
+    let cell_key = key_buf
+        .get(rem..rem.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?)
+        .ok_or(ReadRefused::OutOfFrame)?;
     Ok((flags, cell_key.cmp(target), end))
 }
 
@@ -1548,7 +1556,7 @@ fn snap_cmp_key_bytes(
 fn optimistic_inner_step_bytes(
     snap: &ReadSnapshot<'_>,
     key: &[u8],
-    key_buf: &mut [u8; page::MAX_CELL],
+    key_buf: &mut [u8; SCRATCH_BUF_LEN],
 ) -> std::result::Result<InnerStep, ReadRefused> {
     let hdr = snap_header(snap)?;
     if (hdr.kind != KIND_LEAF && hdr.kind != KIND_INNER) || hdr.count > PAGE_MAX_SLOTS {
@@ -1616,14 +1624,15 @@ fn optimistic_inner_step_bytes(
 fn optimistic_leaf_lookup_bytes(
     snap: &ReadSnapshot<'_>,
     key: &[u8],
-    key_buf: &mut [u8; page::MAX_CELL],
-    val_buf: &mut [u8; page::MAX_CELL],
+    key_buf: &mut [u8; SCRATCH_BUF_LEN],
+    val_buf: &mut [u8; SCRATCH_BUF_LEN],
 ) -> std::result::Result<LeafProbe, ReadRefused> {
     if let Ok(arr) = <[u8; 8]>::try_from(key) {
         return optimistic_leaf_lookup_bytes_u64(
             snap,
             u64::from_be_bytes(arr),
             Fences::default(),
+            None,
             key_buf,
             val_buf,
         );
@@ -1654,6 +1663,7 @@ fn optimistic_leaf_lookup_bytes(
                     return Ok(LeafProbe::Cell {
                         flags,
                         inline_writer: None,
+                        val_start: 0,
                         val_len: 0,
                     });
                 }
@@ -1675,12 +1685,11 @@ fn optimistic_leaf_lookup_bytes(
                 if vend > page::PAGE_SIZE {
                     return Err(ReadRefused::Changed);
                 }
-                if vlen > 0 {
-                    snap.read_bytes(vstart..vend, val_buf)?;
-                }
+                let val_start = snap_copy_value(snap, vstart, vlen, val_buf)?;
                 return Ok(LeafProbe::Cell {
                     flags,
                     inline_writer,
+                    val_start,
                     val_len: vlen,
                 });
             }
@@ -1698,8 +1707,9 @@ fn optimistic_leaf_lookup_bytes_u64(
     snap: &ReadSnapshot<'_>,
     target_be: u64,
     fences: Fences,
-    key_buf: &mut [u8; page::MAX_CELL],
-    val_buf: &mut [u8; page::MAX_CELL],
+    max_col_prefix: Option<usize>,
+    key_buf: &mut [u8; SCRATCH_BUF_LEN],
+    val_buf: &mut [u8; SCRATCH_BUF_LEN],
 ) -> std::result::Result<LeafProbe, ReadRefused> {
     let hdr = snap_header_unvalidated(snap)?;
     if hdr.kind != KIND_LEAF || hdr.level != 0 || hdr.count > PAGE_MAX_SLOTS {
@@ -1709,7 +1719,7 @@ fn optimistic_leaf_lookup_bytes_u64(
         .low
         .zip(fences.high)
         .and_then(|(lo, hi)| interpolate_index(target_be, lo, hi, hdr.count));
-    let check_high_key = |key_buf: &mut [u8; page::MAX_CELL]| -> std::result::Result<(bool, Option<u64>), ReadRefused> {
+    let check_high_key = |key_buf: &mut [u8; SCRATCH_BUF_LEN]| -> std::result::Result<(bool, Option<u64>), ReadRefused> {
         if hdr.high_off == 0 {
             return Ok((false, None));
         }
@@ -1724,8 +1734,10 @@ fn optimistic_leaf_lookup_bytes_u64(
             if klen > page::MAX_CELL || end > page::PAGE_SIZE {
                 return Err(ReadRefused::Changed);
             }
-            snap.read_bytes(start..end, key_buf)?;
-            let cell_key = key_buf.get(..klen).ok_or(ReadRefused::OutOfFrame)?;
+            let rem = snap.read_bytes_aligned(start, klen, key_buf)?;
+            let cell_key = key_buf
+                .get(rem..rem.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?)
+                .ok_or(ReadRefused::OutOfFrame)?;
             (cell_key.cmp(&target_be.to_be_bytes()), None)
         };
         Ok((ord != Order::Greater, high_fence))
@@ -1760,8 +1772,10 @@ fn optimistic_leaf_lookup_bytes_u64(
         let ord = if klen == 8 {
             snap.read_u64_be(start)?.cmp(&target_be)
         } else {
-            snap.read_bytes(start..end, key_buf)?;
-            let cell_key = key_buf.get(..klen).ok_or(ReadRefused::OutOfFrame)?;
+            let rem = snap.read_bytes_aligned(start, klen, key_buf)?;
+            let cell_key = key_buf
+                .get(rem..rem.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?)
+                .ok_or(ReadRefused::OutOfFrame)?;
             cell_key.cmp(&target_be.to_be_bytes())
         };
         if ord == Order::Equal {
@@ -1784,6 +1798,7 @@ fn optimistic_leaf_lookup_bytes_u64(
         return Ok(LeafProbe::Cell {
             flags,
             inline_writer: None,
+            val_start: 0,
             val_len: 0,
         });
     }
@@ -1805,12 +1820,33 @@ fn optimistic_leaf_lookup_bytes_u64(
     if vend > page::PAGE_SIZE {
         return Err(ReadRefused::Changed);
     }
-    snap_copy_value(snap, vstart, vlen, val_buf)?;
+    let (val_start, val_len) = if let Some(max_col) = max_col_prefix {
+        // Overflow detection (`overflow::continues`) relies on `cell_value.len() == inline_len(key)`.
+        // Only prefix-copy cells strictly shorter than `inline_len` for an 8-byte rowid key so
+        // overflow cells copy their full inline length and trigger standard VDBE reassembly.
+        let inline_cap = super::overflow::inline_len(&[0u8; 8]).unwrap_or(0);
+        if vlen < inline_cap && vlen > 0 {
+            snap_copy_value_prefix(snap, vstart, vlen, max_col, val_buf)?
+        } else {
+            (snap_copy_value(snap, vstart, vlen, val_buf)?, vlen)
+        }
+    } else {
+        (snap_copy_value(snap, vstart, vlen, val_buf)?, vlen)
+    };
     Ok(LeafProbe::Cell {
         flags,
         inline_writer,
-        val_len: vlen,
+        val_start,
+        val_len,
     })
+}
+
+/// Target lookup key for a verified 2-column ascending `BINARY` SQLite secondary index
+/// (`[col0, rowid]`), used to compare index keys directly without [`super::cursor::KeyOrder`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SecondaryTarget<'a> {
+    Int(i64),
+    Text(&'a str),
 }
 
 /// Outcome of matching one index cell key against a secondary-index point lookup predicate.
@@ -1841,38 +1877,288 @@ enum SecondaryLeafStep {
     MoveRight(Option<u64>),
 }
 
-fn optimistic_secondary_prefix_probe(
+/// Reads the key and flags of the cell at `at` into `key_buf[rem..rem + klen]` using zero-shift
+/// aligned word loads and zero intermediate seqlock fences. Callers must either run pure,
+/// side-effect-free inspection guarded by `try_read_optimistic`'s final `snap.finish()`, or call
+/// `snap.validate()?` before invoking any side-effectful comparator.
+#[inline]
+fn snap_key_slice_unvalidated(
     snap: &ReadSnapshot<'_>,
+    at: usize,
+    key_buf: &mut [u8; SCRATCH_BUF_LEN],
+) -> std::result::Result<(page::Flags, usize, usize, usize), ReadRefused> {
+    let hdr = snap.read_u16(at)?;
+    let flags = page::Flags::from_bits(hdr);
+    let klen = usize::from(hdr & KEY_LEN_MASK);
+    if klen > page::MAX_CELL {
+        return Err(ReadRefused::Changed);
+    }
+    let start = at.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
+    let end = start.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?;
+    if end > page::PAGE_SIZE {
+        return Err(ReadRefused::Changed);
+    }
+    let rem = snap.read_bytes_aligned(start, klen, key_buf)?;
+    Ok((flags, rem, klen, end))
+}
+
+/// Decodes a SQLite big-endian signed integer column body for serial type `st` (`1..=6 | 8 | 9`).
+#[inline]
+fn decode_index_int_col(st: usize, body: &[u8]) -> Option<(i64, usize)> {
+    match st {
+        8 => Some((0, 0)),
+        9 => Some((1, 0)),
+        1 => {
+            let b = *body.first()?;
+            Some((i64::from(i8::from_be_bytes([b])), 1))
+        }
+        2 => {
+            let arr: [u8; 2] = body.get(..2)?.try_into().ok()?;
+            Some((i64::from(i16::from_be_bytes(arr)), 2))
+        }
+        3 => {
+            let [b0, b1, b2] = <[u8; 3]>::try_from(body.get(..3)?).ok()?;
+            let sign = if (b0 & 0x80) != 0 { 0xff } else { 0x00 };
+            Some((i64::from(i32::from_be_bytes([sign, b0, b1, b2])), 3))
+        }
+        4 => {
+            let arr: [u8; 4] = body.get(..4)?.try_into().ok()?;
+            Some((i64::from(i32::from_be_bytes(arr)), 4))
+        }
+        5 => {
+            let [b0, b1, b2, b3, b4, b5] = <[u8; 6]>::try_from(body.get(..6)?).ok()?;
+            let sign = if (b0 & 0x80) != 0 { 0xff } else { 0x00 };
+            Some((i64::from_be_bytes([sign, sign, b0, b1, b2, b3, b4, b5]), 6))
+        }
+        6 => {
+            let arr: [u8; 8] = body.get(..8)?.try_into().ok()?;
+            Some((i64::from_be_bytes(arr), 8))
+        }
+        _ => None,
+    }
+}
+
+/// Pure, panic-free fast comparator computing `cell_key.cmp([target, i64::MIN])` under SQLite's
+/// ascending `BINARY` record ordering (`NULL < INT/REAL < TEXT < BLOB`). Returns `None` on
+/// multi-byte record headers, `REAL` vs `INTEGER` (`st0 == 7`), reserved/non-integer rowid serial
+/// types, or malformed/torn bytes so callers validate the snapshot and fall back cleanly to
+/// [`Compare`].
+#[inline]
+fn cmp_secondary_probe_fast(cell_key: &[u8], target: SecondaryTarget<'_>) -> Option<Order> {
+    let &hdr_byte = cell_key.first()?;
+    if !(3..0x80).contains(&hdr_byte) {
+        return None;
+    }
+    let hdr_len = usize::from(hdr_byte);
+    if hdr_len > cell_key.len() {
+        return None;
+    }
+    let &b1 = cell_key.get(1)?;
+    let (st0, pos) = if b1 < 0x80 {
+        (usize::from(b1), 2usize)
+    } else {
+        let &b2 = cell_key.get(2)?;
+        if b2 >= 0x80 {
+            return None;
+        }
+        (((usize::from(b1 & 0x7f)) << 7) | usize::from(b2), 3usize)
+    };
+    if pos.checked_add(1)? != hdr_len {
+        return None;
+    }
+    let &st1_byte = cell_key.get(pos)?;
+    if !matches!(st1_byte, 1..=6 | 8 | 9) {
+        return None;
+    }
+    let body = cell_key.get(hdr_len..)?;
+    match target {
+        SecondaryTarget::Int(want) => {
+            if st0 == 0 {
+                return Some(Order::Less);
+            }
+            if st0 == 7 {
+                return None;
+            }
+            if st0 >= 12 {
+                return Some(Order::Greater);
+            }
+            let (val, width) = decode_index_int_col(st0, body)?;
+            match val.cmp(&want) {
+                Order::Less => Some(Order::Less),
+                Order::Greater => Some(Order::Greater),
+                Order::Equal => {
+                    if st1_byte != 6 {
+                        Some(Order::Greater)
+                    } else {
+                        let arr: [u8; 8] =
+                            body.get(width..width.checked_add(8)?)?.try_into().ok()?;
+                        if i64::from_be_bytes(arr) == i64::MIN {
+                            Some(Order::Equal)
+                        } else {
+                            Some(Order::Greater)
+                        }
+                    }
+                }
+            }
+        }
+        SecondaryTarget::Text(want) => {
+            if st0 <= 9 {
+                return Some(Order::Less);
+            }
+            if st0 < 12 {
+                return None;
+            }
+            if (st0 & 1) == 0 {
+                return Some(Order::Greater);
+            }
+            let text_len = st0.checked_sub(13)? >> 1;
+            let cell_text = body.get(..text_len)?;
+            match cell_text.cmp(want.as_bytes()) {
+                Order::Less => Some(Order::Less),
+                Order::Greater => Some(Order::Greater),
+                Order::Equal => {
+                    if st1_byte != 6 {
+                        Some(Order::Greater)
+                    } else {
+                        let arr: [u8; 8] = body
+                            .get(text_len..text_len.checked_add(8)?)?
+                            .try_into()
+                            .ok()?;
+                        if i64::from_be_bytes(arr) == i64::MIN {
+                            Some(Order::Equal)
+                        } else {
+                            Some(Order::Greater)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compares `cell_key` against `[target, i64::MIN]` (`probe_min_key`), validating `snap` before
+/// calling fallback `cmp` whenever `cmp_secondary_probe_fast` declines.
+#[inline]
+fn cmp_secondary_cell(
+    snap: &ReadSnapshot<'_>,
+    cell_key: &[u8],
+    target: SecondaryTarget<'_>,
     probe_min_key: &[u8],
     cmp: Compare<'_>,
-    key_buf: &mut [u8; page::MAX_CELL],
-    match_key: &mut impl FnMut(&[u8]) -> PrefixMatch,
-) -> std::result::Result<SecondaryLeafStep, ReadRefused> {
-    let hdr = snap_header(snap)?;
-    if hdr.kind != KIND_LEAF || hdr.level != 0 {
+) -> std::result::Result<Order, ReadRefused> {
+    if let Some(ord) = cmp_secondary_probe_fast(cell_key, target) {
+        return Ok(ord);
+    }
+    snap.validate()?;
+    Ok(cmp(cell_key, probe_min_key))
+}
+
+/// Optimistic inner-page routing for verified 2-column ascending `BINARY` secondary indexes:
+/// zero intermediate seqlock fences and zero `KeyOrder::order` overhead on the common path.
+#[inline]
+fn optimistic_inner_step_secondary(
+    snap: &ReadSnapshot<'_>,
+    target: SecondaryTarget<'_>,
+    probe_min_key: &[u8],
+    cmp: Compare<'_>,
+    key_buf: &mut [u8; SCRATCH_BUF_LEN],
+) -> std::result::Result<InnerStep, ReadRefused> {
+    let hdr = snap_header_unvalidated(snap)?;
+    if (hdr.kind != KIND_LEAF && hdr.kind != KIND_INNER) || hdr.count > PAGE_MAX_SLOTS {
         return Err(ReadRefused::Changed);
     }
     if hdr.high_off != 0 {
-        let (_, hlen, _) = snap_key_at(snap, hdr.high_off, key_buf)?;
-        let high = key_buf.get(..hlen).ok_or(ReadRefused::OutOfFrame)?;
-        if cmp(probe_min_key, high) != Order::Less {
+        let (_, hrem, hlen, _) = snap_key_slice_unvalidated(snap, hdr.high_off, key_buf)?;
+        let high = key_buf
+            .get(hrem..hrem.checked_add(hlen).ok_or(ReadRefused::OutOfFrame)?)
+            .ok_or(ReadRefused::OutOfFrame)?;
+        // `ord` is `high.cmp(probe_min_key)`; move right iff `probe_min_key >= high` (`high <= probe_min_key`).
+        if cmp_secondary_cell(snap, high, target, probe_min_key, cmp)? != Order::Greater {
+            return Ok(InnerStep::MoveRight(hdr.right));
+        }
+    }
+    if hdr.level == 0 {
+        return Ok(InnerStep::AtLeaf);
+    }
+    if hdr.kind != KIND_INNER {
+        return Err(ReadRefused::Changed);
+    }
+    let (mut lo, mut hi) = (0usize, hdr.count);
+    while lo < hi {
+        let mid = hi
+            .checked_sub(lo)
+            .and_then(|d| lo.checked_add(d >> 1))
+            .ok_or(ReadRefused::OutOfFrame)?;
+        let cell_off = snap_slot_offset(snap, mid)?;
+        let (_, krem, klen, key_end) = snap_key_slice_unvalidated(snap, cell_off, key_buf)?;
+        let cell_key = key_buf
+            .get(krem..krem.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?)
+            .ok_or(ReadRefused::OutOfFrame)?;
+        match cmp_secondary_cell(snap, cell_key, target, probe_min_key, cmp)? {
+            Order::Less => lo = mid.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
+            Order::Greater => hi = mid,
+            Order::Equal => {
+                let child = snap.read_u64_le(key_end)?;
+                return Ok(InnerStep::Child {
+                    child,
+                    level: hdr.level,
+                });
+            }
+        }
+    }
+    let child = if lo == 0 {
+        hdr.first
+    } else {
+        let prev = lo.checked_sub(1).ok_or(ReadRefused::OutOfFrame)?;
+        let cell_off = snap_slot_offset(snap, prev)?;
+        let cell_hdr = snap.read_u16(cell_off)?;
+        let klen = usize::from(cell_hdr & KEY_LEN_MASK);
+        let key_end = cell_off
+            .checked_add(2)
+            .and_then(|s| s.checked_add(klen))
+            .ok_or(ReadRefused::OutOfFrame)?;
+        snap.read_u64_le(key_end)?
+    };
+    Ok(InnerStep::Child {
+        child,
+        level: hdr.level,
+    })
+}
+
+fn optimistic_secondary_prefix_probe(
+    snap: &ReadSnapshot<'_>,
+    target: SecondaryTarget<'_>,
+    probe_min_key: &[u8],
+    cmp: Compare<'_>,
+    key_buf: &mut [u8; SCRATCH_BUF_LEN],
+    match_key: &mut impl FnMut(&[u8]) -> PrefixMatch,
+) -> std::result::Result<SecondaryLeafStep, ReadRefused> {
+    let hdr = snap_header_unvalidated(snap)?;
+    if hdr.kind != KIND_LEAF || hdr.level != 0 || hdr.count > PAGE_MAX_SLOTS {
+        return Err(ReadRefused::Changed);
+    }
+    if hdr.high_off != 0 {
+        let (_, hrem, hlen, _) = snap_key_slice_unvalidated(snap, hdr.high_off, key_buf)?;
+        let high = key_buf
+            .get(hrem..hrem.checked_add(hlen).ok_or(ReadRefused::OutOfFrame)?)
+            .ok_or(ReadRefused::OutOfFrame)?;
+        if cmp_secondary_cell(snap, high, target, probe_min_key, cmp)? != Order::Greater {
             return Ok(SecondaryLeafStep::MoveRight(hdr.right));
         }
     }
     // Lower-bound binary search for the first slot with `cell_key >= probe_min_key`.
     let (mut lo, mut hi) = (0usize, hdr.count);
     while lo < hi {
-        let mid = lo
-            .checked_add(
-                hi.checked_sub(lo)
-                    .and_then(|d| d.checked_div(2))
-                    .ok_or(ReadRefused::OutOfFrame)?,
-            )
+        let mid = hi
+            .checked_sub(lo)
+            .and_then(|d| lo.checked_add(d >> 1))
             .ok_or(ReadRefused::OutOfFrame)?;
         let cell_off = snap_slot_offset(snap, mid)?;
-        let (_, klen, _) = snap_key_at(snap, cell_off, key_buf)?;
-        let cell_key = key_buf.get(..klen).ok_or(ReadRefused::OutOfFrame)?;
-        match cmp(cell_key, probe_min_key) {
+        let (_, krem, klen, _) = snap_key_slice_unvalidated(snap, cell_off, key_buf)?;
+        let cell_key = key_buf
+            .get(krem..krem.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?)
+            .ok_or(ReadRefused::OutOfFrame)?;
+        match cmp_secondary_cell(snap, cell_key, target, probe_min_key, cmp)? {
             Order::Less => lo = mid.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
             Order::Greater | Order::Equal => hi = mid,
         }
@@ -1881,16 +2167,20 @@ fn optimistic_secondary_prefix_probe(
         if hdr.high_off == 0 {
             return Ok(SecondaryLeafStep::Probe(SecondaryPrefixProbe::Absent));
         }
-        let (_, hlen, _) = snap_key_at(snap, hdr.high_off, key_buf)?;
-        let high = key_buf.get(..hlen).ok_or(ReadRefused::OutOfFrame)?;
+        let (_, hrem, hlen, _) = snap_key_slice_unvalidated(snap, hdr.high_off, key_buf)?;
+        let high = key_buf
+            .get(hrem..hrem.checked_add(hlen).ok_or(ReadRefused::OutOfFrame)?)
+            .ok_or(ReadRefused::OutOfFrame)?;
         return Ok(SecondaryLeafStep::Probe(match match_key(high) {
             PrefixMatch::NoMatch => SecondaryPrefixProbe::Absent,
             PrefixMatch::Match(_) | PrefixMatch::Ambiguous => SecondaryPrefixProbe::Fallback,
         }));
     }
     let cell_off = snap_slot_offset(snap, lo)?;
-    let (flags, klen, _) = snap_key_at(snap, cell_off, key_buf)?;
-    let cell_key = key_buf.get(..klen).ok_or(ReadRefused::OutOfFrame)?;
+    let (flags, krem, klen, _) = snap_key_slice_unvalidated(snap, cell_off, key_buf)?;
+    let cell_key = key_buf
+        .get(krem..krem.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?)
+        .ok_or(ReadRefused::OutOfFrame)?;
     let rowid = match match_key(cell_key) {
         PrefixMatch::NoMatch => {
             return Ok(SecondaryLeafStep::Probe(SecondaryPrefixProbe::Absent));
@@ -1906,8 +2196,10 @@ fn optimistic_secondary_prefix_probe(
     let next_slot = lo.checked_add(1).ok_or(ReadRefused::OutOfFrame)?;
     if next_slot < hdr.count {
         let next_off = snap_slot_offset(snap, next_slot)?;
-        let (_, nklen, _) = snap_key_at(snap, next_off, key_buf)?;
-        let next_key = key_buf.get(..nklen).ok_or(ReadRefused::OutOfFrame)?;
+        let (_, nrem, nklen, _) = snap_key_slice_unvalidated(snap, next_off, key_buf)?;
+        let next_key = key_buf
+            .get(nrem..nrem.checked_add(nklen).ok_or(ReadRefused::OutOfFrame)?)
+            .ok_or(ReadRefused::OutOfFrame)?;
         return Ok(SecondaryLeafStep::Probe(match match_key(next_key) {
             PrefixMatch::NoMatch => SecondaryPrefixProbe::UniqueRowid(rowid),
             PrefixMatch::Match(_) | PrefixMatch::Ambiguous => SecondaryPrefixProbe::Fallback,
@@ -1918,25 +2210,120 @@ fn optimistic_secondary_prefix_probe(
             rowid,
         )));
     }
-    let (_, hlen, _) = snap_key_at(snap, hdr.high_off, key_buf)?;
-    let high = key_buf.get(..hlen).ok_or(ReadRefused::OutOfFrame)?;
+    let (_, hrem, hlen, _) = snap_key_slice_unvalidated(snap, hdr.high_off, key_buf)?;
+    let high = key_buf
+        .get(hrem..hrem.checked_add(hlen).ok_or(ReadRefused::OutOfFrame)?)
+        .ok_or(ReadRefused::OutOfFrame)?;
     Ok(SecondaryLeafStep::Probe(match match_key(high) {
         PrefixMatch::NoMatch => SecondaryPrefixProbe::UniqueRowid(rowid),
         PrefixMatch::Match(_) | PrefixMatch::Ambiguous => SecondaryPrefixProbe::Fallback,
     }))
 }
 
-/// Copies the `len` value bytes at `start` into `out` via single-pass aligned word loads and
-/// whole 8-byte stores (`ReadSnapshot::read_bytes_word_padded`), avoiding variable-length
-/// `memcpy` calls and duplicate word reloads across all cell sizes (`MAX_CELL` is a multiple of 8).
+/// Copies the `len` value bytes at `start` into `out[rem..rem + len]` via pure aligned word
+/// loads and fixed 8-byte stores (`ReadSnapshot::read_bytes_aligned`), returning `rem`.
 #[inline]
 fn snap_copy_value(
     snap: &ReadSnapshot<'_>,
     start: usize,
     len: usize,
-    out: &mut [u8; page::MAX_CELL],
-) -> std::result::Result<(), ReadRefused> {
-    snap.read_bytes_word_padded(start, len, out)
+    out: &mut [u8; SCRATCH_BUF_LEN],
+) -> std::result::Result<usize, ReadRefused> {
+    snap.read_bytes_aligned(start, len, out)
+}
+
+/// Copies only the prefix of a SQLite record at `vstart..vstart + vlen` needed to decode columns
+/// `0..=max_col` (returns `(val_start, copied_len)`), falling back cleanly to copying all `vlen`
+/// bytes on multi-byte header size, >2-byte serial types, reserved serial types, or malformed/torn
+/// bytes. Never called on cells that may overflow (`vlen >= inline_len`).
+#[inline]
+fn snap_copy_value_prefix(
+    snap: &ReadSnapshot<'_>,
+    vstart: usize,
+    vlen: usize,
+    max_col: usize,
+    val_buf: &mut [u8; SCRATCH_BUF_LEN],
+) -> std::result::Result<(usize, usize), ReadRefused> {
+    let rem = vstart & 7;
+    let first_word_avail = 8usize.saturating_sub(rem).min(vlen);
+    let rem0 = snap.read_bytes_aligned(vstart, first_word_avail, val_buf)?;
+    let hdr_byte = *val_buf.get(rem0).ok_or(ReadRefused::OutOfFrame)?;
+    if hdr_byte == 0 || hdr_byte >= 0x80 {
+        return Ok((snap.read_bytes_aligned(vstart, vlen, val_buf)?, vlen));
+    }
+    let hdr_size = usize::from(hdr_byte);
+    if hdr_size > vlen {
+        return Ok((snap.read_bytes_aligned(vstart, vlen, val_buf)?, vlen));
+    }
+    let mut copied_end = first_word_avail;
+    if hdr_size > copied_end {
+        let _ = snap.read_bytes_aligned(vstart, hdr_size, val_buf)?;
+        let hdr_words = rem0
+            .checked_add(hdr_size)
+            .ok_or(ReadRefused::OutOfFrame)?
+            .div_ceil(8);
+        copied_end = hdr_words.saturating_mul(8).saturating_sub(rem0).min(vlen);
+    }
+    let hdr_end = rem0.checked_add(hdr_size).ok_or(ReadRefused::OutOfFrame)?;
+    let hdr = val_buf.get(rem0..hdr_end).ok_or(ReadRefused::OutOfFrame)?;
+    let mut pos = 1usize;
+    let mut body_needed = 0usize;
+    let mut col = 0usize;
+    let mut ok = true;
+    while col <= max_col && pos < hdr_size {
+        let Some(&b) = hdr.get(pos) else {
+            ok = false;
+            break;
+        };
+        pos = pos.saturating_add(1);
+        let st = if b < 0x80 {
+            usize::from(b)
+        } else if let Some(&b2) = hdr.get(pos) {
+            if b2 >= 0x80 {
+                ok = false;
+                break;
+            }
+            pos = pos.saturating_add(1);
+            (usize::from(b & 0x7f) << 7) | usize::from(b2)
+        } else {
+            ok = false;
+            break;
+        };
+        let col_bytes = match st {
+            0 | 8 | 9 => 0usize,
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            4 => 4,
+            5 => 6,
+            6 | 7 => 8,
+            10 | 11 => {
+                ok = false;
+                break;
+            }
+            _ => st.saturating_sub(12) >> 1,
+        };
+        match body_needed.checked_add(col_bytes) {
+            Some(next) => body_needed = next,
+            None => {
+                ok = false;
+                break;
+            }
+        }
+        col = col.saturating_add(1);
+    }
+    if ok {
+        if let Some(needed) = hdr_size.checked_add(body_needed) {
+            if needed <= vlen {
+                if needed <= copied_end {
+                    return Ok((rem0, needed));
+                }
+                let r = snap.read_bytes_aligned(vstart, needed, val_buf)?;
+                return Ok((r, needed));
+            }
+        }
+    }
+    Ok((snap.read_bytes_aligned(vstart, vlen, val_buf)?, vlen))
 }
 
 fn corrupt_page(what: &str) -> LimboError {
@@ -2022,7 +2409,7 @@ fn direct_slot_offset(w: &DirectPageWrite<'_>, i: usize) -> DirectResult<usize> 
 fn direct_key_at(
     w: &DirectPageWrite<'_>,
     at: usize,
-    key_buf: &mut [u8; page::MAX_CELL],
+    key_buf: &mut [u8; SCRATCH_BUF_LEN],
 ) -> DirectResult<(u16, page::Flags, usize, usize)> {
     let raw_hdr = direct_u16(w, at)?;
     let flags = page::Flags::from_bits(raw_hdr);
@@ -2064,7 +2451,7 @@ fn finish_direct_found(
     w: &DirectPageWrite<'_>,
     hit: DirectKeyHit,
     read_value: bool,
-    val_buf: &mut [u8; page::MAX_CELL],
+    val_buf: &mut [u8; SCRATCH_BUF_LEN],
 ) -> DirectResult<FoundLeafCell> {
     let DirectKeyHit {
         slot_idx,
@@ -2131,8 +2518,8 @@ struct DirectSearchSpec<'a> {
 fn direct_search_leaf(
     w: &DirectPageWrite<'_>,
     spec: DirectSearchSpec<'_>,
-    key_buf: &mut [u8; page::MAX_CELL],
-    val_buf: &mut [u8; page::MAX_CELL],
+    key_buf: &mut [u8; SCRATCH_BUF_LEN],
+    val_buf: &mut [u8; SCRATCH_BUF_LEN],
 ) -> DirectResult<std::result::Result<FoundLeafCell, usize>> {
     let DirectSearchSpec {
         hdr,
@@ -2365,7 +2752,7 @@ struct DirectLeafInsert<'a> {
 fn direct_insert_leaf(
     w: &mut DirectPageWrite<'_>,
     ins: DirectLeafInsert<'_>,
-    key_buf: &mut [u8; page::MAX_CELL],
+    key_buf: &mut [u8; SCRATCH_BUF_LEN],
 ) -> DirectResult<Option<u16>> {
     let DirectLeafInsert {
         hdr,
@@ -2503,7 +2890,7 @@ fn direct_beyond(
     key: &[u8],
     byte_order: bool,
     cmp: Compare<'_>,
-    key_buf: &mut [u8; page::MAX_CELL],
+    key_buf: &mut [u8; SCRATCH_BUF_LEN],
 ) -> DirectResult<bool> {
     if hdr.high_off == 0 {
         return Ok(false);
@@ -2542,7 +2929,7 @@ fn direct_search_inner(
     key: &[u8],
     byte_order: bool,
     cmp: Compare<'_>,
-    key_buf: &mut [u8; page::MAX_CELL],
+    key_buf: &mut [u8; SCRATCH_BUF_LEN],
 ) -> DirectResult<usize> {
     let target_u64 = if byte_order {
         <[u8; 8]>::try_from(key).ok().map(u64::from_be_bytes)
@@ -2620,7 +3007,7 @@ fn direct_insert_inner(
     ins_idx: usize,
     key: &[u8],
     child: u64,
-    key_buf: &mut [u8; page::MAX_CELL],
+    key_buf: &mut [u8; SCRATCH_BUF_LEN],
 ) -> DirectResult<bool> {
     if hdr.kind != 2 || ins_idx > hdr.count || key.len() > usize::from(KEY_LEN_MASK) {
         return Ok(false);
@@ -3173,9 +3560,13 @@ impl Tree {
                     LeafProbe::Cell {
                         flags,
                         inline_writer,
+                        val_start,
                         val_len,
                     } if !flags.versioned => {
-                        let value = val_buf.get(..val_len).ok_or_else(|| {
+                        let val_end = val_start.checked_add(val_len).ok_or_else(|| {
+                            LimboError::Corrupt("versioned page: cell value past scratch".into())
+                        })?;
+                        let value = val_buf.get(val_start..val_end).ok_or_else(|| {
                             LimboError::Corrupt("versioned page: cell value past scratch".into())
                         })?;
                         return f(Some(Cell {
@@ -3216,20 +3607,69 @@ impl Tree {
     /// Optimistically probes a secondary index B-link tree for a single unversioned matching key
     /// (`>= probe_min_key`) without taking any page latches, returning [`SecondaryPrefixProbe::Fallback`]
     /// on concurrent splits, duplicates, versioned cells, or boundary ambiguity.
+    /// Descends to the leaf for a verified 2-column ascending `BINARY` secondary index lookup
+    /// using optimistic inner-page routing with [`cmp_secondary_probe_fast`] (zero `Path`
+    /// allocation, zero intermediate seqlock fences, zero `KeyOrder::order` on the common path).
+    fn descend_secondary_leaf(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        target: SecondaryTarget<'_>,
+        probe_min_key: &[u8],
+    ) -> Result<u64> {
+        let cmp = self.compare();
+        let mut page = self.root();
+        for _ in 0..MAX_LEVELS {
+            let mut moves = 0u64;
+            let (child, level) = loop {
+                let opt = {
+                    let (key_buf, _) = d.scratch_mut();
+                    pool.try_read_optimistic(page, |snap| {
+                        optimistic_inner_step_secondary(snap, target, probe_min_key, cmp, key_buf)
+                    })?
+                };
+                let step = match opt {
+                    Some((step, _)) => step,
+                    None => inner_step(pool, d, page, probe_min_key, cmp, false)?,
+                };
+                match step {
+                    InnerStep::MoveRight(next) => {
+                        page = step_right(pool, &mut moves, page, next)?;
+                    }
+                    InnerStep::AtLeaf => return Ok(page),
+                    InnerStep::Child { child, level } => break (child, level),
+                }
+            };
+            if level == 1 {
+                return Ok(child);
+            }
+            page = child;
+        }
+        Err(too_tall())
+    }
+
     pub(crate) fn probe_secondary_unique_prefix_optimistic(
         &self,
         pool: &Pool,
         d: &mut Descender,
+        target: SecondaryTarget<'_>,
         probe_min_key: &[u8],
         mut match_key: impl FnMut(&[u8]) -> PrefixMatch,
     ) -> Result<SecondaryPrefixProbe> {
-        let mut leaf = self.descend(pool, d, probe_min_key)?.0;
+        let mut leaf = self.descend_secondary_leaf(pool, d, target, probe_min_key)?;
         let cmp = self.compare();
         let mut moves = 0u64;
         let (key_buf, _) = d.scratch_mut();
         loop {
             let Some((step, _)) = pool.try_read_optimistic(leaf, |snap| {
-                optimistic_secondary_prefix_probe(snap, probe_min_key, cmp, key_buf, &mut match_key)
+                optimistic_secondary_prefix_probe(
+                    snap,
+                    target,
+                    probe_min_key,
+                    cmp,
+                    key_buf,
+                    &mut match_key,
+                )
             })?
             else {
                 return Ok(SecondaryPrefixProbe::Fallback);
@@ -3253,6 +3693,19 @@ impl Tree {
         pool: &Pool,
         d: &mut Descender,
         key: &[u8],
+        f: impl FnMut(Option<Cell<'_>>, bool) -> Result<Option<(R, bool)>>,
+    ) -> Result<R> {
+        self.read_cell_prefix(pool, d, key, None, f)
+    }
+
+    /// Like [`Self::read_cell`], optionally limiting the optimistic leaf value copy to the SQLite
+    /// record prefix covering columns `0..=max_col` (never truncating cells that may overflow).
+    pub(crate) fn read_cell_prefix<R>(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        key: &[u8],
+        max_col_prefix: Option<usize>,
         mut f: impl FnMut(Option<Cell<'_>>, bool) -> Result<Option<(R, bool)>>,
     ) -> Result<R> {
         let byte_order = self.is_byte_order();
@@ -3286,7 +3739,14 @@ impl Tree {
             loop {
                 let probed = match target_u64 {
                     Some(be) => pool.try_read_optimistic_hinted(leaf, leaf_hint, |snap| {
-                        optimistic_leaf_lookup_bytes_u64(snap, be, fences, key_buf, val_buf)
+                        optimistic_leaf_lookup_bytes_u64(
+                            snap,
+                            be,
+                            fences,
+                            max_col_prefix,
+                            key_buf,
+                            val_buf,
+                        )
                     })?,
                     None if byte_order => pool
                         .try_read_optimistic(leaf, |snap| {
@@ -3323,9 +3783,15 @@ impl Tree {
                         LeafProbe::Cell {
                             flags,
                             inline_writer,
+                            val_start,
                             val_len,
                         } => {
-                            let value = val_buf.get(..val_len).ok_or_else(|| {
+                            let val_end = val_start.checked_add(val_len).ok_or_else(|| {
+                                LimboError::Corrupt(
+                                    "versioned page: cell value past scratch".into(),
+                                )
+                            })?;
+                            let value = val_buf.get(val_start..val_end).ok_or_else(|| {
                                 LimboError::Corrupt(
                                     "versioned page: cell value past scratch".into(),
                                 )
@@ -3707,6 +4173,7 @@ impl Tree {
                         snap,
                         route.target_be,
                         fences,
+                        None,
                         key_buf,
                         val_buf,
                     )
@@ -3731,6 +4198,7 @@ impl Tree {
                         LeafProbe::Cell {
                             flags,
                             inline_writer,
+                            val_start,
                             val_len,
                         } => {
                             let directly_visible = !flags.versioned
@@ -3742,7 +4210,12 @@ impl Tree {
                             if flags.removed {
                                 break (RoutedProbeOutcome::Absent, refreshed_hint);
                             }
-                            let val_slice = val_buf.get(..val_len).ok_or_else(|| {
+                            let val_end = val_start.checked_add(val_len).ok_or_else(|| {
+                                LimboError::Corrupt(
+                                    "versioned page: cell value past scratch".into(),
+                                )
+                            })?;
+                            let val_slice = val_buf.get(val_start..val_end).ok_or_else(|| {
                                 LimboError::Corrupt(
                                     "versioned page: cell value past scratch".into(),
                                 )
@@ -5034,7 +5507,7 @@ impl Tree {
         let byte_order = self.byte_order.load(Ordering::Acquire);
         let mut split = first;
         let mut levels = path.iter();
-        let mut key_buf = [0u8; page::MAX_CELL];
+        let mut key_buf = [0u8; SCRATCH_BUF_LEN];
         for lvl in 0..MAX_LEVELS {
             let parent = match levels.next() {
                 Some(&p) => p,

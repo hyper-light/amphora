@@ -1602,7 +1602,7 @@ impl Statement {
         direct_key: Option<i64>,
         mut visit: impl FnMut(usize, ValueRef<'_>) -> Result<()>,
     ) -> Result<Option<bool>> {
-        use crate::storage::versioned::switch::{FastRowidCache, FastRowidOutcome};
+        use crate::storage::versioned::switch::{FastPointSpec, FastRowidCache, FastRowidOutcome};
 
         if !matches!(self.state.execution_state, ProgramExecutionState::Init)
             || !matches!(
@@ -1650,6 +1650,7 @@ impl Statement {
         let is_postgres = plan.is_postgres;
         let route = plan.route;
         let schema_cookie = plan.schema_cookie;
+        let max_col_prefix = plan.max_col_prefix;
         let needs_begin_read = match tx_mode {
             FastPointTxMode::Autocommit => false,
             FastPointTxMode::ExplicitTxn { needs_begin_read } => {
@@ -1732,23 +1733,16 @@ impl Statement {
                     }
                     Ok(())
                 };
+                let spec = FastPointSpec {
+                    route: direct_route,
+                    schema_cookie,
+                    key: cand_rowid,
+                    is_postgres,
+                    max_col_prefix: max_col_prefix.map(|m| m.max(key_col_idx)),
+                };
                 match burst {
-                    Some(burst) => switch.read_rowid_point_in_burst(
-                        burst,
-                        direct_route,
-                        schema_cookie,
-                        cand_rowid,
-                        cache,
-                        &mut keep,
-                    ),
-                    None => switch.read_rowid_point_fast(
-                        direct_route,
-                        schema_cookie,
-                        cand_rowid,
-                        is_postgres,
-                        cache,
-                        &mut keep,
-                    ),
+                    Some(burst) => switch.read_rowid_point_in_burst(burst, spec, cache, &mut keep),
+                    None => switch.read_rowid_point_fast(spec, cache, &mut keep),
                 }
             };
             match probe {
@@ -1784,38 +1778,23 @@ impl Statement {
                     }
                     Ok(())
                 };
+                let spec = FastPointSpec {
+                    route,
+                    schema_cookie,
+                    key,
+                    is_postgres,
+                    max_col_prefix,
+                };
                 let (res, opened) = match (burst, tx_mode) {
                     (Some(burst), FastPointTxMode::Autocommit) => (
-                        switch.read_rowid_point_in_burst(
-                            burst,
-                            route,
-                            schema_cookie,
-                            key,
-                            cache,
-                            &mut keep,
-                        ),
+                        switch.read_rowid_point_in_burst(burst, spec, cache, &mut keep),
                         false,
                     ),
-                    (None, FastPointTxMode::Autocommit) => (
-                        switch.read_rowid_point_fast(
-                            route,
-                            schema_cookie,
-                            key,
-                            is_postgres,
-                            cache,
-                            &mut keep,
-                        ),
-                        false,
-                    ),
+                    (None, FastPointTxMode::Autocommit) => {
+                        (switch.read_rowid_point_fast(spec, cache, &mut keep), false)
+                    }
                     (None, FastPointTxMode::ExplicitTxn { .. }) => {
-                        match switch.read_rowid_point_in_txn(
-                            route,
-                            schema_cookie,
-                            key,
-                            is_postgres,
-                            cache,
-                            &mut keep,
-                        ) {
+                        match switch.read_rowid_point_in_txn(spec, cache, &mut keep) {
                             Ok((outcome, opened)) => (Ok(outcome), opened),
                             Err(err) => (Err(err), false),
                         }
@@ -1901,13 +1880,177 @@ impl Statement {
         visited
     }
 
+    /// Whether this prepared statement has a 0-VDBE single-table direct point-select plan
+    /// (`PointSelect` or `SecondaryPointSelect`).
+    #[inline]
+    pub fn is_direct_point_select(&self) -> bool {
+        matches!(
+            self.program.direct_plan(),
+            Some(
+                crate::translate::direct::DirectPlan::PointSelect(_)
+                    | crate::translate::direct::DirectPlan::SecondaryPointSelect(_)
+            )
+        )
+    }
+
+    /// Whether this statement is already cleanly reset at `Init` with zero bound parameters,
+    /// allowing statement caches to return it directly without calling [`Self::reset`] or
+    /// [`Self::clear_bindings`] (`U05`).
+    #[inline]
+    pub fn is_clean_for_cache_return(&self) -> bool {
+        matches!(self.fast_rowid_state, FastRowidState::Reset)
+            && matches!(self.state.execution_state, ProgramExecutionState::Init)
+            && self.state.pc == 0
+            && self.state.result_row.is_none()
+            && self.state.parameters.is_empty()
+            && !self.busy
+            && !self.has_returned_row
+            && !self.counted_as_active_root
+            && self.query_timeout_override.is_none()
+            && matches!(self.query_mode, QueryMode::Normal)
+            && matches!(self.durable_wait, DurableWaitState::None)
+            && self.custom_run.is_none()
+            && self.cost_sample.is_none()
+            && self.release_wait.is_none()
+            && !self.handed_off
+            && self.analyze_refresh.is_none()
+            && self.busy_handler_state.is_none()
+            && self.state.n_change.load(Ordering::Relaxed) == 0
+            && self.state.n_total_change.load(Ordering::Relaxed) == 0
+    }
+
+    /// Runs a 0-VDBE single-table direct point select (`PointSelect` or `SecondaryPointSelect`)
+    /// with at most one borrowed parameter directly to completion in a single call — bypassing
+    /// parameter vector mutation (`bind_at` / `clear_bindings`), the second `step()` `Done`
+    /// round-trip, and waker TLS setup, and leaving the statement cleanly in
+    /// [`Self::is_clean_for_cache_return`] state. Returns `Ok(None)` without mutating state when
+    /// standard VDBE stepping is required.
+    #[inline]
+    pub fn try_query_direct_point_once<E>(
+        &mut self,
+        param: Option<&Value>,
+        mut each: impl FnMut(&Row) -> std::result::Result<bool, E>,
+    ) -> Result<Option<std::result::Result<(), E>>> {
+        use crate::translate::direct::{DirectPlan, IntOperand};
+
+        if !(self.cost_sample.is_none()
+            && self.release_wait.is_none()
+            && matches!(self.durable_wait, DurableWaitState::None)
+            && self.custom_run.is_none()
+            && !self.handed_off
+            && self.analyze_refresh.is_none()
+            && self.busy_handler_state.is_none()
+            && matches!(self.query_mode, QueryMode::Normal)
+            && matches!(
+                self.fast_rowid_state,
+                FastRowidState::Inactive | FastRowidState::Reset
+            )
+            && matches!(self.state.execution_state, ProgramExecutionState::Init)
+            && self.state.pc == 0
+            && self.state.parameters.is_empty()
+            && !self.state.is_interrupted()
+            && !self.program.connection.is_interrupted()
+            && !self.program.connection.db.cost_fit.is_on())
+        {
+            return Ok(None);
+        }
+        if param.is_some() && self.parameters_count() == 0 {
+            return Ok(None);
+        }
+        let step_res = match self.program.direct_plan() {
+            Some(DirectPlan::PointSelect(plan)) => {
+                let key = match plan.key {
+                    IntOperand::Const(v) => v,
+                    IntOperand::Param(idx) if idx.get() == 1 => match param {
+                        Some(Value::Numeric(crate::numeric::Numeric::Integer(v))) => *v,
+                        _ => return Ok(None),
+                    },
+                    IntOperand::Param(_) => return Ok(None),
+                };
+                let Some(tx_mode) = self.fast_point_tx_mode() else {
+                    return Ok(None);
+                };
+                self.try_step_rowid_point_inner(tx_mode, key)?
+            }
+            Some(DirectPlan::SecondaryPointSelect(_)) => {
+                self.try_step_secondary_point_inner(Some(param))?
+            }
+            _ => return Ok(None),
+        };
+        let Some(res) = step_res else {
+            self.release_active_root_if_counted();
+            return Ok(None);
+        };
+        match res {
+            StepResult::Row => {
+                let cb_res = match self.state.result_row.as_ref() {
+                    Some(row) => each(row),
+                    None => {
+                        self.state.result_row = None;
+                        self.fast_rowid_state = FastRowidState::Reset;
+                        self.state.execution_state = ProgramExecutionState::Init;
+                        self.busy = false;
+                        self.has_returned_row = false;
+                        self.query_timeout_override = None;
+                        self.release_active_root_if_counted();
+                        return Ok(Some(Ok(())));
+                    }
+                };
+                let interrupted = matches!(cb_res, Ok(true))
+                    && (self.state.is_interrupted() || self.program.connection.is_interrupted());
+                self.state.result_row = None;
+                self.busy = false;
+                self.has_returned_row = false;
+                self.query_timeout_override = None;
+                if interrupted {
+                    self.fast_rowid_state = FastRowidState::Inactive;
+                    self.state.execution_state = ProgramExecutionState::Failed;
+                    self.release_active_root_if_counted();
+                    return Err(LimboError::Interrupt);
+                }
+                self.fast_rowid_state = FastRowidState::Reset;
+                self.state.execution_state = ProgramExecutionState::Init;
+                self.program
+                    .connection
+                    .metrics
+                    .record_fast_rowid_point(true);
+                self.release_active_root_if_counted();
+                Ok(Some(cb_res.map(|_| ())))
+            }
+            StepResult::Done => {
+                self.state.result_row = None;
+                self.fast_rowid_state = FastRowidState::Reset;
+                self.state.execution_state = ProgramExecutionState::Init;
+                self.busy = false;
+                self.has_returned_row = false;
+                self.query_timeout_override = None;
+                self.release_active_root_if_counted();
+                Ok(Some(Ok(())))
+            }
+            StepResult::Interrupt => Err(LimboError::Interrupt),
+            StepResult::IO | StepResult::Yield | StepResult::Busy | StepResult::Sleep { .. } => {
+                self.release_active_root_if_counted();
+                Ok(None)
+            }
+        }
+    }
+
     #[inline]
     fn try_step_rowid_point_fast(&mut self) -> Result<Option<StepResult>> {
-        use crate::storage::versioned::switch::{FastRowidCache, FastRowidOutcome};
-
         let Some((tx_mode, key)) = self.fast_point_eligibility() else {
             return Ok(None);
         };
+        self.try_step_rowid_point_inner(tx_mode, key)
+    }
+
+    #[inline(always)]
+    fn try_step_rowid_point_inner(
+        &mut self,
+        tx_mode: FastPointTxMode,
+        key: i64,
+    ) -> Result<Option<StepResult>> {
+        use crate::storage::versioned::switch::{FastPointSpec, FastRowidCache, FastRowidOutcome};
+
         let Some(plan) = self
             .program
             .direct_plan()
@@ -1924,6 +2067,7 @@ impl Statement {
         let schema_cookie = plan.schema_cookie;
         let start_reg = plan.start_reg;
         let count = plan.count;
+        let max_col_prefix = plan.max_col_prefix;
         let needs_begin_read = match tx_mode {
             FastPointTxMode::Autocommit => false,
             FastPointTxMode::ExplicitTxn { needs_begin_read } => {
@@ -1998,10 +2142,13 @@ impl Statement {
             let mut matched = false;
             let direct_route = crate::translate::direct::PointLookupRoute::Rowid { table_root };
             let probe = switch.read_rowid_point_fast(
-                direct_route,
-                schema_cookie,
-                cand_rowid,
-                is_postgres,
+                FastPointSpec {
+                    route: direct_route,
+                    schema_cookie,
+                    key: cand_rowid,
+                    is_postgres,
+                    max_col_prefix: max_col_prefix.map(|m| m.max(key_col_idx)),
+                },
                 cache,
                 |rowid, record_bytes: &[u8], overrides: &[(u16, i64)]| {
                     matched = record_col_equals_i64(record_bytes, key_col_idx, overrides, key);
@@ -2034,27 +2181,19 @@ impl Statement {
                     found_rowid = rowid;
                     plan.decode_row_with_escrow(key, rowid, record_bytes, registers, overrides)
                 };
+                let spec = FastPointSpec {
+                    route,
+                    schema_cookie,
+                    key,
+                    is_postgres,
+                    max_col_prefix,
+                };
                 let (res, opened) = match tx_mode {
-                    FastPointTxMode::Autocommit => (
-                        switch.read_rowid_point_fast(
-                            route,
-                            schema_cookie,
-                            key,
-                            is_postgres,
-                            cache,
-                            decode,
-                        ),
-                        false,
-                    ),
+                    FastPointTxMode::Autocommit => {
+                        (switch.read_rowid_point_fast(spec, cache, decode), false)
+                    }
                     FastPointTxMode::ExplicitTxn { .. } => {
-                        match switch.read_rowid_point_in_txn(
-                            route,
-                            schema_cookie,
-                            key,
-                            is_postgres,
-                            cache,
-                            decode,
-                        ) {
+                        match switch.read_rowid_point_in_txn(spec, cache, decode) {
                             Ok((outcome, opened)) => (Ok(outcome), opened),
                             Err(err) => (Err(err), false),
                         }
@@ -2154,8 +2293,16 @@ impl Statement {
     /// coercions.
     #[inline(never)]
     fn try_step_secondary_point_fast(&mut self) -> Result<Option<StepResult>> {
+        self.try_step_secondary_point_inner(None)
+    }
+
+    #[inline]
+    fn try_step_secondary_point_inner(
+        &mut self,
+        direct_param: Option<Option<&Value>>,
+    ) -> Result<Option<StepResult>> {
         use crate::storage::versioned::switch::{
-            FastRowidCache, FastRowidOutcome, SecondaryKeyRef,
+            FastRowidCache, FastRowidOutcome, FastSecondarySpec, SecondaryKeyRef,
         };
         use crate::translate::direct::{SecondaryKeyKind, SecondaryKeyOperand};
 
@@ -2181,6 +2328,7 @@ impl Statement {
         let schema_cookie = plan.schema_cookie;
         let start_reg = plan.start_reg;
         let count = plan.count;
+        let max_col_prefix = plan.max_col_prefix;
 
         enum ResolvedSecKey<'a> {
             Null,
@@ -2197,7 +2345,16 @@ impl Statement {
                 ResolvedSecKey::Key(SecondaryKeyRef::Int(*v))
             }
             (SecondaryKeyOperand::Param(idx), kind) => {
-                let p = idx.get().checked_sub(1).and_then(|i| params.get(i));
+                let p = match direct_param {
+                    Some(opt) => {
+                        if idx.get() == 1 {
+                            opt
+                        } else {
+                            return Ok(None);
+                        }
+                    }
+                    None => idx.get().checked_sub(1).and_then(|i| params.get(i)),
+                };
                 match p {
                     None | Some(Value::Null) => ResolvedSecKey::Null,
                     Some(Value::Text(t)) if kind == SecondaryKeyKind::Text => {
@@ -2233,9 +2390,12 @@ impl Statement {
             .fast_rowid_cache
             .get_or_insert_with(FastRowidCache::new_boxed);
         let read = switch.read_secondary_point_fast(
-            index_root,
-            table_root,
-            schema_cookie,
+            FastSecondarySpec {
+                index_root,
+                table_root,
+                schema_cookie,
+                max_col_prefix,
+            },
             key_ref,
             cache,
             |rowid, record_bytes| plan.decode_row(rowid, record_bytes, registers),
