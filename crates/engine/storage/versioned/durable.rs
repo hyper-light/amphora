@@ -7188,7 +7188,17 @@ impl Database {
     /// around each L1-sized batch of page changes: a checkpoint's pause sees no page change under
     /// way and never blocks writers behind a full-table GC sweep.
     pub fn collect(&self, d: &mut Descender) -> Result<usize> {
-        let collected = self.v.collect_with_gate(d, Some(&self.gate))?;
+        self.collect_with_mode(d, super::version::UndoCompaction::Full)
+    }
+
+    fn collect_with_mode(
+        &self,
+        d: &mut Descender,
+        undo_mode: super::version::UndoCompaction,
+    ) -> Result<usize> {
+        let collected = self
+            .v
+            .collect_with_gate_mode(d, Some(&self.gate), undo_mode)?;
         let lwm = self.v.clock.low_watermark();
         self.v.clock.advance_gc_floor(lwm);
         let lwm = self.v.clock.low_watermark().min(lwm);
@@ -7301,7 +7311,7 @@ impl Database {
             c.running.store(false, Ordering::Release);
             return;
         }
-        match self.collect(d) {
+        match self.collect_with_mode(d, super::version::UndoCompaction::SealedOnly) {
             Ok(collected) => {
                 if collected == 0
                     && (self.v.clock.has_unsettled_seal()
