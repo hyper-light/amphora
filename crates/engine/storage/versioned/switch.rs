@@ -2394,6 +2394,26 @@ impl FastIndexCache {
     }
 }
 
+/// Lookup parameters for [`Switch::read_rowid_point_fast`], [`Switch::read_rowid_point_in_txn`],
+/// and [`Switch::read_rowid_point_in_burst`].
+#[derive(Clone, Copy)]
+pub(crate) struct FastPointSpec {
+    pub(crate) route: PointLookupRoute,
+    pub(crate) schema_cookie: u32,
+    pub(crate) key: i64,
+    pub(crate) is_postgres: bool,
+    pub(crate) max_col_prefix: Option<usize>,
+}
+
+/// Lookup parameters for [`Switch::read_secondary_point_fast`].
+#[derive(Clone, Copy)]
+pub(crate) struct FastSecondarySpec {
+    pub(crate) index_root: i64,
+    pub(crate) table_root: i64,
+    pub(crate) schema_cookie: u32,
+    pub(crate) max_col_prefix: Option<usize>,
+}
+
 /// Borrowed lookup key for [`Switch::read_secondary_point_fast`].
 #[derive(Clone, Copy)]
 pub(crate) enum SecondaryKeyRef<'a> {
@@ -5749,13 +5769,17 @@ impl Switch {
     #[inline]
     pub(crate) fn read_rowid_point_fast(
         &self,
-        route: PointLookupRoute,
-        schema_cookie: u32,
-        key: i64,
-        is_postgres: bool,
+        spec: FastPointSpec,
         cache: &mut FastRowidCache,
         mut decode: impl FnMut(i64, &[u8], &[(u16, i64)]) -> Result<()>,
     ) -> Result<FastRowidOutcome> {
+        let FastPointSpec {
+            route,
+            schema_cookie,
+            key,
+            is_postgres,
+            max_col_prefix,
+        } = spec;
         let mode = self.sync_mode();
         let durable_read = match mode {
             SyncMode::Full => true,
@@ -5825,7 +5849,7 @@ impl Switch {
             let (outcome, _) = self.read_point_on_route_with_rowid(
                 &pinned_gen,
                 route,
-                key,
+                (key, max_col_prefix),
                 &snap,
                 cache,
                 |rowid, val_bytes| decode(rowid, val_bytes, &[]),
@@ -5835,7 +5859,7 @@ impl Switch {
             self.read_point_under_escrow(
                 &pinned_gen,
                 route,
-                (key, &snap, is_postgres),
+                (key, max_col_prefix, &snap, is_postgres),
                 cache,
                 &mut decode,
             )?
@@ -5866,13 +5890,17 @@ impl Switch {
     /// `NotFound` for a proven 0-row miss, or `Fallback` for duplicates/versioned chains.
     pub(crate) fn read_secondary_point_fast(
         &self,
-        index_root: i64,
-        table_root: i64,
-        schema_cookie: u32,
+        spec: FastSecondarySpec,
         key: SecondaryKeyRef<'_>,
         cache: &mut FastRowidCache,
         mut decode: impl FnMut(i64, &[u8]) -> Result<()>,
     ) -> Result<FastRowidOutcome> {
+        let FastSecondarySpec {
+            index_root,
+            table_root,
+            schema_cookie,
+            max_col_prefix,
+        } = spec;
         let (Ok(index_tree), Ok(table_tree)) = (tree_of(index_root), tree_of(table_root)) else {
             return Ok(FastRowidOutcome::Fallback);
         };
@@ -5967,10 +5995,15 @@ impl Switch {
             let slot = heap_probe.insert(rec);
             slot.get_payload()
         };
+        let target = match key {
+            SecondaryKeyRef::Int(v) => super::blink::SecondaryTarget::Int(v),
+            SecondaryKeyRef::Text(s) => super::blink::SecondaryTarget::Text(s),
+        };
         let probe = idx_vt.probe_secondary_unique_prefix_fast(
             &pinned_db.v.pool,
             &mut idx_cache.descender,
             &snap,
+            target,
             probe_bytes,
             |cell_key| match_secondary_record_key(cell_key, key),
         )?;
@@ -5984,7 +6017,7 @@ impl Switch {
                 match Self::read_point_on(
                     pinned_db,
                     table_tree,
-                    rowid,
+                    (rowid, max_col_prefix),
                     &snap,
                     cache,
                     |val_bytes| decode(rowid, val_bytes),
@@ -6110,7 +6143,7 @@ impl Switch {
         &self,
         gen: &Generation,
         route: PointLookupRoute,
-        (key, snap, is_postgres): (i64, &Snapshot, bool),
+        (key, max_col_prefix, snap, is_postgres): (i64, Option<usize>, &Snapshot, bool),
         cache: &mut FastRowidCache,
         decode: &mut PointDecode<'_>,
     ) -> Result<FastRowidOutcome> {
@@ -6123,7 +6156,7 @@ impl Switch {
         let (outcome, _) = self.read_point_on_route_with_rowid(
             gen,
             route,
-            key,
+            (key, max_col_prefix),
             snap,
             cache,
             |rowid, val_bytes| {
@@ -6374,13 +6407,17 @@ impl Switch {
     /// opened_txn)` so the caller can atomically roll back a statement-#1 open on interrupt.
     pub(crate) fn read_rowid_point_in_txn(
         &self,
-        route: PointLookupRoute,
-        schema_cookie: u32,
-        key: i64,
-        is_postgres: bool,
+        spec: FastPointSpec,
         cache: &mut FastRowidCache,
         mut decode: impl FnMut(i64, &[u8], &[(u16, i64)]) -> Result<()>,
     ) -> Result<(FastRowidOutcome, bool)> {
+        let FastPointSpec {
+            route,
+            schema_cookie,
+            key,
+            is_postgres,
+            max_col_prefix,
+        } = spec;
         let pinned_gen = self.current_gen_fresh();
         cache.invalidate_if_gen_changed(pinned_gen.gen_id);
         let Some(prep) = self.prepare_txn_fast_read_on(&pinned_gen, schema_cookie)? else {
@@ -6400,7 +6437,7 @@ impl Switch {
             let res = self.read_point_on_route_with_rowid(
                 &pinned_gen,
                 route,
-                key,
+                (key, max_col_prefix),
                 &prep.snap,
                 cache,
                 |rowid, val_bytes| decode(rowid, val_bytes, &[]),
@@ -6426,7 +6463,7 @@ impl Switch {
             let res = self.read_point_on_route_with_rowid(
                 &pinned_gen,
                 route,
-                key,
+                (key, max_col_prefix),
                 &prep.snap,
                 cache,
                 |rowid, val_bytes| {
@@ -7456,7 +7493,7 @@ impl Switch {
         &self,
         gen: &Generation,
         route: PointLookupRoute,
-        key: i64,
+        (key, max_col_prefix): (i64, Option<usize>),
         snap: &Snapshot,
         cache: &mut FastRowidCache,
         mut decode: impl FnMut(i64, &[u8]) -> Result<()>,
@@ -7467,9 +7504,14 @@ impl Switch {
                 let Ok(tree) = tree_of(table_root) else {
                     return Ok((FastRowidOutcome::Fallback, None));
                 };
-                let outcome = Self::read_point_on(db, tree, key, snap, cache, |val_bytes| {
-                    decode(key, val_bytes)
-                })?;
+                let outcome = Self::read_point_on(
+                    db,
+                    tree,
+                    (key, max_col_prefix),
+                    snap,
+                    cache,
+                    |val_bytes| decode(key, val_bytes),
+                )?;
                 let found_key = if outcome == FastRowidOutcome::Found {
                     Some(key)
                 } else {
@@ -7483,7 +7525,7 @@ impl Switch {
             } => self.read_point_on_unique_index(
                 gen,
                 (index_root, table_root),
-                key,
+                (key, max_col_prefix),
                 snap,
                 cache,
                 decode,
@@ -7496,7 +7538,7 @@ impl Switch {
         &self,
         gen: &Generation,
         (index_root, table_root): (i64, i64),
-        key: i64,
+        (key, max_col_prefix): (i64, Option<usize>),
         snap: &Snapshot,
         cache: &mut FastRowidCache,
         mut decode: impl FnMut(i64, &[u8]) -> Result<()>,
@@ -7550,9 +7592,14 @@ impl Switch {
             Some(false) => return Ok((FastRowidOutcome::Fallback, None)),
             None => return Ok((FastRowidOutcome::NotFound, None)),
         };
-        match Self::read_point_on(db, table_tree, rowid, snap, cache, |val_bytes| {
-            decode(rowid, val_bytes)
-        })? {
+        match Self::read_point_on(
+            db,
+            table_tree,
+            (rowid, max_col_prefix),
+            snap,
+            cache,
+            |val_bytes| decode(rowid, val_bytes),
+        )? {
             FastRowidOutcome::Found => Ok((FastRowidOutcome::Found, Some(rowid))),
             FastRowidOutcome::NotFound | FastRowidOutcome::Fallback => {
                 Ok((FastRowidOutcome::Fallback, None))
@@ -7567,7 +7614,7 @@ impl Switch {
     fn read_point_on(
         db: &VDatabase,
         tree: u64,
-        rowid: i64,
+        (rowid, max_col_prefix): (i64, Option<usize>),
         snap: &Snapshot,
         cache: &mut FastRowidCache,
         mut decode: impl FnMut(&[u8]) -> Result<()>,
@@ -7579,7 +7626,7 @@ impl Switch {
                 .and_then(|held| held.current(&db.v, Some(snap.start)))
             {
                 let key8 = rowid_key(rowid);
-                let read_res = vt.read_value_fast(
+                let read_res = vt.read_value_fast_prefix(
                     super::version::FastReadCtx {
                         pool: &db.v.pool,
                         descender: &mut cache.descender,
@@ -7588,6 +7635,7 @@ impl Switch {
                         scratch: &mut cache.scratch,
                     },
                     &key8,
+                    max_col_prefix,
                     |val_bytes| {
                         if overflow::continues(&key8, val_bytes) {
                             return Ok(false);
@@ -7603,7 +7651,7 @@ impl Switch {
                 });
             }
         }
-        Self::read_point_on_miss_slow(db, tree, rowid, snap, cache, decode)
+        Self::read_point_on_miss_slow(db, tree, (rowid, max_col_prefix), snap, cache, decode)
     }
 
     #[cold]
@@ -7611,7 +7659,7 @@ impl Switch {
     fn read_point_on_miss_slow(
         db: &VDatabase,
         tree: u64,
-        rowid: i64,
+        (rowid, max_col_prefix): (i64, Option<usize>),
         snap: &Snapshot,
         cache: &mut FastRowidCache,
         mut decode: impl FnMut(&[u8]) -> Result<()>,
@@ -7630,7 +7678,7 @@ impl Switch {
             return Ok(FastRowidOutcome::Fallback);
         };
         let key8 = rowid_key(rowid);
-        let read_res = vt.read_value_fast(
+        let read_res = vt.read_value_fast_prefix(
             super::version::FastReadCtx {
                 pool: &db.v.pool,
                 descender: &mut cache.descender,
@@ -7639,6 +7687,7 @@ impl Switch {
                 scratch: &mut cache.scratch,
             },
             &key8,
+            max_col_prefix,
             |val_bytes| {
                 if overflow::continues(&key8, val_bytes) {
                     return Ok(false);
@@ -7780,12 +7829,17 @@ impl Switch {
     pub(crate) fn read_rowid_point_in_burst(
         &self,
         burst: &ReadBurstGuard<'_>,
-        route: PointLookupRoute,
-        schema_cookie: u32,
-        key: i64,
+        spec: FastPointSpec,
         cache: &mut FastRowidCache,
         mut decode: impl FnMut(i64, &[u8], &[(u16, i64)]) -> Result<()>,
     ) -> Result<FastRowidOutcome> {
+        let FastPointSpec {
+            route,
+            schema_cookie,
+            key,
+            max_col_prefix,
+            ..
+        } = spec;
         if !std::ptr::eq(burst.switch, self)
             || schema_cookie != burst.schema_cookie_at_pin
             || self.fast_header.fast_flags() != (true, burst.pinned_ssi)
@@ -7810,7 +7864,7 @@ impl Switch {
         let (outcome, _) = self.read_point_on_route_with_rowid(
             &burst.gen,
             route,
-            key,
+            (key, max_col_prefix),
             &burst.snap,
             cache,
             |rowid, val_bytes| decode(rowid, val_bytes, &[]),

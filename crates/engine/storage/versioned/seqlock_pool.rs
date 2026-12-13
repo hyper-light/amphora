@@ -468,18 +468,17 @@ impl ReadSnapshot<'_> {
         read_atomic_u64_le(&self.frame.words, at).ok_or(ReadRefused::OutOfFrame)
     }
 
-    /// Copies `len` bytes at `start` into `out` via single-pass aligned relaxed `AtomicU64` word
-    /// loads and fixed 8-byte stores (zero variable-length `memcpy`, zero duplicate word loads).
-    /// Writes `len.div_ceil(8) * 8` bytes into `out`; callers read only `out[..len]`.
+    /// Copies `len` bytes starting at `start` into `out[rem..rem + len]` (where `rem = start & 7`)
+    /// via pure aligned relaxed `AtomicU64` word loads and fixed 8-byte stores with zero bit-shift
+    /// carry loop, returning `rem`. Callers must provide `out.len() >= (rem + len).div_ceil(8) * 8`.
     #[inline]
-    pub fn read_bytes_word_padded(
+    pub fn read_bytes_aligned(
         &self,
         start: usize,
         len: usize,
         out: &mut [u8],
-    ) -> Result<(), ReadRefused> {
-        read_atomic_bytes_word_padded(&self.frame.words, start, len, out)
-            .ok_or(ReadRefused::OutOfFrame)
+    ) -> Result<usize, ReadRefused> {
+        read_atomic_bytes_aligned(&self.frame.words, start, len, out).ok_or(ReadRefused::OutOfFrame)
     }
 
     /// Reads a big-endian `u64` at `at` directly from 1–2 relaxed `AtomicU64` word loads
@@ -550,59 +549,34 @@ fn read_atomic_u64_le(words_all: &[AtomicU64; PAGE_WORDS], at: usize) -> Option<
     }
 }
 
-/// Copies `len` bytes starting at `start` into `out` using single-pass aligned relaxed
-/// `AtomicU64` loads and whole 8-byte stores (`len.div_ceil(8) * 8` bytes written; callers read
-/// only `out[..len]`). Eliminates variable-length head/tail `memcpy` calls and duplicate word
-/// loads across arbitrary cell lengths (`1..=MAX_CELL`).
+/// Copies `len` bytes starting at `start` into `out[rem..rem + len]` (where `rem = start & 7`)
+/// using pure aligned relaxed `AtomicU64` word loads and fixed 8-byte stores with zero bit-shift
+/// carry loop, returning `rem`. Callers must provide `out.len() >= (rem + len).div_ceil(8) * 8`.
 #[inline]
-fn read_atomic_bytes_word_padded(
+fn read_atomic_bytes_aligned(
     words_all: &[AtomicU64; PAGE_WORDS],
     start: usize,
     len: usize,
     out: &mut [u8],
-) -> Option<()> {
+) -> Option<usize> {
     let end = start.checked_add(len)?;
-    if end > PAGE_SIZE || len > out.len() {
+    if end > PAGE_SIZE {
         return None;
     }
     if len == 0 {
-        return Some(());
+        return Some(0);
     }
-    let words = len.div_ceil(8);
-    let padded_len = words.checked_mul(8)?;
-    let dst = out.get_mut(..padded_len)?;
-    let (dst_chunks, _) = dst.as_chunks_mut::<8>();
     let w0 = start >> 3;
     let rem = start & 7;
-    if rem == 0 {
-        let src_words = words_all.get(w0..w0.checked_add(words)?)?;
-        for (word_atomic, dst_chunk) in src_words.iter().zip(dst_chunks) {
-            *dst_chunk = word_atomic.load(Ordering::Relaxed).to_le_bytes();
-        }
-        return Some(());
+    let words = rem.checked_add(len)?.div_ceil(8);
+    let padded_len = words.checked_mul(8)?;
+    let dst = out.get_mut(..padded_len)?;
+    let src_words = words_all.get(w0..w0.checked_add(words)?)?;
+    let (dst_chunks, _) = dst.as_chunks_mut::<8>();
+    for (word_atomic, dst_chunk) in src_words.iter().zip(dst_chunks) {
+        *dst_chunk = word_atomic.load(Ordering::Relaxed).to_le_bytes();
     }
-    let shift = rem << 3;
-    let inv = 64usize.checked_sub(shift)?;
-    let mut cur = words_all.get(w0)?.load(Ordering::Relaxed);
-    let next_start = w0.checked_add(1)?;
-    if let Some(next_end) = next_start.checked_add(words) {
-        if let Some(next_words) = words_all.get(next_start..next_end) {
-            for (word_atomic, dst_chunk) in next_words.iter().zip(dst_chunks) {
-                let next = word_atomic.load(Ordering::Relaxed);
-                *dst_chunk = ((cur >> shift) | (next << inv)).to_le_bytes();
-                cur = next;
-            }
-            return Some(());
-        }
-    }
-    let mut wi = next_start;
-    for dst_chunk in dst_chunks {
-        let next = words_all.get(wi).map_or(0, |a| a.load(Ordering::Relaxed));
-        *dst_chunk = ((cur >> shift) | (next << inv)).to_le_bytes();
-        cur = next;
-        wi = wi.saturating_add(1);
-    }
-    Some(())
+    Some(rem)
 }
 
 /// Copies bytes `byte_range` from `words` into the front of `out`, touching only overlapping
