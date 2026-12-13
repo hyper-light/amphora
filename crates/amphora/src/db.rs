@@ -2517,24 +2517,45 @@ impl Db {
         &self,
         sql: &str,
         params: impl IntoIterator<Item = Value>,
-        each: impl FnMut(&Row) -> anyhow::Result<bool>,
+        mut each: impl FnMut(&Row) -> anyhow::Result<bool>,
     ) -> anyhow::Result<()> {
         self.ensure_unfenced()?;
-        let (prepared_gen, text, mut stmt, marked) = match self
-            .statements
-            .take_for_conn(sql, &self.conn)?
-        {
-            (gen_id, Some(taken)) => (gen_id, Some(taken.text), taken.statement, taken.validated),
-            (_, None) => {
-                let stmt = Box::new(self.conn.prepare(sql).map_err(fail)?);
-                (self.conn.local_schema_generation(), None, stmt, false)
+        let (prepared_gen, cached, mut stmt, marked) =
+            match self.statements.take_for_conn(sql, &self.conn)? {
+                (gen_id, Some(taken)) => (
+                    gen_id,
+                    Some((taken.text, taken.taken_epoch)),
+                    taken.statement,
+                    taken.validated,
+                ),
+                (_, None) => {
+                    let stmt = Box::new(self.conn.prepare(sql).map_err(fail)?);
+                    (self.conn.local_schema_generation(), None, stmt, false)
+                }
+            };
+        if stmt.is_direct_point_select() {
+            let mut iter = params.into_iter();
+            let first = iter.next();
+            let second = if first.is_some() { iter.next() } else { None };
+            if second.is_none() {
+                match stmt
+                    .try_query_direct_point_once(first.as_ref(), &mut each)
+                    .map_err(fail)?
+                {
+                    Some(cb_res) => cb_res?,
+                    None => step(self.io.as_ref(), &mut stmt, first, each)?,
+                }
+            } else {
+                let chained = first.into_iter().chain(second).chain(iter);
+                step(self.io.as_ref(), &mut stmt, chained, each)?;
             }
-        };
-        step(self.io.as_ref(), &mut stmt, params, each)?;
+        } else {
+            step(self.io.as_ref(), &mut stmt, params, each)?;
+        }
         // A callback can change schema and run another query. The cache never keeps this
         // checked-out statement under that later schema's cache identity.
         self.statements
-            .put_for_conn(sql, text, stmt, marked, prepared_gen, &self.conn)?;
+            .put_for_conn(sql, cached, stmt, marked, prepared_gen, &self.conn)?;
         self.marked()
     }
 

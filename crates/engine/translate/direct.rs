@@ -162,6 +162,9 @@ pub(crate) struct SecondaryPointSelectPlan {
     pub(crate) start_reg: usize,
     pub(crate) count: usize,
     pub(crate) results: Box<[ResolvedOutput]>,
+    /// Highest physical column index needed when strictly less than the table's column count,
+    /// enabling prefix-bounded leaf cell copies without reading trailing unprojected columns.
+    pub(crate) max_col_prefix: Option<usize>,
 }
 
 /// Planner-IR plan for a single-table read-only `Rowid` or 2-hop `UniqueIntBe8` point `SELECT`.
@@ -174,6 +177,9 @@ pub(crate) struct PointSelectPlan {
     pub(crate) count: usize,
     pub(crate) results: Box<[ResolvedOutput]>,
     pub(crate) is_postgres: bool,
+    /// Highest physical column index needed when strictly less than the table's column count,
+    /// enabling prefix-bounded leaf cell copies without reading trailing unprojected columns.
+    pub(crate) max_col_prefix: Option<usize>,
 }
 
 /// Scalar expression evaluated directly by [`PointUpdatePlan`] or [`PointInsertPlan`].
@@ -542,6 +548,323 @@ fn decode_point_outputs(
     )
 }
 
+#[inline]
+fn read_serial_type_fast(hdr: &[u8], hpos: &mut usize) -> Option<usize> {
+    let &b = hdr.get(*hpos)?;
+    *hpos = hpos.saturating_add(1);
+    if b < 0x80 {
+        return Some(usize::from(b));
+    }
+    let &b2 = hdr.get(*hpos)?;
+    if b2 >= 0x80 {
+        return None;
+    }
+    *hpos = hpos.saturating_add(1);
+    Some((usize::from(b & 0x7f) << 7) | usize::from(b2))
+}
+
+#[cold]
+#[inline(never)]
+fn set_new_text_reg_cold(reg: &mut Register, text_data: &[u8]) -> bool {
+    let Ok(text_str) = crate::storage::sqlite3_ondisk::read_text(text_data) else {
+        return false;
+    };
+    reg.set_text(crate::types::Text::new(text_str.to_string()))
+        .is_ok()
+}
+
+#[cold]
+#[inline(never)]
+fn set_new_blob_reg_cold(reg: &mut Register, blob_data: &[u8]) -> bool {
+    crate::with_value_blob_allocation_site!(RecordDecode, {
+        let Ok(blob) = crate::types::value_blob_from_slice(blob_data) else {
+            return false;
+        };
+        reg.set_blob(blob).is_ok()
+    })
+}
+
+/// Single-pass, allocation-reusing SQLite record decoder for monotonic `PointSelectPlan` /
+/// `SecondaryPointSelectPlan` projections with no escrow overrides. Returns `false` on any
+/// out-of-order column, multi-byte header size, >2-byte serial type, truncated record, invalid
+/// UTF-8, or missing-column default so [`decode_point_outputs_slow`] runs exact slow/error paths.
+#[inline]
+fn try_decode_point_outputs_fast(
+    key: i64,
+    rowid: i64,
+    record_bytes: &[u8],
+    start_reg: usize,
+    results: &[ResolvedOutput],
+    registers: &mut [Register],
+) -> bool {
+    let Some(&hdr_byte) = record_bytes.first() else {
+        return false;
+    };
+    if hdr_byte == 0 || hdr_byte >= 0x80 {
+        return false;
+    }
+    let hdr_size = usize::from(hdr_byte);
+    let Some(hdr) = record_bytes.get(..hdr_size) else {
+        return false;
+    };
+    let Some(dest_end) = start_reg.checked_add(results.len()) else {
+        return false;
+    };
+    let Some(dest_slice) = registers.get_mut(start_reg..dest_end) else {
+        return false;
+    };
+    let mut hpos = 1usize;
+    let mut dpos = hdr_size;
+    let mut cur_col = 0usize;
+    for (res, reg) in results.iter().zip(dest_slice.iter_mut()) {
+        match &res.source {
+            PointOutputSource::RowId => {
+                if res.real_affinity {
+                    let Some(nn) = NonNan::new(rowid as f64) else {
+                        return false;
+                    };
+                    reg.set_float(nn);
+                } else {
+                    reg.set_int(rowid);
+                }
+            }
+            PointOutputSource::IndexKey => {
+                if res.real_affinity {
+                    let Some(nn) = NonNan::new(key as f64) else {
+                        return false;
+                    };
+                    reg.set_float(nn);
+                } else {
+                    reg.set_int(key);
+                }
+            }
+            PointOutputSource::Column { column, .. } => {
+                let target = *column;
+                if target < cur_col {
+                    return false;
+                }
+                while cur_col < target {
+                    let Some(st) = read_serial_type_fast(hdr, &mut hpos) else {
+                        return false;
+                    };
+                    let skip_bytes = match st {
+                        0 | 8 | 9 => 0usize,
+                        1 => 1,
+                        2 => 2,
+                        3 => 3,
+                        4 => 4,
+                        5 => 6,
+                        6 | 7 => 8,
+                        10 | 11 => return false,
+                        _ => st.saturating_sub(12) >> 1,
+                    };
+                    let Some(next_dpos) = dpos.checked_add(skip_bytes) else {
+                        return false;
+                    };
+                    dpos = next_dpos;
+                    cur_col = cur_col.saturating_add(1);
+                }
+                let Some(st) = read_serial_type_fast(hdr, &mut hpos) else {
+                    return false;
+                };
+                cur_col = cur_col.saturating_add(1);
+                match st {
+                    0 => reg.set_null(),
+                    8 => {
+                        if res.real_affinity {
+                            let Some(nn) = NonNan::new(0.0) else {
+                                return false;
+                            };
+                            reg.set_float(nn);
+                        } else {
+                            reg.set_int(0);
+                        }
+                    }
+                    9 => {
+                        if res.real_affinity {
+                            let Some(nn) = NonNan::new(1.0) else {
+                                return false;
+                            };
+                            reg.set_float(nn);
+                        } else {
+                            reg.set_int(1);
+                        }
+                    }
+                    1..=6 => {
+                        let (val, width) = match st {
+                            1 => {
+                                let Some(&b0) = record_bytes.get(dpos) else {
+                                    return false;
+                                };
+                                (i64::from(i8::from_be_bytes([b0])), 1usize)
+                            }
+                            2 => {
+                                let Some(end) = dpos.checked_add(2) else {
+                                    return false;
+                                };
+                                let Ok(arr) =
+                                    <[u8; 2]>::try_from(match record_bytes.get(dpos..end) {
+                                        Some(s) => s,
+                                        None => return false,
+                                    })
+                                else {
+                                    return false;
+                                };
+                                (i64::from(i16::from_be_bytes(arr)), 2usize)
+                            }
+                            3 => {
+                                let Some(end) = dpos.checked_add(3) else {
+                                    return false;
+                                };
+                                let Ok([b0, b1, b2]) =
+                                    <[u8; 3]>::try_from(match record_bytes.get(dpos..end) {
+                                        Some(s) => s,
+                                        None => return false,
+                                    })
+                                else {
+                                    return false;
+                                };
+                                let sign = if (b0 & 0x80) != 0 { 0xff } else { 0x00 };
+                                (i64::from(i32::from_be_bytes([sign, b0, b1, b2])), 3usize)
+                            }
+                            4 => {
+                                let Some(end) = dpos.checked_add(4) else {
+                                    return false;
+                                };
+                                let Ok(arr) =
+                                    <[u8; 4]>::try_from(match record_bytes.get(dpos..end) {
+                                        Some(s) => s,
+                                        None => return false,
+                                    })
+                                else {
+                                    return false;
+                                };
+                                (i64::from(i32::from_be_bytes(arr)), 4usize)
+                            }
+                            5 => {
+                                let Some(end) = dpos.checked_add(6) else {
+                                    return false;
+                                };
+                                let Ok([b0, b1, b2, b3, b4, b5]) =
+                                    <[u8; 6]>::try_from(match record_bytes.get(dpos..end) {
+                                        Some(s) => s,
+                                        None => return false,
+                                    })
+                                else {
+                                    return false;
+                                };
+                                let sign = if (b0 & 0x80) != 0 { 0xff } else { 0x00 };
+                                (
+                                    i64::from_be_bytes([sign, sign, b0, b1, b2, b3, b4, b5]),
+                                    6usize,
+                                )
+                            }
+                            _ => {
+                                let Some(end) = dpos.checked_add(8) else {
+                                    return false;
+                                };
+                                let Ok(arr) =
+                                    <[u8; 8]>::try_from(match record_bytes.get(dpos..end) {
+                                        Some(s) => s,
+                                        None => return false,
+                                    })
+                                else {
+                                    return false;
+                                };
+                                (i64::from_be_bytes(arr), 8usize)
+                            }
+                        };
+                        let Some(next_dpos) = dpos.checked_add(width) else {
+                            return false;
+                        };
+                        dpos = next_dpos;
+                        if res.real_affinity {
+                            let Some(nn) = NonNan::new(val as f64) else {
+                                return false;
+                            };
+                            reg.set_float(nn);
+                        } else {
+                            reg.set_int(val);
+                        }
+                    }
+                    7 => {
+                        let Some(end) = dpos.checked_add(8) else {
+                            return false;
+                        };
+                        let Ok(arr) = <[u8; 8]>::try_from(match record_bytes.get(dpos..end) {
+                            Some(s) => s,
+                            None => return false,
+                        }) else {
+                            return false;
+                        };
+                        dpos = end;
+                        let f = f64::from_be_bytes(arr);
+                        if let Some(nn) = NonNan::new(f) {
+                            reg.set_float(nn);
+                        } else {
+                            reg.set_null();
+                        }
+                    }
+                    10 | 11 => return false,
+                    n if (n & 1) == 0 => {
+                        let len = n.saturating_sub(12) >> 1;
+                        let Some(end) = dpos.checked_add(len) else {
+                            return false;
+                        };
+                        let Some(blob_data) = record_bytes.get(dpos..end) else {
+                            return false;
+                        };
+                        dpos = end;
+                        match reg {
+                            Register::Value(Value::Blob(existing)) => {
+                                existing.clear();
+                                if existing.capacity() >= len {
+                                    existing.extend_from_slice(blob_data);
+                                } else {
+                                    crate::with_value_blob_allocation_site!(RecordDecode, {
+                                        if existing.try_reserve(len).is_err() {
+                                            return false;
+                                        }
+                                        existing.extend_from_slice(blob_data);
+                                    });
+                                }
+                            }
+                            _ => {
+                                if !set_new_blob_reg_cold(reg, blob_data) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    n => {
+                        let len = n.saturating_sub(13) >> 1;
+                        let Some(end) = dpos.checked_add(len) else {
+                            return false;
+                        };
+                        let Some(text_data) = record_bytes.get(dpos..end) else {
+                            return false;
+                        };
+                        dpos = end;
+                        match reg {
+                            Register::Value(Value::Text(existing)) => {
+                                if existing.replace_with_bytes(text_data).is_err() {
+                                    return false;
+                                }
+                            }
+                            _ => {
+                                if !set_new_text_reg_cold(reg, text_data) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 #[inline(never)]
 fn decode_point_outputs_slow(
     key: i64,
@@ -552,6 +875,11 @@ fn decode_point_outputs_slow(
     registers: &mut [Register],
     escrow_overrides: &[(u16, i64)],
 ) -> Result<()> {
+    if escrow_overrides.is_empty()
+        && try_decode_point_outputs_fast(key, rowid, record_bytes, start_reg, results, registers)
+    {
+        return Ok(());
+    }
     let mut iter: Option<(ValueIterator<'_>, usize)> = None;
     let mut offset = 0usize;
     while let Some(result) = results.get(offset) {
@@ -1809,6 +2137,13 @@ pub(crate) fn try_build_point_select_plan(
     }
 
     let count = results.len();
+    let mut max_phys_col: Option<usize> = None;
+    for r in &results {
+        if let PointOutputSource::Column { column, .. } = r.source {
+            max_phys_col = Some(max_phys_col.map_or(column, |m| m.max(column)));
+        }
+    }
+    let max_col_prefix = max_phys_col.filter(|&m| m.saturating_add(1) < bt.columns().len());
     if let Some(PointRoute { route, key, .. }) = primary_route {
         Some(DirectPlan::PointSelect(PointSelectPlan {
             route,
@@ -1818,6 +2153,7 @@ pub(crate) fn try_build_point_select_plan(
             count,
             results: results.into_boxed_slice(),
             is_postgres,
+            max_col_prefix,
         }))
     } else if let Some((index_root, key_kind, key)) = secondary_route {
         Some(DirectPlan::SecondaryPointSelect(Box::new(
@@ -1830,6 +2166,7 @@ pub(crate) fn try_build_point_select_plan(
                 start_reg: 0,
                 count,
                 results: results.into_boxed_slice(),
+                max_col_prefix,
             },
         )))
     } else {

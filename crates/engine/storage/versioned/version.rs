@@ -11159,6 +11159,7 @@ impl VTree {
         pool: &Pool,
         descender: &mut Descender,
         snap: &Snapshot,
+        target: super::blink::SecondaryTarget<'_>,
         probe_min_key: &[u8],
         match_key: impl FnMut(&[u8]) -> super::blink::PrefixMatch,
     ) -> Result<super::blink::SecondaryPrefixProbe> {
@@ -11170,6 +11171,7 @@ impl VTree {
         let probe = self.tree.probe_secondary_unique_prefix_optimistic(
             pool,
             descender,
+            target,
             probe_min_key,
             match_key,
         )?;
@@ -11189,6 +11191,19 @@ impl VTree {
         &self,
         ctx: FastReadCtx<'_>,
         key: &[u8],
+        on_found: impl FnMut(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        self.read_value_fast_prefix(ctx, key, None, on_found)
+    }
+
+    /// Like [`Self::read_value_fast`], optionally limiting the optimistic leaf value copy to the
+    /// SQLite record prefix covering columns `0..=max_col` (never truncating overflow cells).
+    #[inline]
+    pub(crate) fn read_value_fast_prefix<R>(
+        &self,
+        ctx: FastReadCtx<'_>,
+        key: &[u8],
+        max_col_prefix: Option<usize>,
         mut on_found: impl FnMut(&[u8]) -> Result<R>,
     ) -> Result<Option<R>> {
         let FastReadCtx {
@@ -11201,95 +11216,102 @@ impl VTree {
         let h0 = self.head_state.load(Ordering::Acquire);
         let clean_before = (h0 & HEAD_ANY_BIT) == 0;
         self.tree
-            .read_cell(pool, descender, key, |cell, optimistic| match cell {
-                Some(c) if !c.flags.versioned => {
-                    if c.flags.removed {
-                        Ok(Some((None, false)))
-                    } else {
+            .read_cell_prefix(
+                pool,
+                descender,
+                key,
+                max_col_prefix,
+                |cell, optimistic| match cell {
+                    Some(c) if !c.flags.versioned => {
+                        if c.flags.removed {
+                            Ok(Some((None, false)))
+                        } else {
+                            on_found(c.value).map(|r| Some((Some(r), false)))
+                        }
+                    }
+                    Some(c) if c.inline_writer.is_some() => {
+                        if let Some(w) = c.inline_writer {
+                            match self.inline_writer_seen_cell(clock, snap, w)? {
+                                Some(true) => {
+                                    return if c.flags.removed {
+                                        Ok(Some((None, false)))
+                                    } else {
+                                        on_found(c.value).map(|r| Some((Some(r), false)))
+                                    };
+                                }
+                                Some(false) => {}
+                                None if optimistic => return Ok(None),
+                                None => return Err(unknown_writer(w)),
+                            }
+                        }
+                        scratch.clear();
+                        if self.lookup_graveyard_into(key, snap.start, scratch)? {
+                            on_found(scratch).map(|r| Some((Some(r), true)))
+                        } else {
+                            Ok(Some((None, self.needs_graveyard(snap.start))))
+                        }
+                    }
+                    Some(c)
+                        if !c.flags.removed
+                            && clean_before
+                            && self.head_state.load(Ordering::Acquire) == h0 =>
+                    {
                         on_found(c.value).map(|r| Some((Some(r), false)))
                     }
-                }
-                Some(c) if c.inline_writer.is_some() => {
-                    if let Some(w) = c.inline_writer {
-                        match self.inline_writer_seen_cell(clock, snap, w)? {
-                            Some(true) => {
-                                return if c.flags.removed {
-                                    Ok(Some((None, false)))
-                                } else {
-                                    on_found(c.value).map(|r| Some((Some(r), false)))
-                                };
-                            }
-                            Some(false) => {}
-                            None if optimistic => return Ok(None),
-                            None => return Err(unknown_writer(w)),
-                        }
+                    Some(c) if !c.flags.removed && !self.has_any_heads() => {
+                        on_found(c.value).map(|r| Some((Some(r), true)))
                     }
-                    scratch.clear();
-                    if self.lookup_graveyard_into(key, snap.start, scratch)? {
-                        on_found(scratch).map(|r| Some((Some(r), true)))
-                    } else {
-                        Ok(Some((None, self.needs_graveyard(snap.start))))
-                    }
-                }
-                Some(c)
-                    if !c.flags.removed
-                        && clean_before
-                        && self.head_state.load(Ordering::Acquire) == h0 =>
-                {
-                    on_found(c.value).map(|r| Some((Some(r), false)))
-                }
-                Some(c) if !c.flags.removed && !self.has_any_heads() => {
-                    on_found(c.value).map(|r| Some((Some(r), true)))
-                }
-                Some(c) => {
-                    let shard = self.heads(key)?;
-                    if !c.flags.removed && shard.len.load(Ordering::Acquire) == 0 {
-                        return on_found(c.value).map(|r| Some((Some(r), true)));
-                    }
-                    let heads = shard.read();
-                    let Some(head) = heads.get(key) else {
-                        if !c.flags.removed {
-                            drop(heads);
+                    Some(c) => {
+                        let shard = self.heads(key)?;
+                        if !c.flags.removed && shard.len.load(Ordering::Acquire) == 0 {
                             return on_found(c.value).map(|r| Some((Some(r), true)));
                         }
-                        if optimistic {
-                            return Ok(None);
-                        }
-                        return Err(LimboError::InternalError(
-                            "versioned storage: a versioned cell with no versions beside it".into(),
-                        ));
-                    };
-                    let cell_seen = match clock.resolve_head(head)? {
-                        Writer::Open(id) => snap.own == Some(id),
-                        Writer::Committed(ts) => ts <= snap.start,
-                        Writer::Aborted => false,
-                    };
-                    if cell_seen {
-                        drop(heads);
-                        if c.flags.removed {
-                            Ok(Some((None, true)))
-                        } else {
-                            on_found(c.value).map(|r| Some((Some(r), true)))
-                        }
-                    } else {
-                        scratch.clear();
-                        if self.visible_into(clock, snap, key, Some(c), Some(head), scratch)? {
+                        let heads = shard.read();
+                        let Some(head) = heads.get(key) else {
+                            if !c.flags.removed {
+                                drop(heads);
+                                return on_found(c.value).map(|r| Some((Some(r), true)));
+                            }
+                            if optimistic {
+                                return Ok(None);
+                            }
+                            return Err(LimboError::InternalError(
+                                "versioned storage: a versioned cell with no versions beside it"
+                                    .into(),
+                            ));
+                        };
+                        let cell_seen = match clock.resolve_head(head)? {
+                            Writer::Open(id) => snap.own == Some(id),
+                            Writer::Committed(ts) => ts <= snap.start,
+                            Writer::Aborted => false,
+                        };
+                        if cell_seen {
                             drop(heads);
+                            if c.flags.removed {
+                                Ok(Some((None, true)))
+                            } else {
+                                on_found(c.value).map(|r| Some((Some(r), true)))
+                            }
+                        } else {
+                            scratch.clear();
+                            if self.visible_into(clock, snap, key, Some(c), Some(head), scratch)? {
+                                drop(heads);
+                                on_found(scratch).map(|r| Some((Some(r), true)))
+                            } else {
+                                Ok(Some((None, true)))
+                            }
+                        }
+                    }
+                    None => {
+                        scratch.clear();
+                        if self.lookup_graveyard_into(key, snap.start, scratch)? {
                             on_found(scratch).map(|r| Some((Some(r), true)))
                         } else {
                             Ok(Some((None, true)))
                         }
                     }
-                }
-                None => {
-                    scratch.clear();
-                    if self.lookup_graveyard_into(key, snap.start, scratch)? {
-                        on_found(scratch).map(|r| Some((Some(r), true)))
-                    } else {
-                        Ok(Some((None, true)))
-                    }
-                }
-            })
+                },
+            )
     }
 
     /// Reads the row under `key` as `snap` sees it directly into `out`, returning `true` when
@@ -21007,22 +21029,22 @@ impl Versioned {
                                     _ => false,
                                 };
                                 if still_ripe {
-                                    if let Some((rk, rh)) = heads.remove_entry(key.as_slice()) {
-                                        freed_bytes = freed_bytes.saturating_add(
-                                            u64::try_from(head_entry_bytes(rk.len()))
-                                                .unwrap_or(u64::MAX),
-                                        );
-                                        dropped_heads.push((rk, rh));
-                                        removed_live = removed_live.saturating_add(1);
+                                    if let Some(entry) = heads.remove_entry(key.as_slice()) {
+                                        dropped_heads.push(entry);
                                     }
                                 }
                             }
                             rem = heads.len();
-                            if removed_live > 0 {
+                            if !dropped_heads.is_empty() {
                                 shard.len.store(rem, Ordering::Release);
                             }
                         }
-                        dropped_heads.clear();
+                        for (rk, _rh) in dropped_heads.drain(..) {
+                            freed_bytes = freed_bytes.saturating_add(
+                                u64::try_from(head_entry_bytes(rk.len())).unwrap_or(u64::MAX),
+                            );
+                            removed_live = removed_live.saturating_add(1);
+                        }
                     }
                     if freed_bytes > 0 {
                         self.clock.budget.credit_budget().give(freed_bytes);
