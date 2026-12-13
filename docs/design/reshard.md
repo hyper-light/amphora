@@ -1177,6 +1177,13 @@ flowchart LR
   snapshots callers keep, and the same directory opens again at once. A member open on a group
   whose cluster dropped is refused (`Unavailable`: "the cluster's shared logs closed")
   (REV-L125-L127 P2 #5, W25A; test `a_router_kept_past_its_cluster_holds_no_shared_log_lease`).
+  That guarantee covers what `GroupRouter`s hold, never an `Arc` a caller clones from
+  `ReplicatedGroups::shared_logs()` (REV-L128-L130 P4). Such a clone is an owning handle: past the
+  cluster's drop its members still drain, but every node log stays open, its threads running and
+  its lease held, until the clone drops; meanwhile a member open on a kept router's group finds the
+  pool live and opens on it instead of being refused, and the same directory can't open again.
+  Read the pool through the borrow `shared_logs()` returns (as `multi_raft_scale`'s flush counts
+  do), and drop any clone before the cluster.
 - **One log per node: members on their node's shared log (W21A, built).** A member's Raft log is
   a `database::replicated::RaftLog`: `Own(path)`, its own file, which its open makes and leases
   (every single-group open, and `ReplicatedGroups::open`), or `Shared { path, opener, group }`,

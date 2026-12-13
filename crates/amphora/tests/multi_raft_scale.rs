@@ -1001,12 +1001,19 @@ fn run_scaling_point(
             }
         }
         warmed.wait();
-        let before = cluster
-            .shared_logs()
-            .map(|shared| shared.total_flushes().unwrap());
+        // The count is kept, not unwrapped here: a panic before `start_barrier` would leave every
+        // writer waiting on it while the scope waits for them. A failed count lets the writers go
+        // with their window already over, and fails the test below.
+        let before = cluster.shared_logs().map(|shared| shared.total_flushes());
+        if matches!(before, Some(Err(_))) {
+            let _ = stop_at.set(Instant::now());
+        }
         start_barrier.wait();
         before
     });
+    let flushes_before = flushes_before
+        .transpose()
+        .expect("the shared log's flushes before the timed writes");
 
     let elapsed_s = started_at
         .get()

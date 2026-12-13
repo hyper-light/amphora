@@ -5726,11 +5726,17 @@ impl<S: Storage> Raft<S> {
     /// a quiet spell, and the promise drops to what is owed (R-8). It costs that one write, and
     /// leaves a promise past the log an election timeout at most, so a group whose members all
     /// stop while quiet opens unmarked; traffic with shorter gaps keeps its promise, stated with
-    /// the entries it brings. An election timeout is longer than a flush and a round trip, as a
-    /// vote needs both (`docs/timing.md` §2.3), so a write that waits for a disk never ends the
-    /// spell that would have answered the next from memory. Heartbeats tell a spell no better:
-    /// they leave several times a flush, and once more for each read asked.
+    /// the entries it brings. A tick while this member's answer waits for its own disk is not
+    /// quiet and is not counted: where members share a drive, which serves their flushes in turn,
+    /// that wait alone can outlast an election timeout. What is left of a write's wait once this
+    /// member answered is one more member's flush and a round trip, which an election timeout
+    /// covers, as a vote needs both (`docs/timing.md` §2.3); so a write that waits for a disk
+    /// never ends the spell that would have answered the next from memory. Heartbeats tell a
+    /// spell no better: they leave several times a flush, and once more for each read asked.
     fn tick_held(&mut self) -> Result<()> {
+        if self.held_answer_waits_on_disk() {
+            return Ok(());
+        }
         self.held_commit.untaken = self.held_commit.untaken.saturating_add(1);
         if self.held_commit.untaken >= self.config.election_tick {
             self.quiet_spell()?;
@@ -5745,6 +5751,17 @@ impl<S: Storage> Raft<S> {
             self.quiet_spell()?;
         }
         Ok(())
+    }
+    /// This member holds entries of its leader's it answered for neither from memory nor from
+    /// its disk: its answer waits for its own write to be durable.
+    fn held_answer_waits_on_disk(&self) -> bool {
+        let answered = self.held_commit.answered;
+        let from_memory = if answered.term == self.term {
+            answered.index
+        } else {
+            0
+        };
+        self.held_commit.through > self.log.persisted().max(from_memory)
     }
     fn quiet_spell(&mut self) -> Result<()> {
         if !self.held_commit.idle {

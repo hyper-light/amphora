@@ -5248,6 +5248,82 @@ fn a_follower_answers_for_memory_only_under_a_durable_promise() {
     );
 }
 
+/// R-8: a write that waits for its member's own disk never ends the quiet spell, however many
+/// ticks the disk takes (a drive shared by the members serves their flushes in turn): the promise
+/// holds through the wait, and the next append is answered from memory at once under the promise
+/// that write stated. Once nothing waits for the disk, an election timeout of ticks with nothing
+/// taken ends the spell as before.
+#[test]
+fn a_write_waiting_for_its_members_disk_never_ends_the_quiet_spell() {
+    let held = |messages: &[Message]| -> Vec<u64> {
+        messages
+            .iter()
+            .filter(|message| message.held)
+            .map(|message| message.index)
+            .collect()
+    };
+    let mut node = follower_with(apart(2));
+    let mut beat = answer(MessageType::MsgHeartbeat, 1, 2, 2);
+    beat.commit = 2;
+    node.step(append_of_two(4)).unwrap();
+    let first = issue(&mut node);
+    node.step(append_of_two(5)).unwrap();
+    let second = issue(&mut node);
+    persist(&mut node, &first);
+    node.step(append_of_two(6)).unwrap();
+    let third = issue(&mut node);
+    assert_eq!(promise_of(third.2), Some((8, 2)));
+    persist(&mut node, &second);
+    persist(&mut node, &third);
+    node.step(append_of_two(7)).unwrap();
+    node.step(append_of_two(8)).unwrap();
+    assert_eq!(held(&node.messages_now()), vec![8]);
+    let fourth = issue(&mut node);
+    // 9 is past the durable promise of 8: its answer waits for its write.
+    node.step(append_of_two(9)).unwrap();
+    assert!(
+        !held(&node.messages_now()).contains(&9),
+        "past every promise out"
+    );
+    let fifth = issue(&mut node);
+    let election = node.raft.config().election_tick;
+    for _ in 0..election.saturating_mul(3) {
+        node.tick().unwrap();
+        node.step(beat.clone()).unwrap();
+        assert_ne!(
+            promise_of(Some(node.raft.hard_state())),
+            Some((0, 0)),
+            "a write waiting for the disk ended the spell"
+        );
+    }
+    persist(&mut node, &fourth);
+    persist(&mut node, &fifth);
+    assert!(
+        promise_of(fifth.2).is_some_and(|(index, term)| term == 2 && index > 9),
+        "the write of 9 states a promise past it: {:?}",
+        fifth.2
+    );
+    node.step(append_of_two(10)).unwrap();
+    assert_eq!(
+        held(&node.messages_now()),
+        vec![10],
+        "answered from memory at once"
+    );
+    let sixth = issue(&mut node);
+    persist(&mut node, &sixth);
+    for _ in 1..election {
+        node.tick().unwrap();
+        node.step(beat.clone()).unwrap();
+        assert_ne!(promise_of(Some(node.raft.hard_state())), Some((0, 0)));
+    }
+    node.tick().unwrap();
+    assert_eq!(
+        promise_of(Some(node.raft.hard_state())),
+        Some((0, 0)),
+        "nothing waits for the disk: an election timeout of ticks ends the spell"
+    );
+}
+
 /// R-8: without fates nothing changes: no promise, no held answer, no incarnation on the wire.
 #[test]
 fn without_fates_there_is_no_promise_nor_held_answer() {

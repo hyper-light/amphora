@@ -5262,3 +5262,50 @@ on-time arrival; that is how a `ReadIndex` round's heartbeat already reaches it.
 - Reads that never stop drawing more than one grant heartbeat per periodic heartbeat per follower.
 - A `MsgTimeoutNow` sent after its transfer was given up.
 
+
+## Decision (W27A): a write that waits for its member's own disk never ends the quiet spell (2026-12-13, CP-T1.8, AC-T1.8.5; built on the W27A branch, not merged)
+
+`replicated:1` was bimodal on one drive shared by three members (W26A's flush trace,
+`~/.astack/amphora/logging/metrics/w26a_w1_raft_p2_4/d2-w1-commit-path-code-read_2026_12_13_01_15.md`): 25-32 % of
+w=1 writes committed on the held commit (R-8) in 0.75-2 ms, and the rest waited 10-20 ms or more for `F_FULLFSYNC`,
+with every member still syncing about once a write.
+
+### What was wrong
+
+A follower's promise drops after an election timeout of ticks with nothing taken from its leader (`Raft::tick_held`,
+patch 0032), so that a group whose members all stop while quiet opens unmarked. `tick_held` rested on "an election
+timeout is longer than a flush and a round trip", and counted every tick since the last entry taken, including ticks
+while the follower's own answer waited for its own write to be durable. Members sharing one drive have their flushes
+served in turn (memory note: overlapped `F_FULLFSYNC` is slower on the M5 Max; the brief's 3-process probe: 7.80 ms
+bare, 10.97 ms with barrier and confirm), so that wait alone can outlast the learned election timeout (20 learned
+ticks). The spell then ended in the middle of a write, the promise dropped, and the next write paid a flush too.
+
+### The decision
+
+A tick while the member holds entries of its leader's that it answered for neither from memory nor from its disk is
+not counted (`held_answer_waits_on_disk`, raft.rs; hyper-raft patch 0043). That wait is the member's own disk, and a
+write that waits for a disk is not quiet. What is left of a write's wait once the member answered is one more member's
+flush and a round trip. The learned election timeout covers that, as a vote needs both (`docs/timing.md` §2.3, the
+ballot `pace.rs` derives the tick period from). Nothing is picked: no constant, no setting, no new input from the
+owner. Once nothing waits for the disk, an election timeout of ticks ends the spell as before.
+
+What it costs: a member whose own disk stalls keeps its promise while the stall lasts. Dropping the promise needs a
+hard state written to that same disk, so the lower promise couldn't become durable sooner anyway. Raft's safety and
+R-8's loss bound are unchanged: a held answer still leaves only under a durable promise (`held_cover`).
+
+### Evidence
+
+- hyper-raft test `a_write_waiting_for_its_members_disk_never_ends_the_quiet_spell`: an append past the durable
+  promise waits 3 election timeouts of ticks for its write, with heartbeats, and the promise holds; the next append is
+  answered from memory at once; then, with nothing owed, an election timeout of ticks ends the spell. Red by
+  mutation (the guard removed): the promise drops at the tenth tick while the write of 9 waits
+  (`~/.astack/amphora/logging/metrics/w27a_w1_raft_subms/d1-red-run-mutation.log`). The spell's older test,
+  `a_follower_answers_for_memory_only_under_a_durable_promise`, passes unchanged.
+- Not measured on a drained host: the host's load was 6-12 during this lane, so no `replicated:1` latency here is a
+  result (see the W27A lane report).
+
+### Falsified by
+
+- On a drained host, `replicated:1` on one shared drive still bimodal, with followers' promises dropping (their hard
+  states stating no promise) between writes that each waited for a flush.
+- A follower that keeps its promise through a quiet spell whose ticks found nothing owed to its disk.
