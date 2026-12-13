@@ -566,11 +566,15 @@ pub(crate) struct HeldCommit {
     /// `Ready`, with the log's last index when each was taken, in order; at most the readies in
     /// flight. A held answer leaves only for entries every one of them covers, and the durable one.
     pub(crate) pending: VecDeque<(u64, Lost, u64)>,
-    /// How far past its log a promise reaches, measured as a promise becomes durable: as far as
-    /// the log ran while the promise before served, from where it was when that one was taken;
-    /// doubled where the log reached the promise before (it held answers back, so what came is
-    /// less than would have: TCP's slow start, RFC 5681 §3.1, probing what a measure of the
-    /// limited rate cannot show).
+    /// How far past its log a promise reaches, measured as a promise becomes durable: at least as
+    /// far as the log ran while the promise before served, from where it was when that one was
+    /// taken; doubled where the log reached the promise before (it held answers back, so what
+    /// came is less than would have: TCP's slow start, RFC 5681 §3.1, probing what a measure of
+    /// the limited rate cannot show). It never shrinks while entries come: where the log fell
+    /// short of the promise, a write held up elsewhere (another member's flush, the leader's)
+    /// came late here too, so what came is that stall, not the rate the next period brings
+    /// (H-R8b′). A quiet spell halves it, as TCP halves the window of a sender idle for a
+    /// retransmission timeout (RFC 2861 §3).
     pub(crate) ahead: u64,
     /// Entries were taken from the leader since its last heartbeat.
     pub(crate) taken: bool,
@@ -5542,13 +5546,15 @@ impl<S: Storage> Raft<S> {
         if last > served.1 {
             let came = last.saturating_sub(served.1);
             // The log reached what the promise that served covered: answers waited on it, and
-            // what came is what that let come.
+            // what came is what that let come. Where it did not, what came is no measure of the
+            // next period (`HeldCommit::ahead`), and the reach stands.
             let reached = served.0.term != self.term || last >= served.0.index;
-            self.held_commit.ahead = if reached {
-                came.max(self.held_commit.ahead.saturating_mul(2)).min(LAST)
+            let grown = if reached {
+                self.held_commit.ahead.saturating_mul(2)
             } else {
-                came
+                self.held_commit.ahead
             };
+            self.held_commit.ahead = came.max(grown).min(LAST);
         }
         let (leader, through) = (self.leader_id, self.held_commit.through);
         if leader != 0 && leader != self.id && through != 0 {
@@ -5766,6 +5772,7 @@ impl<S: Storage> Raft<S> {
     fn quiet_spell(&mut self) -> Result<()> {
         if !self.held_commit.idle {
             self.held_commit.idle = true;
+            self.held_commit.ahead /= 2;
             self.refresh_held_promise()?;
         }
         Ok(())

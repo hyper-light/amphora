@@ -5178,10 +5178,10 @@ fn a_suspected_members_held_answers_count_only_once_it_is_trusted() {
     assert!(node.raft.held_commit.suspected.is_empty());
 }
 
-/// R-8: a follower answers for memory only under a durable promise. Its promise reaches as far
-/// past its log as its log ran while the promise before served, doubled where the log reached
-/// that promise (it held answers back), and is stated with the entries it takes, never in a write
-/// of its own; under a durable one, an append is answered at once, before its write, whatever the
+/// R-8: a follower answers for memory only under a durable promise. Its promise reaches at least
+/// as far past its log as its log ran while the promise before served, doubled where the log
+/// reached that promise (it held answers back), and is stated with the entries it takes, never in
+/// a write of its own; under a durable one, an append is answered at once, before its write, whatever the
 /// writes out (`RawNode::messages_now`). Heartbeats keep the promise, however many pass between
 /// entries; an election timeout of ticks with nothing taken drops it, and while that lower promise
 /// is out no answer passes it.
@@ -5322,6 +5322,84 @@ fn a_write_waiting_for_its_members_disk_never_ends_the_quiet_spell() {
         Some((0, 0)),
         "nothing waits for the disk: an election timeout of ticks ends the spell"
     );
+}
+
+/// R-8 (H-R8b′): a service period in which few entries came, its promise not reached, never
+/// shrinks the reach while entries keep coming. In a closed loop a write held up elsewhere (the
+/// other follower's flush, the leader's) arrives late here too, so what came while the promise
+/// served is the stall, not the rate the next period brings; a reach cut to it pins the promises
+/// stated next one entry behind the log, and each write then waits for a flush. The reach grown
+/// where the log reached a promise is kept, every append under the durable promise is answered
+/// from memory at once while two writes are out, and none past that promise is.
+#[test]
+fn a_period_that_brought_few_entries_never_shrinks_the_reach_while_entries_come() {
+    let held = |messages: &[Message]| -> Vec<u64> {
+        messages
+            .iter()
+            .filter(|message| message.held)
+            .map(|message| message.index)
+            .collect()
+    };
+    let mut node = follower_with(apart(2));
+    node.step(append_of_two(4)).unwrap();
+    let first = issue(&mut node);
+    node.step(append_of_two(5)).unwrap();
+    let second = issue(&mut node);
+    persist(&mut node, &first);
+    node.step(append_of_two(6)).unwrap();
+    let third = issue(&mut node);
+    assert_eq!(promise_of(third.2), Some((8, 2)));
+    persist(&mut node, &second);
+    persist(&mut node, &third);
+    // Under the durable promise of 8 (stated at 6), three entries come and the log reaches it:
+    // 9 waits for a write.
+    node.step(append_of_two(7)).unwrap();
+    assert_eq!(held(&node.messages_now()), vec![7]);
+    let fourth = issue(&mut node);
+    node.step(append_of_two(8)).unwrap();
+    assert_eq!(held(&node.messages_now()), vec![8]);
+    node.step(append_of_two(9)).unwrap();
+    assert!(!held(&node.messages_now()).contains(&9), "9 is past 8");
+    let fifth = issue(&mut node);
+    assert_eq!(promise_of(fourth.2), Some((15, 2)));
+    assert_eq!(promise_of(fifth.2), Some((17, 2)));
+    // The reached period: the reach doubles to 16, and 9 is answered under the promise of 15.
+    persist(&mut node, &fourth);
+    assert_eq!(held(&node.messages_now()), vec![9]);
+    // The promise of 15 (stated at 7) served while two entries came, short of it: a stall.
+    persist(&mut node, &fifth);
+    // Entries come again, two writes out at once (depth 2), none durable yet.
+    node.step(append_of_two(10)).unwrap();
+    assert_eq!(held(&node.messages_now()), vec![10]);
+    let sixth = issue(&mut node);
+    assert_eq!(
+        promise_of(sixth.2),
+        Some((26, 2)),
+        "the reach of 16 kept, stated with the entry it brings"
+    );
+    node.step(append_of_two(11)).unwrap();
+    assert_eq!(held(&node.messages_now()), vec![11]);
+    let seventh = issue(&mut node);
+    for index in 12..=17 {
+        node.step(append_of_two(index)).unwrap();
+        assert_eq!(
+            held(&node.messages_now()),
+            vec![index],
+            "{index} is under the durable promise of 17 and every promise out"
+        );
+    }
+    node.step(append_of_two(18)).unwrap();
+    assert!(
+        !held(&node.messages_now()).contains(&18),
+        "18 is past the durable promise of 17: its answer waits"
+    );
+    persist(&mut node, &sixth);
+    assert_eq!(
+        held(&node.messages_now()),
+        vec![18],
+        "answered once the promise of 26 is durable"
+    );
+    persist(&mut node, &seventh);
 }
 
 /// R-8: without fates nothing changes: no promise, no held answer, no incarnation on the wire.

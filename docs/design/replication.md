@@ -476,9 +476,11 @@ such writes "could possibly roll back in the event of a transient loss (e.g. cra
   held quorum spans two fates. Where every voter shares one fate, no held commit is made, and writes take the classic
   commit.
 - **Every fate fails at once** (the whole site loses power): writes acknowledged past each member's last durable promise
-  can be lost. That's at most a heartbeat's span in a quiet spell, and as far as the log ran while the promise before
-  served under load (raft.md §3.7). This is the class's stated risk, as MongoDB states its own. It is why the class is
-  opt-in and the default stays persisted.
+  can be lost. That's at most a heartbeat's span in a quiet spell. Under load it is at most what arrived within the
+  promise's reach past the log: at least as far as the log ran while the promise before served, doubled where the log
+  reached it, never shrinking while entries come, and halved at each quiet spell (raft.md §3.7; Decision (W27A),
+  H-R8b′). This is the class's stated risk, as MongoDB states its own. It is why the class is opt-in and the default
+  stays persisted.
 - **A single node or a laptop:** the class isn't offered, and every write stays persisted.
 - **A member added or removed** (Membership, above): fates are stated when a member opens, so one added by `change`
   has no fate at the members that opened before it. hyper-raft counts no held answer from a voter whose fate isn't
@@ -5311,10 +5313,59 @@ R-8's loss bound are unchanged: a held answer still leaves only under a durable 
   - `held_durable` sets `ahead = came` whenever the served promise wasn't reached. `came` is measured while the
     short reach itself stalls the writes, so `ahead` doubles up to 64-192, then collapses to 1-4. The 2-3
     promises in flight stated with it then pin `held_cover` one behind the log.
-  - That rule is the next fix, not this one.
+  - That rule is fixed below (H-R8b′, W28A, hyper-raft patch 0044).
+
+### H-R8b′: the reach never shrinks while entries come (W28A, hyper-raft patch 0044)
+
+**What was wrong.** `held_durable` measured the next promise's reach as `came`, how far the log ran while the promise
+before served, whenever the log fell short of that promise. In a closed loop that count is not the rate. A write held
+up elsewhere (the other follower's flush, or the leader's) arrives late at this follower too. So a period in which this
+follower's promise held every answer can still bring one or two entries, and the reach was cut to that stall. The
+promises stated next then sat one entry past the log, and each later write waited for a flush. That kept `came` small
+at the other follower too, and the two held each other there.
+
+**The rule.** As a promise becomes durable, the reach is `came.max(grown)`:
+- `grown` is twice the reach where the log reached the served promise (TCP's slow start, RFC 5681 §3.1, as before).
+- `grown` is the reach itself where the log fell short of it. A count of a stalled period says nothing of the next.
+- A quiet spell halves the reach, as TCP halves the window of a sender idle for a retransmission timeout (RFC 2861 §3).
+
+Nothing is picked: no constant, no setting, no new input from the owner.
+
+**Why it holds.**
+- *Safety is unchanged.* A held answer still leaves only for entries every promise out covers, the durable one and
+  those taken and not yet durable (`held_cover`). The reach only says how far the next promise states. A longer
+  promise can't let an answer outlive a lower one made durable after it.
+- *No stall pins the cover.* In a period where the log fell short of the served promise, the reach can't fall. So a
+  stall never states a promise shorter than the reach the period before it needed, and the promises in flight cover
+  what the next period brings at the rate the reach was grown for.
+- *The reach is measured.* It only grows to what a period showed (`came`), or doubles where the log reached a promise.
+
+**The bounds, restated.**
+- *Whole site loses power.* Writes acknowledged past each member's durable log can be lost, as before. Under load that
+  is at most what arrived within the reach. The reach grows only to what a period brought, or to twice itself where
+  the log reached the promise that served (the doubling the old rule had too), and halves at each quiet spell; before,
+  it also fell to what came. Only entries that arrived can be acknowledged, so a reach past them loses nothing more.
+- *A member's mark after a crash* (`open_held`) reaches the durable promise, which may now stand further past its log
+  when the write rate fell without a pause. A live leader narrows the mark to where its log ends once the member asks
+  (`held_asking`, `narrow_held`). This is the cost: with that term's leader gone, a candidate's log
+  must reach the mark for the member's vote, so a group that lost its leader while one member restarted marked may
+  wait for the leader's return, where a mark that tracked the last period's run might not have.
+
+**Evidence.**
+- hyper-raft test `a_period_that_brought_few_entries_never_shrinks_the_reach_while_entries_come`. A reached period
+  grows the reach to 16; the promise of 15 then serves while two entries come. Entries come again with two writes
+  out, and every append through the durable promise of 17 is answered from memory at once. 18, past it, waits until
+  the promise of 26 is durable.
+- Red on the old rule: the promise was stated at 12, the reach cut to 2, instead of 26
+  (`~/.astack/amphora/logging/metrics/w28a_hr8b_replicated_10x/d1-red-run.log`).
+- The older R-8 tests pass unchanged (hyper-raft lib, 207).
 
 ### Falsified by
 
 - On a drained host, `replicated:1` on one shared drive still bimodal, with followers' promises dropping (their hard
   states stating no promise) between writes that each waited for a flush.
 - A follower that keeps its promise through a quiet spell whose ticks found nothing owed to its disk.
+- A follower whose held answers stop one entry past `held_cover()` while entries keep coming at the rate its reach
+  was grown for (H-R8b′).
+- A crash campaign in which a group whose leader is gone and one of whose members restarted marked elects no one,
+  where it would have under the old reach.

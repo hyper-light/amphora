@@ -1,0 +1,160 @@
+Subject: hyper-raft: a period that brought few entries never shrinks the held promise's reach while entries come
+Why: W28A (CP-T1.8, AC-T1.8.5; H-R8b'): W27A's trace of a live 3-process replicated:1 cell (held-promise-trace-replicated-w1_2026_12_13_02_50) found 310-360 held-commit misses per follower in about 4 s, 303-339 of them one entry past held_cover(). held_durable set ahead = came whenever the served promise was not reached, and in a closed loop came counts the stall a write held up elsewhere (the other follower's flush, the leader's) caused, so the reach doubled to 64-192 and then collapsed to 1-4; the 2-3 promises in flight stated with it pinned the cover one entry behind the log and each write then waited for a flush, which kept the next came small. The reach now never shrinks while entries come: where the log reached the served promise it doubles (RFC 5681 slow start, as before), where it did not it stands (came.max(ahead)); a quiet spell halves it, as TCP halves the window of a sender idle for a retransmission timeout (RFC 2861 section 3). No constant, no setting. Safety unchanged: a held answer still leaves only under every promise out (held_cover). Verified red-first: a_period_that_brought_few_entries_never_shrinks_the_reach_while_entries_come fails on the old rule with the promise stated at 12 (reach collapsed to 2) instead of 26.
+
+diff --git a/crates/hyper-raft/src/raft.rs b/crates/hyper-raft/src/raft.rs
+index 646bcc1617c6b0ab5c4ad88a61911b6fcdb72f44..dbe53c8a75a8476211dea434fb55c1066d422233 100644
+--- a/crates/hyper-raft/src/raft.rs
++++ b/crates/hyper-raft/src/raft.rs
+@@ -566,11 +566,15 @@ pub(crate) struct HeldCommit {
+     /// `Ready`, with the log's last index when each was taken, in order; at most the readies in
+     /// flight. A held answer leaves only for entries every one of them covers, and the durable one.
+     pub(crate) pending: VecDeque<(u64, Lost, u64)>,
+-    /// How far past its log a promise reaches, measured as a promise becomes durable: as far as
+-    /// the log ran while the promise before served, from where it was when that one was taken;
+-    /// doubled where the log reached the promise before (it held answers back, so what came is
+-    /// less than would have: TCP's slow start, RFC 5681 §3.1, probing what a measure of the
+-    /// limited rate cannot show).
++    /// How far past its log a promise reaches, measured as a promise becomes durable: at least as
++    /// far as the log ran while the promise before served, from where it was when that one was
++    /// taken; doubled where the log reached the promise before (it held answers back, so what
++    /// came is less than would have: TCP's slow start, RFC 5681 §3.1, probing what a measure of
++    /// the limited rate cannot show). It never shrinks while entries come: where the log fell
++    /// short of the promise, a write held up elsewhere (another member's flush, the leader's)
++    /// came late here too, so what came is that stall, not the rate the next period brings
++    /// (H-R8b′). A quiet spell halves it, as TCP halves the window of a sender idle for a
++    /// retransmission timeout (RFC 2861 §3).
+     pub(crate) ahead: u64,
+     /// Entries were taken from the leader since its last heartbeat.
+     pub(crate) taken: bool,
+@@ -5542,13 +5546,15 @@ impl<S: Storage> Raft<S> {
+         if last > served.1 {
+             let came = last.saturating_sub(served.1);
+             // The log reached what the promise that served covered: answers waited on it, and
+-            // what came is what that let come.
++            // what came is what that let come. Where it did not, what came is no measure of the
++            // next period (`HeldCommit::ahead`), and the reach stands.
+             let reached = served.0.term != self.term || last >= served.0.index;
+-            self.held_commit.ahead = if reached {
+-                came.max(self.held_commit.ahead.saturating_mul(2)).min(LAST)
++            let grown = if reached {
++                self.held_commit.ahead.saturating_mul(2)
+             } else {
+-                came
++                self.held_commit.ahead
+             };
++            self.held_commit.ahead = came.max(grown).min(LAST);
+         }
+         let (leader, through) = (self.leader_id, self.held_commit.through);
+         if leader != 0 && leader != self.id && through != 0 {
+@@ -5766,6 +5772,7 @@ impl<S: Storage> Raft<S> {
+     fn quiet_spell(&mut self) -> Result<()> {
+         if !self.held_commit.idle {
+             self.held_commit.idle = true;
++            self.held_commit.ahead /= 2;
+             self.refresh_held_promise()?;
+         }
+         Ok(())
+diff --git a/crates/hyper-raft/src/tests.rs b/crates/hyper-raft/src/tests.rs
+index 38f92e427f0180dcb7c562f962df7154d60f2988..5ba5d47d18399f5510b4c103e57ec9e1081e985c 100644
+--- a/crates/hyper-raft/src/tests.rs
++++ b/crates/hyper-raft/src/tests.rs
+@@ -5178,10 +5178,10 @@ fn a_suspected_members_held_answers_count_only_once_it_is_trusted() {
+     assert!(node.raft.held_commit.suspected.is_empty());
+ }
+ 
+-/// R-8: a follower answers for memory only under a durable promise. Its promise reaches as far
+-/// past its log as its log ran while the promise before served, doubled where the log reached
+-/// that promise (it held answers back), and is stated with the entries it takes, never in a write
+-/// of its own; under a durable one, an append is answered at once, before its write, whatever the
++/// R-8: a follower answers for memory only under a durable promise. Its promise reaches at least
++/// as far past its log as its log ran while the promise before served, doubled where the log
++/// reached that promise (it held answers back), and is stated with the entries it takes, never in
++/// a write of its own; under a durable one, an append is answered at once, before its write, whatever the
+ /// writes out (`RawNode::messages_now`). Heartbeats keep the promise, however many pass between
+ /// entries; an election timeout of ticks with nothing taken drops it, and while that lower promise
+ /// is out no answer passes it.
+@@ -5324,6 +5324,84 @@ fn a_write_waiting_for_its_members_disk_never_ends_the_quiet_spell() {
+     );
+ }
+ 
++/// R-8 (H-R8b′): a service period in which few entries came, its promise not reached, never
++/// shrinks the reach while entries keep coming. In a closed loop a write held up elsewhere (the
++/// other follower's flush, the leader's) arrives late here too, so what came while the promise
++/// served is the stall, not the rate the next period brings; a reach cut to it pins the promises
++/// stated next one entry behind the log, and each write then waits for a flush. The reach grown
++/// where the log reached a promise is kept, every append under the durable promise is answered
++/// from memory at once while two writes are out, and none past that promise is.
++#[test]
++fn a_period_that_brought_few_entries_never_shrinks_the_reach_while_entries_come() {
++    let held = |messages: &[Message]| -> Vec<u64> {
++        messages
++            .iter()
++            .filter(|message| message.held)
++            .map(|message| message.index)
++            .collect()
++    };
++    let mut node = follower_with(apart(2));
++    node.step(append_of_two(4)).unwrap();
++    let first = issue(&mut node);
++    node.step(append_of_two(5)).unwrap();
++    let second = issue(&mut node);
++    persist(&mut node, &first);
++    node.step(append_of_two(6)).unwrap();
++    let third = issue(&mut node);
++    assert_eq!(promise_of(third.2), Some((8, 2)));
++    persist(&mut node, &second);
++    persist(&mut node, &third);
++    // Under the durable promise of 8 (stated at 6), three entries come and the log reaches it:
++    // 9 waits for a write.
++    node.step(append_of_two(7)).unwrap();
++    assert_eq!(held(&node.messages_now()), vec![7]);
++    let fourth = issue(&mut node);
++    node.step(append_of_two(8)).unwrap();
++    assert_eq!(held(&node.messages_now()), vec![8]);
++    node.step(append_of_two(9)).unwrap();
++    assert!(!held(&node.messages_now()).contains(&9), "9 is past 8");
++    let fifth = issue(&mut node);
++    assert_eq!(promise_of(fourth.2), Some((15, 2)));
++    assert_eq!(promise_of(fifth.2), Some((17, 2)));
++    // The reached period: the reach doubles to 16, and 9 is answered under the promise of 15.
++    persist(&mut node, &fourth);
++    assert_eq!(held(&node.messages_now()), vec![9]);
++    // The promise of 15 (stated at 7) served while two entries came, short of it: a stall.
++    persist(&mut node, &fifth);
++    // Entries come again, two writes out at once (depth 2), none durable yet.
++    node.step(append_of_two(10)).unwrap();
++    assert_eq!(held(&node.messages_now()), vec![10]);
++    let sixth = issue(&mut node);
++    assert_eq!(
++        promise_of(sixth.2),
++        Some((26, 2)),
++        "the reach of 16 kept, stated with the entry it brings"
++    );
++    node.step(append_of_two(11)).unwrap();
++    assert_eq!(held(&node.messages_now()), vec![11]);
++    let seventh = issue(&mut node);
++    for index in 12..=17 {
++        node.step(append_of_two(index)).unwrap();
++        assert_eq!(
++            held(&node.messages_now()),
++            vec![index],
++            "{index} is under the durable promise of 17 and every promise out"
++        );
++    }
++    node.step(append_of_two(18)).unwrap();
++    assert!(
++        !held(&node.messages_now()).contains(&18),
++        "18 is past the durable promise of 17: its answer waits"
++    );
++    persist(&mut node, &sixth);
++    assert_eq!(
++        held(&node.messages_now()),
++        vec![18],
++        "answered once the promise of 26 is durable"
++    );
++    persist(&mut node, &seventh);
++}
++
+ /// R-8: without fates nothing changes: no promise, no held answer, no incarnation on the wire.
+ #[test]
+ fn without_fates_there_is_no_promise_nor_held_answer() {
