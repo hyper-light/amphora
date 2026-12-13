@@ -2868,10 +2868,6 @@ impl GraveyardIndex {
         Ok(rewritten)
     }
 
-    /// Atomically collects every graveyard tombstone into `specs`, runs `compact` (which compacts
-    /// `UndoSlabBank` and updates `specs` in place), and rewrites every graveyard `prev_handle`
-    /// while continuously holding the graveyard write lock so no concurrent reader or pruner can
-    /// observe stale pre-compaction handles or shift entry order.
     /// Visits every non-empty `prev_handle` currently held in the graveyard under a shared read
     /// lock so sealed-segment reclamation never blocks concurrent readers.
     pub fn for_each_prev_handle(
@@ -2898,6 +2894,10 @@ impl GraveyardIndex {
         Ok(())
     }
 
+    /// Atomically collects every graveyard tombstone into `specs`, runs `compact` (which compacts
+    /// `UndoSlabBank` and updates `specs` in place), and rewrites every graveyard `prev_handle`
+    /// while continuously holding the graveyard write lock so no concurrent reader or pruner can
+    /// observe stale pre-compaction handles or shift entry order.
     pub fn compact_with_lock<F>(&self, specs: &mut Vec<PerHeadCompaction>, compact: F) -> Result<()>
     where
         F: FnOnce(&mut [PerHeadCompaction]) -> Result<()>,

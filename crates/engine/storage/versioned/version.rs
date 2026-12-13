@@ -30786,4 +30786,273 @@ mod kept_write_sets {
             "rewind must never lower max_rowid below global_floor after partitioned activation"
         );
     }
+
+    /// W26B: `UndoCompaction::SealedOnly` reclaims unreferenced sealed undo segments while
+    /// leaving referenced sealed segments, active segments, and active heads untouched, and never
+    /// acquires `HeadShard::write()` locks on active head shards.
+    #[test]
+    fn w26b_undo_compaction_sealed_only_reclaims_unreferenced_sealed_segments_without_locking_heads(
+    ) {
+        let seg_bytes = 4096usize;
+        let budget_bytes = u64::try_from(budget_shard_count())
+            .unwrap()
+            .saturating_mul(4)
+            .saturating_mul(u64::try_from(seg_bytes).unwrap());
+        let v = Arc::new(
+            Versioned::new(512, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+                .unwrap()
+                .with_budget(budget_bytes.max(64 * 1024)),
+        );
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+
+        // Pick two keys on distinct head shards so we can deterministically hold a shared read
+        // lock on `k_keep`'s shard while `k_old`'s obsolete head is detached in Step 3.
+        let k_old = b"k_old_sealed".to_vec();
+        let old_shard = {
+            let mut tx = v.clock.begin().unwrap();
+            t.put(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut tx,
+                &k_old,
+                &vec![0x11u8; 1400],
+            )
+            .unwrap();
+            v.commit(tx, &mut d).unwrap();
+            t.heads
+                .iter()
+                .position(|s| s.read().contains_key(k_old.as_slice()))
+                .expect("k_old must occupy a head shard")
+        };
+        let mut k_keep = Vec::new();
+        let mut keep_shard = old_shard;
+        for idx in 0..1024u32 {
+            let candidate = format!("k_keep_sealed_{idx}").into_bytes();
+            let mut tx = v.clock.begin().unwrap();
+            t.put(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut tx,
+                &candidate,
+                &vec![0x22u8; 1400],
+            )
+            .unwrap();
+            v.commit(tx, &mut d).unwrap();
+            let found = t
+                .heads
+                .iter()
+                .position(|s| s.read().contains_key(candidate.as_slice()))
+                .unwrap();
+            if found != old_shard {
+                k_keep = candidate;
+                keep_shard = found;
+                break;
+            }
+        }
+        assert_ne!(keep_shard, old_shard);
+
+        // Drive `k_old` through enough ~1400-byte updates to fill and seal >= 2 undo segments
+        // before opening `snap_live`.
+        for step in 0..6u8 {
+            let mut tx = v.clock.begin().unwrap();
+            t.put(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut tx,
+                &k_old,
+                &vec![0x30 + step; 1400],
+            )
+            .unwrap();
+            v.commit(tx, &mut d).unwrap();
+        }
+        let v_keep_snap = vec![0x77u8; 1400];
+        {
+            let mut tx = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut tx, &k_keep, &v_keep_snap)
+                .unwrap();
+            v.commit(tx, &mut d).unwrap();
+        }
+
+        // Open `snap_live` AFTER `k_old`'s last commit so `k_old` is obsolete, while `k_keep`
+        // still needs `v_keep_snap` across subsequent updates that roll into a fresh active segment.
+        let snap_live = v.clock.begin().unwrap();
+        let mut v_keep_latest = Vec::new();
+        for step in 0..4u8 {
+            v_keep_latest = vec![0x80 + step; 1400];
+            let mut tx = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut tx, &k_keep, &v_keep_latest)
+                .unwrap();
+            v.commit(tx, &mut d).unwrap();
+        }
+
+        let undo = t.undo.get().expect("undo bank must exist");
+        let segs_before = undo.bank.read().live_segments();
+        assert!(
+            segs_before >= 3 && undo.bank.read().has_sealed_segments(),
+            "expected >= 3 segments with sealed segments before GC, got {segs_before}"
+        );
+        let keep_undo_head_before = t.heads[keep_shard]
+            .read()
+            .get(k_keep.as_slice())
+            .expect("k_keep head must exist")
+            .undo_head;
+        assert!(keep_undo_head_before.is_some());
+
+        // Hold a shared read lock on `k_keep`'s head shard from another thread across the entire
+        // `SealedOnly` collection. `UndoCompaction::Full` would block on `heads[keep_shard].write()`,
+        // whereas `SealedOnly` must only take `shard.read()` and complete immediately.
+        let lock_acquired = Arc::new(std::sync::Barrier::new(2));
+        let release_lock = Arc::new(std::sync::Barrier::new(2));
+        let t_holder = Arc::clone(&t);
+        let b1 = Arc::clone(&lock_acquired);
+        let b2 = Arc::clone(&release_lock);
+        let holder = std::thread::spawn(move || {
+            let _read_guard = t_holder.heads[keep_shard].read();
+            b1.wait();
+            b2.wait();
+        });
+        lock_acquired.wait();
+
+        let collected = v
+            .collect_with_gate_mode(&mut d, None, UndoCompaction::SealedOnly)
+            .unwrap();
+        assert!(collected >= 1, "obsolete k_old head must be detached");
+
+        release_lock.wait();
+        holder.join().unwrap();
+
+        let segs_after = undo.bank.read().live_segments();
+        assert!(
+            segs_after < segs_before,
+            "SealedOnly must reclaim unreferenced sealed segments (before={segs_before}, after={segs_after})"
+        );
+        assert!(
+            segs_after >= 2,
+            "SealedOnly must retain referenced sealed segment and active segment (after={segs_after})"
+        );
+        let keep_undo_head_after = t.heads[keep_shard]
+            .read()
+            .get(k_keep.as_slice())
+            .expect("k_keep head must remain present")
+            .undo_head;
+        assert_eq!(
+            keep_undo_head_after, keep_undo_head_before,
+            "SealedOnly must not rewrite active heads"
+        );
+        let snap_live_view = snap_live.snapshot();
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &snap_live_view, &k_keep)
+                .unwrap(),
+            Some(v_keep_snap),
+            "held snapshot must still read exact historical value from retained sealed segment"
+        );
+        let fresh = v.clock.begin().unwrap();
+        let fresh_view = fresh.snapshot();
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &fresh_view, &k_keep)
+                .unwrap(),
+            Some(v_keep_latest),
+            "fresh snapshot must read latest value"
+        );
+        v.abort(fresh, &mut d).unwrap();
+        v.abort(snap_live, &mut d).unwrap();
+
+        // Explicit Full collection after snapshots close reclaims every remaining undo segment.
+        v.collect_with_gate_mode(&mut d, None, UndoCompaction::Full)
+            .unwrap();
+        assert_eq!(undo.bank.read().live_segments(), 0);
+    }
+
+    /// W26B: `ParEpochLane::published_max` allows `Clock::seal_if_dirty()` to advance `visible`
+    /// to post-return parallel commits without colliding with a subsequent in-flight claim on the
+    /// same lane, while still waiting for any other lane whose in-flight lower bound `<= target`
+    /// and allowing `seal_if_dirty_committed()` to cover in-flight `committed_max`.
+    #[test]
+    fn w26b_par_epoch_lane_published_max_advances_visible_without_colliding_on_in_flight_claim() {
+        let clock = Arc::new(Clock::new(1 << 20));
+        let tx1 = clock.begin().unwrap();
+        let tx1_id = tx1.id;
+        let _read_gate = clock.publish_gate.read();
+        let ts1 = clock.commit_parallel_status(tx1_id).unwrap();
+        assert!(clock.epoch_dirty.load(Ordering::Acquire));
+
+        // Claim the same parallel lane again (simulating an in-flight second commit inside its
+        // Dekker window, even with `committed_max` already stamped to `ts2 > ts1`). Because
+        // `claim_parallel_lane` sets `committing_ts = min_ts.max(lane.next_ts) > ts1` and
+        // `published_max == ts1`, calling `seal_if_dirty()` on this SAME thread must advance
+        // `visible` to `ts1` immediately without colliding/deadlocking on `claim2`.
+        let claim2 = clock.claim_parallel_lane().unwrap();
+        assert!(
+            claim2.lo > ts1,
+            "subsequent claim lower bound {} must exceed prior published ts1={ts1}",
+            claim2.lo
+        );
+        let ts2 = claim2.lo;
+        claim2.lane.committed_max.store(ts2, Ordering::Release);
+        let vis = clock.seal_if_dirty();
+        assert_eq!(
+            vis, ts1,
+            "seal_if_dirty must publish completed ts1={ts1} without colliding with in-flight ts2={ts2}"
+        );
+        assert_eq!(
+            claim2.lane.published_max.load(Ordering::Acquire),
+            ts1,
+            "in-flight claim2 must not advance published_max before clearing committing_ts"
+        );
+        drop(claim2);
+
+        // Now verify `seal_if_dirty_committed()` DOES wait for an in-flight claim that stamped
+        // `committed_max = ts3` before dropping its claim, and advances `visible >= ts3` once
+        // the claim clears.
+        let claim_entered = Arc::new(std::sync::Barrier::new(2));
+        let release_claim = Arc::new(std::sync::Barrier::new(2));
+        let clock_w = Arc::clone(&clock);
+        let b1 = Arc::clone(&claim_entered);
+        let b2 = Arc::clone(&release_claim);
+        let ts3_slot = Arc::new(AtomicU64::new(0));
+        let ts3_w = Arc::clone(&ts3_slot);
+        let writer = std::thread::spawn(move || {
+            let _g = clock_w.publish_gate.read();
+            let claim = clock_w.claim_parallel_lane().unwrap();
+            let ts3 = claim.lo.max(ts2.saturating_add(1));
+            claim.lane.committed_max.store(ts3, Ordering::Release);
+            ts3_w.store(ts3, Ordering::Release);
+            b1.wait();
+            b2.wait();
+            drop(claim);
+            // Complete post-drop publication.
+            let lane_idx = claim_lane_idx_for_test(&clock_w, ts3);
+            if let Some(lane) = clock_w.par_lanes.get(lane_idx) {
+                lane.published_max.fetch_max(ts3, Ordering::Release);
+            }
+        });
+        claim_entered.wait();
+        let ts3 = ts3_slot.load(Ordering::Acquire);
+        assert!(ts3 > ts1);
+        // `seal_if_dirty()` sees `published_max == ts1` and stays non-blocking at `ts1`.
+        assert_eq!(clock.seal_if_dirty(), ts1);
+
+        let clock_r = Arc::clone(&clock);
+        let reader = std::thread::spawn(move || clock_r.seal_if_dirty_committed());
+        release_claim.wait();
+        writer.join().unwrap();
+        let vis_committed = reader.join().unwrap();
+        assert!(
+            vis_committed >= ts3,
+            "seal_if_dirty_committed must advance visible ({vis_committed}) >= ts3 ({ts3})"
+        );
+        drop(tx1);
+    }
+
+    fn claim_lane_idx_for_test(clock: &Clock, ts: Ts) -> usize {
+        clock
+            .par_lanes
+            .iter()
+            .position(|l| l.committed_max.load(Ordering::Acquire) == ts)
+            .unwrap_or(0)
+    }
 }

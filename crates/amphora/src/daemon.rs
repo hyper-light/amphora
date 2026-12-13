@@ -26,7 +26,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 #[cfg(feature = "cli")]
 use std::net::ToSocketAddrs;
@@ -1392,43 +1392,175 @@ where
 
 /// Exclusive OS-managed advisory lock (`<data_dir>/daemon.lock`) ensuring at most one live
 /// [`Daemon`] owns a data directory at a time, even when listeners use distinct ports or `--local
-/// off`. Released automatically by the OS kernel on `SIGKILL` or crash; never unlinked to avoid
-/// lockfile-inode races.
+/// off`. Released automatically by the OS kernel on `SIGKILL` or crash; never unlinked while a
+/// daemon runs to avoid lockfile-inode races.
 struct DaemonLock {
-    _file: std::fs::File,
+    file: std::fs::File,
 }
 
-impl DaemonLock {
-    fn acquire(data_dir: &Path) -> anyhow::Result<Self> {
+/// Exclusive lock handle plus rollback metadata for `Daemon::launch`.
+struct AcquiredLock {
+    lock: DaemonLock,
+    path: PathBuf,
+    /// Original bytes when `daemon.lock` pre-existed (`None` when this attempt atomically created
+    /// `daemon.lock` via `create_new(true)`).
+    prior_bytes: Option<Vec<u8>>,
+    modified: bool,
+}
+
+#[derive(Debug)]
+enum LockAcquireError {
+    AlreadyOwned(anyhow::Error),
+    Other(anyhow::Error),
+}
+
+#[cfg(unix)]
+fn same_lock_file_identity(file: &std::fs::File, lock_path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let fd_meta = file.metadata()?;
+    match std::fs::metadata(lock_path) {
+        Ok(path_meta) => Ok(fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn same_lock_file_identity(_file: &std::fs::File, _lock_path: &Path) -> std::io::Result<bool> {
+    Ok(true)
+}
+
+impl AcquiredLock {
+    fn acquire(data_dir: &Path, until: Instant) -> Result<Self, LockAcquireError> {
         let lock_path = data_dir.join("daemon.lock");
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .with_context(|| format!("opening daemon lock {}", lock_path.display()))?;
-        match file.try_lock() {
-            Ok(()) => {
-                let _ = file.set_len(0);
-                let _ = writeln!(file, "pid={}", std::process::id());
-                let _ = file.flush();
-                Ok(Self { _file: file })
+        loop {
+            let (mut file, created_by_us) = match std::fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+            {
+                Ok(file) => (file, true),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    match std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .truncate(false)
+                        .open(&lock_path)
+                    {
+                        Ok(file) => (file, false),
+                        Err(open_err)
+                            if open_err.kind() == std::io::ErrorKind::NotFound
+                                && Instant::now() < until =>
+                        {
+                            std::thread::yield_now();
+                            continue;
+                        }
+                        Err(open_err) => {
+                            return Err(LockAcquireError::Other(
+                                anyhow::Error::new(open_err).context(format!(
+                                    "opening daemon lock {}",
+                                    lock_path.display()
+                                )),
+                            ));
+                        }
+                    }
+                }
+                Err(err) => {
+                    return Err(LockAcquireError::Other(
+                        anyhow::Error::new(err)
+                            .context(format!("opening daemon lock {}", lock_path.display())),
+                    ));
+                }
+            };
+
+            match file.try_lock() {
+                Ok(()) => {
+                    let same = same_lock_file_identity(&file, &lock_path).map_err(|err| {
+                        LockAcquireError::Other(
+                            anyhow::Error::new(err)
+                                .context(format!("verifying daemon lock {}", lock_path.display())),
+                        )
+                    })?;
+                    if !same {
+                        drop(file);
+                        if Instant::now() < until {
+                            std::thread::yield_now();
+                            continue;
+                        }
+                        return Err(LockAcquireError::Other(anyhow!(
+                            "timed out contending for daemon lock {}",
+                            lock_path.display()
+                        )));
+                    }
+                    let prior_bytes =
+                        if created_by_us {
+                            None
+                        } else {
+                            let mut bytes = Vec::new();
+                            file.seek(SeekFrom::Start(0)).map_err(|err| {
+                                LockAcquireError::Other(anyhow::Error::new(err).context(format!(
+                                    "seeking daemon lock {}",
+                                    lock_path.display()
+                                )))
+                            })?;
+                            file.read_to_end(&mut bytes).map_err(|err| {
+                                LockAcquireError::Other(anyhow::Error::new(err).context(format!(
+                                    "reading daemon lock {}",
+                                    lock_path.display()
+                                )))
+                            })?;
+                            Some(bytes)
+                        };
+                    return Ok(Self {
+                        lock: DaemonLock { file },
+                        path: lock_path,
+                        prior_bytes,
+                        modified: false,
+                    });
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let owner = std::fs::read_to_string(&lock_path)
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "active process".to_owned());
+                    return Err(LockAcquireError::AlreadyOwned(anyhow!(
+                        "data directory {} is already owned by another running amphora daemon ({owner})",
+                        data_dir.display()
+                    )));
+                }
+                Err(std::fs::TryLockError::Error(err)) => {
+                    return Err(LockAcquireError::Other(
+                        anyhow::Error::new(err).context(format!("locking {}", lock_path.display())),
+                    ));
+                }
             }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                let owner = std::fs::read_to_string(&lock_path)
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "active process".to_owned());
-                bail!(
-                    "data directory {} is already owned by another running amphora daemon ({owner})",
-                    data_dir.display()
-                );
+        }
+    }
+
+    fn write_pid(&mut self) {
+        let _ = self.lock.file.seek(SeekFrom::Start(0));
+        let _ = self.lock.file.set_len(0);
+        let _ = writeln!(self.lock.file, "pid={}", std::process::id());
+        let _ = self.lock.file.flush();
+        self.modified = true;
+    }
+
+    fn rollback(mut self) {
+        if let Some(prior) = &self.prior_bytes {
+            if self.modified {
+                let _ = self.lock.file.seek(SeekFrom::Start(0));
+                let _ = self.lock.file.set_len(0);
+                let _ = self.lock.file.write_all(prior);
+                let _ = self.lock.file.flush();
             }
-            Err(std::fs::TryLockError::Error(err)) => {
-                Err(err).with_context(|| format!("locking {}", lock_path.display()))
-            }
+            drop(self.lock);
+        } else {
+            // Unlink while holding the exclusive OS lock (and only after all storage rollbacks
+            // have completed) so no concurrent starter can share a directory with active cleanup.
+            let _ = std::fs::remove_file(&self.path);
+            drop(self.lock);
         }
     }
 }
@@ -2859,46 +2991,315 @@ fn open_sqlite(
     })
 }
 
-/// Unwinds artifacts created inside `data_dir` (or removes `data_dir` if created during this
-/// attempt) if `Daemon::launch` fails after prevalidation, never touching pre-existing files or
-/// directories (`REV-L125-L127` P2 #3). Declared before `DaemonLock`, `Opened`, and `PgRuntime`
-/// so Rust drops all file handles and locks before cleanup unlinks newly created entries.
+/// Creates any missing directory components of `target`, returning only the exact directories
+/// whose `create_dir` succeeded (outermost first) so a failed starter never removes a pre-existing
+/// or concurrently created directory.
+fn create_missing_dirs(target: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    if target.as_os_str().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut missing = Vec::new();
+    let mut cur = target;
+    loop {
+        match std::fs::metadata(cur) {
+            Ok(meta) if meta.is_dir() => break,
+            Ok(_) => {
+                bail!(
+                    "creating data directory {}: {} exists and is not a directory",
+                    target.display(),
+                    cur.display()
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(cur.to_path_buf());
+                match cur.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() && parent != cur => {
+                        cur = parent;
+                    }
+                    _ => break,
+                }
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("creating data directory {}", target.display()));
+            }
+        }
+    }
+    missing.reverse();
+    let mut created = Vec::new();
+    for dir in missing {
+        match std::fs::create_dir(&dir) {
+            Ok(()) => created.push(dir),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !std::fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
+                    for made in created.iter().rev() {
+                        let _ = std::fs::remove_dir(made);
+                    }
+                    bail!(
+                        "creating data directory {}: {} exists and is not a directory",
+                        target.display(),
+                        dir.display()
+                    );
+                }
+            }
+            Err(err) => {
+                for made in created.iter().rev() {
+                    let _ = std::fs::remove_dir(made);
+                }
+                return Err(err)
+                    .with_context(|| format!("creating data directory {}", target.display()));
+            }
+        }
+    }
+    Ok(created)
+}
+
+fn matches_db_prefix(name: &std::ffi::OsStr, stem: &std::ffi::OsStr) -> bool {
+    let name_bytes = name.as_encoded_bytes();
+    let stem_bytes = stem.as_encoded_bytes();
+    name_bytes == stem_bytes
+        || (name_bytes.starts_with(stem_bytes) && name_bytes.get(stem_bytes.len()) == Some(&b'-'))
+}
+
+struct DirSnapshot {
+    dir: PathBuf,
+    name_prefix: Option<std::ffi::OsString>,
+    preexisting: std::collections::HashSet<PathBuf>,
+    recursive: bool,
+}
+
+impl DirSnapshot {
+    fn capture(
+        dir: &Path,
+        name_prefix: Option<std::ffi::OsString>,
+        recursive: bool,
+        protected: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let mut preexisting = std::collections::HashSet::new();
+        if let Some(name) = protected {
+            preexisting.insert(PathBuf::from(name));
+        }
+        let mut stack = vec![PathBuf::new()];
+        while let Some(rel_dir) = stack.pop() {
+            let full_dir = if rel_dir.as_os_str().is_empty() {
+                dir.to_path_buf()
+            } else {
+                dir.join(&rel_dir)
+            };
+            let iter = std::fs::read_dir(&full_dir)
+                .with_context(|| format!("reading storage directory {}", full_dir.display()))?;
+            for entry in iter {
+                let entry = entry
+                    .with_context(|| format!("reading storage directory {}", full_dir.display()))?;
+                let file_name = entry.file_name();
+                if rel_dir.as_os_str().is_empty()
+                    && let Some(prefix) = &name_prefix
+                    && !matches_db_prefix(&file_name, prefix)
+                {
+                    continue;
+                }
+                let rel = if rel_dir.as_os_str().is_empty() {
+                    PathBuf::from(&file_name)
+                } else {
+                    rel_dir.join(&file_name)
+                };
+                let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+                preexisting.insert(rel.clone());
+                if recursive && is_dir {
+                    stack.push(rel);
+                }
+            }
+        }
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            name_prefix,
+            preexisting,
+            recursive,
+        })
+    }
+
+    fn unwind(&self) {
+        let mut stack = vec![PathBuf::new()];
+        while let Some(rel_dir) = stack.pop() {
+            let full_dir = if rel_dir.as_os_str().is_empty() {
+                self.dir.clone()
+            } else {
+                self.dir.join(&rel_dir)
+            };
+            let Ok(iter) = std::fs::read_dir(&full_dir) else {
+                continue;
+            };
+            for entry in iter.flatten() {
+                let file_name = entry.file_name();
+                if rel_dir.as_os_str().is_empty()
+                    && let Some(prefix) = &self.name_prefix
+                    && !matches_db_prefix(&file_name, prefix)
+                {
+                    continue;
+                }
+                let rel = if rel_dir.as_os_str().is_empty() {
+                    PathBuf::from(&file_name)
+                } else {
+                    rel_dir.join(&file_name)
+                };
+                let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+                if !self.preexisting.contains(&rel) {
+                    let path = entry.path();
+                    if is_dir {
+                        let _ = std::fs::remove_dir_all(&path);
+                    } else {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                } else if self.recursive && is_dir {
+                    stack.push(rel);
+                }
+            }
+        }
+    }
+}
+
+/// Owns the exclusive [`DaemonLock`] for the duration of `Daemon::launch` and unwinds only
+/// artifacts created by this locked attempt if startup fails (`REV-L125-L127` P2 #3,
+/// `REV-MAIN-L128-L130` P1 & P2).
+///
+/// Exclusive ownership is acquired BEFORE any snapshot or cleanup authority is granted, and
+/// `DaemonLock` stays held until after all storage artifacts are removed, so a refused concurrent
+/// starter can never unlink another daemon's files or directory.
 struct StartupCleanup {
-    data_dir: PathBuf,
-    existed_before: bool,
-    preexisting: std::collections::HashSet<std::ffi::OsString>,
+    lock: Option<AcquiredLock>,
+    created_dirs: Vec<PathBuf>,
+    watched_dirs: Vec<DirSnapshot>,
     armed: bool,
 }
 
 impl StartupCleanup {
-    fn capture(data_dir: &Path) -> anyhow::Result<Self> {
-        let mut preexisting = std::collections::HashSet::new();
-        let existed_before = match std::fs::read_dir(data_dir) {
-            Ok(iter) => {
-                for entry in iter {
-                    let entry = entry.with_context(|| {
-                        format!("reading data directory {}", data_dir.display())
-                    })?;
-                    preexisting.insert(entry.file_name());
-                }
-                true
+    fn acquire_and_capture(
+        spec: &ServerSpec,
+        serves_pg: bool,
+        selected_pg_path: Option<&Path>,
+        until: Instant,
+    ) -> anyhow::Result<Self> {
+        let created_dirs = create_missing_dirs(&spec.data_dir)?;
+        let acquired = match AcquiredLock::acquire(&spec.data_dir, until) {
+            Ok(lock) => lock,
+            Err(LockAcquireError::AlreadyOwned(err)) => {
+                // Another daemon owns `data_dir`; leave the directory and its lockfile untouched.
+                return Err(err);
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("inspecting data directory {}", data_dir.display()));
+            Err(LockAcquireError::Other(err)) => {
+                for made in created_dirs.iter().rev() {
+                    let _ = std::fs::remove_dir(made);
+                }
+                return Err(err);
             }
         };
-        Ok(Self {
-            data_dir: data_dir.to_path_buf(),
-            existed_before,
-            preexisting,
+
+        let mut guard = Self {
+            lock: Some(acquired),
+            created_dirs,
+            watched_dirs: Vec::new(),
             armed: true,
-        })
+        };
+        guard.capture_watched_dirs(spec, serves_pg, selected_pg_path)?;
+        Ok(guard)
     }
 
-    fn disarm(&mut self) {
+    fn capture_watched_dirs(
+        &mut self,
+        spec: &ServerSpec,
+        serves_pg: bool,
+        selected_pg_path: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        let canonical_data_dir =
+            std::fs::canonicalize(&spec.data_dir).unwrap_or_else(|_| spec.data_dir.clone());
+        self.watched_dirs.push(DirSnapshot::capture(
+            &spec.data_dir,
+            None,
+            false,
+            Some("daemon.lock"),
+        )?);
+
+        let mut db_paths = Vec::new();
+        let state_db = spec.data_dir.join("state.db");
+        if let Ok(resolved) = resolved_path(&state_db) {
+            db_paths.push(resolved);
+        }
+        db_paths.push(state_db);
+
+        let raft_log = spec.data_dir.join("raft.log");
+        if let Ok(resolved) = resolved_path(&raft_log) {
+            db_paths.push(resolved);
+        }
+
+        if serves_pg {
+            let pg_db = spec.data_dir.join("postgres.db");
+            if let Some(selected) = selected_pg_path {
+                db_paths.push(selected.to_path_buf());
+            }
+            if let Ok(resolved) = resolved_path(&pg_db) {
+                db_paths.push(resolved);
+            }
+            db_paths.push(pg_db);
+
+            let pg_log = spec.data_dir.join("postgres-raft.log");
+            if let Ok(resolved) = resolved_path(&pg_log) {
+                db_paths.push(resolved);
+            }
+        }
+
+        let mut seen_versioned: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::new();
+        let mut seen_external: std::collections::HashSet<(PathBuf, std::ffi::OsString)> =
+            std::collections::HashSet::new();
+
+        for db_path in &db_paths {
+            let vdir = versioned_dir_of(db_path);
+            if std::fs::metadata(&vdir).is_ok_and(|m| m.is_dir()) {
+                let canon_vdir = std::fs::canonicalize(&vdir).unwrap_or_else(|_| vdir.clone());
+                if seen_versioned.insert(canon_vdir) {
+                    self.watched_dirs
+                        .push(DirSnapshot::capture(&vdir, None, true, None)?);
+                }
+            }
+            if let (Some(parent), Some(stem)) = (db_path.parent(), db_path.file_name())
+                && !parent.as_os_str().is_empty()
+                && std::fs::metadata(parent).is_ok_and(|m| m.is_dir())
+            {
+                let canon_parent =
+                    std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                if canon_parent != canonical_data_dir
+                    && seen_external.insert((canon_parent, stem.to_os_string()))
+                {
+                    self.watched_dirs.push(DirSnapshot::capture(
+                        parent,
+                        Some(stem.to_os_string()),
+                        false,
+                        None,
+                    )?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_pid(&mut self) {
+        if let Some(lock) = self.lock.as_mut() {
+            lock.write_pid();
+        }
+    }
+
+    fn rollback_storage(&self) {
+        for snap in self.watched_dirs.iter().rev() {
+            snap.unwind();
+        }
+    }
+
+    fn disarm_into_lock(mut self) -> anyhow::Result<DaemonLock> {
         self.armed = false;
+        self.lock
+            .take()
+            .map(|acquired| acquired.lock)
+            .ok_or_else(|| anyhow!("daemon lock missing at startup completion"))
     }
 }
 
@@ -2907,25 +3308,45 @@ impl Drop for StartupCleanup {
         if !self.armed {
             return;
         }
-        if !self.existed_before {
-            let _ = std::fs::remove_dir_all(&self.data_dir);
-            return;
+        self.rollback_storage();
+        if let Some(lock) = self.lock.take() {
+            lock.rollback();
         }
-        let Ok(iter) = std::fs::read_dir(&self.data_dir) else {
-            return;
-        };
-        for entry in iter.flatten() {
-            if self.preexisting.contains(&entry.file_name()) {
-                continue;
-            }
-            let path = entry.path();
-            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                let _ = std::fs::remove_dir_all(&path);
-            } else {
-                let _ = std::fs::remove_file(&path);
-            }
+        for dir in self.created_dirs.iter().rev() {
+            let _ = std::fs::remove_dir(dir);
         }
     }
+}
+
+/// Probes all configured explicit TCP ports and any active local owner socket before mutating
+/// storage or `daemon.lock` contents (`REV-MAIN-L128-L130` P2).
+fn preflight_listeners(spec: &ServerSpec) -> anyhow::Result<()> {
+    let mut held = Vec::new();
+    for (label, maybe_addr) in [
+        ("PG", spec.pg_listen),
+        ("native", spec.native_listen),
+        ("metrics", spec.metrics_listen),
+    ] {
+        let Some(addr) = maybe_addr else {
+            continue;
+        };
+        if addr.port() == 0 {
+            continue;
+        }
+        let listener = std::net::TcpListener::bind(addr)
+            .map_err(|e| anyhow!("binding {label} listener on {addr}: {e}"))?;
+        held.push(listener);
+    }
+    if let Some(endpoint) = &spec.local_owner
+        && endpoint.path.exists()
+        && LocalOwnerClient::connect(&endpoint.path, spec.deadline).is_ok()
+    {
+        bail!(
+            "another amphora owner is already listening on {}",
+            endpoint.path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Pre-validates every enabled storage path for `Daemon::start` before creating `data_dir`,
@@ -3116,15 +3537,18 @@ impl<S> Daemon<S> {
         let serves_pg =
             spec.pg_listen.is_some() || pg_local.unix_dir.is_some() || pg_local.shm.is_some();
         let selected_pg_path = prevalidate(&spec, serves_pg)?;
-        let mut startup_cleanup = StartupCleanup::capture(&spec.data_dir)?;
-
-        std::fs::create_dir_all(&spec.data_dir)
-            .with_context(|| format!("creating data directory {}", spec.data_dir.display()))?;
-        let daemon_lock = DaemonLock::acquire(&spec.data_dir)?;
-
         let until = Instant::now()
             .checked_add(spec.deadline.max(STARTUP_OPEN_BUDGET))
             .unwrap_or_else(Instant::now);
+        let mut startup_cleanup = StartupCleanup::acquire_and_capture(
+            &spec,
+            serves_pg,
+            selected_pg_path.as_deref(),
+            until,
+        )?;
+        preflight_listeners(&spec)?;
+        startup_cleanup.write_pid();
+
         let Opened {
             handle,
             storage,
@@ -3559,7 +3983,7 @@ impl<S> Daemon<S> {
         }
 
         ctx.lifecycle.mark_ready();
-        startup_cleanup.disarm();
+        let daemon_lock = startup_cleanup.disarm_into_lock()?;
 
         Ok(Self {
             storage: handle,
@@ -7700,5 +8124,249 @@ mod control_tests {
                 .expect("restoring directory permissions must allow clean versioned start");
             recovered.shutdown().unwrap();
         }
+    }
+
+    /// Collects a deterministic recursive inventory (`relative path -> kind / exact bytes`)
+    /// rooted at `root` without following symlinks, for zero-mutation startup refusal checks.
+    fn recursive_inventory(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(iter) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in iter.flatten() {
+                let path = entry.path();
+                let Ok(rel) = path.strip_prefix(root) else {
+                    continue;
+                };
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    let target = std::fs::read_link(&path)
+                        .map(|t| t.as_os_str().as_encoded_bytes().to_vec())
+                        .unwrap_or_default();
+                    let mut tag = b"L:".to_vec();
+                    tag.extend_from_slice(&target);
+                    out.insert(rel.to_path_buf(), tag);
+                } else if ft.is_dir() {
+                    out.insert(rel.to_path_buf(), b"D".to_vec());
+                    stack.push(path);
+                } else {
+                    let mut tag = b"F:".to_vec();
+                    tag.extend_from_slice(&std::fs::read(&path).unwrap_or_default());
+                    out.insert(rel.to_path_buf(), tag);
+                }
+            }
+        }
+        out
+    }
+
+    /// REV-MAIN-L128-L130 P1: concurrent starters racing on a brand-new absent `data_dir`
+    /// must grant ownership to exactly one starter; every refused starter must leave the
+    /// winner's directory, database files, and `daemon.lock` completely untouched.
+    #[test]
+    fn rev_l128_concurrent_refused_starters_never_delete_live_storage() {
+        for round in 0..6 {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join(format!("fresh_race_{round}"));
+            let barrier = Arc::new(std::sync::Barrier::new(4));
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let data = data.clone();
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    let mut spec = ServerSpec::local(data);
+                    spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+                    spec.native_listen = None;
+                    spec.local_owner = None;
+                    spec.cores = Some(1);
+                    barrier.wait();
+                    Daemon::start_versioned(spec)
+                }));
+            }
+            let mut winners = Vec::new();
+            let mut refused_errs = Vec::new();
+            for h in handles {
+                match h.join().unwrap() {
+                    Ok(daemon) => winners.push(daemon),
+                    Err(err) => refused_errs.push(format!("{err:#}")),
+                }
+            }
+            assert_eq!(
+                winners.len(),
+                1,
+                "round {round}: exactly one starter must win; errs={refused_errs:?}"
+            );
+            assert_eq!(refused_errs.len(), 3);
+            for err in &refused_errs {
+                assert!(
+                    err.contains("already owned"),
+                    "round {round}: losing starter must fail with lock ownership error, got: {err}"
+                );
+            }
+            assert!(
+                data.is_dir(),
+                "round {round}: losing starter must never delete winner's data_dir"
+            );
+            assert!(
+                data.join("daemon.lock").is_file(),
+                "round {round}: losing starter must never unlink winner's daemon.lock"
+            );
+            assert!(
+                data.join("state.db-versioned").is_dir(),
+                "round {round}: losing starter must never delete winner's state.db-versioned"
+            );
+            assert!(
+                data.join("postgres.db-versioned").is_dir(),
+                "round {round}: losing starter must never delete winner's postgres.db-versioned"
+            );
+            let winner = winners.pop().unwrap();
+            winner.shutdown().unwrap();
+        }
+    }
+
+    /// REV-MAIN-L128-L130 P2: refused standalone starts (both occupied TCP port and late
+    /// post-storage-open listener failure) leave all 5 layouts (`empty`, `lock`, `placeholder`,
+    /// `versioned-directory`, `relative-link`) byte-for-byte unchanged and immediately retryable.
+    #[test]
+    fn rev_l128_refused_standalone_start_leaves_storage_and_relative_aliases_untouched() {
+        #[cfg(unix)]
+        let cases = [
+            "empty",
+            "lock",
+            "placeholder",
+            "versioned-directory",
+            "relative-link",
+        ];
+        #[cfg(not(unix))]
+        let cases = ["empty", "lock", "placeholder", "versioned-directory"];
+
+        for case in cases {
+            for late_post_open_failure in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                let data = root.join("data");
+                std::fs::create_dir_all(&data).unwrap();
+                match case {
+                    "lock" => {
+                        std::fs::write(data.join("daemon.lock"), b"pid=0\n").unwrap();
+                    }
+                    "placeholder" => {
+                        std::fs::write(data.join("postgres.db"), b"").unwrap();
+                    }
+                    "versioned-directory" => {
+                        std::fs::create_dir_all(data.join("state.db-versioned")).unwrap();
+                    }
+                    #[cfg(unix)]
+                    "relative-link" => {
+                        let sibling = root.join("sibling");
+                        std::fs::create_dir_all(&sibling).unwrap();
+                        std::fs::write(sibling.join("postgres.db"), b"").unwrap();
+                        std::os::unix::fs::symlink(
+                            "../sibling/postgres.db",
+                            data.join("postgres.db"),
+                        )
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+                let blocker = root.join("unix_dir_is_a_file");
+                if late_post_open_failure {
+                    std::fs::write(&blocker, b"not-a-dir").unwrap();
+                }
+                let before = recursive_inventory(root);
+
+                let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let occupied_addr = occupied.local_addr().unwrap();
+                let mut spec = ServerSpec::local(data.clone());
+                spec.pg_listen = Some(if late_post_open_failure {
+                    SocketAddr::from(([127, 0, 0, 1], 0))
+                } else {
+                    occupied_addr
+                });
+                spec.native_listen = None;
+                spec.local_owner = None;
+                spec.cores = Some(1);
+                let pg_local = if late_post_open_failure {
+                    PgLocal {
+                        unix_dir: Some(blocker.clone()),
+                        shm: None,
+                    }
+                } else {
+                    PgLocal::default()
+                };
+
+                let err = Daemon::start_versioned_with_pg_local(spec, pg_local)
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!("case={case} late={late_post_open_failure} must fail startup")
+                    });
+                if !late_post_open_failure {
+                    assert!(
+                        format!("{err:#}").to_lowercase().contains("bind"),
+                        "case={case}: occupied port error must cite bind: {err:#}"
+                    );
+                }
+                drop(occupied);
+
+                let after = recursive_inventory(root);
+                assert_eq!(
+                    after, before,
+                    "case={case} late={late_post_open_failure}: refused startup mutated storage"
+                );
+
+                // Verify immediate retry succeeds cleanly on the untouched directory.
+                let mut retry = ServerSpec::local(data.clone());
+                retry.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+                retry.native_listen = None;
+                retry.local_owner = None;
+                retry.cores = Some(1);
+                let live = Daemon::start_versioned(retry).unwrap_or_else(|e| {
+                    panic!("case={case} late={late_post_open_failure}: retry failed: {e:#}")
+                });
+                live.shutdown().unwrap();
+            }
+        }
+    }
+
+    /// REV-MAIN-L128-L130 P1: `StartupCleanup` keeps `DaemonLock` held through storage rollback
+    /// and restores pre-existing `daemon.lock` bytes before releasing the OS lock.
+    #[test]
+    fn rev_l128_startup_cleanup_holds_lock_until_after_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("state.db-versioned")).unwrap();
+        std::fs::write(data.join("daemon.lock"), b"pid=0\n").unwrap();
+        let mut spec = ServerSpec::local(data.clone());
+        spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+        spec.native_listen = None;
+        spec.local_owner = None;
+        let until = Instant::now() + Duration::from_secs(5);
+
+        let mut cleanup = StartupCleanup::acquire_and_capture(&spec, true, None, until).unwrap();
+        cleanup.write_pid();
+        std::fs::write(data.join("secret"), b"temp-secret").unwrap();
+        std::fs::write(data.join("state.db-versioned").join("data"), b"temp-db").unwrap();
+
+        // Storage artifacts are removed while the exclusive lock is still held.
+        cleanup.rollback_storage();
+        assert!(!data.join("secret").exists());
+        assert!(!data.join("state.db-versioned").join("data").exists());
+        assert!(
+            matches!(
+                AcquiredLock::acquire(&data, until),
+                Err(LockAcquireError::AlreadyOwned(_))
+            ),
+            "daemon.lock must remain exclusively held through storage rollback"
+        );
+
+        // Dropping `cleanup` restores pre-existing `daemon.lock` bytes and releases the lock.
+        drop(cleanup);
+        assert_eq!(std::fs::read(data.join("daemon.lock")).unwrap(), b"pid=0\n");
+        let reacquired = AcquiredLock::acquire(&data, until)
+            .expect("lock must be released cleanly once rollback completes");
+        drop(reacquired);
     }
 }

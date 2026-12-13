@@ -5908,6 +5908,16 @@ impl Redo {
     /// the lane's flushes to its active turn neither wait for the truncation nor share its file
     /// lock, and a flush to the retired turn waits for it ([`Redo::await_cut`]).
     pub fn cut(&self, disk: &dyn Disk, turn: usize, covered: u64) -> Result<()> {
+        self.cut_with_max_spawn(disk, turn, covered, usize::MAX)
+    }
+
+    fn cut_with_max_spawn(
+        &self,
+        disk: &dyn Disk,
+        turn: usize,
+        covered: u64,
+        max_spawned: usize,
+    ) -> Result<()> {
         if turn >= 2 {
             return Err(LimboError::InvalidArgument(format!(
                 "versioned storage: invalid redo turn {turn}"
@@ -6072,47 +6082,26 @@ impl Redo {
         } else {
             // Execute multi-lane `ftruncate(fd, 0)` cuts in one parallel wave so filesystem
             // metadata transactions coalesce instead of serializing 18 sequential truncates
-            // against `amphora-vflush`'s `F_FULLFSYNC`.
+            // against `amphora-vflush`'s `F_FULLFSYNC`. Uses fallible `Builder::spawn_scoped`
+            // so OS thread-creation refusal falls back inline without panicking.
             let next = AtomicUsize::new(0);
             let workers = std::thread::available_parallelism()
                 .map_or(1, std::num::NonZero::get)
                 .min(self.lanes.len());
-            let mut first_err: Option<LimboError> = None;
-            std::thread::scope(|scope| {
-                let handles: SmallVec<[_; 16]> = (0..workers)
-                    .map(|_| {
-                        scope.spawn(|| -> Result<()> {
-                            loop {
-                                let i = next.fetch_add(1, Ordering::Relaxed);
-                                if i >= self.lanes.len() {
-                                    return Ok(());
-                                }
-                                cut_one_lane(i)?;
-                            }
-                        })
-                    })
-                    .collect();
-                for h in handles {
-                    match h.join() {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
+            let _ = run_scoped_workers(
+                workers,
+                max_spawned,
+                "versioned storage: redo cut worker ended",
+                &|| -> Result<()> {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= self.lanes.len() {
+                            return Ok(());
                         }
-                        Err(_) => {
-                            if first_err.is_none() {
-                                first_err = Some(LimboError::InternalError(
-                                    "versioned storage: redo cut worker ended".into(),
-                                ));
-                            }
-                        }
+                        cut_one_lane(i)?;
                     }
-                }
-            });
-            if let Some(err) = first_err {
-                return Err(err);
-            }
+                },
+            )?;
         }
         if let Some(n) = self.logged.get(turn) {
             n.store(0, Ordering::Release);
@@ -6123,6 +6112,63 @@ impl Redo {
         self.checkpoint_durable.fetch_max(covered, Ordering::AcqRel);
         Ok(())
     }
+}
+
+/// Runs shared work-stealing `work` across up to `workers` threads (the calling thread plus up to
+/// `workers.saturating_sub(1)` background threads spawned via `Builder::spawn_scoped`). Any OS
+/// thread-creation failure falls back cleanly onto the calling thread and already-spawned workers
+/// without panicking, and every spawned worker is joined before returning.
+fn run_scoped_workers<T: Send>(
+    workers: usize,
+    max_spawned: usize,
+    panic_msg: &'static str,
+    work: &(impl Fn() -> Result<T> + Sync),
+) -> Result<Vec<T>> {
+    let target_bg = workers.saturating_sub(1);
+    std::thread::scope(|scope| {
+        let mut handles: SmallVec<[_; 16]> = SmallVec::new();
+        for spawned in 0..target_bg {
+            let spawn_res = if spawned < max_spawned {
+                std::thread::Builder::new().spawn_scoped(scope, work)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "worker thread budget reached",
+                ))
+            };
+            match spawn_res {
+                Ok(handle) => handles.push(handle),
+                Err(_) => break,
+            }
+        }
+        let mut results = Vec::with_capacity(handles.len().saturating_add(1));
+        let mut first_err = match work() {
+            Ok(val) => {
+                results.push(val);
+                None
+            }
+            Err(e) => Some(e),
+        };
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(val)) => results.push(val),
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(LimboError::InternalError(panic_msg.into()));
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(results),
+        }
+    })
 }
 
 /// A redo file's records as recovery read them, each with the offset its bytes end at and how it
@@ -6143,6 +6189,10 @@ impl Found {
 /// Every lane's files, read and decoded side by side (SiloR's parallel recovery: Zheng, Tu,
 /// Liskov, Madden, OSDI 2014), as many at once as the machine runs threads.
 pub fn read(disk: &dyn Disk) -> Result<Vec<Found>> {
+    read_with_max_spawn(disk, usize::MAX)
+}
+
+fn read_with_max_spawn(disk: &dyn Disk, max_spawned: usize) -> Result<Vec<Found>> {
     let files: Vec<(usize, usize)> = (0..disk.lanes())
         .flat_map(|lane| [(lane, 0), (lane, 1)])
         .collect();
@@ -6170,27 +6220,22 @@ pub fn read(disk: &dyn Disk) -> Result<Vec<Found>> {
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZero::get)
         .min(files.len());
+    let chunks = run_scoped_workers(
+        threads,
+        max_spawned,
+        "versioned storage: a recovery reader ended",
+        &|| -> Result<Vec<Found>> {
+            let mut mine = Vec::new();
+            while let Some(&f) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                mine.push(one(f)?);
+            }
+            Ok(mine)
+        },
+    )?;
     let mut found = Vec::with_capacity(files.len());
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| -> Result<Vec<Found>> {
-                    let mut mine = Vec::new();
-                    while let Some(&f) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        mine.push(one(f)?);
-                    }
-                    Ok(mine)
-                })
-            })
-            .collect();
-        for w in workers {
-            let mine = w.join().map_err(|_| {
-                LimboError::InternalError("versioned storage: a recovery reader ended".into())
-            })??;
-            found.extend(mine);
-        }
-        Ok::<(), LimboError>(())
-    })?;
+    for mine in chunks {
+        found.extend(mine);
+    }
     Ok(found)
 }
 
@@ -9104,6 +9149,82 @@ mod tests {
         assert_eq!(
             replay.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
             vec![1, 2, 4]
+        );
+    }
+
+    /// REV-MAIN-L128-L130 P2: `Redo::cut` and `redo::read` fall back cleanly onto the calling
+    /// thread when OS worker spawning is refused completely (`max_spawned = 0`) or partially
+    /// (`max_spawned = 1`), and always join every spawned worker before returning an error.
+    #[test]
+    fn rev_l128_parallel_cut_and_read_fall_back_inline_on_spawn_refusal_and_join_all_workers() {
+        for (round, max_spawned) in [0usize, 1usize, usize::MAX].into_iter().enumerate() {
+            let lanes = 4usize;
+            let disk: Arc<dyn Disk> = Arc::new(Simulated::new(271 + round as u64, lanes).unwrap());
+            let redo = Redo::new(vec![[0, 0]; lanes], 0, 0, 0).unwrap();
+
+            for lane in 0..lanes {
+                let ts = (lane as u64) + 1;
+                let mut raw = Vec::new();
+                let o = ops(u8::try_from(ts).unwrap());
+                for op in &o {
+                    encode_op_into(&mut raw, op).unwrap();
+                }
+                let frame =
+                    PreparedFrame::prepare_raw(&raw, u32::try_from(o.len()).unwrap()).unwrap();
+                redo.push_framed_serial(
+                    redo.ready_framed(LaneId(lane), ts, &frame, &raw).unwrap(),
+                    false,
+                )
+                .unwrap();
+            }
+            redo.sync_all(&*disk, 4).unwrap();
+
+            // Parallel recovery read must recover all 4 lanes even with 0 or 1 spawned bg workers.
+            let found = read_with_max_spawn(&*disk, max_spawned).unwrap();
+            assert_eq!(found.len(), lanes * 2);
+            let replay = merge(found, lanes, 0).unwrap();
+            assert_eq!(
+                replay.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
+                vec![1, 2, 3, 4],
+                "max_spawned={max_spawned}: all 4 lane records must be recovered"
+            );
+
+            // Switch turn and cut retired turn 0 under the same spawn cap.
+            let _ = redo.switch(4).unwrap();
+            redo.cut_with_max_spawn(&*disk, 0, 4, max_spawned).unwrap();
+            for lane in 0..lanes {
+                assert_eq!(
+                    disk.len(File::Redo { lane, turn: 0 }).unwrap(),
+                    0,
+                    "max_spawned={max_spawned}: lane {lane} turn 0 must be truncated to 0"
+                );
+            }
+            assert_eq!(redo.logged[0].load(Ordering::Acquire), 0);
+        }
+
+        // Verify that when one worker fails, every already-spawned sibling is still joined
+        // before `run_scoped_workers` returns the error.
+        let entered = AtomicUsize::new(0);
+        let finished = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(3);
+        let err = run_scoped_workers(3, 2, "test worker ended", &|| -> Result<()> {
+            let slot = entered.fetch_add(1, Ordering::AcqRel);
+            barrier.wait();
+            if slot == 0 {
+                return Err(LimboError::InternalError("injected worker failure".into()));
+            }
+            finished.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        })
+        .expect_err("injected worker error must be returned");
+        assert!(
+            matches!(err, LimboError::InternalError(ref msg) if msg == "injected worker failure"),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            finished.load(Ordering::Acquire),
+            2,
+            "all non-failing spawned workers must finish and be joined before returning"
         );
     }
 }
