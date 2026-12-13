@@ -1411,12 +1411,19 @@ pub struct SharedNodeLogs {
     nodes: Mutex<BTreeMap<NodeId, NodeLog>>,
 }
 
-/// One node's shared log: its file's lease, the log, and the opener its members claim through.
+/// One node's shared log: its file's lease, the log, the opener its members claim through, and
+/// which opening of the node's log it is.
 struct NodeLog {
     opener: LogOpener<LogDevice>,
+    incarnation: u64,
     log: HyperLog<LogDevice>,
     _lease: std::fs::File,
 }
+
+/// The openings of nodes' shared logs in this process, each named apart: a member's owner on an
+/// opening that is not its node's current one holds a log that closed, and a newer open of the
+/// member takes its place (docs/design/reshard.md, "Node stop and restart").
+static INCARNATIONS: AtomicU64 = AtomicU64::new(0);
 
 /// The shared log's group of multi-raft group `group`: hyper-log's groups are non-zero.
 fn shared_log_group(group: GroupId) -> u128 {
@@ -1506,6 +1513,7 @@ impl SharedNodeLogs {
         };
         Ok(NodeLog {
             opener: log.opener(),
+            incarnation: INCARNATIONS.fetch_add(1, Ordering::Relaxed),
             log,
             _lease: lease,
         })
@@ -1561,6 +1569,13 @@ impl SharedNodeLogs {
     #[must_use]
     pub fn opener(&self, node: NodeId) -> Option<LogOpener<LogDevice>> {
         self.nodes().get(&node).map(|n| n.opener.clone())
+    }
+
+    /// [`Self::opener`] and which opening of `node`'s log it claims on, read together.
+    fn opening(&self, node: NodeId) -> Option<(LogOpener<LogDevice>, u64)> {
+        self.nodes()
+            .get(&node)
+            .map(|n| (n.opener.clone(), n.incarnation))
     }
 
     /// Claims an isolated [`GroupLog`] handle on `node`'s shared WAL for `group`.
@@ -2027,7 +2042,7 @@ impl ReplicatedGroup {
                         self.id.0, node.0
                     ))
                 })?;
-                let opener = shared.opener(node).ok_or_else(|| {
+                let (opener, incarnation) = shared.opening(node).ok_or_else(|| {
                     Refusal::Unavailable(format!(
                         "group {} node {}: the node's shared log is not open",
                         self.id.0, node.0
@@ -2039,6 +2054,7 @@ impl ReplicatedGroup {
                         path: &shared.log_path(node),
                         opener: &opener,
                         group: shared_log_group(self.id),
+                        incarnation,
                     },
                     cfg,
                     self.durability.clone(),
@@ -3520,7 +3536,7 @@ mod tests {
         ))
         .unwrap();
         let path = logs.log_path(NodeId(1));
-        let opener = logs.opener(NodeId(1)).unwrap();
+        let (opener, incarnation) = logs.opening(NodeId(1)).unwrap();
         let open = |group: u64| {
             let db = Database::open_replicated_on(
                 &dir.path().join(format!("group-{group}.db")),
@@ -3528,6 +3544,7 @@ mod tests {
                     path: &path,
                     opener: &opener,
                     group: shared_log_group(GroupId(group)),
+                    incarnation,
                 },
                 ReplicaConfig {
                     node_id: 1,

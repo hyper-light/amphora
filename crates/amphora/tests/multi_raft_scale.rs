@@ -608,6 +608,73 @@ fn a_router_kept_past_its_cluster_holds_no_shared_log_lease() {
     );
 }
 
+/// AC-T1.8.5 (REV-L125-L127 P2 #4; docs/design/reshard.md, "Node stop and restart"): a member's
+/// `Database` kept across its node's stop and restart is never handed back as the restarted
+/// member. The restart opens the member on the node's reopened log, where it reads every committed
+/// write and takes new ones, and the kept handle refuses reads and writes `Unavailable`.
+#[test]
+fn a_member_kept_across_its_nodes_restart_is_refused_and_the_restart_opens_on_the_new_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = open_cluster_on(dir.path(), 1, Durability::Persisted, Logs::SharedPerNode);
+    let group = GroupId(0);
+    cluster
+        .put_record("app", "kv", b"before", b"v1", deadline(20))
+        .unwrap();
+    let kept = cluster.member_database(group, NodeId(1)).unwrap();
+
+    assert_eq!(cluster.stop_node(NodeId(1)).unwrap(), 1);
+    cluster.wait_all_leaders(deadline(30)).unwrap();
+    cluster
+        .put_record("app", "kv", b"down", b"v2", deadline(20))
+        .unwrap();
+    assert_eq!(cluster.restart_node(NodeId(1), deadline(60)).unwrap(), 1);
+    cluster
+        .put_record("app", "kv", b"after", b"v3", deadline(20))
+        .unwrap();
+
+    let restarted = cluster
+        .member_database(group, NodeId(1))
+        .unwrap()
+        .namespace("app")
+        .unwrap();
+    for (key, value) in [
+        (&b"before"[..], &b"v1"[..]),
+        (b"down", b"v2"),
+        (b"after", b"v3"),
+    ] {
+        let row = restarted
+            .get("kv", key, Consistency::Linearizable, deadline(20))
+            .unwrap();
+        assert_eq!(row.expect("a committed write").value, value);
+    }
+
+    let kept = kept.namespace("app").unwrap();
+    let read = kept.get("kv", b"before", Consistency::Linearizable, deadline(5));
+    assert!(
+        matches!(read, Err(amphora_api::Refusal::Unavailable(_))),
+        "the kept handle read: {read:?}"
+    );
+    let write = kept.commit(
+        Tx {
+            conds: Vec::new(),
+            writes: vec![Write::Put {
+                family: "kv".to_owned(),
+                key: b"stale".to_vec(),
+                value: b"v4".to_vec(),
+            }],
+        },
+        deadline(5),
+    );
+    assert!(
+        matches!(write, Err(amphora_api::Refusal::Unavailable(_))),
+        "the kept handle wrote: {write:?}"
+    );
+    let (_, row) = cluster
+        .get_record("app", "kv", b"stale", deadline(20))
+        .unwrap();
+    assert!(row.is_none(), "the kept handle's write committed");
+}
+
 #[test]
 fn multi_raft_shared_log_creates_only_one_wal_per_node_and_recovers_all_groups_on_restart() {
     let dir = tempfile::tempdir().unwrap();

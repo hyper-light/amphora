@@ -301,6 +301,21 @@ struct Shared {
     _owner: Option<Owned>,
 }
 
+impl Shared {
+    /// Gives this owner's place up to a newer open of its member, whose node's log closed under
+    /// it and opened again (docs/design/reshard.md, "Node stop and restart"): it stops accepting,
+    /// its replica's owner ends and every call on its handles is refused `Unavailable`, and its
+    /// share of the lease goes, so the lease is free once that owner has drained.
+    fn supersede(&self) -> Result<(), Refusal> {
+        drop(locked(&self.transport)?.take());
+        if let Writer::Replicated { client, lease, .. } = &self.writer {
+            client.handle().supersede();
+            drop(locked(lease)?.take());
+        }
+        Ok(())
+    }
+}
+
 enum Writer {
     Local(Store<Local>),
     Client(remote::Backend),
@@ -311,6 +326,12 @@ enum Writer {
         config: api::replication::ReplicaConfig,
         durability: api::replication::Durability,
         policy: api::replication::QuorumPolicy,
+        /// The opening of its node's shared log it claimed its group on
+        /// ([`replicated::RaftLog::incarnation`]).
+        incarnation: Option<u64>,
+        /// Its share of the lease, which its replica's owner, engine and readers also hold until
+        /// they drain; given up at once when the owner is superseded ([`Shared::supersede`]).
+        lease: Mutex<Option<Owned>>,
     },
 }
 struct Owner {
@@ -2085,6 +2106,7 @@ impl Database {
             &api::replication::ReplicaConfig,
             &api::replication::Durability,
             api::replication::QuorumPolicy,
+            Option<u64>,
         )>,
         guards: Option<Guards>,
         create: impl FnOnce(&Path, Owned) -> Result<Self, Refusal>,
@@ -2105,7 +2127,7 @@ impl Database {
                 db_path,
                 versioned_dir,
             } => {
-                let allow_replicated = if let Some((log_path, config, _, _)) = replica {
+                let allow_replicated = if let Some((log_path, config, ..)) = replica {
                     if config.bootstrap.is_some() {
                         true
                     } else {
@@ -2217,7 +2239,7 @@ impl Database {
                         ));
                     }
                     let wire_replica = replica
-                        .map(|(log_path, config, durability, _)| (log_path, config, durability));
+                        .map(|(log_path, config, durability, ..)| (log_path, config, durability));
                     if let Writer::Client(backend) = &shared.writer {
                         match remote::validate(&backend.client, wire_replica, until) {
                             Ok(_) => {
@@ -2238,33 +2260,44 @@ impl Database {
                             ) => (),
                             Err(error) => return Err(error),
                         }
-                    } else if let Some((log_path, config, durability, policy)) = replica {
-                        match &shared.writer {
+                    } else if let Some((log_path, config, durability, policy, incarnation)) =
+                        replica
+                    {
+                        let held = match &shared.writer {
                             Writer::Replicated {
                                 log_path: existing,
                                 node_id: id,
                                 config: current,
                                 durability: acknowledged,
                                 policy: existing_policy,
+                                incarnation: held,
                                 ..
                             } if existing == log_path
                                 && *id == config.node_id
                                 && current == config
                                 && acknowledged == durability
-                                && *existing_policy == policy => {}
+                                && *existing_policy == policy =>
+                            {
+                                *held
+                            }
                             _ => {
                                 return Err(api::invalid(
                                     "replica ownership",
                                     "a different live owner must drain before replicated handoff",
                                 ));
                             }
+                        };
+                        if held == incarnation {
+                            return Ok(Self {
+                                shared,
+                                application: None,
+                                cluster: None,
+                                read_point: ReadPoint::Latest,
+                            });
                         }
-                        return Ok(Self {
-                            shared,
-                            application: None,
-                            cluster: None,
-                            read_point: ReadPoint::Latest,
-                        });
+                        // Its node's log closed under it and opened again: this open takes the
+                        // member's place once that owner's lease has drained, below.
+                        shared.supersede()?;
                     } else {
                         return Ok(Self {
                             shared,
@@ -2314,8 +2347,8 @@ impl Database {
                         "another process owns the destination",
                     ));
                 }
-                let wire_replica =
-                    replica.map(|(log_path, config, durability, _)| (log_path, config, durability));
+                let wire_replica = replica
+                    .map(|(log_path, config, durability, ..)| (log_path, config, durability));
                 match remote::attach(&path, wire_replica, descriptor, until) {
                     Ok(database) => {
                         owners.insert(
@@ -2537,11 +2570,12 @@ impl Database {
         let durability = canonical(durability);
         replicated::validate_durability(&config, &durability)?;
         let node_id = config.node_id;
+        let incarnation = log.incarnation();
         Self::owner(
             path,
             until,
             false,
-            Some((&log_path, &config, &durability, policy)),
+            Some((&log_path, &config, &durability, policy, incarnation)),
             guards,
             |path, owner| {
                 let changed = Arc::new(Changed::default());
@@ -2571,6 +2605,8 @@ impl Database {
                             config: config.clone(),
                             durability: durability.clone(),
                             policy,
+                            incarnation,
+                            lease: Mutex::new(Some(owner)),
                         },
                         changed,
                         restoring: AtomicBool::new(false),
@@ -2578,7 +2614,7 @@ impl Database {
                         stamps: OnceLock::new(),
                         foreground: OnceLock::new(),
                         reads: Reads::default(),
-                        _owner: Some(owner),
+                        _owner: None,
                     }),
                 })
             },

@@ -1196,13 +1196,21 @@ flowchart LR
     file and lease let go); `restart_node` reopens the log from disk first (`reopen_node`:
     hyper-log recovery of every group's records), then reopens each member, whose open waits on its
     predecessor's database lease, so a member reopens only after its old owner — its group claim
-    included — has drained. *Open (REV-L125-L127 P2 #4):* a caller that keeps a member's
-    `Database` across the stop (a `member_database` clone, or a leader `open_xgroup` stored) keeps
-    that old owner live, and `Database::owner` hands it back to the restart's open, since it
-    matches on path, node, configuration, durability and policy but not on which incarnation of
-    the node's log it claimed; `restart_node` then counts a member whose log closed. The fix
-    carries the shared log's incarnation into that check and counts a member only once it claims
-    the current log.
+    included — has drained.
+  - *A member kept across the restart is superseded, never handed back (REV-L125-L127 P2 #4,
+    AC-T1.8.5):* each opening of a node's log has an incarnation of its own in the process
+    (`SharedNodeLogs::open_node_log`), which a member's open carries (`RaftLog::Shared`) and its
+    owner keeps (`Writer::Replicated::incarnation`). A caller that keeps a member's `Database`
+    across the stop (a `member_database` clone, or a leader `open_xgroup` stored) keeps that old
+    owner live, on the closed log's incarnation. The restart's open of the member finds it by
+    path, node, configuration, durability and policy, and on another incarnation supersedes it
+    (`Shared::supersede`): the old owner stops accepting, its replica's owner ends at its next step
+    and its share of the lease goes, so the lease is free once that owner has drained; the open
+    waits on that drain as on any predecessor's, then takes the lease and opens the member on the
+    current log. Every call on the kept handle is then refused `Unavailable` ("this member opened
+    again on its node's reopened log"), its writes never committed, and `restart_node` counts only
+    members opened on the current log. Verified by
+    `multi_raft_scale::a_member_kept_across_its_nodes_restart_is_refused_and_the_restart_opens_on_the_new_log`.
   - *Not built:* charging each group's share of the node log's cache and disk budget to the
     member's own memory budget (the node log's `cache_bytes` is charged once, per node).
   - *Evidence (W21A, `multi_raft_end_to_end_shared_wal_scaling_n_1_3_9_18`, release, 2026-12-12,

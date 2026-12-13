@@ -540,6 +540,7 @@ impl Client {
         }
         if shared.fenced.load(Ordering::Acquire) || !shared.local.is_live() {
             let refusal = match locked(&shared.status)?.clone() {
+                _ if shared.superseded.load(Ordering::Acquire) => superseded(),
                 Ok(status) => match status.fenced {
                     Some(reason) => fenced(reason),
                     None => fenced("replica owner ended"),
@@ -778,6 +779,9 @@ struct Control {
     /// renews its read sub-lease on its next heartbeat answer (C3). Readers set it, the owner
     /// clears it.
     read_demand: std::sync::atomic::AtomicBool,
+    /// A newer open of this member took its place ([`ReplicaHandle::supersede`]): the owner ends at
+    /// its next step and every call on its handles is refused [`superseded`].
+    superseded: std::sync::atomic::AtomicBool,
     /// Shared engine [`amphora_engine::Database`] handle for replicated PG 19 wire sessions.
     engine_db: Arc<amphora_engine::Database>,
     /// Lock-free monotonic catalog/leader invalidation epoch observed by PG sessions.
@@ -2799,6 +2803,11 @@ fn nanos_between(from: Instant, to: Instant) -> u64 {
 fn fenced(reason: impl std::fmt::Display) -> Refusal {
     Refusal::Fenced(reason.to_string())
 }
+/// Why a superseded member's handles refuse: the member opened again on its node's reopened log,
+/// and only its new handle reaches it (docs/design/reshard.md, "Node stop and restart").
+fn superseded() -> Refusal {
+    unavailable("this member opened again on its node's reopened log: use its new handle")
+}
 /// The path `message` takes to its peer (CP-T1.13, replication.md "Decision (lane P9)"): only
 /// the records that carry entries go behind the log; a heartbeat, a vote and their answers never
 /// wait for one.
@@ -2860,6 +2869,9 @@ impl ReplicaHandle {
     /// ([`Room::place_by`]); any other input is refused at once without it, and its sender sends
     /// again.
     fn enqueue(&self, command: Input, bytes: usize) -> Result<(), Refusal> {
+        if self.shared.superseded.load(Ordering::Acquire) {
+            return Err(superseded());
+        }
         let bytes = bytes.saturating_add(ENVELOPE_BYTES);
         let room = &self.shared.room;
         let (reservation, turn) = match &command {
@@ -2889,14 +2901,36 @@ impl ReplicaHandle {
         });
         // Out of line once it is sent, so that a call behind it is sent after it.
         drop(turn);
-        sent.map_err(|_| fenced("replica owner ended; reopen from durable state"))?;
+        sent.map_err(|_| self.ended())?;
         self.shared.bell.ring();
         Ok(())
+    }
+
+    /// Why this member's owner ended, as it published before its intake closed.
+    fn ended(&self) -> Refusal {
+        if self.shared.superseded.load(Ordering::Acquire) {
+            return superseded();
+        }
+        match self.shared.status.lock().as_deref() {
+            Ok(Err(reason)) => reason.clone(),
+            Ok(Ok(_)) | Err(_) => fenced("replica owner ended; reopen from durable state"),
+        }
+    }
+
+    /// Gives this member's place up to a newer open of it (docs/design/reshard.md, "Node stop and
+    /// restart"): its owner ends at its next step, and every call on its handles is refused
+    /// [`superseded`], so its lease goes once the owner has drained.
+    pub(crate) fn supersede(&self) {
+        self.shared.superseded.store(true, Ordering::Release);
+        self.shared.bell.ring();
     }
 
     /// Non-blocking enqueue for async `hyper-rt` callers (PG wire sessions): charges `bytes` +
     /// `ENVELOPE_BYTES` against the memory-budgeted command queue without blocking the shard thread.
     fn enqueue_nonblocking(&self, command: Input, bytes: usize) -> Result<(), Refusal> {
+        if self.shared.superseded.load(Ordering::Acquire) {
+            return Err(superseded());
+        }
         let bytes = bytes.saturating_add(ENVELOPE_BYTES);
         let reservation = Room::place(&self.shared.room, bytes, true)?;
         self.sender
@@ -2904,7 +2938,7 @@ impl ReplicaHandle {
                 command,
                 _reservation: reservation,
             })
-            .map_err(|_| fenced("replica owner ended; reopen from durable state"))?;
+            .map_err(|_| self.ended())?;
         self.shared.bell.ring();
         Ok(())
     }
@@ -3526,7 +3560,10 @@ impl ReplicaHandle {
     /// the read takes `read_index`'s round trip.
     fn leased_point(&self) -> Option<crate::replication::AppliedReadPoint> {
         let shared = &self.shared;
-        if shared.fenced.load(Ordering::Acquire) || !shared.local.is_live() {
+        if shared.fenced.load(Ordering::Acquire)
+            || shared.superseded.load(Ordering::Acquire)
+            || !shared.local.is_live()
+        {
             return None;
         }
         let (point, _) = shared.published.load();
@@ -4408,10 +4445,13 @@ pub(crate) enum RaftLog<'a> {
     /// The member's own log file, which its open makes and leases.
     Own(&'a Path),
     /// Group `group` of its node's shared log open at `path`, which the node made and leases.
+    /// `incarnation` names that opening of the node's log: each opening's is new in the process,
+    /// so an owner on another one holds a log that has closed.
     Shared {
         path: &'a Path,
         opener: &'a hyper_log::LogOpener<LogDevice>,
         group: u128,
+        incarnation: u64,
     },
 }
 
@@ -4423,6 +4463,15 @@ impl<'a> RaftLog<'a> {
         }
     }
 
+    /// The opening of its node's log a member on a shared log claims its group on; none for a
+    /// member's own log, which its owner leases for as long as it lives.
+    pub(crate) fn incarnation(&self) -> Option<u64> {
+        match self {
+            Self::Own(_) => None,
+            Self::Shared { incarnation, .. } => Some(*incarnation),
+        }
+    }
+
     /// The same log, its file named by `path` (the open's resolved name for it).
     pub(crate) fn at<'b>(self, path: &'b Path) -> RaftLog<'b>
     where
@@ -4430,10 +4479,16 @@ impl<'a> RaftLog<'a> {
     {
         match self {
             Self::Own(_) => RaftLog::Own(path),
-            Self::Shared { opener, group, .. } => RaftLog::Shared {
+            Self::Shared {
+                opener,
+                group,
+                incarnation,
+                ..
+            } => RaftLog::Shared {
                 path,
                 opener,
                 group,
+                incarnation,
             },
         }
     }
@@ -4689,6 +4744,7 @@ fn open_on<F: BlockFile + 'static>(
         published: published_read_point,
         lease: crate::replication::PublishedLease::default(),
         read_demand: std::sync::atomic::AtomicBool::new(false),
+        superseded: std::sync::atomic::AtomicBool::new(false),
         engine_db,
         catalog_epoch,
         closed: Mutex::new(Closed {
@@ -5257,6 +5313,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 });
         let reason = match result {
             Ok(()) => fenced("replica owner stopped"),
+            Err(_) if self.control.superseded.load(Ordering::Acquire) => superseded(),
             Err(error) => fenced(error),
         };
         if let Some(mut pending) = self.pending.take() {
@@ -5390,9 +5447,13 @@ impl<F: BlockFile + 'static> Actor<F> {
     }
     /// The owner thread: a step for each input queued, at once while the last step's drive left
     /// more to drive, and otherwise once its bell rings or its next deadline comes, whichever is
-    /// first (replication.md, "Decision (lane constants): the owner's wakes"). It ends once every handle is gone.
+    /// first (replication.md, "Decision (lane constants): the owner's wakes"). It ends once every handle is gone,
+    /// or at its next step once a newer open of the member supersedes it ([`ReplicaHandle::supersede`]).
     fn run_loop(&mut self, receiver: &mpsc::Receiver<Envelope>) -> Result<(), Refusal> {
         loop {
+            if self.control.superseded.load(Ordering::Acquire) {
+                return Err(superseded());
+            }
             let input = match receiver.try_recv() {
                 Ok(envelope) => Some(envelope),
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
