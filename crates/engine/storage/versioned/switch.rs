@@ -2402,7 +2402,7 @@ pub(crate) struct FastPointSpec {
     pub(crate) schema_cookie: u32,
     pub(crate) key: i64,
     pub(crate) is_postgres: bool,
-    pub(crate) max_col_prefix: Option<usize>,
+    pub(crate) max_col_prefix: Option<u32>,
 }
 
 /// Lookup parameters for [`Switch::read_secondary_point_fast`].
@@ -2411,7 +2411,7 @@ pub(crate) struct FastSecondarySpec {
     pub(crate) index_root: i64,
     pub(crate) table_root: i64,
     pub(crate) schema_cookie: u32,
-    pub(crate) max_col_prefix: Option<usize>,
+    pub(crate) max_col_prefix: Option<u32>,
 }
 
 /// Borrowed lookup key for [`Switch::read_secondary_point_fast`].
@@ -5766,7 +5766,7 @@ impl Switch {
         clock.pin_leased_latest_read_snapshot(slot)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn read_rowid_point_fast(
         &self,
         spec: FastPointSpec,
@@ -6143,7 +6143,7 @@ impl Switch {
         &self,
         gen: &Generation,
         route: PointLookupRoute,
-        (key, max_col_prefix, snap, is_postgres): (i64, Option<usize>, &Snapshot, bool),
+        (key, max_col_prefix, snap, is_postgres): (i64, Option<u32>, &Snapshot, bool),
         cache: &mut FastRowidCache,
         decode: &mut PointDecode<'_>,
     ) -> Result<FastRowidOutcome> {
@@ -7493,7 +7493,7 @@ impl Switch {
         &self,
         gen: &Generation,
         route: PointLookupRoute,
-        (key, max_col_prefix): (i64, Option<usize>),
+        (key, max_col_prefix): (i64, Option<u32>),
         snap: &Snapshot,
         cache: &mut FastRowidCache,
         mut decode: impl FnMut(i64, &[u8]) -> Result<()>,
@@ -7538,7 +7538,7 @@ impl Switch {
         &self,
         gen: &Generation,
         (index_root, table_root): (i64, i64),
-        (key, max_col_prefix): (i64, Option<usize>),
+        (key, max_col_prefix): (i64, Option<u32>),
         snap: &Snapshot,
         cache: &mut FastRowidCache,
         mut decode: impl FnMut(i64, &[u8]) -> Result<()>,
@@ -7614,7 +7614,7 @@ impl Switch {
     fn read_point_on(
         db: &VDatabase,
         tree: u64,
-        (rowid, max_col_prefix): (i64, Option<usize>),
+        (rowid, max_col_prefix): (i64, Option<u32>),
         snap: &Snapshot,
         cache: &mut FastRowidCache,
         mut decode: impl FnMut(&[u8]) -> Result<()>,
@@ -7659,7 +7659,7 @@ impl Switch {
     fn read_point_on_miss_slow(
         db: &VDatabase,
         tree: u64,
-        (rowid, max_col_prefix): (i64, Option<usize>),
+        (rowid, max_col_prefix): (i64, Option<u32>),
         snap: &Snapshot,
         cache: &mut FastRowidCache,
         mut decode: impl FnMut(&[u8]) -> Result<()>,

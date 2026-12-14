@@ -471,8 +471,21 @@ impl ReadSnapshot<'_> {
     /// Copies `len` bytes starting at `start` into `out[rem..rem + len]` (where `rem = start & 7`)
     /// via pure aligned relaxed `AtomicU64` word loads and fixed 8-byte stores with zero bit-shift
     /// carry loop, returning `rem`. Callers must provide `out.len() >= (rem + len).div_ceil(8) * 8`.
-    #[inline]
+    #[inline(always)]
     pub fn read_bytes_aligned(
+        &self,
+        start: usize,
+        len: usize,
+        out: &mut [u8],
+    ) -> Result<usize, ReadRefused> {
+        read_atomic_bytes_aligned(&self.frame.words, start, len, out).ok_or(ReadRefused::OutOfFrame)
+    }
+
+    /// Out-of-line cold variant of [`Self::read_bytes_aligned`] for fallback branches (e.g. non-8B
+    /// keys in `optimistic_leaf_lookup_bytes_u64`) so hot lookup bodies stay compact in L1i.
+    #[cold]
+    #[inline(never)]
+    pub fn read_bytes_aligned_cold(
         &self,
         start: usize,
         len: usize,
@@ -549,10 +562,25 @@ fn read_atomic_u64_le(words_all: &[AtomicU64; PAGE_WORDS], at: usize) -> Option<
     }
 }
 
+/// Pairwise (`2 x u64` = 128-bit) copy for wider cells (> 4 words), kept out-of-line so hot
+/// leaf lookup functions stay compact in L1i while avoiding LLVM's mod-3 unroll (`umulh`) prolog.
+#[inline(never)]
+fn copy_atomic_words_wide(src_words: &[AtomicU64], dst_chunks: &mut [[u8; 8]]) {
+    let (src_pairs, src_tail) = src_words.as_chunks::<2>();
+    let (dst_pairs, dst_tail) = dst_chunks.as_chunks_mut::<2>();
+    for ([s0, s1], [d0, d1]) in src_pairs.iter().zip(dst_pairs) {
+        *d0 = s0.load(Ordering::Relaxed).to_le_bytes();
+        *d1 = s1.load(Ordering::Relaxed).to_le_bytes();
+    }
+    if let (Some(s), Some(d)) = (src_tail.first(), dst_tail.first_mut()) {
+        *d = s.load(Ordering::Relaxed).to_le_bytes();
+    }
+}
+
 /// Copies `len` bytes starting at `start` into `out[rem..rem + len]` (where `rem = start & 7`)
 /// using pure aligned relaxed `AtomicU64` word loads and fixed 8-byte stores with zero bit-shift
 /// carry loop, returning `rem`. Callers must provide `out.len() >= (rem + len).div_ceil(8) * 8`.
-#[inline]
+#[inline(always)]
 fn read_atomic_bytes_aligned(
     words_all: &[AtomicU64; PAGE_WORDS],
     start: usize,
@@ -568,13 +596,41 @@ fn read_atomic_bytes_aligned(
     }
     let w0 = start >> 3;
     let rem = start & 7;
-    let words = rem.checked_add(len)?.div_ceil(8);
+    // Since `rem <= 7`, `len` bytes span either `k = len.div_ceil(8)` or `k + 1` aligned words.
+    // Copying `k + 1` words whenever inside the page frame and output buffer makes the word count
+    // independent of `rem`, eliminating unpredictable `rem`-driven branch mispredictions.
+    let fixed_words = len.div_ceil(8).saturating_add(1);
+    let words = if w0.saturating_add(fixed_words) <= PAGE_WORDS
+        && fixed_words.saturating_mul(8) <= out.len()
+    {
+        fixed_words
+    } else {
+        rem.checked_add(len)?.div_ceil(8)
+    };
     let padded_len = words.checked_mul(8)?;
     let dst = out.get_mut(..padded_len)?;
     let src_words = words_all.get(w0..w0.checked_add(words)?)?;
     let (dst_chunks, _) = dst.as_chunks_mut::<8>();
-    for (word_atomic, dst_chunk) in src_words.iter().zip(dst_chunks) {
-        *dst_chunk = word_atomic.load(Ordering::Relaxed).to_le_bytes();
+    match (src_words, dst_chunks) {
+        ([s0, s1, s2, s3], [d0, d1, d2, d3]) => {
+            *d0 = s0.load(Ordering::Relaxed).to_le_bytes();
+            *d1 = s1.load(Ordering::Relaxed).to_le_bytes();
+            *d2 = s2.load(Ordering::Relaxed).to_le_bytes();
+            *d3 = s3.load(Ordering::Relaxed).to_le_bytes();
+        }
+        ([s0, s1, s2], [d0, d1, d2]) => {
+            *d0 = s0.load(Ordering::Relaxed).to_le_bytes();
+            *d1 = s1.load(Ordering::Relaxed).to_le_bytes();
+            *d2 = s2.load(Ordering::Relaxed).to_le_bytes();
+        }
+        ([s0, s1], [d0, d1]) => {
+            *d0 = s0.load(Ordering::Relaxed).to_le_bytes();
+            *d1 = s1.load(Ordering::Relaxed).to_le_bytes();
+        }
+        ([s0], [d0]) => {
+            *d0 = s0.load(Ordering::Relaxed).to_le_bytes();
+        }
+        (src_rest, dst_rest) => copy_atomic_words_wide(src_rest, dst_rest),
     }
     Some(rem)
 }

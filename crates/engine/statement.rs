@@ -1738,7 +1738,8 @@ impl Statement {
                     schema_cookie,
                     key: cand_rowid,
                     is_postgres,
-                    max_col_prefix: max_col_prefix.map(|m| m.max(key_col_idx)),
+                    max_col_prefix: max_col_prefix
+                        .and_then(|m| u32::try_from(key_col_idx).ok().map(|k| m.max(k))),
                 };
                 match burst {
                     Some(burst) => switch.read_rowid_point_in_burst(burst, spec, cache, &mut keep),
@@ -1967,10 +1968,7 @@ impl Statement {
                     },
                     IntOperand::Param(_) => return Ok(None),
                 };
-                let Some(tx_mode) = self.fast_point_tx_mode() else {
-                    return Ok(None);
-                };
-                self.try_step_rowid_point_inner(tx_mode, key)?
+                self.try_step_rowid_point_inner(Some(key))?
             }
             Some(DirectPlan::SecondaryPointSelect(_)) => {
                 self.try_step_secondary_point_inner(Some(param))?
@@ -2035,28 +2033,39 @@ impl Statement {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn try_step_rowid_point_fast(&mut self) -> Result<Option<StepResult>> {
-        let Some((tx_mode, key)) = self.fast_point_eligibility() else {
-            return Ok(None);
-        };
-        self.try_step_rowid_point_inner(tx_mode, key)
+        self.try_step_rowid_point_inner(None)
     }
 
     #[inline(never)]
     fn try_step_rowid_point_inner(
         &mut self,
-        tx_mode: FastPointTxMode,
-        key: i64,
+        direct_key: Option<i64>,
     ) -> Result<Option<StepResult>> {
         use crate::storage::versioned::switch::{FastPointSpec, FastRowidCache, FastRowidOutcome};
 
+        let Some(tx_mode) = self.fast_point_tx_mode() else {
+            return Ok(None);
+        };
         let Some(plan) = self
             .program
             .direct_plan()
             .and_then(crate::translate::direct::DirectPlan::as_point_select)
         else {
             return Ok(None);
+        };
+        let key = match direct_key {
+            Some(key) => key,
+            None => match plan.key {
+                crate::translate::direct::IntOperand::Const(v) => v,
+                crate::translate::direct::IntOperand::Param(index) => {
+                    match self.state.get_parameter_ref(index) {
+                        Some(Value::Numeric(crate::numeric::Numeric::Integer(v))) => *v,
+                        _ => return Ok(None),
+                    }
+                }
+            },
         };
         let conn = &self.program.connection;
         let Some(switch) = conn.main_versioned() else {
@@ -2147,7 +2156,8 @@ impl Statement {
                     schema_cookie,
                     key: cand_rowid,
                     is_postgres,
-                    max_col_prefix: max_col_prefix.map(|m| m.max(key_col_idx)),
+                    max_col_prefix: max_col_prefix
+                        .and_then(|m| u32::try_from(key_col_idx).ok().map(|k| m.max(k))),
                 },
                 cache,
                 |rowid, record_bytes: &[u8], overrides: &[(u16, i64)]| {

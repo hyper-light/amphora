@@ -164,7 +164,7 @@ pub(crate) struct SecondaryPointSelectPlan {
     pub(crate) results: Box<[ResolvedOutput]>,
     /// Highest physical column index needed when strictly less than the table's column count,
     /// enabling prefix-bounded leaf cell copies without reading trailing unprojected columns.
-    pub(crate) max_col_prefix: Option<usize>,
+    pub(crate) max_col_prefix: Option<u32>,
 }
 
 /// Planner-IR plan for a single-table read-only `Rowid` or 2-hop `UniqueIntBe8` point `SELECT`.
@@ -179,7 +179,7 @@ pub(crate) struct PointSelectPlan {
     pub(crate) is_postgres: bool,
     /// Highest physical column index needed when strictly less than the table's column count,
     /// enabling prefix-bounded leaf cell copies without reading trailing unprojected columns.
-    pub(crate) max_col_prefix: Option<usize>,
+    pub(crate) max_col_prefix: Option<u32>,
 }
 
 /// Scalar expression evaluated directly by [`PointUpdatePlan`] or [`PointInsertPlan`].
@@ -2143,7 +2143,9 @@ pub(crate) fn try_build_point_select_plan(
             max_phys_col = Some(max_phys_col.map_or(column, |m| m.max(column)));
         }
     }
-    let max_col_prefix = max_phys_col.filter(|&m| m.saturating_add(1) < bt.columns().len());
+    let max_col_prefix = max_phys_col
+        .filter(|&m| m.saturating_add(1) < bt.columns().len())
+        .and_then(|m| u32::try_from(m).ok());
     if let Some(PointRoute { route, key, .. }) = primary_route {
         Some(DirectPlan::PointSelect(PointSelectPlan {
             route,
