@@ -1434,8 +1434,8 @@ enum LeafProbe {
     Cell {
         flags: page::Flags,
         inline_writer: Option<u64>,
-        val_start: usize,
-        val_len: usize,
+        val_start: u16,
+        val_len: u16,
     },
 }
 
@@ -1506,8 +1506,8 @@ fn optimistic_leaf_lookup(
                 return Ok(LeafProbe::Cell {
                     flags,
                     inline_writer,
-                    val_start,
-                    val_len: vlen,
+                    val_start: u16::try_from(val_start).map_err(|_| ReadRefused::OutOfFrame)?,
+                    val_len: u16::try_from(vlen).map_err(|_| ReadRefused::OutOfFrame)?,
                 });
             }
         }
@@ -1624,8 +1624,7 @@ fn optimistic_inner_step_bytes(
 fn optimistic_leaf_lookup_bytes(
     snap: &ReadSnapshot<'_>,
     key: &[u8],
-    key_buf: &mut [u8; SCRATCH_BUF_LEN],
-    val_buf: &mut [u8; SCRATCH_BUF_LEN],
+    scratch: &mut ScratchBufs,
 ) -> std::result::Result<LeafProbe, ReadRefused> {
     if let Ok(arr) = <[u8; 8]>::try_from(key) {
         return optimistic_leaf_lookup_bytes_u64(
@@ -1633,10 +1632,10 @@ fn optimistic_leaf_lookup_bytes(
             u64::from_be_bytes(arr),
             Fences::default(),
             None,
-            key_buf,
-            val_buf,
+            scratch,
         );
     }
+    let (key_buf, val_buf) = (&mut scratch.key, &mut scratch.val);
     let hdr = snap_header_unvalidated(snap)?;
     if hdr.kind != KIND_LEAF || hdr.level != 0 || hdr.count > PAGE_MAX_SLOTS {
         return Err(ReadRefused::Changed);
@@ -1689,8 +1688,8 @@ fn optimistic_leaf_lookup_bytes(
                 return Ok(LeafProbe::Cell {
                     flags,
                     inline_writer,
-                    val_start,
-                    val_len: vlen,
+                    val_start: u16::try_from(val_start).map_err(|_| ReadRefused::OutOfFrame)?,
+                    val_len: u16::try_from(vlen).map_err(|_| ReadRefused::OutOfFrame)?,
                 });
             }
         }
@@ -1707,10 +1706,11 @@ fn optimistic_leaf_lookup_bytes_u64(
     snap: &ReadSnapshot<'_>,
     target_be: u64,
     fences: Fences,
-    max_col_prefix: Option<usize>,
-    key_buf: &mut [u8; SCRATCH_BUF_LEN],
-    val_buf: &mut [u8; SCRATCH_BUF_LEN],
+    max_col_prefix: Option<u32>,
+    scratch: &mut ScratchBufs,
 ) -> std::result::Result<LeafProbe, ReadRefused> {
+    let key_buf = &mut scratch.key;
+    let val_buf = &mut scratch.val;
     let hdr = snap_header_unvalidated(snap)?;
     if hdr.kind != KIND_LEAF || hdr.level != 0 || hdr.count > PAGE_MAX_SLOTS {
         return Err(ReadRefused::Changed);
@@ -1734,7 +1734,7 @@ fn optimistic_leaf_lookup_bytes_u64(
             if klen > page::MAX_CELL || end > page::PAGE_SIZE {
                 return Err(ReadRefused::Changed);
             }
-            let rem = snap.read_bytes_aligned(start, klen, key_buf)?;
+            let rem = snap.read_bytes_aligned_cold(start, klen, key_buf)?;
             let cell_key = key_buf
                 .get(rem..rem.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?)
                 .ok_or(ReadRefused::OutOfFrame)?;
@@ -1772,7 +1772,7 @@ fn optimistic_leaf_lookup_bytes_u64(
         let ord = if klen == 8 {
             snap.read_u64_be(start)?.cmp(&target_be)
         } else {
-            let rem = snap.read_bytes_aligned(start, klen, key_buf)?;
+            let rem = snap.read_bytes_aligned_cold(start, klen, key_buf)?;
             let cell_key = key_buf
                 .get(rem..rem.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?)
                 .ok_or(ReadRefused::OutOfFrame)?;
@@ -1820,24 +1820,20 @@ fn optimistic_leaf_lookup_bytes_u64(
     if vend > page::PAGE_SIZE {
         return Err(ReadRefused::Changed);
     }
-    let (val_start, val_len) = if let Some(max_col) = max_col_prefix {
-        // Overflow detection (`overflow::continues`) relies on `cell_value.len() == inline_len(key)`.
-        // Only prefix-copy cells strictly shorter than `inline_len` for an 8-byte rowid key so
-        // overflow cells copy their full inline length and trigger standard VDBE reassembly.
-        let inline_cap = super::overflow::inline_len(&[0u8; 8]).unwrap_or(0);
-        if vlen < inline_cap && vlen > 0 {
-            snap_copy_value_prefix(snap, vstart, vlen, max_col, val_buf)?
-        } else {
-            (snap_copy_value(snap, vstart, vlen, val_buf)?, vlen)
+    // Overflow detection (`overflow::continues`) relies on `cell_value.len() == inline_len(key)`.
+    // Only prefix-copy cells strictly shorter than `inline_len` for an 8-byte rowid key so
+    // overflow cells copy their full inline length and trigger standard VDBE reassembly.
+    let (val_start, val_len) = match max_col_prefix {
+        Some(max_col) if vlen > 0 && vlen < super::overflow::inline_len(&[0u8; 8]).unwrap_or(0) => {
+            snap_copy_value_prefix(snap, vstart, vlen, max_col as usize, val_buf)?
         }
-    } else {
-        (snap_copy_value(snap, vstart, vlen, val_buf)?, vlen)
+        _ => (snap_copy_value(snap, vstart, vlen, val_buf)?, vlen),
     };
     Ok(LeafProbe::Cell {
         flags,
         inline_writer,
-        val_start,
-        val_len,
+        val_start: u16::try_from(val_start).map_err(|_| ReadRefused::OutOfFrame)?,
+        val_len: u16::try_from(val_len).map_err(|_| ReadRefused::OutOfFrame)?,
     })
 }
 
@@ -3539,15 +3535,15 @@ impl Tree {
         let byte_order = self.is_byte_order();
         let cmp = self.compare();
         let mut moves = 0u64;
-        let (key_buf, val_buf) = d.scratch_mut();
+        let scratch = &mut d.scratch;
         loop {
             let probed = if byte_order {
                 pool.try_read_optimistic(leaf, |snap| {
-                    optimistic_leaf_lookup_bytes(snap, key, key_buf, val_buf)
+                    optimistic_leaf_lookup_bytes(snap, key, scratch)
                 })?
             } else {
                 pool.try_read_optimistic(leaf, |snap| {
-                    optimistic_leaf_lookup(snap, key, cmp, key_buf, val_buf)
+                    optimistic_leaf_lookup(snap, key, cmp, &mut scratch.key, &mut scratch.val)
                 })?
             };
             if let Some((probe, _)) = probed {
@@ -3563,10 +3559,12 @@ impl Tree {
                         val_start,
                         val_len,
                     } if !flags.versioned => {
+                        let val_start = usize::from(val_start);
+                        let val_len = usize::from(val_len);
                         let val_end = val_start.checked_add(val_len).ok_or_else(|| {
                             LimboError::Corrupt("versioned page: cell value past scratch".into())
                         })?;
-                        let value = val_buf.get(val_start..val_end).ok_or_else(|| {
+                        let value = scratch.val.get(val_start..val_end).ok_or_else(|| {
                             LimboError::Corrupt("versioned page: cell value past scratch".into())
                         })?;
                         return f(Some(Cell {
@@ -3705,7 +3703,7 @@ impl Tree {
         pool: &Pool,
         d: &mut Descender,
         key: &[u8],
-        max_col_prefix: Option<usize>,
+        max_col_prefix: Option<u32>,
         mut f: impl FnMut(Option<Cell<'_>>, bool) -> Result<Option<(R, bool)>>,
     ) -> Result<R> {
         let byte_order = self.is_byte_order();
@@ -3735,27 +3733,26 @@ impl Tree {
         let mut moves = 0u64;
         let mut refreshed_hint: Option<FrameId> = None;
         let out = {
-            let (key_buf, val_buf) = d.scratch_mut();
+            let scratch = &mut d.scratch;
             loop {
                 let probed = match target_u64 {
                     Some(be) => pool.try_read_optimistic_hinted(leaf, leaf_hint, |snap| {
-                        optimistic_leaf_lookup_bytes_u64(
-                            snap,
-                            be,
-                            fences,
-                            max_col_prefix,
-                            key_buf,
-                            val_buf,
-                        )
+                        optimistic_leaf_lookup_bytes_u64(snap, be, fences, max_col_prefix, scratch)
                     })?,
                     None if byte_order => pool
                         .try_read_optimistic(leaf, |snap| {
-                            optimistic_leaf_lookup_bytes(snap, key, key_buf, val_buf)
+                            optimistic_leaf_lookup_bytes(snap, key, scratch)
                         })?
                         .map(|(p, v)| (p, v, FrameId::from_index(UNHINTED_FRAME))),
                     None => pool
                         .try_read_optimistic(leaf, |snap| {
-                            optimistic_leaf_lookup(snap, key, cmp, key_buf, val_buf)
+                            optimistic_leaf_lookup(
+                                snap,
+                                key,
+                                cmp,
+                                &mut scratch.key,
+                                &mut scratch.val,
+                            )
                         })?
                         .map(|(p, v)| (p, v, FrameId::from_index(UNHINTED_FRAME))),
                 };
@@ -3786,12 +3783,14 @@ impl Tree {
                             val_start,
                             val_len,
                         } => {
+                            let val_start = usize::from(val_start);
+                            let val_len = usize::from(val_len);
                             let val_end = val_start.checked_add(val_len).ok_or_else(|| {
                                 LimboError::Corrupt(
                                     "versioned page: cell value past scratch".into(),
                                 )
                             })?;
-                            let value = val_buf.get(val_start..val_end).ok_or_else(|| {
+                            let value = scratch.val.get(val_start..val_end).ok_or_else(|| {
                                 LimboError::Corrupt(
                                     "versioned page: cell value past scratch".into(),
                                 )
@@ -4166,17 +4165,10 @@ impl Tree {
         let mut refreshed_hint: Option<FrameId> = None;
         let mut needs_redescend = false;
         let out = {
-            let (key_buf, val_buf) = d.scratch_mut();
+            let scratch = &mut d.scratch;
             loop {
                 let probed = pool.try_read_optimistic_hinted(leaf, leaf_hint, |snap| {
-                    optimistic_leaf_lookup_bytes_u64(
-                        snap,
-                        route.target_be,
-                        fences,
-                        None,
-                        key_buf,
-                        val_buf,
-                    )
+                    optimistic_leaf_lookup_bytes_u64(snap, route.target_be, fences, None, scratch)
                 })?;
                 if let Some((probe, _ver, actual_fid)) = probed {
                     if moves == 0
@@ -4210,16 +4202,19 @@ impl Tree {
                             if flags.removed {
                                 break (RoutedProbeOutcome::Absent, refreshed_hint);
                             }
+                            let val_start = usize::from(val_start);
+                            let val_len = usize::from(val_len);
                             let val_end = val_start.checked_add(val_len).ok_or_else(|| {
                                 LimboError::Corrupt(
                                     "versioned page: cell value past scratch".into(),
                                 )
                             })?;
-                            let val_slice = val_buf.get(val_start..val_end).ok_or_else(|| {
-                                LimboError::Corrupt(
-                                    "versioned page: cell value past scratch".into(),
-                                )
-                            })?;
+                            let val_slice =
+                                scratch.val.get(val_start..val_end).ok_or_else(|| {
+                                    LimboError::Corrupt(
+                                        "versioned page: cell value past scratch".into(),
+                                    )
+                                })?;
                             on_inline(val_slice)?;
                             break (RoutedProbeOutcome::FoundInline, refreshed_hint);
                         }
@@ -4245,11 +4240,12 @@ impl Tree {
                                 } else if flags.removed {
                                     (Some(RoutedProbeOutcome::Absent), None, 0usize, false)
                                 } else {
-                                    let dst = val_buf.get_mut(..value.len()).ok_or_else(|| {
-                                        LimboError::Corrupt(
-                                            "versioned page: cell value past scratch".into(),
-                                        )
-                                    })?;
+                                    let dst =
+                                        scratch.val.get_mut(..value.len()).ok_or_else(|| {
+                                            LimboError::Corrupt(
+                                                "versioned page: cell value past scratch".into(),
+                                            )
+                                        })?;
                                     dst.copy_from_slice(value);
                                     (
                                         Some(RoutedProbeOutcome::FoundInline),
@@ -4275,7 +4271,7 @@ impl Tree {
                 }
                 let outcome = outcome.unwrap_or(RoutedProbeOutcome::Absent);
                 if outcome == RoutedProbeOutcome::FoundInline {
-                    let val_slice = val_buf.get(..copy_len).ok_or_else(|| {
+                    let val_slice = scratch.val.get(..copy_len).ok_or_else(|| {
                         LimboError::Corrupt("versioned page: cell value past scratch".into())
                     })?;
                     on_inline(val_slice)?;

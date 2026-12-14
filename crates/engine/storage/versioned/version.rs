@@ -7904,9 +7904,9 @@ impl Clock {
             return Err(e);
         }
         let commits = lane.commits.load(Ordering::Relaxed).saturating_add(1);
-        lane.commits.store(commits, Ordering::Release);
+        lane.commits.store(commits, Ordering::Relaxed);
+        lane.published_max.store(ts, Ordering::Release);
         drop(claim);
-        lane.published_max.fetch_max(ts, Ordering::Release);
         Ok(ts)
     }
 
@@ -7920,9 +7920,9 @@ impl Clock {
         lane.next_ts.store(next_candidate, Ordering::Relaxed);
         lane.committed_max.store(ts, Ordering::Release);
         let commits = lane.commits.load(Ordering::Relaxed).saturating_add(1);
-        lane.commits.store(commits, Ordering::Release);
+        lane.commits.store(commits, Ordering::Relaxed);
+        lane.published_max.store(ts, Ordering::Release);
         drop(claim);
-        lane.published_max.fetch_max(ts, Ordering::Release);
         Ok(ts)
     }
 
@@ -11243,7 +11243,7 @@ impl VTree {
         &self,
         ctx: FastReadCtx<'_>,
         key: &[u8],
-        max_col_prefix: Option<usize>,
+        max_col_prefix: Option<u32>,
         mut on_found: impl FnMut(&[u8]) -> Result<R>,
     ) -> Result<Option<R>> {
         let FastReadCtx {
