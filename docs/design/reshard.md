@@ -1210,12 +1210,19 @@ flowchart LR
     owner keeps (`Writer::Replicated::incarnation`). A caller that keeps a member's `Database`
     across the stop (a `member_database` clone, or a leader `open_xgroup` stored) keeps that old
     owner live, on the closed log's incarnation. The restart's open of the member finds it by
-    path, node, configuration, durability and policy, and on another incarnation supersedes it
-    (`Shared::supersede`): the old owner stops accepting, its replica's owner ends at its next step
+    path, node, configuration, durability and policy, and on a newer incarnation (openings count
+    up) supersedes it (`Shared::supersede`). An open on a log of the member's own, or on an older
+    opening, is no restart: it is refused `Invalid` ("replica ownership") before the live member is
+    touched, and that member goes on serving (REV-L131-L133 P2 #3, W30A; verified by
+    `groups::tests::an_own_log_open_of_a_live_shared_log_member_is_refused_and_the_member_still_serves`).
+    Superseded, the old owner stops accepting, its replica's owner ends at its next step
     and its share of the lease goes, so the lease is free once that owner has drained; the open
     waits on that drain as on any predecessor's, then takes the lease and opens the member on the
     current log. Every call on the kept handle is then refused `Unavailable` ("this member opened
-    again on its node's reopened log"), its writes never committed, and `restart_node` counts only
+    again on its node's reopened log"), its closed-time reads (`query_closed`) and its follower-read
+    time (`follower_read_micros`) among them (REV-L131-L133 P3 #3, W30A: before, the first said
+    `Fenced` and the second a time from the retired member's last lag); its writes never
+    committed, and `restart_node` counts only
     members opened on the current log. Verified by
     `multi_raft_scale::a_member_kept_across_its_nodes_restart_is_refused_and_the_restart_opens_on_the_new_log`.
   - *Not built:* charging each group's share of the node log's cache and disk budget to the

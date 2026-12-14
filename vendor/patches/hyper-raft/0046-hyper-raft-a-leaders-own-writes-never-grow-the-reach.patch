@@ -1,0 +1,45 @@
+Subject: hyper-raft: a leader's own writes never grow the reach
+Why: REV-L131-L133 P3 #2 (W30A, CP-T1.8, AC-T1.8.5; H-R8b'): with fates stated, held_taken queues a leader's own writes and held_durable measured the reach on each as it became durable, while refresh_held_promise states a promise only at a follower that answers for memory. A leader's served promise is none (term zero), which the reach rule reads as reached, so each durable leader write doubled ahead: seventy of them take it to the log's last index (18446744073709551614, the value REV-L131-L133 found in W28A's trace), and a leader that steps down then promises through it as a follower. held_durable now measures the reach only at a member that answers for memory (answers_held), the only one whose promise serves; every promise, cover and durable obligation is as before. Verified red-first: a_leaders_own_writes_never_grow_the_reach_it_would_promise_as_a_follower read left 18446744073709551614 right 0 on the old rule.
+
+diff --git a/crates/hyper-raft/src/raft.rs b/crates/hyper-raft/src/raft.rs
+index a98a572fba9c8958da5fd13548e15c9f808045a9..fa14c399839582bab0bc839cd8632cc779fa095f 100644
+--- a/crates/hyper-raft/src/raft.rs
++++ b/crates/hyper-raft/src/raft.rs
+@@ -5543,7 +5543,9 @@ impl<S: Storage> Raft<S> {
+         };
+         let served = std::mem::replace(&mut self.held_commit.durable, (promise, base));
+         let last = self.log.last_index()?;
+-        if last > served.1 {
++        // Only a member that answers for memory states a promise past its log, so only its
++        // periods measure the reach: a leader's own writes, which no promise serves, teach none.
++        if last > served.1 && self.answers_held() {
+             let came = last.saturating_sub(served.1);
+             // The log reached what the promise that served covered: answers waited on it, and
+             // what came is what that let come. Where it did not, what came is no measure of the
+diff --git a/crates/hyper-raft/src/tests.rs b/crates/hyper-raft/src/tests.rs
+index f77cedee1194bc92039c93184b4929ecfdd2f569..de56fd2f062923b09b1987250fff780e2d518a96 100644
+--- a/crates/hyper-raft/src/tests.rs
++++ b/crates/hyper-raft/src/tests.rs
+@@ -5538,6 +5538,22 @@ fn a_period_that_brought_few_entries_never_shrinks_the_reach_while_entries_come(
+     persist(&mut node, &seventh);
+ }
+ 
++/// H-R8b′ (REV-L131-L133 P3 #2): only a follower that answers for memory states a promise past
++/// its log, so only its periods measure the reach. Do: make seventy of a fated leader's own
++/// proposals durable, one write at a time. Expect: its reach stays none, where each write had
++/// doubled it before (to the log's last index, which it would then promise as a follower).
++#[test]
++fn a_leaders_own_writes_never_grow_the_reach_it_would_promise_as_a_follower() {
++    let mut node = leader_with(apart(1));
++    for _ in 0..70 {
++        node.propose(vec![], b"x".to_vec()).unwrap();
++        let issued = issue(&mut node);
++        persist(&mut node, &issued);
++    }
++    assert_eq!(node.raft.state(), StateRole::Leader);
++    assert_eq!(node.raft.held_commit.ahead, 0);
++}
++
+ /// R-8: without fates nothing changes: no promise, no held answer, no incarnation on the wire.
+ #[test]
+ fn without_fates_there_is_no_promise_nor_held_answer() {

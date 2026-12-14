@@ -5543,7 +5543,9 @@ impl<S: Storage> Raft<S> {
         };
         let served = std::mem::replace(&mut self.held_commit.durable, (promise, base));
         let last = self.log.last_index()?;
-        if last > served.1 {
+        // Only a member that answers for memory states a promise past its log, so only its
+        // periods measure the reach: a leader's own writes, which no promise serves, teach none.
+        if last > served.1 && self.answers_held() {
             let came = last.saturating_sub(served.1);
             // The log reached what the promise that served covered: answers waited on it, and
             // what came is what that let come. Where it did not, what came is no measure of the

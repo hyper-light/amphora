@@ -3606,6 +3606,86 @@ mod tests {
         assert_eq!(logs.node_count(), 1);
     }
 
+    /// AC-T1.8.5 (REV-L131-L133 P2 #3; docs/design/reshard.md, "Node stop and restart"). Do: open
+    /// a member on its node's shared log, commit, then open the same member on a log of its own at
+    /// the shared log's path. Expect: that open is refused `Invalid` before it touches the live
+    /// member, which goes on reading and committing through its handle.
+    #[test]
+    fn an_own_log_open_of_a_live_shared_log_member_is_refused_and_the_member_still_serves() {
+        let dir = tempfile::tempdir().unwrap();
+        let until = || Instant::now() + Duration::from_secs(30);
+        let logs = SharedNodeLogs::open(SharedLogConfig::for_nodes(
+            dir.path().join("wal"),
+            vec![NodeId(1)],
+            1,
+            256 * 1024,
+            HyperLogWaits::Never,
+        ))
+        .unwrap();
+        let path = logs.log_path(NodeId(1));
+        let (opener, incarnation) = logs.opening(NodeId(1)).unwrap();
+        let db_path = dir.path().join("group-1.db");
+        let config = ReplicaConfig {
+            node_id: 1,
+            voters: vec![1],
+            learners: Vec::new(),
+            bootstrap: None,
+        };
+        let live = Database::open_replicated_on(
+            &db_path,
+            RaftLog::Shared {
+                path: &path,
+                opener: &opener,
+                group: shared_log_group(GroupId(1)),
+                incarnation,
+            },
+            config.clone(),
+            Durability::Persisted,
+            QuorumPolicy::default(),
+            until(),
+        )
+        .unwrap();
+        live.replica().unwrap().wait_leader(0, until()).unwrap();
+        let put = |db: &Database, key: &[u8]| {
+            db.namespace("app").unwrap().commit(
+                Tx {
+                    conds: Vec::new(),
+                    writes: vec![Write::Put {
+                        family: "kv".to_owned(),
+                        key: key.to_vec(),
+                        value: key.to_vec(),
+                    }],
+                },
+                until(),
+            )
+        };
+        put(&live, b"before").unwrap();
+
+        let own = Database::open_replicated_on(
+            &db_path,
+            RaftLog::Own(&path),
+            config,
+            Durability::Persisted,
+            QuorumPolicy::default(),
+            until(),
+        );
+        assert!(
+            matches!(own, Err(Refusal::Invalid { .. })),
+            "the own-log open: {:?}",
+            own.map(|_| ())
+        );
+
+        put(&live, b"after").unwrap();
+        for key in [&b"before"[..], b"after"] {
+            let row = live
+                .namespace("app")
+                .unwrap()
+                .get("kv", key, Consistency::Linearizable, until())
+                .unwrap();
+            assert_eq!(row.map(|row| row.value), Some(key.to_vec()));
+        }
+    }
+
     /// Do: run a node's first sixty-four batches of one work with no commit measured anywhere
     /// (so each doubles from the last), each unit holding 4 KiB, under a budget of 1 MiB. Expect:
     /// the batches grow from one unit by doubling, and never past the 256 units the budget holds,

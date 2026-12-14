@@ -5419,7 +5419,22 @@ or measured in W29A (see the lane report); the rule above needs no new measure.
   (`scale-head-reruns.log`, `scale-base-reruns.log`). Nine groups (27 replicas, 27 logs on one drive) stall at
   p99 180-303 ms on both: 852-2,159 commits/s here against 468-791 before, p50 0.7-1.2 ms against 12-27 ms. One
   group went from 603-868 to 4,747-6,386 commits/s, so it now outruns nine every time. That stall at nine groups
-  is older than this change, and its cause is not yet known.
+  is older than this change. W30A measured it, still open (`~/.astack/amphora/logging/metrics/w30a_fix_n9_stall/`):
+  - *Measured.* The stall is each group's first burst after the warm-up barrier. Every write of 100-390 ms began in
+    the window's first 7 ms, and each group's writers stalled for the same span, which ended per group. The process
+    used 0.3-0.6 of a core and `top` showed it waiting on disk. A 1 ms `sample` during the window put the writers
+    in `Database::submit_selected`, waiting for their owner's answer, and the owners idle on their condition
+    variables, while the 27 `hyper-log-io` threads queued on `F_FULLFSYNC`. p99 tracks the count of logs on the
+    drive: 10 ms at 3 logs, 32-48 ms at 9, 277-672 ms at 27.
+  - *Ruled out.* No quiet spell began inside the stall, so it is not one ending the promise (`quiet_spell`
+    instrumented). A `write()` to one file doesn't wait for other files' `F_FULLFSYNC`s: p99 59 µs beside 27
+    flushers (`write_vs_fullfsync.py`). Not CPU starvation.
+  - *Inferred, not proven.* A follower answers from memory only under its durable promise. The promise's reach
+    is learned once a flush period and doubles per period while answers wait. At 27 logs on one drive, a period is
+    about 27 flushes (~4.3 ms each, served in turn), so 100-300 ms. The reach of a group just opened can't grow
+    to cover a burst inside a 600 ms window. Each group commits on its second-best member, about `ahead` entries
+    a period until then. The reach a member may promise past its log sets how far a whole-site power loss marks
+    it, so lifting this is a choice about that guarantee, not a bug fix.
   `replicated:128` is open: its runs all fell below base's median, and fewer entries per append once the window no
   longer waits a flush could cost it; counting appends per write at `w=128` on both arms would settle it.
 
@@ -5436,3 +5451,27 @@ or measured in W29A (see the lane report); the rule above needs no new measure.
   `Replicate`) while the member's held index is caught up to the log (H-R8e).
 - A member whose disk stalls holding more entries not yet durable than `Limits::unstable_entries`, or more bytes
   than its replica's budget, while its leader keeps sending (H-R8e).
+
+## Decision (W30A): only a follower that answers for memory measures the reach (2026-12-14, CP-T1.8, AC-T1.8.5; hyper-raft patch 0046)
+
+### What was wrong
+
+With fates stated, `held_taken` queues a leader's own writes, and `held_durable` measured the reach (`ahead`) on
+each of them as it became durable. Only a follower that answers for memory states a promise
+(`refresh_held_promise`), so a leader's served promise is none, of term zero, and the reach rule read that as
+reached: each durable leader write doubled the reach. Seventy of them take it to the log's last index
+(18446744073709551614), the value REV-L131-L133 P3 #2 found in W28A's trace. A leader that steps down keeps it, and
+its first promise as a follower would reach that far.
+
+### The decision
+
+`held_durable` measures the reach only at a member that answers for memory (`answers_held`), the only member whose
+promise serves. Every promise, cover and durable obligation is as before, so nothing about what a held commit
+guarantees changes. Verified red-first: `a_leaders_own_writes_never_grow_the_reach_it_would_promise_as_a_follower`
+read 18446744073709551614 where it asks 0 on the old rule.
+
+### Falsified by
+
+- A fated leader whose reach grows while it leads (`a_leaders_own_writes_never_grow_the_reach_it_would_promise_as_a_follower`).
+- A follower that answers for memory whose reach stops growing where the log reaches its promise
+  (`a_period_that_brought_few_entries_never_shrinks_the_reach_while_entries_come`).

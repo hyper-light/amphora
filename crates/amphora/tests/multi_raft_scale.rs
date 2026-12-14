@@ -648,6 +648,19 @@ fn a_member_kept_across_its_nodes_restart_is_refused_and_the_restart_opens_on_th
         assert_eq!(row.expect("a committed write").value, value);
     }
 
+    // REV-L131-L133 P3 #3: the closed-time calls refuse the kept handle as its reads do.
+    let closed = kept.query_closed(0, deadline(5), |_| Ok(()));
+    assert!(
+        matches!(closed, Err(amphora_api::Refusal::Unavailable(_))),
+        "the kept handle's closed-time read: {:?}",
+        closed.map(|_| ())
+    );
+    let follower_time = kept.follower_read_micros(deadline(5));
+    assert!(
+        matches!(follower_time, Err(amphora_api::Refusal::Unavailable(_))),
+        "the kept handle's follower-read time: {follower_time:?}"
+    );
+
     let kept = kept.namespace("app").unwrap();
     let read = kept.get("kv", b"before", Consistency::Linearizable, deadline(5));
     assert!(

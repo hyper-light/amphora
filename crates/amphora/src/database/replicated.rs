@@ -584,7 +584,10 @@ impl Client {
         let shared = &self.handle.shared;
         // Wait-free fast path: zero mutex locks when the published read point already satisfies
         // both `token.index` and `token.micros` (including time-only `Token::at(t)` with index 0).
-        if !shared.fenced.load(Ordering::Acquire) && shared.local.is_live() {
+        if !shared.fenced.load(Ordering::Acquire)
+            && !shared.superseded.load(Ordering::Acquire)
+            && shared.local.is_live()
+        {
             let (rp, has_closed) = shared.published.load();
             if has_closed
                 && rp.applied_index >= token.index
@@ -596,6 +599,10 @@ impl Client {
         }
         let mut closed = locked(&shared.closed)?;
         loop {
+            if shared.superseded.load(Ordering::Acquire) {
+                shared.meter.local_refused(LocalRefusal::Fenced);
+                return Err(superseded());
+            }
             if !shared.local.is_live() {
                 shared.meter.local_refused(LocalRefusal::Fenced);
                 return Err(fenced("replica owner ended"));
@@ -658,7 +665,11 @@ impl Client {
     /// The lag this replica measured between its closed time and its clock, if it has measured
     /// any: a read asked that far behind now finds its time here at least 99 times in 100.
     pub(super) fn closed_lag(&self) -> Result<Option<u64>, Refusal> {
-        Ok(locked(&self.handle.shared.closed)?.lag)
+        let shared = &self.handle.shared;
+        if shared.superseded.load(Ordering::Acquire) {
+            return Err(superseded());
+        }
+        Ok(locked(&shared.closed)?.lag)
     }
 }
 /// The wall clock now, in microseconds since the Unix epoch: where an owner's stamps start

@@ -5538,6 +5538,22 @@ fn a_period_that_brought_few_entries_never_shrinks_the_reach_while_entries_come(
     persist(&mut node, &seventh);
 }
 
+/// H-R8b′ (REV-L131-L133 P3 #2): only a follower that answers for memory states a promise past
+/// its log, so only its periods measure the reach. Do: make seventy of a fated leader's own
+/// proposals durable, one write at a time. Expect: its reach stays none, where each write had
+/// doubled it before (to the log's last index, which it would then promise as a follower).
+#[test]
+fn a_leaders_own_writes_never_grow_the_reach_it_would_promise_as_a_follower() {
+    let mut node = leader_with(apart(1));
+    for _ in 0..70 {
+        node.propose(vec![], b"x".to_vec()).unwrap();
+        let issued = issue(&mut node);
+        persist(&mut node, &issued);
+    }
+    assert_eq!(node.raft.state(), StateRole::Leader);
+    assert_eq!(node.raft.held_commit.ahead, 0);
+}
+
 /// R-8: without fates nothing changes: no promise, no held answer, no incarnation on the wire.
 #[test]
 fn without_fates_there_is_no_promise_nor_held_answer() {

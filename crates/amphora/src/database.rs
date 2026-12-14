@@ -2295,8 +2295,19 @@ impl Database {
                                 read_point: ReadPoint::Latest,
                             });
                         }
-                        // Its node's log closed under it and opened again: this open takes the
-                        // member's place once that owner's lease has drained, below.
+                        // Its node's log closed under it and opened again, an opening newer than
+                        // its own (openings count up): this open takes the member's place once
+                        // that owner's lease has drained, below. A log of its own or an older
+                        // opening is no restart, and is refused before the live member is touched.
+                        if !matches!(
+                            (held, incarnation),
+                            (Some(live), Some(opened)) if opened > live
+                        ) {
+                            return Err(api::invalid(
+                                "replica ownership",
+                                "only a newer opening of its node's shared log takes a live member's place",
+                            ));
+                        }
                         shared.supersede()?;
                     } else {
                         return Ok(Self {
