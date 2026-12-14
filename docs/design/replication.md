@@ -5443,10 +5443,24 @@ or measured in W29A (see the lane report); the rule above needs no new measure.
     none. The first write after the spell then stated no promise, because a promise its log reaches is dropped.
     Those followers waited two contended flushes, not one (three followers of nine groups in `trace1.log`). The
     spell now halves rounding up.
-  - *Open: a choice about the guarantee.* The one contended flush every follower owes after a quiet spell, before
-    it answers from memory, remains: 156-690 ms at 27 logs on one drive, about 10 ms at 3. Lifting it means keeping
-    a promise past the log through a quiet spell, which a whole-site power loss while quiet would turn into marks.
-    That is a decision about that guarantee, not a bug fix.
+  - *Measured (W32A): the warm-up barrier is not the whole cause.* The test's writers now keep committing their
+    warm-up key (the first key of each writer's stripe, below every measured key) until every writer has one
+    warm-up commit in, and the window opens then, so no group waits idle for the slowest. Nine groups still fall
+    below one, 3 of 3 runs: 1,977, 1,893 and 2,296 commits/s (p99 196, 159 and 157 ms) against 6,490, 6,612 and
+    7,080 (`~/.astack/amphora/logging/metrics/w32a_land_0045/scale3.log`, release, load 3.3-4.6). The first
+    writes of a group wait a contended flush (the slowest group's warm-up commit kept the others waiting 80-390 ms,
+    above), and by the reach rule above the reach then doubles once per contended flush until it covers what a
+    period brings, each doubling a stall at 27 logs (inferred, not traced). With one more window of warm-up load
+    (a probe, not kept), nine groups reached 7,108 commits/s against one group's 9,449 and three groups' 21,159,
+    p99 still 115 ms, the last write ending 285 ms past the window (`probe_r.log`). A probe with five windows of
+    warm-up stopped at three groups: three writers' warm-up commits returned `Replica(UnknownOutcome)`
+    (`probe_r5.log`), not diagnosed.
+  - *Open: a choice about the guarantee, or about the test.* The contended flush every follower owes after a quiet
+    spell, before it answers from memory, remains: 156-690 ms at 27 logs on one drive, about 10 ms at 3, and each
+    doubling of the reach after it waits another. Lifting it means keeping a promise past the log through a quiet
+    spell, which a whole-site power loss while quiet would turn into marks. That is a decision about that
+    guarantee, not a bug fix. Measuring nine groups only after the reach settles needs a longer warm-up or window,
+    a decision about what the test measures.
   `replicated:128` is open: its runs all fell below base's median, and fewer entries per append once the window no
   longer waits a flush could cost it; counting appends per write at `w=128` on both arms would settle it.
 

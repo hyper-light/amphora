@@ -920,47 +920,55 @@ fn run_scaling_point(
 
     let total_threads = groups * writers_per_group;
     let router = cluster.router();
-    // Every writer's warm-up ends at `warmed`; the flush count is read between it and
-    // `start_barrier`, which releases the timed writes, so the flushes and the commits counted
-    // share one interval.
-    let warmed = Arc::new(Barrier::new(total_threads + 1));
-    let start_barrier = Arc::new(Barrier::new(total_threads + 1));
+    // Every writer keeps committing its warm-up key until `stop_at` opens the timed window: a
+    // group left idle for an election timeout while the slowest group warms drops its followers'
+    // held promises (R-8, `Raft::tick_held`), and would open the window on the cold flush each
+    // follower owes before it answers again. Each writer sends on `warm_tx` once its first warm-up
+    // commit is in; once all have, the flush count is read and `stop_at` set. A writer then enters
+    // the window when its warm-up commit in flight ends, so the flushes counted may include those
+    // of at most one warm-up commit a writer.
+    let (warm_tx, warm_rx) = std::sync::mpsc::sync_channel::<()>(total_threads);
     // Each writer's timed commits, for its measured keys' count, warm-ups excluded.
     let writer_commits = Arc::new(std::sync::Mutex::new(Vec::<(usize, i64, u64)>::new()));
     let total_commits = Arc::new(AtomicU64::new(0));
     let total_rows = Arc::new(AtomicU64::new(0));
     let latencies_us: Arc<std::sync::Mutex<Vec<u64>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let stop_at = Arc::new(std::sync::OnceLock::<Instant>::new());
-    let started_at = Arc::new(std::sync::OnceLock::<Instant>::new());
 
-    let flushes_before = std::thread::scope(|scope| {
+    let (flushes_before, started_at) = std::thread::scope(|scope| {
         for (g_idx, group_key) in group_keys.iter().enumerate() {
             for w_idx in 0..writers_per_group {
                 let r = router.clone();
                 let rk = group_key.clone();
-                let warm = Arc::clone(&warmed);
-                let barrier = Arc::clone(&start_barrier);
+                let warm = warm_tx.clone();
                 let per_writer = Arc::clone(&writer_commits);
                 let commits = Arc::clone(&total_commits);
                 let rows = Arc::clone(&total_rows);
                 let lats = Arc::clone(&latencies_us);
                 let stop = Arc::clone(&stop_at);
-                let started = Arc::clone(&started_at);
                 scope.spawn(move || {
-                    // Warm up 1 commit before timing barrier.
+                    // The warm-up key is the stripe's first, below every measured key.
                     let key_base = i64::try_from(g_idx).unwrap() * 10_000_000
                         + i64::try_from(w_idx).unwrap() * 100_000;
-                    let warm_stmt = vec![Statement {
-                        sql: "INSERT OR REPLACE INTO bench_kv (k, v) VALUES (?1, ?2)".to_owned(),
-                        params: vec![Value::Integer(key_base), Value::Integer(0)],
-                    }];
-                    let _ = r.execute_routed(&rk, warm_stmt, deadline(30)).unwrap();
-
-                    warm.wait();
-                    barrier.wait();
-                    let now = Instant::now();
-                    let _ = started.set(now);
-                    let end = *stop.get_or_init(|| now + measure_window);
+                    let warm_up = |turn: i64| {
+                        let warm_stmt = vec![Statement {
+                            sql: "INSERT OR REPLACE INTO bench_kv (k, v) VALUES (?1, ?2)"
+                                .to_owned(),
+                            params: vec![Value::Integer(key_base), Value::Integer(turn)],
+                        }];
+                        let _ = r.execute_routed(&rk, warm_stmt, deadline(30)).unwrap();
+                    };
+                    warm_up(0);
+                    warm.send(()).unwrap();
+                    drop(warm);
+                    let mut turn = 1i64;
+                    let end = loop {
+                        if let Some(end) = stop.get() {
+                            break *end;
+                        }
+                        warm_up(turn);
+                        turn += 1;
+                    };
 
                     let mut local_commits = 0u64;
                     let mut local_rows = 0u64;
@@ -1013,25 +1021,28 @@ fn run_scaling_point(
                 });
             }
         }
-        warmed.wait();
-        // The count is kept, not unwrapped here: a panic before `start_barrier` would leave every
-        // writer waiting on it while the scope waits for them. A failed count lets the writers go
-        // with their window already over, and fails the test below.
+        // Ends once each writer has its first warm-up commit in or has failed: a failed writer's
+        // sender drops with it, and its panic fails the test when the scope joins.
+        drop(warm_tx);
+        for () in warm_rx.iter().take(total_threads) {}
+        // The count is kept, not unwrapped here: a panic before `stop_at` is set would leave every
+        // writer warming up while the scope waits for them. A failed count opens a window already
+        // over, and fails the test below.
         let before = cluster.shared_logs().map(|shared| shared.total_flushes());
-        if matches!(before, Some(Err(_))) {
-            let _ = stop_at.set(Instant::now());
-        }
-        start_barrier.wait();
-        before
+        let opened = Instant::now();
+        let window = if matches!(before, Some(Err(_))) {
+            Duration::ZERO
+        } else {
+            measure_window
+        };
+        let _ = stop_at.set(opened + window);
+        (before, opened)
     });
     let flushes_before = flushes_before
         .transpose()
         .expect("the shared log's flushes before the timed writes");
 
-    let elapsed_s = started_at
-        .get()
-        .map_or(measure_window.as_secs_f64(), |s| s.elapsed().as_secs_f64())
-        .max(1e-6);
+    let elapsed_s = started_at.elapsed().as_secs_f64().max(1e-6);
     let commits_done = total_commits.load(Ordering::Relaxed);
     let rows_done = total_rows.load(Ordering::Relaxed);
     let shared_flushes = flushes_before.map(|before| {
