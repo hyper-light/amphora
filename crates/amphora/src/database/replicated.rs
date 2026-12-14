@@ -564,8 +564,9 @@ impl Client {
     }
     /// Waits until this replica has applied `token` and its closed time is past `seen`
     /// (the time a read found too old, if one did), on the caller's thread, until `until`
-    /// (replication.md, "Follower reads at a closed time"). Refused Timeout at the deadline, and
-    /// Fenced once the owner ended or is fenced.
+    /// (replication.md, "Follower reads at a closed time"). Refused Timeout at the deadline,
+    /// Unavailable once a newer opening of its member superseded this handle, and Fenced once the
+    /// owner ended or is fenced.
     pub(super) fn wait_closed(
         &self,
         token: Token,

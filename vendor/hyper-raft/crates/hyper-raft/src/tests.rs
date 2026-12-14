@@ -5554,6 +5554,53 @@ fn a_leaders_own_writes_never_grow_the_reach_it_would_promise_as_a_follower() {
     assert_eq!(node.raft.held_commit.ahead, 0);
 }
 
+/// H-R8b′ (W31A): a quiet spell halves the reach and never erases a learned one. Do: let a
+/// follower's first write measure a reach of one entry, end an election timeout of ticks with
+/// nothing taken, then take its leader's next entry and make that write durable. Expect: the write
+/// states a promise of the term past its log, and the entry after it is answered from memory at
+/// once. A reach of one halved to none stated no promise there, so after every spell its held
+/// answers waited for a second write (W31A's 9-group trace: three followers of nine groups).
+#[test]
+fn a_quiet_spell_never_halves_a_learned_reach_to_none() {
+    let held = |messages: &[Message]| -> Vec<u64> {
+        messages
+            .iter()
+            .filter(|message| message.held)
+            .map(|message| message.index)
+            .collect()
+    };
+    let mut node = follower_with(apart(2));
+    let mut beat = answer(MessageType::MsgHeartbeat, 1, 2, 2);
+    beat.commit = 2;
+    node.step(append_of_two(4)).unwrap();
+    let first = issue(&mut node);
+    assert_eq!(promise_of(first.2), Some((0, 0)), "nothing measured yet");
+    persist(&mut node, &first);
+    assert_eq!(
+        node.raft.held_commit.ahead, 1,
+        "the log ran from 3, where it opened, to 4 while the first write was out"
+    );
+    for _ in 0..node.raft.config().election_tick {
+        node.tick().unwrap();
+        node.step(beat.clone()).unwrap();
+    }
+    assert!(node.raft.held_commit.idle, "a quiet spell");
+    node.step(append_of_two(5)).unwrap();
+    let after = issue(&mut node);
+    assert!(
+        promise_of(after.2).is_some_and(|(index, term)| term == 2 && index > 5),
+        "the first write after the spell states a promise past its log: {:?}",
+        after.2
+    );
+    persist(&mut node, &after);
+    node.step(append_of_two(6)).unwrap();
+    assert_eq!(
+        held(&node.messages_now()),
+        vec![6],
+        "answered from memory under that promise"
+    );
+}
+
 /// R-8: without fates nothing changes: no promise, no held answer, no incarnation on the wire.
 #[test]
 fn without_fates_there_is_no_promise_nor_held_answer() {

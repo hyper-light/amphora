@@ -574,7 +574,9 @@ pub(crate) struct HeldCommit {
     /// short of the promise, a write held up elsewhere (another member's flush, the leader's)
     /// came late here too, so what came is that stall, not the rate the next period brings
     /// (H-R8b′). A quiet spell halves it, as TCP halves the window of a sender idle for a
-    /// retransmission timeout (RFC 2861 §3).
+    /// retransmission timeout (RFC 2861 §3), rounding up: a reach halved to none would state no
+    /// promise with the first entries after the spell, and their held answers would wait for a
+    /// second write.
     pub(crate) ahead: u64,
     /// Entries were taken from the leader since its last heartbeat.
     pub(crate) taken: bool,
@@ -5784,7 +5786,7 @@ impl<S: Storage> Raft<S> {
     fn quiet_spell(&mut self) -> Result<()> {
         if !self.held_commit.idle {
             self.held_commit.idle = true;
-            self.held_commit.ahead /= 2;
+            self.held_commit.ahead = self.held_commit.ahead.div_ceil(2);
             self.refresh_held_promise()?;
         }
         Ok(())

@@ -1,0 +1,85 @@
+Subject: hyper-raft: a quiet spell never halves a learned reach to none
+Why: W31A (CP-T1.8, AC-T1.8.5; H-R8b'): quiet_spell halved ahead with integer division, so a reach of one became none. The first entries after the spell then stated no promise (refresh_held_promise drops a promise its log reaches, and last + 0 is reached), and their held answers waited for a second write: a follower on a drive shared by 27 logs waited two contended flushes, not one, before answering from memory again (W31A's 9-group trace: three followers of nine groups went 1 -> 0). The spell now halves rounding up (div_ceil), so a learned reach of one stays one and any larger reach halves as before; a reach never learned stays none. Every promise, cover and durable obligation is as before, and the spell still drops the promise to what is owed. Verified red-first: a_quiet_spell_never_halves_a_learned_reach_to_none read 'the first write after the spell states a promise past its log: None' on the old rule.
+
+diff --git a/crates/hyper-raft/src/raft.rs b/crates/hyper-raft/src/raft.rs
+index fa14c399839582bab0bc839cd8632cc779fa095f..d3bc74950af9f436f60179f9b82acb1693af6769 100644
+--- a/crates/hyper-raft/src/raft.rs
++++ b/crates/hyper-raft/src/raft.rs
+@@ -574,7 +574,9 @@ pub(crate) struct HeldCommit {
+     /// short of the promise, a write held up elsewhere (another member's flush, the leader's)
+     /// came late here too, so what came is that stall, not the rate the next period brings
+     /// (H-R8b′). A quiet spell halves it, as TCP halves the window of a sender idle for a
+-    /// retransmission timeout (RFC 2861 §3).
++    /// retransmission timeout (RFC 2861 §3), rounding up: a reach halved to none would state no
++    /// promise with the first entries after the spell, and their held answers would wait for a
++    /// second write.
+     pub(crate) ahead: u64,
+     /// Entries were taken from the leader since its last heartbeat.
+     pub(crate) taken: bool,
+@@ -5784,7 +5786,7 @@ impl<S: Storage> Raft<S> {
+     fn quiet_spell(&mut self) -> Result<()> {
+         if !self.held_commit.idle {
+             self.held_commit.idle = true;
+-            self.held_commit.ahead /= 2;
++            self.held_commit.ahead = self.held_commit.ahead.div_ceil(2);
+             self.refresh_held_promise()?;
+         }
+         Ok(())
+diff --git a/crates/hyper-raft/src/tests.rs b/crates/hyper-raft/src/tests.rs
+index de56fd2f062923b09b1987250fff780e2d518a96..3fc030d4c675d27c59c222e58edd6ed52eceb4e1 100644
+--- a/crates/hyper-raft/src/tests.rs
++++ b/crates/hyper-raft/src/tests.rs
+@@ -5554,6 +5554,53 @@ fn a_leaders_own_writes_never_grow_the_reach_it_would_promise_as_a_follower() {
+     assert_eq!(node.raft.held_commit.ahead, 0);
+ }
+ 
++/// H-R8b′ (W31A): a quiet spell halves the reach and never erases a learned one. Do: let a
++/// follower's first write measure a reach of one entry, end an election timeout of ticks with
++/// nothing taken, then take its leader's next entry and make that write durable. Expect: the write
++/// states a promise of the term past its log, and the entry after it is answered from memory at
++/// once. A reach of one halved to none stated no promise there, so after every spell its held
++/// answers waited for a second write (W31A's 9-group trace: three followers of nine groups).
++#[test]
++fn a_quiet_spell_never_halves_a_learned_reach_to_none() {
++    let held = |messages: &[Message]| -> Vec<u64> {
++        messages
++            .iter()
++            .filter(|message| message.held)
++            .map(|message| message.index)
++            .collect()
++    };
++    let mut node = follower_with(apart(2));
++    let mut beat = answer(MessageType::MsgHeartbeat, 1, 2, 2);
++    beat.commit = 2;
++    node.step(append_of_two(4)).unwrap();
++    let first = issue(&mut node);
++    assert_eq!(promise_of(first.2), Some((0, 0)), "nothing measured yet");
++    persist(&mut node, &first);
++    assert_eq!(
++        node.raft.held_commit.ahead, 1,
++        "the log ran from 3, where it opened, to 4 while the first write was out"
++    );
++    for _ in 0..node.raft.config().election_tick {
++        node.tick().unwrap();
++        node.step(beat.clone()).unwrap();
++    }
++    assert!(node.raft.held_commit.idle, "a quiet spell");
++    node.step(append_of_two(5)).unwrap();
++    let after = issue(&mut node);
++    assert!(
++        promise_of(after.2).is_some_and(|(index, term)| term == 2 && index > 5),
++        "the first write after the spell states a promise past its log: {:?}",
++        after.2
++    );
++    persist(&mut node, &after);
++    node.step(append_of_two(6)).unwrap();
++    assert_eq!(
++        held(&node.messages_now()),
++        vec![6],
++        "answered from memory under that promise"
++    );
++}
++
+ /// R-8: without fates nothing changes: no promise, no held answer, no incarnation on the wire.
+ #[test]
+ fn without_fates_there_is_no_promise_nor_held_answer() {

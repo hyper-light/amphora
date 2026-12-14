@@ -5426,15 +5426,27 @@ or measured in W29A (see the lane report); the rule above needs no new measure.
     in `Database::submit_selected`, waiting for their owner's answer, and the owners idle on their condition
     variables, while the 27 `hyper-log-io` threads queued on `F_FULLFSYNC`. p99 tracks the count of logs on the
     drive: 10 ms at 3 logs, 32-48 ms at 9, 277-672 ms at 27.
-  - *Ruled out.* No quiet spell began inside the stall, so it is not one ending the promise (`quiet_spell`
-    instrumented). A `write()` to one file doesn't wait for other files' `F_FULLFSYNC`s: p99 59 µs beside 27
-    flushers (`write_vs_fullfsync.py`). Not CPU starvation.
-  - *Inferred, not proven.* A follower answers from memory only under its durable promise. The promise's reach
-    is learned once a flush period and doubles per period while answers wait. At 27 logs on one drive, a period is
-    about 27 flushes (~4.3 ms each, served in turn), so 100-300 ms. The reach of a group just opened can't grow
-    to cover a burst inside a 600 ms window. Each group commits on its second-best member, about `ahead` entries
-    a period until then. The reach a member may promise past its log sets how far a whole-site power loss marks
-    it, so lifting this is a choice about that guarantee, not a bug fix.
+  - *Ruled out.* A `write()` to one file doesn't wait for other files' `F_FULLFSYNC`s: p99 59 µs beside 27
+    flushers (`write_vs_fullfsync.py`). Not CPU starvation. No quiet spell began inside the stall.
+  - *Measured (W31A): the cause.* The quiet spells began before the window. A trace of transitions only, in
+    `refresh_held_promise`, `quiet_spell`, `held_durable` and `answer_held`
+    (`~/.astack/amphora/logging/metrics/w31a_fix_n9_empty_promise/trace2.log`), shows every follower of the nine
+    groups ending a quiet spell 80-390 ms before the window opened: 20 ticks, the election timeout, with nothing
+    taken while its group waited at the warm-up barrier for the slowest group. Each entered the window with its
+    promise dropped, so `held_cover()` stated no term. Each stated a new promise with the window's first entries
+    (+1.8 ms), and that write became durable 156-690 ms later, behind the other 26 logs' `F_FULLFSYNC`s. Its held
+    answers resumed only then. So a follower holds no promise of its term for one contended flush after any quiet
+    spell. That is R-8 by design: the spell drops the promise so that a group stopped while quiet opens unmarked
+    (`Raft::tick_held`). The reach is not what limits. W30A's 193,057 refusals were mostly `held_durable`'s
+    answer attempts on the writes of idle followers, where nothing was owed.
+  - *Fixed (W31A, hyper-raft patch 0047).* A spell halved the reach with integer division, so a reach of one became
+    none. The first write after the spell then stated no promise, because a promise its log reaches is dropped.
+    Those followers waited two contended flushes, not one (three followers of nine groups in `trace1.log`). The
+    spell now halves rounding up.
+  - *Open: a choice about the guarantee.* The one contended flush every follower owes after a quiet spell, before
+    it answers from memory, remains: 156-690 ms at 27 logs on one drive, about 10 ms at 3. Lifting it means keeping
+    a promise past the log through a quiet spell, which a whole-site power loss while quiet would turn into marks.
+    That is a decision about that guarantee, not a bug fix.
   `replicated:128` is open: its runs all fell below base's median, and fewer entries per append once the window no
   longer waits a flush could cost it; counting appends per write at `w=128` on both arms would settle it.
 
