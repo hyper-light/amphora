@@ -3449,3 +3449,10 @@ acknowledged durable is missing.
 
 **Falsified by.** Any drained-host Clamber `reads_1t < 1.00×`, `reads_18t < 1.00×`, or `point-writes_1t` collapse; any `RELEASE absent` / `ROLLBACK TO absent` rolling back an outer explicit SQLite transaction or returning `Refusal::Unavailable`; or any operational `LimboError::TxError` misclassified as `Refusal::Invalid`.
 
+## Wave 29B: Fallible Scoped Worker Spawning in `Redo::cut` & `redo::read` (`REV-MAIN-L128-L130` P2)
+
+**Decision.** Replaced panicking `std::thread::Scope::spawn` in both `Redo::cut` and `redo::read` (`crates/engine/storage/versioned/redo.rs`) with a shared `run_scoped_workers` helper using fallible `std::thread::Builder::new().spawn_scoped(scope, ...)` matching `Redo::flush_through`'s pattern (`CLAUDE.md §1`). The calling thread runs the shared work-stealing loop inline alongside up to `workers - 1` scoped background threads; any OS thread-creation refusal (`EAGAIN`/`ENOMEM`) stops spawning without unwinding and drains remaining lanes/files inline, and every already-spawned worker is unconditionally joined before returning any error.
+
+**Falsified by.** Any remaining `scope.spawn` call in `crates/engine/storage/versioned/redo.rs`, any panic under `max_spawned = 0` or `max_spawned = 1` in `rev_l128_parallel_cut_and_read_fall_back_inline_on_spawn_refusal_and_join_all_workers`, or any unjoined worker when a sibling returns a storage error.
+
+
