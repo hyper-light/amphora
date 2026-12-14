@@ -5360,6 +5360,69 @@ Nothing is picked: no constant, no setting, no new input from the owner.
   (`~/.astack/amphora/logging/metrics/w28a_hr8b_replicated_10x/d1-red-run.log`).
 - The older R-8 tests pass unchanged (hyper-raft lib, 207).
 
+### H-R8e: a held answer frees the window (W29A, hyper-raft patch 0045)
+
+**What was wrong.** The leader's window to each member (`Progress::inflights`, sized under `Window::Carried` to twice
+what the path carries in a network round trip, `Actor::carry`) was freed only by the member's durable answer. In the
+replicated class a write commits on held answers about 0.15 ms after its append, while the member's durable answer
+comes a flush later (~6 ms on the shared drive), 20-29 entries behind. Those entries filled the window, and the
+leader held the next append until a flush freed room: that write waited a flush (W28A-FINISH trace: 1,667 window
+pauses in 1,500 `replicated:1` writes, 99% of them with the member's held answer caught up,
+`~/.astack/amphora/logging/metrics/w28a_hr8b_replicated_10x/d2_probe/ROOT_CAUSE_W28A_FINISH.md`).
+
+**The rule.** A held answer through `index` frees the window through `index` (`hear_held`, in `Replicate`), and the
+leader sends what the window then admits. A held answer says the member took those entries into its log, so they are
+off the path, and the window bounds what is on the path: the same bytes a durable answer would free, a flush sooner.
+
+**What bounds a member's entries not yet on its disk.** Its own admission, as before, and no longer the leader's window:
+- its log refuses an append past `Limits::unstable_entries` with `Error::Capacity("entries not yet durable")`
+  (hyper-raft `log.rs`, `truncate_and_append`), a refusal that changes nothing and is not fatal (`Error::is_fatal`);
+- its replica reserves every message's bytes in its `Bytes` budget before it steps it, and refuses with
+  `ReplicaError::Budget` when the room is gone (hyper-durable `replica.rs`, `Replica::reserve`).
+A refused append gets no held answer, so nothing frees the window for it, and the leader stops sending to that member
+until an answer does; a member answering nothing for a beat with its window full is probed, as before
+(`Progress::heard_heartbeat`).
+
+**Chosen over** sizing the window by the round trip that freed it (network round trip plus the member's flush). That
+keeps the window as the bound on the member's disk lag, but it puts a flush's worth of bytes on the path, pauses again
+whenever a flush runs longer than the one it was sized by, and ties the wire's flow control to disk latency. Not built
+or measured in W29A (see the lane report); the rule above needs no new measure.
+
+**Evidence.**
+- hyper-raft test `a_held_answer_frees_the_window_so_appends_go_on_before_any_durable_answer`: a 1,000-byte window
+  fills with one append; the entry behind it waits; both members' held answers send it, and it commits on held
+  answers while neither member's `matched` moves; the durable answers after give back nothing twice. Red on
+  `0950c37f`: no append went (`~/.astack/amphora/logging/metrics/w29a_hr8e_replicated_20x/d1-red-run.log`).
+- hyper-raft test `a_member_whose_disk_lags_refuses_entries_past_its_bound_and_the_leader_stops_sending`: a member
+  holding two entries not yet durable (its bound) refuses a third with `Capacity`, its log unchanged, and takes it
+  once its write is durable; a leader whose window nothing frees sends nothing more.
+- Paired, alternating A/B, 5 rounds, a fresh 3-process cluster per run (`amphora-bench --repl commit`, 100 B
+  inserts, 3 s after 1 s of warm-up), `0950c37f` against this change, on the M5 Max's one shared drive. Load was
+  5.6-7.7 from other work on the host, so this is not a §7 benchmark record. Exact one-sided Mann-Whitney p, n = 5
+  a side (`~/.astack/amphora/logging/metrics/w29a_hr8e_replicated_20x/ab/runs.jsonl`, `ab-summary.md`):
+
+  | cell | w/s before -> after | p | p99 ms before -> after | writes under 2 ms |
+  |---|---|---|---|---|
+  | `replicated:1` | 401 -> 2,151 (x5.36) | 0.004 | 11.1 -> 1.36 | 60% -> 100% |
+  | `replicated:8` | 1,674 -> 6,132 (x3.66) | 0.004 | 13.2 -> 3.65 | 31% -> 89% |
+  | `replicated:32` | 4,809 -> 9,955 (x2.07) | 0.004 | 15.7 -> 7.36 | 1% -> 0% |
+  | `replicated:128` | 11,596 -> 10,868 (x0.94) | 0.075 (a loss, not significant) | 17.4 -> 16.9 | 0% -> 0% |
+  | `persisted:1` | 102 -> 96 (x0.94) | 0.14 (a loss, not significant) | 18.4 -> 15.9 | 0% -> 0% |
+  | `persisted:32` | 1,275 -> 1,235 (x0.97) | 0.21 (a loss, not significant) | 42.5 -> 46.1 | 0% -> 0% |
+
+  The persisted class has no held answers, so its code path did not change: its ±6% is the run-to-run noise here.
+  PostgreSQL `tpcb_like` on a fresh 3-node `amphora` cluster (leader pinned by `pg_is_in_recovery()`, 3 rounds,
+  load 3.9-5.9, `pg_ab.jsonl`): 1 client 88.9 -> 85.9 tx/s (x0.97, p = 0.5), 32 clients 1,279 -> 1,301 (x1.02,
+  p = 0.65), p99 19.1 -> 20.7 and 40.1 -> 40.7 ms; the balance parity held after all six arm-rounds.
+- Open: `multi_raft_scale`'s `multi_raft_horizontal_scaling_n_1_3_9_18` asserts that 9 groups in one process
+  commit more than 1. It fails on this change 3 of 3 runs, and on `0950c37f` 1 of 2
+  (`scale-head-reruns.log`, `scale-base-reruns.log`). Nine groups (27 replicas, 27 logs on one drive) stall at
+  p99 180-303 ms on both: 852-2,159 commits/s here against 468-791 before, p50 0.7-1.2 ms against 12-27 ms. One
+  group went from 603-868 to 4,747-6,386 commits/s, so it now outruns nine every time. That stall at nine groups
+  is older than this change, and its cause is not yet known.
+  `replicated:128` is open: its runs all fell below base's median, and fewer entries per append once the window no
+  longer waits a flush could cost it; counting appends per write at `w=128` on both arms would settle it.
+
 ### Falsified by
 
 - On a drained host, `replicated:1` on one shared drive still bimodal, with followers' promises dropping (their hard
@@ -5369,3 +5432,7 @@ Nothing is picked: no constant, no setting, no new input from the owner.
   was grown for (H-R8b′).
 - A crash campaign in which a group whose leader is gone and one of whose members restarted marked elects no one,
   where it would have under the old reach.
+- A leader trace of `replicated:1` on `0045` still logging window-full pauses (`Raft::append`'s paused branch in
+  `Replicate`) while the member's held index is caught up to the log (H-R8e).
+- A member whose disk stalls holding more entries not yet durable than `Limits::unstable_entries`, or more bytes
+  than its replica's budget, while its leader keeps sending (H-R8e).

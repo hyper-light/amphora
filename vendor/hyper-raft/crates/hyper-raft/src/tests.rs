@@ -5064,6 +5064,142 @@ fn a_held_quorum_commits_before_any_write_of_it_is_durable() {
     assert_eq!(held(ready.committed_entries()), vec![(1, 1), (2, 1)]);
 }
 
+/// H-R8e (W29A, AC-T1.8.5): a member's held answer says it took the entries through its index,
+/// so they are off the path: the window to it gives their bytes back, and the entry that waited
+/// behind a full window is sent, and commits on held answers, while no durable answer has come.
+/// The durable answers that come after give back nothing twice.
+#[test]
+fn a_held_answer_frees_the_window_so_appends_go_on_before_any_durable_answer() {
+    let mut node = leader_with(Config {
+        max_inflight_bytes: 1_000,
+        ..apart(1)
+    });
+    for member in [2, 3] {
+        let mut durable = answer(MessageType::MsgAppendResponse, member, 1, 1);
+        durable.index = 1;
+        node.step(durable).unwrap();
+    }
+    drain(&mut node);
+    node.propose(vec![], vec![7; 1_000]).unwrap();
+    let first = drain(&mut node);
+    for member in [2, 3] {
+        assert_eq!(appends(&first, member).len(), 1);
+        assert!(window(&node, member).1 >= 1_000, "the window is full");
+    }
+    node.propose(vec![], b"behind".to_vec()).unwrap();
+    let waiting = drain(&mut node);
+    for member in [2, 3] {
+        assert!(
+            appends(&waiting, member).is_empty(),
+            "it waits on the window"
+        );
+    }
+    node.step(held_answer(2, 2, 1)).unwrap();
+    node.step(held_answer(3, 2, 1)).unwrap();
+    let sent = drain(&mut node);
+    for member in [2, 3] {
+        assert_eq!(
+            appends(&sent, member)
+                .iter()
+                .map(|(last, _)| *last)
+                .collect::<Vec<_>>(),
+            vec![3],
+            "member {member}'s held answer let the entry behind the window go"
+        );
+    }
+    node.check_accounting().unwrap();
+    node.step(held_answer(2, 3, 1)).unwrap();
+    node.step(held_answer(3, 3, 1)).unwrap();
+    drain(&mut node);
+    assert_eq!(node.raft.log().committed(), 3);
+    for member in [2, 3] {
+        assert_eq!(node.raft.tracker().get(member).unwrap().matched, 1);
+        assert_eq!(window(&node, member), (0, 0));
+    }
+    for member in [2, 3] {
+        let mut durable = answer(MessageType::MsgAppendResponse, member, 1, 1);
+        durable.index = 3;
+        node.step(durable).unwrap();
+    }
+    drain(&mut node);
+    node.check_accounting().unwrap();
+    for member in [2, 3] {
+        assert_eq!(node.raft.tracker().get(member).unwrap().matched, 3);
+        assert_eq!(window(&node, member), (0, 0));
+    }
+}
+
+/// H-R8e (W29A, AC-T1.8.5, CLAUDE.md §2-3): with the window freed by held answers, what bounds a
+/// member's entries not yet on its disk is what it takes: past `Limits::unstable_entries` it
+/// refuses an append with a typed `Capacity`, its log unchanged and no held answer given, so the
+/// leader's window, freed by nothing more, stops what it sends; once its write is durable it
+/// takes the append again.
+#[test]
+fn a_member_whose_disk_lags_refuses_entries_past_its_bound_and_the_leader_stops_sending() {
+    let mut bounded = apart(2);
+    bounded.limits.unstable_entries = 2;
+    bounded.limits.entries_per_message = 2;
+    let mut follower = RawNode::new(&bounded, Memory::with_voters(&[1, 2, 3])).unwrap();
+    let append = |index: u64| {
+        let mut append = answer(MessageType::MsgAppend, 1, 2, 1);
+        append.index = index - 1;
+        append.log_term = 1;
+        append.entries = vec![entry(index, 1)];
+        append
+    };
+    let mut blank = append(1);
+    blank.log_term = 0;
+    follower.step(blank).unwrap();
+    drain(&mut follower);
+    follower.step(append(2)).unwrap();
+    let ready = follower.ready().unwrap();
+    let write = ready.number();
+    let entries = ready.entries().to_vec();
+    follower.advance_issued(ready).unwrap();
+    follower.step(append(3)).unwrap();
+    assert_eq!(follower.raft.log().last_index().unwrap(), 3);
+    assert_eq!(follower.raft.log().persisted(), 1);
+    assert_eq!(
+        follower.step(append(4)),
+        Err(Error::Capacity("entries not yet durable"))
+    );
+    assert_eq!(follower.raft.log().last_index().unwrap(), 3);
+    assert!(
+        follower
+            .messages_now()
+            .iter()
+            .all(|answer| !(answer.held && answer.index >= 4)),
+        "what it refused it never says it holds"
+    );
+    follower.store_mut().append(&entries);
+    follower.on_persist(write).unwrap();
+    drain(&mut follower);
+    follower.step(append(4)).unwrap();
+    assert_eq!(follower.raft.log().last_index().unwrap(), 4);
+
+    let mut node = leader_with(Config {
+        max_inflight_bytes: 1_000,
+        ..apart(1)
+    });
+    for member in [2, 3] {
+        let mut durable = answer(MessageType::MsgAppendResponse, member, 1, 1);
+        durable.index = 1;
+        node.step(durable).unwrap();
+    }
+    drain(&mut node);
+    node.propose(vec![], vec![7; 1_000]).unwrap();
+    drain(&mut node);
+    for _ in 0..4 {
+        node.propose(vec![], vec![8; 1_000]).unwrap();
+        assert!(
+            appends(&drain(&mut node), 2).is_empty(),
+            "no answer frees the window"
+        );
+    }
+    assert!(node.raft.tracker().get(2).unwrap().is_paused());
+    node.check_accounting().unwrap();
+}
+
 /// R-8: a leader counts each entry it commits by the quorum that committed it first, so its owner
 /// can say how many of its commits a held quorum made: held answers' entries are held, durable
 /// answers' are classic, and the other quorum reaching an entry after counts it again nowhere.

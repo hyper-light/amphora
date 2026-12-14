@@ -5594,12 +5594,22 @@ impl<S: Storage> Raft<S> {
             return Ok(());
         };
         progress.recent_active = true;
-        if index <= progress.held {
-            return Ok(());
+        // What it holds is off the path, and the window bounds what is on it (H-R8e): what the
+        // member holds not yet durable its own admission bounds (`Limits::unstable_entries`, its
+        // replica's budget), which refuses past them and so stops these answers.
+        let paused = progress.is_paused();
+        if progress.state == ProgressState::Replicate {
+            progress.inflights.free_to(index);
         }
-        progress.held = index;
-        if self.maybe_commit()? && self.should_bcast_commit() {
-            self.bcast_append()?;
+        let freed = paused && !progress.is_paused();
+        if index > progress.held {
+            progress.held = index;
+            if self.maybe_commit()? && self.should_bcast_commit() {
+                self.bcast_append()?;
+            }
+        }
+        if freed {
+            self.send_append_all(message.from)?;
         }
         Ok(())
     }
