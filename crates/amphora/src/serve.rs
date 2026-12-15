@@ -78,11 +78,19 @@ use amphora_api::replication::{
 use amphora_api::{Refusal, Statement, Value};
 use anyhow::{Context, anyhow, bail, ensure};
 use hmac::{Hmac, Mac};
+#[cfg(feature = "cli")]
+use hyper_rt::runtime::LocalRuntime;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 use crate::OutgoingBound;
+use crate::daemon::DaemonStopError;
+#[cfg(feature = "cli")]
+use crate::daemon::runtime_config;
 use crate::database::{Database, LogDisk};
+use crate::lifecycle::{Lifecycle, LifecycleState, graceful_shutdown};
+#[cfg(feature = "cli")]
+use crate::lifecycle::{run_signal_loop, subscribe_signals};
 use crate::memory::{self, Use};
 use crate::transport::network::{self, Credentials};
 
@@ -571,6 +579,8 @@ struct Shared {
     /// `conn_id`, to close it when the peer opens another of that kind.
     links: Mutex<BTreeMap<(u64, u8), (u64, TcpStream)>>,
     secret_refusals: SecretRefusals,
+    /// Admits each request while the member serves, and counts those running for its stop to drain.
+    lifecycle: Arc<Lifecycle>,
 }
 
 struct QueuedPeerRecord {
@@ -725,7 +735,45 @@ pub(crate) fn per_peer_bound(total: OutgoingBound, routes: usize) -> OutgoingBou
 /// Runs the member `config` describes until its replica stops; `ready` is told its address once
 /// it listens.
 pub fn serve(config: &Config, ready: impl FnOnce(&str)) -> anyhow::Result<()> {
+    serve_until(config, config.keys()?, &Arc::new(Lifecycle::new()), ready)
+}
+
+/// [`serve`] as a process of its own: a stop signal ends it as planned ([`serve_until`]), and
+/// `SIGHUP` has it read its TLS files again, as its `reload` request does.
+#[cfg(feature = "cli")]
+fn serve_process(config: &Config, ready: impl FnOnce(&str)) -> anyhow::Result<()> {
     let keys = config.keys()?;
+    let lifecycle = Arc::new(Lifecycle::new());
+    let signals = subscribe_signals().map_err(|e| anyhow!("subscribing to OS signals: {e}"))?;
+    let one_task = runtime_config(1, 1)?;
+    let (stopping, reloaded) = (Arc::clone(&lifecycle), keys.clone());
+    std::thread::Builder::new()
+        .name("amphora-signals".into())
+        .spawn(move || {
+            let heard = LocalRuntime::new(&one_task).and_then(|mut runtime| {
+                runtime.block_on(run_signal_loop(signals, stopping, move || {
+                    reloaded.reload()
+                }))
+            });
+            // The signals are let go here, so the next ends the process as if none were subscribed.
+            if let Err(error) = heard {
+                tracing::error!(target: "amphora.serve", event = "signals_unheard", %error);
+            }
+        })?;
+    serve_until(config, keys, &lifecycle, ready)
+}
+
+/// Runs the member until its replica stops, the reason its error, or `lifecycle` begins a planned
+/// stop: its requests drained and its lead handed off, it settles what it answered for in memory
+/// ([`crate::replication::ReplicaHandle::settle`]) while its links to its peers are still up, so a
+/// group stopped together elects again. Refused [`DaemonStopError::Unsettled`] when it did not
+/// settle within the config's deadline.
+fn serve_until(
+    config: &Config,
+    keys: Keys,
+    lifecycle: &Arc<Lifecycle>,
+    ready: impl FnOnce(&str),
+) -> anyhow::Result<()> {
     let me = config.member(config.node)?.clone();
     std::fs::create_dir_all(&config.data)
         .with_context(|| format!("creating {}", config.data.display()))?;
@@ -777,6 +825,7 @@ pub fn serve(config: &Config, ready: impl FnOnce(&str)) -> anyhow::Result<()> {
         next_link_id: AtomicU64::new(1),
         links: Mutex::new(BTreeMap::new()),
         secret_refusals: SecretRefusals::default(),
+        lifecycle: Arc::clone(lifecycle),
     });
     // Each peer's two paths, one sender each: its log's records and its control records.
     let mut peers: BTreeMap<(u64, Route), Arc<PeerQueue>> = BTreeMap::new();
@@ -799,27 +848,62 @@ pub fn serve(config: &Config, ready: impl FnOnce(&str)) -> anyhow::Result<()> {
             peers.insert((m.node, route), queue);
         }
     }
+    lifecycle.mark_ready();
     {
         let shared = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("amphora-accept".into())
             .spawn(move || accept(&shared, &listener))?;
     }
+    let relaying = {
+        let (shared, handle) = (Arc::clone(&shared), handle.clone());
+        std::thread::Builder::new()
+            .name("amphora-relay".into())
+            .spawn(move || {
+                let why = relay(&shared, &handle, &peers);
+                for queue in peers.values() {
+                    queue.close();
+                }
+                shared.lifecycle.mark_fenced();
+                why
+            })?
+    };
     ready(&me.addr);
+    lifecycle.wait_for_shutdown();
+    if lifecycle.state() == LifecycleState::Fenced {
+        return Err(match relaying.join() {
+            Ok(why) => anyhow!("member {}'s replica stopped: {why:?}", config.node),
+            Err(_) => anyhow!("member {}'s relay unwound", config.node),
+        });
+    }
+    graceful_shutdown(lifecycle, Some(&handle), after(config.deadline)?);
+    handle
+        .settle(after(config.deadline)?)
+        .map_err(|why| DaemonStopError::Unsettled(vec![("state", why)]).into())
+}
+
+/// Hands the replica's records to its peers' queues as they come, until it stops: why it did.
+fn relay(
+    shared: &Shared,
+    handle: &crate::replication::ReplicaHandle,
+    peers: &BTreeMap<(u64, Route), Arc<PeerQueue>>,
+) -> Refusal {
     let route_count = peers.len().max(1);
-    // The replica's records to its peers: drain_wait waits for the next, no spinning, no picked sleep.
-    let result = loop {
-        let learned = match handle.outgoing_limits() {
-            Ok(bounds) => bounds,
-            Err(e) => break Err(anyhow!("member {}'s replica stopped: {e:?}", config.node)),
-        };
-        let room = match handle.outgoing_room() {
-            Ok(room) => room,
-            Err(e) => break Err(anyhow!("member {}'s replica stopped: {e:?}", config.node)),
-        };
-        let out = match handle.drain_wait_classified(learned.messages, after(config.deadline)?) {
-            Ok(records) => records,
-            Err(e) => break Err(anyhow!("member {}'s replica stopped: {e:?}", config.node)),
+    loop {
+        let step = handle
+            .outgoing_limits()
+            .and_then(|learned| Ok((learned, handle.outgoing_room()?)))
+            .and_then(|(learned, room)| {
+                // No later than the deadline, so a wait is never one without an end.
+                let until = Instant::now()
+                    .checked_add(shared.deadline)
+                    .unwrap_or_else(Instant::now);
+                let out = handle.drain_wait_classified(learned.messages, until)?;
+                Ok((learned, room, out))
+            });
+        let (learned, room, out) = match step {
+            Ok(step) => step,
+            Err(why) => return why,
         };
         let peer_limit = per_peer_bound(learned, route_count);
         let hard_bytes = room
@@ -848,11 +932,7 @@ pub fn serve(config: &Config, ready: impl FnOnce(&str)) -> anyhow::Result<()> {
                 }
             }
         }
-    };
-    for queue in peers.values() {
-        queue.close();
     }
-    result
 }
 
 fn accept(shared: &Arc<Shared>, listener: &TcpListener) {
@@ -2094,6 +2174,10 @@ impl Shared {
         prepared: &mut PreparedSql,
         answering: &Arc<Answering>,
     ) -> anyhow::Result<Frames> {
+        let _running = match self.lifecycle.enter_in_flight() {
+            Ok(running) => running,
+            Err(refused) => return Ok(Frames::one(refused_frame(refused.into())?)),
+        };
         let streams = agreed.is_some_and(|version| version >= 2);
         let request = match request {
             SqlRequest::Hello { .. } if agreed.is_some() => {
@@ -2348,6 +2432,7 @@ impl Shared {
     }
 
     fn request(&self, line: &str) -> anyhow::Result<String> {
+        let _running = self.lifecycle.enter_in_flight()?;
         let (op, rest) = line.split_once(' ').unwrap_or((line, ""));
         let until = after(self.deadline)?;
         match op {
@@ -3685,7 +3770,7 @@ pub fn command(args: &[String], ready: impl FnOnce(&str)) -> Option<crate::Reply
     Some(match (first.as_str(), rest) {
         ("serve", [config]) => reply(
             Config::load(Path::new(config))
-                .and_then(|c| serve(&c, ready))
+                .and_then(|c| serve_process(&c, ready))
                 .map(|()| (String::new(), true)),
         ),
         ("health", [config]) => reply(Config::load(Path::new(config)).and_then(|c| health(&c))),
@@ -3925,6 +4010,8 @@ mod tests {
             sql_until(),
         )
         .unwrap();
+        let lifecycle = Arc::new(Lifecycle::new());
+        lifecycle.mark_ready();
         Arc::new(Shared {
             node: 1,
             ids: BTreeSet::from([1]),
@@ -3941,6 +4028,7 @@ mod tests {
             next_link_id: AtomicU64::new(1),
             links: Mutex::new(BTreeMap::new()),
             secret_refusals: SecretRefusals::default(),
+            lifecycle,
         })
     }
 

@@ -2485,7 +2485,8 @@ an idle owner woke a thousand times a second for nothing. No measurement made 1 
 **The decision.** The owner waits on a bell (`Bell`: a flag and a condition variable) and steps when it rings or when
 its next deadline comes, whichever is first (`run_loop`, `Actor::deadline`). What rings it:
 - an input queued (`ReplicaHandle::enqueue`, after the send);
-- a handle dropped (`Ring`, after the handle's sender is gone), so the last one's drop finds the channel closed;
+- the last handle dropped (`Ring`, one for every clone, after their senders are gone), so the owner finds the channel
+  closed; a clone's own drop rings nothing ("Decision (W40A)");
 - the replication log's write or compaction done: the bell's own `Waker`, which hyper-durable hands to the store
   (`Store::submit`'s waker, woken when the write lands: its `hyperlog.rs`, `memory.rs`);
 - a flush of the database's log done (the flushing thread, after its answer).
@@ -5868,6 +5869,91 @@ stated risk ("What it guarantees").
 - A group whose members each answered `settle` before they stopped that opens with one marked, or can't elect.
 - An `amphora start` told to stop that exits 0 with a promise standing.
 - `/readyz` answering 200 on a node whose PostgreSQL or native writes have no leader to take them.
+
+## Decision (W40A): a statement wakes no owner, and a full log refuses no session (2026-12-15, CP-T1.8, AC-T1.8.3, AC-T1.8.5)
+
+### What was wrong
+
+W39A's binary ran 12,475 `tpcb_like` transactions a second at 64 clients over TCP on three processes of one host, its
+leader at 4 of 18 cores. The profile (`profile-base.md` in
+`~/.astack/amphora/logging/metrics/w40a_pg_replicated_50k/`) took each wave of commits apart:
+
+- **Each statement woke the owner.** A `ReplicaHandle` rang the owner's bell as it dropped, so that the last one's
+  drop finds the channel closed ("Decision (lane constants): the owner's wakes"). A PostgreSQL session clones its
+  handle several times a statement, and each clone rang: 90% of the contended mutex time on the leader's session
+  shards (861 of 953 samples), and 35,000 to 51,000 owner steps a second for 640 to 954 waves.
+- **A wave's check cost the square of its writes.** Each write of a batch was checked against a fresh copy of what
+  every entry since its snapshot wrote: 39% of the proposal's time went to copying those and freeing the copies.
+- **A full log ended sessions.** The leader's log keeps at most 65,536 entries. Full, it stalls until a compaction frees
+  room, for 12 to 113 ms, every few seconds at this pace. "Decision (W38A)" had writes wait that out; a read's
+  barrier was still refused, and a client whose statement needed one was cut off: 8 of 64 in 8 s of `simple_update`.
+
+And `amphora serve` took no stop signal. Three of its members in the replicated class, told to stop together, died with
+their promises standing and never elected again, the outage "Decision (W39A)" closed for `amphora start`.
+
+### The decision
+
+- **One ring for all a handle's clones** (`ReplicaHandle::_ring`, an `Arc<Ring>`): it rings as the last clone drops, when
+  every sender is gone. A session holds its `PgReplica` behind one `Arc` of its own, so a statement counts on no line
+  another session writes.
+- **A batch keeps one line of what its log's entries and its own earlier writes wrote, by index**, and each write's check
+  borrows its run of it (`Actor::propose_pg_batch`). What is checked is unchanged.
+- **Nothing a PostgreSQL session asks is refused for want of room in the log**: a read's barrier, an OID floor and a write,
+  on a leader or a follower, wait in line for it, each to its own deadline (`Actor::receive`, `takes_pg_writes`). The owner
+  compacts at once while its log stalls, and its step after that takes them up.
+- **`amphora serve` stops as `amphora start` does.** A stop signal (`lifecycle::run_signal_loop`) has it refuse new requests,
+  drain those running, hand off its lead and settle (`ReplicaHandle::settle`) while its links to its peers are up. It exits
+  2, naming the database, if it did not settle within `deadline_ms`. `SIGHUP` reads its TLS files again, as `reload` does.
+
+### What was measured and not kept
+
+One build each, 2 to 3 s a cell, one round (`prof/`):
+- **Never waiting for the wave ahead** (a batch at once, behind those uncommitted): `simple_update` at 64 clients ran 13,158
+  transactions a second against 16,986 to 18,619 with one wave at a time, and `tpcb_like` 11,584 against 13,804 to 14,618.
+  Smaller appends tripled the followers' CPU. "Decision (W37A)" had found the same, and stands.
+- **Sessions on every shard**, not the few `SocketPlacement` picks: no gain in writes, and `select_only` at 32 clients lost 16%.
+- **Peer links and their relay on a shard of their own**: no gain shown apart from the changes above.
+
+### What is left
+
+- **The Raft round trip of a loaded wave.** 78 us at one client, 600 to 850 us at 64, over half of a wave's time, with
+  no thread busy for it. What it waits on is not established.
+- **Two open transactions that change one row.** The second is refused `40001` at its commit, where PostgreSQL has it wait
+  for the first at its `UPDATE`: about 0.05% of transactions at 64 clients over 100,000 accounts. It is not the log's room
+  that refuses them, and ending it takes row locks held across a block on the leader.
+- **The stall itself**, 12 to 113 ms each time the log fills: a compaction begun before the bound would spare it.
+
+### Evidence
+
+- `w40a_a_dropped_handle_wakes_its_owner_only_as_the_last_of_them` and `w40a_calls_of_a_member_whose_log_has_no_room_wait_for_it`:
+  the second fills a leader's log to its bound, its database's flushes held, and has a read, an OID floor and a write
+  asked of it wait and then be answered.
+- Three `amphora serve` members of the replicated class, stopped together and started again, elect: 3 of 3 runs, where
+  `a490fbcf` failed both of W39A's (`live/serve_restart.log`).
+- One soak each, 64 clients, the host also building (`live/crash-*.txt`, `red/crash-su-base.txt`): `tpcb_like` for 20 s
+  answered 262,370 transactions and `simple_update` for 15 s 262,002 and then 254,965, no client cut off; `a490fbcf` cut one
+  off in 15 s of `simple_update`. Each run refused 0.037% to 0.045% of its transactions `40001`, before and now.
+- A paired A/B against `a490fbcf`, stock PostgreSQL 19 `pgbench -M prepared`, 1 s a cell, three rounds, arms alternating, a
+  fresh 3-process cluster an arm and round, load 5.0 to 7.9 (above section 7's bar of 2, so no bench record;
+  `ab-summary.md`). Balances equal on every member and the leader kept in all six. Median transactions a second:
+
+  | clients | TCP `tpcb_like` | TCP `simple_update` | Unix socket `simple_update` | `--pg-shm` `tpcb_like` | `--pg-shm` `simple_update` |
+  |---|---|---|---|---|---|
+  | 1 | 2,716 -> 2,339 | 3,512 -> 3,727 | 4,116 -> 4,581 | 3,355 -> 3,735 | 3,847 -> 3,874 |
+  | 8 | 7,136 -> 7,995 | 9,002 -> 10,240 | | | |
+  | 32 | 10,831 -> 11,886 | 14,732 -> 16,256 | 17,057 -> 19,929 | 15,609 -> 19,601 | 18,416 -> 23,832 |
+  | 64 | 12,823 -> 14,089 | 16,695 -> 16,263 | | | |
+
+  Only the shared-memory cells at 32 clients (1.26x and 1.29x) and `simple_update` at 32 over a Unix socket (1.17x) have
+  every round of one arm above every round of the other by a tenth. `tpcb_like` at one client over TCP is each
+  cluster's first cell, where the first commits after a load are slow ("Decision (W37A)"): 2,120 to 2,911 before, 1,764
+  to 2,532 now.
+
+### Falsified by
+
+- A handle's clone whose drop rings the owner's bell (`w40a_a_dropped_handle_wakes_its_owner_only_as_the_last_of_them`).
+- A PostgreSQL session told "stalled for room in the log" (`w40a_calls_of_a_member_whose_log_has_no_room_wait_for_it`).
+- Three `amphora serve` members of the replicated class, stopped by signal and each exiting 0, that can't elect once started.
 
 ## Decision (W30A): only a follower that answers for memory measures the reach (2026-12-14, CP-T1.8, AC-T1.8.5; hyper-raft patch 0046)
 

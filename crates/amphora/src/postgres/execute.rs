@@ -1238,7 +1238,7 @@ impl Database {
                 .storage
                 .as_ref()
                 .map_or(0, |storage| storage.storage_gen());
-            executor.replica = Some(replica.clone());
+            executor.replica = Some(Arc::new(replica.clone()));
         }
         Ok(executor)
     }
@@ -2789,8 +2789,9 @@ pub struct Executor {
     pub(super) amac_any_batches: Cell<u64>,
     /// Total deduplicated integer keys looked up via `WHERE pk = ANY($1)` AMAC batches.
     pub(super) amac_any_keys: Cell<u64>,
-    /// Replicated PG 19 Raft handle (`None` in standalone mode — zero overhead on standalone hot paths).
-    replica: Option<PgReplica>,
+    /// Replicated PG 19 Raft handle (`None` in standalone mode — zero overhead on standalone hot paths):
+    /// the session's own `Arc`, so a statement that takes it counts on no line another session writes.
+    replica: Option<Arc<PgReplica>>,
     /// Active speculative Raft write capture (`Some` while writing inside Raft mode).
     replicated_spec: Option<ReplicatedSpec>,
     /// Linearizable `ReadIndex` point for the replicated step currently executing; cleared when it finishes.

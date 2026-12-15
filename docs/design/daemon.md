@@ -135,6 +135,9 @@ which calls `hyper_rt::local::serve`: one acceptor hands each local connection t
 the fewest open among those that serve sockets, as TCP's hand-off does on macOS and Windows; a
 session of this socket stays there. No OS spreads one `AF_UNIX`
 listener's connections over several listeners, so hand-off is the only way to use every core.
+It is bound before the storage opens and answers from then on, refusing each session until the
+daemon is ready ("daemon is starting"), so that a second start finds the folder taken
+(replication.md, "Decision (W39A)").
 This landed in `90d8f90d`; `daemon.rs`'s remaining `spawn_on(shard0, …)` tasks are the peer relay
 and the signal loop, not accept loops.
 

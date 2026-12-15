@@ -325,14 +325,14 @@ pub struct OutgoingBound {
 pub struct ReplicaHandle {
     // Unbounded as a channel: `Control::commands` holds its inputs to their derived bound (QB.1).
     sender: mpsc::Sender<Envelope>,
-    // Declared after `sender`, so it rings once the sender is gone: the last handle's drop wakes
-    // the owner to find its channel closed.
-    _ring: Ring,
+    // One for every clone, declared after `sender`: it rings as the last of them drops, every sender
+    // gone by then, and wakes the owner to find its channel closed. A clone's own drop wakes no one.
+    _ring: Arc<Ring>,
     shared: Arc<Control>,
 }
 
-/// What wakes the owner thread (replication.md, "Decision (lane constants): the owner's wakes"): an input queued, a handle
-/// dropped, the log's write or compaction done (its [`std::task::Waker`]), or a flush done. The
+/// What wakes the owner thread (replication.md, "Decision (lane constants): the owner's wakes"): an input queued, its last
+/// handle dropped, the log's write or compaction done (its [`std::task::Waker`]), or a flush done. The
 /// owner waits on it only until its next deadline, so a wake is never needed for a deadline.
 struct Bell {
     rung: Mutex<bool>,
@@ -382,8 +382,7 @@ impl std::task::Wake for Bell {
         self.ring();
     }
 }
-/// A handle's ring as it drops.
-#[derive(Clone)]
+/// A ring of the bell as it drops.
 struct Ring(Arc<Bell>);
 impl Drop for Ring {
     fn drop(&mut self) {
@@ -4933,7 +4932,7 @@ fn open_on<F: BlockFile + 'static>(
     let client = Client {
         handle: ReplicaHandle {
             sender,
-            _ring: Ring(bell),
+            _ring: Arc::new(Ring(bell)),
             shared: control,
         },
     };
@@ -5896,10 +5895,10 @@ impl<F: BlockFile + 'static> Actor<F> {
             && self.replica.leader() != 0
             && !self.class_in_flight()
             && match self.waiting.front().map(|e| &e.command) {
-                Some(Input::ReadIndex { .. }) => true,
+                Some(Input::ReadIndex { .. }) => !self.replica.is_stalled(),
                 Some(Input::ProposePgPrepared { .. }) => self.takes_pg_writes(),
                 Some(Input::AdvancePgNextOid { .. }) => {
-                    !self.replica.is_leader() || self.pitr_ready()
+                    !self.replica.is_stalled() && (!self.replica.is_leader() || self.pitr_ready())
                 }
                 _ => false,
             }
@@ -7353,18 +7352,17 @@ impl<F: BlockFile + 'static> Actor<F> {
         let applied_index = self.replica.applied().index;
         let internal_trees = self.replica.machine().internal_trees();
 
-        // Lazily load intervening Raft log entries at most once for the whole batch.
+        // What the log's entries and this batch's earlier ones wrote, by index: each write's check
+        // borrows its run of it. The log's part is read at most once for the whole batch.
         let mut log_loaded = false;
         let mut log_held = 0u64;
-        let mut log_deltas: Vec<(u64, crate::replication::readsets::Wrote)> = Vec::new();
+        let mut deltas: Vec<(u64, crate::replication::readsets::Wrote)> =
+            Vec::with_capacity(batch.len());
         let min_orig_base = batch
             .iter()
             .map(|item| item.prepared.base_index)
             .min()
             .unwrap_or(initial_after.index);
-        let mut staged_deltas: Vec<(u64, crate::replication::readsets::Wrote)> =
-            Vec::with_capacity(batch.len());
-
         let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(batch.len());
         let mut waiters: Vec<(Vec<u8>, PgWaiter, u32)> = Vec::with_capacity(batch.len());
         let mut overflow: Vec<PgProposalItem> = Vec::new();
@@ -7459,6 +7457,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                             let log = self.replica.core().raft.log();
                             log_held = log.first_index().map_err(unavailable)?.saturating_sub(1);
                             let start = min_orig_base.min(applied_index).max(log_held);
+                            let staged = std::mem::take(&mut deltas);
                             if let Some(high) = initial_after.index.checked_add(1)
                                 && start < initial_after.index
                             {
@@ -7501,11 +7500,12 @@ impl<F: BlockFile + 'static> Actor<F> {
                                             index: entry.index,
                                             term: entry.term,
                                         };
-                                        log_deltas.push((entry.index, wrote));
+                                        deltas.push((entry.index, wrote));
                                     }
                                     low = last.saturating_add(1);
                                 }
                             }
+                            deltas.extend(staged);
                             log_loaded = true;
                         }
                         let base_valid = if unchecked {
@@ -7522,18 +7522,15 @@ impl<F: BlockFile + 'static> Actor<F> {
                         } else if unchecked {
                             true
                         } else {
-                            let mut intervening = Vec::with_capacity(
-                                log_deltas.len().saturating_add(staged_deltas.len()),
+                            let (before_base, intervening) = deltas.split_at(
+                                deltas.partition_point(|(index, _)| *index <= orig_base.index),
                             );
-                            let mut prior_unapplied = Vec::new();
-                            for (idx, wrote) in &log_deltas {
-                                if *idx > orig_base.index {
-                                    intervening.push((*idx, wrote.clone()));
-                                } else if *idx > applied_index {
-                                    prior_unapplied.push((*idx, wrote.clone()));
-                                }
-                            }
-                            intervening.extend(staged_deltas.iter().cloned());
+                            let prior_unapplied = before_base
+                                .get(
+                                    before_base
+                                        .partition_point(|(index, _)| *index <= applied_index)..,
+                                )
+                                .unwrap_or_default();
                             let machine = self.replica.machine();
                             let writes_slice = std::slice::from_ref(&write);
                             match machine.unique_indexes(writes_slice) {
@@ -7541,8 +7538,8 @@ impl<F: BlockFile + 'static> Actor<F> {
                                     let ctx = crate::replication::readsets::RebaseContext {
                                         orig_base_index: orig_base.index,
                                         applied_index,
-                                        intervening: &intervening,
-                                        prior_unapplied: &prior_unapplied,
+                                        intervening,
+                                        prior_unapplied,
                                         internal_trees: &internal_trees,
                                         is_byte_order: |tree: u64| machine.tree_is_byte_order(tree),
                                         unique: &unique,
@@ -7606,7 +7603,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             } else {
                 crate::replication::readsets::Wrote::Empty
             };
-            staged_deltas.push((next_index, staged_wrote));
+            deltas.push((next_index, staged_wrote));
             taken = next_taken;
             after = Point {
                 index: next_index,
@@ -7929,6 +7926,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 } else if self.replica.leader() == 0
                     || self.replica.machine().bootstrap_pending()
                     || self.class_in_flight()
+                    || self.replica.is_stalled()
                 {
                     let envelope = Envelope {
                         command: Input::ReadIndex { until, response },
@@ -8047,6 +8045,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 } else if self.replica.leader() == 0
                     || self.replica.machine().bootstrap_pending()
                     || self.class_in_flight()
+                    || self.replica.is_stalled()
                     || (self.replica.is_leader() && !self.pitr_ready())
                 {
                     let envelope = Envelope {
@@ -12560,14 +12559,17 @@ impl<F: BlockFile + 'static> Actor<F> {
                 .entries()
                 .is_empty()
     }
-    /// Whether this member puts a PostgreSQL write in the log now. A follower forwards each as it
-    /// comes. A leader that applied its term's first entry does so unless a wave of them is on its
-    /// way, so those that come meanwhile go as one batch (natural group commit). The wave ahead is
-    /// out of the way once this leader's log has flushed it or, where members answer from memory,
-    /// once the quorum that holds it commits it, that flush still in flight (replication.md,
-    /// "Decision (W37A)"). While the log has no room they wait for it, to their own deadlines: the
-    /// log would refuse each one, and the owner compacts at once to make room.
+    /// Whether this member puts a PostgreSQL write in the log now. None does while its log has no
+    /// room: the write waits for it, to its own deadline, as the log would refuse it and the owner
+    /// compacts at once to make room. A follower forwards each as it comes. A leader that applied its
+    /// term's first entry does so unless a wave of them is on its way, so those that come meanwhile
+    /// go as one batch (natural group commit). The wave ahead is out of the way once this leader's log
+    /// has flushed it or, where members answer from memory, once the quorum that holds it commits it,
+    /// that flush still in flight (replication.md, "Decision (W37A)").
     fn takes_pg_writes(&self) -> bool {
+        if self.replica.is_stalled() {
+            return false;
+        }
         if !self.replica.is_leader() {
             return true;
         }
@@ -12575,7 +12577,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         let log = raft.log();
         let held_commits = raft.config().fates.is_some()
             && log.last_index().is_ok_and(|last| log.committed() >= last);
-        self.pitr_ready() && !self.replica.is_stalled() && (held_commits || !self.leader_log_busy())
+        self.pitr_ready() && (held_commits || !self.leader_log_busy())
     }
     /// Whether this owner has no work in hand: nothing in flight in its log, and no write on its
     /// way there.
@@ -15392,6 +15394,8 @@ mod tests {
         // Members removed from the group: what they sent before the removal reaches a leader that
         // no longer counts them, which refuses it as a non-member's.
         departed: Vec<u64>,
+        // Whether the test fills a member's log, which then refuses each record for want of room.
+        stalls: bool,
         // Records admitted to each member, by its identity.
         delivered: BTreeMap<u64, usize>,
         // Members cut off: every record to one is lost, as on a link that is down.
@@ -15461,6 +15465,7 @@ mod tests {
                 bytes: 0,
                 refusals: None,
                 departed: Vec::new(),
+                stalls: false,
                 delivered: BTreeMap::new(),
                 lost: Vec::new(),
                 durable: None,
@@ -15520,6 +15525,13 @@ mod tests {
             if let Err(Refusal::Invalid { why, .. }) = &result
                 && why == "sender is not a current member"
                 && self.departed.contains(&pending.from)
+            {
+                return;
+            }
+            // A member whose log has no room takes no record: its peer sends it again.
+            if self.stalls
+                && matches!(&result, Err(Refusal::Unavailable(why))
+                    if *why == hyper_durable::ReplicaError::Stalled.to_string())
             {
                 return;
             }
@@ -33335,5 +33347,98 @@ mod tests {
             driven.drain(&mut pump);
             pump.finish();
         }
+    }
+    /// CP-T1.8 (AC-T1.8.3, AC-T1.8.5; replication.md, "Decision (W40A)"): what a PostgreSQL session
+    /// asks of a member whose log has no room waits for it, and is never refused for it. Do: three
+    /// PostgreSQL voters, a table and four rows; the leader's database flushes held, so that no
+    /// compaction frees its log, and the log filled to its bound; then a read, an OID floor and a
+    /// write asked of it, and steps; then one flush. Expect: none answered while the log has no
+    /// room, each answered well once it has, and every row on every member.
+    #[test]
+    fn w40a_calls_of_a_member_whose_log_has_no_room_wait_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _powers, _gates, clients) = gated_postgres(dir.path(), &fated());
+        let mut pump = Pump::new(&clients);
+        let leader = kept_in_postgres(&mut driven, &mut pump, &clients);
+        driven.drain_held_reads(&mut pump);
+        driven.hold_flushes(leader);
+        pump.stalls = true;
+        for filled in 0.. {
+            assert!(filled < ROUNDS, "the log took every entry offered");
+            if driven.owner(leader).replica.is_stalled() {
+                break;
+            }
+            // Each batch well within the log's bound of 65,536: one past it could never be written.
+            let batch = vec![Default::default(); 8_192];
+            driven.owner_mut(leader).propose_entries(batch).unwrap();
+            driven.quiet(&mut pump);
+        }
+        let handle = clients[leader].handle();
+        // Asked as one the leader's lease no longer answers: a member that writes nothing renews none.
+        let (response, read) = AsyncSender::pair();
+        let asked = Input::ReadIndex {
+            until: driven.until(),
+            response: ReadReply::Async(response),
+        };
+        handle.enqueue_nonblocking(asked, 0).unwrap();
+        let next_oid = driven
+            .owner(leader)
+            .replica
+            .machine()
+            .storage()
+            .header_metadata()
+            .pg_next_oid;
+        let floor = handle
+            .advance_pg_next_oid_async(next_oid + 1, driven.until())
+            .unwrap();
+        let write = pg_write(&driven, &clients, leader, "INSERT INTO kept VALUES (5)");
+        driven.quiet(&mut pump);
+        assert!(driven.owner(leader).replica.is_stalled());
+        assert_eq!(pg_answer(&read), None);
+        assert_eq!(floor.reply.state.lock().unwrap().result, None);
+        assert_eq!(pg_answer(&write), None);
+        driven.flush(leader);
+        // The followers' logs filled as the leader's did, and what any of them refused meanwhile is
+        // sent again at a beat: ticks, each once every flush out is done, until all are answered.
+        let (mut reads, mut floors, mut written) = (None, None, None);
+        while reads.is_none() || floors.is_none() || written.is_none() {
+            driven.drain_held_reads(&mut pump);
+            driven.tick(&mut pump, leader);
+            reads = reads.or_else(|| pg_answer(&read));
+            floors = floors.or_else(|| floor.reply.state.lock().unwrap().result.take());
+            written = written.or_else(|| pg_answer(&write));
+        }
+        assert!(matches!(reads, Some(Ok(_))), "the read: {reads:?}");
+        assert_eq!(floors, Some(Ok(())), "the floor");
+        assert!(matches!(written, Some(Ok(_))), "the write: {written:?}");
+        let rows = kept_everywhere(&mut driven, &mut pump, &clients, leader);
+        assert_eq!(rows, vec![(1..=5).collect::<Vec<i64>>(); 3]);
+        driven.quiet(&mut pump);
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// CP-T1.8 (AC-T1.8.5; replication.md, "Decision (W40A)"): a copy of a member's handle wakes its
+    /// owner for nothing as it goes. Do: a group at rest; drop a copy of the leader's handle, then
+    /// the last one. Expect: the owner's bell unrung by the first, rung by the last, so that it
+    /// finds its channel closed.
+    #[test]
+    fn w40a_a_dropped_handle_wakes_its_owner_only_as_the_last_of_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _powers, _gates, mut clients) =
+            gated_postgres(dir.path(), &Durability::Persisted);
+        let mut pump = Pump::new(&clients);
+        let leader = kept_in_postgres(&mut driven, &mut pump, &clients);
+        driven.quiet(&mut pump);
+        driven.drain_held_reads(&mut pump);
+        driven.drain(&mut pump);
+        pump.finish();
+        let last = clients.swap_remove(leader);
+        let bell = Arc::clone(&last.handle().shared.bell);
+        bell.wait(Duration::ZERO).unwrap();
+        drop(last.handle());
+        assert!(!bell.wait(Duration::ZERO).unwrap(), "a copy's drop rang");
+        drop(last);
+        assert!(bell.wait(Duration::ZERO).unwrap(), "the last one's didn't");
     }
 }

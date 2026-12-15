@@ -2318,6 +2318,25 @@ record; the latencies are in replication.md). Transactions a second, persisted t
 **What would falsify it.** A replicated commit answered that the surviving members lack after its leader is killed; a
 leader fenced by the load above; or balances that differ between members once the load ends.
 
+## Decision 40A: a replicated statement wakes nobody, and a full log ends no session (W40A)
+
+**Decision.** A session holds its replica behind one `Arc` of its own (`Executor::replica`), and a copy of the replica's
+handle no longer rings the Raft owner as it drops. Every statement did, several times. While a member's log has no room, a
+statement's read barrier, an OID floor and a commit wait for it, to the session's own deadline; a barrier used to be refused
+"stalled for room in the log", which ended the client (replication.md, "Decision (W40A)").
+
+**Evidence** (M5 Max, three processes, PostgreSQL 19 `pgbench -M prepared`, three alternating rounds of 1 s cells against
+`a490fbcf`, load 5.0 to 7.9, so no bench record). Median transactions a second at 32 clients: `--pg-shm` `tpcb_like` 15,609 ->
+19,601 and `simple_update` 18,416 -> 23,832; Unix socket `simple_update` 17,057 -> 19,929; TCP `tpcb_like` 10,831 -> 11,886.
+`select_only` is unchanged: TCP 175,805 -> 176,546, shared memory 2,852,690 -> 3,040,577.
+
+**What it doesn't do.** Two open transactions that change one row still conflict: the second is refused `40001` at its
+commit, about 0.05% of transactions at 64 clients over 100,000 accounts. PostgreSQL's READ COMMITTED would have its `UPDATE`
+wait for the first.
+
+**What would falsify it.** A session told "stalled for room in the log", or a replicated statement that writes nothing and
+wakes its member's Raft owner with the leader's lease held.
+
 ## Decision 41B: Dynamic Segmented `CreditLease` Table for `>64`-Client Pipelined PostgreSQL (W41B)
 
 **Decision.** Eliminated the hardcoded 64-slot `CreditLease` table cap (`max(cores, SHARDS)` where `SHARDS = 64`) in `crates/engine/storage/versioned/{credit_lease.rs,version.rs,switch.rs}` that forced every 65th+ concurrent PostgreSQL session onto `lease = None` -> slow-path `begin_with_scratch` + 64-slot linear scan (`claim_slot_index`, `596 ns/tx`) on every transaction (`docs/design/store.md`, Wave 41B):
