@@ -6642,6 +6642,32 @@ fn before_resolve_pin() {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Runs once on its thread when a write has appended a row's prior version and not yet put in
+    /// place the head that names it: only the head shard's write lock says the record is reachable.
+    static BEFORE_HEAD_PUBLISHED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Runs once on its thread as a sealed sweep, its candidates known, is to take a head shard's
+    /// lock.
+    static BEFORE_SWEEP_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before_head_published() {
+    if let Some(hook) = BEFORE_HEAD_PUBLISHED.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn before_sweep_lock() {
+    if let Some(hook) = BEFORE_SWEEP_LOCK.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+}
+
 impl Clock {
     /// A clock whose versions and records may hold `budget` bytes.
     pub fn new(budget: u64) -> Self {
@@ -10475,6 +10501,61 @@ impl VTree {
         bank.append(worker_id, commit_ts, prev, flags, payload)
     }
 
+    /// Drops the sealed undo segments that no head or graveyard entry reaches, beside writers: no
+    /// head is changed, no segment is copied, and each shard is only read. Deferred, dropping
+    /// nothing, when the memory budget has no room for the marks.
+    fn sweep_sealed_undo(&self, undo: &UndoLaneBank) -> Result<()> {
+        let candidates = {
+            let bank = undo.bank.read();
+            match bank.snapshot_sealed_candidates() {
+                Ok(candidates) => candidates,
+                Err(LimboError::MemoryBudget(_) | LimboError::OutOfMemory) => None,
+                Err(e) => return Err(e),
+            }
+        };
+        let Some(mut marks) = candidates else {
+            return Ok(());
+        };
+        for shard in &self.heads {
+            if marks.all_marked() {
+                break;
+            }
+            #[cfg(test)]
+            before_sweep_lock();
+            // Taken though `shard.len` may say 0: a write appends its undo record under this lock
+            // and puts in place the head that names it before it lets go, so until the lock is had
+            // a candidate may be reachable through a head not there yet. Heads before the bank, as
+            // writes lock them.
+            let heads = shard.read();
+            let mut bank_guard = None;
+            for head in heads.values() {
+                if head.undo_head.is_some() {
+                    let bank = bank_guard.get_or_insert_with(|| undo.bank.read());
+                    bank.mark_chain_segments(head.undo_head, &mut marks)?;
+                    if marks.all_marked() {
+                        break;
+                    }
+                }
+            }
+        }
+        if !marks.all_marked() {
+            if let Some(gy) = self.graveyard.get() {
+                gy.for_each_prev_handle(|handle| {
+                    if marks.all_marked() {
+                        return Ok(());
+                    }
+                    let bank = undo.bank.read();
+                    bank.mark_chain_segments(handle, &mut marks)
+                })?;
+            }
+        }
+        if !marks.all_marked() {
+            let mut bank = undo.bank.write();
+            let _ = bank.drop_unreferenced_sealed_segments(&marks);
+        }
+        Ok(())
+    }
+
     fn resolve_undo_as_of(&self, head: VersionHandle, snap_ts: Ts) -> Result<Option<Vec<u8>>> {
         if head.is_none() {
             return Ok(None);
@@ -12144,6 +12225,8 @@ impl VTree {
                 }
                 let removed = next_removed
                     .unwrap_or_else(|| aborted_inline || cell.is_some_and(|c| c.flags.removed));
+                #[cfg(test)]
+                before_head_published();
                 heads.insert(
                     ReadKey::from_slice(key),
                     Head {
@@ -21272,62 +21355,7 @@ impl Versioned {
             //    Steam interval compaction under `heads[0..SHARDS] -> graveyard -> undo.bank.write()`.
             if let Some(undo) = t.undo.get() {
                 match undo_mode {
-                    UndoCompaction::SealedOnly => {
-                        let sealed_marks = {
-                            let bank = undo.bank.read();
-                            if bank.has_sealed_segments() {
-                                match bank.snapshot_sealed_candidates() {
-                                    Ok(marks) => marks,
-                                    Err(LimboError::MemoryBudget(_) | LimboError::OutOfMemory) => {
-                                        // Defer background undo reclamation cleanly without
-                                        // dropping any unmarked segment when scratch cannot fit
-                                        // within the database memory budget.
-                                        None
-                                    }
-                                    Err(e) => return Err(e),
-                                }
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(mut marks) = sealed_marks {
-                            for shard in &t.heads {
-                                if marks.all_marked() {
-                                    break;
-                                }
-                                if shard.len.load(Ordering::Acquire) == 0 {
-                                    continue;
-                                }
-                                let heads = shard.read();
-                                let mut bank_guard = None;
-                                for head in heads.values() {
-                                    if head.undo_head.is_some() {
-                                        let bank =
-                                            bank_guard.get_or_insert_with(|| undo.bank.read());
-                                        bank.mark_chain_segments(head.undo_head, &mut marks)?;
-                                        if marks.all_marked() {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            if !marks.all_marked() {
-                                if let Some(gy) = t.graveyard.get() {
-                                    gy.for_each_prev_handle(|handle| {
-                                        if marks.all_marked() {
-                                            return Ok(());
-                                        }
-                                        let bank = undo.bank.read();
-                                        bank.mark_chain_segments(handle, &mut marks)
-                                    })?;
-                                }
-                            }
-                            if !marks.all_marked() {
-                                let mut bank = undo.bank.write();
-                                let _ = bank.drop_unreferenced_sealed_segments(&marks);
-                            }
-                        }
-                    }
+                    UndoCompaction::SealedOnly => t.sweep_sealed_undo(undo)?,
                     UndoCompaction::Full => {
                         let has_undo = {
                             let bank = undo.bank.read();
@@ -31116,6 +31144,80 @@ mod kept_write_sets {
             bytes_after < u64::try_from(overflow_len).unwrap() && segs_after < segs_before,
             "SealedOnly GC must reclaim unreachable sealed overflow segment newer than open segment 0 \
              (before: segs={segs_before} bytes={bytes_before}; after: segs={segs_after} bytes={bytes_after})"
+        );
+    }
+
+    /// REV-MAIN-L140-L142 P2 (AC-NS.2.1). Do: with a snapshot open, update a row whose prior image
+    /// takes an undo segment of its own, its head shard holding nothing; once the image is appended
+    /// and before its head names it, sweep the sealed segments. Expect: the snapshot still reads the
+    /// prior value; once it is closed, a sealed-only collection gives the segment back.
+    #[test]
+    fn a_sealed_sweep_keeps_an_undo_record_its_head_does_not_name_yet() {
+        const HANG: std::time::Duration = std::time::Duration::from_secs(60);
+        let _global = memory::test_global_memory_lock();
+        // A lane's segments are `limit / (workers * 4)` bytes ([`VTree::ensure_undo`]): 512 here.
+        let workers = budget_shard_count().clamp(1, SHARDS);
+        let limit = u64::try_from(workers * 4 * 512).unwrap();
+        let prior = vec![0x5Au8; 800];
+        let v = Versioned::new(64, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_budget(limit);
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut txn = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut txn, b"row", &prior)
+            .unwrap();
+        v.commit(txn, &mut d).unwrap();
+        v.collect(&mut d).unwrap();
+        assert_eq!(t.heads(b"row").unwrap().len.load(Ordering::Acquire), 0);
+
+        let reader = v.clock.begin().unwrap();
+        let (appended_tx, appended_rx) = std::sync::mpsc::channel::<()>();
+        // Told once the sweep is at a head shard's lock or, taking none, is over.
+        let (swept_tx, swept_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            let (v, t) = (&v, &t);
+            s.spawn(move || {
+                BEFORE_HEAD_PUBLISHED.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move || {
+                        appended_tx.send(()).unwrap();
+                        swept_rx.recv_timeout(HANG).unwrap();
+                    }));
+                });
+                let mut d = Descender::new();
+                let mut txn = v.clock.begin().unwrap();
+                t.put(&v.pool, &mut d, &v.clock, &mut txn, b"row", b"new")
+                    .unwrap();
+                v.commit(txn, &mut d).unwrap();
+            });
+            s.spawn(move || {
+                appended_rx.recv_timeout(HANG).unwrap();
+                let at_a_lock = swept_tx.clone();
+                BEFORE_SWEEP_LOCK.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move || at_a_lock.send(()).unwrap()));
+                });
+                t.sweep_sealed_undo(t.undo.get().unwrap()).unwrap();
+                // Nobody listens when the write went on at the lock.
+                let _ = swept_tx.send(());
+            });
+        });
+
+        let undo = t.undo.get().unwrap();
+        assert_eq!(undo.bank.read().live_segments(), 1);
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &reader.snapshot(), b"row")
+                .unwrap(),
+            Some(prior)
+        );
+        drop(reader);
+        v.collect_with_gate_mode(&mut d, None, UndoCompaction::SealedOnly)
+            .unwrap();
+        assert_eq!(undo.bank.read().live_segments(), 0);
+        let now = v.clock.begin().unwrap();
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &now.snapshot(), b"row")
+                .unwrap(),
+            Some(b"new".to_vec())
         );
     }
 }

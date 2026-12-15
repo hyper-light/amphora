@@ -50,8 +50,8 @@ const SEG_FLAG_COMPACTED: u16 = 1 << 1;
 /// Index `segment_id + 1` spans `1..=2^20`, requiring `floor(log2(2^20)) + 1 = 21` buckets.
 const SEGMENT_BUCKETS: usize = 21;
 
-/// Sentinel in [`WorkerLane::active_segment_id`] when no active append segment is open.
-const NO_ACTIVE_SEGMENT: u32 = u32::MAX;
+/// The segment id that names none: no active append segment is open, or a lane's live segments end.
+const NO_SEGMENT: u32 = u32::MAX;
 
 /// Default active segment byte size derived at runtime from the host kernel's virtual memory page
 /// size (`sysconf(_SC_PAGESIZE)` / `GetSystemInfo().dwPageSize`), falling back to [`PAGE_SIZE`].
@@ -509,6 +509,9 @@ struct Segment {
     max_commit_ts: AtomicU64,
     record_count: AtomicU32,
     state: AtomicU8,
+    /// Its lane's live segments before and after it by id ([`WorkerLane::live`]).
+    prev_live: AtomicU32,
+    next_live: AtomicU32,
 }
 
 impl Segment {
@@ -520,6 +523,8 @@ impl Segment {
             max_commit_ts: AtomicU64::new(0),
             record_count: AtomicU32::new(0),
             state: AtomicU8::new(SegmentState::Active as u8),
+            prev_live: AtomicU32::new(NO_SEGMENT),
+            next_live: AtomicU32::new(NO_SEGMENT),
         }
     }
 
@@ -537,6 +542,8 @@ impl Segment {
             max_commit_ts: AtomicU64::new(max_commit_ts),
             record_count: AtomicU32::new(record_count),
             state: AtomicU8::new(SegmentState::Sealed as u8),
+            prev_live: AtomicU32::new(NO_SEGMENT),
+            next_live: AtomicU32::new(NO_SEGMENT),
         }
     }
 
@@ -764,7 +771,10 @@ fn read_u64_le(buf: &[u8], at: usize) -> Result<u64> {
 struct WorkerLane {
     writer_busy: AtomicBool,
     next_segment_id: AtomicU32,
-    first_live_segment: AtomicU32,
+    /// The oldest and the newest live segment. Those between are linked in id order, so a walk of
+    /// them ([`WorkerLane::live`]) costs nothing for the ids reclaimed among them.
+    first_live: AtomicU32,
+    last_live: AtomicU32,
     active_segment_id: AtomicU32,
     buckets: [OnceLock<Box<[OnceLock<Segment>]>>; SEGMENT_BUCKETS],
 }
@@ -774,8 +784,9 @@ impl WorkerLane {
         Self {
             writer_busy: AtomicBool::new(false),
             next_segment_id: AtomicU32::new(0),
-            first_live_segment: AtomicU32::new(0),
-            active_segment_id: AtomicU32::new(NO_ACTIVE_SEGMENT),
+            first_live: AtomicU32::new(NO_SEGMENT),
+            last_live: AtomicU32::new(NO_SEGMENT),
+            active_segment_id: AtomicU32::new(NO_SEGMENT),
             buckets: std::array::from_fn(|_| OnceLock::new()),
         }
     }
@@ -801,13 +812,63 @@ impl WorkerLane {
 
     #[inline]
     fn get_segment(&self, segment_id: u32) -> Option<&Segment> {
+        #[cfg(test)]
+        SLOT_LOOKUPS.with(|n| n.set(n.get().saturating_add(1)));
         let (b, i) = Self::at(segment_id)?;
         self.buckets.get(b)?.get()?.get(i)?.get()
     }
 
+    /// Puts `segment` in the lane as its newest, under `segment_id`, past every id it gave before.
+    /// For the lane's one writer, beside readers and [`WorkerLane::live`] walks.
+    fn publish(&self, segment_id: u32, segment: Segment) -> Result<()> {
+        let last = self.last_live.load(Ordering::Acquire);
+        segment.prev_live.store(last, Ordering::Relaxed);
+        if self.ensure_slot(segment_id)?.set(segment).is_err() {
+            return Err(corrupt("segment slot already occupied"));
+        }
+        match self.get_segment(last) {
+            Some(before) => before.next_live.store(segment_id, Ordering::Release),
+            None => self.first_live.store(segment_id, Ordering::Release),
+        }
+        self.last_live.store(segment_id, Ordering::Release);
+        Ok(())
+    }
+
     fn take_segment(&mut self, segment_id: u32) -> Option<Segment> {
         let (b, i) = Self::at(segment_id)?;
-        self.buckets.get_mut(b)?.get_mut()?.get_mut(i)?.take()
+        let taken = self.buckets.get_mut(b)?.get_mut()?.get_mut(i)?.take()?;
+        let before = taken.prev_live.load(Ordering::Acquire);
+        let after = taken.next_live.load(Ordering::Acquire);
+        match self.get_segment(before) {
+            Some(segment) => segment.next_live.store(after, Ordering::Release),
+            None => self.first_live.store(after, Ordering::Release),
+        }
+        match self.get_segment(after) {
+            Some(segment) => segment.prev_live.store(before, Ordering::Release),
+            None => self.last_live.store(before, Ordering::Release),
+        }
+        Some(taken)
+    }
+
+    /// The lane's live segments by id, oldest first. One its writer publishes meanwhile may be
+    /// left out.
+    fn live(&self) -> impl Iterator<Item = (u32, &Segment)> + '_ {
+        let mut at = self.first_live.load(Ordering::Acquire);
+        std::iter::from_fn(move || {
+            let id = at;
+            let segment = self.get_segment(id)?;
+            at = segment.next_live.load(Ordering::Acquire);
+            Some((id, segment))
+        })
+    }
+
+    /// The live segments a sweep may drop while the lane's writer goes on: every sealed one but the
+    /// active one, which its writer seals in place as it fills.
+    fn sealed(&self) -> impl Iterator<Item = u32> + '_ {
+        let active = self.active_segment_id.load(Ordering::Acquire);
+        self.live()
+            .filter(move |(id, segment)| *id != active && segment.is_sealed())
+            .map(|(id, _)| id)
     }
 
     fn ensure_slot(&self, segment_id: u32) -> Result<&OnceLock<Segment>> {
@@ -875,7 +936,7 @@ impl WorkerSlab<'_> {
         }
 
         let active_id = lane.active_segment_id.load(Ordering::Acquire);
-        let reuse_active = if active_id != NO_ACTIVE_SEGMENT {
+        let reuse_active = if active_id != NO_SEGMENT {
             if let Some(seg) = lane.get_segment(active_id) {
                 let committed = seg.committed_len.load(Ordering::Relaxed);
                 let end = committed.checked_add(record_len);
@@ -947,10 +1008,8 @@ impl WorkerSlab<'_> {
     /// Seals this worker's currently active segment so subsequent appends open a new segment.
     pub fn seal_active(&mut self) {
         if let Some(lane) = self.bank.workers.get(usize::from(self.worker_id)) {
-            let active_id = lane
-                .active_segment_id
-                .swap(NO_ACTIVE_SEGMENT, Ordering::AcqRel);
-            if active_id != NO_ACTIVE_SEGMENT {
+            let active_id = lane.active_segment_id.swap(NO_SEGMENT, Ordering::AcqRel);
+            if active_id != NO_SEGMENT {
                 if let Some(seg) = lane.get_segment(active_id) {
                     seg.seal();
                 }
@@ -980,19 +1039,9 @@ impl WorkerSlab<'_> {
             }
         }
 
-        let slot = match lane.ensure_slot(seg_id) {
-            Ok(s) => s,
-            Err(e) => {
-                self.bank.budget.give(seg_bytes_u64);
-                return Err(e);
-            }
-        };
-        if slot
-            .set(Segment::new_active(buf.into_boxed_slice()))
-            .is_err()
-        {
+        if let Err(e) = lane.publish(seg_id, Segment::new_active(buf.into_boxed_slice())) {
             self.bank.budget.give(seg_bytes_u64);
-            return Err(corrupt("active segment slot already occupied"));
+            return Err(e);
         }
 
         let next_id = seg_id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
@@ -1043,17 +1092,10 @@ impl WorkerSlab<'_> {
         ));
         buf.extend_from_slice(payload);
 
-        let slot = match lane.ensure_slot(seg_id) {
-            Ok(s) => s,
-            Err(e) => {
-                self.bank.budget.give(total_bytes_u64);
-                return Err(e);
-            }
-        };
         let segment = Segment::new_sealed(buf.into_boxed_slice(), commit_ts, commit_ts, 1);
-        if slot.set(segment).is_err() {
+        if let Err(e) = lane.publish(seg_id, segment) {
             self.bank.budget.give(total_bytes_u64);
-            return Err(corrupt("overflow segment slot already occupied"));
+            return Err(e);
         }
 
         let next_id = seg_id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
@@ -1264,48 +1306,39 @@ impl UndoSlabBank {
     /// Reclaims every segment whose `max_commit_ts <= low_watermark` in O(1) per segment,
     /// dropping its backing buffer and returning its exact bytes to the memory budget.
     pub fn reclaim(&mut self, low_watermark: u64) -> ReclaimStats {
-        let mut stats = ReclaimStats::default();
-        for lane in self.workers.iter_mut() {
-            let first = lane.first_live_segment.load(Ordering::Acquire);
-            let next = lane.next_segment_id.load(Ordering::Acquire);
-            let active = lane.active_segment_id.load(Ordering::Acquire);
-            let mut new_first = first;
-            let mut advancing_prefix = true;
+        self.drop_segments(|_, _, segment| {
+            segment.max_commit_ts.load(Ordering::Acquire) <= low_watermark
+        })
+    }
 
-            let mut seg_id = first;
-            while seg_id < next {
-                let reclaimable = lane
-                    .get_segment(seg_id)
-                    .is_some_and(|seg| seg.max_commit_ts.load(Ordering::Acquire) <= low_watermark);
-                if reclaimable {
-                    if let Some(seg) = lane.take_segment(seg_id) {
-                        let cap = seg.capacity_bytes();
-                        let recs = u64::from(seg.record_count.load(Ordering::Acquire));
-                        drop(seg);
-                        self.budget.give(cap);
-                        self.live_segments.fetch_sub(1, Ordering::AcqRel);
-                        self.total_records.fetch_sub(recs, Ordering::AcqRel);
-                        stats.segments_reclaimed = stats.segments_reclaimed.saturating_add(1);
-                        stats.bytes_reclaimed = stats.bytes_reclaimed.saturating_add(cap);
-                        stats.records_reclaimed = stats.records_reclaimed.saturating_add(recs);
-                    }
-                    if seg_id == active {
-                        lane.active_segment_id
-                            .store(NO_ACTIVE_SEGMENT, Ordering::Release);
-                    }
-                    if advancing_prefix {
-                        new_first = seg_id.saturating_add(1);
-                    }
-                } else if lane.get_segment(seg_id).is_none() {
-                    if advancing_prefix {
-                        new_first = seg_id.saturating_add(1);
-                    }
-                } else {
-                    advancing_prefix = false;
+    /// Drops every live segment `dead` picks, by its lane's index and its id: its buffer freed, then
+    /// its exact bytes given back to the memory budget.
+    fn drop_segments(&mut self, dead: impl Fn(usize, u32, &Segment) -> bool) -> ReclaimStats {
+        let mut stats = ReclaimStats::default();
+        for (w_idx, lane) in self.workers.iter_mut().enumerate() {
+            let mut at = lane.first_live.load(Ordering::Acquire);
+            while let Some(segment) = lane.get_segment(at) {
+                let id = at;
+                at = segment.next_live.load(Ordering::Acquire);
+                if !dead(w_idx, id, segment) {
+                    continue;
                 }
-                seg_id = seg_id.saturating_add(1);
+                let Some(segment) = lane.take_segment(id) else {
+                    continue;
+                };
+                if lane.active_segment_id.load(Ordering::Acquire) == id {
+                    lane.active_segment_id.store(NO_SEGMENT, Ordering::Release);
+                }
+                let cap = segment.capacity_bytes();
+                let recs = u64::from(segment.record_count.load(Ordering::Acquire));
+                drop(segment);
+                self.budget.give(cap);
+                self.live_segments.fetch_sub(1, Ordering::AcqRel);
+                self.total_records.fetch_sub(recs, Ordering::AcqRel);
+                stats.segments_reclaimed = stats.segments_reclaimed.saturating_add(1);
+                stats.bytes_reclaimed = stats.bytes_reclaimed.saturating_add(cap);
+                stats.records_reclaimed = stats.records_reclaimed.saturating_add(recs);
             }
-            lane.first_live_segment.store(new_first, Ordering::Release);
         }
         stats
     }
@@ -1357,26 +1390,17 @@ impl UndoSlabBank {
             planned_chains.push((worker_id, kept));
         }
 
-        let mut old_ranges: Vec<(u32, u32)> = Vec::new();
-        old_ranges
-            .try_reserve_exact(self.workers.len())
-            .map_err(|_| LimboError::OutOfMemory)?;
-        for lane in self.workers.iter() {
-            old_ranges.push((
-                lane.first_live_segment.load(Ordering::Acquire),
-                lane.next_segment_id.load(Ordering::Acquire),
-            ));
-        }
+        let old_next = self.next_segment_ids()?;
         let pre_total_records = self.total_records.load(Ordering::Acquire);
 
         if total_kept == 0 {
             for head in heads.iter_mut() {
                 *head = VersionHandle::NONE;
             }
-            let (segments_reclaimed, bytes_reclaimed) = self.drop_segment_ranges(&old_ranges);
+            let dropped = self.drop_segments_before(&old_next);
             return Ok(CompactionStats {
-                segments_reclaimed,
-                bytes_reclaimed,
+                segments_reclaimed: dropped.segments_reclaimed,
+                bytes_reclaimed: dropped.bytes_reclaimed,
                 records_kept: 0,
                 records_dropped: pre_total_records,
                 compacted_segments: 0,
@@ -1384,7 +1408,7 @@ impl UndoSlabBank {
         }
 
         let (chunk_plans, new_heads, total_new_bytes) =
-            self.build_compaction_chunks(&planned_chains, &old_ranges)?;
+            self.build_compaction_chunks(&planned_chains, &old_next)?;
 
         // Pre-allocate destination segment slots before charging budget so publishing cannot OOM.
         for plan in &chunk_plans {
@@ -1412,10 +1436,7 @@ impl UndoSlabBank {
                 .workers
                 .get(usize::from(worker_id))
                 .ok_or_else(|| corrupt("compacted worker lane missing"))?;
-            let slot = lane.ensure_slot(seg_id)?;
-            if slot.set(segment).is_err() {
-                return Err(corrupt("compacted segment slot collision"));
-            }
+            lane.publish(seg_id, segment)?;
             let next_after = seg_id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
             lane.next_segment_id.fetch_max(next_after, Ordering::AcqRel);
             self.live_segments.fetch_add(1, Ordering::AcqRel);
@@ -1423,11 +1444,11 @@ impl UndoSlabBank {
         self.total_records.fetch_add(total_kept, Ordering::AcqRel);
 
         heads.copy_from_slice(&new_heads);
-        let (segments_reclaimed, bytes_reclaimed) = self.drop_segment_ranges(&old_ranges);
+        let dropped = self.drop_segments_before(&old_next);
 
         Ok(CompactionStats {
-            segments_reclaimed,
-            bytes_reclaimed,
+            segments_reclaimed: dropped.segments_reclaimed,
+            bytes_reclaimed: dropped.bytes_reclaimed,
             records_kept: total_kept,
             records_dropped: pre_total_records.saturating_sub(total_kept),
             compacted_segments,
@@ -1495,15 +1516,13 @@ impl UndoSlabBank {
     fn build_compaction_chunks(
         &self,
         planned_chains: &[(u16, Vec<PlannedRecord>)],
-        old_ranges: &[(u32, u32)],
+        old_next: &[u32],
     ) -> Result<(Vec<ChunkPlan>, Vec<VersionHandle>, u64)> {
         let mut next_seg_per_worker: Vec<u32> = Vec::new();
         next_seg_per_worker
             .try_reserve_exact(self.workers.len())
             .map_err(|_| LimboError::OutOfMemory)?;
-        for &(_, next_seg) in old_ranges {
-            next_seg_per_worker.push(next_seg);
-        }
+        next_seg_per_worker.extend_from_slice(old_next);
 
         let mut open_chunk_idx: Vec<Option<usize>> = Vec::new();
         open_chunk_idx
@@ -1655,31 +1674,22 @@ impl UndoSlabBank {
         Ok(out)
     }
 
-    fn drop_segment_ranges(&mut self, ranges: &[(u32, u32)]) -> (usize, u64) {
-        let mut segments_reclaimed = 0usize;
-        let mut bytes_reclaimed = 0u64;
+    /// The next segment id of each lane.
+    fn next_segment_ids(&self) -> Result<Vec<u32>> {
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(self.workers.len())
+            .map_err(|_| LimboError::OutOfMemory)?;
+        ids.extend(
+            self.workers
+                .iter()
+                .map(|lane| lane.next_segment_id.load(Ordering::Acquire)),
+        );
+        Ok(ids)
+    }
 
-        for (lane, &(first, old_next)) in self.workers.iter_mut().zip(ranges.iter()) {
-            let mut seg_id = first;
-            while seg_id < old_next {
-                if let Some(seg) = lane.take_segment(seg_id) {
-                    let cap = seg.capacity_bytes();
-                    let recs = u64::from(seg.record_count.load(Ordering::Acquire));
-                    drop(seg);
-                    self.budget.give(cap);
-                    self.live_segments.fetch_sub(1, Ordering::AcqRel);
-                    self.total_records.fetch_sub(recs, Ordering::AcqRel);
-                    segments_reclaimed = segments_reclaimed.saturating_add(1);
-                    bytes_reclaimed = bytes_reclaimed.saturating_add(cap);
-                }
-                seg_id = seg_id.saturating_add(1);
-            }
-            lane.active_segment_id
-                .store(NO_ACTIVE_SEGMENT, Ordering::Release);
-            lane.first_live_segment.store(old_next, Ordering::Release);
-        }
-
-        (segments_reclaimed, bytes_reclaimed)
+    /// Drops every segment a lane made before its id in `next` ([`UndoSlabBank::next_segment_ids`]).
+    fn drop_segments_before(&mut self, next: &[u32]) -> ReclaimStats {
+        self.drop_segments(|w_idx, id, _| next.get(w_idx).is_some_and(|next| id < *next))
     }
 
     #[inline]
@@ -1710,22 +1720,6 @@ impl UndoSlabBank {
         self.total_records.load(Ordering::Acquire)
     }
 
-    /// Whether any worker lane holds at least one sealed (full or rotated) live segment that can
-    /// be dropped or compacted, derived from each lane's `segment_bytes` rollover state.
-    #[inline]
-    pub fn has_sealed_segments(&self) -> bool {
-        self.workers.iter().any(|lane| {
-            let first = lane.first_live_segment.load(Ordering::Acquire);
-            let next = lane.next_segment_id.load(Ordering::Acquire);
-            if first >= next {
-                return false;
-            }
-            let active = lane.active_segment_id.load(Ordering::Acquire);
-            let live_count = next.saturating_sub(first);
-            live_count > 1 || (live_count == 1 && active == NO_ACTIVE_SEGMENT)
-        })
-    }
-
     /// Snapshots every currently immutable sealed segment across all worker lanes (including
     /// sealed overflow segments with IDs newer than the active open segment while excluding each
     /// lane's active open generation) into a memory-budgeted [`SealedGcMarkTable`].
@@ -1736,18 +1730,9 @@ impl UndoSlabBank {
     pub fn snapshot_sealed_candidates(&self) -> Result<Option<SealedGcMarkTable>> {
         let mut total_candidates = 0usize;
         for lane in &self.workers {
-            let first = lane.first_live_segment.load(Ordering::Acquire);
-            let next = lane.next_segment_id.load(Ordering::Acquire);
-            let active = lane.active_segment_id.load(Ordering::Acquire);
-            let mut seg_id = first;
-            while seg_id < next {
-                if seg_id != active && lane.get_segment(seg_id).is_some_and(Segment::is_sealed) {
-                    total_candidates = total_candidates
-                        .checked_add(1)
-                        .ok_or(LimboError::IntegerOverflow)?;
-                }
-                seg_id = seg_id.saturating_add(1);
-            }
+            total_candidates = total_candidates
+                .checked_add(lane.sealed().count())
+                .ok_or(LimboError::IntegerOverflow)?;
         }
         if total_candidates == 0 {
             return Ok(None);
@@ -1765,27 +1750,17 @@ impl UndoSlabBank {
             self.budget.give(scratch_bytes_u64);
             return Err(LimboError::OutOfMemory);
         }
-        'fill: for (w_idx, lane) in self.workers.iter().enumerate() {
+        for (w_idx, lane) in self.workers.iter().enumerate() {
             let Ok(worker) = u16::try_from(w_idx) else {
                 break;
             };
-            let first = lane.first_live_segment.load(Ordering::Acquire);
-            let next = lane.next_segment_id.load(Ordering::Acquire);
-            let active = lane.active_segment_id.load(Ordering::Acquire);
-            let mut seg_id = first;
-            while seg_id < next {
-                if seg_id != active && lane.get_segment(seg_id).is_some_and(Segment::is_sealed) {
-                    if candidates.len() >= total_candidates {
-                        break 'fill;
-                    }
-                    candidates.push(SealedCandidate {
-                        seg_id,
-                        worker,
-                        referenced: false,
-                    });
-                }
-                seg_id = seg_id.saturating_add(1);
-            }
+            // Segments published since they were counted wait for the next sweep.
+            let room = total_candidates.saturating_sub(candidates.len());
+            candidates.extend(lane.sealed().take(room).map(|seg_id| SealedCandidate {
+                seg_id,
+                worker,
+                referenced: false,
+            }));
         }
         let unmarked = candidates.len();
         Ok(Some(SealedGcMarkTable {
@@ -1855,18 +1830,6 @@ impl UndoSlabBank {
             }
         }
 
-        for lane in &mut self.workers {
-            let first = lane.first_live_segment.load(Ordering::Acquire);
-            let next = lane.next_segment_id.load(Ordering::Acquire);
-            let mut new_first = first;
-            while new_first < next && lane.get_segment(new_first).is_none() {
-                new_first = new_first.saturating_add(1);
-            }
-            if new_first > first {
-                lane.first_live_segment.store(new_first, Ordering::Release);
-            }
-        }
-
         (segments_reclaimed, bytes_reclaimed)
     }
 
@@ -1921,17 +1884,7 @@ impl UndoSlabBank {
                 self.live_segments.fetch_sub(1, Ordering::AcqRel);
                 self.total_records.fetch_sub(1, Ordering::AcqRel);
                 if seg_id == active_id {
-                    lane.active_segment_id
-                        .store(NO_ACTIVE_SEGMENT, Ordering::Release);
-                }
-                let first = lane.first_live_segment.load(Ordering::Acquire);
-                let next = lane.next_segment_id.load(Ordering::Acquire);
-                if seg_id == first {
-                    let mut new_first = first.saturating_add(1);
-                    while new_first < next && lane.get_segment(new_first).is_none() {
-                        new_first = new_first.saturating_add(1);
-                    }
-                    lane.first_live_segment.store(new_first, Ordering::Release);
+                    lane.active_segment_id.store(NO_SEGMENT, Ordering::Release);
                 }
                 return Ok(PopTailOutcome::SegmentFreed {
                     bytes_reclaimed: cap,
@@ -2132,8 +2085,10 @@ impl UndoSlabBank {
 
         // Phase 1 (zero headroom required): drop every segment no longer referenced by any live
         // head or graveyard handle BEFORE attempting any compacted copy allocation.
-        let (mut segments_reclaimed, mut bytes_reclaimed) =
-            self.drop_unreferenced_segments(&referenced_segments);
+        let unreferenced =
+            self.drop_segments(|w_idx, id, _| !referenced_segments.contains(&(w_idx, id)));
+        let mut segments_reclaimed = unreferenced.segments_reclaimed;
+        let mut bytes_reclaimed = unreferenced.bytes_reclaimed;
 
         if total_kept == 0 {
             return Ok(CompactionStats {
@@ -2149,10 +2104,8 @@ impl UndoSlabBank {
         let needs_copy = any_non_suffix || live_after_phase1 > total_kept;
         if !needs_copy {
             for lane in self.workers.iter() {
-                let active_id = lane
-                    .active_segment_id
-                    .swap(NO_ACTIVE_SEGMENT, Ordering::AcqRel);
-                if active_id != NO_ACTIVE_SEGMENT {
+                let active_id = lane.active_segment_id.swap(NO_SEGMENT, Ordering::AcqRel);
+                if active_id != NO_SEGMENT {
                     if let Some(seg) = lane.get_segment(active_id) {
                         seg.seal();
                     }
@@ -2167,19 +2120,10 @@ impl UndoSlabBank {
             });
         }
 
-        let mut old_ranges: Vec<(u32, u32)> = Vec::new();
-        old_ranges
-            .try_reserve_exact(self.workers.len())
-            .map_err(|_| LimboError::OutOfMemory)?;
-        for lane in self.workers.iter() {
-            old_ranges.push((
-                lane.first_live_segment.load(Ordering::Acquire),
-                lane.next_segment_id.load(Ordering::Acquire),
-            ));
-        }
+        let old_next = self.next_segment_ids()?;
 
         let (chunk_plans, new_heads, total_new_bytes) =
-            self.build_compaction_chunks(&planned_chains, &old_ranges)?;
+            self.build_compaction_chunks(&planned_chains, &old_next)?;
 
         for plan in &chunk_plans {
             let lane = self
@@ -2234,10 +2178,7 @@ impl UndoSlabBank {
                 .workers
                 .get(usize::from(worker_id))
                 .ok_or_else(|| corrupt("compacted worker lane missing"))?;
-            let slot = lane.ensure_slot(seg_id)?;
-            if slot.set(segment).is_err() {
-                return Err(corrupt("compacted segment slot collision"));
-            }
+            lane.publish(seg_id, segment)?;
             let next_after = seg_id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
             lane.next_segment_id.fetch_max(next_after, Ordering::AcqRel);
             self.live_segments.fetch_add(1, Ordering::AcqRel);
@@ -2247,9 +2188,9 @@ impl UndoSlabBank {
         for (spec, &new_head) in specs.iter_mut().zip(new_heads.iter()) {
             spec.head = new_head;
         }
-        let (phase2_segs, phase2_bytes) = self.drop_segment_ranges(&old_ranges);
-        segments_reclaimed = segments_reclaimed.saturating_add(phase2_segs);
-        bytes_reclaimed = bytes_reclaimed.saturating_add(phase2_bytes);
+        let copied = self.drop_segments_before(&old_next);
+        segments_reclaimed = segments_reclaimed.saturating_add(copied.segments_reclaimed);
+        bytes_reclaimed = bytes_reclaimed.saturating_add(copied.bytes_reclaimed);
 
         Ok(CompactionStats {
             segments_reclaimed,
@@ -2348,52 +2289,6 @@ impl UndoSlabBank {
         }
 
         Ok((all_handles, kept, is_suffix))
-    }
-
-    fn drop_unreferenced_segments(&mut self, referenced: &FxHashSet<(usize, u32)>) -> (usize, u64) {
-        let mut segments_reclaimed = 0usize;
-        let mut bytes_reclaimed = 0u64;
-
-        for (w_idx, lane) in self.workers.iter_mut().enumerate() {
-            let first = lane.first_live_segment.load(Ordering::Acquire);
-            let next = lane.next_segment_id.load(Ordering::Acquire);
-            let active = lane.active_segment_id.load(Ordering::Acquire);
-            let mut new_first = first;
-            let mut advancing_prefix = true;
-
-            let mut seg_id = first;
-            while seg_id < next {
-                if !referenced.contains(&(w_idx, seg_id)) {
-                    if let Some(seg) = lane.take_segment(seg_id) {
-                        let cap = seg.capacity_bytes();
-                        let recs = u64::from(seg.record_count.load(Ordering::Acquire));
-                        drop(seg);
-                        self.budget.give(cap);
-                        self.live_segments.fetch_sub(1, Ordering::AcqRel);
-                        self.total_records.fetch_sub(recs, Ordering::AcqRel);
-                        segments_reclaimed = segments_reclaimed.saturating_add(1);
-                        bytes_reclaimed = bytes_reclaimed.saturating_add(cap);
-                    }
-                    if seg_id == active {
-                        lane.active_segment_id
-                            .store(NO_ACTIVE_SEGMENT, Ordering::Release);
-                    }
-                    if advancing_prefix {
-                        new_first = seg_id.saturating_add(1);
-                    }
-                } else if lane.get_segment(seg_id).is_none() {
-                    if advancing_prefix {
-                        new_first = seg_id.saturating_add(1);
-                    }
-                } else {
-                    advancing_prefix = false;
-                }
-                seg_id = seg_id.saturating_add(1);
-            }
-            lane.first_live_segment.store(new_first, Ordering::Release);
-        }
-
-        (segments_reclaimed, bytes_reclaimed)
     }
 }
 
@@ -3097,6 +2992,13 @@ impl GraveyardIndex {
 }
 
 #[cfg(test)]
+std::thread_local! {
+    /// The segment slots this thread looked up ([`WorkerLane::get_segment`]): a walk's work, counted
+    /// for its bound.
+    static SLOT_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod rev_l137_tests {
     use super::*;
 
@@ -3173,6 +3075,154 @@ mod rev_l137_tests {
             bank2.allocated_bytes(),
             u64::try_from(seg_bytes).unwrap(),
             "dropping mark table must refund exact {scratch_charge} scratch bytes"
+        );
+    }
+
+    /// What `find` looked up.
+    fn lookups(find: impl FnOnce()) -> u64 {
+        let before = SLOT_LOOKUPS.with(std::cell::Cell::get);
+        find();
+        SLOT_LOOKUPS.with(std::cell::Cell::get) - before
+    }
+
+    /// REV-MAIN-L140-L142 P4 (AC-NS.2.1). Do: beside an open segment 0, make and reclaim 64 and
+    /// 4,096 overflow segments; look for sealed ones with none left, then with one past them all.
+    /// Expect: none, then that one, by as many slot lookups after 4,096 as after 64.
+    #[test]
+    fn a_sealed_sweep_looks_up_no_reclaimed_segment() {
+        let large = vec![7u8; 512];
+        let swept = |reclaimed: u64| {
+            let mut bank = UndoSlabBank::with_config(UndoSlabConfig {
+                worker_count: 1,
+                segment_bytes: 256,
+                budget_bytes: u64::MAX,
+            })
+            .unwrap();
+            let open = bank.append(0, 1, VersionHandle::NONE, 0, b"open").unwrap();
+            for _ in 0..reclaimed {
+                bank.append(0, 2, VersionHandle::NONE, 0, &large).unwrap();
+                let marks = bank.snapshot_sealed_candidates().unwrap().unwrap();
+                assert_eq!(bank.drop_unreferenced_sealed_segments(&marks).0, 1);
+            }
+            let none = lookups(|| assert!(bank.snapshot_sealed_candidates().unwrap().is_none()));
+            let kept = bank.append(0, 3, VersionHandle::NONE, 0, &large).unwrap();
+            let one = lookups(|| {
+                let marks = bank.snapshot_sealed_candidates().unwrap().unwrap();
+                assert_eq!(marks.candidate_count(), 1);
+            });
+            assert_eq!(bank.get(open).unwrap().payload, b"open".as_slice());
+            assert_eq!(bank.get(kept).unwrap().payload, large.as_slice());
+            (none, one)
+        };
+        assert_eq!(swept(64), swept(4_096));
+    }
+
+    /// REV-MAIN-L140-L142 P4. Do: 4,000 changes drawn from a seed over two lanes: appends that fit
+    /// and that overflow, seals, pops, reclaims, sealed sweeps and compactions. Expect: after each,
+    /// a lane's linked segments are, forwards and backwards, the ids of its filled slots in order,
+    /// the sealed ones those a look at every slot finds, and every record still named read whole.
+    #[test]
+    fn a_lanes_linked_segments_are_its_filled_slots_after_any_change() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut draw = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let mut bank = UndoSlabBank::with_config(UndoSlabConfig {
+            worker_count: 2,
+            segment_bytes: 256,
+            budget_bytes: u64::MAX,
+        })
+        .unwrap();
+        // Each record a head names, beside the byte its payload is full of.
+        let mut heads: Vec<(VersionHandle, u8)> = Vec::new();
+        let (mut sweeps, mut compactions) = (0, 0);
+        for ts in 1..=4_000u64 {
+            let worker = u16::try_from(draw(2)).unwrap();
+            match draw(16) {
+                0..=6 => {
+                    let fill = u8::try_from(draw(256)).unwrap();
+                    let payload = vec![fill; usize::try_from(draw(120)).unwrap()];
+                    let handle = bank.append(worker, ts, VersionHandle::NONE, 0, &payload);
+                    heads.push((handle.unwrap(), fill));
+                }
+                7..=9 => {
+                    let fill = u8::try_from(draw(256)).unwrap();
+                    let handle = bank.append(worker, ts, VersionHandle::NONE, 0, &[fill; 400]);
+                    heads.push((handle.unwrap(), fill));
+                }
+                10 => bank.acquire_worker(worker).unwrap().seal_active(),
+                11 => {
+                    if let Some((handle, _)) = heads.last().copied() {
+                        if bank.pop_tail(handle).unwrap() != PopTailOutcome::NotAtTail {
+                            heads.pop();
+                        }
+                    }
+                }
+                12 => {
+                    bank.reclaim(ts.saturating_sub(draw(64)));
+                    heads.retain(|(handle, _)| bank.get(*handle).is_ok());
+                }
+                13 | 14 => {
+                    heads.retain(|_| draw(4) != 0);
+                    if let Some(mut marks) = bank.snapshot_sealed_candidates().unwrap() {
+                        for (handle, _) in &heads {
+                            bank.mark_chain_segments(*handle, &mut marks).unwrap();
+                        }
+                        bank.drop_unreferenced_sealed_segments(&marks);
+                        sweeps += 1;
+                    }
+                }
+                _ => {
+                    let mut handles: Vec<_> = heads.iter().map(|(handle, _)| *handle).collect();
+                    bank.compact_for_snapshots(&[ts], &mut handles).unwrap();
+                    for (head, handle) in heads.iter_mut().zip(handles) {
+                        head.0 = handle;
+                    }
+                    compactions += 1;
+                }
+            }
+
+            let mut live = 0;
+            for lane in &bank.workers {
+                let next = lane.next_segment_id.load(Ordering::Acquire);
+                let filled: Vec<u32> = (0..next)
+                    .filter(|id| lane.get_segment(*id).is_some())
+                    .collect();
+                let forwards: Vec<u32> = lane.live().map(|(id, _)| id).collect();
+                assert_eq!(forwards, filled, "after change {ts}");
+                let mut backwards = Vec::new();
+                let mut at = lane.last_live.load(Ordering::Acquire);
+                while let Some(segment) = lane.get_segment(at) {
+                    backwards.push(at);
+                    at = segment.prev_live.load(Ordering::Acquire);
+                }
+                backwards.reverse();
+                assert_eq!(backwards, filled, "after change {ts}");
+                let active = lane.active_segment_id.load(Ordering::Acquire);
+                let sealed: Vec<u32> = filled
+                    .iter()
+                    .copied()
+                    .filter(|id| *id != active && lane.get_segment(*id).unwrap().is_sealed())
+                    .collect();
+                assert_eq!(
+                    lane.sealed().collect::<Vec<_>>(),
+                    sealed,
+                    "after change {ts}"
+                );
+                live += filled.len();
+            }
+            assert_eq!(bank.live_segments(), live, "after change {ts}");
+            for (handle, fill) in &heads {
+                let payload = bank.get(*handle).unwrap().payload.to_vec().unwrap();
+                assert!(payload.iter().all(|byte| byte == fill), "after change {ts}");
+            }
+        }
+        assert!(
+            sweeps > 100 && compactions > 100,
+            "{sweeps} sweeps, {compactions} compactions"
         );
     }
 }

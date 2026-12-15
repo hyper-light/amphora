@@ -18,10 +18,13 @@
 //!   back, so the table keeps its size), and a transaction that reads and writes.
 //! - **Runs**: each statement for `--seconds` after `--warmup`, at each of `--clients` (closed loop:
 //!   each client runs it again as soon as it is answered; writes answered once durable). A run
-//!   counts in the window if it is answered within it, whenever it began. Drawing parameters is the
-//!   suite's own work, not the database's, so a client's window stops while it draws. A statement
-//!   a database's dialect has no form for is recorded unsupported; one it refuses, failed, with the
-//!   first error: both are findings.
+//!   counts in the window if it is answered within it, whenever it began. The window is one stretch
+//!   of wall-clock time for every client, the CPU clock and perf's counting, so what they measure
+//!   holds the runs counted and no other. Drawing parameters is the suite's own work, not the
+//!   database's: the window goes on, and `ops_per_s` is the runs over the time the clients left the
+//!   database to work in it (`active_s`, a client's mean). A statement a database's dialect has no
+//!   form for is recorded unsupported; one it refuses, failed, with the first error: both are
+//!   findings.
 //!
 //! One JSON line: each statement's throughput, latency percentiles, rows and errors at each client
 //! count, its longest run (`longest_ms`, warmup included: a statement that answers nothing within
@@ -985,6 +988,11 @@ where
 /// One statement at one client count: what it did.
 struct Outcome {
     hist: Hist,
+    /// The runs counted a second of the time its clients left the database to work, theirs summed.
+    ops_per_s: f64,
+    /// The seconds of the window its clients left the database to work, their mean: all of it but
+    /// what each drew parameters in.
+    active_s: f64,
     rows: u64,
     errors: u64,
     error: Option<String>,
@@ -1119,9 +1127,26 @@ fn answers(
     Ok(out)
 }
 
-/// How many runs of a statement of `kind` a client draws parameters for at once. Its window stops
-/// while it draws, so how many moves no result: a read's are a page of lists. A write's are one,
-/// because a draw takes ids (`Shape::next`) that a run never made would leave unused.
+impl Outcome {
+    /// One that did nothing, for the reason given.
+    fn none(error: Option<String>) -> Self {
+        Self {
+            hist: Hist::new(),
+            ops_per_s: 0.0,
+            active_s: 0.0,
+            rows: 0,
+            errors: 0,
+            error,
+            retries: 0,
+            longest_us: 0,
+            cpu: None,
+        }
+    }
+}
+
+/// How many runs of a statement of `kind` a client draws parameters for at once. Its drawing is
+/// left out of its time, so how many moves no result: a read's are a page of lists. A write's are
+/// one, because a draw takes ids (`Shape::next`) that a run never made would leave unused.
 const fn drawn_ahead(kind: Kind) -> usize {
     match kind {
         Kind::Read => 4096 / size_of::<Vec<Vec<P>>>(),
@@ -1129,8 +1154,100 @@ const fn drawn_ahead(kind: Kind) -> usize {
     }
 }
 
+/// What one of a statement's clients runs: client `c.0` of `c.1`, from now until `until`, counting
+/// the runs answered from `from` on.
+struct Client<'a> {
+    op: &'a Op,
+    stmts: &'a [String],
+    shape: &'a Shape,
+    dialect: Dialect,
+    c: (usize, usize),
+    from: Instant,
+    until: Instant,
+}
+
+impl Client<'_> {
+    /// Runs the statement on `session`, closed loop, by the clock `now`, read once a run: a run
+    /// begins where the last one ended. None begins once the window closed, but a write drawn as it
+    /// did, whose ids are taken: it is made, and counts nowhere.
+    fn run(&self, session: &mut dyn suite_db::Session, now: impl Fn() -> Instant) -> Outcome {
+        let mut out = Outcome::none(None);
+        let (kind, stmts) = (self.op.kind, self.stmts);
+        let mut rng = client_rng(self.op.name, self.c.0);
+        let ahead = drawn_ahead(kind);
+        let mut draws = Vec::with_capacity(ahead);
+        let mut drawing = Duration::ZERO;
+        let mut failing = 0u32;
+        let mut ended = now();
+        'window: while ended < self.until {
+            draws.clear();
+            draws.extend(
+                (0..ahead)
+                    .map(|_| params(self.op.name, &mut rng, self.shape, self.c, self.dialect)),
+            );
+            let mut t = now();
+            drawing += t
+                .min(self.until)
+                .saturating_duration_since(ended.max(self.from));
+            for p in &draws {
+                if t >= self.until && kind == Kind::Read {
+                    break 'window;
+                }
+                let mut got = session.run(t, kind, stmts, p);
+                for _ in 0..20 {
+                    match &got {
+                        Err(e) if retryable(e) => {
+                            out.retries += 1;
+                            got = session.run(now(), kind, stmts, p);
+                        }
+                        _ => break,
+                    }
+                }
+                ended = now();
+                let us = u64::try_from(ended.duration_since(t).as_micros()).unwrap_or(u64::MAX);
+                out.longest_us = out.longest_us.max(us);
+                match got {
+                    Ok(rows) => {
+                        failing = 0;
+                        // A run counts where it ended: answered within the window, whenever it
+                        // began. Counting runs begun in the window instead dropped every run a slow
+                        // one ahead of it pushed past the warmup, and counted runs answered long
+                        // after the window closed.
+                        if ended >= self.from && ended <= self.until {
+                            out.hist.record(us);
+                            out.rows += rows as u64;
+                        }
+                    }
+                    Err(e) => {
+                        out.errors += 1;
+                        if out.error.is_none() {
+                            out.error = Some(format!("{e:#}").chars().take(300).collect());
+                        }
+                        // A statement refused again and again isn't run for the rest of its time:
+                        // its first error is the finding.
+                        failing += 1;
+                        if failing >= 20 {
+                            break 'window;
+                        }
+                    }
+                }
+                if ended >= self.until {
+                    break 'window;
+                }
+                t = ended;
+            }
+        }
+        let window = self.until.saturating_duration_since(self.from);
+        out.active_s = window.saturating_sub(drawing).as_secs_f64();
+        if out.active_s > 0.0 {
+            out.ops_per_s = out.hist.n as f64 / out.active_s;
+        }
+        out
+    }
+}
+
 /// Runs `op` from `clients` clients for the warmup and then `seconds`, each client on a session of
-/// its own, closed loop. The clock is read once a run: a run begins where the last one ended.
+/// its own ([`Client::run`]).
 fn run_op(
     target: &Arc<dyn Target>,
     op: &Op,
@@ -1143,16 +1260,7 @@ fn run_op(
     let began = Instant::now();
     let count_from = began + Duration::from_secs_f64(warmup);
     let until = count_from + Duration::from_secs_f64(seconds);
-    let total = Arc::new(Mutex::new(Outcome {
-        hist: Hist::new(),
-        rows: 0,
-        errors: 0,
-        error: None,
-        retries: 0,
-        longest_us: 0,
-        cpu: None,
-    }));
-    let d = target.dialect();
+    let total = Mutex::new(Outcome::none(None));
     let cpu = std::thread::scope(|s| {
         // The measured window's own thread: the process's CPU time in it, and perf on and off
         // around it (perf_ctl).
@@ -1174,91 +1282,29 @@ fn run_op(
                 .map(|((u0, s0), (u1, s1))| (u1 - u0, s1 - s0))
         });
         for c in 0..clients {
-            let (target, stmts, shape, total) =
-                (target.clone(), stmts.clone(), shape.clone(), total.clone());
-            let mut rng = client_rng(op.name, c);
+            let total = &total;
             s.spawn(move || {
-                let mut mine = Outcome {
-                    hist: Hist::new(),
-                    rows: 0,
-                    errors: 0,
-                    error: None,
-                    retries: 0,
-                    longest_us: 0,
-                    cpu: None,
+                let client = Client {
+                    op,
+                    stmts,
+                    shape,
+                    dialect: target.dialect(),
+                    c: (c, clients),
+                    from: count_from,
+                    until,
                 };
-                match target.session() {
-                    Err(e) => {
-                        mine.errors += 1;
-                        mine.error = Some(format!("session: {e:#}"));
-                    }
-                    Ok(mut session) => {
-                        let mut failing = 0u32;
-                        let (mut from, mut to) = (count_from, until);
-                        let ahead = drawn_ahead(op.kind);
-                        let mut draws = Vec::with_capacity(ahead);
-                        let mut ended = Instant::now();
-                        'window: while ended < to {
-                            draws.clear();
-                            draws.extend(
-                                (0..ahead)
-                                    .map(|_| params(op.name, &mut rng, &shape, (c, clients), d)),
-                            );
-                            let mut t = Instant::now();
-                            let drawing = t.duration_since(ended);
-                            from += drawing;
-                            to += drawing;
-                            for p in &draws {
-                                let mut got = session.run(t, op.kind, &stmts, p);
-                                for _ in 0..20 {
-                                    match &got {
-                                        Err(e) if retryable(e) => {
-                                            mine.retries += 1;
-                                            got = session.run(Instant::now(), op.kind, &stmts, p);
-                                        }
-                                        _ => break,
-                                    }
-                                }
-                                ended = Instant::now();
-                                let us = u64::try_from(ended.duration_since(t).as_micros())
-                                    .unwrap_or(u64::MAX);
-                                mine.longest_us = mine.longest_us.max(us);
-                                match got {
-                                    Ok(rows) => {
-                                        failing = 0;
-                                        // A run counts where it ended: answered within the window,
-                                        // whenever it began. Counting runs begun in the window instead
-                                        // dropped every run a slow one ahead of it pushed past the warmup,
-                                        // and counted runs answered long after the window closed.
-                                        if ended >= from && ended <= to {
-                                            mine.hist.record(us);
-                                            mine.rows += rows as u64;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        mine.errors += 1;
-                                        if mine.error.is_none() {
-                                            mine.error =
-                                                Some(format!("{e:#}").chars().take(300).collect());
-                                        }
-                                        // A statement refused again and again isn't run for the rest of
-                                        // its time: its first error is the finding.
-                                        failing += 1;
-                                        if failing >= 20 {
-                                            break 'window;
-                                        }
-                                    }
-                                }
-                                if ended >= to {
-                                    break 'window;
-                                }
-                                t = ended;
-                            }
-                        }
-                    }
-                }
+                let mine = match target.session() {
+                    Ok(mut session) => client.run(session.as_mut(), Instant::now),
+                    Err(e) => Outcome {
+                        errors: 1,
+                        active_s: seconds,
+                        ..Outcome::none(Some(format!("session: {e:#}")))
+                    },
+                };
                 if let Ok(mut t) = total.lock() {
                     t.hist.merge(&mine.hist);
+                    t.ops_per_s += mine.ops_per_s;
+                    t.active_s += mine.active_s / clients as f64;
                     t.rows += mine.rows;
                     t.errors += mine.errors;
                     t.retries += mine.retries;
@@ -1271,19 +1317,9 @@ fn run_op(
         }
         window.join().ok().flatten()
     });
-    let lost = || Outcome {
-        hist: Hist::new(),
-        rows: 0,
-        errors: 0,
-        error: Some("lost the run's outcome".into()),
-        retries: 0,
-        longest_us: 0,
-        cpu: None,
-    };
-    let mut out = Arc::try_unwrap(total)
-        .ok()
-        .and_then(|m| m.into_inner().ok())
-        .unwrap_or_else(lost);
+    let mut out = total
+        .into_inner()
+        .unwrap_or_else(|_| Outcome::none(Some("lost the run's outcome".into())));
     out.cpu = cpu;
     out
 }
@@ -1441,7 +1477,8 @@ pub fn main() -> anyhow::Result<()> {
                 "kind": format!("{:?}", op.kind),
                 "what": op.what,
                 "clients": clients,
-                "ops_per_s": n as f64 / o.seconds,
+                "ops_per_s": out.ops_per_s,
+                "active_s": out.active_s,
                 "rows_per_op": if n == 0 { 0.0 } else { out.rows as f64 / n as f64 },
                 "ms": summary(out.hist),
                 "errors": out.errors,
@@ -1540,46 +1577,104 @@ mod tests {
         }
     }
 
+    /// A clock that moves a millisecond each time it is read, from `start`. [`Client::run`] reads it
+    /// once as it begins, once after each list of draws and once after each run, so drawing a list
+    /// takes a millisecond and so does each run.
+    fn ticking(start: Instant) -> impl Fn() -> Instant {
+        let read = std::cell::Cell::new(0);
+        move || {
+            let at = start + Duration::from_millis(read.get());
+            read.set(read.get() + 1);
+            at
+        }
+    }
+
+    /// What client `c` of two did running `op` by [`ticking`], its window from `from` to `until`
+    /// milliseconds (halves let it close between two readings), and what it was given to run.
+    fn ticked(
+        op: &str,
+        shape: &Shape,
+        c: usize,
+        (from, until): (f64, f64),
+    ) -> (Outcome, Vec<String>) {
+        let start = Instant::now();
+        let at = |ms: f64| start + Duration::from_secs_f64(ms / 1000.0);
+        let client = Client {
+            op: OPS.iter().find(|o| o.name == op).unwrap(),
+            stmts: &statements(op, Dialect::Sqlite).unwrap(),
+            shape,
+            dialect: Dialect::Sqlite,
+            c: (c, 2),
+            from: at(from),
+            until: at(until),
+        };
+        let asked = Arc::default();
+        let out = client.run(
+            &mut AskedSession(Arc::clone(&asked), Vec::new()),
+            ticking(start),
+        );
+        let ran = asked.lock().unwrap().pop().unwrap();
+        (out, ran)
+    }
+
     /// Each client runs its own stream of draws (`client_rng`) in order, none skipped or run twice,
-    /// however many it draws at once, and every one answered within the window is counted once.
+    /// however many it draws at once, and every one answered within the window is counted once. Do:
+    /// run two lists of draws, a millisecond to draw each and one a run. Expect: exactly those runs,
+    /// all counted, at one a millisecond of the time left to the database.
     #[test]
     fn a_client_runs_its_stream_of_draws_in_order_and_counts_each_once() {
-        let target = Asked::default();
-        let asked = target.0.clone();
-        let target: Arc<dyn Target> = Arc::new(target);
-        let (shape, clients) = (Arc::new(Shape::new(1000)), 2);
-        let op = OPS.iter().find(|op| op.name == "point_text").unwrap();
-        let stmts = Arc::new(statements(op.name, Dialect::Sqlite).unwrap());
-        let out = run_op(&target, op, &stmts, &shape, clients, 0.0, 0.02);
-        let ran = asked.lock().unwrap();
-        assert_eq!(ran.len(), clients);
-        let mut streams: Vec<Vec<String>> = (0..clients)
-            .map(|c| {
-                let mut rng = client_rng(op.name, c);
-                let longest = ran.iter().map(Vec::len).max().unwrap();
-                (0..longest)
-                    .map(|_| {
-                        let p = params(op.name, &mut rng, &shape, (c, clients), Dialect::Sqlite);
-                        format!("{p:?}")
-                    })
-                    .collect()
-            })
-            .collect();
-        for client in ran.iter() {
-            assert!(
-                client.len() > drawn_ahead(Kind::Read),
-                "ran one list of draws"
+        let shape = Shape::new(1000);
+        let runs = 2 * drawn_ahead(Kind::Read);
+        for c in 0..2 {
+            let (out, ran) = ticked("point_text", &shape, c, (0.0, runs as f64 + 2.0));
+            let mut rng = client_rng("point_text", c);
+            let stream: Vec<String> = (0..runs)
+                .map(|_| params("point_text", &mut rng, &shape, (c, 2), Dialect::Sqlite))
+                .map(|p| format!("{p:?}"))
+                .collect();
+            assert_eq!(ran, stream);
+            assert_eq!(
+                (out.hist.n, out.rows, out.errors),
+                (runs as u64, runs as u64, 0)
             );
-            let at = streams
-                .iter()
-                .position(|stream| stream.starts_with(client))
-                .expect("a client ran something other than its own stream");
-            streams.remove(at);
+            assert!(
+                (out.active_s - runs as f64 / 1000.0).abs() < 1e-6,
+                "{}",
+                out.active_s
+            );
+            assert!((out.ops_per_s - 1000.0).abs() < 1e-3, "{}", out.ops_per_s);
         }
-        // Each client's last run ends at or past its window's end, so it alone may go uncounted.
-        let runs = ran.iter().map(Vec::len).sum::<usize>() as u64;
-        assert!((runs - clients as u64..=runs).contains(&out.hist.n));
-        assert_eq!((out.rows, out.errors), (out.hist.n, 0));
+    }
+
+    /// REV-MAIN-L140-L142 P2: perf and the CPU clock stop where a client's window closes. Do: close
+    /// the window after a run, within a run, and while a list is drawn, with and without a warmup.
+    /// Expect: no read begins once it closed, and only runs that ended within it are counted; a write
+    /// drawn as it closed is made, its id taken, and is not counted.
+    #[test]
+    fn no_run_is_counted_past_the_window_perf_and_the_cpu_clock_measure() {
+        let shape = Shape::new(1000);
+        let list = drawn_ahead(Kind::Read) as f64;
+        // A list is drawn by 1 ms; runs end at 2 ms, 3 ms and on; the next list is drawn from
+        // `list + 1` to `list + 2`.
+        for (window, runs, counted, active_ms) in [
+            ((0.0, 10.0), 9, 9, 9.0),
+            ((5.0, 10.0), 9, 6, 5.0),
+            ((5.0, 10.5), 10, 6, 5.5),
+            ((0.0, list + 1.5), list as usize, list as u64, list),
+        ] {
+            let (out, ran) = ticked("point_text", &shape, 0, window);
+            assert_eq!((ran.len(), out.hist.n), (runs, counted), "{window:?}");
+            assert!(
+                (out.active_s - active_ms / 1000.0).abs() < 1e-6,
+                "{window:?}: {}",
+                out.active_s
+            );
+        }
+        // A write's draws are one at a time: drawn by 1 ms, run by 2 ms, drawn by 3 ms, run by 4 ms.
+        let next = shape.next.load(Ordering::Relaxed);
+        let (out, ran) = ticked("insert_one", &shape, 0, (0.0, 2.5));
+        assert_eq!((ran.len(), out.hist.n), (2, 1));
+        assert_eq!(shape.next.load(Ordering::Relaxed), next + 2);
     }
 
     /// A write takes the table's next ids only for the runs it makes.

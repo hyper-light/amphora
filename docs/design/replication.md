@@ -5844,7 +5844,10 @@ shows it where the log ends. With every follower marked, no one can be that lead
   disk then holds all it answered for. That takes one write of its log. The answer waits on the owner's step that finds
   the write durable, not on a timer, and is refused `Timeout` at its deadline.
 - `Daemon::shutdown` refuses new work, drains, hands off both groups' leads, and then settles both replicas, while the
-  relays to its peers still run: a member that opened marked itself needs its leader's word to settle.
+  relays to its peers still run: a member that opened marked itself needs its leader's word to settle. Each replica
+  settles on a thread of its own against one deadline (W45A): the request waits for room in its replica's command queue
+  like any call, so asked one after the other, a full `state` queue spent the whole deadline before `postgres` was asked.
+  Falsified by `a_replica_with_a_full_queue_leaves_the_other_its_time_to_settle` (`daemon.rs`).
 - A stop that can't settle still stops, and says so: `DaemonStopError::Unsettled` names each database and why, and
   `amphora start` ends with status 2. It exited 0 whatever was left.
 - `/readyz` answers 503, naming the database, while a replicated one has no leader. A node of a cluster with no majority

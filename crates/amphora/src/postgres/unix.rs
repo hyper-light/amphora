@@ -26,6 +26,12 @@ pub fn pg_unix_socket_path(dir: &Path, port: u16) -> PathBuf {
     dir.join(format!(".s.PGSQL.{port}"))
 }
 
+/// The permission bits that let a group or any user write a directory (`S_IWGRP | S_IWOTH`,
+/// POSIX.1-2017 `<sys/stat.h>`). A local listener binds no socket in a folder that has one
+/// ([`SocketFile::claim`]).
+#[cfg(unix)]
+pub(crate) const SHARED_WRITE: u32 = 0o022;
+
 /// What a path a local listener is to bind holds. A live listener's socket, and anything that isn't
 /// a socket, is neither: [`look`] refuses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,10 +104,18 @@ fn reclaim(path: &Path, dead: Identity) -> Result<()> {
     }
 }
 
-/// Read-only check that a listener may bind `path`: it holds nothing, or a socket no listener
-/// answers on.
+/// What `path` holds ([`look`]), where a listener may bind it. Refused as well in a folder no socket
+/// is ever cleared from ([`imp::private_folder`]): the listener would leave its own behind when it
+/// stopped, and the next start would be refused for it.
+fn bindable(path: &Path) -> Result<Holds> {
+    imp::private_folder(parent_folder(path))?;
+    look(path)
+}
+
+/// Read-only check that a listener may bind `path`: in a folder of this user's alone, it holds
+/// nothing, or a socket no listener answers on.
 pub(crate) fn check_socket_path_available(path: &Path) -> Result<()> {
-    look(path).map(|_| ())
+    bindable(path).map(|_| ())
 }
 
 /// The path a local listener binds. Claimed before the bind, it holds nothing; bound, it is unlinked
@@ -112,9 +126,10 @@ pub struct SocketFile {
 }
 
 impl SocketFile {
-    /// Claims `path`, clearing a socket no one listens on. Refused when it holds anything else.
+    /// Claims `path`, clearing a socket no one listens on. Refused when it holds anything else, or
+    /// when its folder is one this listener could not clear it from once it stops.
     pub(crate) fn claim(path: &Path) -> Result<Self> {
-        if let Holds::DeadSocket(dead) = look(path)? {
+        if let Holds::DeadSocket(dead) = bindable(path)? {
             reclaim(path, dead)?;
         }
         Ok(Self {
@@ -158,7 +173,9 @@ mod imp {
     use hyper_rt::tcp::{ConnectionBudget, Serving};
     use rustix::fs::{AtFlags, FileType, statat, unlinkat};
 
-    use super::{SocketFile, check_socket_path_available, parent_folder, pg_unix_socket_path};
+    use super::{
+        SHARED_WRITE, SocketFile, check_socket_path_available, parent_folder, pg_unix_socket_path,
+    };
 
     static PROBE_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -218,14 +235,14 @@ mod imp {
         Ok(Some(identity_from_stat(&stat)))
     }
 
-    /// Locks `folder` exclusively against cooperating starters and teardowns after verifying via
-    /// `fstat` on the open directory descriptor that `folder` is owned by the current effective
-    /// UID with no group or world write bits (`(mode & 0o022) == 0`). Refuses automatic socket
-    /// cleanup in shared writable or foreign-owned directories.
-    pub(super) fn lock_folder(folder: &Path) -> Result<File> {
-        let lock = File::open(folder)
+    /// `folder`, opened: a directory of the current effective user that no group and no other user
+    /// may write, by `fstat` on the open descriptor. Refused otherwise: there, another user could
+    /// put a file of theirs at a socket's name between the look at it and its unlink, so a socket
+    /// is neither cleared nor bound.
+    pub(super) fn private_folder(folder: &Path) -> Result<File> {
+        let opened = File::open(folder)
             .with_context(|| format!("opening the socket's folder {}", folder.display()))?;
-        let meta = lock
+        let meta = opened
             .metadata()
             .with_context(|| format!("inspecting the socket's folder {}", folder.display()))?;
         if !meta.file_type().is_dir() {
@@ -234,20 +251,26 @@ mod imp {
         let euid = rustix::process::geteuid().as_raw();
         if meta.uid() != euid {
             bail!(
-                "refusing automatic socket cleanup in directory {} owned by uid {} (expected uid {}): use an owner-exclusive directory or remove the stale socket manually",
+                "refusing a socket in directory {} owned by uid {} (expected uid {}): amphora unlinks its sockets only in a directory of its own user, so use one",
                 folder.display(),
                 meta.uid(),
                 euid
             );
         }
         let mode = meta.mode() & 0o7777;
-        if (mode & 0o022) != 0 {
+        if (mode & SHARED_WRITE) != 0 {
             bail!(
-                "refusing automatic socket cleanup in group- or world-writable directory {} (mode {:04o}): restrict permissions to owner-only (0700) or remove the stale socket manually",
+                "refusing a socket in group- or world-writable directory {} (mode {:04o}): amphora unlinks its sockets only where no other user can write, so restrict the directory to its owner (chmod 0700) or use another",
                 folder.display(),
                 mode
             );
         }
+        Ok(opened)
+    }
+
+    /// Locks `folder`, a [`private_folder`], against other starters and teardowns.
+    pub(super) fn lock_folder(folder: &Path) -> Result<File> {
+        let lock = private_folder(folder)?;
         match lock.try_lock() {
             Ok(()) => Ok(lock),
             Err(TryLockError::WouldBlock) => bail!(
@@ -618,11 +641,17 @@ mod imp {
 
     /// Windows platform boundary: `LockFileEx` cannot lock directory handles and Windows lacks an
     /// atomic file-ID-bound `unlinkat`, so cleanup relies on re-verifying [`Identity`] right
-    /// before `std::fs::remove_file`.
+    /// before `std::fs::remove_file`. A folder has no owner-and-mode bits to judge there either: who
+    /// may write it is its ACL, which a socket made in it inherits, and a listener that stops clears
+    /// its socket from any folder it could bind one in.
     pub(super) struct Unlocked;
 
-    pub(super) fn lock_folder(_folder: &Path) -> Result<Unlocked> {
+    pub(super) fn private_folder(_folder: &Path) -> Result<Unlocked> {
         Ok(Unlocked)
+    }
+
+    pub(super) fn lock_folder(folder: &Path) -> Result<Unlocked> {
+        private_folder(folder)
     }
 
     pub(super) fn unlink_verified_in_folder(
@@ -844,5 +873,38 @@ mod tests {
             std::fs::symlink_metadata(&path).is_err(),
             "teardown must unlink bound socket once folder lock is free in private directory"
         );
+    }
+
+    /// REV-MAIN-L140-L142 P2: a listener binds only where it can clear its socket when it stops. Do:
+    /// check and claim a path that holds nothing in a folder a group, others or everyone may write,
+    /// then in folders only their owner may. Expect: the first refused, the rest claimed, and
+    /// nothing made in any.
+    #[test]
+    fn a_path_is_claimed_only_in_a_folder_its_listener_can_clear_it_from() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (mode, claimed) in [
+            (0o770, false),
+            (0o720, false),
+            (0o702, false),
+            (0o1777, false),
+            (0o755, true),
+            (0o700, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+            let path = dir.path().join("s");
+            assert_eq!(
+                check_socket_path_available(&path).is_ok(),
+                claimed,
+                "{mode:o}"
+            );
+            assert_eq!(SocketFile::claim(&path).is_ok(), claimed, "{mode:o}");
+            assert_eq!(
+                std::fs::read_dir(dir.path()).unwrap().count(),
+                0,
+                "{mode:o}"
+            );
+        }
     }
 }

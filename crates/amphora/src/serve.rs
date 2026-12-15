@@ -2402,6 +2402,20 @@ fn value_bytes(value: &Value) -> usize {
     std::mem::size_of::<Value>().saturating_add(held)
 }
 
+/// Why statement `nth` of a request (counted from 0) was refused, naming it: the layers below name
+/// what is wrong with a statement, not which one it is.
+pub(crate) fn statement_refused(nth: usize, error: crate::sql::Error) -> anyhow::Error {
+    let named = format!("statement {nth}");
+    match error {
+        crate::sql::Error::Refusal(Refusal::Invalid { what, why }) if what == "statement" => {
+            Refusal::Invalid { what: named, why }
+        }
+        crate::sql::Error::Refusal(refusal) => refusal,
+        other => amphora_api::invalid(&named, &other.to_string()),
+    }
+    .into()
+}
+
 /// `statements` run in order on `c`, each one's table, each row charged to `charged` as the engine
 /// steps it, and the rows past a frame out through `spill`. A statement the engine refuses is
 /// refused as `statement N` (counted from 0), typed.
@@ -2413,12 +2427,7 @@ fn tables(
 ) -> anyhow::Result<Vec<Table>> {
     let mut out = Vec::new();
     for (i, s) in statements.into_iter().enumerate() {
-        let refused = |e: crate::sql::Error| -> anyhow::Error {
-            match e {
-                crate::sql::Error::Refusal(refusal) => refusal.into(),
-                other => amphora_api::invalid(&format!("statement {i}"), &other.to_string()).into(),
-            }
-        };
+        let refused = |e: crate::sql::Error| statement_refused(i, e);
         let columns = c.column_names(&s.sql).map_err(refused)?;
         charged.hold(
             columns

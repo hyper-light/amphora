@@ -2099,14 +2099,7 @@ fn run_native_sql_tables(
     let mut out = Vec::with_capacity(statements.len());
     let mut answered = 0usize;
     for (idx, stmt) in statements.into_iter().enumerate() {
-        let map_err = |e: crate::sql::Error| -> anyhow::Error {
-            match e {
-                crate::sql::Error::Refusal(r) => r.into(),
-                other => {
-                    amphora_api::invalid(&format!("statement {idx}"), &other.to_string()).into()
-                }
-            }
-        };
+        let map_err = |e: crate::sql::Error| serve::statement_refused(idx, e);
         let columns = conn.column_names(&stmt.sql).map_err(map_err)?;
         let mut rows = Vec::new();
         let mut prepared = conn.prepare(&stmt.sql).map_err(map_err)?;
@@ -3275,7 +3268,8 @@ fn open_sqlite(
 
 /// Creates any missing directory components of `target`, returning only the exact directories
 /// whose `create_dir` succeeded (outermost first) so a failed starter never removes a pre-existing
-/// or concurrently created directory.
+/// or concurrently created directory. Whatever the umask, none is made that another user may write:
+/// the daemon's own sockets are refused there ([`SocketFile::claim`]).
 fn create_missing_dirs(target: &Path) -> anyhow::Result<Vec<PathBuf>> {
     if target.as_os_str().is_empty() {
         return Ok(Vec::new());
@@ -3309,8 +3303,17 @@ fn create_missing_dirs(target: &Path) -> anyhow::Result<Vec<PathBuf>> {
     }
     missing.reverse();
     let mut created = Vec::new();
+    #[cfg(unix)]
+    let maker = {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut maker = std::fs::DirBuilder::new();
+        maker.mode(0o777 & !crate::postgres::unix::SHARED_WRITE);
+        maker
+    };
+    #[cfg(not(unix))]
+    let maker = std::fs::DirBuilder::new();
     for dir in missing {
-        match std::fs::create_dir(&dir) {
+        match maker.create(&dir) {
             Ok(()) => created.push(dir),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 if !std::fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
@@ -4328,32 +4331,42 @@ impl<S> Daemon<S> {
         }
     }
 
-    /// Settles every replica held concurrently against one shared deadline and answers those that
-    /// did not, each with why. All replica owners receive their planned-stop request before
-    /// blocking on any reply so one slow database cannot starve another. One whose end is what
-    /// stopped this daemon has been reported ([`DaemonContext::fence`]).
+    /// Settles every replica held against one shared deadline and answers those that did not, each
+    /// with why. Each settles on a thread of its own: one whose queue has no room for the request,
+    /// or that is slow to answer it, takes none of the others' time. One whose end is what stopped
+    /// this daemon has been reported ([`DaemonContext::fence`]).
     fn settle_replicas(&self) -> Vec<(&'static str, Refusal)> {
         let until = Instant::now()
             .checked_add(self.ctx.deadline)
             .unwrap_or_else(Instant::now);
         let replicas = self.ctx.replicas().unwrap_or_default();
-        let mut unsettled = Vec::new();
-        let mut pending = Vec::with_capacity(replicas.len());
-        for (db, replica) in replicas {
-            match replica.begin_settle(until) {
-                Ok(waiter) => pending.push((db, waiter)),
-                Err(Refusal::Fenced(_)) if self.ctx.fenced.get().is_some() => {}
-                Err(why) => unsettled.push((db, why)),
+        std::thread::scope(|scope| {
+            let settling: Vec<_> = replicas
+                .iter()
+                .map(|(db, replica)| {
+                    let thread = std::thread::Builder::new()
+                        .name(format!("amphora-settle-{db}"))
+                        .spawn_scoped(scope, move || replica.settle(until));
+                    (*db, replica, thread)
+                })
+                .collect();
+            let mut unsettled = Vec::new();
+            for (db, replica, thread) in settling {
+                let settled = match thread {
+                    Ok(thread) => thread.join().unwrap_or_else(|_| {
+                        Err(Refusal::Unavailable("its settling thread ended".to_owned()))
+                    }),
+                    // The machine has no thread to give: settled here, the others under way.
+                    Err(_) => replica.settle(until),
+                };
+                match settled {
+                    Ok(()) => {}
+                    Err(Refusal::Fenced(_)) if self.ctx.fenced.get().is_some() => {}
+                    Err(why) => unsettled.push((db, why)),
+                }
             }
-        }
-        for (db, waiter) in pending {
-            match waiter.wait() {
-                Ok(()) => {}
-                Err(Refusal::Fenced(_)) if self.ctx.fenced.get().is_some() => {}
-                Err(why) => unsettled.push((db, why)),
-            }
-        }
-        unsettled
+            unsettled
+        })
     }
 
     fn teardown(&mut self) {
@@ -5847,14 +5860,14 @@ fn cli_bench(rest: &[String]) -> anyhow::Result<String> {
 #[cfg(feature = "cli")]
 mod pg_backup {
     use std::collections::BTreeSet;
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::{self, File};
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use amphora_engine::storage::versioned::page::PAGE_SIZE;
-    use amphora_engine::{CheckpointMode, ConnectOpts, PlatformIO, PostgresDialect};
+    use amphora_engine::{CheckpointMode, ConnectOpts, OpenOptions, PlatformIO, PostgresDialect};
     use anyhow::{Context as _, anyhow, bail, ensure};
     use sha2::{Digest as _, Sha256};
 
@@ -5865,6 +5878,8 @@ mod pg_backup {
     const VERSIONED_SUBDIR: &str = "versioned";
     const MAIN_DB_NAME: &str = "main.db";
     const WAL_DB_NAME: &str = "main.db-wal";
+    /// The files a versioned store always has (`amphora_engine::storage::versioned::disk`).
+    const STORAGE_FILES: [&str; 3] = ["data", "journal", "journal-next"];
     const FORMAT_VERSION: u64 = 1;
     const KIND: &str = "versioned-pg";
     /// FIPS 180-4 SHA-256 produces 32 bytes = 64 lowercase hexadecimal characters.
@@ -5943,7 +5958,7 @@ mod pg_backup {
     }
 
     fn is_valid_versioned_file_name(name: &str) -> bool {
-        if matches!(name, "data" | "journal" | "journal-next") {
+        if STORAGE_FILES.contains(&name) {
             return true;
         }
         let Some(rest) = name.strip_prefix("redo-") else {
@@ -5989,9 +6004,6 @@ mod pg_backup {
             let mut seen = BTreeSet::new();
             let mut main_count: usize = 0;
             let mut wal_count: usize = 0;
-            let mut has_data = false;
-            let mut has_journal = false;
-            let mut has_journal_next = false;
             for entry in &self.files {
                 validate_entry_name(entry.role, &entry.name)?;
                 ensure!(
@@ -6012,26 +6024,23 @@ mod pg_backup {
                     Role::Wal => {
                         wal_count = wal_count.saturating_add(1);
                     }
-                    Role::Versioned => match entry.name.as_str() {
-                        "data" => has_data = true,
-                        "journal" => has_journal = true,
-                        "journal-next" => has_journal_next = true,
-                        _ => {}
-                    },
+                    Role::Versioned => {}
                 }
             }
             ensure!(
-                main_count == 1,
-                "versioned-pg backup manifest must list exactly one main database file"
+                main_count <= 1,
+                "versioned-pg backup manifest must list at most one main database file"
             );
             ensure!(
                 wal_count <= 1,
                 "versioned-pg backup manifest must list at most one WAL file"
             );
-            ensure!(
-                has_data && has_journal && has_journal_next,
-                "versioned-pg backup manifest is missing required versioned storage files (data, journal, journal-next)"
-            );
+            for name in STORAGE_FILES {
+                ensure!(
+                    seen.contains(&(Role::Versioned, name.to_owned())),
+                    "versioned-pg backup manifest is missing the versioned storage file {name}"
+                );
+            }
             Ok(())
         }
 
@@ -6313,7 +6322,7 @@ mod pg_backup {
         reader: &mut impl Read,
         dst_path: &Path,
     ) -> anyhow::Result<(u64, String)> {
-        let mut dst = OpenOptions::new()
+        let mut dst = File::options()
             .write(true)
             .create_new(true)
             .open(dst_path)
@@ -6399,14 +6408,22 @@ mod pg_backup {
         let io = Arc::new(
             PlatformIO::new().map_err(|e| anyhow!("initializing platform I/O for backup: {e}"))?,
         );
-        let engine =
-            amphora_engine::Database::open_file(io, path_str, Arc::new(PostgresDialect::new()))
-                .with_context(|| format!("opening postgres database {}", db_path.display()))?;
+        let memory = Arc::new(StorageMemory(budget));
+        // Versioned from the open, as `PgDatabase::open` is: a database with no main file is opened
+        // without one being made.
+        let engine = amphora_engine::Database::open(
+            io,
+            path_str,
+            OpenOptions::new(Arc::new(PostgresDialect::new()))
+                .with_versioned_storage()
+                .with_memory(memory.clone()),
+        )
+        .with_context(|| format!("opening postgres database {}", db_path.display()))?;
         let conn = engine
             .connect(
                 ConnectOpts::new()
                     .with_versioned_storage()
-                    .with_memory(Arc::new(StorageMemory(budget))),
+                    .with_memory(memory),
             )
             .with_context(|| format!("recovering versioned storage for {}", db_path.display()))?;
         conn.checkpoint(CheckpointMode::Truncate {
@@ -6490,19 +6507,79 @@ mod pg_backup {
         Ok(())
     }
 
+    /// A file of the database, opened and locked as every opener of the database locks it, then read
+    /// through the handle that holds the lock: closing another handle of it would let the lock go
+    /// (POSIX `fcntl` locks), and reading by one would be refused (Windows' byte-range locks).
+    struct Locked {
+        file: File,
+        path: PathBuf,
+    }
+
+    impl Locked {
+        /// The file at `path`, none where there is none.
+        fn open(path: PathBuf) -> anyhow::Result<Option<Self>> {
+            let file = match File::options().read(true).write(true).open(&path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => {
+                    return Err(anyhow::Error::new(err)
+                        .context(format!("opening {} for locked backup", path.display())));
+                }
+            };
+            lock_db_file_exclusive(&file, &path)?;
+            Ok(Some(Self { file, path }))
+        }
+
+        fn is_empty(&self) -> anyhow::Result<bool> {
+            let meta = self
+                .file
+                .metadata()
+                .with_context(|| format!("stat {}", self.path.display()))?;
+            ensure!(
+                meta.file_type().is_file(),
+                "refusing non-regular file {}",
+                self.path.display()
+            );
+            Ok(meta.len() == 0)
+        }
+
+        fn copy_to(&mut self, dst: &Path) -> anyhow::Result<(u64, String)> {
+            self.file
+                .seek(SeekFrom::Start(0))
+                .with_context(|| format!("seeking {}", self.path.display()))?;
+            copy_and_hash_reader(&mut self.file, dst)
+        }
+    }
+
+    /// Whether `file_db` is there to copy. A versioned database has a main file only if it had one
+    /// before it was versioned: opened without one, the engine makes none.
+    fn has_main_file(file_db: &Path) -> anyhow::Result<bool> {
+        let meta = match fs::symlink_metadata(file_db) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(anyhow::Error::new(err)
+                    .context(format!("stat source database {}", file_db.display())));
+            }
+        };
+        ensure!(
+            meta.file_type().is_file(),
+            "source database {} is not a regular file",
+            file_db.display()
+        );
+        Ok(true)
+    }
+
+    /// Archives the versioned PostgreSQL database at `checkpoint_db`: its `-versioned` directory, and
+    /// its main file and write-ahead log where it has them. Refused while another process has it open
+    /// and where there is no database, making neither the archive nor a database then.
     pub(super) fn backup(
         file_db: &Path,
         checkpoint_db: &Path,
         versioned_dir: &Path,
         archive_path: &Path,
     ) -> anyhow::Result<String> {
-        let db_meta = fs::symlink_metadata(file_db)
-            .with_context(|| format!("stat source database {}", file_db.display()))?;
-        ensure!(
-            db_meta.file_type().is_file(),
-            "source database {} is not a regular file",
-            file_db.display()
-        );
+        has_main_file(file_db)?;
         let canonical_versioned = fs::canonicalize(versioned_dir).with_context(|| {
             format!("resolving versioned directory {}", versioned_dir.display())
         })?;
@@ -6514,23 +6591,28 @@ mod pg_backup {
             "versioned storage {} is not a directory",
             versioned_dir.display()
         );
+        for name in STORAGE_FILES {
+            let file = canonical_versioned.join(name);
+            ensure!(
+                fs::metadata(&file).is_ok_and(|meta| meta.is_file()),
+                "{} holds no versioned database: {name} is missing",
+                versioned_dir.display()
+            );
+        }
 
         // 1. Replay pending redo, verify PG dialect, and checkpoint cleanly while respecting
         // the engine's exclusive file lock (refuses live running daemons immediately).
         open_and_checkpoint_pg(checkpoint_db)?;
 
-        // 2. Hold the OS-compatible exclusive lock on `file_db` across the entire file copy,
-        // reading `file_db` directly through the locked handle (5-target safe, including Windows
-        // mandatory byte-range locks and Unix POSIX F_SETLK per-inode close semantics).
-        let mut db_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(file_db)
-            .with_context(|| format!("opening {} for locked backup", file_db.display()))?;
-        lock_db_file_exclusive(&db_file, file_db)?;
-        db_file
-            .seek(SeekFrom::Start(0))
-            .with_context(|| format!("seeking {}", file_db.display()))?;
+        // 2. Hold the locks every opener takes across the entire file copy: the main file's and the
+        // log's. A database made versioned has no main file, and is held by its log alone.
+        let mut main = Locked::open(file_db.to_path_buf())?;
+        let mut wal = Locked::open(PathBuf::from(format!("{}-wal", checkpoint_db.display())))?;
+        ensure!(
+            main.is_some() || wal.is_some(),
+            "{} has neither a main file nor a log to hold locked while it is copied",
+            checkpoint_db.display()
+        );
 
         // 3. Prepare archive dir and stage all files + SHA-256 checksums before atomic commit.
         prepare_archive_dir(archive_path)?;
@@ -6547,42 +6629,27 @@ mod pg_backup {
             let mut entries = Vec::new();
             let mut total_bytes: u64 = 0;
 
-            let (main_bytes, main_sha) =
-                copy_and_hash_reader(&mut db_file, &stage_dir.join(MAIN_DB_NAME))?;
-            total_bytes = total_bytes
-                .checked_add(main_bytes)
-                .ok_or_else(|| anyhow!("backup byte total overflow"))?;
-            entries.push(Entry {
-                role: Role::Main,
-                name: MAIN_DB_NAME.to_owned(),
-                bytes: main_bytes,
-                sha256: main_sha,
-            });
-
-            let wal_path = PathBuf::from(format!("{}-wal", checkpoint_db.display()));
-            match fs::metadata(&wal_path) {
-                Ok(wal_meta) if wal_meta.is_file() && wal_meta.len() > 0 => {
-                    let canonical_wal = fs::canonicalize(&wal_path)
-                        .with_context(|| format!("resolving WAL {}", wal_path.display()))?;
-                    let (wal_bytes, wal_sha) =
-                        copy_and_hash_regular_file(&canonical_wal, &stage_dir.join(WAL_DB_NAME))?;
-                    total_bytes = total_bytes
-                        .checked_add(wal_bytes)
-                        .ok_or_else(|| anyhow!("backup byte total overflow"))?;
-                    entries.push(Entry {
-                        role: Role::Wal,
-                        name: WAL_DB_NAME.to_owned(),
-                        bytes: wal_bytes,
-                        sha256: wal_sha,
-                    });
+            let files = [
+                (Role::Main, MAIN_DB_NAME, main.as_mut()),
+                (Role::Wal, WAL_DB_NAME, wal.as_mut()),
+            ];
+            for (role, name, file) in files {
+                let Some(file) = file else {
+                    continue;
+                };
+                if file.is_empty()? && role == Role::Wal {
+                    continue;
                 }
-                Ok(_) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(
-                        anyhow::Error::new(err).context(format!("stat WAL {}", wal_path.display()))
-                    );
-                }
+                let (bytes, sha256) = file.copy_to(&stage_dir.join(name))?;
+                total_bytes = total_bytes
+                    .checked_add(bytes)
+                    .ok_or_else(|| anyhow!("backup byte total overflow"))?;
+                entries.push(Entry {
+                    role,
+                    name: name.to_owned(),
+                    bytes,
+                    sha256,
+                });
             }
 
             let mut versioned_names = BTreeSet::new();
@@ -6632,7 +6699,7 @@ mod pg_backup {
                 files: entries,
             };
             let manifest_json = manifest.to_json()?;
-            let mut mf = OpenOptions::new()
+            let mut mf = File::options()
                 .write(true)
                 .create_new(true)
                 .open(&manifest_tmp)
@@ -6653,7 +6720,7 @@ mod pg_backup {
             Ok((manifest.files.len(), total_bytes, created_second))
         })();
 
-        drop(db_file);
+        drop((main, wal));
         match result {
             Ok((file_count, total_bytes, second)) => Ok(format!(
                 "backup complete: kind={KIND} archive={} files={file_count} bytes={total_bytes} second={second}\n",
@@ -6828,6 +6895,7 @@ mod pg_backup {
                     archive_path.display()
                 )
             })?;
+            let move_main = has_main_file(&stage_db)?;
             let move_wal = match fs::symlink_metadata(&stage_wal) {
                 Ok(meta) if meta.file_type().is_file() && meta.len() > 0 => true,
                 Ok(_) => {
@@ -6866,7 +6934,7 @@ mod pg_backup {
                     )
                 });
             }
-            if let Err(err) = fs::rename(&stage_db, dest_path) {
+            if move_main && let Err(err) = fs::rename(&stage_db, dest_path) {
                 if move_wal {
                     let _ = fs::rename(&dest_wal, &stage_wal);
                 }
@@ -6971,6 +7039,39 @@ fn append_sibling_pg_notice(out: &mut String, raw_db_path: &Path, resolved_db_pa
     }
 }
 
+/// The database `path` names, its path made canonical ([`resolved_path`]). A versioned database may
+/// have no main file for a link to lead to: a link whose end is missing still names the one whose
+/// `-versioned` directory is beside that end, and is refused as dangling where there is none.
+#[cfg(feature = "cli")]
+fn named_database(path: &Path) -> anyhow::Result<PathBuf> {
+    let mut end = path.to_path_buf();
+    let mut passed = std::collections::BTreeSet::new();
+    while !end.exists()
+        && let Ok(next) = std::fs::read_link(&end)
+    {
+        let next = pg_backup::parent_dir(&end).join(next);
+        let folder = std::fs::canonicalize(pg_backup::parent_dir(&next))
+            .with_context(|| format!("following the link {}", end.display()))?;
+        let name = next
+            .file_name()
+            .ok_or_else(|| anyhow!("the link {} names no file", end.display()))?;
+        let to = folder.join(name);
+        ensure!(
+            passed.insert(std::mem::replace(&mut end, to)),
+            "the link {} leads back to itself",
+            path.display()
+        );
+    }
+    if !passed.is_empty()
+        && probe_versioned_dir(&versioned_dir_of(&end))
+            .with_context(|| format!("checking versioned storage of {}", end.display()))?
+            == VersionedDirState::Present
+    {
+        return Ok(end);
+    }
+    resolved_path(path).with_context(|| format!("resolving database path {}", path.display()))
+}
+
 #[cfg(feature = "cli")]
 fn cli_backup(rest: &[String]) -> anyhow::Result<String> {
     let [db_arg, archive_arg] = rest else {
@@ -6978,8 +7079,7 @@ fn cli_backup(rest: &[String]) -> anyhow::Result<String> {
     };
     let db_path = Path::new(db_arg);
     let archive_path = Path::new(archive_arg);
-    let resolved = resolved_path(db_path)
-        .with_context(|| format!("resolving database path {}", db_path.display()))?;
+    let resolved = named_database(db_path)?;
     match probe_versioned_paths(&resolved, db_path) {
         VersionedPathProbe::Present {
             db_path: checkpoint_db,
@@ -7015,6 +7115,9 @@ fn cli_backup(rest: &[String]) -> anyhow::Result<String> {
         }
         VersionedPathProbe::Absent => {}
     }
+    // Opened below, a database that isn't there would be made, and its empty self archived.
+    std::fs::metadata(db_path)
+        .with_context(|| format!("no database to back up at {}", db_path.display()))?;
     let until = Instant::now()
         .checked_add(Duration::from_secs(60))
         .unwrap_or_else(Instant::now);
@@ -7834,6 +7937,8 @@ mod control_tests {
         let raw_marker = versioned_dir_of(&visible);
         let canonical_marker = versioned_dir_of(&physical);
         let far = Instant::now() + Duration::from_secs(60);
+        // A main file, as a database that had one before it was versioned has: the engine makes none.
+        std::fs::write(&visible, b"").unwrap();
 
         {
             let db = SqliteVersionedDb::open(&visible, crate::memory::process()).unwrap();
@@ -7942,6 +8047,8 @@ mod control_tests {
         let visible = node.join("state.db");
         let physical = disk.join("data.db");
         let far = Instant::now() + Duration::from_secs(60);
+        // A main file, as a database that had one before it was versioned has: the engine makes none.
+        std::fs::write(&visible, b"").unwrap();
 
         {
             let db = SqliteVersionedDb::open(&visible, crate::memory::process()).unwrap();
@@ -8010,6 +8117,8 @@ mod control_tests {
         let state_db = node.join("state.db");
         let node_pg = node.join("postgres.db");
         let far = Instant::now() + Duration::from_secs(60);
+        // A main file, as a database that had one before it was versioned has: the engine makes none.
+        std::fs::write(&state_db, b"").unwrap();
         {
             let db = SqliteVersionedDb::open(&state_db, crate::memory::process()).unwrap();
             exec_on(
@@ -9715,6 +9824,36 @@ mod control_tests {
                 unsettled,
                 vec![(STATE_DB, Refusal::Timeout)],
                 "healthy postgres replica must settle cleanly even when state stalls past deadline"
+            );
+            daemon.shutdown().unwrap();
+        }
+
+        /// REV-MAIN-L140-L142 P2 (CP-T1.8): a replica that can't even take its settle request keeps
+        /// none of the other's time. Do: hold `state`'s owner, take every place in its command
+        /// queue, and settle both replicas. Expect: `state` alone is refused, its queue full until
+        /// the deadline; `postgres` took its request and settled.
+        #[test]
+        fn a_replica_with_a_full_queue_leaves_the_other_its_time_to_settle() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut spec = member_spec(dir.path().to_path_buf(), 1);
+            spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            spec.deadline = Duration::from_secs(2);
+            let daemon = Daemon::start(spec).unwrap();
+            let state = daemon.database().replica().unwrap();
+            let pg = daemon.pg_replica().unwrap();
+            state.wait_leader(0, Instant::now() + HANG).unwrap();
+            pg.wait_leader(0, Instant::now() + HANG).unwrap();
+
+            let (release, held) = std::sync::mpsc::channel();
+            state.test_hold_actor(held).recv_timeout(HANG).unwrap();
+            let full = state.test_fill_queue();
+            let unsettled = daemon.settle_replicas();
+            drop(full);
+            let _ = release.send(());
+
+            assert!(
+                matches!(unsettled.as_slice(), [(STATE_DB, Refusal::Full { .. })]),
+                "{unsettled:?}"
             );
             daemon.shutdown().unwrap();
         }

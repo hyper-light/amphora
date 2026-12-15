@@ -3483,6 +3483,177 @@ fn versioned_pg_backup_and_restore_roundtrip_integrity_and_state_db_notice() {
     );
 }
 
+/// `amphora` run with `args` in `folder`: its exit code, stdout and stderr.
+fn amphora(folder: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let ran = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args(args)
+        .current_dir(folder)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (
+        ran.status.code(),
+        String::from_utf8(ran.stdout).unwrap(),
+        String::from_utf8(ran.stderr).unwrap(),
+    )
+}
+
+/// The names in `folder`, in order.
+fn names(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// REV-MAIN-L140-L142 P2: `amphora backup` takes every database `amphora sql` makes. Do: make one
+/// with the SQL shell, which leaves no main file; back it up while a shell has it open, then closed;
+/// restore it. Expect: refused while it is open, with no archive made; then archived, and restored
+/// to the same rows and the same files.
+#[test]
+fn a_database_the_sql_shell_made_is_backed_up_and_restored() {
+    const ROWS: &str = "SELECT id, body FROM notes ORDER BY id";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sql = |file: &str, query: &str| {
+        let (code, out, err) = amphora(root, &["sql", file, "--dialect", "postgres", query]);
+        assert_eq!(code, Some(0), "{query}: {err}");
+        out
+    };
+    sql(
+        "a.db",
+        "CREATE TABLE notes (id bigint NOT NULL, body text NOT NULL)",
+    );
+    let notes: Vec<String> = (0..50).map(|id| format!("({id}, 'note {id}')")).collect();
+    sql(
+        "a.db",
+        &format!("INSERT INTO notes VALUES {}", notes.join(", ")),
+    );
+    let rows = sql("a.db", ROWS);
+    assert_eq!(rows.lines().count(), 51, "{rows}");
+    assert_eq!(names(root), ["a.db-versioned", "a.db-wal"]);
+
+    let mut shell = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args(["sql", "a.db", "--dialect", "postgres"])
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut asked = shell.stdin.take().unwrap();
+    asked.write_all(b"SELECT count(*) FROM notes;\n").unwrap();
+    let mut answered = String::new();
+    BufReader::new(shell.stdout.take().unwrap())
+        .read_line(&mut answered)
+        .unwrap();
+    assert_eq!(answered, "count\n");
+    let (code, _, err) = amphora(root, &["backup", "a.db", "held"]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("locked"), "{err}");
+    drop(asked);
+    assert!(shell.wait().unwrap().success());
+    assert_eq!(names(root), ["a.db-versioned", "a.db-wal"]);
+
+    let (code, _, err) = amphora(root, &["backup", "a.db", "archive"]);
+    assert_eq!(code, Some(0), "{err}");
+    let (code, _, err) = amphora(root, &["restore", "archive", "b.db"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        names(root),
+        ["a.db-versioned", "a.db-wal", "archive", "b.db-versioned"]
+    );
+    assert_eq!(sql("b.db", ROWS), rows);
+    assert_eq!(sql("a.db", ROWS), rows);
+}
+
+/// REV-MAIN-L140-L142 P2 (CLAUDE.md section 3). Do: back up a path that names nothing, and one
+/// whose `-versioned` folder holds no database. Expect: each refused, with nothing made.
+#[test]
+fn a_backup_of_no_database_is_refused_and_makes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("empty.db-versioned")).unwrap();
+    for file in ["missing.db", "empty.db"] {
+        let (code, _, err) = amphora(dir.path(), &["backup", file, "archive"]);
+        assert_eq!(code, Some(2), "{file}: {err}");
+        assert_eq!(names(dir.path()), ["empty.db-versioned"], "{file}");
+        assert!(
+            names(&dir.path().join("empty.db-versioned")).is_empty(),
+            "{file}"
+        );
+    }
+}
+
+/// REV-MAIN-L140-L142 P2 (docs/CONFIGURATION_AND_TUNING.md, `--local`): a daemon that starts where
+/// its socket goes can start there again. Do: start and SIGTERM a daemon twice with its socket in a
+/// folder of its owner's, and, under a umask that masks nothing, in the data folder it makes itself;
+/// then start one with its socket in a folder its group may write. Expect: the first four end in 0
+/// and leave no socket; the last is refused with 2 before it makes anything.
+#[cfg(unix)]
+#[test]
+fn a_daemon_starts_again_wherever_it_started() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let start = |data: &str, socket: &str| {
+        // The shell becomes the daemon, so its PID is the daemon's.
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "umask 000; exec \"$0\" \"$@\"",
+                env!("CARGO_BIN_EXE_amphora"),
+            ])
+            .args(["start", "--data", data, "--pg", "off", "--listen", "off"])
+            .args(["--metrics", "off", "--local", socket])
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        command.spawn().unwrap()
+    };
+    let folder = |name: &str, mode: u32| {
+        let path = dir.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    folder("private", 0o700);
+    folder("shared", 0o770);
+    for (data, socket) in [("one", "private/s"), ("two", "two/s")] {
+        for time in 1..=2 {
+            let mut daemon = start(data, socket);
+            let mut said = Vec::new();
+            for line in BufReader::new(daemon.stderr.take().unwrap()).lines() {
+                said.push(line.unwrap());
+                if said
+                    .last()
+                    .is_some_and(|line| line.contains("amphora: serving"))
+                {
+                    let pid = daemon.id().to_string();
+                    assert!(
+                        Command::new("kill")
+                            .args(["-TERM", &pid])
+                            .status()
+                            .unwrap()
+                            .success()
+                    );
+                }
+            }
+            let code = daemon.wait().unwrap().code();
+            assert_eq!(code, Some(0), "{socket}, start {time}: {said:?}");
+            assert!(!dir.path().join(socket).exists(), "{socket}, start {time}");
+        }
+    }
+    let before = names(dir.path());
+    let refused = start("three", "shared/s").wait_with_output().unwrap();
+    let why = String::from_utf8(refused.stderr).unwrap();
+    assert_eq!(refused.status.code(), Some(2), "{why}");
+    assert!(why.contains("group- or world-writable"), "{why}");
+    assert_eq!(names(dir.path()), before);
+    assert!(names(&dir.path().join("shared")).is_empty());
+}
+
 /// AC-T1.1.1 (docs/design/daemon.md section 2): `amphora start` serves its local owner socket on
 /// every shard, as it serves TCP. Do: start a daemon on 4 cores, open 8 local-owner connections in
 /// turn, each answering a read before the next opens. Expect: all 8 sessions are admitted, and on

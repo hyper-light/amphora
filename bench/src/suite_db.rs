@@ -2426,9 +2426,27 @@ mod tests {
         }
     }
 
+    /// Whether Amphora answers `sql` on the versioned database at `path`, open here, by its direct
+    /// plan: with no primary key in its `WHERE`, the one that searches a secondary index.
+    fn answers_directly(path: &std::path::Path, sql: &str) -> bool {
+        use amphora_engine::{ConnectOpts, Database, OpenOptions, PlatformIO, SqliteDialect};
+        use std::sync::Arc;
+
+        let options = OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_storage();
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let engine = Database::open(io, path.to_str().unwrap(), options).unwrap();
+        let connection = engine
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let direct = connection.prepare(sql).unwrap().is_direct_point_select();
+        direct
+    }
+
     /// AC-NS.2.1, against SQLite 3.54.1: `WHERE indexed = ?` finds the same rows for values at the
-    /// edges of every type, in an index of each collation, descending and of two columns, through
-    /// one reader kept while rows are updated, deleted and put back beneath it.
+    /// edges of every type, through one reader kept while rows are updated, deleted and put back
+    /// beneath it: by the direct plan in an ascending index of an INTEGER and of a TEXT column, and
+    /// by the search it leaves the rest to in an index of a column without a type, of each other
+    /// collation, descending and of two columns.
     #[test]
     fn a_secondary_lookup_answers_as_sqlite_does_while_rows_change() {
         use amphora::db::Db;
@@ -2487,7 +2505,8 @@ mod tests {
         values.extend((0..40).map(|i| P::I(i % 8 + 100)));
 
         let dir = tempfile::tempdir().unwrap();
-        let ours = Db::open_versioned(&dir.path().join("ours")).unwrap();
+        let path = dir.path().join("ours");
+        let ours = Db::open_versioned(&path).unwrap();
         let reader = ours.opener()().unwrap();
         let theirs = rusqlite::Connection::open_in_memory().unwrap();
         let both = |sql: &str, params: &[P]| {
@@ -2495,19 +2514,25 @@ mod tests {
                 .unwrap();
             super::sqlite_rows(&theirs, sql, params).unwrap();
         };
+        // A table's name, its column, the index on it, and whether the direct plan answers it.
         let tables = [
-            ("plain", "v", "(v)"),
-            ("nocase", "v COLLATE NOCASE", "(v)"),
-            ("rtrim", "v COLLATE RTRIM", "(v)"),
-            ("descending", "v", "(v DESC)"),
-            ("composite", "v", "(v, w)"),
+            ("integers", "v INTEGER", "(v)", true),
+            ("texts", "v TEXT", "(v)", true),
+            ("plain", "v", "(v)", false),
+            ("nocase", "v COLLATE NOCASE", "(v)", false),
+            ("rtrim", "v COLLATE RTRIM", "(v)", false),
+            ("descending", "v", "(v DESC)", false),
+            ("composite", "v", "(v, w)", false),
         ];
-        for (table, column, index) in tables {
+        let lookup = |table: &str| format!("SELECT id, w FROM {table} WHERE v = ?1");
+        for (table, column, index, direct) in tables {
             both(
                 &format!("CREATE TABLE {table}(id INTEGER PRIMARY KEY, {column}, w INTEGER)"),
                 &[],
             );
             both(&format!("CREATE INDEX {table}_v ON {table} {index}"), &[]);
+            let sql = lookup(table);
+            assert_eq!(answers_directly(&path, &sql), direct, "{table}");
         }
         let put = |nth: &dyn Fn(usize) -> bool| {
             for (table, ..) in tables {
@@ -2528,7 +2553,7 @@ mod tests {
         let compare = |when: &str| {
             let mut found = 0;
             for (table, ..) in tables {
-                let sql = format!("SELECT id, w FROM {table} WHERE v = ?1");
+                let sql = lookup(table);
                 for wanted in &values {
                     let mut got: Vec<(i64, i64)> = Vec::new();
                     reader

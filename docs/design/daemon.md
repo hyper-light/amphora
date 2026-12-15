@@ -138,6 +138,17 @@ listener's connections over several listeners, so hand-off is the only way to us
 It is bound before the storage opens and answers from then on, refusing each session until the
 daemon is ready ("daemon is starting"), so that a second start finds the folder taken
 (replication.md, "Decision (W39A)").
+
+**It is bound only where it can be cleared (W45A, 2026-12-15).** On Unix a socket is unlinked only in
+a directory of the daemon's own user that no group and no other user may write
+(`postgres::unix::private_folder`): elsewhere another user could swap the file at its name between the
+look at it and the unlink. That rule held when a dead socket was cleared and when a listener stopped,
+but not when one was bound, so a first start in a `0770` directory served, left its socket behind, and
+made every later start fail. Now the claim of a path asks the same question before anything is bound,
+for this socket, `--pg-unix-dir` and `--pg-shm`. The directories the daemon makes are `0755` less the
+umask, so a loose umask (`0002`, the default of several Linux distributions) can't make one it would
+refuse. Windows has no such bits: a directory's ACL says who may write it, and a listener clears its
+socket from any directory it could bind one in.
 This landed in `90d8f90d`; `daemon.rs`'s peer relay task on shard 0 was later removed in `W44B`
 (section 5 below), leaving only the OS signal loop (`spawn_on(shard0, …)` on the dedicated peer
 runtime when replicated, or shard 0 when standalone), never accept loops or Raft relays.
@@ -166,11 +177,15 @@ runtime when replicated, or shard 0 when standalone), never accept loops or Raft
   (`open_sqlite`, `SqliteEngine::for_folder`, `Embedded::open`, `cli_backup`) use the same fallible
   probe so metadata errors never fall back to the store; `cli_backup` shares the canonical-and-raw
   dual probe (`probe_versioned_paths`) so backing up through a symlink alias routes healthy aliases
-  (canonical-only, raw-only, or same-target `-versioned` directories) to versioned backup (locking
-  and copying the resolved regular database file while checkpointing the selected spelling and
-  canonical versioned directory), emits deduplicated sibling `postgres.db` notices across both raw
+  (canonical-only, raw-only, or same-target `-versioned` directories) to versioned backup. A versioned
+  database is its `-versioned` directory holding `data`, `journal` and `journal-next`; its main file is
+  there only if one was before it was versioned, since the engine makes none. So backup opens it as
+  every other opener does, checkpoints it, then holds the locks those take (the `-wal` file's, and the
+  main file's where there is one) while it copies, and a restore makes no main file the archive doesn't
+  hold (W45A). `cli_backup` also emits deduplicated sibling `postgres.db` notices across both raw
   and resolved parent directories, and fails closed without mutating disk or creating an archive on
-  distinct ambiguous `-versioned` directories, metadata errors, or dangling `-versioned` links.
+  distinct ambiguous `-versioned` directories, metadata errors, dangling `-versioned` links, a
+  `-versioned` directory with no database in it, or a path that names no database.
 - **On-demand off-loop worker pool.** `DbExecutorPool` (used for store `Q` calls and control `C`
   commands; a peer's Raft records are queued on the shard that reads them, since a worker that holds
   a write waits for those very records: replication.md, "Decision (`W15A`)") spawns zero OS threads at startup and creates workers
@@ -184,6 +199,9 @@ runtime when replicated, or shard 0 when standalone), never accept loops or Raft
 
 Falsified by: `local_owner_sessions_are_served_on_more_than_one_shard`,
 `members_start_again_on_the_folders_they_left`,
+`a_daemon_starts_again_wherever_it_started`,
+`a_database_the_sql_shell_made_is_backed_up_and_restored`,
+`a_backup_of_no_database_is_refused_and_makes_nothing`,
 `writers_past_a_members_workers_hold_back_none_of_the_records_that_commit_them` and
 `fresh_standalone_amphora_start_defaults_to_versioned_engine`
 (`crates/amphora/tests/daemon_lifecycle.rs`),
