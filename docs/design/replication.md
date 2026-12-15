@@ -5564,7 +5564,16 @@ No constant is picked: the rate and the period are measured on the clock, and th
   and 1,893-3,905. In build 1's trace a reached period grew the reach up to thirtyfold in one write (2 to 68, 8 to
   196, 96 to 404) where doubling gives two, but the window still opens with followers whose reach is short, and p99
   at about one contended flush says writers still wait one there. The final rule's runs are not traced. Open, with
-  the choice H-R8e's last item states: what the test measures, or the guarantee.
+  the choice H-R8e's last item states: what the test measures, or the guarantee. The full `multi_raft_scale` suite
+  passed 11 of 11 once on this rule, that test among them.
+- *Paired, alternating A/B, 5 rounds* (`amphora-bench --repl commit`, fresh 3-process cluster per run), this change
+  against the same stack without it (W32A's `43d5b9b4` bench), load 6.1-9.8, so not a §7 record (`ab/runs.jsonl`,
+  `ab-summary.md`, `ab-loss-p.txt`): `replicated:1` 2,015 -> 2,068 w/s (p99 1.49 -> 1.47 ms, all writes under 2 ms
+  on both), `replicated:8` 5,660 -> 5,655, `replicated:32` 8,544 -> 8,864 (p99 8.70 -> 7.62 ms), `replicated:128`
+  9,771 -> 10,269, `persisted:32` 1,243 -> 1,269. None of these moves is significant either way (one-sided exact
+  Mann-Whitney, n = 5 a side). `persisted:1` 91 -> 83 has a one-sided loss p of 0.048, not significant after
+  Holm-Bonferroni over the six cells. That class answers nothing from memory, and its path gains only a clock read
+  per drive (W32A measured x0.93 there with its path unchanged).
 
 ### Falsified by
 
