@@ -22,6 +22,10 @@
 //!   [`crate::postgres::runtime::PgRuntime::open_replicated`] on `<data_dir>/postgres.db` +
 //!   `<data_dir>/postgres-raft.log` over multi-group authenticated peer links (`PG_RECORDS`/`PG_CONTROL`).
 //!   CLI `amphora start --peers ...` keeps `--pg` disabled by default unless `--pg <addr>` is passed.
+//! - Every group a `--peers` member opens (`state.db` and `postgres.db`) takes one write class:
+//!   `--durability persisted` (the default) or `--durability replicated --fates NODE=FATE,...
+//!   [--spanning N]` (docs/design/replication.md, "Fast acknowledgement: the replicated class"),
+//!   checked by `parse_durability` before any file in the data folder is opened.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -2938,6 +2942,22 @@ struct Opened<S> {
     peer_members: Vec<Member>,
 }
 
+/// The replica configuration a [`ClusterMode::Replicated`] member opens each of its groups with:
+/// a node its voters don't name joins as a learner.
+fn replica_config(node_id: u64, voters: &[u64]) -> ReplicaConfig {
+    let learners = if voters.contains(&node_id) {
+        Vec::new()
+    } else {
+        vec![node_id]
+    };
+    ReplicaConfig {
+        node_id,
+        voters: voters.to_vec(),
+        learners,
+        bootstrap: None,
+    }
+}
+
 /// Opens `state.db` on the store's [`Database`]: replicated, or a single local voter.
 fn open_records(
     spec: &ServerSpec,
@@ -2985,17 +3005,7 @@ fn open_records(
             ..
         } => {
             cleanup.record_replicated_pair(&state_db, &raft_log);
-            let learners = if voters.contains(node_id) {
-                Vec::new()
-            } else {
-                vec![*node_id]
-            };
-            let replica_cfg = ReplicaConfig {
-                node_id: *node_id,
-                voters: voters.clone(),
-                learners,
-                bootstrap: None,
-            };
+            let replica_cfg = replica_config(*node_id, voters);
             let policy = if *quorum_guard {
                 QuorumPolicy::strict()
             } else {
@@ -3726,17 +3736,7 @@ impl<S> Daemon<S> {
                 } => {
                     let pg_log = spec.data_dir.join("postgres-raft.log");
                     startup_cleanup.record_replicated_pair(&path, &pg_log);
-                    let learners = if voters.contains(node_id) {
-                        Vec::new()
-                    } else {
-                        vec![*node_id]
-                    };
-                    let replica_cfg = ReplicaConfig {
-                        node_id: *node_id,
-                        voters: voters.clone(),
-                        learners,
-                        bootstrap: None,
-                    };
+                    let replica_cfg = replica_config(*node_id, voters);
                     let policy = if *quorum_guard {
                         QuorumPolicy::strict()
                     } else {
@@ -4613,6 +4613,142 @@ fn parse_peers(spec: &str) -> anyhow::Result<Vec<Member>> {
     Ok(members)
 }
 
+/// Why `amphora start` refused its write class (`--durability`, `--fates`, `--spanning`;
+/// docs/design/replication.md, "Fast acknowledgement: the replicated class"). Each is found before
+/// any file in the data folder is opened.
+#[cfg(feature = "cli")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClassRefused {
+    /// `--durability` named neither `persisted` nor `replicated`.
+    UnknownDurability(String),
+    /// `--durability replicated` without `--peers`: a single node never has the class.
+    ReplicatedWithoutPeers,
+    /// `--durability replicated` without `--fates`: every member states its fate.
+    ReplicatedWithoutFates,
+    /// `--fates` or `--spanning` given while the class is persisted.
+    PersistedWith(&'static str),
+    /// A `--fates` item that isn't `NODE=FATE`, or a fate label that isn't 1 to 8 bytes of ASCII
+    /// letters, digits, `-` or `_`.
+    MalformedFate(String),
+    /// One node given two fates.
+    FateStatedTwice(u64),
+    /// `--spanning` isn't a number of at least 2.
+    Spanning(String),
+    /// The class the flags state can't be met by the cluster's members (`validate_durability`).
+    Unmet(Refusal),
+}
+
+#[cfg(feature = "cli")]
+impl std::fmt::Display for ClassRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownDurability(asked) => write!(
+                f,
+                "unknown --durability {asked:?}: expected persisted or replicated"
+            ),
+            Self::ReplicatedWithoutPeers => f.write_str(
+                "--durability replicated needs --peers: a single node never has the replicated class",
+            ),
+            Self::ReplicatedWithoutFates => f.write_str(
+                "--durability replicated needs --fates NODE=FATE,... naming every member's fate",
+            ),
+            Self::PersistedWith(flag) => {
+                write!(f, "{flag} applies only with --durability replicated")
+            }
+            Self::MalformedFate(item) => write!(
+                f,
+                "--fates item {item:?}: expected NODE=FATE, FATE 1 to 8 bytes of ASCII letters, digits, - or _"
+            ),
+            Self::FateStatedTwice(node) => write!(f, "--fates names node {node} twice"),
+            Self::Spanning(asked) => {
+                write!(f, "--spanning {asked:?}: expected a number of fates, at least 2")
+            }
+            Self::Unmet(refusal) => write!(f, "--durability replicated refused: {refusal:?}"),
+        }
+    }
+}
+
+#[cfg(feature = "cli")]
+impl std::error::Error for ClassRefused {}
+
+/// The fewest fates a replicated write's holders may span, and the class's default
+/// (docs/design/replication.md, "Fast acknowledgement", item 1: "at least 2").
+#[cfg(feature = "cli")]
+const LEAST_SPANNING: u32 = 2;
+
+/// A fate's label as the number `api::replication::Fates` stores: its bytes, big-endian, in the
+/// field's `u64`. Labels of 1 to 8 bytes with no zero byte map one to one onto numbers, so every
+/// member given the same labels states the same fates in whatever order they are listed.
+#[cfg(feature = "cli")]
+fn fate_number(label: &str) -> Option<u64> {
+    let mut word = [0u8; std::mem::size_of::<u64>()];
+    let bytes = label.as_bytes();
+    let fits = !bytes.is_empty()
+        && bytes.len() <= word.len()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if !fits {
+        return None;
+    }
+    for (slot, byte) in word.iter_mut().zip(bytes) {
+        *slot = *byte;
+    }
+    Some(u64::from_be_bytes(word))
+}
+
+/// The write class `amphora start` gives every group it opens, from `--durability`, `--fates` and
+/// `--spanning`, checked against `members` (the replica configuration `--peers` and `--node`
+/// give; `None` without `--peers`) by the check each open makes, before any file is touched.
+#[cfg(feature = "cli")]
+fn parse_durability(
+    rest: &[String],
+    members: Option<&ReplicaConfig>,
+) -> anyhow::Result<Durability> {
+    let fates = flag_value(rest, "--fates")?;
+    let spanning = flag_value(rest, "--spanning")?;
+    match flag_value(rest, "--durability")? {
+        None | Some("persisted") => {
+            if fates.is_some() {
+                return Err(ClassRefused::PersistedWith("--fates").into());
+            }
+            if spanning.is_some() {
+                return Err(ClassRefused::PersistedWith("--spanning").into());
+            }
+            Ok(Durability::Persisted)
+        }
+        Some("replicated") => {
+            let members = members.ok_or(ClassRefused::ReplicatedWithoutPeers)?;
+            let fates = fates.ok_or(ClassRefused::ReplicatedWithoutFates)?;
+            let mut of = Vec::new();
+            for item in fates.split(',') {
+                let malformed = || ClassRefused::MalformedFate(item.to_owned());
+                let (node, label) = item.trim().split_once('=').ok_or_else(malformed)?;
+                let node: u64 = node.trim().parse().map_err(|_| malformed())?;
+                let fate = fate_number(label.trim()).ok_or_else(malformed)?;
+                if of.iter().any(|(stated, _)| *stated == node) {
+                    return Err(ClassRefused::FateStatedTwice(node).into());
+                }
+                of.push((node, fate));
+            }
+            let spanning = match spanning {
+                None => LEAST_SPANNING,
+                Some(asked) => asked
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n >= LEAST_SPANNING)
+                    .ok_or_else(|| ClassRefused::Spanning(asked.to_owned()))?,
+            };
+            let durability =
+                Durability::Replicated(amphora_api::replication::Fates { of, spanning });
+            crate::database::replicated::validate_durability(members, &durability)
+                .map_err(ClassRefused::Unmet)?;
+            Ok(durability)
+        }
+        Some(other) => Err(ClassRefused::UnknownDurability(other.to_owned()).into()),
+    }
+}
+
 #[cfg(feature = "cli")]
 fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String> {
     let data_dir = PathBuf::from(flag_value(rest, "--data")?.unwrap_or("./amphora-data"));
@@ -4654,14 +4790,17 @@ fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String
             .context("--node")?
             .unwrap_or(1);
         let voters: Vec<u64> = peers.iter().map(|m| m.node).collect();
+        let durability = parse_durability(rest, Some(&replica_config(node_id, &voters)))?;
         spec.cluster = ClusterMode::Replicated {
             node_id,
             voters,
             peers,
             region: flag_value(rest, "--region")?.map(str::to_owned),
-            durability: Durability::Persisted,
+            durability,
             quorum_guard: false,
         };
+    } else {
+        parse_durability(rest, None)?;
     }
     if let Some(roles_path) = flag_value(rest, "--roles")? {
         let text = std::fs::read_to_string(roles_path)
@@ -8736,6 +8875,233 @@ mod control_tests {
             let daemon =
                 started.expect("unlistable unused raft.log-versioned must not block standalone");
             daemon.shutdown().unwrap();
+        }
+    }
+
+    /// `amphora start`'s write class (W36A, CP-T1.8, AC-T1.8.3; docs/design/replication.md,
+    /// "Fast acknowledgement: the replicated class").
+    #[cfg(feature = "cli")]
+    mod class_flags {
+        use super::*;
+
+        fn args(text: &str) -> Vec<String> {
+            text.split_whitespace().map(str::to_owned).collect()
+        }
+
+        fn three_voters() -> ReplicaConfig {
+            replica_config(1, &[1, 2, 3])
+        }
+
+        fn refused(text: &str, members: Option<&ReplicaConfig>) -> ClassRefused {
+            let error = parse_durability(&args(text), members).expect_err(text);
+            error
+                .downcast_ref::<ClassRefused>()
+                .unwrap_or_else(|| panic!("{text}: untyped refusal {error:#}"))
+                .clone()
+        }
+
+        /// Do: parse no class flags, `--durability persisted`, and `--durability replicated` with
+        /// three one-letter fates, listed in two orders, with and without `--spanning 3`. Expect:
+        /// persisted by default; replicated stating each node's label as its big-endian bytes
+        /// ('a' = 0x61, worked by hand), spanning 2 unless asked, the same fates in either order.
+        #[test]
+        fn the_class_defaults_to_persisted_and_states_the_fates_asked() {
+            let members = three_voters();
+            assert_eq!(
+                parse_durability(&args("--data x"), Some(&members)).unwrap(),
+                Durability::Persisted
+            );
+            assert_eq!(
+                parse_durability(&args("--durability persisted"), Some(&members)).unwrap(),
+                Durability::Persisted
+            );
+            assert_eq!(
+                parse_durability(&args(""), None).unwrap(),
+                Durability::Persisted
+            );
+            let a = 0x6100_0000_0000_0000_u64;
+            let b = 0x6200_0000_0000_0000_u64;
+            let c = 0x6300_0000_0000_0000_u64;
+            let stated = parse_durability(
+                &args("--durability replicated --fates 1=a,2=b,3=c"),
+                Some(&members),
+            )
+            .unwrap();
+            assert_eq!(
+                stated,
+                Durability::Replicated(amphora_api::replication::Fates {
+                    of: vec![(1, a), (2, b), (3, c)],
+                    spanning: 2,
+                })
+            );
+            let reordered = parse_durability(
+                &args("--durability replicated --fates 3=c,1=a,2=b"),
+                Some(&members),
+            )
+            .unwrap();
+            let Durability::Replicated(fates) = &reordered else {
+                panic!("replicated asked, {reordered:?} stated");
+            };
+            let mut of = fates.of.clone();
+            of.sort_unstable();
+            assert_eq!(of, vec![(1, a), (2, b), (3, c)]);
+            assert_eq!(fates.spanning, 2);
+            assert_eq!(
+                parse_durability(
+                    &args(
+                        "--durability replicated --fates 1=rack-a,2=rack-b,3=rack_c --spanning 3"
+                    ),
+                    Some(&members),
+                )
+                .unwrap(),
+                Durability::Replicated(amphora_api::replication::Fates {
+                    of: vec![
+                        (1, u64::from_be_bytes(*b"rack-a\0\0")),
+                        (2, u64::from_be_bytes(*b"rack-b\0\0")),
+                        (3, u64::from_be_bytes(*b"rack_c\0\0")),
+                    ],
+                    spanning: 3,
+                })
+            );
+        }
+
+        /// Do: give each wrong combination of class flags. Expect: each refused with its typed
+        /// reason: one fate for all voters, a voter without a fate, a fate for a non-member and
+        /// more fates asked than the voters span refused by the open's own check; the class
+        /// without `--peers` or `--fates`; `--fates` or `--spanning` with persisted; malformed,
+        /// empty, over-long and repeated fates; spanning under 2 or not a number.
+        #[test]
+        fn wrong_class_flags_are_refused_with_their_reason() {
+            let members = three_voters();
+            let m = Some(&members);
+            for text in [
+                "--durability replicated --fates 1=a,2=a,3=a",
+                "--durability replicated --fates 1=a,2=b",
+                "--durability replicated --fates 1=a,2=b,3=c,4=d",
+                "--durability replicated --fates 1=a,2=b,3=c --spanning 4",
+            ] {
+                assert!(
+                    matches!(
+                        refused(text, m),
+                        ClassRefused::Unmet(Refusal::Invalid { .. })
+                    ),
+                    "{text}"
+                );
+            }
+            let single = replica_config(1, &[1]);
+            assert!(matches!(
+                refused("--durability replicated --fates 1=a", Some(&single)),
+                ClassRefused::Unmet(Refusal::Invalid { .. })
+            ));
+            assert_eq!(
+                refused("--durability replicated --fates 1=a,2=b,3=c", None),
+                ClassRefused::ReplicatedWithoutPeers
+            );
+            assert_eq!(
+                refused("--durability replicated", m),
+                ClassRefused::ReplicatedWithoutFates
+            );
+            assert_eq!(
+                refused("--fates 1=a,2=b,3=c", m),
+                ClassRefused::PersistedWith("--fates")
+            );
+            assert_eq!(
+                refused("--durability persisted --spanning 2", m),
+                ClassRefused::PersistedWith("--spanning")
+            );
+            assert_eq!(
+                refused("--spanning 2", None),
+                ClassRefused::PersistedWith("--spanning")
+            );
+            for (text, item) in [
+                ("--durability replicated --fates 1=,2=b,3=c", "1="),
+                ("--durability replicated --fates 1a,2=b,3=c", "1a"),
+                ("--durability replicated --fates x=a,2=b,3=c", "x=a"),
+                ("--durability replicated --fates 1=a,2=b,3=c,", ""),
+                (
+                    "--durability replicated --fates 1=ninebytes,2=b,3=c",
+                    "1=ninebytes",
+                ),
+                ("--durability replicated --fates 1=a.b,2=b,3=c", "1=a.b"),
+            ] {
+                assert_eq!(
+                    refused(text, m),
+                    ClassRefused::MalformedFate(item.to_owned()),
+                    "{text}"
+                );
+            }
+            assert_eq!(
+                refused("--durability replicated --fates 1=a,1=b,3=c", m),
+                ClassRefused::FateStatedTwice(1)
+            );
+            for asked in ["1", "0", "two", "-2"] {
+                assert_eq!(
+                    refused(
+                        &format!("--durability replicated --fates 1=a,2=b,3=c --spanning {asked}"),
+                        m
+                    ),
+                    ClassRefused::Spanning(asked.to_owned())
+                );
+            }
+            assert_eq!(
+                refused("--durability fast", m),
+                ClassRefused::UnknownDurability("fast".to_owned())
+            );
+        }
+
+        /// Do: `amphora start` a 3-node member with each refused class, on a data folder holding a
+        /// populated `state.db` and `raft.log`, and on a folder that doesn't exist yet. Expect:
+        /// each start refused with its typed reason, every file byte-for-byte as it was, and the
+        /// missing folder still missing (the Landing #135 rerun contract).
+        #[test]
+        fn a_start_refusing_its_class_touches_no_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let data = root.join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("state.db"), b"populated state").unwrap();
+            std::fs::write(data.join("raft.log"), b"populated log").unwrap();
+            let missing = root.join("never-made");
+            let before = recursive_inventory(root);
+            let peers =
+                "--peers 1@127.0.0.1:1,2@127.0.0.1:2,3@127.0.0.1:3 --node 1 --pg 127.0.0.1:0";
+            for folder in [&data, &missing] {
+                for (class, reason) in [
+                    ("--durability replicated --fates 1=a,2=a,3=a", "unmet"),
+                    ("--durability replicated --fates 1=a,2=b", "unmet"),
+                    ("--durability replicated", "fates"),
+                    ("--fates 1=a,2=b,3=c", "persisted"),
+                    (
+                        "--durability replicated --fates 1=a,2=b,3=c --spanning 1",
+                        "spanning",
+                    ),
+                ] {
+                    let text = format!("--data {} {peers} {class}", folder.display());
+                    let error = cli_start(&args(&text), |_| {}).expect_err(&text);
+                    let typed = error.downcast_ref::<ClassRefused>();
+                    let matched = matches!(
+                        (reason, typed),
+                        ("unmet", Some(ClassRefused::Unmet(_)))
+                            | ("fates", Some(ClassRefused::ReplicatedWithoutFates))
+                            | ("persisted", Some(ClassRefused::PersistedWith(_)))
+                            | ("spanning", Some(ClassRefused::Spanning(_)))
+                    );
+                    assert!(matched, "{text}: {error:#}");
+                    assert_eq!(recursive_inventory(root), before, "{text}");
+                }
+                let text = format!(
+                    "--data {} --durability replicated --fates 1=a,2=b,3=c",
+                    folder.display()
+                );
+                let error = cli_start(&args(&text), |_| {}).expect_err(&text);
+                assert_eq!(
+                    error.downcast_ref::<ClassRefused>(),
+                    Some(&ClassRefused::ReplicatedWithoutPeers),
+                    "{text}"
+                );
+                assert_eq!(recursive_inventory(root), before, "{text}");
+            }
+            assert!(!missing.exists());
         }
     }
 }

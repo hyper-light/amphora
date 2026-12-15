@@ -748,6 +748,51 @@ Falsified by:
 - a follower answering before the group committed its write;
 - a later read at that follower missing the write.
 
+### The class from `amphora start` (W36A, 2026-12-15)
+
+`amphora start --peers ...` opened every group persisted: `cli_start` stated `Durability::Persisted` whatever was
+asked, so no 3-process cluster, PostgreSQL 19 or native, ever ran the replicated class, though `open_records` and
+`PgRuntime::open_replicated` both take one.
+
+Decision:
+- `--durability persisted|replicated`, persisted when omitted. `--fates NODE=FATE,...` names every member's fate, and
+  `--spanning N` the fates a write's holders span, 2 when omitted (item 1 above: "at least 2"). A member opens every
+  group it serves, `state.db` and `postgres.db`, in that one class: `amphora start --data D --peers
+  1@h1:7001,2@h2:7001,3@h3:7001 --node 1 --pg h1:5432 --durability replicated --fates 1=a,2=b,3=c`.
+- The flags are checked where they enter, by the open's own check (`validate_durability`) on the replica
+  configuration the open uses (`replica_config`, shared by both groups' opens), before any file in the data folder
+  is opened. Each refusal is typed (`ClassRefused`) and leaves the folder as it was, byte for byte: the class without
+  `--peers` (a single node never has it) or without `--fates`; `--fates` or `--spanning` with persisted; a fate
+  malformed, empty, too long or stated twice; `--spanning` under 2; and what `validate_durability` refuses, such as
+  every voter in one fate, a voter with no fate, or a fate for a node that isn't a member.
+- A fate is a label of 1 to 8 bytes of ASCII letters, digits, `-` or `_`, stored as its bytes, big-endian, in the
+  `u64` `Fates::of` keeps. That is one to one, so members given the same labels state the same fates in any order,
+  and a label added for a joiner never renumbers a sitting member's fate, which "The class stated once per group"
+  (below) refuses.
+
+Evidence (W36A, 2026-12-15 03:29-03:40Z, M5 Max, release `amphora` built from this change, sha256 `5572fe1b`; load
+average 3.3 to 5.4, above the bar of 2, so these are a loaded host's numbers; logs in
+`~/.astack/amphora/logging/metrics/w36a_3node_pg_replicated/`):
+- A 3-process cluster started `--durability replicated --fates 1=a,2=b,3=c --pg ...` took 300 rows over stock
+  PostgreSQL 19 `psql`; its leader was killed with SIGKILL, a follower led 0.73 s later with all 300, took 300 more,
+  and the killed member restarted on its folder and caught up: every member returned 600 rows, none lost.
+- Stock PostgreSQL 19 `pgbench -M prepared` over TCP on the leader (`pg_is_in_recovery()` false), scale 1, 5 s a
+  cell, three rounds alternating the classes, a fresh cluster each round, the balances and history checked after each
+  (6 of 6 matched). Median transactions a second, persisted then replicated: `tpcb_like` 88 / 66 at 1 client, 335 / 718
+  at 8, 1,281 / 2,251 at 32, 2,310 / 4,968 at 64; `simple_update` 91 / 68, 353 / 698, 1,294 / 2,698, 2,403 / 4,914;
+  `select_only` 70,575 / 69,016 at 1 and 212,438 / 204,885 at 32. At 64 clients `tpcb_like`'s p99 fell from 52 to
+  28 ms; at 1 client its p50 rose from 11.3 to 15.6 ms.
+- Every member's flushes traced (W16D's interposer): at 1 client each member made one raft-log `F_FULLFSYNC` a
+  transaction under either class, and at 32 clients about 70 a second under either, the replicated class fitting
+  twice the transactions into each. A PostgreSQL group's commit still waits for a log flush under the replicated
+  class, so its answer is a flush away from the held commit's (the native bench's `replicated:1`, 0.42 ms p50). That
+  wait is the next wall, open.
+
+Falsified by:
+- a group that `amphora start` opens in a class its flags don't state;
+- a refused class that creates or changes a file in the data folder;
+- two members given the same labels, listed in different orders, stating different fates.
+
 ## The leader's quorum patience (2026-11-06)
 
 Kiln goal 6b112f14729c899e826452260ca618c1, step 2, decided on step 1's record of the owners'
