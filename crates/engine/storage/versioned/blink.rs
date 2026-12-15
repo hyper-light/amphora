@@ -206,11 +206,22 @@ fn decode_hint(raw: u32) -> Option<FrameId> {
     }
 }
 
-/// Parsed 8-byte byte-order inner page stored in cache-dense Structure-of-Arrays layout
+/// What a tree's cached inner pages are searched by, eight bytes a separator either way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SepOrder {
+    /// 8-byte keys in byte order, whole: equal separators are the same key.
+    Whole,
+    /// SQLite records, each by its [`FirstColumn::order_prefix`]: equal prefixes leave the whole keys to
+    /// decide.
+    RecordPrefix,
+}
+
+/// An inner page's separators in [`SepOrder`], stored in cache-dense Structure-of-Arrays layout
 /// (`sep_keys` separate from `sep_children` and route-embedded `FrameId` hints) for zero-lock,
 /// zero-fence inner routing in [`Descender`], reusing buffers in place across version refreshes.
 /// Hot read-routing fields sit first so steady-state descent hits one cache line; cold refresh
-/// metadata (`page_hint`, `version`, `owner_uid`, `right`) stays at the tail.
+/// metadata (`page_hint`, `version`, `owner_uid`, `right`) stays at the tail. Inner pages are of
+/// level 1 and up: level 0 is a record tree's page that order prefixes can't route at `version`.
 #[repr(C)]
 struct FastInnerPage {
     validated_gen: u64,
@@ -368,6 +379,29 @@ impl FastInnerPage {
             version: u64::MAX,
             owner_uid: 0,
             right: None,
+        }
+    }
+
+    /// Holds a page its parser refused, as one nothing is routed through, when `order` is a record
+    /// tree's: whether it does.
+    fn hold_unrouted(&mut self, order: SepOrder) -> bool {
+        self.level = 0;
+        order == SepOrder::RecordPrefix
+    }
+
+    /// How many of a record tree's separators are below the keys of `prefix`, so which child holds
+    /// them. `None` when only whole keys say: a separator or the page's high key has the same
+    /// prefix, the high key's is lower, or the page isn't routed by prefixes.
+    #[inline]
+    fn route_prefix(&self, prefix: u64) -> Option<usize> {
+        if self.level == 0 || self.high.is_some_and(|high| high <= prefix) {
+            return None;
+        }
+        let below = self.sep_keys.partition_point(|&sep| sep < prefix);
+        if self.sep_keys.get(below) == Some(&prefix) {
+            None
+        } else {
+            Some(below)
         }
     }
 
@@ -709,6 +743,61 @@ impl FastInnerCache {
             return true;
         }
         false
+    }
+
+    /// The child of record tree page `page` that holds the keys of `prefix`, as a descent that
+    /// ends there, with `page`'s level. `None`: only whole keys say ([`FastInnerPage::route_prefix`]).
+    #[inline]
+    fn route_record(
+        &mut self,
+        pool: &Pool,
+        page: u64,
+        prefix: u64,
+        raw_copies: &mut FxHashMap<u64, (u64, Vec<u8>)>,
+    ) -> Result<Option<(LeafDescent, u8)>> {
+        let (uid, vgen) = (self.tree_uid, self.validation_gen);
+        let is_root = page == self.root_page;
+        let entry = if is_root {
+            match self.root_entry.as_mut() {
+                Some(existing) => existing,
+                None => self.init_root_entry_cold(),
+            }
+        } else {
+            match self.pages.get_mut(&page) {
+                Some(existing) => existing,
+                None => self.insert_empty_page_cold(page, raw_copies),
+            }
+        };
+        ensure_fast_inner_page(pool, uid, page, vgen, entry, SepOrder::RecordPrefix)?;
+        let Some(below) = entry.route_prefix(prefix) else {
+            return Ok(None);
+        };
+        let past = || corrupt_page("inner route past its separators");
+        let high = entry.sep_keys.get(below).copied().or(entry.high);
+        let (child, low, hint, loc) = match below.checked_sub(1) {
+            Some(at) => (
+                *entry.sep_children.get(at).ok_or_else(past)?,
+                entry.sep_keys.get(at).copied(),
+                entry.sep_hints.get(at).copied().unwrap_or(UNHINTED_FRAME),
+                if is_root {
+                    LeafHintLoc::RootSep(at)
+                } else {
+                    LeafHintLoc::InnerSep(page, at)
+                },
+            ),
+            None => (
+                entry.first,
+                None,
+                entry.first_hint,
+                if is_root {
+                    LeafHintLoc::RootFirst
+                } else {
+                    LeafHintLoc::InnerFirst(page)
+                },
+            ),
+        };
+        let fences = Fences { low, high };
+        Ok(Some(((child, fences, decode_hint(hint), loc), entry.level)))
     }
 
     #[inline]
@@ -1090,21 +1179,39 @@ fn snap_header(snap: &ReadSnapshot<'_>) -> std::result::Result<PageHeader, ReadR
     Ok(hdr)
 }
 
+/// The key in the cell at `at` as `order` searches it, and where the key ends. `None`: `order`
+/// doesn't search such a key.
+#[inline]
+fn snap_separator(
+    snap: &ReadSnapshot<'_>,
+    at: usize,
+    order: SepOrder,
+) -> std::result::Result<Option<(u64, usize)>, ReadRefused> {
+    let klen = usize::from(snap.read_u16(at)? & KEY_LEN_MASK);
+    let start = at.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
+    let end = start.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?;
+    let sep = match order {
+        SepOrder::Whole if klen == 8 => Some(snap.read_u64_be(start)?),
+        SepOrder::Whole => None,
+        SepOrder::RecordPrefix => snap_order_prefix(snap, at)?,
+    };
+    Ok(sep.map(|sep| (sep, end)))
+}
+
 fn parse_fast_inner_snap_into(
     snap: &ReadSnapshot<'_>,
     dst: &mut FastInnerPage,
+    order: SepOrder,
 ) -> std::result::Result<bool, ReadRefused> {
     let hdr = snap_header_unvalidated(snap)?;
     if hdr.kind != KIND_INNER || hdr.level == 0 {
         return Ok(false);
     }
     let high = if hdr.high_off != 0 {
-        let ch = snap.read_u16(hdr.high_off)?;
-        if usize::from(ch & KEY_LEN_MASK) != 8 {
+        let Some((high, _)) = snap_separator(snap, hdr.high_off, order)? else {
             return Ok(false);
-        }
-        let start = hdr.high_off.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
-        Some(snap.read_u64_be(start)?)
+        };
+        Some(high)
     } else {
         None
     };
@@ -1131,14 +1238,10 @@ fn parse_fast_inner_snap_into(
     }
     for i in 0..hdr.count {
         let cell_off = snap_slot_offset(snap, i)?;
-        let ch = snap.read_u16(cell_off)?;
-        if usize::from(ch & KEY_LEN_MASK) != 8 {
+        let Some((sep, key_end)) = snap_separator(snap, cell_off, order)? else {
             return Ok(false);
-        }
-        let kstart = cell_off.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
-        let kend = kstart.checked_add(8).ok_or(ReadRefused::OutOfFrame)?;
-        let sep = snap.read_u64_be(kstart)?;
-        let child = snap.read_u64_le(kend)?;
+        };
+        let child = snap.read_u64_le(key_end)?;
         dst.sep_keys.push(sep);
         dst.sep_children.push(child);
         dst.sep_hints.push(UNHINTED_FRAME);
@@ -1151,7 +1254,11 @@ fn parse_fast_inner_snap_into(
     Ok(true)
 }
 
-fn parse_fast_inner_slice_into(p: &[u8], dst: &mut FastInnerPage) -> Result<bool> {
+fn parse_fast_inner_slice_into(p: &[u8], dst: &mut FastInnerPage, order: SepOrder) -> Result<bool> {
+    let separator = |key: &[u8]| match order {
+        SepOrder::Whole => <[u8; 8]>::try_from(key).ok().map(u64::from_be_bytes),
+        SepOrder::RecordPrefix => key_order_prefix(key),
+    };
     if page::kind(p)? != Kind::Inner {
         return Ok(false);
     }
@@ -1161,10 +1268,10 @@ fn parse_fast_inner_slice_into(p: &[u8], dst: &mut FastInnerPage) -> Result<bool
     }
     let high = match page::high(p)? {
         Some(h) => {
-            let Ok(arr) = <[u8; 8]>::try_from(h) else {
+            let Some(high) = separator(h) else {
                 return Ok(false);
             };
-            Some(u64::from_be_bytes(arr))
+            Some(high)
         }
         None => None,
     };
@@ -1188,11 +1295,10 @@ fn parse_fast_inner_slice_into(p: &[u8], dst: &mut FastInnerPage) -> Result<bool
             .map_err(|_| LimboError::OutOfMemory)?;
     }
     for i in 0..count {
-        let k = page::key(p, i)?;
-        let Ok(arr) = <[u8; 8]>::try_from(k) else {
+        let Some(sep) = separator(page::key(p, i)?) else {
             return Ok(false);
         };
-        dst.sep_keys.push(u64::from_be_bytes(arr));
+        dst.sep_keys.push(sep);
         dst.sep_children.push(page::child(p, i)?);
         dst.sep_hints.push(UNHINTED_FRAME);
     }
@@ -1206,8 +1312,9 @@ fn parse_fast_inner_slice_into(p: &[u8], dst: &mut FastInnerPage) -> Result<bool
 
 /// Refreshes `dst` in place (reusing SoA buffers with zero heap allocation) only when `page`'s
 /// own frame version or owning tree changed since `dst.version`. Returns `Ok(true)` if `dst` holds
-/// a valid 8-byte inner page for `(tree_uid, validation_gen)`, `Ok(false)` if `page` is a leaf or
-/// non-8-byte inner.
+/// `page` for `(tree_uid, validation_gen)`, `Ok(false)` if `page` is a leaf or an inner page
+/// [`SepOrder::Whole`] can't search. One [`SepOrder::RecordPrefix`] can't search is held too, as of
+/// level 0, so it is read once a version and not again at every lookup.
 ///
 /// Fast-path invariant: [`FastInnerCache::alloc_vgen`] assigns a globally unique non-zero
 /// `validation_gen` per `(tree_uid, epoch)` across all active and saved trees, so
@@ -1219,11 +1326,12 @@ fn ensure_fast_inner_page(
     page: u64,
     validation_gen: u64,
     dst: &mut FastInnerPage,
+    order: SepOrder,
 ) -> Result<bool> {
     if dst.validated_gen == validation_gen {
         return Ok(true);
     }
-    ensure_fast_inner_page_slow(pool, tree_uid, page, validation_gen, dst)
+    ensure_fast_inner_page_slow(pool, tree_uid, page, validation_gen, dst, order)
 }
 
 #[cold]
@@ -1234,6 +1342,7 @@ fn ensure_fast_inner_page_slow(
     page: u64,
     validation_gen: u64,
     dst: &mut FastInnerPage,
+    order: SepOrder,
 ) -> Result<bool> {
     if dst.owner_uid == tree_uid && dst.version != u64::MAX {
         let cur_ver = pool.version(page)?;
@@ -1248,9 +1357,9 @@ fn ensure_fast_inner_page_slow(
         None
     };
     if let Some((ok, ver, fid)) = pool.try_read_optimistic_hinted(page, page_hint, |snap| {
-        parse_fast_inner_snap_into(snap, dst)
+        parse_fast_inner_snap_into(snap, dst, order)
     })? {
-        if ok {
+        if ok || dst.hold_unrouted(order) {
             dst.owner_uid = tree_uid;
             dst.page_hint = fid.index();
             dst.version = ver;
@@ -1264,7 +1373,7 @@ fn ensure_fast_inner_page_slow(
         return Ok(false);
     }
     let r = pool.read(page)?;
-    if parse_fast_inner_slice_into(&r, dst)? {
+    if parse_fast_inner_slice_into(&r, dst, order)? || dst.hold_unrouted(order) {
         dst.owner_uid = tree_uid;
         dst.page_hint = UNHINTED_FRAME;
         dst.version = r.version();
@@ -1837,6 +1946,123 @@ fn optimistic_leaf_lookup_bytes_u64<const PREFIX: bool>(
     })
 }
 
+/// The first column of a SQLite record key: its serial type, and the key's bytes that hold it.
+#[derive(Clone, Copy)]
+struct FirstColumn {
+    serial: usize,
+    body: usize,
+    width: usize,
+}
+
+impl FirstColumn {
+    /// Of a key of `len` bytes that begins with `head` (eight bytes big-endian, whatever follows a
+    /// shorter key). `None` for a REAL, a reserved or over-long serial type, a header over 127
+    /// bytes, or a body the key doesn't hold: those keys order whole.
+    #[inline(always)]
+    fn of(head: u64, len: usize) -> Option<Self> {
+        let [header, first, second, ..] = head.to_be_bytes();
+        let serial = match (first, second) {
+            (0..0x80, _) => usize::from(first),
+            (_, 0..0x80) => (usize::from(first & 0x7f) << 7) | usize::from(second),
+            _ => return None,
+        };
+        let width = match serial {
+            6 => 8,
+            5 => 6,
+            1..=4 => serial,
+            0 | 8 | 9 => 0,
+            7 | 10 | 11 => return None,
+            _ => serial.checked_sub(12)? >> 1,
+        };
+        let body = usize::from(header);
+        if !(3..0x80).contains(&header) || body.checked_add(width)? > len {
+            return None;
+        }
+        Some(Self {
+            serial,
+            body,
+            width,
+        })
+    }
+
+    /// Eight bytes that order a record key by its first column, under ascending `BINARY`: of two
+    /// keys, the one with the smaller prefix is the smaller, and equal prefixes decide nothing.
+    /// Storage classes keep SQLite's order ("Datatypes In SQLite", section 4.1, "Sort Order": NULL,
+    /// then INTEGER and REAL by value, then TEXT, then BLOB, both by `memcmp`):
+    ///
+    /// - NULL is 0;
+    /// - an INTEGER is its distance from `i64::MIN`, halved, so below `2^63`;
+    /// - a TEXT is `2^63` and its first 63 bits, zeros past its end;
+    /// - a BLOB is `u64::MAX`.
+    ///
+    /// `lead`: the eight bytes from the column's first on, big-endian, whatever follows a shorter one.
+    #[inline(always)]
+    fn order_prefix(self, lead: u64) -> Option<u64> {
+        const TEXT: u64 = 1 << 63;
+        let int = |v: i64| (v.cast_unsigned() ^ (1 << 63)) >> 1;
+        let bits = u32::try_from(self.width).ok()?.checked_mul(8)?;
+        Some(match self.serial {
+            1..=6 => int(lead.cast_signed().checked_shr(64u32.checked_sub(bits)?)?),
+            0 => 0,
+            8 => int(0),
+            9 => int(1),
+            serial if serial & 1 == 0 => u64::MAX,
+            _ => TEXT | ((lead & !u64::MAX.checked_shr(bits).unwrap_or(0)) >> 1),
+        })
+    }
+}
+
+/// [`FirstColumn::order_prefix`] of the record `key`.
+#[inline]
+fn key_order_prefix(key: &[u8]) -> Option<u64> {
+    let eight = |at: usize| {
+        let rest = key.get(at..).unwrap_or_default();
+        u64::from_be_bytes(rest.first_chunk::<8>().copied().unwrap_or_else(|| {
+            let mut padded = [0u8; 8];
+            for (to, from) in padded.iter_mut().zip(rest) {
+                *to = *from;
+            }
+            padded
+        }))
+    };
+    let column = FirstColumn::of(eight(0), key.len())?;
+    column.order_prefix(eight(column.body))
+}
+
+/// [`FirstColumn::order_prefix`] of the key in the cell at `at`, read from the page's words in place.
+#[inline(always)]
+fn snap_order_prefix(
+    snap: &ReadSnapshot<'_>,
+    at: usize,
+) -> std::result::Result<Option<u64>, ReadRefused> {
+    let klen = usize::from(snap.read_u16(at)? & KEY_LEN_MASK);
+    let start = at.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
+    let Some(column) = FirstColumn::of(snap_eight(snap, start)?, klen) else {
+        return Ok(None);
+    };
+    let body = start
+        .checked_add(column.body)
+        .ok_or(ReadRefused::OutOfFrame)?;
+    Ok(column.order_prefix(snap_eight(snap, body)?))
+}
+
+/// The eight bytes at `at`, big-endian, zeros past the page's end.
+#[inline(always)]
+fn snap_eight(snap: &ReadSnapshot<'_>, at: usize) -> std::result::Result<u64, ReadRefused> {
+    /// Where a page's last eight bytes begin.
+    const LAST: usize = page::PAGE_SIZE.saturating_sub(8);
+    match at.checked_sub(LAST) {
+        None | Some(0) => snap.read_u64_be(at),
+        Some(past) => {
+            let bits = u32::try_from(past)
+                .ok()
+                .and_then(|past| past.checked_mul(8))
+                .ok_or(ReadRefused::OutOfFrame)?;
+            Ok(snap.read_u64_be(LAST)?.checked_shl(bits).unwrap_or(0))
+        }
+    }
+}
+
 /// Target lookup key for a verified 2-column ascending `BINARY` SQLite secondary index
 /// (`[col0, rowid]`), used to compare index keys directly without [`super::cursor::KeyOrder`].
 #[derive(Clone, Copy, Debug)]
@@ -2049,29 +2275,18 @@ fn cmp_secondary_cell(
     Ok(cmp(cell_key, probe_min_key))
 }
 
-/// Optimistic inner-page routing for verified 2-column ascending `BINARY` secondary indexes:
-/// zero intermediate seqlock fences and zero `KeyOrder::order` overhead on the common path.
-#[inline]
+/// Where `lookup` goes from inner page `snap` (or a level-0 root), searched in place.
 fn optimistic_inner_step_secondary(
     snap: &ReadSnapshot<'_>,
-    target: SecondaryTarget<'_>,
-    probe_min_key: &[u8],
-    cmp: Compare<'_>,
+    lookup: SecondaryLookup<'_>,
     key_buf: &mut [u8; SCRATCH_BUF_LEN],
 ) -> std::result::Result<InnerStep, ReadRefused> {
     let hdr = snap_header_unvalidated(snap)?;
     if (hdr.kind != KIND_LEAF && hdr.kind != KIND_INNER) || hdr.count > PAGE_MAX_SLOTS {
         return Err(ReadRefused::Changed);
     }
-    if hdr.high_off != 0 {
-        let (_, hrem, hlen, _) = snap_key_slice_unvalidated(snap, hdr.high_off, key_buf)?;
-        let high = key_buf
-            .get(hrem..hrem.checked_add(hlen).ok_or(ReadRefused::OutOfFrame)?)
-            .ok_or(ReadRefused::OutOfFrame)?;
-        // `ord` is `high.cmp(probe_min_key)`; move right iff `probe_min_key >= high` (`high <= probe_min_key`).
-        if cmp_secondary_cell(snap, high, target, probe_min_key, cmp)? != Order::Greater {
-            return Ok(InnerStep::MoveRight(hdr.right));
-        }
+    if hdr.high_off != 0 && lookup.order(snap, hdr.high_off, key_buf)? != Order::Greater {
+        return Ok(InnerStep::MoveRight(hdr.right));
     }
     if hdr.level == 0 {
         return Ok(InnerStep::AtLeaf);
@@ -2079,41 +2294,24 @@ fn optimistic_inner_step_secondary(
     if hdr.kind != KIND_INNER {
         return Err(ReadRefused::Changed);
     }
-    let (mut lo, mut hi) = (0usize, hdr.count);
-    while lo < hi {
-        let mid = hi
-            .checked_sub(lo)
-            .and_then(|d| lo.checked_add(d >> 1))
-            .ok_or(ReadRefused::OutOfFrame)?;
-        let cell_off = snap_slot_offset(snap, mid)?;
-        let (_, krem, klen, key_end) = snap_key_slice_unvalidated(snap, cell_off, key_buf)?;
-        let cell_key = key_buf
-            .get(krem..krem.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?)
-            .ok_or(ReadRefused::OutOfFrame)?;
-        match cmp_secondary_cell(snap, cell_key, target, probe_min_key, cmp)? {
-            Order::Less => lo = mid.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
-            Order::Greater => hi = mid,
-            Order::Equal => {
-                let child = snap.read_u64_le(key_end)?;
-                return Ok(InnerStep::Child {
-                    child,
-                    level: hdr.level,
-                });
-            }
+    let found = guided_search(hdr.count, None, |i| {
+        lookup.order(snap, snap_slot_offset(snap, i)?, key_buf)
+    })?;
+    let child_of = match found {
+        Ok(at) => Some(at),
+        Err(below) => below.checked_sub(1),
+    };
+    let child = match child_of {
+        Some(at) => {
+            let cell_off = snap_slot_offset(snap, at)?;
+            let klen = usize::from(snap.read_u16(cell_off)? & KEY_LEN_MASK);
+            let key_end = cell_off
+                .checked_add(2)
+                .and_then(|s| s.checked_add(klen))
+                .ok_or(ReadRefused::OutOfFrame)?;
+            snap.read_u64_le(key_end)?
         }
-    }
-    let child = if lo == 0 {
-        hdr.first
-    } else {
-        let prev = lo.checked_sub(1).ok_or(ReadRefused::OutOfFrame)?;
-        let cell_off = snap_slot_offset(snap, prev)?;
-        let cell_hdr = snap.read_u16(cell_off)?;
-        let klen = usize::from(cell_hdr & KEY_LEN_MASK);
-        let key_end = cell_off
-            .checked_add(2)
-            .and_then(|s| s.checked_add(klen))
-            .ok_or(ReadRefused::OutOfFrame)?;
-        snap.read_u64_le(key_end)?
+        None => hdr.first,
     };
     Ok(InnerStep::Child {
         child,
@@ -2121,11 +2319,58 @@ fn optimistic_inner_step_secondary(
     })
 }
 
+/// A secondary-index lookup: the key it is for, whole (`[target, i64::MIN]`, below every key of
+/// `target`) and as its [`FirstColumn::order_prefix`].
+#[derive(Clone, Copy)]
+struct SecondaryLookup<'a> {
+    target: SecondaryTarget<'a>,
+    prefix: u64,
+    least: &'a [u8],
+    cmp: Compare<'a>,
+}
+
+impl SecondaryLookup<'_> {
+    /// How the key of the cell at `at` orders against this lookup's least key: by order prefix,
+    /// and whole where the prefix doesn't say.
+    #[inline(never)]
+    fn order(
+        &self,
+        snap: &ReadSnapshot<'_>,
+        at: usize,
+        key_buf: &mut [u8; SCRATCH_BUF_LEN],
+    ) -> std::result::Result<Order, ReadRefused> {
+        match snap_order_prefix(snap, at)? {
+            Some(prefix) if prefix != self.prefix => Ok(prefix.cmp(&self.prefix)),
+            _ => {
+                let key = snap_key(snap, at, key_buf)?.1;
+                cmp_secondary_cell(snap, key, self.target, self.least, self.cmp)
+            }
+        }
+    }
+}
+
+/// The flags and key of the cell at `at`, its key copied to `key_buf` ([`snap_key_slice_unvalidated`]).
+#[inline]
+fn snap_key<'k>(
+    snap: &ReadSnapshot<'_>,
+    at: usize,
+    key_buf: &'k mut [u8; SCRATCH_BUF_LEN],
+) -> std::result::Result<(page::Flags, &'k [u8]), ReadRefused> {
+    let (flags, rem, klen, _) = snap_key_slice_unvalidated(snap, at, key_buf)?;
+    let end = rem.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?;
+    let key = key_buf.get(rem..end).ok_or(ReadRefused::OutOfFrame)?;
+    Ok((flags, key))
+}
+
+/// The one row of `lookup`'s key in this leaf, or that there is none. The search lands on the
+/// first cell whose order prefix isn't below the lookup's, so every cell before it is below: by
+/// bisection, and for an integer from where it should sit between the leaf's [`Fences`] (text
+/// isn't spread evenly enough to guess). Only the cell landed on is read whole. The leaf's high key
+/// is read only past the last cell: a key found here is below it.
 fn optimistic_secondary_prefix_probe(
     snap: &ReadSnapshot<'_>,
-    target: SecondaryTarget<'_>,
-    probe_min_key: &[u8],
-    cmp: Compare<'_>,
+    lookup: SecondaryLookup<'_>,
+    fences: Fences,
     key_buf: &mut [u8; SCRATCH_BUF_LEN],
     match_key: &mut impl FnMut(&[u8]) -> PrefixMatch,
 ) -> std::result::Result<SecondaryLeafStep, ReadRefused> {
@@ -2133,87 +2378,102 @@ fn optimistic_secondary_prefix_probe(
     if hdr.kind != KIND_LEAF || hdr.level != 0 || hdr.count > PAGE_MAX_SLOTS {
         return Err(ReadRefused::Changed);
     }
-    if hdr.high_off != 0 {
-        let (_, hrem, hlen, _) = snap_key_slice_unvalidated(snap, hdr.high_off, key_buf)?;
-        let high = key_buf
-            .get(hrem..hrem.checked_add(hlen).ok_or(ReadRefused::OutOfFrame)?)
-            .ok_or(ReadRefused::OutOfFrame)?;
-        if cmp_secondary_cell(snap, high, target, probe_min_key, cmp)? != Order::Greater {
-            return Ok(SecondaryLeafStep::MoveRight(hdr.right));
+    let guess = match lookup.target {
+        SecondaryTarget::Int(_) => fences
+            .low
+            .zip(fences.high)
+            .and_then(|(low, high)| interpolate_index(lookup.prefix, low, high, hdr.count)),
+        SecondaryTarget::Text(_) => None,
+    };
+    // Where a lookup's keys begin: a key equal to its least, of rowid `i64::MIN`, is one of them.
+    let begins = |order: Order| match order {
+        Order::Less => Order::Less,
+        Order::Equal | Order::Greater => Order::Greater,
+    };
+    let (Ok(mut at) | Err(mut at)) = guided_search(hdr.count, guess, |i| {
+        let cell = snap_slot_offset(snap, i)?;
+        match snap_order_prefix(snap, cell)? {
+            Some(prefix) => Ok(begins(prefix.cmp(&lookup.prefix))),
+            None => Ok(begins(lookup.order(snap, cell, key_buf)?)),
         }
-    }
-    // Lower-bound binary search for the first slot with `cell_key >= probe_min_key`.
-    let (mut lo, mut hi) = (0usize, hdr.count);
-    while lo < hi {
-        let mid = hi
-            .checked_sub(lo)
-            .and_then(|d| lo.checked_add(d >> 1))
-            .ok_or(ReadRefused::OutOfFrame)?;
-        let cell_off = snap_slot_offset(snap, mid)?;
-        let (_, krem, klen, _) = snap_key_slice_unvalidated(snap, cell_off, key_buf)?;
-        let cell_key = key_buf
-            .get(krem..krem.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?)
-            .ok_or(ReadRefused::OutOfFrame)?;
-        match cmp_secondary_cell(snap, cell_key, target, probe_min_key, cmp)? {
-            Order::Less => lo = mid.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
-            Order::Greater | Order::Equal => hi = mid,
+    })?;
+    let (flags, rowid) = loop {
+        if at >= hdr.count {
+            return optimistic_secondary_past_leaf(snap, &hdr, lookup, key_buf, match_key);
         }
-    }
-    if lo >= hdr.count {
-        if hdr.high_off == 0 {
+        let cell = snap_slot_offset(snap, at)?;
+        let (flags, key) = snap_key(snap, cell, key_buf)?;
+        match match_key(key) {
+            PrefixMatch::Match(rowid) => break (flags, rowid),
+            PrefixMatch::Ambiguous => {
+                return Ok(SecondaryLeafStep::Probe(SecondaryPrefixProbe::Fallback));
+            }
+            PrefixMatch::NoMatch => {}
+        }
+        if lookup.order(snap, cell, key_buf)? != Order::Less {
             return Ok(SecondaryLeafStep::Probe(SecondaryPrefixProbe::Absent));
         }
-        let (_, hrem, hlen, _) = snap_key_slice_unvalidated(snap, hdr.high_off, key_buf)?;
-        let high = key_buf
-            .get(hrem..hrem.checked_add(hlen).ok_or(ReadRefused::OutOfFrame)?)
+        // A lesser key of the same prefix: whole keys find where the lookup's begin after it.
+        let after = at.checked_add(1).ok_or(ReadRefused::OutOfFrame)?;
+        let rest = hdr
+            .count
+            .checked_sub(after)
             .ok_or(ReadRefused::OutOfFrame)?;
-        return Ok(SecondaryLeafStep::Probe(match match_key(high) {
-            PrefixMatch::NoMatch => SecondaryPrefixProbe::Absent,
-            PrefixMatch::Match(_) | PrefixMatch::Ambiguous => SecondaryPrefixProbe::Fallback,
-        }));
-    }
-    let cell_off = snap_slot_offset(snap, lo)?;
-    let (flags, krem, klen, _) = snap_key_slice_unvalidated(snap, cell_off, key_buf)?;
-    let cell_key = key_buf
-        .get(krem..krem.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?)
-        .ok_or(ReadRefused::OutOfFrame)?;
-    let rowid = match match_key(cell_key) {
-        PrefixMatch::NoMatch => {
-            return Ok(SecondaryLeafStep::Probe(SecondaryPrefixProbe::Absent));
-        }
-        PrefixMatch::Ambiguous => {
-            return Ok(SecondaryLeafStep::Probe(SecondaryPrefixProbe::Fallback));
-        }
-        PrefixMatch::Match(r) => r,
+        let (Ok(more) | Err(more)) = guided_search(rest, None, |i| {
+            let i = after.checked_add(i).ok_or(ReadRefused::OutOfFrame)?;
+            Ok(begins(lookup.order(
+                snap,
+                snap_slot_offset(snap, i)?,
+                key_buf,
+            )?))
+        })?;
+        at = after.checked_add(more).ok_or(ReadRefused::OutOfFrame)?;
     };
     if flags.versioned || flags.removed {
         return Ok(SecondaryLeafStep::Probe(SecondaryPrefixProbe::Fallback));
     }
-    let next_slot = lo.checked_add(1).ok_or(ReadRefused::OutOfFrame)?;
-    if next_slot < hdr.count {
-        let next_off = snap_slot_offset(snap, next_slot)?;
-        let (_, nrem, nklen, _) = snap_key_slice_unvalidated(snap, next_off, key_buf)?;
-        let next_key = key_buf
-            .get(nrem..nrem.checked_add(nklen).ok_or(ReadRefused::OutOfFrame)?)
-            .ok_or(ReadRefused::OutOfFrame)?;
-        return Ok(SecondaryLeafStep::Probe(match match_key(next_key) {
-            PrefixMatch::NoMatch => SecondaryPrefixProbe::UniqueRowid(rowid),
-            PrefixMatch::Match(_) | PrefixMatch::Ambiguous => SecondaryPrefixProbe::Fallback,
-        }));
-    }
-    if hdr.high_off == 0 {
-        return Ok(SecondaryLeafStep::Probe(SecondaryPrefixProbe::UniqueRowid(
-            rowid,
-        )));
-    }
-    let (_, hrem, hlen, _) = snap_key_slice_unvalidated(snap, hdr.high_off, key_buf)?;
-    let high = key_buf
-        .get(hrem..hrem.checked_add(hlen).ok_or(ReadRefused::OutOfFrame)?)
-        .ok_or(ReadRefused::OutOfFrame)?;
-    Ok(SecondaryLeafStep::Probe(match match_key(high) {
-        PrefixMatch::NoMatch => SecondaryPrefixProbe::UniqueRowid(rowid),
-        PrefixMatch::Match(_) | PrefixMatch::Ambiguous => SecondaryPrefixProbe::Fallback,
+    let next_slot = at.checked_add(1).ok_or(ReadRefused::OutOfFrame)?;
+    let next = if next_slot < hdr.count {
+        snap_slot_offset(snap, next_slot)?
+    } else {
+        hdr.high_off
+    };
+    // The next key, in this leaf or at its bound, is of another row: this one is the only match
+    // when that key is of another value.
+    let alone = next == 0
+        || match snap_order_prefix(snap, next)? {
+            Some(prefix) if prefix != lookup.prefix => true,
+            _ => match_key(snap_key(snap, next, key_buf)?.1) == PrefixMatch::NoMatch,
+        };
+    Ok(SecondaryLeafStep::Probe(if alone {
+        SecondaryPrefixProbe::UniqueRowid(rowid)
+    } else {
+        SecondaryPrefixProbe::Fallback
     }))
+}
+
+/// Where a lookup goes whose keys begin past a leaf's last cell: right, when the leaf's high key is
+/// the lookup's or below it. That key was the right sibling's first when the leaf split, so a row
+/// of it may lead that leaf still.
+#[inline(never)]
+fn optimistic_secondary_past_leaf(
+    snap: &ReadSnapshot<'_>,
+    hdr: &PageHeader,
+    lookup: SecondaryLookup<'_>,
+    key_buf: &mut [u8; SCRATCH_BUF_LEN],
+    match_key: &mut impl FnMut(&[u8]) -> PrefixMatch,
+) -> std::result::Result<SecondaryLeafStep, ReadRefused> {
+    if hdr.high_off == 0 {
+        return Ok(SecondaryLeafStep::Probe(SecondaryPrefixProbe::Absent));
+    }
+    if lookup.order(snap, hdr.high_off, key_buf)? != Order::Greater {
+        return Ok(SecondaryLeafStep::MoveRight(hdr.right));
+    }
+    Ok(match match_key(snap_key(snap, hdr.high_off, key_buf)?.1) {
+        PrefixMatch::NoMatch => SecondaryLeafStep::Probe(SecondaryPrefixProbe::Absent),
+        PrefixMatch::Match(_) => SecondaryLeafStep::MoveRight(hdr.right),
+        PrefixMatch::Ambiguous => SecondaryLeafStep::Probe(SecondaryPrefixProbe::Fallback),
+    })
 }
 
 /// Copies the `len` value bytes at `start` into `out[rem..rem + len]` via pure aligned word
@@ -3270,7 +3530,8 @@ impl Tree {
                         Some(existing) => existing,
                         None => cache.init_root_entry_cold(),
                     };
-                    if !ensure_fast_inner_page(pool, self.uid, page, vgen, entry)? {
+                    if !ensure_fast_inner_page(pool, self.uid, page, vgen, entry, SepOrder::Whole)?
+                    {
                         cache.root_entry = None;
                         return Ok(None);
                     }
@@ -3280,7 +3541,8 @@ impl Tree {
                         Some(existing) => existing,
                         None => cache.insert_empty_page_cold(page, raw_copies),
                     };
-                    if !ensure_fast_inner_page(pool, self.uid, page, vgen, entry)? {
+                    if !ensure_fast_inner_page(pool, self.uid, page, vgen, entry, SepOrder::Whole)?
+                    {
                         cache.pages.remove(&page);
                         return Ok(None);
                     }
@@ -3393,7 +3655,8 @@ impl Tree {
                         Some(existing) => existing,
                         None => cache.init_root_entry_cold(),
                     };
-                    if !ensure_fast_inner_page(pool, self.uid, page, vgen, entry)? {
+                    if !ensure_fast_inner_page(pool, self.uid, page, vgen, entry, SepOrder::Whole)?
+                    {
                         cache.root_entry = None;
                         return Ok(None);
                     }
@@ -3403,7 +3666,8 @@ impl Tree {
                         Some(existing) => existing,
                         None => cache.insert_empty_page_cold(page, raw_copies),
                     };
-                    if !ensure_fast_inner_page(pool, self.uid, page, vgen, entry)? {
+                    if !ensure_fast_inner_page(pool, self.uid, page, vgen, entry, SepOrder::Whole)?
+                    {
                         cache.pages.remove(&page);
                         return Ok(None);
                     }
@@ -3596,56 +3860,84 @@ impl Tree {
         }
     }
 
-    /// Lock-free seqlock-coupled cell lookup for both unversioned and versioned cells (0 `RwLock`
-    /// latches, 0 4 KiB leaf copies on the hot path). For versioned or absent cells, runs `f`
-    /// optimistically (`optimistic == true`); `f` returns `Ok(Some((res, needs_revalidate)))` and
-    /// skips the post-callback `pool.version(leaf)` lookup when `!needs_revalidate` (e.g.
-    /// unversioned cell or proven-clean zero-head tree), falling back cleanly to the leaf's shared
-    /// latch (`optimistic == false`) if the leaf mutated concurrently or `f` returns `Ok(None)`.
-    /// Optimistically probes a secondary index B-link tree for a single unversioned matching key
-    /// (`>= probe_min_key`) without taking any page latches, returning [`SecondaryPrefixProbe::Fallback`]
-    /// on concurrent splits, duplicates, versioned cells, or boundary ambiguity.
-    /// Descends to the leaf for a verified 2-column ascending `BINARY` secondary index lookup
-    /// using optimistic inner-page routing with [`cmp_secondary_probe_fast`] (zero `Path`
-    /// allocation, zero intermediate seqlock fences, zero `KeyOrder::order` on the common path).
+    /// The leaf where `lookup`'s keys begin, as the order prefixes of the inner pages above it route
+    /// it, with its [`Fences`] and frame hint; whole keys route a page whose prefixes don't say.
     fn descend_secondary_leaf(
         &self,
         pool: &Pool,
         d: &mut Descender,
-        target: SecondaryTarget<'_>,
-        probe_min_key: &[u8],
-    ) -> Result<u64> {
-        let cmp = self.compare();
-        let mut page = self.root();
+        lookup: SecondaryLookup<'_>,
+    ) -> Result<LeafDescent> {
+        let root = self.root();
+        let epoch = self.inner_epoch.load(Ordering::Acquire);
+        let mut page = root;
         for _ in 0..MAX_LEVELS {
             let mut moves = 0u64;
             let (child, level) = loop {
-                let opt = {
-                    let (key_buf, _) = d.scratch_mut();
-                    pool.try_read_optimistic(page, |snap| {
-                        optimistic_inner_step_secondary(snap, target, probe_min_key, cmp, key_buf)
-                    })?
+                let raw_copies = &mut d.copies;
+                let cache = match d.fast_inner.as_deref_mut() {
+                    Some(c) => c,
+                    None => Descender::init_fast_inner_slot_cold(
+                        &mut d.fast_inner,
+                        self.uid,
+                        epoch,
+                        root,
+                    ),
                 };
-                let step = match opt {
-                    Some((step, _)) => step,
-                    None => inner_step(pool, d, page, probe_min_key, cmp, false)?,
-                };
-                match step {
+                cache.sync_epoch(self.uid, epoch, root, raw_copies);
+                if let Some((found, level)) =
+                    cache.route_record(pool, page, lookup.prefix, raw_copies)?
+                {
+                    if level == 1 {
+                        return Ok(found);
+                    }
+                    break (found.0, level);
+                }
+                match self.secondary_inner_step(pool, d, page, lookup)? {
                     InnerStep::MoveRight(next) => {
                         page = step_right(pool, &mut moves, page, next)?;
                     }
-                    InnerStep::AtLeaf => return Ok(page),
+                    InnerStep::AtLeaf => {
+                        return Ok((page, Fences::default(), None, LeafHintLoc::None));
+                    }
                     InnerStep::Child { child, level } => break (child, level),
                 }
             };
             if level == 1 {
-                return Ok(child);
+                return Ok((child, Fences::default(), None, LeafHintLoc::None));
             }
             page = child;
         }
         Err(too_tall())
     }
 
+    /// One step of a secondary-index descent by whole keys, where order prefixes don't say.
+    #[cold]
+    #[inline(never)]
+    fn secondary_inner_step(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        page: u64,
+        lookup: SecondaryLookup<'_>,
+    ) -> Result<InnerStep> {
+        let (key_buf, _) = d.scratch_mut();
+        let step = pool.try_read_optimistic(page, |snap| {
+            optimistic_inner_step_secondary(snap, lookup, key_buf)
+        })?;
+        match step {
+            Some((step, _)) => Ok(step),
+            None => inner_step(pool, d, page, lookup.least, lookup.cmp, false),
+        }
+    }
+
+    /// Finds the one row of `target` in a secondary index of one ascending `BINARY` column and the
+    /// rowid, with no page latch: `probe_min_key` is `[target, i64::MIN]` and `match_key` says
+    /// whether a key is `target`'s. Inner pages are routed by the order prefixes `d` caches of their
+    /// separators, at most one read of a page for each of its versions, and leaves searched by the
+    /// prefixes of their cells in place; whole keys decide where prefixes are equal.
+    /// [`SecondaryPrefixProbe::Fallback`] on a concurrent write, several rows of the key, a
+    /// versioned cell, or a key no order prefix is made for.
     pub(crate) fn probe_secondary_unique_prefix_optimistic(
         &self,
         pool: &Pool,
@@ -3654,24 +3946,28 @@ impl Tree {
         probe_min_key: &[u8],
         mut match_key: impl FnMut(&[u8]) -> PrefixMatch,
     ) -> Result<SecondaryPrefixProbe> {
-        let mut leaf = self.descend_secondary_leaf(pool, d, target, probe_min_key)?;
-        let cmp = self.compare();
+        let Some(prefix) = key_order_prefix(probe_min_key) else {
+            return Ok(SecondaryPrefixProbe::Fallback);
+        };
+        let lookup = SecondaryLookup {
+            target,
+            prefix,
+            least: probe_min_key,
+            cmp: self.compare(),
+        };
+        let (mut leaf, mut fences, mut hint, loc) = self.descend_secondary_leaf(pool, d, lookup)?;
         let mut moves = 0u64;
-        let (key_buf, _) = d.scratch_mut();
         loop {
-            let Some((step, _)) = pool.try_read_optimistic(leaf, |snap| {
-                optimistic_secondary_prefix_probe(
-                    snap,
-                    target,
-                    probe_min_key,
-                    cmp,
-                    key_buf,
-                    &mut match_key,
-                )
+            let (key_buf, _) = d.scratch_mut();
+            let Some((step, _, frame)) = pool.try_read_optimistic_hinted(leaf, hint, |snap| {
+                optimistic_secondary_prefix_probe(snap, lookup, fences, key_buf, &mut match_key)
             })?
             else {
                 return Ok(SecondaryPrefixProbe::Fallback);
             };
+            if moves == 0 && hint != Some(frame) {
+                d.update_leaf_hint(loc, leaf, frame);
+            }
             match step {
                 SecondaryLeafStep::Probe(probe) => return Ok(probe),
                 SecondaryLeafStep::MoveRight(Some(right)) => {
@@ -3680,12 +3976,20 @@ impl Tree {
                         return Err(corrupt_page("right links that don't end"));
                     }
                     leaf = right;
+                    fences = Fences::default();
+                    hint = None;
                 }
                 SecondaryLeafStep::MoveRight(None) => return Ok(SecondaryPrefixProbe::Fallback),
             }
         }
     }
 
+    /// Lock-free seqlock-coupled cell lookup for both unversioned and versioned cells (0 `RwLock`
+    /// latches, 0 4 KiB leaf copies on the hot path). For versioned or absent cells, runs `f`
+    /// optimistically (`optimistic == true`); `f` returns `Ok(Some((res, needs_revalidate)))` and
+    /// skips the post-callback `pool.version(leaf)` lookup when `!needs_revalidate` (e.g.
+    /// unversioned cell or proven-clean zero-head tree), falling back cleanly to the leaf's shared
+    /// latch (`optimistic == false`) if the leaf mutated concurrently or `f` returns `Ok(None)`.
     pub fn read_cell<R>(
         &self,
         pool: &Pool,
@@ -3912,7 +4216,7 @@ impl Tree {
                 Some(existing) => existing,
                 None => cache.init_root_entry_cold(),
             };
-            ensure_fast_inner_page(pool, self.uid, root, vgen, entry)?
+            ensure_fast_inner_page(pool, self.uid, root, vgen, entry, SepOrder::Whole)?
         };
         if !root_ok {
             cache.root_entry = None;
@@ -3973,7 +4277,8 @@ impl Tree {
                         Some(existing) => existing,
                         None => cache.insert_empty_page_cold(page, raw_copies),
                     };
-                    if !ensure_fast_inner_page(pool, self.uid, page, vgen, entry)? {
+                    if !ensure_fast_inner_page(pool, self.uid, page, vgen, entry, SepOrder::Whole)?
+                    {
                         cache.pages.remove(&page);
                         fell_back = true;
                         break None;
@@ -4079,7 +4384,14 @@ impl Tree {
                         Some(existing) => existing,
                         None => cache.insert_empty_page_cold(p.page, raw_copies),
                     };
-                    if !ensure_fast_inner_page(pool, self.uid, p.page, vgen, entry)? {
+                    if !ensure_fast_inner_page(
+                        pool,
+                        self.uid,
+                        p.page,
+                        vgen,
+                        entry,
+                        SepOrder::Whole,
+                    )? {
                         cache.pages.remove(&p.page);
                         fell_back = true;
                         break None;
@@ -8133,5 +8445,522 @@ mod tests {
                 cache.saved.len()
             );
         }
+    }
+
+    /// A value of an index's first column, as the tests model SQLite's.
+    #[derive(Clone, Debug, PartialEq)]
+    enum Col {
+        Null,
+        Int(i64),
+        Real(f64),
+        Text(Vec<u8>),
+        Blob(Vec<u8>),
+    }
+
+    impl Col {
+        fn text(s: &str) -> Self {
+            Self::Text(s.as_bytes().to_vec())
+        }
+
+        /// SQLite's order of values ("Datatypes In SQLite", section 4.1), written apart from the
+        /// engine's: an integer and a real by their exact values.
+        fn order(&self, other: &Self) -> Order {
+            let class = |c: &Self| match c {
+                Self::Null => 0,
+                Self::Int(_) | Self::Real(_) => 1,
+                Self::Text(_) => 2,
+                Self::Blob(_) => 3,
+            };
+            let int_real = |i: i64, r: f64| {
+                if r >= 9_223_372_036_854_775_808.0 {
+                    Order::Less
+                } else if r < -9_223_372_036_854_775_808.0 {
+                    Order::Greater
+                } else {
+                    i.cmp(&(r.floor() as i64)).then(if r.fract() == 0.0 {
+                        Order::Equal
+                    } else {
+                        Order::Less
+                    })
+                }
+            };
+            match (self, other) {
+                (Self::Int(a), Self::Int(b)) => a.cmp(b),
+                (Self::Real(a), Self::Real(b)) => a.partial_cmp(b).unwrap(),
+                (Self::Int(a), Self::Real(b)) => int_real(*a, *b),
+                (Self::Real(a), Self::Int(b)) => int_real(*b, *a).reverse(),
+                (Self::Text(a), Self::Text(b)) | (Self::Blob(a), Self::Blob(b)) => a.cmp(b),
+                (a, b) => class(a).cmp(&class(b)),
+            }
+        }
+
+        /// Serial type and body, as SQLite's file format writes the value.
+        fn serial(&self) -> (usize, Vec<u8>) {
+            match self {
+                Self::Null => (0, Vec::new()),
+                Self::Int(0) => (8, Vec::new()),
+                Self::Int(1) => (9, Vec::new()),
+                Self::Int(i) => {
+                    let all = i.to_be_bytes();
+                    let width = [1usize, 2, 3, 4, 6, 8]
+                        .into_iter()
+                        .find(|w| {
+                            let shift = 64 - 8 * *w as u32;
+                            (i << shift) >> shift == *i
+                        })
+                        .unwrap();
+                    let serial = match width {
+                        6 => 5,
+                        8 => 6,
+                        w => w,
+                    };
+                    (serial, all[8 - width..].to_vec())
+                }
+                Self::Real(r) => (7, r.to_be_bytes().to_vec()),
+                Self::Text(t) => (13 + 2 * t.len(), t.clone()),
+                Self::Blob(b) => (12 + 2 * b.len(), b.clone()),
+            }
+        }
+    }
+
+    /// The index record `[column, rowid]`.
+    fn index_key(column: &Col, rowid: i64) -> Vec<u8> {
+        let (serial, body) = column.serial();
+        let (rowid_serial, rowid_body) = Col::Int(rowid).serial();
+        let mut header = Vec::new();
+        for serial in [serial, rowid_serial] {
+            if serial >= 0x80 {
+                header.push(0x80 | u8::try_from(serial >> 7).unwrap());
+            }
+            header.push(u8::try_from(serial & 0x7f).unwrap());
+        }
+        let mut key = vec![u8::try_from(header.len() + 1).unwrap()];
+        key.extend(header);
+        key.extend(body);
+        key.extend(rowid_body);
+        key
+    }
+
+    /// Values at every edge a prefix has: class bounds, integer widths, the halves two integers
+    /// share, signed zeros and the reals between integers, text that is a prefix of other text,
+    /// multi-byte text, and text equal past its first eight bytes.
+    fn edge_columns() -> Vec<Col> {
+        let mut all = vec![
+            Col::Null,
+            Col::Real(-0.0),
+            Col::Real(0.0),
+            Col::Real(0.5),
+            Col::Real(-0.5),
+            Col::Real(1e300),
+            Col::Real(-1e300),
+            Col::Real(f64::INFINITY),
+            Col::Real(f64::NEG_INFINITY),
+            Col::Real(9_007_199_254_740_992.0),
+            Col::Blob(Vec::new()),
+            Col::Blob(vec![0]),
+            Col::Blob(vec![0xff; 9]),
+            Col::Text(b"ab\0".to_vec()),
+        ];
+        for bits in [0u32, 1, 7, 8, 15, 16, 23, 24, 31, 32, 47, 48, 53, 62] {
+            let at = 1i64 << bits;
+            all.extend([at - 1, at, at + 1, -at - 1, -at, 1 - at].map(Col::Int));
+        }
+        all.extend([i64::MIN, i64::MIN + 1, i64::MIN + 2, i64::MAX - 1, i64::MAX].map(Col::Int));
+        all.extend(
+            [
+                "",
+                "a",
+                "ab",
+                "abcdefg",
+                "abcdefgh",
+                "abcdefgi",
+                "abcdefghi",
+                "abcdefghj",
+                "z",
+                "é",
+                "éé",
+                "日本",
+                "日本語",
+                "日本語の",
+                "😀",
+                "😀😀",
+                "😀😀😀",
+                "Abc",
+                "ABC",
+            ]
+            .map(Col::text),
+        );
+        all.extend((0..4).map(|i| Col::text(&format!("{}{i}", "shared/prefix/".repeat(5)))));
+        all.extend((0..4).map(|i| Col::text(&format!("{}{i}", "long".repeat(40)))));
+        all
+    }
+
+    /// Do: take the order prefix of every pair of edge values. Expect: a smaller prefix only for a
+    /// smaller key, by SQLite's order of the values (`AC-NS.2.1`); a prefix for every value but a
+    /// REAL; and different prefixes wherever eight bytes tell two values of a class apart.
+    #[test]
+    fn an_order_prefix_never_contradicts_the_order_of_its_keys() {
+        let mut columns = edge_columns();
+        // Text SQLite would store as it is, though no tree here is sorted on it: the engine's whole
+        // comparison reads text as UTF-8.
+        columns.extend([8, 9].map(|len| Col::Text(vec![0xff; len])));
+        let mut told_apart = 0;
+        for a in &columns {
+            let prefix_a = key_order_prefix(&index_key(a, 7));
+            assert_eq!(prefix_a.is_none(), matches!(a, Col::Real(_)), "{a:?}");
+            assert_eq!(prefix_a, key_order_prefix(&index_key(a, i64::MIN)), "{a:?}");
+            for b in &columns {
+                let (Some(pa), Some(pb)) = (prefix_a, key_order_prefix(&index_key(b, 7))) else {
+                    continue;
+                };
+                match pa.cmp(&pb) {
+                    Order::Equal => {}
+                    differs => {
+                        assert_eq!(differs, a.order(b), "{a:?} against {b:?}");
+                        told_apart += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            told_apart > columns.len() * columns.len() / 2,
+            "{told_apart} pairs told apart"
+        );
+        let prefix = |c: Col| key_order_prefix(&index_key(&c, 7)).unwrap();
+        assert!(prefix(Col::Int(5)) < prefix(Col::Int(6)));
+        assert!(prefix(Col::Int(i64::MAX)) < prefix(Col::text("")));
+        assert!(prefix(Col::text("abcdefg")) < prefix(Col::text("abcdefgh")));
+        assert_eq!(
+            prefix(Col::text("abcdefgh")),
+            prefix(Col::text("abcdefghi"))
+        );
+    }
+
+    /// Do: ask for the prefix of keys cut short, with reserved serial types, or with headers over
+    /// 127 bytes. Expect: none, so whole keys decide (`AC-NS.2.1`).
+    #[test]
+    fn a_key_that_is_no_whole_record_has_no_order_prefix() {
+        let whole = index_key(&Col::text("abcdefghij"), 300);
+        for cut in 0..whole.len() - 2 {
+            assert_eq!(key_order_prefix(&whole[..cut]), None, "cut to {cut}");
+        }
+        for serial in [7u8, 10, 11] {
+            assert_eq!(
+                key_order_prefix(&[3, serial, 8, 1, 2, 3, 4, 5, 6, 7, 8]),
+                None
+            );
+        }
+        assert_eq!(key_order_prefix(&[0x80, 1, 8, 1]), None);
+        assert_eq!(key_order_prefix(&[4, 0x81, 0x80, 8, 1]), None);
+        assert_eq!(key_order_prefix(&[2, 1, 1]), None);
+    }
+
+    /// A secondary index of one ascending `BINARY` column, and its rows by their keys.
+    struct Index {
+        pool: Pool,
+        tree: Tree,
+        rows: BTreeMap<Vec<u8>, (Col, i64)>,
+    }
+
+    impl Index {
+        fn of(rows: Vec<(Col, i64)>) -> Self {
+            let column = crate::types::KeyInfo {
+                sort_order: amphora_engine_parser::ast::SortOrder::Asc,
+                collation: crate::translate::collate::CollationSeq::Binary,
+                nulls_order: None,
+            };
+            let info = crate::types::IndexInfo {
+                key_info: [column; 2].into_iter().collect(),
+                has_rowid: true,
+                num_cols: 2,
+                ..Default::default()
+            };
+            let order = super::super::cursor::KeyOrder::index(Arc::new(info));
+            let pool = Pool::new(4_096);
+            let tree = Tree::create(&pool, order.comparator()).unwrap();
+            let mut index = Self {
+                pool,
+                tree,
+                rows: BTreeMap::new(),
+            };
+            for (column, rowid) in rows {
+                index.add(column, rowid);
+            }
+            index
+        }
+
+        fn add(&mut self, column: Col, rowid: i64) {
+            let key = index_key(&column, rowid);
+            self.tree
+                .put(&self.pool, &mut Descender::new(), &key, &[])
+                .unwrap();
+            self.rows.insert(key, (column, rowid));
+        }
+
+        /// The probe of `target`, as the engine makes it.
+        fn probe(&self, d: &mut Descender, target: &Col) -> SecondaryPrefixProbe {
+            let least = index_key(target, i64::MIN);
+            let target_ref = match target {
+                Col::Int(i) => SecondaryTarget::Int(*i),
+                Col::Text(t) => SecondaryTarget::Text(std::str::from_utf8(t).unwrap()),
+                other => panic!("no lookup of {other:?}"),
+            };
+            self.tree
+                .probe_secondary_unique_prefix_optimistic(
+                    &self.pool,
+                    d,
+                    target_ref,
+                    &least,
+                    |key| match self.rows.get(key) {
+                        None => panic!("matched against a key no row has"),
+                        Some((Col::Real(_), _)) if matches!(target, Col::Int(_)) => {
+                            PrefixMatch::Ambiguous
+                        }
+                        Some((column, rowid)) if column == target => PrefixMatch::Match(*rowid),
+                        Some(_) => PrefixMatch::NoMatch,
+                    },
+                )
+                .unwrap()
+        }
+
+        /// What the rows say of `target`: the rowid of its one row, or that it has none. `None`
+        /// when it has several, or equals a REAL: the probe may only fall back.
+        fn says(&self, target: &Col) -> Option<SecondaryPrefixProbe> {
+            let equal: Vec<_> = self
+                .rows
+                .values()
+                .filter(|(column, _)| column.order(target) == Order::Equal)
+                .collect();
+            match equal[..] {
+                [] => Some(SecondaryPrefixProbe::Absent),
+                [(column, rowid)] if column == target => {
+                    Some(SecondaryPrefixProbe::UniqueRowid(*rowid))
+                }
+                _ => None,
+            }
+        }
+
+        /// Probes each of `targets` on one reader: never an answer the rows don't give. How many it
+        /// answered of those the rows give one for.
+        fn check(&self, targets: &[Col]) -> (usize, usize) {
+            let mut d = Descender::new();
+            let (mut answered, mut sure) = (0, 0);
+            for target in targets {
+                let got = self.probe(&mut d, target);
+                match self.says(target) {
+                    Some(want) => {
+                        sure += 1;
+                        if got != SecondaryPrefixProbe::Fallback {
+                            assert_eq!(got, want, "{target:?}");
+                            answered += 1;
+                        }
+                    }
+                    None => assert_eq!(got, SecondaryPrefixProbe::Fallback, "{target:?}"),
+                }
+            }
+            (answered, sure)
+        }
+    }
+
+    fn shuffled<T>(mut items: Vec<T>) -> Vec<T> {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for i in (1..items.len()).rev() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            items.swap(i, (state % (i as u64 + 1)) as usize);
+        }
+        items
+    }
+
+    /// Do: look up every key, every gap, and past both ends of indexes over several levels, of
+    /// integers spread and dense, text told apart early, late, or only past eight bytes, in a
+    /// shuffled order of inserts. Expect: each key's one row or none, as the rows say
+    /// (`AC-NS.2.1`), and never a fall back: no writer runs and no key repeats.
+    #[test]
+    fn a_secondary_lookup_answers_as_the_rows_do() {
+        let spread = |i: u64| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 1) as i64;
+        let shapes: Vec<(&str, Vec<Col>)> = vec![
+            ("one leaf", (0..20).map(|i| Col::Int(i * 3)).collect()),
+            ("spread", (0..6_000).map(|i| Col::Int(spread(i))).collect()),
+            ("dense", (-3_000..3_000).map(|i| Col::Int(i * 2)).collect()),
+            (
+                "names",
+                (0..6_000)
+                    .map(|i| {
+                        Col::text(&format!(
+                            "{}-{:06x}",
+                            ["the", "agent", "quorum"][i % 3],
+                            i * 7
+                        ))
+                    })
+                    .collect(),
+            ),
+            (
+                "one prefix",
+                (0..3_000)
+                    .map(|i| Col::text(&format!("https://example.com/item/{i:06}")))
+                    .collect(),
+            ),
+        ];
+        for (shape, columns) in shapes {
+            let rows = columns.iter().cloned().zip(1..).collect::<Vec<_>>();
+            let index = Index::of(shuffled(rows));
+            let mut targets = columns.clone();
+            for column in &columns {
+                targets.push(match column {
+                    Col::Int(i) => Col::Int(i + 1),
+                    Col::Text(t) => Col::Text([&t[..], b"!"].concat()),
+                    other => other.clone(),
+                });
+            }
+            targets.extend([i64::MIN, i64::MAX].map(Col::Int));
+            targets.extend(["", "\u{10ffff}"].map(Col::text));
+            let targets = shuffled(targets);
+            let (answered, sure) = index.check(&targets);
+            assert_eq!((answered, sure), (targets.len(), targets.len()), "{shape}");
+        }
+    }
+
+    /// Do: look up integers and text in an index of every edge value at once, each twice over with
+    /// rows of its own, some repeated, many between. Expect: only what the rows say
+    /// (`AC-NS.2.1`): a key several rows have, or one equal to a REAL, always falls back.
+    #[test]
+    fn a_secondary_lookup_among_mixed_types_and_repeats_is_never_wrong() {
+        let mut rows: Vec<(Col, i64)> = Vec::new();
+        for (column, at) in edge_columns().into_iter().zip(0i64..) {
+            rows.push((column.clone(), 10 * at + 1));
+            if at % 3 == 0 {
+                rows.push((column, 10 * at + 2));
+            }
+        }
+        rows.extend((0..4_000).map(|i| (Col::Int(i * 1_000_003), 100_000 + i)));
+        rows.extend((0..4_000).map(|i| (Col::text(&format!("abcdefgh{i}")), 200_000 + i)));
+        let index = Index::of(shuffled(rows));
+        let targets: Vec<Col> = index
+            .rows
+            .values()
+            .map(|(column, _)| column.clone())
+            .chain((0..500).map(|i| Col::Int(i * 1_000_003 + 1)))
+            .filter(|column| match column {
+                Col::Int(_) => true,
+                Col::Text(t) => std::str::from_utf8(t).is_ok(),
+                _ => false,
+            })
+            .collect();
+        let reals = index
+            .rows
+            .values()
+            .filter(|(column, _)| matches!(column, Col::Real(_)))
+            .count();
+        let (answered, sure) = index.check(&shuffled(targets));
+        // Beside a REAL an integer's lookup can't tell whether it is alone, and falls back.
+        assert!(sure - answered <= reals, "{answered} answered of {sure}");
+        assert!(sure > 8_000, "{sure} lookups the rows answer");
+    }
+
+    /// Do: look keys up from two threads, each with a reader of its own, while a third inserts
+    /// thousands of them and splits the pages they route through. Expect: a key written before a
+    /// lookup began is found, or the lookup falls back; one never written is never found
+    /// (`AC-NS.2.1`); and with the writer done, the same readers find every key.
+    #[test]
+    fn a_secondary_lookup_beside_a_writer_never_misses_what_was_written_before_it() {
+        let index = Index::of(Vec::new());
+        let keys = shuffled((0..6_000i64).map(|i| i * 977).collect::<Vec<_>>());
+        let written = AtomicU64::new(0);
+        let probe = |d: &mut Descender, key: i64| {
+            let row = index_key(&Col::Int(key), key);
+            index
+                .tree
+                .probe_secondary_unique_prefix_optimistic(
+                    &index.pool,
+                    d,
+                    SecondaryTarget::Int(key),
+                    &index_key(&Col::Int(key), i64::MIN),
+                    |cell| {
+                        if cell == row {
+                            PrefixMatch::Match(key)
+                        } else {
+                            PrefixMatch::NoMatch
+                        }
+                    },
+                )
+                .unwrap()
+        };
+        std::thread::scope(|s| {
+            for reader in 0..2usize {
+                let (keys, written, probe) = (&keys, &written, &probe);
+                s.spawn(move || {
+                    let mut d = Descender::new();
+                    let mut at = reader;
+                    loop {
+                        let done = written.load(Ordering::Acquire) as usize;
+                        if done > 0 {
+                            at = (at + 7_919) % done;
+                            let key = keys[at];
+                            assert_ne!(probe(&mut d, key), SecondaryPrefixProbe::Absent, "{key}");
+                            assert!(!matches!(
+                                probe(&mut d, key + 1),
+                                SecondaryPrefixProbe::UniqueRowid(_)
+                            ));
+                        }
+                        if done == keys.len() {
+                            break;
+                        }
+                    }
+                    for &key in keys {
+                        assert_eq!(probe(&mut d, key), SecondaryPrefixProbe::UniqueRowid(key));
+                    }
+                });
+            }
+            let mut d = Descender::new();
+            for (n, &key) in (1u64..).zip(&keys) {
+                index
+                    .tree
+                    .put(&index.pool, &mut d, &index_key(&Col::Int(key), key), &[])
+                    .unwrap();
+                written.store(n, Ordering::Release);
+            }
+        });
+    }
+
+    /// Do: keep one reader through thousands of inserts that split the leaves and inner pages it
+    /// has routed through. Expect: every lookup between them answers as the rows do then
+    /// (`AC-NS.2.1`).
+    #[test]
+    fn a_secondary_readers_cached_prefixes_follow_splits() {
+        let mut index = Index::of(Vec::new());
+        let mut d = Descender::new();
+        let columns = shuffled((0..5_000i64).map(|i| i * 977).collect::<Vec<_>>());
+        for (n, &column) in columns.iter().enumerate() {
+            assert_eq!(
+                index.probe(&mut d, &Col::Int(column)),
+                SecondaryPrefixProbe::Absent
+            );
+            index.add(Col::Int(column), column);
+            for held in [column, columns[n / 2]] {
+                assert_eq!(
+                    index.probe(&mut d, &Col::Int(held)),
+                    SecondaryPrefixProbe::UniqueRowid(held)
+                );
+            }
+        }
+        for &column in &columns {
+            index.probe(&mut d, &Col::Int(column));
+        }
+        // Every inner page is held now: a separator's prefix, child and frame hint are 20 bytes,
+        // all of them counted as the reader's memory, and never a tree's worth of leaves.
+        let stats = index.tree.verify_structure(&index.pool).unwrap();
+        let separators = usize::try_from(stats.leaf_pages - 1).unwrap();
+        assert!(stats.height > 1 && separators > 20, "{stats:?}");
+        let held = d.heap_bytes();
+        assert!(
+            held >= 20 * separators,
+            "{held} bytes for {separators} separators"
+        );
+        assert!(
+            held < 8 * columns.len(),
+            "{held} bytes: a key's prefix each"
+        );
     }
 }

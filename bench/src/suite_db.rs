@@ -2426,6 +2426,153 @@ mod tests {
         }
     }
 
+    /// AC-NS.2.1, against SQLite 3.54.1: `WHERE indexed = ?` finds the same rows for values at the
+    /// edges of every type, in an index of each collation, descending and of two columns, through
+    /// one reader kept while rows are updated, deleted and put back beneath it.
+    #[test]
+    fn a_secondary_lookup_answers_as_sqlite_does_while_rows_change() {
+        use amphora::db::Db;
+
+        crate::vanilla::require_sqlite_version().unwrap();
+        let text = |s: &str| P::T(s.to_owned());
+        let mut values = vec![
+            P::N,
+            P::F(-0.0),
+            P::F(0.5),
+            P::F(-0.5),
+            P::F(3.0),
+            P::F(1e300),
+            P::F(-1e300),
+            P::F(9_007_199_254_740_992.0),
+            P::F(9.3e18),
+            P::B(vec![]),
+            P::B(vec![0]),
+            P::B(b"abc".to_vec()),
+            P::B(vec![0xff; 12]),
+        ];
+        for bits in [0u32, 1, 7, 8, 15, 16, 23, 24, 31, 32, 47, 48, 53, 62] {
+            let at = 1i64 << bits;
+            values.extend([at - 1, at, at + 1, -at - 1, -at, 1 - at].map(P::I));
+        }
+        values.extend([i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX].map(P::I));
+        values.extend(
+            [
+                "",
+                " ",
+                "a",
+                "A",
+                "a ",
+                "abc",
+                "ABC",
+                "abc  ",
+                "abcdefgh",
+                "ABCDEFGH",
+                "abcdefgh ",
+                "abcdefghi",
+                "abcdefghj",
+                "é",
+                "É",
+                "日本語",
+                "日本語の",
+                "😀😀😀",
+                "0",
+                "1",
+                "3.0",
+            ]
+            .map(text),
+        );
+        values.extend((0..4).map(|i| text(&format!("{}{i}", "shared/prefix/".repeat(5)))));
+        values.extend((0..1500i64).map(|i| P::I(i * 977 + 5)));
+        values.extend((0..1500).map(|i| text(&format!("abcdefgh{i:05}"))));
+        values.extend((0..40).map(|i| P::I(i % 8 + 100)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ours = Db::open_versioned(&dir.path().join("ours")).unwrap();
+        let reader = ours.opener()().unwrap();
+        let theirs = rusqlite::Connection::open_in_memory().unwrap();
+        let both = |sql: &str, params: &[P]| {
+            ours.query_owned(sql, params.iter().map(super::amphora_value), |_| Ok(true))
+                .unwrap();
+            super::sqlite_rows(&theirs, sql, params).unwrap();
+        };
+        let tables = [
+            ("plain", "v", "(v)"),
+            ("nocase", "v COLLATE NOCASE", "(v)"),
+            ("rtrim", "v COLLATE RTRIM", "(v)"),
+            ("descending", "v", "(v DESC)"),
+            ("composite", "v", "(v, w)"),
+        ];
+        for (table, column, index) in tables {
+            both(
+                &format!("CREATE TABLE {table}(id INTEGER PRIMARY KEY, {column}, w INTEGER)"),
+                &[],
+            );
+            both(&format!("CREATE INDEX {table}_v ON {table} {index}"), &[]);
+        }
+        let put = |nth: &dyn Fn(usize) -> bool| {
+            for (table, ..) in tables {
+                let sql = format!("INSERT INTO {table} VALUES (?1, ?2, ?3)");
+                both("BEGIN", &[]);
+                // Inserted far from the index's order, so its pages split all over.
+                for n in (0..values.len()).map(|n| n * 1_009 % values.len()) {
+                    if nth(n) {
+                        both(
+                            &sql,
+                            &[P::I(n as i64), values[n].clone(), P::I(n as i64 * 3)],
+                        );
+                    }
+                }
+                both("COMMIT", &[]);
+            }
+        };
+        let compare = |when: &str| {
+            let mut found = 0;
+            for (table, ..) in tables {
+                let sql = format!("SELECT id, w FROM {table} WHERE v = ?1");
+                for wanted in &values {
+                    let mut got: Vec<(i64, i64)> = Vec::new();
+                    reader
+                        .query_owned(&sql, [super::amphora_value(wanted)], |r| {
+                            got.push((r.get::<i64>(0).unwrap(), r.get::<i64>(1).unwrap()));
+                            Ok(true)
+                        })
+                        .unwrap();
+                    let mut stmt = theirs.prepare_cached(&sql).unwrap();
+                    let mut want = stmt
+                        .query_map([super::sqlite_value(wanted)], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                        })
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap();
+                    got.sort_unstable();
+                    want.sort_unstable();
+                    assert_eq!(got, want, "{when}: {table} WHERE v = {wanted:?}");
+                    found += want.len();
+                }
+            }
+            found
+        };
+        assert_eq!(compare("empty"), 0);
+        put(&|_| true);
+        let loaded = compare("loaded");
+        assert!(loaded > values.len() * tables.len(), "{loaded} rows found");
+        for (table, ..) in tables {
+            both(
+                &format!("UPDATE {table} SET v = v || 'x', w = w + 1 WHERE id % 5 = 0"),
+                &[],
+            );
+            both(&format!("UPDATE {table} SET v = id WHERE id % 11 = 0"), &[]);
+        }
+        compare("updated");
+        for (table, ..) in tables {
+            both(&format!("DELETE FROM {table} WHERE id % 3 = 0"), &[]);
+        }
+        compare("deleted");
+        put(&|n| n % 3 == 0);
+        compare("put back");
+    }
+
     #[test]
     fn amphora_pg_opens_runs_lifecycle_and_reuses_real_postgres_dialect_db() {
         let dir = tempfile::tempdir().unwrap();
