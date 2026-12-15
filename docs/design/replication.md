@@ -5455,6 +5455,36 @@ or measured in W29A (see the lane report); the rule above needs no new measure.
     p99 still 115 ms, the last write ending 285 ms past the window (`probe_r.log`). A probe with five windows of
     warm-up stopped at three groups: three writers' warm-up commits returned `Replica(UnknownOutcome)`
     (`probe_r5.log`), not diagnosed.
+  - *Measured (W33A): the reach's slow start is inside the window.* A trace of role changes, quiet spells and each
+    follower's durable writes (its reach, its log's end, what it answered;
+    `~/.astack/amphora/logging/metrics/w33a_fix_n9_reach/scale_diag_1.log`, `scale_diag_1.summary.txt`) shows nine
+    groups' followers answering every entry they hold from memory (`answered` = `through` = the log's end), while
+    their reach doubles once per durable write inside the measured window: 8 to 512 in its last 0.5 s at one
+    follower, whose durable writes came 44-280 ms apart. The trace's prints sat on each follower's path to its held answer and slowed the class
+    about fivefold (one group 1,258-1,356 commits/s against 6,254-8,513 without them), so its order of events holds
+    and its rates don't.
+  - *Tried and rejected (W33A): a reach grown to the rate its promise's entries came.* Where the log reached the
+    promise that served, the reach became the greater of twice itself and what the period would have brought at the
+    rate that promise's entries came, timed in the member's ticks (red-first: the promise stated at 10 read 26, the
+    doubling, where the rate gave 36; hyper-raft lib 212/212). Nine groups still fell below one, 3 of 3: 2,051, 2,329
+    and 3,905 commits/s (p99 202, 184 and 156 ms) against 6,254, 8,513 and 6,748 (`scale_fix.log`). The owner's tick
+    pace follows the flushes it measures (`database/pace.rs`), so a contended period spans few ticks and the rate
+    comes out near the doubling. Not kept (`rejected-rate-reach.patch`).
+  - *`Replica(UnknownOutcome)` (W33A): leaders stepped down by their quorum check, with no fault injected.* Replaying
+    `probe_r5` (five windows of warm-up, the same prints, `probe_r5_replay_{1,2}.log`), each run saw three leaders step
+    down at their quorum check (`MsgCheckQuorum`, an election timeout of 20 ticks without a quorum heard), two or three
+    groups within 0.6 s, while those groups' followers campaigned after 32-34 ticks without hearing their leader:
+    every member kept ticking while messages between them stopped for an election timeout. Each step-down ended a
+    write pending across the term change (`changed_term`). A write still `Proposed` at that point answers
+    `UnknownOutcome`; these three were not, so the test passed on. Why messages between members stopped for that long
+    is not traced. Once warmed for those 3 s, nine groups outran one in one replay (10,477 against 9,599 commits/s,
+    p99 1.3 ms) and not in the other (6,760 against 9,357), where the step-downs fell in the nine groups' warm-up.
+  - *Where `UnknownOutcome` comes from, and the same load without the long warm-up (W33A).* A write answers it from
+    the owner's pending-write check (`Actor`, the `Phase::Proposed` arm) when its term or leader moved, or a snapshot
+    covered its chained index without its context; the warm-up's 30 s deadline rules out expiry. `replicated.rs`
+    answers it only through `unknown()`; `database.rs` also does when a submitted write's reply closes unanswered.
+    Three groups writing fresh keys for an 8 s window, twice, ran at 20,836 and 20,365 commits/s (166,702 and 163,006
+    commits, p99 3.4-3.5 ms) with no unknown outcome and no election after setup (`n3_light_8s_{1,2}.log`).
   - *Open: a choice about the guarantee, or about the test.* The contended flush every follower owes after a quiet
     spell, before it answers from memory, remains: 156-690 ms at 27 logs on one drive, about 10 ms at 3, and each
     doubling of the reach after it waits another. Lifting it means keeping a promise past the log through a quiet
