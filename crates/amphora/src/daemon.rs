@@ -8797,18 +8797,17 @@ mod control_tests {
             let blocker = root.join("socket-location");
             std::fs::write(&blocker, b"a regular file").unwrap();
 
-            let mut invalid_dirs = vec![blocker];
+            #[cfg(not(unix))]
+            let invalid_dirs = vec![blocker];
             #[cfg(unix)]
-            {
+            let invalid_dirs = {
                 use std::os::unix::fs::PermissionsExt as _;
                 let ro_dir = root.join("ro_socket_dir");
                 std::fs::create_dir_all(&ro_dir).unwrap();
                 std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-                invalid_dirs.push(ro_dir);
-
                 let overlong = root.join("a".repeat(120));
-                invalid_dirs.push(overlong);
-            }
+                vec![blocker, ro_dir, overlong]
+            };
 
             let before = recursive_inventory(root);
             for bad_dir in &invalid_dirs {
@@ -9132,6 +9131,7 @@ mod control_tests {
 
     /// `spec` started on each engine a daemon opens `state.db` on: the versioned storage, the
     /// store, and the replica of a group of one voter.
+    #[cfg(unix)]
     fn start_on_each_engine(
         spec: impl Fn(&str) -> ServerSpec,
     ) -> [(&'static str, anyhow::Result<()>); 3] {
