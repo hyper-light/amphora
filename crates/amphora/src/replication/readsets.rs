@@ -230,6 +230,80 @@ pub(crate) enum Wrote {
     Opaque,
 }
 
+/// [`Wrote`], borrowed from where it is kept: a log entry already read, or a write still in line.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Says<'a> {
+    Empty,
+    Delta {
+        ops: &'a [Op],
+        header_delta: Option<HeaderDelta>,
+    },
+    Opaque,
+}
+
+impl<'a> From<&'a Wrote> for Says<'a> {
+    fn from(wrote: &'a Wrote) -> Self {
+        match wrote {
+            Wrote::Empty => Self::Empty,
+            Wrote::Delta { ops, header_delta } => Self::Delta {
+                ops,
+                header_delta: *header_delta,
+            },
+            Wrote::Opaque => Self::Opaque,
+        }
+    }
+}
+
+/// `wrote`, each with its index in the log, borrowed for a check ([`RebaseContext`]).
+pub(crate) fn said(wrote: &[(u64, Wrote)]) -> Vec<(u64, Says<'_>)> {
+    wrote
+        .iter()
+        .map(|(index, wrote)| (*index, wrote.into()))
+        .collect()
+}
+
+impl Wrote {
+    /// The bytes its operations hold in memory.
+    pub(crate) fn held_bytes(&self) -> usize {
+        match self {
+            Self::Delta { ops, .. } => ops_bytes(ops),
+            Self::Empty | Self::Opaque => 0,
+        }
+    }
+}
+
+impl From<Write> for Wrote {
+    /// What the write's entry says it wrote ([`wrote`]), its operations moved out of it.
+    fn from(write: Write) -> Self {
+        if write.locked {
+            return Self::Opaque;
+        }
+        let mut ops = write.ops;
+        for step in write.later.into_iter().rev() {
+            ops.extend(step.ops);
+        }
+        Self::Delta {
+            ops,
+            header_delta: write.header_delta,
+        }
+    }
+}
+
+/// The bytes `ops` hold in memory.
+fn ops_bytes(ops: &[Op]) -> usize {
+    ops.iter().fold(0, |bytes, op| {
+        let held = match op {
+            Op::Put { key, value, .. } => key.capacity().saturating_add(value.capacity()),
+            Op::Remove { key, .. } | Op::EscrowAdd { key, .. } => key.capacity(),
+            Op::Ordered { order, .. } => order.capacity(),
+            Op::Made { .. } | Op::Dropped { .. } | Op::Header(_) | Op::EpochSeal { .. } => 0,
+        };
+        bytes
+            .saturating_add(std::mem::size_of::<Op>())
+            .saturating_add(held)
+    })
+}
+
 /// A decoded `amphora.delta.v2\0` write eligible for OCC/Escrow log-order rebasing.
 #[derive(Debug)]
 pub(crate) struct Write {
@@ -239,7 +313,8 @@ pub(crate) struct Write {
     pub(crate) escrow_specs: Vec<EscrowSpec>,
     pub(crate) orig_schema_cookie: u32,
     pub(crate) read_set: LogicalReadSet,
-    /// Its later steps, each a write of its own with its own base; `ops` are the first's.
+    /// Its later steps, the last first, each a write of its own with its own base; `ops` are the
+    /// first's.
     pub(crate) later: Vec<Write>,
     /// Byte offset of the 16-byte fixed little-endian `(base_index, base_term)` pair inside the
     /// raw (possibly `closed::stamp`-wrapped) entry slice.
@@ -247,6 +322,9 @@ pub(crate) struct Write {
     /// True for lock-stamped deltas (no OCC read set): may advance only across [`Wrote::Empty`]
     /// entries (e.g. pre-jump `PitrClose` or election no-ops), never across data deltas.
     empty_only: bool,
+    /// A lock-stamped delta: its apply writes more than its operations say, so no write behind it
+    /// is checked past it.
+    locked: bool,
 }
 
 impl Write {
@@ -264,8 +342,14 @@ impl Write {
         if base_offset.checked_add(16)? > data.len() {
             return None;
         }
-        let prepared = super::Prepared::decode(inner).ok()?;
-        let (empty_only, read_set) = match (prepared.lock.is_some(), prepared.read_set) {
+        Self::of(super::Prepared::decode(inner).ok()?, base_offset)
+    }
+
+    /// What `prepared` says once its entry holds its base at `base_offset`; none where its steps
+    /// count more operations than it holds.
+    pub(crate) fn of(prepared: super::Prepared, base_offset: usize) -> Option<Self> {
+        let locked = prepared.lock.is_some();
+        let (empty_only, read_set) = match (locked, prepared.read_set) {
             (false, Some(read_set)) => (false, read_set),
             _ => (true, LogicalReadSet::default()),
         };
@@ -286,6 +370,7 @@ impl Write {
                 later: Vec::new(),
                 base_offset,
                 empty_only,
+                locked,
             });
         }
         Some(Self {
@@ -301,40 +386,99 @@ impl Write {
             later,
             base_offset,
             empty_only,
+            locked,
         })
+    }
+
+    /// What it writes, a part for each of its steps in the order of its entry's operations.
+    pub(crate) fn says(&self) -> impl Iterator<Item = Says<'_>> {
+        std::iter::once(self)
+            .chain(self.later.iter().rev())
+            .map(|step| {
+                if step.locked {
+                    Says::Opaque
+                } else {
+                    Says::Delta {
+                        ops: &step.ops,
+                        header_delta: step.header_delta,
+                    }
+                }
+            })
+    }
+
+    /// The bytes it holds in memory.
+    pub(crate) fn held_bytes(&self) -> usize {
+        std::iter::once(self)
+            .chain(&self.later)
+            .fold(0, |bytes, step| {
+                let keys = step
+                    .read_set
+                    .read_keys
+                    .iter()
+                    .fold(0usize, |bytes, (_, key)| {
+                        bytes
+                            .saturating_add(std::mem::size_of::<(u64, Vec<u8>)>())
+                            .saturating_add(key.capacity())
+                    });
+                let ranges = step
+                    .read_set
+                    .read_ranges
+                    .iter()
+                    .fold(0usize, |bytes, range| {
+                        bytes
+                            .saturating_add(std::mem::size_of::<WireReadRange>())
+                            .saturating_add(range.start.as_ref().map_or(0, Vec::capacity))
+                            .saturating_add(range.end.as_ref().map_or(0, Vec::capacity))
+                    });
+                let specs = step.escrow_specs.iter().fold(0usize, |bytes, spec| {
+                    bytes
+                        .saturating_add(std::mem::size_of::<EscrowSpec>())
+                        .saturating_add(spec.key.capacity())
+                });
+                bytes
+                    .saturating_add(std::mem::size_of::<Self>())
+                    .saturating_add(ops_bytes(&step.ops))
+                    .saturating_add(keys)
+                    .saturating_add(ranges)
+                    .saturating_add(specs)
+            })
     }
 
     /// Returns a copy of `data` with its fixed 16-byte `(base_index, base_term)` updated to `to`
     /// in place (preserving length and any enclosing `closed::stamp`).
     pub(crate) fn rebased(&self, data: &[u8], to: Point) -> Option<Vec<u8>> {
-        let end = self.base_offset.checked_add(16)?;
-        if end > data.len() {
-            return None;
-        }
         let mut bytes = data.to_vec();
-        let target = bytes.get_mut(self.base_offset..end)?;
+        self.move_to(&mut bytes, to)?;
+        Some(bytes)
+    }
+
+    /// Writes `to` as the base of this write's entry `data`, in place; none where `data` ends
+    /// before it.
+    pub(crate) fn move_to(&self, data: &mut [u8], to: Point) -> Option<()> {
+        let end = self.base_offset.checked_add(16)?;
+        let target = data.get_mut(self.base_offset..end)?;
         let (idx_dst, term_dst) = target.split_at_mut(8);
         idx_dst.copy_from_slice(&to.index.to_le_bytes());
         term_dst.copy_from_slice(&to.term.to_le_bytes());
-        Some(bytes)
+        Some(())
     }
 
     /// Checks whether this write's non-escrow reads/writes are untouched by a single intervening
     /// entry `wrote`, at `index` in the log. (Escrow validation across the full intervening log
     /// slice is performed by [`validate_rebase`].)
-    pub(crate) fn untouched_by(
+    pub(crate) fn untouched_by<'w>(
         &self,
         index: u64,
-        wrote: &Wrote,
+        wrote: impl Into<Says<'w>>,
         internal_trees: &[u64],
         is_byte_order: &impl Fn(u64) -> bool,
     ) -> bool {
-        match wrote {
-            Wrote::Empty => true,
-            Wrote::Opaque => false,
-            Wrote::Delta { .. } if self.empty_only => false,
-            Wrote::Delta { ops, header_delta } => {
-                self.disjoint_from_delta(ops, *header_delta, internal_trees, is_byte_order)
+        match wrote.into() {
+            Says::Empty => true,
+            Says::Opaque => false,
+            Says::Delta { .. } if self.empty_only => false,
+            Says::Delta { ops, header_delta } => {
+                self.disjoint_from_delta(ops, header_delta, internal_trees, is_byte_order)
                     && self
                         .later
                         .iter()
@@ -342,7 +486,7 @@ impl Write {
                         .all(|step| {
                             step.disjoint_from_delta(
                                 ops,
-                                *header_delta,
+                                header_delta,
                                 internal_trees,
                                 is_byte_order,
                             )
@@ -492,8 +636,9 @@ impl Write {
 pub(crate) struct RebaseContext<'a, FByte, FRow> {
     pub(crate) orig_base_index: u64,
     pub(crate) applied_index: u64,
-    pub(crate) intervening: &'a [(u64, Wrote)],
-    pub(crate) prior_unapplied: &'a [(u64, Wrote)],
+    /// What was written after the writes' snapshot, by index, a part for each step of a write.
+    pub(crate) intervening: &'a [(u64, Says<'a>)],
+    pub(crate) prior_unapplied: &'a [(u64, Says<'a>)],
     pub(crate) internal_trees: &'a [u64],
     pub(crate) is_byte_order: FByte,
     /// The unique indexes the writes put entries in, by tree, whose entries end in their row's
@@ -522,7 +667,7 @@ where
     // Nor is it known what an index made or changed there keeps unique. A table's tree has no order.
     let mut unapplied_indexes: BTreeSet<u64> = BTreeSet::new();
     for (_, wrote) in ctx.prior_unapplied.iter().chain(ctx.intervening.iter()) {
-        if let Wrote::Delta { ops, .. } = wrote {
+        if let Says::Delta { ops, .. } = *wrote {
             for op in ops {
                 if let Op::Made { tree } | Op::Dropped { tree } | Op::Ordered { tree, .. } = op
                     && !unapplied_order_trees.contains(tree)
@@ -539,11 +684,11 @@ where
         |tree: u64| !unapplied_order_trees.contains(&tree) && (ctx.is_byte_order)(tree);
 
     for (index, wrote) in ctx.intervening {
-        if matches!(wrote, Wrote::Opaque) {
+        if matches!(wrote, Says::Opaque) {
             return false;
         }
         if writes.iter().any(|write| {
-            !write.untouched_by(*index, wrote, ctx.internal_trees, &effective_byte_order)
+            !write.untouched_by(*index, *wrote, ctx.internal_trees, &effective_byte_order)
         }) {
             return false;
         }
@@ -556,12 +701,12 @@ where
     let mut all_intervening_ops: Vec<&Op> = Vec::new();
     let mut all_intervening_headers: Vec<HeaderDelta> = Vec::new();
     for (_, wrote) in ctx.intervening {
-        if let Wrote::Delta { ops, header_delta } = wrote {
+        if let Says::Delta { ops, header_delta } = *wrote {
             for op in ops {
                 all_intervening_ops.push(op);
             }
             if let Some(delta) = header_delta {
-                all_intervening_headers.push(*delta);
+                all_intervening_headers.push(delta);
             }
         }
     }
@@ -607,7 +752,7 @@ where
 /// Each step's own keys are sorted once, so the cost is `(own + intervening) * log own`.
 fn claims_a_taken_key(
     writes: &[Write],
-    intervening: &[(u64, Wrote)],
+    intervening: &[(u64, Says<'_>)],
     unique: &BTreeMap<u64, IndexInfo>,
     unapplied_indexes: &BTreeSet<u64>,
 ) -> bool {
@@ -615,9 +760,9 @@ fn claims_a_taken_key(
         intervening
             .iter()
             .filter(move |(index, _)| since.is_none_or(|since| *index > since))
-            .filter_map(|(_, wrote)| match wrote {
-                Wrote::Delta { ops, .. } => Some(ops),
-                Wrote::Empty | Wrote::Opaque => None,
+            .filter_map(|(_, wrote)| match *wrote {
+                Says::Delta { ops, .. } => Some(ops),
+                Says::Empty | Says::Opaque => None,
             })
             .flatten()
             .filter_map(move |op| match op {
@@ -745,7 +890,7 @@ where
             if *idx <= ctx.applied_index {
                 continue;
             }
-            if let Wrote::Delta { ops, .. } = wrote {
+            if let Says::Delta { ops, .. } = *wrote {
                 for op in ops {
                     if let Op::EscrowAdd {
                         tree,
@@ -784,10 +929,10 @@ where
     } else {
         let mut base_record = (ctx.read_applied_row)(spec.tree, &spec.key);
         for (_, wrote) in ctx.prior_unapplied {
-            let ops = match wrote {
-                Wrote::Empty => continue,
-                Wrote::Opaque => return false,
-                Wrote::Delta { ops, .. } => ops,
+            let ops = match *wrote {
+                Says::Empty => continue,
+                Says::Opaque => return false,
+                Says::Delta { ops, .. } => ops,
             };
             for op in ops {
                 match op {
@@ -1023,6 +1168,7 @@ mod tests {
             later: Vec::new(),
             base_offset: 0,
             empty_only: false,
+            locked: false,
         }
     }
 
@@ -1242,7 +1388,7 @@ mod tests {
             &RebaseContext {
                 orig_base_index: 1,
                 applied_index: 1,
-                intervening: &intervening_ok,
+                intervening: &said(&intervening_ok),
                 prior_unapplied: &[],
                 internal_trees: &[],
                 is_byte_order: byte_order,
@@ -1281,7 +1427,7 @@ mod tests {
             &RebaseContext {
                 orig_base_index: 1,
                 applied_index: 1,
-                intervening: &intervening_where_fail,
+                intervening: &said(&intervening_where_fail),
                 prior_unapplied: &[],
                 internal_trees: &[],
                 is_byte_order: byte_order,
@@ -1315,7 +1461,7 @@ mod tests {
             &RebaseContext {
                 orig_base_index: 1,
                 applied_index: 1,
-                intervening: &intervening_put,
+                intervening: &said(&intervening_put),
                 prior_unapplied: &[],
                 internal_trees: &[],
                 is_byte_order: byte_order,
@@ -1354,7 +1500,7 @@ mod tests {
             &RebaseContext {
                 orig_base_index: 1,
                 applied_index: 1,
-                intervening,
+                intervening: &said(intervening),
                 prior_unapplied: &[],
                 internal_trees: &[],
                 is_byte_order: |tree| tree == 10,

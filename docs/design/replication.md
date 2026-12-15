@@ -541,6 +541,7 @@ goes, and its host reads the counts through `ReplicaHandle::counters`, a plain s
 | `amphora_replica_flush_seconds` | histogram | each flush the flushing thread completed, timed on that thread (a failed flush fences the owner, so none is counted); buckets of at most 62.5 µs · 2^i, 62.5 µs to 16.384 s (19 bounds), then the rest |
 | `amphora_replica_commits_total{quorum}` | counter | entries the member committed as leader, by the quorum that committed each first: `held` or `classic`; leader only, so a follower's stays at 0 |
 | `amphora_replica_batch_writes` | histogram | writes proposed together in one replicated batch (`Actor::decide_back`, when `propose_entries` succeeds); buckets of at most 2^i writes from 1 to 8,192 (14 finite bounds derived from the append page format ceiling), then the rest |
+| `amphora_replica_wave_seconds{part}` | histogram | each wave of PostgreSQL writes the member proposed together as leader, by part: `line` (its first write sealed to the wave proposed), `quorum` (proposed to the leader finding it committed) and `apply` (from there to its writes answered); on the flush's buckets ("Decision (W46B)") |
 
 - The names are the Kiln Metrics agent's agreement (kiln agent 01a14bf7, message key
   `amphora-class-metrics/names/v1`, 2026-11-06): "Agreed on all three names, with one change to (2)'s buckets".
@@ -559,10 +560,10 @@ goes, and its host reads the counts through `ReplicaHandle::counters`, a plain s
 - Labels: Amphora adds only `quorum`, two values. The host adds its own: kiln adds `db`, the record family's
   name (a fixed, small set: one kiln holds several replicated databases, and a sum by machine would hide which
   one is behind), and its machine labels. `amphora start` adds the same `db`: `state` and `postgres`, its two databases'
-  file names. Its `/metrics` serves every counter and gauge of `meter::REPLICA_METRICS`
-  (`metrics_http::render_replicas`), so the backlog, commits, quorum patience and refused gaps below read its scrape. It
-  doesn't serve the three histograms: the panels of flush seconds, checkpoint seconds and proposed batch size read a
-  host that exports `ReplicaHandle::counters` whole, as kiln does.
+  file names. Its `/metrics` serves every family of `meter::REPLICA_METRICS`, histograms among them
+  (`metrics_http::render_replicas`), so every panel below reads its scrape.
+- `amphora_replica_wave_seconds` adds `part`, three values (`meter::WavePart`). Its name and help are still to be
+  agreed with Kiln Metrics.
 
 Dashboard row **Amphora replicated class**, one panel each, in PromQL (any host's form) and in kiln's own
 queries. kiln carries it as a group of a built-in "Stores" dashboard (crates/kiln/src/observe/dashboards.rs) and
@@ -577,6 +578,7 @@ in its Grafana overview (deploy/grafana/dashboards/kiln-overview.json):
 | Answer gaps refused for the patience, their voter suspected | `sum by (db) (rate(amphora_replica_quorum_patience_refused_total[5m]))` | `sum:amphora_replica_quorum_patience_refused_total{$host} by {db}.as_count()` |
 | Proposed batch size (writes) p50 / p99 | `histogram_quantile(0.5, sum by (le, db) (rate(amphora_replica_batch_writes_bucket[5m])))` and `histogram_quantile(0.99, sum by (le, db) (rate(amphora_replica_batch_writes_bucket[5m])))` | `p50:` and `p99:amphora_replica_batch_writes{$host} by {db}` |
 | Proposed batches/s | `sum by (db) (rate(amphora_replica_batch_writes_count[5m]))` | `count:amphora_replica_batch_writes{$host} by {db}` |
+| A PostgreSQL wave's parts, seconds p50 / p99 | `histogram_quantile(0.5 / 0.99, sum by (le, db, part) (rate(amphora_replica_wave_seconds_bucket[5m])))` | `p50:` and `p99:amphora_replica_wave_seconds{$host} by {db,part}` |
 
 Its tests: the counts a host reads, through a held flush and the flushing thread's, and in the persisted class its
 own thread's flushes and no held commit (`the_replicated_class_counts_its_backlog_flushes_and_commits`); the buckets
@@ -4163,7 +4165,7 @@ Live 3-node loopback `sample` profiles on `52f453d9` showed four avoidable walls
 - **O(lanes) `storage_redo_bytes` + cached `Flushing` byte counter (`crates/amphora/src/database/replicated.rs`):** `storage_redo_bytes()` now sums `disk.len(File::Redo { lane, turn })` over active redo lanes via `storage.active_disk()` without reading, hashing, or decompressing frames, and `Flushing` refreshes the cached total off-thread after each flush/checkpoint so `Actor::flush()` runs lock-free on the hot path.
 - **Direct `Op::Put` metadata encoding + `StateMachine::apply_batch` (`crates/amphora/src/replication.rs`):** `Machine` caches `MetaRoots { replica, closed, pitr_state }` and `conf_encoded` (refreshed on open/seed/install/configuration/schema change) and encodes the three single-row (`id = 1`) metadata updates directly via `rowid_key(1)` + `ImmutableRecord::from_values` (byte-for-byte identical to SQL `INSERT OR REPLACE`). `StateMachine::apply_batch` reuses one `Vec<Op>` buffer, preserves exact per-entry `raft_index = Some(at.index)` for PITR `RecoveryCut::RaftIndex`, and publishes `publish_read_point` once at batch end.
 - **Coalesced `Input::ReadIndex` + trimmed PG non-reading barriers (`crates/amphora/src/database/replicated.rs`, `crates/amphora/src/postgres/execute.rs`):** `read_index_waiters` maps one Raft read context to `Vec<ReadIndexWaiter>`, draining consecutive ready `ReadIndex` inputs onto one quorum heartbeat round (preserving strict linearizability because the heartbeat starts after every coalesced waiter arrived). `postgres/execute.rs` skips `ReadIndex` for pure single-statement transaction control (`BEGIN`/`COMMIT`/`ROLLBACK`), `Bind` of prepared `PairedKind::Dml | PairedKind::Txn`, and `Execute` of portals with `!runs_at_execute`.
-- **Natural group-committed `Input::ProposePgPrepared` with single-pass incremental rebase (`crates/amphora/src/database/replicated.rs`):** leader `ProposePgPrepared` starts immediately with zero wait when idle (`!leader_log_busy()`) and accumulates FIFO in `waiting` while the leader Raft log flushes. In the replicated class it accumulates only until the wave ahead commits ("Decision (W37A)"). `propose_pg_batch` drains ready PG commits up to `BatchRoom`, loads intervening Raft log entries at most once per batch, incrementally rebases disjoint writes against both log and in-batch staged deltas, preserves atomic `spent_pg_next_oid` floors on conflict, and submits the entire wave in one `propose_entries` call (`1` Raft flush + `1` `MsgAppend`).
+- **Natural group-committed `Input::ProposePgPrepared` with single-pass incremental rebase (`crates/amphora/src/database/replicated.rs`):** leader `ProposePgPrepared` starts immediately with zero wait when idle (`!leader_log_busy()`) and accumulates FIFO in `waiting` while the leader Raft log flushes. In the replicated class it accumulates only until the wave ahead commits ("Decision (W37A)"). `propose_wave` takes ready PG commits up to `BatchRoom`, reads each intervening Raft log entry at most once ("Decision (W46B)"), rebases disjoint writes against both log and in-batch staged deltas, preserves atomic `spent_pg_next_oid` floors on conflict, and submits the entire wave in one `propose_entries` call (`1` Raft flush + `1` `MsgAppend`).
 - **Actor drain claim cache (`crates/amphora/src/database/replicated.rs`):** caches passing `claim_refused` validations across identical `application` claims within one `Actor::drain()` pass at the same applied snapshot.
 
 ### Evidence
@@ -5036,7 +5038,7 @@ transaction").
   members, load average 5.3 to 6.6: no transaction ended with this decision's message. `tpcb_like` ended 0 of
   1,581, 2 of 1,608 and 1 of 1,525 in 40001 and `simple_update` 3 of 2,110, every one at `END` with "the database
   advanced since preparation": the base fence (`on_base` in `replication.rs`), which the leader leaves on a write
-  it can't move to the log's tip in `propose_pg_batch`: one whose read set a write committed after its base
+  it can't move to the log's tip in `check_pg_writes`: one whose read set a write committed after its base
   touched (`readsets::validate_rebase`), or whose base or schema the log no longer holds. Both scripts update an
   account and then read it back, and 32 clients draw the account from 100,000; with each client's account drawn
   from a range of its own (`disjoint_probe.py`, `aid = client_id * 3000 + random(1, 3000)`, the branch and teller
@@ -5903,7 +5905,7 @@ their promises standing and never elected again, the outage "Decision (W39A)" cl
   every sender is gone. A session holds its `PgReplica` behind one `Arc` of its own, so a statement counts on no line
   another session writes.
 - **A batch keeps one line of what its log's entries and its own earlier writes wrote, by index**, and each write's check
-  borrows its run of it (`Actor::propose_pg_batch`). What is checked is unchanged.
+  borrows its run of it (`Actor::check_pg_writes`). What is checked is unchanged.
 - **Nothing a PostgreSQL session asks is refused for want of room in the log**: a read's barrier, an OID floor and a write,
   on a leader or a follower, wait in line for it, each to its own deadline (`Actor::receive`, `takes_pg_writes`). The owner
   compacts at once while its log stalls, and its step after that takes them up.
@@ -6132,3 +6134,101 @@ syscalls and splitting length prefixes from payloads under `TCP_NODELAY`.
 - Any leader flip or `"outcome unknown across leadership change"` failure during repeated
   `pgbench -i -s 1` loads on a healthy 3-node cluster.
 - Any increase in standalone idle RSS (`>= 25 MiB` at 1M fds) or idle CPU (`> 0.000%`).
+
+## Decision (W46B): a session seals its write, and the floor asks when its answer can change (2026-12-15, CP-T1.8, AC-T1.8.3, AC-T1.8.5)
+
+### What was wrong
+
+A PostgreSQL leader puts one wave of commits out at a time ("Decision (W37A)"), so what its owner does between hearing
+that a wave committed and sending the next is added to every commit. A profile of the owner on W40A's trial build (616
+samples, 64 clients, `simple_update`) had it:
+
+- **plan the application floor's SQL, 8.6% of its time.** The floor's keeper looked again whenever the applied index
+  moved, and stops for good only once joins are tracked, which needs a bound application. No PostgreSQL daemon binds
+  one, so each wave planned look-ups in tables that don't exist;
+- **propose the next wave, 12.2%.** It copied and encoded each write, decoded it twice, freed its session's overlay, and
+  read and decoded again what the log's entries wrote since the writes' snapshots.
+
+And nothing said where a wave's own time went: W40A patched a build to learn it.
+
+### The decision
+
+- **A wave's parts are timed** (`amphora_replica_wave_seconds{part}`, "Metrics").
+- **The floor's keeper looks when its answer can change.** `Machine::changes` counts every applied entry and image but an
+  entry of plain row writes: one whose operations only put or take away rows, of no bookkeeping or floor table and
+  not of the schema's. The keeper compares that count. The end of a floor session and a newly bound application have
+  it look at once, as before, and after a look that failed it looks again when the next entry is applied.
+- **The session seals its write** (`replication::Sealed`, made in `ReplicaHandle::propose_pg_prepared_async`): the log entry,
+  built once from the operations in hand, and what that entry says. Its overlay is dropped there too. The owner checks the
+  second and logs the first; `Sealed::place` writes the entry's 8-byte time and 16-byte base in place, and nothing else
+  changes either. The command queue is charged the entry's capacity and the decoded write. A write made over another image
+  than the group's is refused `40001` alone, where its apply would fence every member.
+- **A leader keeps what it proposed** (`Checked::wrote`): what each entry of its log wrote, back to the oldest snapshot of
+  the last wave, charged to `Use::Caches`. A wave it proposed moves in as it goes, so only other entries are read, each
+  once. Where the budget has no room it is let go, and read again when a check needs it.
+- **One path for every wave** (`Actor::propose_wave`): the writes stay in line until they are placed, and one that the room of
+  a batch leaves behind keeps its verdict while the line, the log's end and the term stand (`Actor::check_pg_writes`). A
+  wave of one takes it too, and a follower forwards a write as its session sealed it.
+
+### What was measured and not kept
+
+**The next wave checked while the last is out, and sent before the last is applied.** Built on the above, with the one-wave
+rule kept, and correct in every test. The waves got smaller, as "Decision (W18A)" and "Decision (W40A)" had found of other
+ways to wait less, and transactions hardly moved. Medians of the rounds below, against the build without it:
+
+| cell | writes a wave | waves | transactions a second | p (Mann-Whitney) |
+|---|---|---|---|---|
+| TCP `simple_update`, 1 client | 1.0 -> 1.0 | | 3,656 -> 3,520 | 0.23 |
+| TCP `simple_update`, 32 | 6.1 -> 5.0 | +23% | 16,405 -> 16,898 | 0.58 |
+| TCP `simple_update`, 64 | 11.1 -> 7.9 | +41% | 18,160 -> 18,582 | 0.69 |
+| Unix socket `simple_update`, 32 | 7.6 -> 5.4 | +45% | 19,184 -> 19,934 | 0.58 |
+| `--pg-shm` `simple_update`, 32 | 11.3 -> 7.6 | +55% | 21,189 -> 21,757 | 0.69 |
+| TCP `tpcb_like`, 32 | 5.9 -> 5.1 | +28% | 11,417 -> 12,895 | 0.13 |
+
+The bar was 1.15 times at 64 clients and 1.3 over `--pg-shm`. Its patch is `step2-final.patch` in the directory below. A
+commit notice that rides on the next append (`skip_bcast_commit`) was to be built on it, and was not tried.
+
+### Evidence
+
+Raw rows, scripts and logs: `~/.astack/amphora/logging/metrics/w46b_raft_wave_overlap/`.
+
+- **No throughput gain is shown.** Stock PostgreSQL 19 `pgbench -M prepared`, 2 s a cell, six rounds, every order of the three
+  arms once, a fresh 3-process cluster an arm and round, on one Mac (`ab3.summary.md`). Balances were equal on every
+  member and the leader kept in all 18. Another project's compiler ran on the host during part of it (load 5.8 to 12.3,
+  above section 7's bar of 2, so no bench record). Median transactions a second, `3ee7669e` -> this:
+
+  | clients | TCP `select_only` | TCP `simple_update` | Unix socket `simple_update` | `--pg-shm` `simple_update` | TCP `tpcb_like` |
+  |---|---|---|---|---|---|
+  | 1 | | 3,700 -> 3,656 | | | |
+  | 32 | 177,873 -> 166,903 | 16,162 -> 16,405 | 18,730 -> 19,184 | 21,955 -> 21,189 | 11,603 -> 11,417 |
+  | 64 | | 17,949 -> 18,160 | | | |
+
+  No cell differs at p < 0.2. `select_only`, whose path this doesn't touch, read 176,593 in the third arm, which holds this
+  change too. Refused `40001`: 0.028% of the writes before, 0.024% now.
+- **Where a wave's time goes**: the mean of each part in microseconds, the bound of the bucket that holds the p99 of
+  `quorum`, and how much of its time is in its slowest 1%:
+
+  | cell | `line` | `quorum` | `apply` | p99 of `quorum`, at most | `quorum`'s time in its slowest 1% |
+  |---|---|---|---|---|---|
+  | TCP `simple_update`, 1 client | 11 | 86 | 20 | 1 ms | 29% |
+  | TCP `simple_update`, 32 | 394 | 250 | 90 | 4 ms | 18% |
+  | TCP `simple_update`, 64 | 652 | 383 | 150 | 8 ms | 17% |
+  | `--pg-shm` `simple_update`, 32 | 666 | 354 | 167 | 8 ms | 21% |
+  | TCP `tpcb_like`, 32 | 516 | 312 | 115 | 4 ms | 17% |
+
+  **The slow waves are slow in `quorum`**: at one client half of them take at most 62.5 us and one in a hundred more than
+  500 us; at 64, half take at most 250 us and one in a hundred more than 4 ms. `line` is mostly the wave ahead seen from
+  the one behind it. `apply` stays short: its p99 is at most 125 us at one client and 1 ms at 64. What holds a quorum
+  back for milliseconds is not established; the next work is there.
+
+### Falsified by
+
+- A leader of a PostgreSQL group that asks its database SQL for a wave of plain writes
+  (`w46b_a_wave_asks_its_database_no_sql`), or encodes or decodes a delta to propose one
+  (`w46b_the_owner_encodes_and_decodes_no_write`).
+- A sealed write whose entry decodes to anything else than what it was checked as
+  (`w46b_a_sealed_write_says_what_its_entry_says`).
+- A write checked as it comes and judged otherwise than with the whole line at once
+  (`w46b_a_staged_wave_is_the_wave_checked_at_once`).
+- A floor that stays unproven, or a raise that waits, because its keeper wasn't told of a change
+  (`every_falsifier_of_the_floor_holds_under_a_nemesis`).

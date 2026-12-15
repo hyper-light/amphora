@@ -21,6 +21,8 @@ pub(super) struct Waiting<T> {
     /// One past the arrivals as the owner took its first input but a submit since that barrier
     /// (`cut`), if it took one: a submit numbered from it on came behind that input.
     cut: Option<u64>,
+    /// [`Waiting::changes`].
+    changes: u64,
 }
 
 impl<T> Waiting<T> {
@@ -31,7 +33,23 @@ impl<T> Waiting<T> {
             arrivals: 0,
             fenced: 0,
             cut: None,
+            changes: 0,
         }
+    }
+
+    /// Moves with every change to the line but an item joining at its back: while it stands, the
+    /// items first in line are the ones that were.
+    pub(super) fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    fn changed(&mut self) {
+        self.changes = self.changes.wrapping_add(1);
+    }
+
+    /// Those waiting, in line order.
+    pub(super) fn iter(&self) -> impl Iterator<Item = &T> {
+        self.line.values().map(|(_, _, item)| item)
     }
 
     #[cfg(test)]
@@ -71,6 +89,7 @@ impl<T> Waiting<T> {
             },
         };
         self.insert(place, until, 0, item);
+        self.changed();
     }
 
     /// Every submit waiting now counts as fenced: the owner asks for a read barrier after each
@@ -120,6 +139,7 @@ impl<T> Waiting<T> {
     pub(super) fn pop_front(&mut self) -> Option<T> {
         let (place, (until, _, item)) = self.line.pop_first()?;
         self.deadlines.remove(&(until, place));
+        self.changed();
         Some(item)
     }
 
@@ -139,6 +159,9 @@ impl<T> Waiting<T> {
             if let Some((_, _, item)) = self.line.remove(&place) {
                 expired.push(item);
             }
+        }
+        if !expired.is_empty() {
+            self.changed();
         }
         expired
     }
@@ -294,6 +317,31 @@ mod tests {
                 after.as_nanos()
             );
         }
+    }
+
+    /// CP-T1.8 (replication.md, "Decision (W46B)"): the line says when the items first in it may no
+    /// longer be the ones they were. Do: two items join, then one is moved to the front, one is
+    /// taken, the line is asked to expire with none due, then one expires. Expect: the count still
+    /// as items join and where none expired, and moved by each of the others; the items read in
+    /// line order.
+    #[test]
+    fn w46b_the_line_counts_every_change_but_one_at_its_back() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut waiting = Waiting::new();
+        waiting.push_back(at(10), "a");
+        waiting.push_back(at(5), "b");
+        assert_eq!(waiting.changes(), 0, "both joined at the back");
+        waiting.push_front(at(20), "front");
+        assert_eq!(waiting.changes(), 1);
+        let line: Vec<&str> = waiting.iter().copied().collect();
+        assert_eq!(line, vec!["front", "a", "b"]);
+        assert_eq!(waiting.pop_front(), Some("front"));
+        assert_eq!(waiting.changes(), 2);
+        assert!(waiting.expire(at(1)).is_empty());
+        assert_eq!(waiting.changes(), 2, "none expired");
+        assert_eq!(waiting.expire(at(5)), vec!["b"]);
+        assert_eq!(waiting.changes(), 3);
     }
 
     /// CP-T1.13 (replication.md, "Decision (`W12B-1-FIX1`)"): a barrier asked again fences the late

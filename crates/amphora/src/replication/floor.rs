@@ -18,6 +18,15 @@ const JOINS: &str = "CREATE TABLE IF NOT EXISTS __amphora_joins (singleton INTEG
 const MEMBERS: &str = "CREATE TABLE IF NOT EXISTS __amphora_members (member INTEGER PRIMARY KEY, joined INTEGER NOT NULL)";
 const REQUESTED: &str = "CREATE TABLE IF NOT EXISTS __amphora_attest_requested (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), at INTEGER NOT NULL)";
 
+/// Every table of the floor's: what [`current`], [`tracked`], [`requested`] and [`any_attested`] read
+/// is in these and nowhere else.
+pub(crate) const TABLES: [&str; 4] = [
+    "__amphora_attestations",
+    "__amphora_joins",
+    "__amphora_members",
+    "__amphora_attest_requested",
+];
+
 /// One member's attestation, as a proof reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Attested {

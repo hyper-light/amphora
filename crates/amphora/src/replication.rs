@@ -821,26 +821,56 @@ enum WireOp {
     },
 }
 
-impl TryFrom<&Op> for WireOp {
+/// [`WireOp`] over an operation still in hand: the same bytes, its rows never copied.
+#[derive(Serialize)]
+enum WireOpRef<'a> {
+    Put {
+        tree: u64,
+        #[serde(serialize_with = "wire_bytes::serialize")]
+        key: &'a [u8],
+        #[serde(serialize_with = "wire_bytes::serialize")]
+        value: &'a [u8],
+    },
+    Remove {
+        tree: u64,
+        #[serde(serialize_with = "wire_bytes::serialize")]
+        key: &'a [u8],
+    },
+    Made {
+        tree: u64,
+    },
+    Dropped {
+        tree: u64,
+    },
+    Ordered {
+        tree: u64,
+        #[serde(serialize_with = "wire_bytes::serialize")]
+        order: &'a [u8],
+    },
+    Header([u64; 6]),
+    EscrowAdd {
+        tree: u64,
+        #[serde(serialize_with = "wire_bytes::serialize")]
+        key: &'a [u8],
+        col_idx: u16,
+        delta: i64,
+    },
+}
+
+impl<'a> TryFrom<&'a Op> for WireOpRef<'a> {
     type Error = Refusal;
 
-    fn try_from(op: &Op) -> Result<Self, Self::Error> {
+    fn try_from(op: &'a Op) -> Result<Self, Self::Error> {
         Ok(match op {
             Op::Put { tree, key, value } => Self::Put {
                 tree: *tree,
-                key: key.clone(),
-                value: value.clone(),
+                key,
+                value,
             },
-            Op::Remove { tree, key } => Self::Remove {
-                tree: *tree,
-                key: key.clone(),
-            },
+            Op::Remove { tree, key } => Self::Remove { tree: *tree, key },
             Op::Made { tree } => Self::Made { tree: *tree },
             Op::Dropped { tree } => Self::Dropped { tree: *tree },
-            Op::Ordered { tree, order } => Self::Ordered {
-                tree: *tree,
-                order: order.clone(),
-            },
+            Op::Ordered { tree, order } => Self::Ordered { tree: *tree, order },
             Op::Header(meta) => Self::Header(readsets::header_to_words(*meta)),
             Op::EscrowAdd {
                 tree,
@@ -849,7 +879,7 @@ impl TryFrom<&Op> for WireOp {
                 delta,
             } => Self::EscrowAdd {
                 tree: *tree,
-                key: key.clone(),
+                key,
                 col_idx: *col_idx,
                 delta: *delta,
             },
@@ -920,6 +950,18 @@ struct WireDeltaBody {
     header_delta: Option<WireHeaderDelta>,
     escrow_specs: Vec<readsets::WireEscrowSpec>,
     read_set: Option<readsets::LogicalReadSet>,
+}
+
+/// [`WireDeltaBody`] over a delta still in hand: the same bytes.
+#[derive(Serialize)]
+struct WireDeltaBodyRef<'a> {
+    baseline: Option<&'a api::replication::Bootstrap>,
+    lock: Option<crate::xgroup::TxnId>,
+    orig_schema_cookie: u32,
+    ops: &'a [WireOpRef<'a>],
+    header_delta: Option<WireHeaderDelta>,
+    escrow_specs: &'a [readsets::WireEscrowSpec],
+    read_set: Option<&'a readsets::LogicalReadSet>,
 }
 
 /// Pre-install snapshot envelope metadata verified fail-closed BEFORE `Storage::install_snapshot`
@@ -1317,51 +1359,60 @@ impl Prepared {
     /// drops `read_set` cleanly so the exact base fence decides it. The later steps of a
     /// transaction that has them follow the body, so every other delta is the body alone.
     pub fn encode(&self) -> Result<Vec<u8>, Refusal> {
+        Ok(self.encode_after(Vec::new())?.0)
+    }
+
+    /// [`Prepared::encode`] behind `head`, and whether the read set is in it.
+    fn encode_after(&self, head: Vec<u8>) -> Result<(Vec<u8>, bool), Refusal> {
+        #[cfg(test)]
+        CODED.with(|coded| coded.set((coded.get().0.saturating_add(1), coded.get().1)));
         let bound = COMMAND_BYTES.saturating_add(COMMAND_ENVELOPE);
-        let ops: Vec<WireOp> = self
+        let before = head.len();
+        let ops: Vec<WireOpRef<'_>> = self
             .ops
             .iter()
-            .map(WireOp::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(WireOpRef::try_from)
+            .collect::<Result<_, _>>()?;
         let escrow_specs: Vec<readsets::WireEscrowSpec> = self
             .escrow_specs
             .iter()
             .map(readsets::WireEscrowSpec::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
-        let header_delta = self.header_delta.map(WireHeaderDelta::from);
-
-        let encode_body = |read_set: Option<readsets::LogicalReadSet>| -> Result<Vec<u8>, Refusal> {
-            let body = WireDeltaBody {
-                baseline: self.baseline.clone(),
-                lock: self.lock,
-                orig_schema_cookie: self.orig_schema_cookie,
-                ops: ops.clone(),
-                header_delta,
-                escrow_specs: escrow_specs.clone(),
-                read_set,
-            };
-            let mut bytes = Vec::with_capacity(DELTA_V2_HEAD_LEN);
+            .collect::<Result<_, _>>()?;
+        let encode_body = |read_set: Option<&readsets::LogicalReadSet>,
+                           mut bytes: Vec<u8>|
+         -> Result<Vec<u8>, Refusal> {
+            bytes.truncate(before);
             bytes.extend_from_slice(DELTA_V2_MAGIC);
             bytes.extend_from_slice(&self.base_index.to_le_bytes());
             bytes.extend_from_slice(&self.base_term.to_le_bytes());
+            let body = WireDeltaBodyRef {
+                baseline: self.baseline.as_ref(),
+                lock: self.lock,
+                orig_schema_cookie: self.orig_schema_cookie,
+                ops: &ops,
+                header_delta: self.header_delta.map(WireHeaderDelta::from),
+                escrow_specs: &escrow_specs,
+                read_set,
+            };
             let bytes = postcard::to_extend(&body, bytes).map_err(unavailable)?;
-            if body.read_set.is_none() || self.later.is_empty() {
+            if read_set.is_none() || self.later.is_empty() {
                 return Ok(bytes);
             }
             postcard::to_extend(&self.later, bytes).map_err(unavailable)
         };
 
-        let with_reads = encode_body(self.read_set.clone())?;
-        if with_reads.len() <= bound {
-            return Ok(with_reads);
+        let mut bytes = encode_body(self.read_set.as_ref(), head)?;
+        let mut reads = self.read_set.is_some();
+        if reads && bytes.len().saturating_sub(before) > bound {
+            bytes = encode_body(None, bytes)?;
+            reads = false;
         }
-        if self.read_set.is_some() {
-            let without_reads = encode_body(None)?;
-            api::bound("replicated command", without_reads.len(), bound)?;
-            return Ok(without_reads);
-        }
-        api::bound("replicated command", with_reads.len(), bound)?;
-        Ok(with_reads)
+        api::bound(
+            "replicated command",
+            bytes.len().saturating_sub(before),
+            bound,
+        )?;
+        Ok((bytes, reads))
     }
 
     /// Exact minimum encoded byte length of a non-empty `.v2` delta at `base`, derived from the
@@ -1398,6 +1449,8 @@ impl Prepared {
     /// Decodes an `amphora.delta.v2\0` payload, strictly refusing `.v1` and untagged payloads
     /// fail-closed before mutation.
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Refusal> {
+        #[cfg(test)]
+        CODED.with(|coded| coded.set((coded.get().0, coded.get().1.saturating_add(1))));
         api::bound(
             "replicated command",
             bytes.len(),
@@ -1477,6 +1530,100 @@ impl Prepared {
             later,
             overlay: None,
         })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The deltas this thread encoded and decoded.
+    pub(crate) static CODED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// A PostgreSQL write as its session made it (replication.md, "Decision (W46B)"): its log entry, and
+/// what that entry says. The owner checks the one and logs the other, so nothing but
+/// [`Sealed::place`] changes either once they are made together.
+pub(crate) struct Sealed {
+    /// Stamped with time 0: the entry's time and its base have fixed places.
+    entry: Vec<u8>,
+    write: readsets::Write,
+    baseline: Option<api::replication::Bootstrap>,
+}
+
+impl Sealed {
+    /// `prepared`, written over the image `baseline` names, if its group took one. What only its
+    /// session needed of it, its overlay above all, ends here.
+    pub(crate) fn seal(
+        mut prepared: Prepared,
+        baseline: Option<api::replication::Bootstrap>,
+    ) -> Result<Self, Refusal> {
+        prepared.baseline = baseline;
+        let (entry, reads) = prepared.encode_after(closed::stamp(0, &[]))?;
+        // The entry leaves out a read set past its bound, and the steps with it.
+        if !reads {
+            prepared.read_set = None;
+            prepared.later.clear();
+        }
+        let baseline = prepared.baseline.take();
+        let base_at = closed::STAMP_BYTES.saturating_add(DELTA_V2_MAGIC.len());
+        let write = readsets::Write::of(prepared, base_at).ok_or_else(|| {
+            api::invalid(
+                "replicated command",
+                "the steps count more operations than the delta holds",
+            )
+        })?;
+        Ok(Self {
+            entry,
+            write,
+            baseline,
+        })
+    }
+
+    pub(crate) fn write(&self) -> &readsets::Write {
+        &self.write
+    }
+
+    pub(crate) fn baseline(&self) -> Option<&api::replication::Bootstrap> {
+        self.baseline.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry(&self) -> &[u8] {
+        &self.entry
+    }
+
+    /// Its entry's bytes, its stamp among them.
+    pub(crate) fn entry_bytes(&self) -> usize {
+        self.entry.len()
+    }
+
+    /// The bytes it holds in memory.
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.entry
+            .capacity()
+            .saturating_add(self.write.held_bytes())
+    }
+
+    /// The entry as its session sealed it, for the member that leads to place.
+    pub(crate) fn into_entry(self) -> Vec<u8> {
+        self.entry
+    }
+
+    /// The entry as its leader proposes it, at time `now`, and what it writes there. `onto` is the
+    /// log's entry right before it, for a write checked past every entry since its own base; one
+    /// that failed its check keeps its base, where its apply refuses it and it writes nothing.
+    pub(crate) fn place(
+        mut self,
+        now: u64,
+        onto: Option<Point>,
+    ) -> Result<(Vec<u8>, readsets::Wrote), Refusal> {
+        closed::restamp(now, &mut self.entry)?;
+        let Some(onto) = onto else {
+            return Ok((self.entry, readsets::Wrote::Empty));
+        };
+        self.write
+            .move_to(&mut self.entry, onto)
+            .ok_or_else(|| api::invalid("sealed write", "the entry ends before its base"))?;
+        Ok((self.entry, readsets::Wrote::from(self.write)))
     }
 }
 
@@ -1590,6 +1737,13 @@ pub struct Machine {
     meta_roots: Option<MetaRoots>,
     /// Cached root tree IDs of the bookkeeping tables ([`Machine::internal_trees`]).
     internal_trees: Vec<u64>,
+    /// Cached root tree IDs of the application floor's tables.
+    floor_trees: Vec<u64>,
+    /// [`Machine::changes`].
+    changes: u64,
+    /// The times this machine's own connection was asked SQL.
+    #[cfg(test)]
+    pub(crate) asked: u64,
     baseline: bootstrap::Baseline,
     /// The group's closed time at the last entry applied (`None` before first stamped entry).
     time: Option<u64>,
@@ -2174,17 +2328,25 @@ fn load_meta_roots(db: &Db) -> Option<MetaRoots> {
 
 /// Root tree IDs of the replica's bookkeeping tables.
 fn load_internal_trees(db: &Db) -> Vec<u64> {
-    [
-        "__amphora_replica",
-        "__amphora_closed",
-        "__amphora_pitr",
-        "__amphora_pitr_state",
-        "__amphora_class",
-        "__amphora_member_bound",
-    ]
-    .into_iter()
-    .filter_map(|name| db.root_page(name).ok().map(u64::from))
-    .collect()
+    load_trees(
+        db,
+        &[
+            "__amphora_replica",
+            "__amphora_closed",
+            "__amphora_pitr",
+            "__amphora_pitr_state",
+            "__amphora_class",
+            "__amphora_member_bound",
+        ],
+    )
+}
+
+/// Root tree IDs of those of `tables` the database has.
+fn load_trees(db: &Db, tables: &[&str]) -> Vec<u64> {
+    tables
+        .iter()
+        .filter_map(|name| db.root_page(name).ok().map(u64::from))
+        .collect()
 }
 
 fn direct_meta_ops(
@@ -2815,6 +2977,7 @@ impl Machine {
         let conf_encoded = encode_conf_state(&configuration);
         let meta_roots = load_meta_roots(&db);
         let internal_trees = load_internal_trees(&db);
+        let floor_trees = load_trees(&db, &floor::TABLES);
         Ok(Self {
             db,
             storage,
@@ -2833,6 +2996,10 @@ impl Machine {
             conf_encoded,
             meta_roots,
             internal_trees,
+            floor_trees,
+            changes: 1,
+            #[cfg(test)]
+            asked: 0,
             baseline,
             time,
             pitr_state,
@@ -3648,6 +3815,11 @@ impl Machine {
         Ok(conn)
     }
 
+    /// The image this member's group is declared to have taken, if any, as it was opened with it.
+    pub(crate) fn declaration(&self) -> Option<&api::replication::Bootstrap> {
+        self.baseline.declaration()
+    }
+
     pub(crate) fn session_base(&self) -> Result<SessionBase, Refusal> {
         self.require_baseline()?;
         Ok(SessionBase {
@@ -3714,6 +3886,10 @@ impl Machine {
         f: impl FnOnce(&mut Db) -> anyhow::Result<R>,
     ) -> Result<R, Refusal> {
         self.require_baseline()?;
+        #[cfg(test)]
+        {
+            self.asked = self.asked.saturating_add(1);
+        }
         let (point, _) = self.published.load();
         self.db
             .with_read_only_snap_for_gen(point.gen_id, point.mvcc_ts, |db| db.query_only(f))
@@ -3751,6 +3927,39 @@ impl Machine {
     fn load_roots(&mut self) {
         self.meta_roots = load_meta_roots(&self.db);
         self.internal_trees = load_internal_trees(&self.db);
+        self.floor_trees = load_trees(&self.db, &floor::TABLES);
+        self.changed();
+    }
+
+    /// Moves with every applied entry and image but an entry of plain row writes: one whose
+    /// operations put or take away rows, of no bookkeeping table and not of the schema's. What is
+    /// read of the schema, the configuration, the bookkeeping or the application floor can have
+    /// changed only if this did. Never 0, which is the count before any.
+    pub(crate) fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    fn changed(&mut self) {
+        self.changes = self.changes.wrapping_add(1).max(1);
+    }
+
+    /// Whether `op` is a plain row write ([`Machine::changes`]).
+    fn writes_a_row(&self, op: &Op) -> bool {
+        use amphora_engine::storage::versioned::redo::HEADER_DELTA_TREE;
+        match op {
+            Op::Put { tree: 1, .. }
+            | Op::Remove { tree: 1, .. }
+            | Op::Made { .. }
+            | Op::Dropped { .. }
+            | Op::Ordered { .. }
+            | Op::Header(_)
+            | Op::EpochSeal { .. } => false,
+            Op::Put { tree, .. } | Op::Remove { tree, .. } | Op::EscrowAdd { tree, .. } => {
+                *tree != HEADER_DELTA_TREE
+                    && !self.internal_trees.contains(tree)
+                    && !self.floor_trees.contains(tree)
+            }
+        }
     }
 
     /// Root tree IDs of internal replica bookkeeping tables ignored by OCC rebase when disjoint.
@@ -3805,6 +4014,10 @@ impl Machine {
         next_time: Option<u64>,
         also: impl FnOnce(&mut Db) -> anyhow::Result<()>,
     ) -> Result<u64, Fatal> {
+        #[cfg(test)]
+        {
+            self.asked = self.asked.saturating_add(1);
+        }
         let (_, meta_commit, _, _) = self
             .db
             .prepare_speculative(None, |db| {
@@ -4212,6 +4425,9 @@ impl Machine {
             term: entry.term,
         };
         let (stamp, data) = closed::open(entry.data).map_err(failed)?;
+        if !data.starts_with(DELTA_V2_MAGIC) {
+            self.changed();
+        }
         let before = self.time;
         let next = closed::next(before, stamp, !data.is_empty()).map_err(failed)?;
         let stamp_sec = next.time.map_or(0, |micros| micros / 1_000_000);
@@ -4462,6 +4678,10 @@ impl Machine {
             }
         }
 
+        if lock.is_some() || !user_ops.iter().all(|op| self.writes_a_row(op)) {
+            self.changed();
+        }
+
         let before_last_data_index = self.pitr_state.last_data_index;
         let mut next_pitr = self.pitr_state;
         let mut pitr_dirty = false;
@@ -4576,6 +4796,7 @@ impl StateMachine for Machine {
             self.advance(at, &[], configuration, true)?;
         }
         self.configuration_at = at.index;
+        self.changed();
         Ok(())
     }
 
@@ -5022,7 +5243,7 @@ mod envelope_tests {
             key,
             value: vec![0x55u8; val_len],
         };
-        let single_op_len = postcard::to_allocvec(&WireOp::try_from(&op).unwrap())
+        let single_op_len = postcard::to_allocvec(&WireOpRef::try_from(&op).unwrap())
             .unwrap()
             .len();
         assert!(single_op_len <= COMMAND_BYTES);
@@ -6676,6 +6897,220 @@ mod batch_tests {
         );
     }
 
+    /// The next of a fixed run of numbers (splitmix64, Steele, Lea and Flood, OOPSLA 2014).
+    fn drawn(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// CP-T1.8 (AC-T1.8.3; replication.md, "Decision (W46B)"): what a sealed write says is what its
+    /// entry says, so a leader that checks the one logs what it checked. Do: seal 500 transactions
+    /// drawn at random, of every operation, one to four snapshots, adds, header changes and read sets,
+    /// one in fifty with a read set past the entry's bound; place each, half of them as checked.
+    /// Expect: each entry the bytes the owned wire form encodes to, with its own base and no time;
+    /// what it decodes to the write it was sealed with; and once placed the leader's time, the new
+    /// base of a checked one and the old of the other, nothing else moved, and what the leader keeps
+    /// of it what the entry decodes to.
+    #[test]
+    fn w46b_a_sealed_write_says_what_its_entry_says() {
+        use amphora_engine::storage::versioned::escrow_bamboo::IntDomain;
+        let mut state = 46;
+        let (mut steps, mut cut) = (0, 0);
+        for round in 0..500 {
+            let mut draw = |below: u64| drawn(&mut state) % below;
+            let bytes =
+                |n: u64, fill: u64| vec![u8::try_from(fill).unwrap(); usize::try_from(n).unwrap()];
+            let op = |draw: &mut dyn FnMut(u64) -> u64| {
+                let (tree, key) = (2 + draw(9), bytes(1 + draw(20), draw(256)));
+                match draw(7) {
+                    0 | 1 => Op::Put {
+                        tree,
+                        key,
+                        value: bytes(draw(300), draw(256)),
+                    },
+                    2 => Op::Remove { tree, key },
+                    3 => Op::EscrowAdd {
+                        tree,
+                        key,
+                        col_idx: u16::try_from(draw(5)).unwrap(),
+                        delta: i64::try_from(draw(1 << 40)).unwrap() - (1 << 39),
+                    },
+                    4 => Op::Made { tree },
+                    5 => Op::Dropped { tree },
+                    _ => Op::Ordered { tree, order: key },
+                }
+            };
+            let read_set =
+                |draw: &mut dyn FnMut(u64) -> u64, past_bound: bool| readsets::LogicalReadSet {
+                    read_keys: (0..draw(5))
+                        .map(|_| (draw(9), bytes(1 + draw(9), draw(256))))
+                        .collect(),
+                    read_ranges: (0..draw(3))
+                        .map(|_| readsets::WireReadRange {
+                            tree: draw(9),
+                            start: (draw(2) == 0).then(|| bytes(draw(9), draw(256))),
+                            end: Some(bytes(
+                                if past_bound {
+                                    u64::try_from(COMMAND_BYTES + COMMAND_ENVELOPE).unwrap()
+                                } else {
+                                    draw(9)
+                                },
+                                draw(256),
+                            )),
+                        })
+                        .collect(),
+                    header_fields_read: u16::try_from(draw(64)).unwrap(),
+                    schema_cookie_read: (draw(2) == 0)
+                        .then(|| u32::try_from(draw(1 << 20)).unwrap()),
+                };
+            let base = Point {
+                index: 1 + draw(1 << 40),
+                term: 1 + draw(1 << 20),
+            };
+            let mut ops: Vec<Op> = (0..1 + draw(6)).map(|_| op(&mut draw)).collect();
+            let later: Vec<readsets::Step> = (0..draw(4))
+                .map(|_| {
+                    let own: Vec<Op> = (0..draw(4)).map(|_| op(&mut draw)).collect();
+                    let step = readsets::Step {
+                        base_index: base.index + draw(50),
+                        ops: u64::try_from(own.len()).unwrap(),
+                        read_set: read_set(&mut draw, false),
+                    };
+                    ops.extend(own);
+                    step
+                })
+                .collect();
+            let mut prepared =
+                Prepared::for_test(base, ops, Some(read_set(&mut draw, round % 50 == 0)));
+            prepared.later = later;
+            prepared.orig_schema_cookie = u32::try_from(draw(1 << 20)).unwrap();
+            prepared.header_delta = (draw(4) == 0)
+                .then(|| HeaderDelta::pg_next_oid(u32::try_from(1 + draw(1 << 20)).unwrap()));
+            prepared.escrow_specs = (0..draw(3))
+                .map(|_| EscrowSpec {
+                    tree: draw(9),
+                    key: bytes(draw(9), draw(256)),
+                    col_idx: u16::try_from(draw(5)).unwrap(),
+                    delta: i64::try_from(draw(1 << 20)).unwrap(),
+                    domain: if draw(2) == 0 {
+                        IntDomain::Int4
+                    } else {
+                        IntDomain::Int8
+                    },
+                    min_bound: if draw(2) == 0 { Some(-7) } else { None },
+                    max_bound: if draw(2) == 0 { Some(7) } else { None },
+                    where_min: None,
+                    where_max: Some(1 << 30),
+                    max_inline_bytes: 256,
+                })
+                .collect();
+            let image = (draw(2) == 0).then(|| api::replication::Bootstrap {
+                source_node: 1 + draw(9),
+                source_id: [3; 32],
+            });
+
+            let owned = |read_set: Option<readsets::LogicalReadSet>| {
+                let wire_op = |op: &Op| match op.clone() {
+                    Op::Put { tree, key, value } => WireOp::Put { tree, key, value },
+                    Op::Remove { tree, key } => WireOp::Remove { tree, key },
+                    Op::Made { tree } => WireOp::Made { tree },
+                    Op::Dropped { tree } => WireOp::Dropped { tree },
+                    Op::Ordered { tree, order } => WireOp::Ordered { tree, order },
+                    Op::EscrowAdd {
+                        tree,
+                        key,
+                        col_idx,
+                        delta,
+                    } => WireOp::EscrowAdd {
+                        tree,
+                        key,
+                        col_idx,
+                        delta,
+                    },
+                    other => panic!("not drawn: {other:?}"),
+                };
+                let mut entry = closed::stamp(0, DELTA_V2_MAGIC);
+                entry.extend(base.index.to_le_bytes());
+                entry.extend(base.term.to_le_bytes());
+                let steps = read_set.is_some() && !prepared.later.is_empty();
+                entry.extend(
+                    postcard::to_allocvec(&WireDeltaBody {
+                        baseline: image.clone(),
+                        lock: None,
+                        orig_schema_cookie: prepared.orig_schema_cookie,
+                        ops: prepared.ops.iter().map(wire_op).collect(),
+                        header_delta: prepared.header_delta.map(WireHeaderDelta::from),
+                        escrow_specs: prepared
+                            .escrow_specs
+                            .iter()
+                            .map(|spec| readsets::WireEscrowSpec::try_from(spec).unwrap())
+                            .collect(),
+                        read_set,
+                    })
+                    .unwrap(),
+                );
+                if steps {
+                    entry.extend(postcard::to_allocvec(&prepared.later).unwrap());
+                }
+                entry
+            };
+            let bound = closed::STAMP_BYTES + COMMAND_BYTES + COMMAND_ENVELOPE;
+            let whole = owned(prepared.read_set.clone());
+            let expected = if whole.len() > bound {
+                owned(None)
+            } else {
+                whole
+            };
+            cut += usize::from(
+                expected.len() < bound && owned(prepared.read_set.clone()).len() > bound,
+            );
+            steps += prepared.later.len();
+
+            let sealed = Sealed::seal(prepared, image).unwrap();
+            assert!(sealed.entry == expected, "round {round}: the entry's bytes");
+            let said = format!("{:?}", sealed.write);
+            let decoded = readsets::Write::decode(&sealed.entry).unwrap();
+            assert_eq!(said, format!("{decoded:?}"), "round {round}");
+            let (now, onto) = (
+                1 + draw(1 << 50),
+                Point {
+                    index: 1 + draw(1 << 40),
+                    term: 9,
+                },
+            );
+            let checked = draw(2) == 0;
+            let target = if checked { Some(onto) } else { None };
+            let (entry, wrote) = sealed.place(now, target).unwrap();
+            let (stamp, body) = closed::open(&entry).unwrap();
+            assert_eq!(stamp, Some(now), "round {round}");
+            let placed = readsets::Write::decode(&entry).unwrap();
+            assert_eq!(
+                placed.base,
+                if checked { onto } else { base },
+                "round {round}"
+            );
+            let moved = closed::STAMP_BYTES + DELTA_V2_HEAD_LEN;
+            assert!(
+                entry[moved..] == expected[moved..],
+                "round {round}: past the head"
+            );
+            assert!(body.starts_with(DELTA_V2_MAGIC), "round {round}");
+            let reads = if checked {
+                readsets::wrote(&entry)
+            } else {
+                readsets::Wrote::Empty
+            };
+            assert_eq!(wrote, reads, "round {round}");
+        }
+        assert!(
+            steps > 100 && cut >= 5,
+            "{steps} steps, {cut} read sets left out"
+        );
+    }
+
     /// Do: end a transaction of two snapshots with an add of 5 to a row, beside its own insert, and
     /// rebase it past another's add of 7 to the same column committed since both snapshots; then past
     /// another's write of the whole row. Expect: the first allowed and the second refused, as one
@@ -6737,7 +7172,7 @@ mod batch_tests {
                 &readsets::RebaseContext {
                     orig_base_index: 10,
                     applied_index: 11,
-                    intervening: &intervening,
+                    intervening: &readsets::said(&intervening),
                     prior_unapplied: &[],
                     internal_trees: &[],
                     is_byte_order: |_: u64| true,
@@ -6833,7 +7268,7 @@ mod batch_tests {
                 &readsets::RebaseContext {
                     orig_base_index: 10,
                     applied_index: 11,
-                    intervening: &intervening,
+                    intervening: &readsets::said(&intervening),
                     prior_unapplied: &[],
                     internal_trees: &[],
                     is_byte_order: |_: u64| true,

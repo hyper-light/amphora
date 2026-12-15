@@ -21,7 +21,7 @@ use hyper_rt::tcp::TcpStream;
 
 use crate::lifecycle::{Lifecycle, Refused};
 use crate::memory::{Budget, Use};
-use crate::meter::{REPLICA_METRICS, Reading, ReplicaCounters};
+use crate::meter::{REPLICA_METRICS, Reading, ReplicaCounters, batch_bound, flush_bound};
 use crate::replication::ReplicaHandle;
 
 /// RFC 9112 §3 recommended minimum request-line + header limit (8 KiB).
@@ -673,36 +673,70 @@ pub fn render_metrics(ctx: &MetricsContext) -> String {
     out
 }
 
-/// Every counter and gauge of [`REPLICA_METRICS`], once, with its series of each database in
-/// `counted` under their `db` (docs/design/replication.md, "Metrics").
+/// Every family of [`REPLICA_METRICS`], once, with its series of each database in `counted` under
+/// their `db` (docs/design/replication.md, "Metrics").
 fn render_replicas(out: &mut String, counted: &[(&str, ReplicaCounters)]) {
-    let said: Vec<(&str, [Reading; 14])> = counted
+    let said: Vec<(&str, [Reading; REPLICA_METRICS.len()])> = counted
         .iter()
         .map(|(db, counters)| (*db, counters.readings()))
         .collect();
-    let rendered = REPLICA_METRICS
-        .iter()
-        .filter(|(_, kind, _)| *kind != "histogram");
-    for (at, (name, kind, help)) in rendered.enumerate() {
+    for (at, (name, kind, help)) in REPLICA_METRICS.iter().enumerate() {
         let _ = writeln!(out, "# HELP {name} {help}");
         let _ = writeln!(out, "# TYPE {name} {kind}");
         for (db, readings) in &said {
+            let of = format!("db=\"{db}\"");
             match readings.get(at) {
                 Some(Reading::Count(value)) => {
-                    let _ = writeln!(out, "{name}{{db=\"{db}\"}} {value}");
+                    let _ = writeln!(out, "{name}{{{of}}} {value}");
                 }
                 Some(Reading::CountBy(label, values)) => {
                     for (value, count) in values {
-                        let _ = writeln!(out, "{name}{{db=\"{db}\",{label}=\"{value}\"}} {count}");
+                        let _ = writeln!(out, "{name}{{{of},{label}=\"{value}\"}} {count}");
                     }
                 }
                 Some(Reading::Seconds(span)) => {
-                    let _ = writeln!(out, "{name}{{db=\"{db}\"}} {}", span.as_secs_f64());
+                    let _ = writeln!(out, "{name}{{{of}}} {}", span.as_secs_f64());
+                }
+                Some(Reading::Times(counts, sum)) => {
+                    let bound = |bucket| flush_bound(bucket).map(|most| most.as_secs_f64());
+                    render_histogram(out, name, &of, counts, bound, sum.as_secs_f64());
+                }
+                Some(Reading::TimesBy(label, values)) => {
+                    let bound = |bucket| flush_bound(bucket).map(|most| most.as_secs_f64());
+                    for (value, counts, sum) in values {
+                        let of = format!("{of},{label}=\"{value}\"");
+                        render_histogram(out, name, &of, counts, bound, sum.as_secs_f64());
+                    }
+                }
+                Some(Reading::Sizes(counts, sum)) => {
+                    render_histogram(out, name, &of, counts, batch_bound, *sum);
                 }
                 None => {}
             }
         }
     }
+}
+
+/// One histogram's series under the labels `of`: each bucket with every count at or under its
+/// bound, as Prometheus reads them, then the sum and the count.
+fn render_histogram<B: std::fmt::Display, S: std::fmt::Display>(
+    out: &mut String,
+    name: &str,
+    of: &str,
+    counts: &[u64],
+    bound: impl Fn(usize) -> Option<B>,
+    sum: S,
+) {
+    let mut held = 0u64;
+    for (bucket, count) in counts.iter().enumerate() {
+        held = held.saturating_add(*count);
+        let _ = match bound(bucket) {
+            Some(most) => writeln!(out, "{name}_bucket{{{of},le=\"{most}\"}} {held}"),
+            None => writeln!(out, "{name}_bucket{{{of},le=\"+Inf\"}} {held}"),
+        };
+    }
+    let _ = writeln!(out, "{name}_sum{{{of}}} {sum}");
+    let _ = writeln!(out, "{name}_count{{{of}}} {held}");
 }
 
 fn duration_nanos(span: Duration) -> u64 {
@@ -870,11 +904,13 @@ mod tests {
 
     /// REV-MAIN-L134-L136 P3 (docs/design/replication.md, "Metrics"). Do: render the counters of two
     /// databases, one of whose replicas waits a patience of 1.5 s, refused one answer gap, began a
-    /// 20 ms write slot and let it expire, held for 250 ms, and turned one local read away. Expect:
-    /// every counter and gauge the design names declared once, with a series of each database under
-    /// its `db`, each family's own value under its own name, and the other database's at zero.
+    /// 20 ms write slot and let it expire, held for 250 ms, turned one local read away, proposed
+    /// batches of 3 and 1 writes, and waited 100 us and 3 ms for a wave's quorum. Expect: every
+    /// family the design names declared once, with a series of each database under its `db`, each
+    /// family's own value under its own name, a histogram's buckets each holding those under it, and
+    /// the other database's at zero.
     #[test]
-    fn every_replica_counter_and_gauge_is_rendered_for_each_database() {
+    fn every_replica_family_is_rendered_for_each_database() {
         let meter = crate::meter::ReplicaMeter::default();
         meter.stepped(7, 3, 2);
         meter.patience(Duration::from_millis(1_500));
@@ -884,6 +920,10 @@ mod tests {
         meter.slot_ended(crate::meter::SlotEnd::Expired, Duration::from_millis(250));
         meter.log_bytes(4_120);
         meter.log_limit_bytes(8_240);
+        meter.batch_proposed(3);
+        meter.batch_proposed(1);
+        meter.wave(crate::meter::WavePart::Quorum, Duration::from_micros(100));
+        meter.wave(crate::meter::WavePart::Quorum, Duration::from_millis(3));
         let mut body = String::new();
         render_replicas(
             &mut body,
@@ -899,11 +939,17 @@ mod tests {
             .collect();
         for (name, kind, _) in REPLICA_METRICS {
             let declared = body.matches(&format!("# TYPE {name} {kind}\n")).count();
-            assert_eq!(declared, usize::from(kind != "histogram"), "{name}");
+            assert_eq!(declared, 1, "{name}");
+            let of_kind: &[&str] = match kind {
+                "histogram" => &["_bucket", "_sum", "_count"],
+                _ => &[""],
+            };
             for db in ["state", "postgres"] {
-                let of = format!("{name}{{db=\"{db}\"");
-                let has = series.keys().any(|key| key.starts_with(&of));
-                assert_eq!(has, kind != "histogram", "{name} of {db}");
+                for suffix in of_kind {
+                    let of = format!("{name}{suffix}{{db=\"{db}\"");
+                    let has = series.keys().any(|key| key.starts_with(&of));
+                    assert!(has, "{name}{suffix} of {db}");
+                }
             }
         }
         for (key, value) in [
@@ -929,6 +975,30 @@ mod tests {
             ),
             ("write_slot_held_seconds_total{db=\"postgres\"}", "0.25"),
             ("write_slot_length_seconds{db=\"postgres\"}", "0.02"),
+            ("batch_writes_bucket{db=\"postgres\",le=\"1\"}", "1"),
+            ("batch_writes_bucket{db=\"postgres\",le=\"2\"}", "1"),
+            ("batch_writes_bucket{db=\"postgres\",le=\"4\"}", "2"),
+            ("batch_writes_bucket{db=\"postgres\",le=\"+Inf\"}", "2"),
+            ("batch_writes_sum{db=\"postgres\"}", "4"),
+            ("batch_writes_count{db=\"postgres\"}", "2"),
+            (
+                "wave_seconds_bucket{db=\"postgres\",part=\"quorum\",le=\"0.0000625\"}",
+                "0",
+            ),
+            (
+                "wave_seconds_bucket{db=\"postgres\",part=\"quorum\",le=\"0.000125\"}",
+                "1",
+            ),
+            (
+                "wave_seconds_bucket{db=\"postgres\",part=\"quorum\",le=\"0.004\"}",
+                "2",
+            ),
+            (
+                "wave_seconds_sum{db=\"postgres\",part=\"quorum\"}",
+                "0.0031",
+            ),
+            ("wave_seconds_count{db=\"postgres\",part=\"line\"}", "0"),
+            ("wave_seconds_count{db=\"state\",part=\"quorum\"}", "0"),
             ("quorum_patience_seconds{db=\"state\"}", "0"),
             ("commits_total{db=\"state\",quorum=\"held\"}", "0"),
         ] {

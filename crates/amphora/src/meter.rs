@@ -305,6 +305,15 @@ pub fn flush_bucket(d: Duration) -> usize {
     usize::try_from(bucket).unwrap_or(FLUSH_BUCKETS.saturating_sub(1))
 }
 
+/// The most a flush counted in `bucket` took, none for the last, which holds the rest.
+#[must_use]
+pub fn flush_bound(bucket: usize) -> Option<Duration> {
+    let bucket = u32::try_from(bucket).ok().filter(|b| *b < LAST_FLUSH)?;
+    FIRST_FLUSH_BOUND_NS
+        .checked_shl(bucket)
+        .map(Duration::from_nanos)
+}
+
 /// Writes proposed together in one replicated batch (`amphora_replica_batch_writes`), counted by
 /// power of two: bucket `i` holds batches of at most `2^i` writes from `1` through the first power
 /// of two covering the most minimally charged 4 KiB page writes one append page can hold
@@ -342,9 +351,16 @@ pub fn batch_bucket(writes: usize) -> usize {
     usize::try_from(bucket).unwrap_or(BATCH_BUCKETS.saturating_sub(1))
 }
 
+/// The most writes a batch counted in `bucket` has, none for the last, which holds the rest.
+#[must_use]
+pub fn batch_bound(bucket: usize) -> Option<u64> {
+    let bucket = u32::try_from(bucket).ok().filter(|b| *b < LAST_BATCH)?;
+    1u64.checked_shl(bucket)
+}
+
 /// The replicated class's metrics, as their host exports them: name, type and help, in the
 /// order of [`ReplicaCounters`]' fields (docs/design/replication.md, "Metrics").
-pub const REPLICA_METRICS: [(&str, &str, &str); 17] = [
+pub const REPLICA_METRICS: [(&str, &str, &str); 18] = [
     (
         "amphora_replica_flush_backlog_entries",
         "gauge",
@@ -441,7 +457,42 @@ pub const REPLICA_METRICS: [(&str, &str, &str); 17] = [
         "histogram",
         "Writes proposed together in one replicated batch; buckets of at most 2^i writes from 1 to 8,192, then the rest.",
     ),
+    (
+        "amphora_replica_wave_seconds",
+        "histogram",
+        "The time of each wave of PostgreSQL writes this member proposed together as leader, by part (line: its first write sealed to the wave proposed; quorum: proposed to committed; apply: committed to answered).",
+    ),
 ];
+
+/// A part of a wave's time: `amphora_replica_wave_seconds`'s `part`, a closed set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WavePart {
+    /// From its first write's session sealing it to the leader proposing the wave.
+    Line,
+    /// From there to the leader finding the wave committed.
+    Quorum,
+    /// From there to its writes answered, once applied.
+    Apply,
+}
+
+impl WavePart {
+    pub const ALL: [Self; 3] = [Self::Line, Self::Quorum, Self::Apply];
+    #[must_use]
+    pub fn part(self) -> &'static str {
+        match self {
+            Self::Line => "line",
+            Self::Quorum => "quorum",
+            Self::Apply => "apply",
+        }
+    }
+    fn index(self) -> usize {
+        match self {
+            Self::Line => 0,
+            Self::Quorum => 1,
+            Self::Apply => 2,
+        }
+    }
+}
 
 /// How a write slot ended: `amphora_replica_write_slot_holds_total`'s `outcome`, a closed set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -530,15 +581,26 @@ pub struct ReplicaMeter {
     own_expired: AtomicU64,
     batch_writes: [AtomicU64; BATCH_BUCKETS],
     batch_writes_total: AtomicU64,
+    waves: [[AtomicU64; FLUSH_BUCKETS]; 3],
+    wave_ns: [AtomicU64; 3],
 }
 
-/// What one counter or gauge of [`REPLICA_METRICS`] says now.
+/// What one family of [`REPLICA_METRICS`] says now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reading {
     Count(u64),
     /// One count for each value of the family's one label.
     CountBy(&'static str, Vec<(&'static str, u64)>),
     Seconds(Duration),
+    /// How many times fell in each bucket ([`flush_bound`]), and their sum.
+    Times([u64; FLUSH_BUCKETS], Duration),
+    /// The same for each value of the family's one label.
+    TimesBy(
+        &'static str,
+        Vec<(&'static str, [u64; FLUSH_BUCKETS], Duration)>,
+    ),
+    /// How many batches fell in each bucket ([`batch_bound`]), and their writes.
+    Sizes([u64; BATCH_BUCKETS], u64),
 }
 
 /// What a replica owner's counters say now ([`REPLICA_METRICS`]).
@@ -582,15 +644,19 @@ pub struct ReplicaCounters {
     /// Writes proposed together in each replicated batch, by [`batch_bucket`], and their sum.
     pub batch_writes: [u64; BATCH_BUCKETS],
     pub batch_writes_total: u64,
+    /// The parts of the waves proposed while leading, by [`WavePart::ALL`]'s order: each by
+    /// [`flush_bucket`], and how long it took in all.
+    pub waves: [[u64; FLUSH_BUCKETS]; 3],
+    pub wave_time: [Duration; 3],
 }
 
 impl ReplicaCounters {
-    /// What each counter and gauge of [`REPLICA_METRICS`] says, in its order: every family but the
-    /// histograms, which a host reads as their buckets here.
+    /// What each family of [`REPLICA_METRICS`] says, in its order.
     #[must_use]
-    pub fn readings(&self) -> [Reading; 14] {
+    pub fn readings(&self) -> [Reading; REPLICA_METRICS.len()] {
         [
             Reading::Count(self.flush_backlog),
+            Reading::Times(self.flushes, self.flush_time),
             Reading::CountBy(
                 "quorum",
                 vec![
@@ -609,6 +675,7 @@ impl ReplicaCounters {
                     .to_vec(),
             ),
             Reading::Count(self.local_readers_in_use),
+            Reading::Times(self.checkpoints, self.checkpoint_time),
             Reading::Count(self.database_log_restarts),
             Reading::Count(self.database_log_bytes),
             Reading::Count(self.database_log_limit_bytes),
@@ -620,7 +687,29 @@ impl ReplicaCounters {
             ),
             Reading::Seconds(self.write_slot_held),
             Reading::Seconds(self.write_slot_length),
+            Reading::Sizes(self.batch_writes, self.batch_writes_total),
+            Reading::TimesBy(
+                "part",
+                WavePart::ALL
+                    .map(|part| {
+                        let (counts, time) = self.wave(part);
+                        (part.part(), counts, time)
+                    })
+                    .to_vec(),
+            ),
         ]
+    }
+
+    /// How many waves' `part` fell in each bucket, and how long it took in all.
+    #[must_use]
+    pub fn wave(&self, part: WavePart) -> ([u64; FLUSH_BUCKETS], Duration) {
+        (
+            self.waves.get(part.index()).copied().unwrap_or_default(),
+            self.wave_time
+                .get(part.index())
+                .copied()
+                .unwrap_or_default(),
+        )
     }
 
     /// The local reads turned away for `reason`.
@@ -737,6 +826,23 @@ impl ReplicaMeter {
             .fetch_add(u64::try_from(writes).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
+    /// A wave's `part` took `took`.
+    pub fn wave(&self, part: WavePart, took: Duration) {
+        if let Some(count) = self
+            .waves
+            .get(part.index())
+            .and_then(|counts| counts.get(flush_bucket(took)))
+        {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(total) = self.wave_ns.get(part.index()) {
+            total.fetch_add(
+                u64::try_from(took.as_nanos()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
     #[must_use]
     pub fn counters(&self) -> ReplicaCounters {
         ReplicaCounters {
@@ -779,6 +885,21 @@ impl ReplicaMeter {
                     .map_or(0, |b| b.load(Ordering::Relaxed))
             }),
             batch_writes_total: self.batch_writes_total.load(Ordering::Relaxed),
+            waves: std::array::from_fn(|part| {
+                std::array::from_fn(|i| {
+                    self.waves
+                        .get(part)
+                        .and_then(|counts| counts.get(i))
+                        .map_or(0, |count| count.load(Ordering::Relaxed))
+                })
+            }),
+            wave_time: std::array::from_fn(|part| {
+                Duration::from_nanos(
+                    self.wave_ns
+                        .get(part)
+                        .map_or(0, |total| total.load(Ordering::Relaxed)),
+                )
+            }),
         }
     }
 }
@@ -1060,6 +1181,33 @@ mod tests {
         }
         for how in SlotEnd::ALL {
             assert!(design.contains(&format!("`{}`", how.outcome())), "{how:?}");
+        }
+        for part in WavePart::ALL {
+            assert!(design.contains(&format!("`{}`", part.part())), "{part:?}");
+        }
+    }
+
+    /// CP-T1.8 (replication.md, "Metrics"): a histogram's bounds are the ones its counts are taken
+    /// by. Do: ask each bucket's bound, and count a time and a batch at it and just past it.
+    /// Expect: the first in the bucket, the second in the next, and none past the last.
+    #[test]
+    fn a_buckets_bound_is_the_most_it_counts() {
+        for bucket in 0..FLUSH_BUCKETS {
+            let Some(most) = flush_bound(bucket) else {
+                assert_eq!(bucket, FLUSH_BUCKETS - 1);
+                continue;
+            };
+            assert_eq!(flush_bucket(most), bucket);
+            assert_eq!(flush_bucket(most + Duration::from_nanos(1)), bucket + 1);
+        }
+        for bucket in 0..BATCH_BUCKETS {
+            let Some(most) = batch_bound(bucket) else {
+                assert_eq!(bucket, BATCH_BUCKETS - 1);
+                continue;
+            };
+            let most = usize::try_from(most).unwrap();
+            assert_eq!(batch_bucket(most), bucket);
+            assert_eq!(batch_bucket(most + 1), bucket + 1);
         }
     }
 
