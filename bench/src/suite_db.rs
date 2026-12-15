@@ -124,8 +124,15 @@ pub trait Target: Send + Sync {
 /// A client's connection.
 pub trait Session: Send {
     /// `stmts` with `params` (a list each): a read's rows taken whole, how many came; a write's
-    /// statements in one transaction, returned once durable.
-    fn run(&mut self, kind: Kind, stmts: &[String], params: &[Vec<P>]) -> anyhow::Result<usize>;
+    /// statements in one transaction, returned once durable. `began` is when its caller began it:
+    /// what a deadline counts from, so a session reads no clock of its own.
+    fn run(
+        &mut self,
+        began: Instant,
+        kind: Kind,
+        stmts: &[String],
+        params: &[Vec<P>],
+    ) -> anyhow::Result<usize>;
     /// A read's rows with every value as [`Cell::text`] writes it, untimed: the answer check
     /// (`bench/suite_answers.py`) holds each database's to another's.
     fn answer(
@@ -249,6 +256,28 @@ fn suite_db(dir: &str, reuse: bool) -> anyhow::Result<PathBuf> {
     let path = Path::new(dir).join("suite.db");
     anyhow::ensure!(path.exists(), "--reuse: no database at {}", path.display());
     Ok(path)
+}
+
+/// A session's prepared statements by their SQL. A run has a handful, so one is found by looking at
+/// each: hashing the SQL is work of the suite's that the database would be charged for on every run.
+struct Prepared<S>(Vec<(String, S)>);
+
+impl<S> Prepared<S> {
+    /// `sql`'s statement, as `prepare` makes it the first time.
+    fn statement(
+        &mut self,
+        sql: &str,
+        prepare: impl FnOnce() -> anyhow::Result<S>,
+    ) -> anyhow::Result<&mut S> {
+        let at = match self.0.iter().position(|(known, _)| known == sql) {
+            Some(at) => at,
+            None => {
+                self.0.push((sql.to_owned(), prepare()?));
+                self.0.len() - 1
+            }
+        };
+        Ok(&mut self.0[at].1)
+    }
 }
 
 /// How long a statement waits for another writer before it fails: each engine's deadline and the
@@ -694,7 +723,7 @@ mod amphora_target {
             Ok(Box::new(AmphoraSession {
                 groups,
                 sql: self.sql.clone(),
-                known: HashMap::new(),
+                known: None,
             }))
         }
 
@@ -720,47 +749,67 @@ mod amphora_target {
     struct AmphoraSession {
         groups: Arc<Groups<SqlEngine>>,
         sql: Arc<Mutex<HashMap<String, &'static str>>>,
-        /// This client's statements made `'static`, by the address of the run's list.
-        known: HashMap<usize, Arc<Vec<&'static str>>>,
+        /// The run's statements made `'static`, and the address of the list they came in: a session
+        /// is one run's, so it has one list.
+        known: Option<(usize, Arc<Vec<&'static str>>)>,
     }
+
+    /// The store has no reader now: the read goes to its writer, which keeps what it is given, so
+    /// only then are the read's parameters copied.
+    #[derive(Debug)]
+    struct NoReader;
+
+    impl std::fmt::Display for NoReader {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("the store has no reader now")
+        }
+    }
+
+    impl std::error::Error for NoReader {}
 
     impl Session for AmphoraSession {
         fn run(
             &mut self,
+            began: Instant,
             kind: Kind,
             stmts: &[String],
             params: &[Vec<P>],
         ) -> anyhow::Result<usize> {
             let at = stmts.as_ptr() as usize;
-            let leaked = match self.known.get(&at) {
-                Some(l) if l.len() == stmts.len() => l.clone(),
-                _ => {
-                    let l = Arc::new(
-                        stmts
-                            .iter()
-                            .map(|s| leak(&self.sql, s))
-                            .collect::<anyhow::Result<Vec<_>>>()?,
-                    );
-                    self.known.insert(at, l.clone());
-                    l
+            let leaked = match &mut self.known {
+                Some((known, l)) if *known == at && l.len() == stmts.len() => l,
+                known => {
+                    let l = stmts
+                        .iter()
+                        .map(|s| leak(&self.sql, s))
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    &mut known.insert((at, Arc::new(l))).1
                 }
             };
-            let until = Instant::now() + WAIT;
+            let until = began + WAIT;
             match kind {
                 Kind::Read => {
-                    let (s1, p1) = (leaked.clone(), params.to_vec());
-                    let (s2, p2) = (leaked, params.to_vec());
+                    let read = self.groups.read_committed(
+                        "",
+                        until,
+                        |db| read_all(db, leaked, params),
+                        |_: &mut SqlEngine| Err(NoReader.into()),
+                    );
+                    if !matches!(&read, Err(e) if e.is::<NoReader>()) {
+                        return read;
+                    }
+                    let (s, p) = (leaked.clone(), params.to_vec());
                     self.groups.read_committed(
                         "",
                         until,
-                        move |db| read_all(db, &s1, &p1),
-                        move |e: &mut SqlEngine| read_all(&mut e.db, &s2, &p2),
+                        |db| read_all(db, leaked, params),
+                        move |e: &mut SqlEngine| read_all(&mut e.db, &s, &p),
                     )
                 }
                 Kind::Write => {
                     let ticket = self.groups.put_wait(
                         vec![SqlRow {
-                            stmts: leaked,
+                            stmts: leaked.clone(),
                             params: params.to_vec(),
                         }],
                         until,
@@ -821,6 +870,43 @@ mod amphora_target {
                 lines,
                 move |e: &mut SqlEngine| on_writer(&mut e.db),
             )
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A read on a store whose readers are all gone runs on its writer, with the parameters it
+        /// was given: the same rows as on a reader.
+        #[test]
+        fn a_read_with_no_reader_answers_on_the_writer() {
+            let sql = vec!["SELECT v FROM kv WHERE id >= ?".to_owned()];
+            let rows_from = |readers: usize| {
+                let dir = tempfile::tempdir().unwrap();
+                let db = dir.path().join("db");
+                let mut target =
+                    Amphora::open(db.to_str().unwrap(), 1, false, Dialect::Sqlite).unwrap();
+                target.readers = readers;
+                target
+                    .setup(&[
+                        ("CREATE TABLE kv(id INTEGER PRIMARY KEY, v)".into(), vec![]),
+                        (
+                            "INSERT INTO kv VALUES (1, 'a'), (2, 'b'), (3, 'c')".into(),
+                            vec![],
+                        ),
+                    ])
+                    .unwrap();
+                target.ready().unwrap();
+                let mut session = target.session().unwrap();
+                [1, 2, 4].map(|id| {
+                    session
+                        .run(Instant::now(), Kind::Read, &sql, &[vec![P::I(id)]])
+                        .unwrap()
+                })
+            };
+            assert_eq!(rows_from(0), [3, 2, 0]);
+            assert_eq!(rows_from(1), [3, 2, 0]);
         }
     }
 }
@@ -946,7 +1032,7 @@ mod mvcc_target {
             let mut s = MvccSession {
                 io: self.io.clone(),
                 conn,
-                stmts: HashMap::new(),
+                stmts: Prepared(Vec::new()),
             };
             let mut rows = 0;
             if let Err(Retry) = s.step("PRAGMA synchronous = FULL", &[], &mut rows)? {
@@ -976,7 +1062,7 @@ mod mvcc_target {
     pub struct MvccSession {
         io: Arc<dyn IO>,
         conn: Arc<Connection>,
-        stmts: HashMap<String, Statement>,
+        stmts: Prepared<Statement>,
     }
 
     /// A statement that met another writer (a conflict, a busy database): the transaction goes again.
@@ -989,15 +1075,10 @@ mod mvcc_target {
             params: &[P],
             rows: &mut usize,
         ) -> anyhow::Result<Result<(), Retry>> {
-            if !self.stmts.contains_key(sql) {
-                let stmt = self.conn.prepare(sql).map_err(|e| anyhow::anyhow!("{e}"))?;
-                self.stmts.insert(sql.to_owned(), stmt);
-            }
-            let io = self.io.clone();
-            let stmt = self
-                .stmts
-                .get_mut(sql)
-                .ok_or_else(|| anyhow::anyhow!("lost a statement"))?;
+            let (io, conn) = (&self.io, &self.conn);
+            let stmt = self.stmts.statement(sql, || {
+                conn.prepare(sql).map_err(|e| anyhow::anyhow!("{e}"))
+            })?;
             stmt.reset().map_err(|e| anyhow::anyhow!("{e}"))?;
             for (i, p) in params.iter().enumerate() {
                 stmt.bind_at(
@@ -1099,6 +1180,7 @@ mod mvcc_target {
     impl Session for MvccSession {
         fn run(
             &mut self,
+            began: Instant,
             kind: Kind,
             stmts: &[String],
             params: &[Vec<P>],
@@ -1108,21 +1190,18 @@ mod mvcc_target {
                     self.transaction("BEGIN CONCURRENT", stmts, params)?;
                     Ok(0)
                 }
-                _ => {
-                    let began = Instant::now();
-                    'again: loop {
-                        let mut rows = 0;
-                        for (s, p) in stmts.iter().zip(params) {
-                            if let Err(Retry) = self.step(s, p, &mut rows)? {
-                                if began.elapsed() > WAIT {
-                                    anyhow::bail!("the database stayed busy");
-                                }
-                                continue 'again;
+                _ => 'again: loop {
+                    let mut rows = 0;
+                    for (s, p) in stmts.iter().zip(params) {
+                        if let Err(Retry) = self.step(s, p, &mut rows)? {
+                            if began.elapsed() > WAIT {
+                                anyhow::bail!("the database stayed busy");
                             }
+                            continue 'again;
                         }
-                        return Ok(rows);
                     }
-                }
+                    return Ok(rows);
+                },
             }
         }
     }
@@ -1163,7 +1242,7 @@ impl Turso {
         Ok(TursoSession {
             io: self.io.clone(),
             conn,
-            stmts: HashMap::new(),
+            stmts: Prepared(Vec::new()),
         })
     }
 }
@@ -1194,7 +1273,7 @@ impl Target for Turso {
 struct TursoSession {
     io: Arc<dyn turso_core::IO>,
     conn: Arc<turso_core::Connection>,
-    stmts: HashMap<String, turso_core::Statement>,
+    stmts: Prepared<turso_core::Statement>,
 }
 
 fn turso_value(p: &P) -> turso_core::Value {
@@ -1210,15 +1289,10 @@ fn turso_value(p: &P) -> turso_core::Value {
 
 impl TursoSession {
     fn step(&mut self, sql: &str, params: &[P], rows: &mut usize) -> anyhow::Result<()> {
-        if !self.stmts.contains_key(sql) {
-            let stmt = self.conn.prepare(sql).map_err(|e| anyhow::anyhow!("{e}"))?;
-            self.stmts.insert(sql.to_owned(), stmt);
-        }
-        let io = self.io.clone();
-        let stmt = self
-            .stmts
-            .get_mut(sql)
-            .ok_or_else(|| anyhow::anyhow!("lost a statement"))?;
+        let (io, conn) = (&self.io, &self.conn);
+        let stmt = self.stmts.statement(sql, || {
+            conn.prepare(sql).map_err(|e| anyhow::anyhow!("{e}"))
+        })?;
         stmt.reset().map_err(|e| anyhow::anyhow!("{e}"))?;
         for (i, p) in params.iter().enumerate() {
             stmt.bind_at(
@@ -1348,7 +1422,13 @@ impl Session for TursoSession {
         }
     }
 
-    fn run(&mut self, kind: Kind, stmts: &[String], params: &[Vec<P>]) -> anyhow::Result<usize> {
+    fn run(
+        &mut self,
+        _began: Instant,
+        kind: Kind,
+        stmts: &[String],
+        params: &[Vec<P>],
+    ) -> anyhow::Result<usize> {
         match (kind, stmts) {
             (Kind::Write, [_, _, ..]) => self.transaction(stmts, params).map(|()| 0),
             _ => {
@@ -1502,7 +1582,13 @@ impl Session for SqliteSession {
         Ok(out)
     }
 
-    fn run(&mut self, kind: Kind, stmts: &[String], params: &[Vec<P>]) -> anyhow::Result<usize> {
+    fn run(
+        &mut self,
+        _began: Instant,
+        kind: Kind,
+        stmts: &[String],
+        params: &[Vec<P>],
+    ) -> anyhow::Result<usize> {
         if kind == Kind::Write && stmts.len() > 1 {
             let tx = self
                 .c
@@ -1693,7 +1779,13 @@ impl Session for DuckDbSession {
         Ok(out)
     }
 
-    fn run(&mut self, kind: Kind, stmts: &[String], params: &[Vec<P>]) -> anyhow::Result<usize> {
+    fn run(
+        &mut self,
+        _began: Instant,
+        kind: Kind,
+        stmts: &[String],
+        params: &[Vec<P>],
+    ) -> anyhow::Result<usize> {
         if kind == Kind::Write && stmts.len() > 1 {
             self.c.execute_batch("BEGIN TRANSACTION")?;
             let res = (|| -> anyhow::Result<usize> {
@@ -2019,7 +2111,13 @@ impl Session for PgSession {
             .collect()
     }
 
-    fn run(&mut self, kind: Kind, stmts: &[String], params: &[Vec<P>]) -> anyhow::Result<usize> {
+    fn run(
+        &mut self,
+        _began: Instant,
+        kind: Kind,
+        stmts: &[String],
+        params: &[Vec<P>],
+    ) -> anyhow::Result<usize> {
         let prepared: Vec<postgres::Statement> = stmts
             .iter()
             .map(|s| self.statement(s))
@@ -2146,7 +2244,13 @@ impl Session for MySqlSession {
             .collect())
     }
 
-    fn run(&mut self, kind: Kind, stmts: &[String], params: &[Vec<P>]) -> anyhow::Result<usize> {
+    fn run(
+        &mut self,
+        _began: Instant,
+        kind: Kind,
+        stmts: &[String],
+        params: &[Vec<P>],
+    ) -> anyhow::Result<usize> {
         if kind == Kind::Write && stmts.len() > 1 {
             let mut tx = self.c.start_transaction(mysql::TxOpts::default())?;
             for (s, p) in stmts.iter().zip(params) {
@@ -2283,7 +2387,13 @@ impl Session for ClickHouseSession {
         Ok(out.lines().map(str::to_owned).collect())
     }
 
-    fn run(&mut self, kind: Kind, stmts: &[String], params: &[Vec<P>]) -> anyhow::Result<usize> {
+    fn run(
+        &mut self,
+        _began: Instant,
+        kind: Kind,
+        stmts: &[String],
+        params: &[Vec<P>],
+    ) -> anyhow::Result<usize> {
         let mut n = 0;
         for (s, p) in stmts.iter().zip(params) {
             let sql = inline(s, p);
@@ -2303,6 +2413,8 @@ impl Session for ClickHouseSession {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::{AmphoraStorage, Cell, Sqlite, numeric_text};
     use crate::suite::{Dialect, Kind, P};
 
@@ -2371,6 +2483,7 @@ mod tests {
 
             let read_rows = session
                 .run(
+                    Instant::now(),
                     Kind::Read,
                     &["SELECT id, doc->>'b' FROM items WHERE id = ?".to_owned()],
                     &[vec![P::I(1)]],
@@ -2400,7 +2513,9 @@ mod tests {
             let mut updated = crate::suite::item_params(1, 1);
             updated[4] = P::F(99.25);
             updated[5] = P::I(77);
-            session.run(Kind::Write, &upsert_sql, &[updated]).unwrap();
+            session
+                .run(Instant::now(), Kind::Write, &upsert_sql, &[updated])
+                .unwrap();
 
             let after_write = session
                 .answer(
@@ -2697,7 +2812,9 @@ mod tests {
             let mut updated = crate::suite::item_params(1, 1);
             updated[4] = P::F(88.5);
             updated[5] = P::I(55);
-            session.run(Kind::Write, &upsert, &[updated]).unwrap();
+            session
+                .run(Instant::now(), Kind::Write, &upsert, &[updated])
+                .unwrap();
 
             let after = session
                 .answer(
