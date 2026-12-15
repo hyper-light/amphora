@@ -2318,6 +2318,24 @@ record; the latencies are in replication.md). Transactions a second, persisted t
 **What would falsify it.** A replicated commit answered that the surviving members lack after its leader is killed; a
 leader fenced by the load above; or balances that differ between members once the load ends.
 
+## Decision 41B: Dynamic Segmented `CreditLease` Table for `>64`-Client Pipelined PostgreSQL (W41B)
+
+**Decision.** Eliminated the hardcoded 64-slot `CreditLease` table cap (`max(cores, SHARDS)` where `SHARDS = 64`) in `crates/engine/storage/versioned/{credit_lease.rs,version.rs,switch.rs}` that forced every 65th+ concurrent PostgreSQL session onto `lease = None` -> slow-path `begin_with_scratch` + 64-slot linear scan (`claim_slot_index`, `596 ns/tx`) on every transaction (`docs/design/store.md`, Wave 41B):
+
+1. Replaced the flat `Box<[CreditSlot]>` table with doubling `CreditSegment` buckets (`HierarchicalBudget::with_source_segmented`, initial segment sized to host `available_parallelism()` = `self.shards.len().max(1)`, zero picked constants) with an O(1) lock-free per-segment `AtomicU64` free-slot bitmap (`trailing_zeros` + CAS) and `AtomicU32` `non_full_buckets` / `active_buckets` masks.
+2. Charged every dynamically grown segment's exact byte footprint (`slots + bitmap + header`) to the database's memory budget before allocating (refusing budget exhaustion with typed `LimboError::MemoryBudget` via `TxnScratch::try_new` and `Clock::begin_inner`), and retired empty dynamic segments back to the OS and budget once concurrency falls back into bucket 0 or `reclaim_idle_credits()` / `Drop` runs.
+
+**Evidence (`w41b_sql_dynamic_lease_sec_prefix`, vs `a490fbcf0063`, Apple M5 Max 18c, full `F_FULLFSYNC`):**
+- **Post-fix 128-client 2s `sample` (`pg_w41b_d1_128c_live.sample.txt`):** `begin_with_scratch` dropped `825 -> 0` samples and `claim_slot` dropped `596 ns/tx -> 0` samples. Re-profiling pinned the next remaining 128c wall to `Clock::seal_if_dirty() -> wait_par_lane_past` (`839` samples across `wait_cv.wait` / `RawMutex::lock_slow` / `notify_waiters`, ~10% of shard time) alongside occasional `SocketPlacement` low-shard transitions.
+- **5-round alternating paired PG A/B (`ab_pg_w41b.json`, stock PG 19 `pgbench -n -M prepared`, scale 10, host load `6.2–11.9`):**
+  - `pipe128:uds:128:16`: **`433,658 -> 928,824 TPS`** median (**`+114.2%`, `2.14×`, `5/5` wins**, peak **`1,008,581 TPS`**, `c/fl 1,977.5 -> 4,374.4`, server CPU `12.34 -> 9.27 µs/tx` `-24.9%`, CV `31.3% -> 21.3%`).
+  - `pipe128:uds:96:16`: **`509,976 -> 844,077 TPS`** median (**`+65.5%`, `1.66×`, `4/5` wins**, peak **`939,432 TPS`**, `c/fl 2,268.6 -> 3,831.5`, server CPU `10.29 -> 7.56 µs/tx` `-26.5%`).
+  - `pipe128:uds:64:16`: **`622,476 -> 669,333 TPS`** median (**`+7.5%`, `1.08×`, `4/5` wins**, peak **`745,089 TPS`**, server CPU `9.04 -> 7.88 µs/tx`).
+  - `sel:uds:1` `+1.6%` (`4/5`), `sel:uds:32` `+1.0%` (`3/5`), `su:uds:32` `-3.0%` (`c/fl 31.9 -> 31.8`); `pipe128:tcp:64` `612.7k -> 507.2k` (`3/5` wins, R2 `725.7k`, host load `9.5–10.9`).
+  - **10/10 exact parity** (`hist_rows == expected` up to `11,708,783` rows, `sum(abalance) == sum(delta)`), post-burst idle CPU **`0.000%`** on all 10 runs, Idle RSS @ 1M fds **`23.62 MiB`** (`< 25 MiB`, base `23.53 MiB`, `0.000%` idle CPU).
+
+**What would falsify it.** Any 65th–128th concurrent session losing `CreditLease` or `SpareTxn::Warm` in-place reuse (`w41b_dynamic_credit_lease_128_sessions_reuse_in_place`), any dynamic segment growth exceeding the shared memory budget or leaking bytes after drop, any `begin_with_scratch` sample at 128c, any PG 19 balance/row parity failure, or Idle RSS @ 1M fds `>= 25 MiB`.
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

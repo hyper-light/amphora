@@ -5431,11 +5431,20 @@ impl Switch {
             None => None,
         };
 
-        let scratch = self
-            .scratch
-            .lock()
-            .take()
-            .unwrap_or_else(|| TxnScratch::new(db.v.clock.budget()));
+        let scratch = match self.scratch.lock().take() {
+            Some(s) => s,
+            None => match TxnScratch::try_new(db.v.clock.budget()) {
+                Ok(s) => s,
+                Err(e) => {
+                    if let Some(spare) = spare_empty {
+                        if state.spare_txn.is_none() {
+                            state.spare_txn = Some(SpareTxn::Empty(spare));
+                        }
+                    }
+                    return Err(e);
+                }
+            },
+        };
         let mut began = if needs_latest {
             if for_write && opening == Opening::AutocommitUnsealed {
                 db.begin_with_scratch_unsealed(scratch)?
@@ -18263,6 +18272,133 @@ mod tests {
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0][0].as_int(), Some(expected), "{mode:?}: id={id}");
             }
+        }
+    }
+
+    /// W41B (AC-NS.2.1): 65 and 128 concurrent SQL sessions on `versioned` storage each commit
+    /// twice. Expect: EVERY session (including #65..#128) obtains a distinct `CreditLease`, keeps
+    /// a `SpareTxn::Warm` eligible for `rebegin_in_place` after commit #1, reuses that exact
+    /// `CreditLease` slot in place on commit #2 (zero fallback to slow-path begin, zero silent
+    /// `lease = None`), exact SQL state parity, and zero leaked budget bytes once closed.
+    #[test]
+    fn w41b_dynamic_credit_lease_128_sessions_reuse_in_place() {
+        let _global = super::super::memory::test_global_memory_lock();
+        use std::collections::HashSet;
+
+        for session_count in [65usize, 128usize] {
+            let io: Arc<dyn crate::IO> = Arc::new(crate::MemoryIO::new());
+            let db =
+                crate::Database::open_file(io, ":memory:", Arc::new(crate::SqliteDialect)).unwrap();
+            let setup = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            setup
+                .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL)")
+                .unwrap();
+            for i in 0..session_count {
+                setup
+                    .execute(format!("INSERT INTO t VALUES ({i}, 10)"))
+                    .unwrap();
+            }
+            drop(setup);
+
+            let conns: Vec<_> = (0..session_count)
+                .map(|_| {
+                    db.connect(crate::ConnectOpts::new().with_versioned_storage())
+                        .unwrap()
+                })
+                .collect();
+
+            let mut first_slots = Vec::with_capacity(session_count);
+            let mut distinct_slots = HashSet::with_capacity(session_count);
+
+            for (i, conn) in conns.iter().enumerate() {
+                conn.execute("BEGIN").unwrap();
+                conn.execute(format!("UPDATE t SET bal = bal + 1 WHERE id = {i}"))
+                    .unwrap();
+                conn.execute("COMMIT").unwrap();
+
+                let switch = conn.versioned_for(crate::MAIN_DB_ID).unwrap();
+                let state = switch.lock_state();
+                let slot_idx = match &state.spare_txn {
+                    Some(super::SpareTxn::Warm(shell)) => {
+                        let guard = shell.lock();
+                        let txn = guard
+                            .as_ref()
+                            .expect("warm spare shell must hold a recycled Txn");
+                        assert!(
+                            txn.can_rebegin_in_place(),
+                            "sessions={session_count} conn={i}: warm Txn must be eligible for rebegin_in_place"
+                        );
+                        txn.credit_lease_slot_index().expect(
+                            "every concurrent session must hold a CreditLease (zero silent None)",
+                        )
+                    }
+                    other => panic!(
+                        "sessions={session_count} conn={i}: expected SpareTxn::Warm after commit #1, got {}",
+                        match other {
+                            Some(super::SpareTxn::Warm(_)) => "Warm",
+                            Some(super::SpareTxn::Empty(_)) => "Empty",
+                            None => "None",
+                        }
+                    ),
+                };
+                assert!(
+                    distinct_slots.insert(slot_idx),
+                    "sessions={session_count} conn={i}: duplicate CreditLease slot index {slot_idx}"
+                );
+                first_slots.push(slot_idx);
+            }
+            assert_eq!(distinct_slots.len(), session_count);
+
+            // Second commit on every session must reuse its exact warm Txn & CreditLease in place.
+            for (i, conn) in conns.iter().enumerate() {
+                conn.execute("BEGIN").unwrap();
+                conn.execute(format!("UPDATE t SET bal = bal + 2 WHERE id = {i}"))
+                    .unwrap();
+                conn.execute("COMMIT").unwrap();
+
+                let switch = conn.versioned_for(crate::MAIN_DB_ID).unwrap();
+                let state = switch.lock_state();
+                let slot_idx = match &state.spare_txn {
+                    Some(super::SpareTxn::Warm(shell)) => {
+                        let guard = shell.lock();
+                        let txn = guard.as_ref().expect("warm Txn after commit #2");
+                        assert!(
+                            txn.can_rebegin_in_place(),
+                            "sessions={session_count} conn={i}: commit #2 must remain warm"
+                        );
+                        txn.credit_lease_slot_index()
+                            .expect("commit #2 must retain its CreditLease")
+                    }
+                    _ => panic!(
+                        "sessions={session_count} conn={i}: commit #2 lost SpareTxn::Warm in-place reuse"
+                    ),
+                };
+                assert_eq!(
+                    slot_idx, first_slots[i],
+                    "sessions={session_count} conn={i}: commit #2 fell off in-place reuse onto a different lease slot"
+                );
+            }
+
+            let verify = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let mut stmt = verify.prepare("SELECT SUM(bal) FROM t").unwrap();
+            let rows = stmt.run_collect_rows().unwrap();
+            let expected = i64::try_from(session_count).unwrap() * 13;
+            assert_eq!(rows, vec![vec![crate::Value::from_i64(expected)]]);
+            let storage = verify.versioned_storage().unwrap();
+            drop(stmt);
+            drop(verify);
+            drop(conns);
+            // Once all sessions drop and versions are collected, zero dynamic lease bytes remain held.
+            let _ = storage.db().collect(&mut super::Descender::new());
+            assert_eq!(
+                storage.db().v.clock.budget().held(),
+                0,
+                "sessions={session_count}: zero leaked budget bytes after all sessions drop"
+            );
         }
     }
 }

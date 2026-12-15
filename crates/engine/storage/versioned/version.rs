@@ -1242,9 +1242,9 @@ impl BudgetInner {
             let upstream: Arc<dyn Source> = Arc::new(BudgetInnerSource {
                 inner: Arc::downgrade(self),
             });
-            Arc::new(HierarchicalBudget::with_source(
+            Arc::new(HierarchicalBudget::with_source_segmented(
                 upstream,
-                self.shards.len().max(SHARDS),
+                self.shards.len().max(1),
             ))
         })
     }
@@ -2925,10 +2925,24 @@ struct TxnScratchParts {
 }
 
 impl TxnScratch {
+    /// Creates a warm scratch bundle bound to `budget`'s lock-free [`HierarchicalBudget`],
+    /// growing the credit-lease table on demand or returning typed [`LimboError::MemoryBudget`]
+    /// if the budget cannot fund a new dynamic lease segment.
+    pub fn try_new(budget: &Budget) -> Result<Self> {
+        let cb = budget.credit_budget();
+        let lease = cb.acquire_lease_shared()?;
+        Ok(Self::from_lease(budget, Some(lease)))
+    }
+
     /// Creates a warm scratch bundle bound to `budget`'s lock-free [`HierarchicalBudget`].
     pub fn new(budget: &Budget) -> Self {
         let cb = budget.credit_budget();
         let lease = cb.acquire_lease_shared().ok();
+        Self::from_lease(budget, lease)
+    }
+
+    fn from_lease(budget: &Budget, lease: Option<CreditLease<'static>>) -> Self {
+        let cb = budget.credit_budget();
         Self {
             budget: Some(Arc::clone(&budget.inner)),
             snap_workers: None,
@@ -5926,6 +5940,11 @@ impl Txn {
         self.finalized && self.slot_released && self.can_recycle_in_place()
     }
 
+    #[cfg(test)]
+    pub(crate) fn credit_lease_slot_index(&self) -> Option<usize> {
+        self.credit_lease.as_ref().map(CreditLease::slot_index)
+    }
+
     /// Recycles transaction buffers per `recycle` (`KeepInPlace`, `Extract`, or `Drop`). On `Drop`,
     /// frees every heap buffer FIRST and releases 100% of charged bytes to `HierarchicalBudget`
     /// (idempotent on subsequent `Drop`).
@@ -7327,6 +7346,18 @@ impl Clock {
         mut scratch: Option<TxnScratch>,
         clock_source: &AtomicU64,
     ) -> Result<Txn> {
+        let bare_lease = if let Some(ref mut s) = scratch {
+            if s.lease.is_none() {
+                s.lease = Some(self.budget.credit_budget().acquire_lease_shared()?);
+            }
+            None
+        } else {
+            match self.budget.credit_budget().acquire_lease_shared() {
+                Ok(lease) => Some(lease),
+                Err(LimboError::MemoryBudget(_)) => None,
+                Err(err) => return Err(err),
+            }
+        };
         let (snap_slot, start) = self.snap_workers.pin_txn_snapshot(clock_source)?;
         let slab_len_u64 = u64::try_from(self.statuses.slab_len()).unwrap_or(1);
 
@@ -7462,8 +7493,6 @@ impl Clock {
                 let mut parts = s.into_parts();
                 if let Some(ref mut lease) = parts.lease {
                     let _ = lease.resume();
-                } else {
-                    parts.lease = self.budget.credit_budget().acquire_lease_shared().ok();
                 }
                 let same_clock = parts
                     .statuses
@@ -7512,7 +7541,7 @@ impl Clock {
                     None,
                     None,
                     None,
-                    self.budget.credit_budget().acquire_lease_shared().ok(),
+                    bare_lease,
                     None,
                     RedoBuf::new(),
                     Vec::new(),
@@ -30798,5 +30827,86 @@ mod kept_write_sets {
             alloc2.max_rowid.load(Ordering::Acquire) >= copy_key,
             "rewind must never lower max_rowid below global_floor after partitioned activation"
         );
+    }
+
+    /// W41B (AC-NS.2.1): 128 concurrent `TxnScratch` sessions on a shared `Capped` budget all
+    /// obtain distinct credit leases (no hardcoded 64-slot ceiling), return 100% of charged bytes
+    /// on drop, AND attempting to grow a dynamic lease segment when the shared memory budget is
+    /// exhausted returns typed `LimboError::MemoryBudget` with zero leaked bytes.
+    #[test]
+    fn w41b_dynamic_credit_lease_scales_past_64_and_refuses_typed_on_exhausted_budget() {
+        let _global = memory::test_global_memory_lock();
+        use std::collections::HashSet;
+
+        // 1. Scale to 128 concurrent sessions on a shared Capped source and verify zero leaks.
+        let upstream = Arc::new(memory::Capped::new(16 * 1024 * 1024));
+        {
+            let source: Arc<dyn Source> = upstream.clone();
+            let budget = Budget::shared(source);
+            let cb = budget.credit_budget();
+            let mut leases = Vec::with_capacity(128);
+            let mut seen = HashSet::with_capacity(128);
+            for i in 0..128usize {
+                let lease = cb.acquire_lease_shared().unwrap_or_else(|e| {
+                    panic!("lease #{i} must succeed with dynamic segmented growth, got {e:?}")
+                });
+                assert!(
+                    seen.insert(lease.slot_index()),
+                    "lease #{i} returned duplicate slot {}",
+                    lease.slot_index()
+                );
+                leases.push(lease);
+            }
+            assert_eq!(seen.len(), 128);
+            drop(leases);
+            // Once all dynamic leases drop, empty dynamic segments retire and refund upstream.
+            assert_eq!(
+                upstream.held(),
+                0,
+                "upstream must hold 0 bytes after all dynamic leases drop"
+            );
+        }
+        assert_eq!(upstream.held(), 0);
+
+        // 2. Exhaust the shared budget so the next dynamic segment cannot fit: must refuse with
+        //    typed `LimboError::MemoryBudget` (never `Busy`, never silent `None`, never overshoot).
+        let tight_limit = 4096u64;
+        let tight_upstream = Arc::new(memory::Capped::new(tight_limit));
+        {
+            let source: Arc<dyn Source> = tight_upstream.clone();
+            let budget = Budget::shared(source);
+            let cb = budget.credit_budget();
+            // Fill the entire shared upstream budget actively so zero headroom remains for growth.
+            tight_upstream.take("active_pin", tight_limit).unwrap();
+            let mut held_leases = Vec::new();
+            let mut refused = None;
+            for _ in 0..1024usize {
+                match cb.acquire_lease_shared() {
+                    Ok(lease) => held_leases.push(lease),
+                    Err(err) => {
+                        refused = Some(err);
+                        break;
+                    }
+                }
+            }
+            assert!(
+                matches!(refused, Some(LimboError::MemoryBudget(_))),
+                "exhausted shared budget must refuse dynamic segment growth with typed MemoryBudget, got {refused:?} after {} leases",
+                held_leases.len()
+            );
+            assert!(
+                tight_upstream.held() <= tight_limit,
+                "upstream held {} must never exceed limit {tight_limit}",
+                tight_upstream.held()
+            );
+            drop(held_leases);
+            tight_upstream.give(tight_limit);
+            assert_eq!(
+                tight_upstream.held(),
+                0,
+                "zero leaked bytes after releasing tight upstream"
+            );
+        }
+        assert_eq!(tight_upstream.held(), 0);
     }
 }

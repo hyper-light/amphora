@@ -18,8 +18,8 @@
 
 use super::memory::{self, Source};
 use crate::error::LimboError;
-use crate::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
-use crate::sync::Arc;
+use crate::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use crate::sync::{Arc, RwLock};
 use crate::Result;
 use std::fmt;
 
@@ -29,6 +29,13 @@ const TARGET_MULTIPLIER: u64 = 2;
 const CONTRACTION_HIGH_WATER_MULTIPLIER: u64 = 4;
 /// RFC 6298 §2.3 (Jacobson/Karels) EWMA smoothing denominator (`α = 1/8`).
 const EWMA_DENOMINATOR: u64 = 8;
+/// Doubling segment buckets indexed by a 32-bit occupancy bitmask (`u32::BITS`).
+const CREDIT_BUCKETS: usize = 32;
+/// Slots tracked per atomic free-bitmap word (`u64::BITS`).
+const BITMAP_WORD_BITS: usize = 64;
+/// High bit on [`CreditSegment::occupied_count`] marking a retired empty segment so concurrent
+/// acquirers cannot claim from a segment being removed and refunded.
+const SEG_RETIRED: usize = 1usize.wrapping_shl(usize::BITS.saturating_sub(1));
 
 /// Stable per-thread stripe index so concurrent threads probe distinct [`CreditSlot`]s first.
 fn worker_stripe() -> usize {
@@ -55,6 +62,24 @@ struct PaddedAtomicU64(AtomicU64);
 impl PaddedAtomicU64 {
     fn new(value: u64) -> Self {
         Self(AtomicU64::new(value))
+    }
+}
+
+#[repr(align(128))]
+struct PaddedAtomicU32(AtomicU32);
+
+impl PaddedAtomicU32 {
+    fn new(value: u32) -> Self {
+        Self(AtomicU32::new(value))
+    }
+}
+
+#[repr(align(128))]
+struct PaddedAtomicUsize(AtomicUsize);
+
+impl PaddedAtomicUsize {
+    fn new(value: usize) -> Self {
+        Self(AtomicUsize::new(value))
     }
 }
 
@@ -133,7 +158,234 @@ struct AcquireCounters {
     reclaimed_bytes: u64,
 }
 
-/// Global byte-bounded memory budget with a bounded array of cache-line-isolated [`CreditSlot`]s.
+/// Lock-free dynamically growable segment of cache-line-isolated [`CreditSlot`]s with an O(1)
+/// atomic free-slot bitmap (`1` = free, `0` = occupied).
+struct CreditSegment {
+    bucket_idx: usize,
+    base_index: usize,
+    charged_bytes: u64,
+    occupied_count: PaddedAtomicUsize,
+    free_bitmap: Box<[AtomicU64]>,
+    slots: Box<[CreditSlot]>,
+}
+
+impl CreditSegment {
+    fn bitmap_word_count(slot_count: usize) -> Result<usize> {
+        if slot_count == 0 {
+            return Ok(0);
+        }
+        slot_count
+            .saturating_sub(1)
+            .checked_div(BITMAP_WORD_BITS)
+            .and_then(|w| w.checked_add(1))
+            .ok_or(LimboError::IntegerOverflow)
+    }
+
+    fn footprint_bytes(slot_count: usize) -> Result<u64> {
+        let words = Self::bitmap_word_count(slot_count)?;
+        let slots_bytes = slot_count
+            .checked_mul(std::mem::size_of::<CreditSlot>())
+            .ok_or(LimboError::IntegerOverflow)?;
+        let bitmap_bytes = words
+            .checked_mul(std::mem::size_of::<AtomicU64>())
+            .ok_or(LimboError::IntegerOverflow)?;
+        let total = slots_bytes
+            .checked_add(bitmap_bytes)
+            .and_then(|n| n.checked_add(std::mem::size_of::<Self>()))
+            .ok_or(LimboError::IntegerOverflow)?;
+        u64::try_from(total).map_err(|_| LimboError::IntegerOverflow)
+    }
+
+    fn try_new(
+        bucket_idx: usize,
+        base_index: usize,
+        slot_count: usize,
+        charged_bytes: u64,
+        preclaim_first: bool,
+    ) -> Result<Arc<Self>> {
+        let words = Self::bitmap_word_count(slot_count)?;
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(slot_count)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        slots.resize_with(slot_count, CreditSlot::new);
+        let mut bitmap = Vec::new();
+        bitmap
+            .try_reserve_exact(words)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        for w in 0..words {
+            let start = w.saturating_mul(BITMAP_WORD_BITS);
+            let rem = slot_count.saturating_sub(start);
+            let mut mask = if rem >= BITMAP_WORD_BITS {
+                u64::MAX
+            } else {
+                let shift = u32::try_from(rem).unwrap_or(0);
+                1u64.wrapping_shl(shift).wrapping_sub(1)
+            };
+            if preclaim_first && w == 0 {
+                mask &= !1u64;
+            }
+            bitmap.push(AtomicU64::new(mask));
+        }
+        let initial_occupied = if preclaim_first && slot_count > 0 {
+            if let Some(first_slot) = slots.first() {
+                first_slot.occupied.store(true, Ordering::Release);
+                first_slot.local_available.store(0, Ordering::Release);
+                first_slot.active_flag.store(true, Ordering::Release);
+            }
+            1
+        } else {
+            0
+        };
+        Ok(Arc::new(Self {
+            bucket_idx,
+            base_index,
+            charged_bytes,
+            occupied_count: PaddedAtomicUsize::new(initial_occupied),
+            free_bitmap: bitmap.into_boxed_slice(),
+            slots: slots.into_boxed_slice(),
+        }))
+    }
+
+    fn new_fixed(slot_count: usize) -> Arc<Self> {
+        let words = Self::bitmap_word_count(slot_count).unwrap_or(0);
+        let slots: Box<[CreditSlot]> = (0..slot_count).map(|_| CreditSlot::new()).collect();
+        let bitmap: Box<[AtomicU64]> = (0..words)
+            .map(|w| {
+                let start = w.saturating_mul(BITMAP_WORD_BITS);
+                let rem = slot_count.saturating_sub(start);
+                let mask = if rem >= BITMAP_WORD_BITS {
+                    u64::MAX
+                } else {
+                    let shift = u32::try_from(rem).unwrap_or(0);
+                    1u64.wrapping_shl(shift).wrapping_sub(1)
+                };
+                AtomicU64::new(mask)
+            })
+            .collect();
+        Arc::new(Self {
+            bucket_idx: 0,
+            base_index: 0,
+            charged_bytes: 0,
+            occupied_count: PaddedAtomicUsize::new(0),
+            free_bitmap: bitmap,
+            slots,
+        })
+    }
+
+    #[inline]
+    fn try_enter(&self) -> bool {
+        let mut cur = self.occupied_count.0.load(Ordering::Acquire);
+        loop {
+            if (cur & SEG_RETIRED) != 0 {
+                return false;
+            }
+            let Some(next) = cur.checked_add(1) else {
+                return false;
+            };
+            if (next & SEG_RETIRED) != 0 {
+                return false;
+            }
+            match self.occupied_count.0.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(obs) => cur = obs,
+            }
+        }
+    }
+
+    /// O(1) lock-free claim of a free slot in this segment via atomic bitmap (`trailing_zeros`).
+    fn try_claim_slot(&self) -> Option<usize> {
+        let words = self.free_bitmap.len();
+        if words == 0 || !self.try_enter() {
+            return None;
+        }
+        let start = worker_stripe().checked_rem(words).unwrap_or(0);
+        for step in 0..words {
+            let raw = start.saturating_add(step);
+            let w = if raw >= words {
+                raw.saturating_sub(words)
+            } else {
+                raw
+            };
+            let Some(word_atom) = self.free_bitmap.get(w) else {
+                continue;
+            };
+            let mut cur = word_atom.load(Ordering::Acquire);
+            while cur != 0 {
+                let bit = cur.trailing_zeros();
+                let next = cur & !1u64.wrapping_shl(bit);
+                match word_atom.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        let offset = w
+                            .saturating_mul(BITMAP_WORD_BITS)
+                            .saturating_add(usize::try_from(bit).unwrap_or(0));
+                        if let Some(slot) = self.slots.get(offset) {
+                            slot.occupied.store(true, Ordering::Release);
+                            slot.local_available.store(0, Ordering::Release);
+                            slot.active_flag.store(true, Ordering::Release);
+                            return Some(offset);
+                        }
+                        // Defensive undo if offset was somehow out of bounds.
+                        word_atom.fetch_or(1u64.wrapping_shl(bit), Ordering::Release);
+                        break;
+                    }
+                    Err(obs) => cur = obs,
+                }
+            }
+        }
+        self.occupied_count.0.fetch_sub(1, Ordering::AcqRel);
+        None
+    }
+
+    #[inline]
+    fn release_bit(&self, offset: usize) {
+        let word = offset.checked_div(BITMAP_WORD_BITS).unwrap_or(0);
+        let bit = offset.checked_rem(BITMAP_WORD_BITS).unwrap_or(0);
+        if let Some(atom) = self.free_bitmap.get(word) {
+            let shift = u32::try_from(bit).unwrap_or(0);
+            atom.fetch_or(1u64.wrapping_shl(shift), Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
+    fn has_any_free(&self) -> bool {
+        self.free_bitmap
+            .iter()
+            .any(|w| w.load(Ordering::Acquire) != 0)
+    }
+
+    #[inline]
+    fn try_mark_retired(&self) -> bool {
+        self.occupied_count
+            .0
+            .compare_exchange(0, SEG_RETIRED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+#[inline]
+fn bucket_bit(bucket_idx: usize) -> u32 {
+    u32::try_from(bucket_idx)
+        .ok()
+        .filter(|&b| b < u32::BITS)
+        .map_or(0, |b| 1u32.wrapping_shl(b))
+}
+
+/// Global byte-bounded memory budget with cache-line-isolated [`CreditSlot`] segments.
+///
+/// Supports both fixed-capacity budgets ([`Self::new`], [`Self::with_source`]) and dynamically
+/// doubling segmented budgets ([`Self::new_segmented`], [`Self::with_source_segmented`]) whose
+/// grown segments are strictly charged to the budget and retired when empty.
 ///
 /// Implements [`Source`] so shared storage components and per-worker [`CreditLease`]s draw from
 /// the same strict ceiling (`global_used <= global_limit`) with automatic lock-free idle credit
@@ -142,9 +394,16 @@ pub struct HierarchicalBudget {
     global_used: PaddedAtomicU64,
     pooled_idle: PaddedAtomicU64,
     global_reclaim_epoch: PaddedAtomicU64,
+    non_full_buckets: PaddedAtomicU32,
+    active_buckets: PaddedAtomicU32,
     global_limit: u64,
     upstream: Option<Arc<dyn Source>>,
-    slots: Box<[CreditSlot]>,
+    initial_cap: usize,
+    max_cap: usize,
+    bucket_count: usize,
+    charge_dynamic_segments: bool,
+    first_bucket: Option<Arc<CreditSegment>>,
+    dynamic_buckets: Box<[RwLock<Option<Arc<CreditSegment>>>]>,
 }
 
 impl fmt::Debug for HierarchicalBudget {
@@ -153,44 +412,104 @@ impl fmt::Debug for HierarchicalBudget {
             .field("global_used", &self.global_used())
             .field("pooled_idle", &self.pooled_idle.0.load(Ordering::Acquire))
             .field("global_limit", &self.global_limit)
-            .field("max_workers", &self.slots.len())
+            .field("initial_workers", &self.initial_cap)
+            .field("allocated_workers", &self.allocated_workers())
+            .field("max_workers", &self.max_cap)
             .field("reclaim_epoch", &self.reclaim_epoch())
             .finish()
     }
 }
 
 impl HierarchicalBudget {
-    /// Creates a budget capped at `global_limit` bytes with `max_workers` bounded credit slots.
-    pub fn new(global_limit: u64, max_workers: usize) -> Self {
-        let slots = (0..max_workers)
-            .map(|_| CreditSlot::new())
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+    fn build(
+        global_limit: u64,
+        upstream: Option<Arc<dyn Source>>,
+        initial_cap: usize,
+        dynamic: bool,
+    ) -> Self {
+        if !dynamic {
+            let (first_bucket, bucket_count, init_mask) = if initial_cap == 0 {
+                (None, 0, 0u32)
+            } else {
+                (Some(CreditSegment::new_fixed(initial_cap)), 1, 1u32)
+            };
+            return Self {
+                global_used: PaddedAtomicU64::new(0),
+                pooled_idle: PaddedAtomicU64::new(0),
+                global_reclaim_epoch: PaddedAtomicU64::new(0),
+                non_full_buckets: PaddedAtomicU32::new(init_mask),
+                active_buckets: PaddedAtomicU32::new(init_mask),
+                global_limit,
+                upstream,
+                initial_cap,
+                max_cap: initial_cap,
+                bucket_count,
+                charge_dynamic_segments: false,
+                first_bucket,
+                dynamic_buckets: Box::new([]),
+            };
+        }
+
+        let initial_cap = initial_cap.max(1);
+        let mut bucket_count = 1usize;
+        let mut covered = initial_cap;
+        let mut next_size = initial_cap;
+        while bucket_count < CREDIT_BUCKETS {
+            let Some(next_covered) = covered.checked_add(next_size) else {
+                break;
+            };
+            if CreditSegment::footprint_bytes(next_size).is_err() {
+                break;
+            }
+            bucket_count = bucket_count.saturating_add(1);
+            covered = next_covered;
+            match next_size.checked_mul(2) {
+                Some(doubled) => next_size = doubled,
+                None => break,
+            }
+        }
+        let dynamic_len = bucket_count.saturating_sub(1);
+        let dynamic_buckets: Box<[RwLock<Option<Arc<CreditSegment>>>]> =
+            (0..dynamic_len).map(|_| RwLock::new(None)).collect();
         Self {
             global_used: PaddedAtomicU64::new(0),
             pooled_idle: PaddedAtomicU64::new(0),
             global_reclaim_epoch: PaddedAtomicU64::new(0),
+            non_full_buckets: PaddedAtomicU32::new(1),
+            active_buckets: PaddedAtomicU32::new(1),
             global_limit,
-            upstream: None,
-            slots,
+            upstream,
+            initial_cap,
+            max_cap: covered,
+            bucket_count,
+            charge_dynamic_segments: true,
+            first_bucket: Some(CreditSegment::new_fixed(initial_cap)),
+            dynamic_buckets,
         }
     }
 
+    /// Creates a budget capped at `global_limit` bytes with `max_workers` fixed credit slots.
+    pub fn new(global_limit: u64, max_workers: usize) -> Self {
+        Self::build(global_limit, None, max_workers, false)
+    }
+
+    /// Creates a budget capped at `global_limit` bytes starting with `initial_workers` credit
+    /// slots and growing doubling segments on demand strictly bounded by `global_limit`.
+    pub fn new_segmented(global_limit: u64, initial_workers: usize) -> Self {
+        Self::build(global_limit, None, initial_workers, true)
+    }
+
     /// Creates a budget drawing coarse credit refills from an upstream [`Source`] with
-    /// `max_workers` bounded credit slots.
+    /// `max_workers` fixed credit slots.
     pub fn with_source(source: Arc<dyn Source>, max_workers: usize) -> Self {
-        let slots = (0..max_workers)
-            .map(|_| CreditSlot::new())
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        Self {
-            global_used: PaddedAtomicU64::new(0),
-            pooled_idle: PaddedAtomicU64::new(0),
-            global_reclaim_epoch: PaddedAtomicU64::new(0),
-            global_limit: u64::MAX,
-            upstream: Some(source),
-            slots,
-        }
+        Self::build(u64::MAX, Some(source), max_workers, false)
+    }
+
+    /// Creates a budget drawing coarse credit refills from an upstream [`Source`], starting at
+    /// `initial_workers` slots and growing doubling segments on demand strictly bounded by
+    /// `source`.
+    pub fn with_source_segmented(source: Arc<dyn Source>, initial_workers: usize) -> Self {
+        Self::build(u64::MAX, Some(source), initial_workers, true)
     }
 
     /// Creates a budget sized to this host's runtime available parallelism (at least 1 slot).
@@ -201,38 +520,266 @@ impl HierarchicalBudget {
         Self::new(global_limit, workers)
     }
 
-    fn claim_slot_index(&self) -> Result<usize> {
-        let len = self.slots.len();
+    fn bucket_layout(&self, bucket_idx: usize) -> Option<(usize, usize)> {
+        if bucket_idx >= self.bucket_count {
+            return None;
+        }
+        if bucket_idx == 0 {
+            return Some((0, self.initial_cap));
+        }
+        let shift = u32::try_from(bucket_idx.saturating_sub(1)).ok()?;
+        let base = self.initial_cap.checked_shl(shift)?;
+        let rem = self.max_cap.checked_sub(base)?;
+        let len = base.min(rem);
         if len == 0 {
+            return None;
+        }
+        Some((base, len))
+    }
+
+    fn segment_ref(&self, bucket_idx: usize) -> Option<Arc<CreditSegment>> {
+        if bucket_idx == 0 {
+            return self.first_bucket.clone();
+        }
+        let dyn_idx = bucket_idx.checked_sub(1)?;
+        self.dynamic_buckets.get(dyn_idx)?.read().clone()
+    }
+
+    fn clear_bucket_non_full(&self, bucket_idx: usize, seg: &CreditSegment) -> Option<usize> {
+        let bit = bucket_bit(bucket_idx);
+        if bit != 0 {
+            self.non_full_buckets.0.fetch_and(!bit, Ordering::SeqCst);
+        }
+        // Dekker re-check paired with `CreditSegment::release_bit` (`SeqCst`) + `non_full_buckets.fetch_or`.
+        if seg.has_any_free() {
+            if bit != 0 {
+                self.non_full_buckets.0.fetch_or(bit, Ordering::Release);
+            }
+            return seg.try_claim_slot();
+        }
+        None
+    }
+
+    fn grow_bucket(&self, bucket_idx: usize) -> Result<Option<(Arc<CreditSegment>, usize)>> {
+        let Some((base_index, slot_count)) = self.bucket_layout(bucket_idx) else {
+            return Ok(None);
+        };
+        let Some(dyn_idx) = bucket_idx.checked_sub(1) else {
+            return Ok(None);
+        };
+        let Some(lock) = self.dynamic_buckets.get(dyn_idx) else {
+            return Ok(None);
+        };
+        let charged_bytes = if self.charge_dynamic_segments {
+            let bytes = CreditSegment::footprint_bytes(slot_count)?;
+            let mut counters = AcquireCounters::default();
+            self.acquire_credit(
+                "credit lease slots",
+                bytes,
+                bytes,
+                bytes,
+                None,
+                &mut counters,
+            )?;
+            bytes
+        } else {
+            0
+        };
+        let seg =
+            match CreditSegment::try_new(bucket_idx, base_index, slot_count, charged_bytes, true) {
+                Ok(seg) => seg,
+                Err(err) => {
+                    if charged_bytes > 0 {
+                        self.return_global_direct(charged_bytes);
+                    }
+                    return Err(err);
+                }
+            };
+        let bit = bucket_bit(bucket_idx);
+        let winner = {
+            let mut guard = lock.write();
+            if let Some(existing) = guard.as_ref() {
+                Some(Arc::clone(existing))
+            } else {
+                *guard = Some(Arc::clone(&seg));
+                if bit != 0 {
+                    self.active_buckets.0.fetch_or(bit, Ordering::Release);
+                    if slot_count > 1 {
+                        self.non_full_buckets.0.fetch_or(bit, Ordering::Release);
+                    }
+                }
+                None
+            }
+        };
+        if let Some(existing) = winner {
+            // Another thread installed this bucket concurrently: free our spare before refunding.
+            drop(seg);
+            if charged_bytes > 0 {
+                self.return_global_direct(charged_bytes);
+            }
+            if let Some(offset) = existing.try_claim_slot() {
+                return Ok(Some((existing, offset)));
+            }
+            return Ok(None);
+        }
+        Ok(Some((seg, 0)))
+    }
+
+    fn claim_slot(&self) -> Result<(Arc<CreditSegment>, usize)> {
+        if self.bucket_count == 0 {
             return Err(LimboError::Busy);
         }
-        let start = worker_stripe().checked_rem(len).unwrap_or(0);
-        let probe = self
-            .slots
-            .iter()
-            .enumerate()
-            .skip(start)
-            .chain(self.slots.iter().enumerate().take(start));
-        for (idx, slot) in probe {
-            if slot
-                .occupied
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                slot.local_available.store(0, Ordering::Release);
-                slot.active_flag.store(true, Ordering::Release);
-                return Ok(idx);
+        loop {
+            // Fast path: probe only buckets whose bit is set in `non_full_buckets` (O(1) skip
+            // over completely occupied segments).
+            let mut mask = self.non_full_buckets.0.load(Ordering::Acquire);
+            while mask != 0 {
+                let b = usize::try_from(mask.trailing_zeros()).unwrap_or(0);
+                let bit = bucket_bit(b);
+                mask &= !bit;
+                let Some(seg) = self.segment_ref(b) else {
+                    if bit != 0 {
+                        self.non_full_buckets.0.fetch_and(!bit, Ordering::AcqRel);
+                    }
+                    continue;
+                };
+                if let Some(offset) = seg.try_claim_slot() {
+                    return Ok((seg, offset));
+                }
+                if let Some(offset) = self.clear_bucket_non_full(b, &seg) {
+                    return Ok((seg, offset));
+                }
+            }
+
+            if self.bucket_count <= 1 {
+                // Single-bucket fixed cap: re-check once after `SeqCst` clear before returning Busy.
+                if let Some(ref seg) = self.first_bucket {
+                    if let Some(offset) = seg.try_claim_slot() {
+                        return Ok((Arc::clone(seg), offset));
+                    }
+                }
+                return Err(LimboError::Busy);
+            }
+
+            // All currently installed buckets are full: find the smallest unallocated dynamic
+            // bucket and grow it on demand (charged to the memory budget).
+            let active = self.active_buckets.0.load(Ordering::Acquire);
+            let mut target_bucket = None;
+            for b in 1..self.bucket_count {
+                let bit = bucket_bit(b);
+                if bit != 0 && (active & bit) == 0 {
+                    target_bucket = Some(b);
+                    break;
+                }
+            }
+            let Some(b) = target_bucket else {
+                // Every bucket up to `bucket_count` is installed: re-check installed buckets once
+                // in case a concurrent release raced our scan.
+                for b in 0..self.bucket_count {
+                    if let Some(seg) = self.segment_ref(b) {
+                        if let Some(offset) = seg.try_claim_slot() {
+                            return Ok((seg, offset));
+                        }
+                    }
+                }
+                return Err(LimboError::Busy);
+            };
+            if let Some(claimed) = self.grow_bucket(b)? {
+                return Ok(claimed);
             }
         }
-        Err(LimboError::Busy)
     }
 
-    /// Acquires an exclusive [`CreditLease`] bound to a free slot, or returns [`LimboError::Busy`]
-    /// if all `max_workers` slots are currently occupied.
+    #[inline]
+    fn can_retire_idle_segment(&self) -> bool {
+        // Retire empty dynamic segments once demand falls back into bucket 0 (zero thrashing while
+        // active concurrency stays above `initial_cap`, immediate reclamation once bursts end).
+        (self.non_full_buckets.0.load(Ordering::Acquire) & 1) != 0
+    }
+
+    fn try_retire_segment(&self, bucket_idx: usize, seg: Option<Arc<CreditSegment>>) -> u64 {
+        let Some(dyn_idx) = bucket_idx.checked_sub(1) else {
+            return 0;
+        };
+        let Some(lock) = self.dynamic_buckets.get(dyn_idx) else {
+            return 0;
+        };
+        let retired = {
+            let mut guard = lock.write();
+            let matches = match (guard.as_ref(), seg.as_ref()) {
+                (Some(cur), Some(target)) => Arc::ptr_eq(cur, target),
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if !matches {
+                None
+            } else if let Some(cur) = guard.as_ref() {
+                if cur.try_mark_retired() {
+                    let bit = bucket_bit(bucket_idx);
+                    if bit != 0 {
+                        self.non_full_buckets.0.fetch_and(!bit, Ordering::SeqCst);
+                        self.active_buckets.0.fetch_and(!bit, Ordering::Release);
+                    }
+                    guard.take()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        drop(seg);
+        if let Some(retired_seg) = retired {
+            let charged = retired_seg.charged_bytes;
+            // Free the heap segment BEFORE refunding its byte charge (`CLAUDE.md §2`).
+            drop(retired_seg);
+            if charged > 0 {
+                self.return_global_direct(charged);
+            }
+            charged
+        } else {
+            0
+        }
+    }
+
+    fn retire_empty_dynamic_segments(&self) -> u64 {
+        let mut freed_total = 0u64;
+        let mut dyn_bits = self.active_buckets.0.load(Ordering::Acquire) & !1u32;
+        while dyn_bits != 0 {
+            let b = usize::try_from(dyn_bits.trailing_zeros()).unwrap_or(0);
+            let bit = bucket_bit(b);
+            dyn_bits &= !bit;
+            let freed = self.try_retire_segment(b, None);
+            freed_total = freed_total.saturating_add(freed);
+        }
+        freed_total
+    }
+
+    fn for_each_active_segment(&self, mut f: impl FnMut(&CreditSegment)) {
+        if let Some(ref seg) = self.first_bucket {
+            f(seg);
+        }
+        let mut dyn_bits = self.active_buckets.0.load(Ordering::Acquire) & !1u32;
+        while dyn_bits != 0 {
+            let b = usize::try_from(dyn_bits.trailing_zeros()).unwrap_or(0);
+            let bit = bucket_bit(b);
+            dyn_bits &= !bit;
+            if let Some(seg) = self.segment_ref(b) {
+                f(&seg);
+            }
+        }
+    }
+
+    /// Acquires an exclusive [`CreditLease`] bound to a free slot, growing segments on demand for
+    /// segmented budgets (bounded by memory budget with typed [`LimboError::MemoryBudget`]) or
+    /// returning [`LimboError::Busy`] when a fixed-capacity budget's slots are all occupied.
     pub fn acquire_lease(&self) -> Result<CreditLease<'_>> {
-        let slot_idx = self.claim_slot_index()?;
+        let (segment, slot_offset) = self.claim_slot()?;
+        let slot_idx = segment.base_index.saturating_add(slot_offset);
         Ok(CreditLease {
             budget: BudgetHandle::Borrowed(self),
+            segment: Some(segment),
+            slot_offset,
             slot_idx,
             state: LeaseState::Active { available: 0 },
             ewma_txn_bytes: 0,
@@ -244,12 +791,14 @@ impl HierarchicalBudget {
         })
     }
 
-    /// Acquires an owned `'static` [`CreditLease`] holding an [`Arc`] clone of this budget,
-    /// returning [`LimboError::Busy`] if all `max_workers` slots are currently occupied.
+    /// Acquires an owned `'static` [`CreditLease`] holding an [`Arc`] clone of this budget.
     pub fn acquire_lease_shared(self: &Arc<Self>) -> Result<CreditLease<'static>> {
-        let slot_idx = self.claim_slot_index()?;
+        let (segment, slot_offset) = self.claim_slot()?;
+        let slot_idx = segment.base_index.saturating_add(slot_offset);
         Ok(CreditLease {
             budget: BudgetHandle::Shared(Arc::clone(self)),
+            segment: Some(segment),
+            slot_offset,
             slot_idx,
             state: LeaseState::Active { available: 0 },
             ewma_txn_bytes: 0,
@@ -261,7 +810,7 @@ impl HierarchicalBudget {
         })
     }
 
-    /// Current globally accounted bytes (`sum(in_use + local_available + idle_available)`).
+    /// Current globally accounted bytes (`sum(in_use + dynamic_segments + local_available + idle_available)`).
     pub fn global_used(&self) -> u64 {
         self.global_used.0.load(Ordering::Acquire)
     }
@@ -270,13 +819,16 @@ impl HierarchicalBudget {
     /// per-worker local and parked credit caches.
     pub fn live_used(&self) -> u64 {
         let used = self.global_used.0.load(Ordering::Acquire);
-        let cached = self.slots.iter().fold(0u64, |sum, slot| {
-            let slot_cached = if slot.active_flag.load(Ordering::Acquire) {
-                slot.local_available.load(Ordering::Acquire)
-            } else {
-                slot.idle_available.load(Ordering::Acquire)
-            };
-            sum.saturating_add(slot_cached)
+        let mut cached = 0u64;
+        self.for_each_active_segment(|seg| {
+            for slot in &seg.slots {
+                let slot_cached = if slot.active_flag.load(Ordering::Acquire) {
+                    slot.local_available.load(Ordering::Acquire)
+                } else {
+                    slot.idle_available.load(Ordering::Acquire)
+                };
+                cached = cached.saturating_add(slot_cached);
+            }
         });
         used.saturating_sub(cached)
     }
@@ -286,9 +838,18 @@ impl HierarchicalBudget {
         self.global_limit
     }
 
-    /// Bounded number of concurrent worker slots configured on this budget.
+    /// Upper slot capacity configured on this budget.
     pub fn max_workers(&self) -> usize {
-        self.slots.len()
+        self.max_cap
+    }
+
+    /// Number of credit slots currently allocated across active segments.
+    pub fn allocated_workers(&self) -> usize {
+        let mut count = 0usize;
+        self.for_each_active_segment(|seg| {
+            count = count.saturating_add(seg.slots.len());
+        });
+        count
     }
 
     /// Monotonic count of idle-credit reclamation sweeps that recovered nonzero bytes.
@@ -299,24 +860,30 @@ impl HierarchicalBudget {
     /// Point-in-time sum of unused bytes currently parked across all idle worker slots and the
     /// upstream idle credit pool.
     pub fn total_idle_available(&self) -> u64 {
-        let parked = self
-            .slots
-            .iter()
-            .fold(0u64, |sum, slot| sum.saturating_add(slot.idle_available()));
+        let mut parked = 0u64;
+        self.for_each_active_segment(|seg| {
+            for slot in &seg.slots {
+                parked = parked.saturating_add(slot.idle_available());
+            }
+        });
         parked.saturating_add(self.pooled_idle.0.load(Ordering::Acquire))
     }
 
-    /// Lock-free sweeps all idle worker slots and pooled upstream idle credit, returning freed
-    /// bytes directly to `global_used` and any upstream [`Source`].
+    /// Lock-free sweeps all idle worker slots, retires any empty dynamic segments, and drains
+    /// pooled upstream idle credit back to `global_used` and any upstream [`Source`].
     pub fn reclaim_idle_credits(&self) -> u64 {
         let mut reclaimed = 0u64;
-        for slot in &self.slots {
-            let (stolen, _) = try_steal_slot(slot, u64::MAX);
-            if stolen > 0 {
-                self.return_global_direct(stolen);
-                reclaimed = reclaimed.saturating_add(stolen);
+        self.for_each_active_segment(|seg| {
+            for slot in &seg.slots {
+                let (stolen, _) = try_steal_slot(slot, u64::MAX);
+                if stolen > 0 {
+                    self.return_global_direct(stolen);
+                    reclaimed = reclaimed.saturating_add(stolen);
+                }
             }
-        }
+        });
+        // Retire any empty dynamic segments so burst metadata returns to the budget under pressure.
+        reclaimed = reclaimed.saturating_add(self.retire_empty_dynamic_segments());
         let pooled = self.pooled_idle.0.swap(0, Ordering::AcqRel);
         if pooled > 0 {
             if let Some(ref upstream) = self.upstream {
@@ -363,8 +930,15 @@ impl HierarchicalBudget {
         if bytes == 0 {
             return;
         }
-        self.sub_global_used(bytes);
-        if let Some(ref upstream) = self.upstream {
+        let new_used = self.sub_global_used(bytes);
+        let Some(ref upstream) = self.upstream else {
+            return;
+        };
+        if new_used == 0 || memory::has_waiters() {
+            fence(Ordering::SeqCst);
+            let extra = self.pooled_idle.0.swap(0, Ordering::SeqCst);
+            upstream.give(bytes.saturating_add(extra));
+        } else {
             upstream.give(bytes);
         }
     }
@@ -432,37 +1006,46 @@ impl HierarchicalBudget {
     /// Steals up to `max_bytes` directly from parked peer slots via partial CAS on each slot's
     /// `idle_available`, leaving any excess credit intact for the parked worker or other peers.
     fn steal_from_idle_slots(&self, max_bytes: u64, exclude_slot: Option<usize>) -> (u64, u64) {
-        let len = self.slots.len();
-        if max_bytes == 0 || len == 0 {
+        if max_bytes == 0 || self.bucket_count == 0 {
             return (0, 0);
         }
-        let start = match exclude_slot {
-            Some(idx) => idx
-                .checked_add(1)
-                .and_then(|n| n.checked_rem(len))
-                .unwrap_or(0),
-            None => worker_stripe().checked_rem(len).unwrap_or(0),
-        };
+        let stripe = worker_stripe();
         let mut stolen_total = 0u64;
         let mut cas_ops = 0u64;
-        let iter = self
-            .slots
-            .iter()
-            .enumerate()
-            .skip(start)
-            .chain(self.slots.iter().enumerate().take(start));
-        for (idx, slot) in iter {
-            if exclude_slot == Some(idx) {
-                continue;
+        self.for_each_active_segment(|seg| {
+            let len = seg.slots.len();
+            if len == 0 || stolen_total >= max_bytes {
+                return;
             }
-            let remaining = max_bytes.saturating_sub(stolen_total);
-            if remaining == 0 {
-                break;
+            let start = match exclude_slot {
+                Some(idx) if idx >= seg.base_index && idx < seg.base_index.saturating_add(len) => {
+                    idx.saturating_sub(seg.base_index)
+                        .checked_add(1)
+                        .and_then(|n| n.checked_rem(len))
+                        .unwrap_or(0)
+                }
+                _ => stripe.checked_rem(len).unwrap_or(0),
+            };
+            let iter = seg
+                .slots
+                .iter()
+                .enumerate()
+                .skip(start)
+                .chain(seg.slots.iter().enumerate().take(start));
+            for (offset, slot) in iter {
+                let global_idx = seg.base_index.saturating_add(offset);
+                if exclude_slot == Some(global_idx) {
+                    continue;
+                }
+                let remaining = max_bytes.saturating_sub(stolen_total);
+                if remaining == 0 {
+                    break;
+                }
+                let (stolen, ops) = try_steal_slot(slot, remaining);
+                cas_ops = cas_ops.saturating_add(ops);
+                stolen_total = stolen_total.saturating_add(stolen);
             }
-            let (stolen, ops) = try_steal_slot(slot, remaining);
-            cas_ops = cas_ops.saturating_add(ops);
-            stolen_total = stolen_total.saturating_add(stolen);
-        }
+        });
         (stolen_total, cas_ops)
     }
 
@@ -787,6 +1370,16 @@ impl HierarchicalBudget {
 
 impl Drop for HierarchicalBudget {
     fn drop(&mut self) {
+        for lock in &self.dynamic_buckets {
+            let seg_opt = lock.write().take();
+            if let Some(seg) = seg_opt {
+                let charged = seg.charged_bytes;
+                drop(seg);
+                if charged > 0 {
+                    self.return_global_direct(charged);
+                }
+            }
+        }
         let remaining_pool = self.pooled_idle.0.swap(0, Ordering::AcqRel);
         if remaining_pool > 0 {
             if let Some(ref upstream) = self.upstream {
@@ -859,6 +1452,8 @@ fn try_steal_slot(slot: &CreditSlot, max_bytes: u64) -> (u64, u64) {
 /// back to the parent [`HierarchicalBudget`].
 pub struct CreditLease<'a> {
     budget: BudgetHandle<'a>,
+    segment: Option<Arc<CreditSegment>>,
+    slot_offset: usize,
     slot_idx: usize,
     state: LeaseState,
     ewma_txn_bytes: u64,
@@ -893,7 +1488,9 @@ impl CreditLease<'_> {
 
     #[inline]
     fn slot(&self) -> Option<&CreditSlot> {
-        self.budget().slots.get(self.slot_idx)
+        self.segment
+            .as_ref()
+            .and_then(|seg| seg.slots.get(self.slot_offset))
     }
 
     #[inline]
@@ -1168,16 +1765,40 @@ impl Drop for CreditLease<'_> {
             LeaseState::Idle => 0,
         };
         self.state = LeaseState::Idle;
-        if let Some(slot) = self.slot() {
-            slot.active_flag.store(true, Ordering::Release);
-            slot.local_available.store(0, Ordering::Release);
-            let parked_avail = slot.idle_available.swap(0, Ordering::AcqRel);
-            let total_return = local_avail.saturating_add(parked_avail);
-            if total_return > 0 {
-                self.budget().return_global(total_return);
+        if let Some(seg) = self.segment.take() {
+            if let Some(slot) = seg.slots.get(self.slot_offset) {
+                slot.active_flag.store(true, Ordering::Release);
+                slot.local_available.store(0, Ordering::Release);
+                let parked_avail = slot.idle_available.swap(0, Ordering::AcqRel);
+                let total_return = local_avail.saturating_add(parked_avail);
+                if total_return > 0 {
+                    self.budget().return_global(total_return);
+                }
+                slot.active_flag.store(false, Ordering::Release);
+                slot.occupied.store(false, Ordering::Release);
+            } else if local_avail > 0 {
+                self.budget().return_global(local_avail);
             }
-            slot.active_flag.store(false, Ordering::Release);
-            slot.occupied.store(false, Ordering::Release);
+            seg.release_bit(self.slot_offset);
+            let bucket_idx = seg.bucket_idx;
+            let bit = bucket_bit(bucket_idx);
+            if bit != 0 {
+                self.budget()
+                    .non_full_buckets
+                    .0
+                    .fetch_or(bit, Ordering::SeqCst);
+            }
+            let prev = seg.occupied_count.0.fetch_sub(1, Ordering::AcqRel);
+            if bucket_idx > 0 && prev == 1 && self.budget().can_retire_idle_segment() {
+                let _ = self.budget().try_retire_segment(bucket_idx, Some(seg));
+                let _ = self.budget().retire_empty_dynamic_segments();
+            } else if bucket_idx == 0
+                && prev == 1
+                && (self.budget().active_buckets.0.load(Ordering::Acquire) & !1u32) != 0
+            {
+                drop(seg);
+                let _ = self.budget().retire_empty_dynamic_segments();
+            }
         } else if local_avail > 0 {
             self.budget().return_global(local_avail);
         }
@@ -1321,5 +1942,109 @@ mod tests {
             "the next transaction's first refill held {} bytes upstream",
             upstream.inner.held()
         );
+    }
+
+    /// W41B (AC-NS.2.1): segmented dynamic credit leases scale cleanly past 64/128/256 sessions
+    /// from a small initial segment, retire empty dynamic segments on any drop order (0..N and
+    /// N..0), enforce exact `MemoryBudget` refusal when the shared budget is exhausted, and stay
+    /// leak-free under 128-thread concurrent pressure.
+    #[test]
+    fn w41b_segmented_credit_lease_growth_retirement_budget_bound_and_128_thread_stress() {
+        let _serial = test_global_memory_lock();
+        use std::collections::HashSet;
+
+        assert!(std::mem::align_of::<CreditSlot>() >= 128);
+        assert_eq!(std::mem::size_of::<CreditSlot>() % 128, 0);
+
+        // 1. Forward and reverse drop orders both retire 100% of dynamic segments and refund 0 leaks.
+        let upstream = Counted::new(4 * 1024 * 1024);
+        let budget = Arc::new(HierarchicalBudget::with_source_segmented(
+            upstream.clone(),
+            4,
+        ));
+        for reverse_drop in [false, true] {
+            let mut leases = Vec::with_capacity(260);
+            let mut seen = HashSet::with_capacity(260);
+            for _ in 0..260 {
+                let mut l = budget.acquire_lease_shared().unwrap();
+                l.reserve("txn", 512).unwrap();
+                assert!(seen.insert(l.slot_index()));
+                l.release(512);
+                leases.push(l);
+            }
+            assert_eq!(seen.len(), 260);
+            assert!(budget.allocated_workers() >= 260);
+            if reverse_drop {
+                while let Some(l) = leases.pop() {
+                    drop(l);
+                }
+            } else {
+                drop(leases);
+            }
+            assert_eq!(budget.allocated_workers(), 4, "reverse_drop={reverse_drop}");
+            assert_eq!(budget.global_used(), 0, "reverse_drop={reverse_drop}");
+            assert_eq!(upstream.inner.held(), 0, "reverse_drop={reverse_drop}");
+        }
+
+        // 2. Local segmented budget refuses growth with typed MemoryBudget when limit exhausted.
+        let tight = HierarchicalBudget::new_segmented(4096, 4);
+        let mut initial = Vec::new();
+        for _ in 0..4 {
+            let mut l = tight.acquire_lease().unwrap();
+            l.reserve("pin", 1024).unwrap();
+            initial.push(l);
+        }
+        assert_eq!(tight.global_used(), 4096);
+        assert!(matches!(
+            tight.acquire_lease(),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        // Park one worker's 1024 B so idle reclamation frees room for growth once sufficient.
+        for l in &mut initial {
+            l.release(1024);
+            l.park();
+        }
+        let grown = tight
+            .acquire_lease()
+            .expect("reclaiming parked idle credit must fund dynamic segment growth");
+        assert!(grown.slot_index() >= 4);
+        drop(grown);
+        drop(initial);
+        assert_eq!(tight.global_used(), 0);
+        assert_eq!(tight.allocated_workers(), 4);
+
+        // 3. 128-thread concurrent acquire/reserve/park/reclaim/drop stress.
+        let limit = 8 * 1024 * 1024u64;
+        let stress_up = Counted::new(limit);
+        let stress_budget = Arc::new(HierarchicalBudget::with_source_segmented(
+            stress_up.clone(),
+            4,
+        ));
+        let barrier = std::sync::Barrier::new(128);
+        std::thread::scope(|scope| {
+            for tid in 0..128usize {
+                let b = Arc::clone(&stress_budget);
+                let up = Arc::clone(&stress_up);
+                let bar = &barrier;
+                scope.spawn(move || {
+                    bar.wait();
+                    for round in 0..16u64 {
+                        let mut lease = b.acquire_lease_shared().unwrap();
+                        let bytes = ((tid as u64 % 8) + 1 + (round % 4)) * 256;
+                        lease.reserve("stress", bytes).unwrap();
+                        assert!(up.inner.held() <= limit);
+                        lease.release(bytes);
+                        if round % 2 == 0 {
+                            lease.park();
+                            let _ = lease.resume();
+                        }
+                        drop(lease);
+                    }
+                });
+            }
+        });
+        assert_eq!(stress_budget.global_used(), 0);
+        assert_eq!(stress_budget.allocated_workers(), 4);
+        assert_eq!(stress_up.inner.held(), 0);
     }
 }
