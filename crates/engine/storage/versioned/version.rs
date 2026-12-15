@@ -621,9 +621,10 @@ struct ParEpochLane {
     /// Highest commit timestamp stamped by this lane in the active parallel epoch (`0` when idle
     /// or after [`Clock::seal_locked`] folds the epoch into `visible`).
     committed_max: AtomicU64,
-    /// Highest commit timestamp whose status-publish Dekker window (`committing_ts`) has already
-    /// cleared to [`PAR_COMMIT_IDLE`], avoiding self-inflicted [`Clock::wait_par_lane_past`]
-    /// collisions on hot `seal_if_dirty()` calls while preserving strict post-return linearizability.
+    /// Highest commit timestamp published by this lane via `Release` store right before dropping
+    /// its exclusive `ParLaneClaim` (`committing_ts -> PAR_COMMIT_IDLE`), avoiding self-inflicted
+    /// [`Clock::wait_par_lane_past`] collisions on hot `seal_if_dirty()` calls while preserving
+    /// strict post-return linearizability.
     published_max: AtomicU64,
     /// Lower bound `lo` (`< PAR_COMMIT_IDLE`) while a writer holds this lane across the
     /// `[min_parallel_ts load .. commit_pending_open]` Dekker window, or [`PAR_COMMIT_IDLE`] when
@@ -21272,18 +21273,28 @@ impl Versioned {
             if let Some(undo) = t.undo.get() {
                 match undo_mode {
                     UndoCompaction::SealedOnly => {
-                        let sealed_bounds = {
+                        let sealed_marks = {
                             let bank = undo.bank.read();
                             if bank.has_sealed_segments() {
-                                Some(bank.sealed_segment_bounds())
+                                match bank.snapshot_sealed_candidates() {
+                                    Ok(marks) => marks,
+                                    Err(LimboError::MemoryBudget(_) | LimboError::OutOfMemory) => {
+                                        // Defer background undo reclamation cleanly without
+                                        // dropping any unmarked segment when scratch cannot fit
+                                        // within the database memory budget.
+                                        None
+                                    }
+                                    Err(e) => return Err(e),
+                                }
                             } else {
                                 None
                             }
                         };
-                        if let Some(bounds) = sealed_bounds {
-                            let mut referenced: rustc_hash::FxHashSet<(usize, u32)> =
-                                rustc_hash::FxHashSet::default();
+                        if let Some(mut marks) = sealed_marks {
                             for shard in &t.heads {
+                                if marks.all_marked() {
+                                    break;
+                                }
                                 if shard.len.load(Ordering::Acquire) == 0 {
                                     continue;
                                 }
@@ -21293,18 +21304,28 @@ impl Versioned {
                                     if head.undo_head.is_some() {
                                         let bank =
                                             bank_guard.get_or_insert_with(|| undo.bank.read());
-                                        bank.mark_chain_segments(head.undo_head, &mut referenced)?;
+                                        bank.mark_chain_segments(head.undo_head, &mut marks)?;
+                                        if marks.all_marked() {
+                                            break;
+                                        }
                                     }
                                 }
                             }
-                            if let Some(gy) = t.graveyard.get() {
-                                gy.for_each_prev_handle(|handle| {
-                                    let bank = undo.bank.read();
-                                    bank.mark_chain_segments(handle, &mut referenced)
-                                })?;
+                            if !marks.all_marked() {
+                                if let Some(gy) = t.graveyard.get() {
+                                    gy.for_each_prev_handle(|handle| {
+                                        if marks.all_marked() {
+                                            return Ok(());
+                                        }
+                                        let bank = undo.bank.read();
+                                        bank.mark_chain_segments(handle, &mut marks)
+                                    })?;
+                                }
                             }
-                            let mut bank = undo.bank.write();
-                            let _ = bank.drop_unreferenced_sealed_segments(&referenced, &bounds);
+                            if !marks.all_marked() {
+                                let mut bank = undo.bank.write();
+                                let _ = bank.drop_unreferenced_sealed_segments(&marks);
+                            }
                         }
                     }
                     UndoCompaction::Full => {
@@ -30910,5 +30931,191 @@ mod kept_write_sets {
             );
         }
         assert_eq!(tight_upstream.held(), 0);
+    }
+
+    /// REV-MAIN-L137-L139 P2 #5 & P3 #3: background `UndoCompaction::SealedOnly` collection must
+    /// (a) charge its bounded reachability scratch against the database memory budget and defer
+    /// cleanly without dropping any segment when headroom is exhausted, and (b) reclaim
+    /// unreachable sealed overflow segments allocated after an active open segment 0 without
+    /// waiting for segment 0 to rotate.
+    #[test]
+    fn rev_l137_p2_5_and_p3_3_sealed_only_gc_budgets_scratch_and_reclaims_overflow_segments() {
+        let _global = memory::test_global_memory_lock();
+        // Choose a budget whose derived per-lane `segment_bytes = limit / (workers * 4)` is
+        // strictly smaller than an 800-byte B-link cell (`<= MAX_CELL = 1016`), so 800-byte prior
+        // undo images allocate real sealed overflow segments inside `UndoSlabBank`.
+        let workers = budget_shard_count().clamp(1, SHARDS);
+        let limit = u64::try_from(workers.saturating_mul(4).saturating_mul(512)).unwrap();
+        let overflow_len = 800usize;
+
+        let v = Versioned::new(64, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_budget(limit);
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+
+        // 1. Open active segment 0 and create 16 sealed segments on `k_small` so the bounded
+        //    GC scratch (`>= 16 * 8 = 128 B`) strictly exceeds the single ripe head (~62 B) freed
+        //    in Step 2 before Step 5 runs.
+        {
+            let mut txn = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k_small", b"s0")
+                .unwrap();
+            v.commit(txn, &mut d).unwrap();
+        }
+        for round in 1u8..=16 {
+            let mut txn = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k_small", &[round; 4])
+                .unwrap();
+            v.commit(txn, &mut d).unwrap();
+            let undo = t.undo.get().expect("undo bank initialized");
+            let bank = undo.bank.read();
+            for w in 0..bank.worker_count() {
+                if let Ok(mut lane) = bank.acquire_worker(u16::try_from(w).unwrap()) {
+                    lane.seal_active();
+                }
+            }
+        }
+
+        // 2. Allocate a sealed overflow segment for `k_dead`, then supersede it so its overflow
+        //    segment becomes unreachable once `k_dead`'s head is collected.
+        let dead_big = vec![0xAAu8; overflow_len];
+        {
+            let mut txn = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k_dead", &dead_big)
+                .unwrap();
+            v.commit(txn, &mut d).unwrap();
+        }
+        {
+            let mut txn = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k_dead", b"tiny")
+                .unwrap();
+            v.commit(txn, &mut d).unwrap();
+        }
+
+        // 3. Allocate a reachable sealed overflow segment held by an open reader transaction
+        //    `snap_txn` on `k_live`.
+        let live_big = vec![0x55u8; overflow_len];
+        {
+            let mut txn = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k_live", &live_big)
+                .unwrap();
+            v.commit(txn, &mut d).unwrap();
+        }
+        let snap_txn = v.clock.begin().unwrap();
+        let snap_view = snap_txn.snapshot();
+        {
+            let mut txn = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k_live", b"new")
+                .unwrap();
+            v.commit(txn, &mut d).unwrap();
+        }
+        {
+            let undo = t.undo.get().expect("undo bank initialized");
+            let bank = undo.bank.read();
+            for w in 0..bank.worker_count() {
+                if let Ok(mut lane) = bank.acquire_worker(u16::try_from(w).unwrap()) {
+                    lane.seal_active();
+                }
+            }
+        }
+
+        // 4. (P2 #5) Exhaust 100% of remaining budget room so background GC scratch cannot be
+        //    reserved: `SealedOnly` must defer cleanly without exceeding `limit` or dropping any
+        //    sealed undo segment!
+        let undo = t.undo.get().expect("undo bank initialized");
+        let segs_before_pinned = undo.bank.read().live_segments();
+        assert!(segs_before_pinned >= 16);
+
+        let cb = v.clock.budget.credit_budget();
+        let _ = cb.reclaim_idle_credits();
+        let pin_bytes = cb.room().unwrap();
+        cb.take("rev_l137_pin", pin_bytes).unwrap();
+        assert_eq!(cb.room().unwrap(), 0);
+
+        v.collect_with_gate_mode(&mut d, None, UndoCompaction::SealedOnly)
+            .unwrap();
+        assert!(
+            v.clock.budget.held() <= limit,
+            "held {} exceeded budget limit {limit}",
+            v.clock.budget.held()
+        );
+        assert_eq!(
+            undo.bank.read().live_segments(),
+            segs_before_pinned,
+            "SealedOnly GC must defer without dropping segments when scratch cannot be budgeted"
+        );
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &snap_view, b"k_live")
+                .unwrap()
+                .as_deref(),
+            Some(live_big.as_slice())
+        );
+
+        // Release pin so GC scratch can be reserved cleanly.
+        cb.give(pin_bytes);
+        v.collect_with_gate_mode(&mut d, None, UndoCompaction::SealedOnly)
+            .unwrap();
+        assert!(
+            undo.bank.read().live_segments() < segs_before_pinned,
+            "SealedOnly GC must reclaim unreachable sealed segments once scratch fits in budget"
+        );
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &snap_view, b"k_live")
+                .unwrap()
+                .as_deref(),
+            Some(live_big.as_slice())
+        );
+        drop(snap_txn);
+
+        // 5. (P3 #3) Fresh database where segment 0 stays OPEN (never sealed/rotated) and an
+        //    unreachable sealed overflow segment is allocated AFTER segment 0: `SealedOnly` must
+        //    reclaim the overflow segment without rotating segment 0.
+        let v2 = Versioned::new(64, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_budget(limit);
+        let t2 = v2.tree(0).unwrap();
+        let mut d2 = Descender::new();
+        {
+            let mut txn = v2.clock.begin().unwrap();
+            t2.put(&v2.pool, &mut d2, &v2.clock, &mut txn, b"a", b"small1")
+                .unwrap();
+            v2.commit(txn, &mut d2).unwrap();
+        }
+        {
+            let mut txn = v2.clock.begin().unwrap();
+            t2.put(&v2.pool, &mut d2, &v2.clock, &mut txn, b"a", b"small2")
+                .unwrap();
+            v2.commit(txn, &mut d2).unwrap();
+        }
+        {
+            let mut txn = v2.clock.begin().unwrap();
+            t2.put(&v2.pool, &mut d2, &v2.clock, &mut txn, b"big", &dead_big)
+                .unwrap();
+            v2.commit(txn, &mut d2).unwrap();
+        }
+        {
+            let mut txn = v2.clock.begin().unwrap();
+            t2.put(&v2.pool, &mut d2, &v2.clock, &mut txn, b"big", b"gone")
+                .unwrap();
+            v2.commit(txn, &mut d2).unwrap();
+        }
+        let undo2 = t2.undo.get().expect("undo bank initialized");
+        let bytes_before = undo2.bank.read().allocated_bytes();
+        let segs_before = undo2.bank.read().live_segments();
+        assert!(
+            bytes_before >= u64::try_from(overflow_len).unwrap() && segs_before >= 2,
+            "expected open segment 0 + sealed overflow segment (bytes={bytes_before}, segs={segs_before})"
+        );
+
+        v2.collect_with_gate_mode(&mut d2, None, UndoCompaction::SealedOnly)
+            .unwrap();
+        let bytes_after = undo2.bank.read().allocated_bytes();
+        let segs_after = undo2.bank.read().live_segments();
+        assert!(
+            bytes_after < u64::try_from(overflow_len).unwrap() && segs_after < segs_before,
+            "SealedOnly GC must reclaim unreachable sealed overflow segment newer than open segment 0 \
+             (before: segs={segs_before} bytes={bytes_before}; after: segs={segs_after} bytes={bytes_after})"
+        );
     }
 }

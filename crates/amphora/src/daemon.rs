@@ -4230,22 +4230,32 @@ impl<S> Daemon<S> {
         }
     }
 
-    /// Settles every replica held, and answers those that did not, each with why. One whose end is
-    /// what stopped this daemon has been reported ([`DaemonContext::fence`]).
+    /// Settles every replica held concurrently against one shared deadline and answers those that
+    /// did not, each with why. All replica owners receive their planned-stop request before
+    /// blocking on any reply so one slow database cannot starve another. One whose end is what
+    /// stopped this daemon has been reported ([`DaemonContext::fence`]).
     fn settle_replicas(&self) -> Vec<(&'static str, Refusal)> {
         let until = Instant::now()
             .checked_add(self.ctx.deadline)
             .unwrap_or_else(Instant::now);
-        self.ctx
-            .replicas()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(db, replica)| match replica.settle(until) {
-                Ok(()) => None,
-                Err(Refusal::Fenced(_)) if self.ctx.fenced.get().is_some() => None,
-                Err(why) => Some((db, why)),
-            })
-            .collect()
+        let replicas = self.ctx.replicas().unwrap_or_default();
+        let mut unsettled = Vec::new();
+        let mut pending = Vec::with_capacity(replicas.len());
+        for (db, replica) in replicas {
+            match replica.begin_settle(until) {
+                Ok(waiter) => pending.push((db, waiter)),
+                Err(Refusal::Fenced(_)) if self.ctx.fenced.get().is_some() => {}
+                Err(why) => unsettled.push((db, why)),
+            }
+        }
+        for (db, waiter) in pending {
+            match waiter.wait() {
+                Ok(()) => {}
+                Err(Refusal::Fenced(_)) if self.ctx.fenced.get().is_some() => {}
+                Err(why) => unsettled.push((db, why)),
+            }
+        }
+        unsettled
     }
 
     fn teardown(&mut self) {
@@ -4902,10 +4912,10 @@ fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String
         let peers = parse_peers(peers_str)?;
         let node_id: u64 = given
             .get("--node")
-            .map(str::parse)
-            .transpose()
-            .context("--node")?
-            .unwrap_or(1);
+            .ok_or_else(|| anyhow!("--peers requires --node"))?
+            .parse()
+            .context("--node")?;
+        ensure!(node_id > 0, "--node IDs start at 1");
         let voters: Vec<u64> = peers.iter().map(|m| m.node).collect();
         let durability = parse_durability(&given, Some(&replica_config(node_id, &voters)))?;
         spec.cluster = ClusterMode::Replicated {
@@ -4917,6 +4927,7 @@ fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String
             quorum_guard: false,
         };
     } else {
+        ensure!(given.get("--node").is_none(), "--node requires --peers");
         parse_durability(&given, None)?;
     }
     if let Some(roles_path) = given.get("--roles") {
@@ -4930,15 +4941,20 @@ fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String
     if let Some(ms) = given.get("--deadline-ms") {
         spec.deadline = Duration::from_millis(ms.parse().context("--deadline-ms")?);
     }
-    match (given.get("--cert"), given.get("--key")) {
-        (Some(cert), Some(key)) => {
+    match (
+        given.get("--cert"),
+        given.get("--key"),
+        given.get("--roots"),
+    ) {
+        (Some(cert), Some(key), roots) => {
             spec.tls = Some(TlsPaths {
                 cert: PathBuf::from(cert),
                 key: PathBuf::from(key),
-                roots: given.get("--roots").map(PathBuf::from),
+                roots: roots.map(PathBuf::from),
             });
         }
-        (None, None) => {}
+        (None, None, None) => {}
+        (None, None, Some(_)) => bail!("--roots requires --cert and --key"),
         _ => bail!("--cert and --key must be given together"),
     }
     if let Some(mode) = given.get("--tls-mode") {
@@ -6957,6 +6973,13 @@ fn cli_restore(rest: &[String]) -> anyhow::Result<String> {
     let (Some(archive_arg), Some(dest_arg)) = (rest.first(), rest.get(1)) else {
         bail!("usage: amphora restore ARCHIVE_DIR DEST_DB [--at-second S]");
     };
+    if archive_arg.is_empty()
+        || dest_arg.is_empty()
+        || archive_arg.starts_with("--")
+        || dest_arg.starts_with("--")
+    {
+        bail!("usage: amphora restore ARCHIVE_DIR DEST_DB [--at-second S]");
+    }
     let extra = rest.get(2..).unwrap_or_default();
     let at_second: Option<u64> = Options::parse(&["--at-second"], extra)?
         .get("--at-second")
@@ -6965,6 +6988,13 @@ fn cli_restore(rest: &[String]) -> anyhow::Result<String> {
         .context("--at-second")?;
     let archive_path = Path::new(archive_arg);
     let dest_path = Path::new(dest_arg);
+    let archive_meta = std::fs::metadata(archive_path)
+        .with_context(|| format!("backup archive {} does not exist", archive_path.display()))?;
+    ensure!(
+        archive_meta.is_dir(),
+        "backup archive {} is not a directory",
+        archive_path.display()
+    );
     if archive_path.join(pg_backup::MANIFEST_FILE).exists() {
         return pg_backup::restore(archive_path, dest_path, at_second);
     }
@@ -9556,6 +9586,111 @@ mod control_tests {
                 assert_eq!(recursive_inventory(root), before, "{text}");
             }
             assert!(!missing.exists());
+        }
+
+        /// REV-MAIN-L137-L139 P2 #3: stalling `state`'s replica past the planned-stop settle
+        /// deadline must NOT starve `postgres`: both replicas receive their settle request before
+        /// waiting against the shared deadline, `postgres` settles cleanly, and ONLY `state` is
+        /// reported unsettled.
+        #[test]
+        fn rev_l137_p2_3_stalled_state_does_not_starve_postgres_settle() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut spec = member_spec(dir.path().to_path_buf(), 1);
+            spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            spec.deadline = Duration::from_millis(200);
+            let daemon = Daemon::start(spec).unwrap();
+            let state = daemon.database().replica().unwrap();
+            let pg = daemon.pg_replica().unwrap();
+            state.wait_leader(0, Instant::now() + HANG).unwrap();
+            pg.wait_leader(0, Instant::now() + HANG).unwrap();
+
+            // Deterministically stall `state`'s actor thread past the 200ms settle deadline while
+            // `postgres` remains completely healthy.
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let entered_rx = state.test_hold_actor(release_rx);
+            entered_rx.recv_timeout(HANG).unwrap();
+
+            let unsettled = daemon.settle_replicas();
+            let _ = release_tx.send(());
+
+            assert_eq!(
+                unsettled,
+                vec![(STATE_DB, Refusal::Timeout)],
+                "healthy postgres replica must settle cleanly even when state stalls past deadline"
+            );
+            daemon.shutdown().unwrap();
+        }
+
+        /// REV-MAIN-L137-L139 P2 #4: `--roots` without both `--cert` and `--key` must be refused
+        /// with exit status 2 before opening storage or creating any directory.
+        #[test]
+        fn rev_l137_p2_4_roots_without_cert_and_key_refused_before_opening_storage() {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("never-made");
+            let ca = dir.path().join("ca.pem");
+            std::fs::write(&ca, b"dummy").unwrap();
+            let text = format!(
+                "start --data {} --pg off --local off --listen 127.0.0.1:0 --roots {}",
+                data.display(),
+                ca.display()
+            );
+            let reply = command(&args(&text), |_| panic!("must not start")).unwrap();
+            assert_eq!(reply.status, 2);
+            assert!(reply.to_stderr);
+            assert!(reply.text.contains("--roots"), "stderr: {}", reply.text);
+            assert!(!data.exists(), "storage directory must not be created");
+        }
+
+        /// REV-MAIN-L137-L139 P3 #5 (`codex_required_node.py`): `--peers` without explicit
+        /// `--node` must fail with exit status 2 before opening storage.
+        #[test]
+        fn rev_l137_p3_5_peers_without_node_refused_before_opening_storage() {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("never-made");
+            let text = format!(
+                "start --data {} --pg off --local off --listen 127.0.0.1:0 --peers 1@127.0.0.1:1",
+                data.display()
+            );
+            let reply = command(&args(&text), |_| panic!("must not start")).unwrap();
+            assert_eq!(reply.status, 2);
+            assert!(reply.to_stderr);
+            assert!(reply.text.contains("--node"), "stderr: {}", reply.text);
+            assert!(!data.exists(), "storage directory must not be created");
+        }
+
+        /// REV-MAIN-L137-L139 P3 #6 (`codex_restore_positionals.py`): `restore` must reject option
+        /// tokens masquerading as missing positionals and missing archive paths before creating
+        /// any directory on disk.
+        #[test]
+        fn rev_l137_p3_6_restore_rejects_option_positionals_and_missing_archive_cleanly() {
+            struct CleanupDir(&'static str);
+            impl Drop for CleanupDir {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir(self.0);
+                }
+            }
+            let _cleanup = CleanupDir("--at-second");
+
+            let dir = tempfile::tempdir().unwrap();
+            let opt_reply = command(&args("restore --at-second 5"), |_| {}).unwrap();
+            assert_eq!(opt_reply.status, 2);
+            assert!(opt_reply.to_stderr);
+            assert!(
+                !Path::new("--at-second").exists(),
+                "restore --at-second 5 must never create a directory named --at-second"
+            );
+
+            let missing_archive = dir.path().join("missing-archive");
+            let dest = dir.path().join("restored.db");
+            let missing_cmd = format!("restore {} {}", missing_archive.display(), dest.display());
+            let missing_reply = command(&args(&missing_cmd), |_| {}).unwrap();
+            assert_eq!(missing_reply.status, 2);
+            assert!(missing_reply.to_stderr);
+            assert!(
+                !missing_archive.exists(),
+                "restore must open source archive read-only and never create missing archive dir"
+            );
+            assert!(!dest.exists());
         }
     }
 }

@@ -89,11 +89,11 @@ Every flag in [`crates/amphora/src/daemon.rs`](../crates/amphora/src/daemon.rs).
 | `--pg ADDR\|off` | `127.0.0.1:5432` (single-node)<br>`off` (when `--peers` is set) | PostgreSQL 19 wire listener address. Supports plaintext (loopback), `SSLRequest` + `SCRAM-SHA-256-PLUS`, and direct TLS with ALPN `postgresql`. |
 | `--pg-unix-dir DIR\|off` | `off` | Also serves PostgreSQL 19 on the Unix domain socket `DIR/.s.PGSQL.<port>` (`--pg`'s port, or 5432). Linux and macOS. |
 | `--pg-shm PATH\|off` | `off` | Also serves PostgreSQL 19 to clients on this machine over shared-memory rings, which they reach through the socket `PATH`. |
-| `--listen ADDR\|off` | `off` (single-node)<br>required for peers | Native Amphora wire (`Q`/`C`/`R`/`H`) and Raft peer transport address (TLS 1.3 / mTLS). |
+| `--listen ADDR\|off` | `127.0.0.1:7401` (single-node & peers unless `--listen off`) | Native Amphora wire (`Q`/`C`/`R`/`H`) and Raft peer transport address (TLS 1.3 / mTLS). |
 | `--metrics ADDR\|off` | `off` | Lock-free HTTP observability listener serving `/metrics`, `/healthz`, and `/readyz`. |
-| `--local PATH\|off\|none` | `<data>/amphora.sock` | Authenticated local `AF_UNIX` owner socket (verifies caller OS UID via peer credentials) for ultra-low-latency same-host CLI and SDK handoff. Bound before storage opens. A socket a killed daemon left at `PATH` is taken over; anything else there (a file, a folder, a link, a live listener) is refused and left as it is. |
-| `--peers ID@HOST:PORT,...` | *(single-node)* | Enables replicated Raft cluster mode (`ClusterMode::Replicated`) with the listed peer IDs and addresses. Requires `--node`. |
-| `--node ID` | *(required with `--peers`)* | Unique, never-reused `u64` Raft node ID for this replica. |
+| `--local PATH\|off\|none` | `<data>/amphora.sock` | Authenticated local `AF_UNIX` owner socket (verifies caller OS UID via peer credentials) for ultra-low-latency same-host CLI and SDK handoff. Bound before storage opens. A socket a killed daemon left at `PATH` is taken over when its parent directory is owner-exclusive; anything else there (a file, a folder, a link, a live listener) or a shared writable parent directory is refused and left as it is. |
+| `--peers ID@HOST:PORT,...` | *(single-node)* | Enables replicated Raft cluster mode (`ClusterMode::Replicated`) with the listed peer IDs and addresses. Requires `--node` (refused with exit 2 before opening storage if absent). |
+| `--node ID` | *(required with `--peers`)* | Unique, never-reused `u64` Raft node ID for this replica (requires `--peers`). |
 | `--durability persisted\|replicated` | `persisted` | Write class of every group this node serves. `persisted`: a commit is acknowledged once it is on a majority's disks. `replicated`: once a majority holds it across `--spanning` fates, some of them in memory. A power loss of every fate at once can then lose the latest acknowledged writes. Requires `--peers` and `--fates`. The folder keeps the class it was made with: a start that states another is refused. |
 | `--fates NODE=FATE,...` | *(required with `--durability replicated`)* | What each member fails with (its host, rack or zone), as a label of 1 to 8 ASCII letters, digits, `-` or `_`: `--fates 1=az-a,2=az-b,3=az-c`. Name every member, and state the same labels on every node. Refused with `persisted`. |
 | `--spanning N` | `2` | Distinct fates the holders of an acknowledged write must span, at least 2. Refused when the voters span fewer, and with `persisted`. |
@@ -102,8 +102,8 @@ Every flag in [`crates/amphora/src/daemon.rs`](../crates/amphora/src/daemon.rs).
 | `--max-connections N` | *(auto-derived)* | Caps concurrent client sessions below the auto-derived file-descriptor & memory limit. |
 | `--deadline-ms MS` | *(engine default)* | Default server-side operation deadline in milliseconds. |
 | `--cert PEM` & `--key PEM` | *(none)* | Server TLS 1.3 certificate chain and private key (must be provided together). Supports live reload without restarting! |
-| `--roots PEM` | *(none)* | Client CA bundle enabling **mutual TLS (mTLS)** peer & client certificate verification (`WebPkiClientVerifier`). |
-| `--tls-mode required\|optional` | `optional` (or `required` if mTLS) | When `required`, rejects all plaintext connections (requires `--cert` and `--key`; fails closed at startup if missing). |
+| `--roots PEM` | *(none)* | Client CA bundle enabling **mutual TLS (mTLS)** peer & client certificate verification (`WebPkiClientVerifier`). Requires `--cert` and `--key` (refused with exit 2 before storage opens if either is absent). |
+| `--tls-mode required\|optional` | `required` (when `--cert`/`--key` are configured; plaintext without TLS files) | When `--cert` and `--key` are configured, PostgreSQL requires TLS by default unless `--tls-mode optional` is explicitly set. Passing `--tls-mode required` without `--cert` and `--key` fails closed at startup. |
 | `--sqlite-engine versioned\|store` | `versioned` on a new standalone folder | Engine that serves `state.db` on a standalone node. A folder stays on the engine that made it, and a replicated node uses the store. |
 
 ### Data Directory Layout & Storage Separation

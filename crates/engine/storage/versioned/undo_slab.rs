@@ -549,6 +549,11 @@ impl Segment {
             .store(SegmentState::Sealed as u8, Ordering::Release);
     }
 
+    #[inline]
+    fn is_sealed(&self) -> bool {
+        SegmentState::from_u8(self.state.load(Ordering::Acquire)) == Some(SegmentState::Sealed)
+    }
+
     fn meta(&self) -> SegmentMeta {
         let count = self.record_count.load(Ordering::Acquire);
         let min_ts = if count == 0 {
@@ -1074,7 +1079,7 @@ impl Drop for WorkerSlab<'_> {
 pub struct UndoSlabBank {
     workers: Box<[WorkerLane]>,
     segment_bytes: usize,
-    budget: BudgetBacking,
+    budget: Arc<BudgetBacking>,
     live_segments: AtomicUsize,
     total_records: AtomicU64,
 }
@@ -1132,7 +1137,7 @@ impl UndoSlabBank {
         Ok(Self {
             workers: workers.into_boxed_slice(),
             segment_bytes,
-            budget,
+            budget: Arc::new(budget),
             live_segments: AtomicUsize::new(0),
             total_records: AtomicU64::new(0),
         })
@@ -1721,28 +1726,82 @@ impl UndoSlabBank {
         })
     }
 
-    /// Snapshots per-worker exclusive upper bounds for already-sealed immutable segments: any
-    /// segment `< bound` on worker `w` cannot receive future appends.
-    pub fn sealed_segment_bounds(&self) -> Vec<u32> {
-        self.workers
-            .iter()
-            .map(|lane| {
-                let next = lane.next_segment_id.load(Ordering::Acquire);
-                let active = lane.active_segment_id.load(Ordering::Acquire);
-                if active != NO_ACTIVE_SEGMENT && active < next {
-                    active
-                } else {
-                    next
+    /// Snapshots every currently immutable sealed segment across all worker lanes (including
+    /// sealed overflow segments with IDs newer than the active open segment while excluding each
+    /// lane's active open generation) into a memory-budgeted [`SealedGcMarkTable`].
+    ///
+    /// Returns `Ok(None)` with zero allocations when no sealed candidate segments exist, or
+    /// `Err(LimboError::MemoryBudget(_))` / `Err(LimboError::OutOfMemory)` without mutating state
+    /// if the bounded scratch table cannot be charged or reserved.
+    pub fn snapshot_sealed_candidates(&self) -> Result<Option<SealedGcMarkTable>> {
+        let mut total_candidates = 0usize;
+        for lane in &self.workers {
+            let first = lane.first_live_segment.load(Ordering::Acquire);
+            let next = lane.next_segment_id.load(Ordering::Acquire);
+            let active = lane.active_segment_id.load(Ordering::Acquire);
+            let mut seg_id = first;
+            while seg_id < next {
+                if seg_id != active && lane.get_segment(seg_id).is_some_and(Segment::is_sealed) {
+                    total_candidates = total_candidates
+                        .checked_add(1)
+                        .ok_or(LimboError::IntegerOverflow)?;
                 }
-            })
-            .collect()
+                seg_id = seg_id.saturating_add(1);
+            }
+        }
+        if total_candidates == 0 {
+            return Ok(None);
+        }
+        let scratch_bytes = total_candidates
+            .checked_mul(size_of::<SealedCandidate>())
+            .ok_or(LimboError::IntegerOverflow)?;
+        let scratch_bytes_u64 =
+            u64::try_from(scratch_bytes).map_err(|_| LimboError::IntegerOverflow)?;
+        self.budget
+            .take("undo sealed gc mark table", scratch_bytes_u64)?;
+
+        let mut candidates = Vec::new();
+        if candidates.try_reserve_exact(total_candidates).is_err() {
+            self.budget.give(scratch_bytes_u64);
+            return Err(LimboError::OutOfMemory);
+        }
+        'fill: for (w_idx, lane) in self.workers.iter().enumerate() {
+            let Ok(worker) = u16::try_from(w_idx) else {
+                break;
+            };
+            let first = lane.first_live_segment.load(Ordering::Acquire);
+            let next = lane.next_segment_id.load(Ordering::Acquire);
+            let active = lane.active_segment_id.load(Ordering::Acquire);
+            let mut seg_id = first;
+            while seg_id < next {
+                if seg_id != active && lane.get_segment(seg_id).is_some_and(Segment::is_sealed) {
+                    if candidates.len() >= total_candidates {
+                        break 'fill;
+                    }
+                    candidates.push(SealedCandidate {
+                        seg_id,
+                        worker,
+                        referenced: false,
+                    });
+                }
+                seg_id = seg_id.saturating_add(1);
+            }
+        }
+        let unmarked = candidates.len();
+        Ok(Some(SealedGcMarkTable {
+            candidates,
+            unmarked,
+            charged_bytes: scratch_bytes_u64,
+            budget: Arc::clone(&self.budget),
+        }))
     }
 
-    /// Marks every `(worker_id, segment_id)` reachable along `head`'s undo chain in `referenced`.
+    /// Marks every candidate `(worker_id, segment_id)` reachable along `head`'s undo chain in
+    /// `marks` without allocating.
     pub fn mark_chain_segments(
         &self,
         head: VersionHandle,
-        referenced: &mut FxHashSet<(usize, u32)>,
+        marks: &mut SealedGcMarkTable,
     ) -> Result<()> {
         let max_steps = self.total_records.load(Ordering::Acquire).max(1);
         let mut steps = 0u64;
@@ -1754,8 +1813,8 @@ impl UndoSlabBank {
             let (w, seg, _) = cur
                 .unpack()
                 .ok_or_else(|| corrupt("invalid undo handle while marking live segments"))?;
-            if let Ok(seg_u32) = u32::try_from(seg) {
-                referenced.insert((w, seg_u32));
+            if let (Ok(w_u16), Ok(seg_u32)) = (u16::try_from(w), u32::try_from(seg)) {
+                marks.mark(w_u16, seg_u32);
             }
             let delta = self.get(cur)?;
             if delta.prev == cur {
@@ -1767,54 +1826,41 @@ impl UndoSlabBank {
         Ok(())
     }
 
-    /// Reclaims every sealed segment `< sealed_bounds[w]` not present in `referenced` without
+    /// Reclaims every snapshotted sealed candidate segment in `marks` not marked reachable without
     /// rewriting surviving chains or blocking concurrent head-shard writers on active segments.
-    pub fn drop_unreferenced_sealed_segments(
-        &mut self,
-        referenced: &FxHashSet<(usize, u32)>,
-        sealed_bounds: &[u32],
-    ) -> (usize, u64) {
+    pub fn drop_unreferenced_sealed_segments(&mut self, marks: &SealedGcMarkTable) -> (usize, u64) {
         let mut segments_reclaimed = 0usize;
         let mut bytes_reclaimed = 0u64;
 
-        for (w_idx, lane) in self.workers.iter_mut().enumerate() {
-            let Some(&bound) = sealed_bounds.get(w_idx) else {
-                continue;
-            };
-            let first = lane.first_live_segment.load(Ordering::Acquire);
-            let next = lane.next_segment_id.load(Ordering::Acquire);
-            let active = lane.active_segment_id.load(Ordering::Acquire);
-            let limit = next.min(bound);
-            if first >= limit {
+        for candidate in &marks.candidates {
+            if candidate.referenced {
                 continue;
             }
-            let mut new_first = first;
-            let mut advancing_prefix = true;
+            let Some(lane) = self.workers.get_mut(usize::from(candidate.worker)) else {
+                continue;
+            };
+            let active = lane.active_segment_id.load(Ordering::Acquire);
+            if candidate.seg_id == active {
+                continue;
+            }
+            if let Some(seg) = lane.take_segment(candidate.seg_id) {
+                let cap = seg.capacity_bytes();
+                let recs = u64::from(seg.record_count.load(Ordering::Acquire));
+                drop(seg);
+                self.budget.give(cap);
+                self.live_segments.fetch_sub(1, Ordering::AcqRel);
+                self.total_records.fetch_sub(recs, Ordering::AcqRel);
+                segments_reclaimed = segments_reclaimed.saturating_add(1);
+                bytes_reclaimed = bytes_reclaimed.saturating_add(cap);
+            }
+        }
 
-            let mut seg_id = first;
-            while seg_id < limit {
-                if seg_id != active && !referenced.contains(&(w_idx, seg_id)) {
-                    if let Some(seg) = lane.take_segment(seg_id) {
-                        let cap = seg.capacity_bytes();
-                        let recs = u64::from(seg.record_count.load(Ordering::Acquire));
-                        drop(seg);
-                        self.budget.give(cap);
-                        self.live_segments.fetch_sub(1, Ordering::AcqRel);
-                        self.total_records.fetch_sub(recs, Ordering::AcqRel);
-                        segments_reclaimed = segments_reclaimed.saturating_add(1);
-                        bytes_reclaimed = bytes_reclaimed.saturating_add(cap);
-                    }
-                    if advancing_prefix {
-                        new_first = seg_id.saturating_add(1);
-                    }
-                } else if lane.get_segment(seg_id).is_none() {
-                    if advancing_prefix {
-                        new_first = seg_id.saturating_add(1);
-                    }
-                } else {
-                    advancing_prefix = false;
-                }
-                seg_id = seg_id.saturating_add(1);
+        for lane in &mut self.workers {
+            let first = lane.first_live_segment.load(Ordering::Acquire);
+            let next = lane.next_segment_id.load(Ordering::Acquire);
+            let mut new_first = first;
+            while new_first < next && lane.get_segment(new_first).is_none() {
+                new_first = new_first.saturating_add(1);
             }
             if new_first > first {
                 lane.first_live_segment.store(new_first, Ordering::Release);
@@ -1902,6 +1948,72 @@ impl UndoSlabBank {
         Ok(PopTailOutcome::Rewound {
             bytes_reusable: record_len,
         })
+    }
+}
+
+/// One snapshotted sealed candidate segment tracked by [`SealedGcMarkTable`].
+#[derive(Clone, Copy, Debug)]
+struct SealedCandidate {
+    seg_id: u32,
+    worker: u16,
+    referenced: bool,
+}
+
+/// Memory-budgeted bounded mark table for read-only background sealed-segment undo collection.
+///
+/// Charges its exact heap footprint (`candidates.capacity() * size_of::<SealedCandidate>()`) to
+/// the owning [`UndoSlabBank`]'s budget on construction and frees the backing `Vec` BEFORE
+/// refunding that charge on drop (`CLAUDE.md §2`).
+pub struct SealedGcMarkTable {
+    candidates: Vec<SealedCandidate>,
+    unmarked: usize,
+    charged_bytes: u64,
+    budget: Arc<BudgetBacking>,
+}
+
+impl SealedGcMarkTable {
+    /// Marks `(worker, seg_id)` reachable in `O(log C)` without allocating.
+    #[inline]
+    pub fn mark(&mut self, worker: u16, seg_id: u32) {
+        if let Ok(idx) = self
+            .candidates
+            .binary_search_by_key(&(worker, seg_id), |c| (c.worker, c.seg_id))
+        {
+            if let Some(slot) = self.candidates.get_mut(idx) {
+                if !slot.referenced {
+                    slot.referenced = true;
+                    self.unmarked = self.unmarked.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    /// Returns `true` once every snapshotted sealed candidate has been marked reachable.
+    #[inline]
+    pub const fn all_marked(&self) -> bool {
+        self.unmarked == 0
+    }
+
+    /// Number of snapshotted sealed candidate segments.
+    #[inline]
+    pub fn candidate_count(&self) -> usize {
+        self.candidates.len()
+    }
+
+    /// Exact byte charge currently held against the bank's memory budget for this table.
+    #[inline]
+    pub const fn charged_bytes(&self) -> u64 {
+        self.charged_bytes
+    }
+}
+
+impl Drop for SealedGcMarkTable {
+    fn drop(&mut self) {
+        // Free the candidate vector BEFORE refunding its byte charge (`CLAUDE.md §2`).
+        let _ = std::mem::take(&mut self.candidates);
+        if self.charged_bytes > 0 {
+            self.budget.give(self.charged_bytes);
+        }
     }
 }
 
@@ -2981,5 +3093,86 @@ impl GraveyardIndex {
     /// Whether the graveyard holds zero tombstones.
     pub fn is_empty(&self) -> bool {
         self.inner.read().entries.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod rev_l137_tests {
+    use super::*;
+
+    /// REV-MAIN-L137-L139 P2 #5 & P3 #3: `snapshot_sealed_candidates` charges its exact scratch
+    /// footprint to the bank's budget, refuses with typed `MemoryBudget` when headroom is 0,
+    /// refunds 100% on drop, and includes sealed overflow segments newer than open segment 0.
+    #[test]
+    fn rev_l137_sealed_gc_mark_table_budgets_exact_scratch_and_reclaims_overflow_after_open_zero() {
+        let seg_bytes = 256usize;
+        let overflow_payload = vec![0xCDu8; 512];
+        let overflow_seg_bytes =
+            SEGMENT_HEADER_BYTES + RECORD_HEADER_BYTES + overflow_payload.len();
+        let exact_cap = u64::try_from(seg_bytes + overflow_seg_bytes).unwrap();
+        let bank = UndoSlabBank::with_config(UndoSlabConfig {
+            worker_count: 1,
+            segment_bytes: seg_bytes,
+            budget_bytes: exact_cap,
+        })
+        .unwrap();
+
+        // Open active segment 0, then allocate sealed overflow segment 1 filling 100% of budget.
+        let h_small = bank.append(0, 1, VersionHandle::NONE, 0, b"tiny").unwrap();
+        let _h_over = bank
+            .append(0, 2, VersionHandle::NONE, 0, &overflow_payload)
+            .unwrap();
+        assert_eq!(bank.allocated_bytes(), exact_cap);
+        assert_eq!(bank.live_segments(), 2);
+
+        // Zero headroom left -> snapshot must refuse with typed MemoryBudget without dropping.
+        assert!(matches!(
+            bank.snapshot_sealed_candidates(),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        assert_eq!(bank.live_segments(), 2);
+        assert_eq!(bank.allocated_bytes(), exact_cap);
+        assert_eq!(bank.get(h_small).unwrap().payload, b"tiny".as_slice());
+
+        // With enough room for the mark table, sealed overflow segment 1 (> open segment 0) is
+        // snapshotted, charged while held, reclaimed without rotating segment 0, and refunded.
+        let room_cap = exact_cap + 64;
+        let mut bank2 = UndoSlabBank::with_config(UndoSlabConfig {
+            worker_count: 1,
+            segment_bytes: seg_bytes,
+            budget_bytes: room_cap,
+        })
+        .unwrap();
+        let h_keep = bank2.append(0, 1, VersionHandle::NONE, 0, b"keep").unwrap();
+        let _h_drop = bank2
+            .append(0, 2, VersionHandle::NONE, 0, &overflow_payload)
+            .unwrap();
+        assert_eq!(bank2.live_segments(), 2);
+        assert_eq!(bank2.allocated_bytes(), exact_cap);
+
+        let marks = bank2
+            .snapshot_sealed_candidates()
+            .unwrap()
+            .expect("sealed overflow segment 1 must be snapshotted");
+        assert_eq!(marks.candidate_count(), 1);
+        assert_eq!(
+            marks.charged_bytes(),
+            u64::try_from(size_of::<SealedCandidate>()).unwrap()
+        );
+        assert_eq!(bank2.allocated_bytes(), exact_cap + marks.charged_bytes());
+
+        let (reclaimed_segs, reclaimed_bytes) = bank2.drop_unreferenced_sealed_segments(&marks);
+        assert_eq!(reclaimed_segs, 1);
+        assert_eq!(reclaimed_bytes, u64::try_from(overflow_seg_bytes).unwrap());
+        assert_eq!(bank2.live_segments(), 1);
+        assert_eq!(bank2.get(h_keep).unwrap().payload, b"keep".as_slice());
+
+        let scratch_charge = marks.charged_bytes();
+        drop(marks);
+        assert_eq!(
+            bank2.allocated_bytes(),
+            u64::try_from(seg_bytes).unwrap(),
+            "dropping mark table must refund exact {scratch_charge} scratch bytes"
+        );
     }
 }

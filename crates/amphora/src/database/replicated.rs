@@ -331,6 +331,31 @@ pub struct ReplicaHandle {
     shared: Arc<Control>,
 }
 
+/// Pending planned-stop settlement dispatched via [`ReplicaHandle::begin_settle`].
+pub(crate) struct PendingSettle {
+    until: Instant,
+    receiver: mpsc::Receiver<Result<(), Refusal>>,
+}
+
+impl PendingSettle {
+    /// Collects the settlement outcome against the shared deadline (`until`). Checks for an
+    /// already-delivered reply first so a replica that finished before the deadline is never
+    /// reported timed out after waiting on a slower sibling.
+    pub(crate) fn wait(self) -> Result<(), Refusal> {
+        match self.receiver.try_recv() {
+            Ok(outcome) => return outcome,
+            Err(mpsc::TryRecvError::Disconnected) => return Err(fenced("replica owner ended")),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        self.receiver
+            .recv_timeout(self.until.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => Refusal::Timeout,
+                mpsc::RecvTimeoutError::Disconnected => fenced("replica owner ended"),
+            })?
+    }
+}
+
 /// What wakes the owner thread (replication.md, "Decision (lane constants): the owner's wakes"): an input queued, its last
 /// handle dropped, the log's write or compaction done (its [`std::task::Waker`]), or a flush done. The
 /// owner waits on it only until its next deadline, so a wake is never needed for a deadline.
@@ -1388,6 +1413,13 @@ enum Input {
         bytes: u64,
         until: Instant,
         response: Response<()>,
+    },
+    /// Test-only deterministic actor pause used to exercise concurrent shutdown deadlines without
+    /// sleeps (`REV-MAIN-L137-L139` P2 #3).
+    #[cfg(test)]
+    TestHold {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
     },
 }
 /// Waiter for a concurrent caller-thread `ReadIndex` barrier (`Input::ReadIndex`).
@@ -2919,6 +2951,8 @@ impl ReplicaHandle {
             | Input::Verdict { .. }
             | Input::Attest { .. }
             | Input::PeerDisconnected { .. } => (Room::place(room, bytes, false)?, None),
+            #[cfg(test)]
+            Input::TestHold { .. } => (Room::place(room, bytes, true)?, None),
         };
         let sent = self.sender.send(Envelope {
             command,
@@ -3463,6 +3497,32 @@ impl ReplicaHandle {
         }
     }
 
+    /// Pauses this replica's actor thread until `release` is signalled (test-only).
+    #[cfg(test)]
+    pub(crate) fn test_hold_actor(&self, release: mpsc::Receiver<()>) -> mpsc::Receiver<()> {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        self.enqueue(
+            Input::TestHold {
+                entered: entered_tx,
+                release,
+            },
+            0,
+        )
+        .unwrap();
+        entered_rx
+    }
+
+    /// Enqueues planned-stop settlement without blocking on the reply, so a host holding multiple
+    /// replicas dispatches every group before waiting against one shared deadline (`until`).
+    pub(crate) fn begin_settle(&self, until: Instant) -> Result<PendingSettle, Refusal> {
+        if Instant::now() >= until {
+            return Err(Refusal::Timeout);
+        }
+        let (response, receiver) = mpsc::sync_channel(1);
+        self.enqueue(Input::Settle { until, response }, 0)?;
+        Ok(PendingSettle { until, receiver })
+    }
+
     /// Readies this member for its process's planned stop (hyper-raft core step R-8,
     /// `Raft::quiet_held`): from now on it answers its leader for nothing it holds only in memory,
     /// and this returns once its disk holds all it answered for and it states no promise past that,
@@ -3473,17 +3533,7 @@ impl ReplicaHandle {
     /// Refused Timeout at `until`, the promise still standing; Unavailable while another caller
     /// waits for this; Fenced once the owner ended.
     pub fn settle(&self, until: Instant) -> Result<(), Refusal> {
-        if Instant::now() >= until {
-            return Err(Refusal::Timeout);
-        }
-        let (response, receiver) = mpsc::sync_channel(1);
-        self.enqueue(Input::Settle { until, response }, 0)?;
-        receiver
-            .recv_timeout(until.saturating_duration_since(Instant::now()))
-            .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Timeout => Refusal::Timeout,
-                mpsc::RecvTimeoutError::Disconnected => fenced("replica owner ended"),
-            })?
+        self.begin_settle(until)?.wait()
     }
 
     /// The replicated class's counters (`crate::meter::REPLICA_METRICS`), for the host to export:
@@ -5473,6 +5523,8 @@ impl<F: BlockFile + 'static> Actor<F> {
                     answer(response, Err(reason.clone()))
                 }
                 Input::Attest { .. } | Input::PeerDisconnected { .. } => (),
+                #[cfg(test)]
+                Input::TestHold { .. } => (),
             }
         }
         // The ingress channel holds the inputs `commands` counts. Notify callers before closing it.
@@ -5499,6 +5551,8 @@ impl<F: BlockFile + 'static> Actor<F> {
                     answer(response, Err(reason.clone()))
                 }
                 Input::Attest { .. } | Input::PeerDisconnected { .. } => (),
+                #[cfg(test)]
+                Input::TestHold { .. } => (),
             }
         }
     }
@@ -7904,6 +7958,11 @@ impl<F: BlockFile + 'static> Actor<F> {
                         Err(error) => answer(response, Err(raft_error(error))),
                     }
                 }
+            }
+            #[cfg(test)]
+            Input::TestHold { entered, release } => {
+                let _ = entered.send(());
+                let _ = release.recv();
             }
             Input::CatchUp { until, response } => {
                 if self.at >= until {

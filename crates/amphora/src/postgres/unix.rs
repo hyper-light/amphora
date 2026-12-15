@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use hyper_rt::RtError;
 use hyper_rt::local::LocalStream;
 use hyper_rt::runtime::LocalRuntime;
@@ -74,20 +74,23 @@ fn answers(path: &Path) -> Result<bool> {
     }
 }
 
+fn parent_folder(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// Unlinks the socket `dead` that [`look`] found at `path`, and nothing else: one listener starting
 /// in its folder at a time ([`imp::lock_folder`]) looks again and unlinks only what it found before.
-/// Refused, leaving the path as it is, when a listener answers there by now, or it holds another
-/// object; and while another start holds the folder.
+/// Refused, leaving the path as it is, when a listener answers there by now, it holds another
+/// object, the parent folder is shared/writable or foreign-owned on Unix, or another start/teardown
+/// holds the folder lock.
 fn reclaim(path: &Path, dead: Identity) -> Result<()> {
-    let folder = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let _alone = imp::lock_folder(folder)?;
+    let folder = parent_folder(path);
+    let alone = imp::lock_folder(folder)?;
     match look(path)? {
         Holds::Nothing => Ok(()),
-        Holds::DeadSocket(now) if now == dead => std::fs::remove_file(path)
-            .with_context(|| format!("removing the dead socket {}", path.display())),
+        Holds::DeadSocket(now) if now == dead => imp::unlink_verified_in_folder(&alone, path, dead),
         Holds::DeadSocket(_) => bail!(
             "the socket at {} was replaced before it was cleared",
             path.display()
@@ -133,18 +136,18 @@ impl SocketFile {
 
 impl Drop for SocketFile {
     fn drop(&mut self) {
-        if self.bound.is_some() && imp::socket_at(&self.path).ok().flatten() == self.bound {
-            let _ = std::fs::remove_file(&self.path);
+        if let Some(bound) = self.bound {
+            let _ = imp::teardown_unlink(&self.path, bound);
         }
     }
 }
 
 #[cfg(unix)]
 mod imp {
-    use std::fs::{File, TryLockError};
+    use std::fs::{DirBuilder, File, TryLockError};
     use std::future::Future;
     use std::io::ErrorKind;
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     use std::os::unix::net::{SocketAddr as StdUnixSocketAddr, UnixListener as StdUnixListener};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -153,8 +156,9 @@ mod imp {
     use hyper_rt::local::LocalStream;
     use hyper_rt::runtime::Runtime;
     use hyper_rt::tcp::{ConnectionBudget, Serving};
+    use rustix::fs::{AtFlags, FileType, statat, unlinkat};
 
-    use super::{SocketFile, check_socket_path_available, pg_unix_socket_path};
+    use super::{SocketFile, check_socket_path_available, parent_folder, pg_unix_socket_path};
 
     static PROBE_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -184,48 +188,118 @@ mod imp {
     /// Which file a path names, as its file system does.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) struct Identity {
-        device: u64,
-        inode: u64,
+        device: i128,
+        inode: u128,
+    }
+
+    fn identity_from_stat(stat: &rustix::fs::Stat) -> Identity {
+        Identity {
+            device: i128::from(stat.st_dev),
+            inode: u128::from(stat.st_ino),
+        }
     }
 
     /// The socket `path` names, if it names anything. Refused when it names any other file.
     pub(super) fn socket_at(path: &Path) -> Result<Option<Identity>> {
-        let found = match std::fs::symlink_metadata(path) {
-            Ok(found) => found,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        let stat = match statat(rustix::fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
             Err(err) => {
-                return Err(err)
+                return Err(std::io::Error::from(err))
                     .with_context(|| format!("inspecting socket path {}", path.display()));
             }
         };
-        if !found.file_type().is_socket() {
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Socket {
             bail!(
                 "refusing to overwrite non-socket file at {}",
                 path.display()
             );
         }
-        Ok(Some(Identity {
-            device: found.dev(),
-            inode: found.ino(),
-        }))
+        Ok(Some(identity_from_stat(&stat)))
     }
 
-    /// Holds `folder` against every other start that clears a socket in it, until it is dropped, as
-    /// PostgreSQL's postmaster holds an interlock file beside its socket (`CreateSocketLockFile`,
-    /// REL_19_0 src/backend/utils/init/miscinit.c); the folder's own lock leaves no file behind.
-    /// Refused while another holds it.
+    /// Locks `folder` exclusively against cooperating starters and teardowns after verifying via
+    /// `fstat` on the open directory descriptor that `folder` is owned by the current effective
+    /// UID with no group or world write bits (`(mode & 0o022) == 0`). Refuses automatic socket
+    /// cleanup in shared writable or foreign-owned directories.
     pub(super) fn lock_folder(folder: &Path) -> Result<File> {
         let lock = File::open(folder)
             .with_context(|| format!("opening the socket's folder {}", folder.display()))?;
+        let meta = lock
+            .metadata()
+            .with_context(|| format!("inspecting the socket's folder {}", folder.display()))?;
+        if !meta.file_type().is_dir() {
+            bail!("socket parent {} is not a directory", folder.display());
+        }
+        let euid = rustix::process::geteuid().as_raw();
+        if meta.uid() != euid {
+            bail!(
+                "refusing automatic socket cleanup in directory {} owned by uid {} (expected uid {}): use an owner-exclusive directory or remove the stale socket manually",
+                folder.display(),
+                meta.uid(),
+                euid
+            );
+        }
+        let mode = meta.mode() & 0o7777;
+        if (mode & 0o022) != 0 {
+            bail!(
+                "refusing automatic socket cleanup in group- or world-writable directory {} (mode {:04o}): restrict permissions to owner-only (0700) or remove the stale socket manually",
+                folder.display(),
+                mode
+            );
+        }
         match lock.try_lock() {
             Ok(()) => Ok(lock),
             Err(TryLockError::WouldBlock) => bail!(
-                "another start is clearing a socket in {}; start again once it is done",
+                "another start or teardown is cleaning up a socket in {}; retry once it is done",
                 folder.display()
             ),
             Err(TryLockError::Error(err)) => Err(err)
                 .with_context(|| format!("locking the socket's folder {}", folder.display())),
         }
+    }
+
+    /// Re-verifies `path`'s leaf entry directly against the locked owner-exclusive directory
+    /// descriptor `folder` (`statat(..., SYMLINK_NOFOLLOW)`) and unlinks it via `unlinkat` so
+    /// ancestor path components are never re-resolved between verification and unlink.
+    pub(super) fn unlink_verified_in_folder(
+        folder: &File,
+        path: &Path,
+        expected: Identity,
+    ) -> Result<()> {
+        let Some(file_name) = path.file_name() else {
+            bail!("socket path {} has no file name", path.display());
+        };
+        let stat = match statat(folder, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT) => return Ok(()),
+            Err(err) => {
+                return Err(std::io::Error::from(err))
+                    .with_context(|| format!("inspecting socket path {}", path.display()));
+            }
+        };
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Socket {
+            bail!(
+                "refusing to overwrite non-socket file at {}",
+                path.display()
+            );
+        }
+        if identity_from_stat(&stat) != expected {
+            bail!(
+                "the socket at {} was replaced before it was cleared",
+                path.display()
+            );
+        }
+        unlinkat(folder, file_name, AtFlags::empty())
+            .map_err(std::io::Error::from)
+            .with_context(|| format!("removing the dead socket {}", path.display()))
+    }
+
+    /// Teardown unlink: acquires the same owner-exclusive parent-directory lock as stale takeover
+    /// and unlinks via `statat` + `unlinkat` only if the entry still matches `bound`.
+    pub(super) fn teardown_unlink(path: &Path, bound: Identity) -> Result<()> {
+        let lock = lock_folder(parent_folder(path))?;
+        unlink_verified_in_folder(&lock, path, bound)
     }
 
     /// Whether a connection refused with `code` found no listener.
@@ -251,12 +325,16 @@ mod imp {
                 dir.display()
             );
         }
-        std::fs::create_dir_all(dir).with_context(|| {
-            format!(
-                "creating PostgreSQL Unix socket directory {}",
-                dir.display()
-            )
-        })?;
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| {
+                format!(
+                    "creating PostgreSQL Unix socket directory {}",
+                    dir.display()
+                )
+            })?;
         SocketFile::claim(&pg_unix_socket_path(dir, port))
     }
 
@@ -375,7 +453,7 @@ mod imp {
             }
             missing.reverse();
             for to_create in missing {
-                match std::fs::create_dir(&to_create) {
+                match DirBuilder::new().mode(0o700).create(&to_create) {
                     Ok(()) => on_created_dir(to_create),
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                         if !std::fs::metadata(&to_create).is_ok_and(|m| m.is_dir()) {
@@ -436,9 +514,10 @@ mod imp {
 
 #[cfg(not(unix))]
 mod imp {
+    use std::fs::OpenOptions;
     use std::future::Future;
     use std::io::ErrorKind;
-    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
 
     use anyhow::{Context, Result, bail};
@@ -459,19 +538,32 @@ mod imp {
         }
     }
 
-    /// Which file a path names: when it was made and last written. A file that takes its name within
-    /// NTFS's tunnelling time is given the first, never the second.
+    /// Which file a path names on Windows: volume serial number, MFT file index, creation time,
+    /// and last write time (obtained from a no-follow reparse-point handle via `winapi-util`).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) struct Identity {
+        volume: u64,
+        file_index: u64,
         made: u64,
         written: u64,
     }
 
+    /// `FILE_ATTRIBUTE_DIRECTORY` (Microsoft, File Attribute Constants).
+    const DIRECTORY_ATTR: u64 = 0x10;
     /// `FILE_ATTRIBUTE_REPARSE_POINT` (Microsoft, File Attribute Constants).
-    const REPARSE_POINT: u32 = 0x400;
+    const REPARSE_POINT_ATTR: u64 = 0x400;
+    /// `FILE_FLAG_OPEN_REPARSE_POINT` (Microsoft, CreateFileW).
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    /// `FILE_FLAG_BACKUP_SEMANTICS` (Microsoft, CreateFileW).
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
-    /// The socket `path` names, if it names anything: a reparse point of no bytes that is no link
-    /// (`IO_REPARSE_TAG_AF_UNIX`, [MS-FSCC] section 2.1.2.1). Refused when it names any other file.
+    /// The socket `path` names on Windows, if it names anything.
+    ///
+    /// Platform boundary (`CLAUDE.md §12`, zero `unsafe` in `crates/amphora`): safe `std` and
+    /// `winapi-util` verify `FILE_ATTRIBUTE_REPARSE_POINT`, non-directory, non-symlink, zero
+    /// length, and pin `(volume_serial_number, file_index, creation_time, last_write_time)` on a
+    /// no-follow handle, but cannot read the raw `IO_REPARSE_TAG_AF_UNIX` (`0x80000023`) tag
+    /// without `unsafe` Win32 FFI.
     pub(super) fn socket_at(path: &Path) -> Result<Option<Identity>> {
         let found = match std::fs::symlink_metadata(path) {
             Ok(found) => found,
@@ -482,29 +574,75 @@ mod imp {
             }
         };
         let kind = found.file_type();
-        let socket = found.file_attributes() & REPARSE_POINT != 0
+        let meta_socket = (u64::from(found.file_attributes()) & REPARSE_POINT_ATTR) != 0
             && !kind.is_symlink()
             && !kind.is_dir()
             && found.len() == 0;
-        if !socket {
+        if !meta_socket {
+            bail!(
+                "refusing to overwrite non-socket file at {}",
+                path.display()
+            );
+        }
+        let handle = match OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("opening socket handle {}", path.display()));
+            }
+        };
+        let info = winapi_util::file::information(&handle)
+            .with_context(|| format!("querying socket identity {}", path.display()))?;
+        let attrs = info.file_attributes();
+        if (attrs & REPARSE_POINT_ATTR) == 0
+            || (attrs & DIRECTORY_ATTR) != 0
+            || info.file_size() != 0
+        {
             bail!(
                 "refusing to overwrite non-socket file at {}",
                 path.display()
             );
         }
         Ok(Some(Identity {
-            made: found.creation_time(),
-            written: found.last_write_time(),
+            volume: info.volume_serial_number(),
+            file_index: info.file_index(),
+            made: info.creation_time().unwrap_or(found.creation_time()),
+            written: info.last_write_time().unwrap_or(found.last_write_time()),
         }))
     }
 
-    /// What [`lock_folder`] holds here: nothing. Windows locks no folder (`LockFileEx` takes files),
-    /// so two starts that clear one socket are kept apart only by each looking again just before it
-    /// unlinks.
+    /// Windows platform boundary: `LockFileEx` cannot lock directory handles and Windows lacks an
+    /// atomic file-ID-bound `unlinkat`, so cleanup relies on re-verifying [`Identity`] right
+    /// before `std::fs::remove_file`.
     pub(super) struct Unlocked;
 
     pub(super) fn lock_folder(_folder: &Path) -> Result<Unlocked> {
         Ok(Unlocked)
+    }
+
+    pub(super) fn unlink_verified_in_folder(
+        _folder: &Unlocked,
+        path: &Path,
+        expected: Identity,
+    ) -> Result<()> {
+        match socket_at(path)? {
+            None => Ok(()),
+            Some(now) if now == expected => std::fs::remove_file(path)
+                .with_context(|| format!("removing the dead socket {}", path.display())),
+            Some(_) => bail!(
+                "the socket at {} was replaced before it was cleared",
+                path.display()
+            ),
+        }
+    }
+
+    pub(super) fn teardown_unlink(path: &Path, bound: Identity) -> Result<()> {
+        unlink_verified_in_folder(&Unlocked, path, bound)
     }
 
     /// Whether a connection refused with `code` found no listener: `WSAECONNREFUSED` (Microsoft,
@@ -648,5 +786,63 @@ mod tests {
         assert_eq!(look(&at("dead")).unwrap(), Holds::DeadSocket(dead));
         UnixStream::connect(at("live")).unwrap();
         drop(live);
+    }
+
+    /// REV-MAIN-L137-L139 P2 #6: automatic stale-socket takeover and teardown unlink must refuse
+    /// group/world-writable directories (`(mode & 0o022) != 0`), and teardown unlink must acquire
+    /// the parent-directory lock rather than unlinking unguarded.
+    #[test]
+    fn rev_l137_p2_6_teardown_acquires_folder_lock_and_refuses_shared_writable_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Group-writable (0o770) and world-writable (0o777) parent directories must refuse
+        //    automatic stale-socket unlink and preserve the existing socket file untouched.
+        for mode in [0o770u32, 0o777u32] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("stale.sock");
+            let _ = dead_socket(&path);
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+
+            let err = SocketFile::claim(&path)
+                .err()
+                .expect("shared writable dir must be refused");
+            assert!(
+                err.to_string().contains("writable") || err.to_string().contains("permission"),
+                "mode={mode:o} err={err:#}"
+            );
+            assert!(
+                std::fs::symlink_metadata(&path).is_ok(),
+                "mode={mode:o}: stale socket must remain untouched when cleanup is refused"
+            );
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // 2. Teardown (`SocketFile::drop`) must acquire the parent-directory lock: while another
+        //    holder holds the folder lock, dropping `SocketFile` must NOT unlink the socket path.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("owned.sock");
+        let claimed = SocketFile::claim(&path).unwrap();
+        let listener = UnixListener::bind(&path).unwrap();
+        let bound = claimed.bound();
+        drop(listener);
+        let held_lock = imp::lock_folder(dir.path()).unwrap();
+        drop(bound);
+        assert!(
+            std::fs::symlink_metadata(&path).is_ok(),
+            "teardown must hold parent folder lock and skip unlink while folder lock is held"
+        );
+        drop(held_lock);
+
+        // Once the folder lock is released in the private 0o700 directory, teardown unlinks cleanly.
+        let id = imp::socket_at(&path).unwrap();
+        let owned = SocketFile {
+            path: path.clone(),
+            bound: id,
+        };
+        drop(owned);
+        assert!(
+            std::fs::symlink_metadata(&path).is_err(),
+            "teardown must unlink bound socket once folder lock is free in private directory"
+        );
     }
 }
