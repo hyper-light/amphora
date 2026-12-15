@@ -558,7 +558,8 @@ goes, and its host reads the counts through `ReplicaHandle::counters`, a plain s
   held quorum did. The fast track, which Amphora doesn't run, counts its own (`FastStats::committed`).
 - Labels: Amphora adds only `quorum`, two values. The host adds its own: kiln adds `db`, the record family's
   name (a fixed, small set: one kiln holds several replicated databases, and a sum by machine would hide which
-  one is behind), and its machine labels.
+  one is behind), and its machine labels. `amphora start` adds the same `db`: `state` and `postgres`, its two databases'
+  file names.
 
 Dashboard row **Amphora replicated class**, one panel each, in PromQL (any host's form) and in kiln's own
 queries. kiln carries it as a group of a built-in "Stores" dashboard (crates/kiln/src/observe/dashboards.rs) and
@@ -5635,7 +5636,7 @@ No constant is picked: the rate and the period are measured on the clock, and th
 - A trace of nine groups below one in which every follower's reach already covers its period at its fill rate when
   the window opens: the wall would then be elsewhere than the reach (H-R8f).
 
-## Decision (W37A): a held commit releases the PostgreSQL writes behind it (2026-12-15, CP-T1.8, AC-T1.8.3, AC-T1.8.5; built on the W37A branch, not ready to merge: its leader fences under load, below)
+## Decision (W37A): a held commit releases the PostgreSQL writes behind it (2026-12-15, CP-T1.8, AC-T1.8.3, AC-T1.8.5)
 
 ### What was wrong
 
@@ -5707,23 +5708,14 @@ changing it.
   | 32 | 1,245 (24.7 / 40.9), 3 | 2,468 (12.9 / 24.1), 2 | 8,232 (3.25 / 7.80), 2 |
   | 64 | 2,336 (26.6 / 44.6), 3 | 4,852 (12.9 / 24.5), 2 | 9,091 (6.62 / 12.7), 1 |
 
-  No replicated round on this change reached its later cells: each lost its leader first, as follows. The Unix socket
-  and `--pg-shm`, and the SIGKILL failover on this path, weren't measured.
+  No replicated round of this run reached its later cells: each lost its leader first, past 32,000 to 75,000
+  acknowledged transactions at 8,000 to 11,000 a second. "Decision (W38A)" found why, and has the runs that finished.
 
-**Open: the leader is lost under load.** In all three rounds the leader of the replicated class on this change was
-lost past 32,000 to 75,000 acknowledged transactions, at 8,000 to 11,000 a second; W36A's binary ran both its rounds
-whole, 48,000 transactions each, at up to 5,100 a second. Two causes:
-- *Found and fixed: SQL on the owner.* `Machine::internal_trees` asked the database for six root pages for each wave
-  proposed. Such a query can find the database busy, and these connections wait with no deadline: a sample of a
-  leader whose sessions all hung had its owner parked in one, its heartbeats stopped, another member leading
-  (`hang.sample.txt`). The IDs are now read only where they may move. Why that query is never woken isn't known.
-- *Found, not fixed: an apply that meets a busy database fences its leader.* `Machine::apply_batch` takes any error of
-  `apply_resolved_with_raft_index` as fatal, and at this rate it returns `LimboError::Busy`
-  (`why-try1.n1.log`): the leader fences, `amphora start` stops its listeners and exits 0, and says nothing, as it
-  installs no log subscriber. The versioned storage refuses with that error when its transaction-status ring comes
-  round to a slab not yet reclaimed (`TxnStatusTable::begin`) and when every epoch slot is held (`epoch_slots.rs`).
-  Which one this is, and whether the owner's parked query met the same one, isn't shown. Neither is a reason to fence:
-  the entry is committed and the storage only has to let go of something first.
+**SQL is kept off the owner.** `Machine::internal_trees` asked the database for six root pages for each wave proposed,
+on connections that wait for a busy database with no deadline: in a sample of a leader whose sessions all hung, the
+owner was parked in one, its heartbeats stopped, another member leading (`hang.sample.txt`). The IDs are now read only
+where they may move. A full snapshot table ("Decision (W38A)") makes every query that needs a snapshot wait this way;
+that it was what parked this one fits, and wasn't shown.
 
 **What is left: the first commits after a quiet spell.** In 5 s at one client (20,011 `simple_update` transactions)
 19 took over 3 ms, all in the first 0.64 s, and then 4,211 to 4,462 a second ran with none. A follower that took
@@ -5736,6 +5728,96 @@ That bounds what a whole-site power loss can take, and this gate doesn't move it
 - A fated leader with no uncommitted entry that leaves a PostgreSQL write waiting for its log's flush.
 - A persisted group whose writes, coming during its leader's flush, no longer go as one batch.
 - A write answered in the replicated class that its surviving members lack after the leader is killed.
+
+## Decision (W38A): a snapshot slot is given back by whoever took it (2026-12-15, CP-T1.8, AC-T1.8.5, AC-NS.2.1)
+
+### What was wrong
+
+W37A's leader was lost under load: an apply was refused `LimboError::Busy`, which fences a replica. A build that names
+the refusal and each slot's holder (`diag-try2.n1.log`, in `~/.astack/amphora/logging/metrics/w38a_fix_pg_busy_fence/`)
+showed which: `Clock::begin` found all 4,096 snapshot slots taken (`WorkerTable`), by a leak. The leader's taken slots
+rose from 0 to 4,096 over 38,862 applies, the oldest still at timestamp 234, while each follower held one.
+
+- The session's lookup for `UPDATE ... SET n = n + x` (`try_stage_replicated_escrow_change`) pinned a snapshot at the
+  newest commit, set its `start` back to the transaction's own point, and closed it. A snapshot was closed by its
+  timestamp, so once anyone had committed in between, nothing there was the lookup's to close, and its slot stayed
+  taken. 3,463 of the slots were these. It is as old as that lookup (`cdd9e27f`, 2026-12-11): W37A's pace only made a
+  commit in between common.
+- A close by timestamp also took any other reader's slot pinned at the same one. About 90 slots were the owner's own
+  row reads, whose slots such a close had freed and which then closed nothing. A reader whose slot is freed under it
+  has nothing holding back garbage collection of the versions it reads.
+
+### The decision
+
+- The lookup reads at the snapshot its transaction's capture already holds (`VersionedOverlay::base_snapshot`). It takes
+  no slot, so it has none to give back and none to be refused.
+- A slot released by its number can't be closed by a timestamp: `WorkerTable::pin_read_snapshot` alone publishes one to
+  close by, and `pin_read_snapshot_slot`, whose callers keep the number, doesn't.
+- Nothing else about the table changed: not its size, and not what a full one refuses.
+- A leader takes no PostgreSQL write while its log waits for room (`Actor::takes_pg_writes`): the writes wait for it, to
+  their own deadlines, where each was proposed and refused. Native writes are still refused then.
+- `amphora start` ends in an error (status 2) when one of its replicas fences, naming the database, `state` or
+  `postgres`, and the cause: it exited 0 and said nothing, as a clean stop does. Told to stop, it still exits 0.
+- `/metrics` has every replicated group's series, each under its `db` ("Metrics", above); the PostgreSQL group's were
+  missing.
+
+### Evidence
+
+- `closing_a_timestamp_never_takes_a_slot_released_by_its_number`: red on the old table ("its slot was freed under it").
+- `a_transaction_behind_the_newest_commit_leaves_no_snapshot_slot_taken`: a transaction standing behind another's commit
+  runs one more `n = n + 1` than there are slots. It wasn't run on the old code; the same statements
+  through `psql` on a 3-process cluster (`behind.py`) are refused there after 4,094, and so is another session's next
+  commit.
+- The load that lost the leader, `tpcb_like` at 64 clients, for 20 s (271,942 transactions at 13,607 a second), and
+  `simple_update` for 15 s (282,318 at 18,840): no member fenced or exited, and the balances matched on all three
+  (`crash-tpcb-final.txt`; `crash-su.txt`, on the build before the log-room rule).
+- A member whose log's write the disk refused (a file-size limit, `fence_exit.py`) ended with status 2, `postgres` and
+  the failed write named on stderr; told to stop, it ended with 0. Also
+  `a_daemon_that_fenced_ends_in_an_error_naming_why_and_a_stopped_one_in_none` and
+  `a_postgres_groups_commits_are_scraped_under_its_own_db`. What a failed state machine adds to that text has no test.
+- One short round, each class on a fresh 3-process cluster: stock PostgreSQL 19 `pgbench -M prepared`, 2 s a cell, on
+  the release binary `c22d179e`, load 4.41 to 5.4. One round at that load shows the size of the change and is no bench record
+  (CLAUDE.md section 7); the paired three rounds, with `simple_update`, weren't run. 16 of 16 runs gave a
+  rate, 0 of them with clients that aborted; leaders kept, no member ended and balances equal on every
+  member in 2 of 2 rounds. Transactions a second (p50 / p99 ms):
+
+| tcp | persisted | replicated | replicated / persisted |
+|---|---|---|---|
+| tpcb_like 1 | 84 (11.121 / 21.419) | 3,083 (0.241 / 1.221) | 36.5x |
+| tpcb_like 32 | 1,238 (24.309 / 54.752) | 11,548 (2.264 / 8.478) | 9.3x |
+| tpcb_like 64 | 2,349 (25.387 / 53.36) | 13,763 (4.15 / 11.089) | 5.9x |
+| select_only 32 | 188,347 (0.163 / 0.283) | 179,842 (0.168 / 0.301) | 1.0x |
+
+| uds | persisted | replicated | replicated / persisted |
+|---|---|---|---|
+| tpcb_like 1 | 87 (11.032 / 18.712) | 3,983 (0.192 / 1.18) | 45.8x |
+| tpcb_like 32 | 1,208 (25.66 / 38.67) | 14,505 (1.692 / 6.618) | 12.0x |
+
+| shm | persisted | replicated | replicated / persisted |
+|---|---|---|---|
+| tpcb_like 1 | 92 (10.143 / 17.803) | 2,937 (0.255 / 1.245) | 31.8x |
+| tpcb_like 32 | 1,174 (27.12 / 37.809) | 15,727 (1.527 / 7.393) | 13.4x |
+
+- SIGKILL on that binary (`failover.py`): 200 rows acknowledged, the leader killed, another led 0.512 s later with all
+  200; 200 more written there; the killed member restarted and caught up, and every member returned
+  400. None was lost.
+
+### What is left
+
+- At 64 clients a few still end in "stalled for room in the log": about 9 of 64 over those 20 s, about 22 before
+  the leader waited for room (one run each, read from the rate and latency at the end). A write the log refuses
+  changed nothing, so the leader could keep it and propose it again; it doesn't yet.
+- A full table still refuses the apply, which fences its leader. A leak filled this one; 4,096 snapshots held open at
+  once would do the same. The apply should hold a slot of its own.
+- A session refused for want of a slot is told 40001, "could not serialize access", which asks it to retry for nothing.
+- A REPEATABLE READ transaction that adds to one row while another session commits twice to another row is refused at
+  COMMIT ("the database advanced since preparation"), on the binary before this change too (`behind-short.txt`).
+
+### Falsified by
+
+- A leader's taken snapshot slots growing with the transactions it has served rather than with those open.
+- A snapshot whose slot is freed by anyone but its holder.
+- `amphora start` exiting 0 after one of its replicas fenced, or other than 0 when told to stop.
 
 ## Decision (W30A): only a follower that answers for memory measures the reach (2026-12-14, CP-T1.8, AC-T1.8.5; hyper-raft patch 0046)
 

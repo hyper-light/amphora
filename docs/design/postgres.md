@@ -2281,6 +2281,23 @@ Any lost wakeup or hang in `DurableFlusher` under `register_waker` or `wait_bloc
 **What would falsify it.** Any standalone PG alias opening an empty store or creating a raw `-versioned/` sibling; any populated legacy `postgres.db` or `postgres.db-wal` silently shadowed by an empty PG store; or any refused start leaving newly created `daemon.lock`, `secret`, or database files behind or modifying any pre-existing file.
 
 
+## Decision 38A: the replicated class answers a commit from the quorum's memory (W37A, W38A)
+
+**Decision.** On a 3-process cluster started `--durability replicated --fates ...`, a PostgreSQL commit waits for the
+quorum that holds it and no longer for its leader's log flush (`Actor::takes_pg_writes`; replication.md, "Decision
+(W37A)"). The additions a transaction makes by `SET n = n + x` are looked up at the snapshot it already holds, which
+ended the leak that fenced the leader under that pace (replication.md, "Decision (W38A)").
+
+**Evidence** (M5 Max, PostgreSQL 19 `pgbench -M prepared`, one round of 2 s cells, load 4.41 to 5.4, so no bench
+record; the latencies are in replication.md). Transactions a second, persisted then replicated:
+
+- TCP: `tpcb_like:1` 84 -> 3,083 (36.5x); `tpcb_like:32` 1,238 -> 11,548 (9.3x); `tpcb_like:64` 2,349 -> 13,763 (5.9x); `select_only:32` 188,347 -> 179,842 (1.0x).
+- Unix socket: `tpcb_like:1` 87 -> 3,983 (45.8x); `tpcb_like:32` 1,208 -> 14,505 (12.0x).
+- `--pg-shm`: `tpcb_like:1` 92 -> 2,937 (31.8x); `tpcb_like:32` 1,174 -> 15,727 (13.4x).
+
+**What would falsify it.** A replicated commit answered that the surviving members lack after its leader is killed; a
+leader fenced by the load above; or balances that differ between members once the load ends.
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.
