@@ -11748,6 +11748,98 @@ mod tests {
         db.close_snapshot(snap);
     }
 
+    /// CP-T1.8 (AC-T1.8.3, AC-T1.8.5; replication.md, "Decision (W42A)"): a snapshot's stream holds
+    /// no page while its output waits, so a thread that commits may be the one the output waits for,
+    /// as a leader that streams itself to a follower is. Do: a tree of many leaves; a snapshot; every
+    /// row written again, so that each leaf holds versions; then the snapshot written to an output
+    /// that takes each write only once another thread has committed a change to every row. Expect:
+    /// every one of those commits done while the output waited, and the stream's rows as the
+    /// snapshot saw them.
+    #[test]
+    fn w42a_a_snapshots_stream_holds_no_page_while_its_output_waits() {
+        /// An output that asks for a commit at each write, and takes the bytes once it is done.
+        struct Waiting {
+            bytes: Vec<u8>,
+            ask: std::sync::mpsc::Sender<()>,
+            done: std::sync::mpsc::Receiver<()>,
+            commits: usize,
+            stuck: bool,
+        }
+        impl std::io::Write for Waiting {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if !self.stuck {
+                    self.ask.send(()).unwrap();
+                    // A hang guard: the commit waits on this write, which then lets it go.
+                    let guard = std::time::Duration::from_secs(10);
+                    self.stuck = self.done.recv_timeout(guard).is_err();
+                    self.commits += usize::from(!self.stuck);
+                }
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let db = Database::open(Arc::new(Simulated::new(47, 1).unwrap()), 2_000, 1, cmp).unwrap();
+        // Rows enough that the stream writes several times inside the tree, not only after it.
+        let keys: Vec<[u8; 4]> = (0..1_024u32).map(u32::to_be_bytes).collect();
+        let mut d = Descender::new();
+        let tree = db.make_tree(&mut d, cmp()).unwrap();
+        let write_all = |d: &mut Descender, row: &[u8]| {
+            let mut txn = db.begin().unwrap();
+            for key in &keys {
+                db.put(d, &mut txn, tree, key, row).unwrap();
+            }
+            db.commit(txn, d, db.lane(), false).unwrap();
+        };
+        write_all(&mut d, &[7; 400]);
+        let snap = db.snapshot().unwrap();
+        write_all(&mut d, &[8; 400]);
+        let write_all = &write_all;
+        let out = std::thread::scope(|s| {
+            let (ask, asked) = std::sync::mpsc::channel();
+            let (finished, done) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                let mut d = Descender::new();
+                while asked.recv().is_ok() {
+                    write_all(&mut d, &[9; 400]);
+                    if finished.send(()).is_err() {
+                        return;
+                    }
+                }
+            });
+            let mut out = Waiting {
+                bytes: Vec::new(),
+                ask,
+                done,
+                commits: 0,
+                stuck: false,
+            };
+            SnapshotWriter::write_database(&db, &snap, &mut out).unwrap();
+            assert!(
+                !out.stuck,
+                "commit {} waited for the snapshot's output",
+                out.commits
+            );
+            // Two writes a frame: more of them than the header's and the trees' own.
+            assert!(out.commits > 16, "{} writes", out.commits);
+            out.bytes
+        });
+        let restored = Arc::new(Simulated::new(48, 1).unwrap());
+        SnapshotReader::open(&out[..])
+            .unwrap()
+            .install_to_disk(&*restored, None)
+            .unwrap();
+        let restored = Database::open(restored, 2_000, 1, cmp).unwrap();
+        let held = restored.snapshot().unwrap();
+        let got = restored.scan(&mut Descender::new(), &held, tree, None, usize::MAX);
+        let want: Vec<_> = keys.iter().map(|k| (k.to_vec(), vec![7; 400])).collect();
+        assert_eq!(got.unwrap(), want);
+        restored.close_snapshot(held);
+        db.close_snapshot(snap);
+    }
+
     /// Whether `got` is tree `tree`'s refusal: `no tree`.
     fn no_tree_refusal<T>(got: &Result<T>, tree: u64) -> bool {
         matches!(got, Err(LimboError::InternalError(m))

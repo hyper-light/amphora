@@ -15761,8 +15761,10 @@ impl Versioned {
         Err(LimboError::TooBig)
     }
 
-    /// Streams every visible `(key, row)` cell in `tree` at `snap` in key order, stopping early
-    /// when `f` returns `Ok(false)` or propagating any error from `f`.
+    /// `f` on every `(key, row)` cell of `tree` that `snap` sees, in key order, until it returns
+    /// `Ok(false)` or an error, which is returned. The rows are read a page of them at a time
+    /// ([`VTree::page`]), and nothing is held while `f` runs, no page's latch and no epoch: `f` may
+    /// wait, even for a thread that writes to `tree` (replication.md, "Decision (W42A)").
     pub(crate) fn for_each_row_at(
         &self,
         d: &mut Descender,
@@ -15770,22 +15772,22 @@ impl Versioned {
         tree: u64,
         mut f: impl FnMut(&[u8], Vec<u8>) -> Result<bool>,
     ) -> Result<()> {
-        let mut callback_err: Option<LimboError> = None;
-        self.with_tree_at(tree, snap, |vt| {
-            vt.rows_while(&self.pool, d, &self.clock, snap, None, |key, row| {
-                match f(key, row) {
-                    Ok(keep_going) => keep_going,
-                    Err(err) => {
-                        callback_err = Some(err);
-                        false
-                    }
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let rows = self.with_tree_at(tree, snap, |vt| {
+                let (pool, clock) = (&self.pool, &self.clock);
+                vt.page(pool, d, clock, snap, after.as_deref(), page::PAGE_SIZE)
+            })?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            for (key, row) in rows {
+                if !f(&key, row)? {
+                    return Ok(());
                 }
-            })
-        })?;
-        if let Some(err) = callback_err {
-            return Err(err);
+                after = Some(key);
+            }
         }
-        Ok(())
     }
 
     /// Materializes any active or pre-quiesce historical escrow column values at `snap_start`
