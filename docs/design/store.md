@@ -3544,7 +3544,7 @@ stateDiagram-v2
 
 **The suite (`bench/src/{suite.rs,suite_db.rs}`).** The time a client draws parameters in is left out of its time, and the clock is read once a run, for every engine. (Here each client's window was stretched by its drawing, past the one perf and the CPU clock measured; since W45A all share one window and `active_s` says how much of it the database had: see "Wave 45A".) At 1 client that raised Turso (`point_pk_one_column` 1.84 -> 2.04M/s) and SQLite (566k -> 584k/s) as well as Amphora. At 16 clients Turso reads 6 to 11% lower, likely because its clients now spend no time outside it. **A suite number from before this change can't be compared with one from after it.**
 
-**Not landed: a cheaper clock for the read's wait.** Timing the store's wait by the CPU's counter instead of `Instant::now` put `point_pk_one_column` 5 to 25% over the old engine at 1 client in four sets of rounds, against 3% without it, and cost 6 to 8% at 16 (`point_pk` 8.83 -> 8.28M/s, 10 rounds). Every embedded read took one lock over `Groups`' route, and at 16 clients `Groups::read_committed`, where that lock was inlined, was 45% of all samples; the shared wait counter (`Meter::waited`) was another 4%. Both are gone since ("Wave 45B").
+**Held back here, landed in Wave 45B: a cheaper clock for the read's wait.** Timing the store's wait by the CPU's counter instead of `Instant::now` put `point_pk_one_column` 5 to 25% over the old engine at 1 client in four sets of rounds, against 3% without it. It was held back for 10 rounds at 16 clients that read 6 to 8% lower (`point_pk` 8.83 -> 8.28M/s). Those compared one session's rounds with another's, and the build without it read the same 8.13M/s. Every embedded read also took one lock over `Groups`' route then, which held 16 clients to one pace whatever else a read cost. "Wave 45B" has the direct comparison, made without that lock.
 
 **Open: the fast mode at 16 clients.** Some runs of `point_pk_one_column` reach 9.6 to 11.2M/s where most stay near 8.5M/s. Without the clock the medians hold (x1.01 over 14 rounds, x1.06 over 6), but the old engine reached the fast mode in 5 of those 20 runs and this change in 1. That is too few to tell apart, and the cause isn't known.
 
@@ -3571,6 +3571,7 @@ stateDiagram-v2
 
 1. **The lock over its node's route**, written twice a read: docs/design/reshard.md, decision "A route each core reads through a lock of its own".
 2. **The count of reads by how long they waited** (`Meter::waits`). A thread counts in the stripe its number picks, 128 bytes for the 16 buckets, and `Meter::counters` adds the stripes up. The metric's name, buckets and totals are as before. It costs a store 4 KiB on 18 cores.
+3. **A read's wait is timed by the CPU's counter** (`store.rs`, `Asked`), the one the runtime's shards carry their clock by, or by the shard clock on machines without one. The two `Instant::now` readings it replaces were 27 of an embedded point read's 334 ns. The counter is read unordered, so it may be some hundred cycles off, where waits count in milliseconds.
 
 **Evidence** (Apple M5 Max, 18 cores, macOS, 2026-12-15; the suite at 10,000 rows on versioned storage, 0.4 s a statement; 20 rounds, every build once a round in random order; raw runs in `w45b_lockfree_groups_readkeys_sealthrough/abc.jsonl`). The desktop was in use, at load 7 to 17, so these compare alternating runs and aren't records for `bench/`. Medians, M/s:
 
@@ -3581,10 +3582,20 @@ stateDiagram-v2
 | `point_secondary` | 2.49 | 2.50 | 8.46 | 29.3 | x3.5 |
 | `point_text` | 1.92 | 1.87 | 8.22 | 23.2 | x2.8 |
 
-- **At 16 clients** it won all 20 rounds of every statement, and its slowest round beat the fastest before.
-- **At 1 client** no difference shows: paired medians x0.98 to x0.99, p 0.36 to 0.89.
+"After" is the lock and the count alone. The clock, over that, in the same rounds:
+
+| Statement | 1 client, `Instant` | 1 client, counter | 16 clients, `Instant` | 16 clients, counter |
+|---|---|---|---|---|
+| `point_pk_one_column` | 3.92 | 4.42 (x1.13) | 44.1 | 45.7 (x1.04) |
+| `point_pk` | 2.87 | 3.17 (x1.10) | 31.6 | 35.5 (x1.13) |
+| `point_secondary` | 2.50 | 2.62 (x1.05) | 29.3 | 29.5 (x1.01) |
+| `point_text` | 1.87 | 2.02 (x1.08) | 23.2 | 22.5 (x0.97) |
+
+- **The clock is kept.** At 1 client it won 16 to 19 of 20 rounds (paired medians x1.07 to x1.16), and at 16 it lost nothing (12 to 16 rounds won, x1.04 to x1.13; `point_text` x1.05, though its medians read x0.97).
+- **At 16 clients** the lock and the count won all 20 rounds of every statement, and their slowest round beat the fastest before.
+- **At 1 client** they show no difference: paired medians x0.98 to x0.99, p 0.36 to 0.89.
 - **Answers:** the same from every build.
 - **The gain is more than the lock's own time.** A profile at 16 clients put 39% of a read's time on the lock and 5% on the counter, which alone allows x1.8. The rest had been waiting behind that line: reading the clock went from 406 to 77 ns a read, and functions that touch only the reader's own memory ran 2 to 3 times faster (`snap_copy_value_prefix` 83 -> 28 ns). A profile shows where a thread waits, not what it waits for.
 - **Spread.** Rounds now differ more as a share of throughput (4 to 7% -> 12 to 16%) and less in a read's time (standard deviation 70 to 152 ns -> 56 to 108). The lock had held every core to one pace; reads now run as fast as the core they are on.
 
-**Falsified by.** A read's path found writing a line another core's read writes, waits counted by many threads at once that don't add up (`waits_counted_by_many_threads_at_once_sum_exactly`), or what falsifies the route's decision.
+**Falsified by.** A read's path found writing a line another core's read writes, a read counted in a bucket its wait doesn't reach or twice (`a_read_counts_once_in_the_bucket_of_how_long_it_waited`), waits counted by many threads at once that don't add up (`waits_counted_by_many_threads_at_once_sum_exactly`), or what falsifies the route's decision.

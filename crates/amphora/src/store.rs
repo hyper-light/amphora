@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use crate::memory::{Budget, Charge, Ending, QueuePressureRegistration};
 use crate::meter::{Counters, Meter};
 use crate::reshard::{Pos, Seq, Span};
+use hyper_rt::machine::clock::{Carried, counter_scale, counter_ticks, shard_clock_ns};
 
 mod checkout;
 pub use checkout::ReadCheckout;
@@ -3175,7 +3176,7 @@ impl<E: Engine> Store<E> {
         f: impl FnOnce(&mut E::Reader) -> anyhow::Result<T>,
         on_writer: impl FnOnce(&mut E) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
-        let asked = Instant::now();
+        let asked = Asked::now();
         if !self.sends.wait(key, until, &self.wake) {
             self.meter.timed_out();
             return Err(Refused::Timeout.into());
@@ -3230,7 +3231,7 @@ impl<E: Engine> Store<E> {
         until: Instant,
         f: impl FnOnce(&mut E::Reader) -> anyhow::Result<T>,
     ) -> Option<anyhow::Result<T>> {
-        let asked = Instant::now();
+        let asked = Asked::now();
         let answer = self.readers.with(until, f)?;
         self.meter.waited(asked.elapsed());
         Some(answer)
@@ -3244,7 +3245,7 @@ impl<E: Engine> Store<E> {
         f: impl FnOnce(&mut E) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
         let (rtx, rrx) = mpsc::channel();
-        let asked = Instant::now();
+        let asked = Asked::now();
         self.wake
             .push(Msg::Run(Box::new(move |e| {
                 let _ = rtx.send(f(e));
@@ -3300,6 +3301,32 @@ impl<E: Engine> Store<E> {
     pub(crate) fn fail_disk(&self) {
         self.sends.disk_failed();
         self.wake.notify_disk_failed();
+    }
+}
+
+/// When a read was asked for, to count how long it waited for its answer ([`Counters::waits`]).
+/// Every read takes two readings, so they are of the counter the runtime's shards carry their
+/// clock by, or of that clock where there is none: `Instant::now` twice was 27 of an embedded
+/// point read's 334 ns (Apple M5 Max, 2026-12-15; docs/design/store.md, "Wave 45B"). The counter
+/// is read unordered, so up to some hundred cycles off, where waits count in milliseconds.
+enum Asked {
+    Counter(Carried),
+    Clock(u64),
+}
+
+impl Asked {
+    fn now() -> Self {
+        match counter_ticks().zip(counter_scale()) {
+            Some((ticks, scale)) => Self::Counter(Carried::new(0, ticks, scale)),
+            None => Self::Clock(shard_clock_ns()),
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        Duration::from_nanos(match self {
+            Self::Counter(asked) => counter_ticks().map_or(0, |ticks| asked.now_ns(ticks)),
+            Self::Clock(asked) => shard_clock_ns().saturating_sub(*asked),
+        })
     }
 }
 
@@ -3757,6 +3784,75 @@ mod tests {
                     });
                 }
             });
+        }
+    }
+
+    /// CP-T1.1 (the store's waits, which its dashboard charts). Do: read on a reader, and on the
+    /// writer of a store with no readers, each held for 5 ms. Expect: each read counted once, in a
+    /// bucket no lower than 5 ms's and no higher than the whole call's.
+    #[test]
+    fn a_read_counts_once_in_the_bucket_of_how_long_it_waited() {
+        struct Opened;
+
+        impl Engine for Opened {
+            type Row = String;
+            type Reader = ();
+
+            fn key(row: &String) -> &str {
+                row
+            }
+
+            fn row_bytes(row: &String) -> usize {
+                row.capacity()
+            }
+
+            fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                Ok(rows.len())
+            }
+
+            fn opener(&self) -> Option<Opener<()>> {
+                Some(Arc::new(|| Ok(())))
+            }
+        }
+
+        let held = Duration::from_millis(5);
+        let hold = move || {
+            let began = Instant::now();
+            while began.elapsed() < held {}
+        };
+        let far = Instant::now() + Duration::from_secs(3600);
+        for readers in [1, 0] {
+            let config = Config {
+                readers,
+                ..Config::default()
+            };
+            let store = Store::start(Opened, config).unwrap();
+            let called = Instant::now();
+            store
+                .read_committed(
+                    far,
+                    |()| {
+                        hold();
+                        Ok(())
+                    },
+                    move |_| {
+                        hold();
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            let call = called.elapsed();
+            let waits = store.counters().waits;
+            let counted: Vec<usize> = (0..waits.len()).filter(|&i| waits[i] > 0).collect();
+            let (least, most) = (
+                crate::meter::wait_bucket(held),
+                crate::meter::wait_bucket(call),
+            );
+            assert_eq!(waits.iter().sum::<u64>(), 1, "{readers} readers: {waits:?}");
+            assert!(
+                (least..=most).contains(&counted[0]),
+                "{readers} readers: bucket {counted:?} of a wait from {held:?} to {call:?}"
+            );
         }
     }
 
