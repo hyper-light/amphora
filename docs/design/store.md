@@ -3489,5 +3489,63 @@ acknowledged durable is missing.
 
 **Falsified by.** Any session `>= 65` silently receiving `lease = None` on `Switch`, any dynamic segment exceeding the shared memory budget or leaking bytes on drop/retirement, any regression in `reads_{1t,18t}` or `point-writes_{1t,18t}`, or any `g8_2` memory-accounting regression.
 
+## Wave 44A: Secondary-Index Search by 8-Byte Order Prefixes, and a Suite That Times Only the Database
 
+**Decision.** A point lookup through a secondary index (`DirectPlan::SecondaryPointSelect`: one ascending `BINARY` column and the rowid) is searched by eight bytes a key instead of a decoded record a key, in inner pages and in leaves (`crates/engine/storage/versioned/blink.rs`).
 
+1. **The order prefix (`FirstColumn::order_prefix`).** Eight bytes made from a record key's first column, in SQLite's order of storage classes:
+
+   | Value | Prefix |
+   |---|---|
+   | NULL | `0` |
+   | INTEGER `v` | `(v - i64::MIN) / 2`, below `2^63` |
+   | TEXT | `2^63` plus its first 63 bits, zeros past its end |
+   | BLOB | `u64::MAX` |
+   | REAL, reserved serial types, headers over 127 bytes, keys cut short | none |
+
+   **Invariant:** a smaller prefix is a smaller key. Equal prefixes decide nothing, so the whole keys are compared (`cmp_secondary_cell`). A key with no prefix is compared whole too. Integers lose one bit to the class, so `2k` and `2k + 1` tie.
+2. **Inner pages: cached.** `FastInnerPage`, which already held rowid trees' 8-byte separators, holds order prefixes for record trees (`SepOrder::{Whole, RecordPrefix}`). One structure, one bound (`COPIES`), one charge (`Descender::heap_bytes`, which the reader's memory budget already counts). A page is parsed once for each of its versions. One whose separators have no prefix is kept as level 0, so it isn't parsed again at every lookup. Where a separator ties with the lookup, or the lookup is at or past the page's high key, that page alone is searched in place.
+3. **Leaves: in place, nothing cached.** Each probe reads its cell's prefix from the page's words without copying the key. An integer's search starts where its key should sit between the leaf's fences (`interpolate_index`), and text is bisected. The search lands on the first cell whose prefix isn't below the lookup's, and only that cell is read whole. The next key is read by prefix too, to tell that the match is alone.
+   - **At a leaf's end.** The high key is read only when the search runs past the last cell. When it is the lookup's own value, the row leads the right sibling, and the search goes on there. Before, that lookup (the first key of every leaf, about one in 110) fell back to the standard path.
+
+What stays on the standard path: `DESC`, `NOCASE`, `RTRIM`, composite and expression indexes, keys several rows have, versioned cells, and integers beside a REAL.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Inner: prefix of [value, i64::MIN]
+  Inner --> Inner: child found by cached prefixes
+  Inner --> InPlace: a separator ties, or the page has no prefixes
+  InPlace --> Inner: whole keys pick the child
+  Inner --> Leaf: child of a level-1 page
+  InPlace --> Leaf: child of a level-1 page
+  Leaf --> Leaf: past the high key, move right
+  Leaf --> OneRow: match, and the next key is another value
+  Leaf --> NoRow: the next key is past the value
+  Leaf --> Standard: several rows, a versioned cell, a REAL, or a write under way
+  OneRow --> [*]
+  NoRow --> [*]
+  Standard --> [*]
+```
+
+**Sources.** Prefix keys in B-tree nodes: Graefe & Larson, "B-Tree Indexes and CPU Caches" (ICDE 2001), and Graefe, "Modern B-Tree Techniques" (Foundations and Trends in Databases 3(4), 2011), "poor man's normalized keys". The order of values: SQLite, "Datatypes In SQLite", section 4.1. Search from a guess: the sources in `interpolate_index` and `guided_search`.
+
+**Evidence** (Apple M5 Max, macOS, 2026-12-15; 10,000 rows, versioned storage; raw runs in `w44a_sql_c1_5m_secondary_prefix`). The desktop was in use, at load 4 to 18, so these compare alternating runs and aren't records for `bench/`. Medians, M/s:
+
+| Statement | Old suite, old engine, 1 client | New suite, old engine, 1 client | This change, 1 client | Old engine, 16 clients | This change, 16 clients |
+|---|---|---|---|---|---|
+| `point_pk_one_column` | 2.50 | 3.92 | 4.02 | 8.01 | 8.51 |
+| `point_pk` | 1.98 | 2.70 | 2.76 | 7.75 | 8.13 |
+| `point_secondary` | 1.30 | 1.75 | 2.50 | 7.08 | 8.18 |
+| `point_text` | 1.19 | 1.64 | 1.91 | 7.03 | 8.00 |
+
+- **The index search itself** (`sample`, a pass apart from the timings): 239 -> 93 ns of a `point_secondary` read.
+- **Answers:** the same from Amphora before and after, Turso and SQLite 3.54.1.
+- **`--ceiling` against `9cf9c0794`, alternating:** `reads_1t` x1.02 (12 rounds), `reads_18t` x0.98 (5 rounds, 3 won), `point-writes_1t` x1.03, `point-writes_18t` x1.00. The rowid read path compiles to the same instructions but for an argument on a cold call.
+
+**The suite (`bench/src/{suite.rs,suite_db.rs}`).** A client's window now stops while it draws parameters, and the clock is read once a run, for every engine. At 1 client that raised Turso (`point_pk_one_column` 1.84 -> 2.04M/s) and SQLite (566k -> 584k/s) as well as Amphora. At 16 clients Turso reads 6 to 11% lower, likely because its clients now spend no time outside it. **A suite number from before this change can't be compared with one from after it.**
+
+**Not landed: a cheaper clock for the read's wait.** Timing the store's wait by the CPU's counter instead of `Instant::now` put `point_pk_one_column` 5 to 25% over the old engine at 1 client in four sets of rounds, against 3% without it, and cost 6 to 8% at 16 (`point_pk` 8.83 -> 8.28M/s, 10 rounds). Every embedded read takes `Groups::route`'s read lock, and at 16 clients `Groups::read_committed`, where that lock is inlined, is 45% of all samples; the shared wait counter (`Meter::waited`) is another 4%. Make those two lock-free first, then try the clock again.
+
+**Open: the fast mode at 16 clients.** Some runs of `point_pk_one_column` reach 9.6 to 11.2M/s where most stay near 8.5M/s. Without the clock the medians hold (x1.01 over 14 rounds, x1.06 over 6), but the old engine reached the fast mode in 5 of those 20 runs and this change in 1. That is too few to tell apart, and the cause isn't known.
+
+**Falsified by.** A lookup through an index answering other than SQLite 3.54.1, two keys whose prefixes order them against the whole-key comparison, a reader holding cached prefixes its memory charge doesn't count, or an index search past 100 ns on this machine.
