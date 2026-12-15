@@ -45,6 +45,7 @@ use crate::reshard::holding::{Away, Fenced, Holding};
 use crate::reshard::plan::{GroupLoad, NodeRoom, Weights};
 use crate::reshard::{self, GroupId, NodeId, Pos, Span, position};
 use crate::store::{Config, Engine, Refused, Store, Ticket};
+use crate::striped::Striped;
 use crate::xgroup::coordinator::Protocol as XGroupProtocol;
 use crate::xgroup::sql::{
     AnswerAt as XGroupAnswerAt, Cluster as XGroupCluster, Member as XGroupMember,
@@ -171,9 +172,11 @@ impl Costs {
     }
 }
 
-/// The router's directory and the groups on this node. A write checks and hands over its batch
-/// under the read lock, and a change of a holding (a fence) takes the write lock: so every batch
-/// let in before a fence is in its group's writer's queue before the fence is.
+/// The router's directory and the groups on this node, read through [`Striped`]: a write checks and
+/// hands over its batch under [`Striped::read`], and a change of a holding (a fence) is made under
+/// [`Striped::change`], so every batch let in before a fence is in its group's writer's queue
+/// before the fence is. A change puts a changed clone in its place, whose groups are the same ones
+/// ([`Group`]'s clone).
 struct Route<E: Engine> {
     directory: Directory,
     groups: BTreeMap<GroupId, Group<E>>,
@@ -187,10 +190,30 @@ struct Route<E: Engine> {
     book: PathBuf,
 }
 
+impl<E: Engine> Clone for Route<E> {
+    fn clone(&self) -> Self {
+        Self {
+            directory: self.directory.clone(),
+            groups: self.groups.clone(),
+            retired: self.retired.clone(),
+            book: self.book.clone(),
+        }
+    }
+}
+
 impl<E: Engine> Route<E> {
     /// Whether `group` was retired, here or as the directory routed by shows it.
     fn was_retired(&self, group: GroupId) -> bool {
         self.retired.contains(&group) || shows_retired(&self.directory, group)
+    }
+
+    /// This route, `group` holding `holding` in it.
+    fn with_holding(&self, group: GroupId, holding: Holding) -> Self {
+        let mut next = self.clone();
+        if let Some(held) = next.groups.get_mut(&group) {
+            held.holding = holding;
+        }
+        next
     }
 }
 
@@ -307,7 +330,7 @@ impl Peers for Alone {
 
 /// A store in groups: cheap to clone, usable from any thread; clones share one route.
 pub struct Groups<E: Engine> {
-    route: Arc<RwLock<Route<E>>>,
+    route: Arc<Striped<Route<E>>>,
     config: Config,
     /// The bytes a copy-path batch may hold in memory ([`batch_memory`]).
     memory: u64,
@@ -527,7 +550,7 @@ impl<E: Engine> Groups<E> {
             book,
         };
         Ok(Self {
-            route: Arc::new(RwLock::new(route)),
+            route: Arc::new(Striped::new(route)),
             config,
             memory: batch_memory(crate::memory::limit()),
         })
@@ -537,16 +560,18 @@ impl<E: Engine> Groups<E> {
     /// group's, as this member has applied it.
     pub fn route(&self, directory: &Directory) -> Result<(), reshard::Refused> {
         directory.check()?;
-        let mut route = self.route.write().unwrap_or_else(PoisonError::into_inner);
+        let route = self.route.change();
         if directory.generation() > route.directory.generation() {
-            route.directory = directory.clone();
+            let mut next = Route::clone(&route);
+            next.directory = directory.clone();
             // The groups the directory now shows retired leave the book, kept with it. If it
             // can't be kept, the book keeps the older directory with them all, which is as true:
             // they leave at the next directory.
-            let shown = route.retired.iter().any(|g| shows_retired(directory, *g));
-            if shown && let Ok(left) = keep_book(&route.book, directory, &route.retired) {
-                route.retired = left;
+            let shown = next.retired.iter().any(|g| shows_retired(directory, *g));
+            if shown && let Ok(left) = keep_book(&next.book, directory, &next.retired) {
+                next.retired = left;
             }
+            route.publish(next);
         }
         Ok(())
     }
@@ -554,11 +579,7 @@ impl<E: Engine> Groups<E> {
     /// The generation of the directory routed by.
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.route
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .directory
-            .generation()
+        self.route.read().directory.generation()
     }
 
     /// A new group (the driver's `Do::Create`), holding nothing until an operation hands it a
@@ -569,14 +590,16 @@ impl<E: Engine> Groups<E> {
         group: GroupId,
         engine: impl FnOnce() -> anyhow::Result<E>,
     ) -> anyhow::Result<()> {
-        let mut route = self.route.write().unwrap_or_else(PoisonError::into_inner);
+        let route = self.route.change();
         if route.groups.contains_key(&group) {
             return Ok(());
         }
         let mut engine = engine()?;
         let holding = kept(&mut engine, None)?;
         let store = Store::start(engine, self.config)?;
-        route.groups.insert(group, Group::new(store, holding));
+        let mut next = Route::clone(&route);
+        next.groups.insert(group, Group::new(store, holding));
+        route.publish(next);
         Ok(())
     }
 
@@ -585,7 +608,7 @@ impl<E: Engine> Groups<E> {
     /// `f` changes is kept by the group's engine, after every batch let in before it and durable
     /// with them, before the group acts on it; if it can't be kept (or not by `until`), the group
     /// holds what it held, and the driver asks again (each action is idempotent at its group).
-    /// Under the route's write lock, so no batch is let in between. A refusal of `f` is a
+    /// With the route held for the change, so no batch is let in between. A refusal of `f` is a
     /// [`reshard::Refused`] in the error.
     pub fn hold<T>(
         &self,
@@ -593,24 +616,25 @@ impl<E: Engine> Groups<E> {
         until: Instant,
         f: impl FnOnce(&mut Holding) -> Result<T, reshard::Refused>,
     ) -> anyhow::Result<T> {
-        let mut route = self.route.write().unwrap_or_else(PoisonError::into_inner);
+        let route = self.route.change();
         let held = route
             .groups
-            .get_mut(&group)
+            .get(&group)
             .ok_or(reshard::Refused::NoGroup(group))?;
         let mut next = held.holding;
         let out = f(&mut next)?;
         if next != held.holding {
             let bytes = encode(&next)?;
             held.store.run(until, move |e| e.keep_holding(&bytes))?;
-            held.holding = next;
+            let next = route.with_holding(group, next);
+            route.publish(next);
         }
         Ok(out)
     }
 
     /// The store of `group`, if it is on this node.
     fn store_of(&self, group: GroupId) -> Option<Store<E>> {
-        let route = self.route.read().unwrap_or_else(PoisonError::into_inner);
+        let route = self.route.read();
         route.groups.get(&group).map(|g| g.store.clone())
     }
 
@@ -622,7 +646,7 @@ impl<E: Engine> Groups<E> {
     /// held here, being made, or never given out isn't named.
     #[must_use]
     pub fn retired_of(&self, found: impl IntoIterator<Item = GroupId>) -> Vec<GroupId> {
-        let route = self.route.read().unwrap_or_else(PoisonError::into_inner);
+        let route = self.route.read();
         found
             .into_iter()
             .filter(|g| !route.groups.contains_key(g) && route.was_retired(*g))
@@ -632,7 +656,7 @@ impl<E: Engine> Groups<E> {
     /// The holding `group` answers from now, if it is on this node.
     #[must_use]
     pub fn holding_of(&self, group: GroupId) -> Option<Holding> {
-        let route = self.route.read().unwrap_or_else(PoisonError::into_inner);
+        let route = self.route.read();
         route.groups.get(&group).map(|g| g.holding)
     }
 
@@ -666,12 +690,7 @@ impl<E: Engine> Groups<E> {
         };
         match action.what {
             Do::Create { group, .. } => {
-                let retired = self
-                    .route
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .was_retired(group);
-                if retired {
+                if self.route.read().was_retired(group) {
                     return Ok(Reply::Failed(Failure::Refused(reshard::Refused::Ended(op))));
                 }
                 self.create(group, || engine(group))?;
@@ -793,7 +812,7 @@ impl<E: Engine> Groups<E> {
                     // A retired group held nothing when it was retired: a release asked of it
                     // again is done. A group never made has nothing to discard.
                     let retired = {
-                        let route = self.route.read().unwrap_or_else(PoisonError::into_inner);
+                        let route = self.route.read();
                         route.retired.contains(&group) || route.directory.given_out(group)
                     };
                     return Ok(match (release, retired) {
@@ -831,7 +850,7 @@ impl<E: Engine> Groups<E> {
                 })
             }
             Do::Retire { group } => {
-                let mut route = self.route.write().unwrap_or_else(PoisonError::into_inner);
+                let route = self.route.change();
                 if let Some(held) = route.groups.get(&group) {
                     let h = held.holding;
                     if h.owned().is_some() || h.incoming().is_some() || h.fenced().is_some() {
@@ -839,14 +858,16 @@ impl<E: Engine> Groups<E> {
                             "a group retired while it holds a span",
                         ))));
                     }
-                    route.groups.remove(&group);
                 }
-                // Kept before it is answered, with the directory routed by: a create asked again
-                // after a restart is refused, never made an empty group, whatever directory the
-                // node is started by.
-                let mut next = route.retired.clone();
-                next.insert(group);
-                route.retired = keep_book(&route.book, &route.directory, &next)?;
+                // Kept before the group goes and it is answered, with the directory routed by: a
+                // create asked again after a restart is refused, never made an empty group,
+                // whatever directory the node is started by. If it can't be kept, the group stays
+                // and the driver asks again.
+                let mut next = Route::clone(&route);
+                next.retired.insert(group);
+                next.retired = keep_book(&next.book, &next.directory, &next.retired)?;
+                next.groups.remove(&group);
+                route.publish(next);
                 Ok(Reply::Retired)
             }
         }
@@ -932,12 +953,7 @@ impl<E: Engine> Groups<E> {
         if self.store_of(from).is_some() {
             return self.serve(pull, until);
         }
-        let node = self
-            .route
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .directory
-            .node_of(from);
+        let node = self.route.read().directory.node_of(from);
         match node {
             Some(node) => peers.pull(node, pull, until),
             None => Ok(Pulled::NoGroup),
@@ -945,8 +961,8 @@ impl<E: Engine> Groups<E> {
     }
 
     /// `group` fences `span` for `op`: the fence's entry numbered on the group's writer, after
-    /// every batch let in before it (under the route's write lock, so none is let in between),
-    /// and the holding kept as that entry. The entry's number.
+    /// every batch let in before it (with the route held for the change, so none is let in
+    /// between), and the holding kept as that entry. The entry's number.
     fn fence(
         &self,
         group: GroupId,
@@ -954,10 +970,10 @@ impl<E: Engine> Groups<E> {
         span: Span,
         until: Instant,
     ) -> anyhow::Result<reshard::Seq> {
-        let mut route = self.route.write().unwrap_or_else(PoisonError::into_inner);
+        let route = self.route.change();
         let held = route
             .groups
-            .get_mut(&group)
+            .get(&group)
             .ok_or(reshard::Refused::NoGroup(group))?;
         let holding = held.holding;
         let (at, kept) = held.store.run(until, move |e| {
@@ -975,7 +991,8 @@ impl<E: Engine> Groups<E> {
             }
         })?;
         if let Some(kept) = kept {
-            held.holding = kept;
+            let next = route.with_holding(group, kept);
+            route.publish(next);
         }
         Ok(at)
     }
@@ -989,7 +1006,7 @@ impl<E: Engine> Groups<E> {
 
     /// [`Groups::batch`], held to `bytes` as well as to the process's memory.
     fn batch_within(&self, group: GroupId, work: Work, bytes: u64) -> u64 {
-        let route = self.route.read().unwrap_or_else(PoisonError::into_inner);
+        let route = self.route.read();
         let mean = |c: &Counters| {
             u128::from(c.apply_us)
                 .saturating_mul(1000)
@@ -1025,7 +1042,7 @@ impl<E: Engine> Groups<E> {
 
     /// `units` of `work`, holding `bytes` in memory, held `group`'s writer for `took`.
     fn ran(&self, group: GroupId, work: Work, units: u64, took: Duration, bytes: u64) {
-        let route = self.route.read().unwrap_or_else(PoisonError::into_inner);
+        let route = self.route.read();
         if let Some(held) = route.groups.get(&group) {
             let mut costs = held.costs.lock().unwrap_or_else(PoisonError::into_inner);
             costs.of(work).ran(units, took, bytes);
@@ -1035,11 +1052,7 @@ impl<E: Engine> Groups<E> {
     /// How many groups are on this node.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.route
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .groups
-            .len()
+        self.route.read().groups.len()
     }
 
     /// Whether no group is on this node (every group's span has moved to other nodes).
@@ -1058,18 +1071,18 @@ impl<E: Engine> Groups<E> {
     /// [`Groups::group`] of a key in bytes, as [`Engine::routes`] gives them.
     #[must_use]
     pub fn group_of(&self, key: &[u8]) -> Option<GroupId> {
-        let route = self.route.read().unwrap_or_else(PoisonError::into_inner);
+        let route = self.route.read();
         route.directory.owner(reshard::position_of(key))
     }
 
     /// The store of the group `positions` all route to, once its holding answers every one of
-    /// them: under the route's read lock, held while `then` hands the batch over.
+    /// them: under this thread's stripe of the route, held while `then` hands the batch over.
     fn routed<T>(
         &self,
         mut positions: impl Iterator<Item = Pos>,
         then: impl FnOnce(GroupId, &Store<E>) -> Result<T, Refused>,
     ) -> Result<T, Refused> {
-        let route = self.route.read().unwrap_or_else(PoisonError::into_inner);
+        let route = self.route.read();
         let first = positions.next().unwrap_or(0);
         let group = route.directory.owner(first).ok_or(Refused::Groups)?;
         // A group the directory places on another node doesn't answer here.
@@ -1088,7 +1101,7 @@ impl<E: Engine> Groups<E> {
     }
 
     fn at<T>(&self, group: GroupId, then: impl FnOnce(&Store<E>) -> T) -> Result<T, Refused> {
-        let route = self.route.read().unwrap_or_else(PoisonError::into_inner);
+        let route = self.route.read();
         let held = route.groups.get(&group).ok_or(Refused::Groups)?;
         Ok(then(&held.store))
     }
@@ -1097,7 +1110,7 @@ impl<E: Engine> Groups<E> {
     /// many entries as the process's memory for batches ([`batch_memory`]) holds, shared among
     /// this node's groups (decision "Load from the store's meter").
     fn wrote(&self, group: GroupId, positions: &[Pos]) {
-        let route = self.route.read().unwrap_or_else(PoisonError::into_inner);
+        let route = self.route.read();
         let Some(held) = route.groups.get(&group) else {
             return;
         };
@@ -1126,7 +1139,7 @@ impl<E: Engine> Groups<E> {
     pub fn measure(&self, until: Instant) -> anyhow::Result<Vec<GroupLoad>> {
         type Measured<E> = (GroupId, Store<E>, Arc<Mutex<Window>>);
         let held: Vec<Measured<E>> = {
-            let route = self.route.read().unwrap_or_else(PoisonError::into_inner);
+            let route = self.route.read();
             route
                 .groups
                 .iter()
@@ -1164,8 +1177,8 @@ impl<E: Engine> Groups<E> {
         Ok(ticket)
     }
 
-    /// [`Store::put_wait`] to the rows' group. It waits for room under the route's read lock, so a
-    /// fence waits for it too, no longer than `until`.
+    /// [`Store::put_wait`] to the rows' group. It waits for room under its stripe of the route, so
+    /// a fence waits for it too, no longer than `until`.
     pub fn put_wait(&self, rows: Vec<E::Row>, until: Instant) -> Result<GroupTicket, Refused> {
         let positions = routes::<E>(&rows);
         let ticket = self.routed(positions.iter().copied(), |group, store| {
@@ -1204,8 +1217,8 @@ impl<E: Engine> Groups<E> {
     }
 
     /// [`Store::read`] in `key`'s group, once its writes handed over before are committed. It
-    /// reads under the route's read lock, so no fence and flip can pass it and leave it reading a
-    /// span its group no longer holds.
+    /// reads under its stripe of the route, so no fence and flip can pass it and leave it reading
+    /// a span its group no longer holds.
     pub fn read<T: Send + 'static>(
         &self,
         key: &str,
@@ -1218,7 +1231,7 @@ impl<E: Engine> Groups<E> {
 
     /// [`Store::read`] in the group of `route` (a key in bytes, as [`Engine::routes`] gives
     /// them), once the writes of `key` handed to it before are committed (none: every write
-    /// handed to it before), under the route's read lock as [`Groups::read`] is.
+    /// handed to it before), under its stripe of the route as [`Groups::read`] is.
     pub fn read_routed<T: Send + 'static>(
         &self,
         route: &[u8],
@@ -1247,7 +1260,7 @@ impl<E: Engine> Groups<E> {
 
     /// Every group's store on this node, in group order.
     fn stores(&self) -> Vec<Store<E>> {
-        let route = self.route.read().unwrap_or_else(PoisonError::into_inner);
+        let route = self.route.read();
         route.groups.values().map(|g| g.store.clone()).collect()
     }
 

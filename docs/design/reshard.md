@@ -170,9 +170,9 @@ deterministic simulator:
    term as the driver's epoch (`DirectoryMachine::lead`). `Groups` routes by the directory
    (`Groups::route` takes a newer generation), and `Groups::start(n)` makes its `n` groups by
    splits of the one group every database starts as. Each group checks every write and read
-   against its holding (`Groups::hold` carries out an action on it, under the route's write lock,
-   so every batch let in before a fence is queued before it); a refused key is
-   `store::Refused::Away`.
+   against its holding (`Groups::hold` carries out an action on it with the route held for the
+   change, so every batch let in before a fence is queued before it: decision "A route each core
+   reads through a lock of its own"); a refused key is `store::Refused::Away`.
 
    Built (lane split-merge-5): each group's holding is kept by the group's own engine with its rows
    (`Engine::holding`, `Engine::keep_holding`). A change of it is kept after every batch let in
@@ -1355,3 +1355,40 @@ measured.
 - `multi_raft_pipelined_coalesced_and_batch_routing_with_shared_log_seam`: PASS (180 batched keys across 6 groups + 24 concurrent flat-combined SQL writers with constraint-error isolation + `SharedNodeLogs` `node_log_opener` verified).
 
 **Falsified by.** Any group losing entries across `SharedNodeLogs::close` + reopen; `position_of_row_key` diverging from `reshard::position_of(&reshard::row_key(...))` on any input; a flat-combined SQL error poisoning a sibling waiter; or shared WAL failing to beat separate logs on throughput and flush amplification at `N = 18`.
+
+## Decision (W45B): a route each core reads through a lock of its own
+
+**Decision** (`crates/amphora/src/striped.rs`, 2026-12-15; CP-T1.9, AC-T1.9.3). Every read and write of a node's groups checks the route: which group holds the key, and whether it answers for it. That check was made under one `RwLock`, held until the read was done or the batch was queued. The route is now held by one lock a core, each over the same value (`Striped<Route<E>>`).
+
+- **A read** takes its own thread's stripe, so it writes no memory another core's reads write.
+- **A change** (a new directory, a group made or retired, a holding) takes every stripe in order, clones the route, keeps what must be durable, and puts the changed route in every stripe at once. It costs time in the number of groups, beside the durable write each change already waits for.
+- **There are as many stripes as cores the process may run on**, rounded up to a power of two so a mask picks one. A stripe is 128 bytes, so a route on 18 cores takes 4 KiB of them.
+
+```mermaid
+sequenceDiagram
+  participant R as Read on core 3
+  participant F as Fence
+  participant G as Group's writer
+  R->>R: take stripe 3, check the holding
+  F->>F: take stripes 0, 1, 2
+  F--xR: wait for stripe 3
+  R->>R: read the row, let stripe 3 go
+  F->>G: keep the fence as the log's next entry
+  F->>F: put the fenced route in every stripe, let them go
+```
+
+**Why the lock stays, and no thread keeps the route.** A fence must wait for the reads and batches let in before it. A thread that checked a cached route, and was then descheduled, could read after its rows were moved and swept, and answer that a row doesn't exist. A cached route would also keep a retired group's store, its file and its memory until that thread read again. So a route is lent through its stripe's guard and never handed out (`Reading`, `Changing`), and the old route is let go after the stripes are.
+
+| Design | Writes to shared memory a read | A fence waits for reads | An idle session keeps a retired store |
+|---|---|---|---|
+| One `RwLock` (before) | 2 | yes | no |
+| `ArcSwap`, or a cached route with an epoch | 0 | no | an `ArcSwap` no, a cached route yes |
+| **A lock a core** | 0 | yes | no |
+
+**One behavior changed.** A retire keeps the book of retired groups before it takes the group out of the route. If the book can't be written, the group stays and the driver asks again. Before, it left memory but not the book.
+
+**Sources.** Linux, `Documentation/locking/percpu-rw-semaphore.rst`: "when multiple cores take the lock for reading, the cache line containing the semaphore is bouncing between L1 caches of the cores, causing performance degradation"; its answer is also cheap reads for dear changes. LeanStore's rule against memory many threads write (docs/research/read-path.md), which `store/checkout.rs` already follows for readers.
+
+**Evidence.** docs/design/store.md, "Wave 45B".
+
+**Falsified by.** `a_fence_waits_for_a_read_under_way_and_the_read_has_its_row` and `a_retired_groups_engine_goes_while_a_session_that_read_it_sits_idle` (`tests/groups.rs`), `striped::tests`, or a read's path found writing a line another core's read writes.

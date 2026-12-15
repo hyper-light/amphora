@@ -3544,7 +3544,7 @@ stateDiagram-v2
 
 **The suite (`bench/src/{suite.rs,suite_db.rs}`).** The time a client draws parameters in is left out of its time, and the clock is read once a run, for every engine. (Here each client's window was stretched by its drawing, past the one perf and the CPU clock measured; since W45A all share one window and `active_s` says how much of it the database had: see "Wave 45A".) At 1 client that raised Turso (`point_pk_one_column` 1.84 -> 2.04M/s) and SQLite (566k -> 584k/s) as well as Amphora. At 16 clients Turso reads 6 to 11% lower, likely because its clients now spend no time outside it. **A suite number from before this change can't be compared with one from after it.**
 
-**Not landed: a cheaper clock for the read's wait.** Timing the store's wait by the CPU's counter instead of `Instant::now` put `point_pk_one_column` 5 to 25% over the old engine at 1 client in four sets of rounds, against 3% without it, and cost 6 to 8% at 16 (`point_pk` 8.83 -> 8.28M/s, 10 rounds). Every embedded read takes `Groups::route`'s read lock, and at 16 clients `Groups::read_committed`, where that lock is inlined, is 45% of all samples; the shared wait counter (`Meter::waited`) is another 4%. Make those two lock-free first, then try the clock again.
+**Not landed: a cheaper clock for the read's wait.** Timing the store's wait by the CPU's counter instead of `Instant::now` put `point_pk_one_column` 5 to 25% over the old engine at 1 client in four sets of rounds, against 3% without it, and cost 6 to 8% at 16 (`point_pk` 8.83 -> 8.28M/s, 10 rounds). Every embedded read took one lock over `Groups`' route, and at 16 clients `Groups::read_committed`, where that lock was inlined, was 45% of all samples; the shared wait counter (`Meter::waited`) was another 4%. Both are gone since ("Wave 45B").
 
 **Open: the fast mode at 16 clients.** Some runs of `point_pk_one_column` reach 9.6 to 11.2M/s where most stay near 8.5M/s. Without the clock the medians hold (x1.01 over 14 rounds, x1.06 over 6), but the old engine reached the fast mode in 5 of those 20 runs and this change in 1. That is too few to tell apart, and the cause isn't known.
 
@@ -3564,3 +3564,27 @@ stateDiagram-v2
 **Falsified by.** `a_sealed_sweep_keeps_an_undo_record_its_head_does_not_name_yet` (`version.rs`), `a_sealed_sweep_looks_up_no_reclaimed_segment` and `a_lanes_linked_segments_are_its_filled_slots_after_any_change` (`undo_slab.rs`), or an undo handle kept anywhere but in a head shard or the graveyard while no lock of its shard is held.
 
 **The suite's window (`bench/src/suite.rs`).** One stretch of wall-clock time is the window of every client, of perf's counting and of the CPU clock: a run is counted if it ends in it, and none begins once it closed. `ops_per_s` is each client's runs over the time it left the database to work in the window, summed, and `active_s` is that time, the clients' mean. So a count over the window is `ms.n`, not `ops_per_s * seconds`. One write may still be made just past the window: its parameters, and so its row ids, were drawn as it closed. It counts nowhere. `a_secondary_lookup_answers_as_sqlite_does_while_rows_change` (`suite_db.rs`) now also looks up declared `INTEGER` and `TEXT` columns, and checks that the direct plan answers those two and none of the other five layouts.
+
+## Wave 45B: No Read Writes Memory Another Core's Read Writes
+
+**Decision** (`crates/amphora/src/{striped.rs,groups.rs,meter.rs}`, 2026-12-15; CP-T1.9, CP-T1.1). Two words were written by every embedded read, whichever core it ran on. Each core now has its own of both.
+
+1. **The lock over its node's route**, written twice a read: docs/design/reshard.md, decision "A route each core reads through a lock of its own".
+2. **The count of reads by how long they waited** (`Meter::waits`). A thread counts in the stripe its number picks, 128 bytes for the 16 buckets, and `Meter::counters` adds the stripes up. The metric's name, buckets and totals are as before. It costs a store 4 KiB on 18 cores.
+
+**Evidence** (Apple M5 Max, 18 cores, macOS, 2026-12-15; the suite at 10,000 rows on versioned storage, 0.4 s a statement; 20 rounds, every build once a round in random order; raw runs in `w45b_lockfree_groups_readkeys_sealthrough/abc.jsonl`). The desktop was in use, at load 7 to 17, so these compare alternating runs and aren't records for `bench/`. Medians, M/s:
+
+| Statement | 1 client, before | 1 client, after | 16 clients, before | 16 clients, after | At 16 |
+|---|---|---|---|---|---|
+| `point_pk_one_column` | 4.03 | 3.92 | 8.99 | 44.1 | x4.9 |
+| `point_pk` | 2.76 | 2.87 | 8.62 | 31.6 | x3.7 |
+| `point_secondary` | 2.49 | 2.50 | 8.46 | 29.3 | x3.5 |
+| `point_text` | 1.92 | 1.87 | 8.22 | 23.2 | x2.8 |
+
+- **At 16 clients** it won all 20 rounds of every statement, and its slowest round beat the fastest before.
+- **At 1 client** no difference shows: paired medians x0.98 to x0.99, p 0.36 to 0.89.
+- **Answers:** the same from every build.
+- **The gain is more than the lock's own time.** A profile at 16 clients put 39% of a read's time on the lock and 5% on the counter, which alone allows x1.8. The rest had been waiting behind that line: reading the clock went from 406 to 77 ns a read, and functions that touch only the reader's own memory ran 2 to 3 times faster (`snap_copy_value_prefix` 83 -> 28 ns). A profile shows where a thread waits, not what it waits for.
+- **Spread.** Rounds now differ more as a share of throughput (4 to 7% -> 12 to 16%) and less in a read's time (standard deviation 70 to 152 ns -> 56 to 108). The lock had held every core to one pace; reads now run as fast as the core they are on.
+
+**Falsified by.** A read's path found writing a line another core's read writes, waits counted by many threads at once that don't add up (`waits_counted_by_many_threads_at_once_sum_exactly`), or what falsifies the route's decision.

@@ -69,6 +69,7 @@ pub mod sql;
 #[cfg(feature = "server")]
 pub mod sqlite_wire;
 pub mod store;
+mod striped;
 pub mod transport;
 pub mod xgroup;
 

@@ -15,6 +15,8 @@
 )]
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use amphora::db::Db;
@@ -30,6 +32,9 @@ use amphora_engine::Value;
 
 struct Events {
     db: Db,
+    /// Let go with the engine, and so with the group's last store handle: a test that holds the
+    /// other end hears of it.
+    _alive: Option<mpsc::Sender<()>>,
     /// Its log (CP-T1.9's copy path): the last entry's number, the entry it is held from (none:
     /// not held), and the last entry let go.
     head: u64,
@@ -63,6 +68,7 @@ impl Events {
         })?;
         Ok(Self {
             db,
+            _alive: None,
             head: meta.0,
             pinned: meta.1,
             trimmed: meta.2,
@@ -533,6 +539,70 @@ fn t_t1_9_r3_a_groups_holding_is_kept_with_its_rows_across_a_restart() {
     assert_eq!(count(&again, &other), 1);
 }
 
+/// AC-T1.9.3 (no write lost, no row missed; docs/design/reshard.md, "A route each core reads
+/// through a lock of its own"). Do: read a key on one thread and, with that read under way, fence
+/// the key's position from another. Expect: the fence is made only once the read has ended, the
+/// read has the row its group held, and the key is refused after the fence.
+#[test]
+fn a_fence_waits_for_a_read_under_way_and_the_read_has_its_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let groups = lab(dir.path());
+    let key = "k0";
+    let group = groups.group(key).unwrap();
+    let t = groups.put(vec![row(key, 1)]).unwrap();
+    groups.durable(&t, soon()).unwrap();
+    let pos = position(key);
+    let span = Span::new(pos, pos).unwrap();
+
+    let reading = AtomicBool::new(false);
+    let (asking, asked) = mpsc::channel();
+    let (read, began) = mpsc::channel();
+    let (found, fenced) = std::thread::scope(|s| {
+        let (groups, reading) = (&groups, &reading);
+        let reader = s.spawn(move || {
+            groups
+                .read_committed(
+                    key,
+                    soon(),
+                    |db| {
+                        reading.store(true, Ordering::SeqCst);
+                        read.send(()).unwrap();
+                        asked.recv()?;
+                        // The fence is asked for: turns enough for one that waits for no read.
+                        for _ in 0..10_000 {
+                            std::thread::yield_now();
+                        }
+                        let mut n = 0;
+                        db.query(COUNT, [Value::from_text(key.to_owned())], |r| {
+                            n = r.get::<i64>(0).map_err(|e| anyhow::anyhow!("{e}"))?;
+                            Ok(true)
+                        })?;
+                        reading.store(false, Ordering::SeqCst);
+                        Ok(n)
+                    },
+                    |_| anyhow::bail!("read on the writer"),
+                )
+                .unwrap()
+        });
+        began.recv().unwrap();
+        asking.send(()).unwrap();
+        let fenced = groups
+            .hold(group, soon(), |h| {
+                assert!(!reading.load(Ordering::SeqCst), "fenced under a read");
+                h.fence(OpId(1), span, 1)
+            })
+            .unwrap();
+        (reader.join().unwrap(), fenced)
+    });
+    assert_eq!(found, 1);
+    assert_eq!(fenced, Fenced::New(1));
+    let refused = groups.read_committed(key, soon(), |_| Ok(()), |_| Ok(()));
+    assert_eq!(
+        refused.unwrap_err().downcast_ref::<Refused>(),
+        Some(&Refused::Away(Away::Fenced(OpId(1))))
+    );
+}
+
 /// The groups `directory` places, on files in `dir`, the groups retired kept there too.
 fn on(dir: &std::path::Path, directory: &Directory) -> Groups<Events> {
     Groups::on(
@@ -743,6 +813,80 @@ fn t_t1_9_r4_a_split_copies_the_moving_ranges_rows_and_a_merge_brings_them_back(
         groups.holding_of(GroupId(0)).unwrap().owned(),
         Some(Span::ALL)
     );
+    every_key_in_its_group(&groups, &keys, &acked);
+}
+
+/// CP-T1.9 (docs/design/reshard.md, "A route each core reads through a lock of its own"). Do: read
+/// a key of each of two groups on a thread that then sits idle, and merge the second group back
+/// into the first. Expect: the retired group's engine is let go, its file closed, while the thread
+/// still sits: a session keeps no store it once read from.
+#[test]
+fn a_retired_groups_engine_goes_while_a_session_that_read_it_sits_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let directory = amphora::groups::even(NodeId(0), 2).unwrap();
+    let (alive, gone) = mpsc::channel();
+    let mut alive = Some(alive);
+    let retired = GroupId(1);
+    let groups = Groups::on(
+        NodeId(0),
+        &directory,
+        Config::default(),
+        &dir.path().join("retired"),
+        |g| {
+            let mut engine = events(dir.path(), &g.0.to_string())?;
+            engine._alive = (g == retired).then(|| alive.take()).flatten();
+            Ok(engine)
+        },
+    )
+    .unwrap();
+    let keys: Vec<String> = (0..16).map(|i| format!("k{i}")).collect();
+    for key in &keys {
+        let t = groups.put(vec![row(key, 0)]).unwrap();
+        groups.durable(&t, soon()).unwrap();
+    }
+    let mut acked = vec![1i64; keys.len()];
+    assert!(keys.iter().any(|k| groups.group(k) == Some(retired)));
+
+    let (read, did) = mpsc::channel();
+    let (go, parked) = mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        let (groups, keys) = (&groups, &keys);
+        s.spawn(move || {
+            for key in keys {
+                groups
+                    .read_committed(key, soon(), |_| Ok(()), |_| anyhow::bail!("on the writer"))
+                    .unwrap();
+            }
+            read.send(()).unwrap();
+            let _ = parked.recv();
+        });
+        did.recv().unwrap();
+        let (mut driver, out) = Driver::recover(directory, 1).unwrap();
+        assert!(out.is_empty());
+        let out = driver
+            .begin(&Proposal::Merge {
+                from: retired,
+                into: GroupId(0),
+            })
+            .unwrap();
+        let ended = drive(
+            dir.path(),
+            groups,
+            &mut driver,
+            out,
+            keys,
+            &mut acked,
+            &mut 0,
+        );
+        assert_eq!(ended, 1);
+        assert!(groups.holding_of(retired).is_none());
+        assert_eq!(
+            gone.recv_timeout(Duration::from_secs(60)),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "the retired group's engine is still held"
+        );
+        drop(go);
+    });
     every_key_in_its_group(&groups, &keys, &acked);
 }
 

@@ -4,6 +4,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::striped::{stripes, thread_number};
+
 /// How long reads waited for their answer, counted by power of two of milliseconds: under 1 ms,
 /// under 2, under 4, ... and the last bucket for the rest (past 16 s).
 pub const WAIT_BUCKETS: usize = 16;
@@ -75,6 +77,39 @@ impl Longest {
     }
 }
 
+/// One stripe's waits by bucket, alone on its cache line pair, as `striped`'s locks are.
+#[derive(Default)]
+#[repr(align(128))]
+struct WaitStripe([AtomicU64; WAIT_BUCKETS]);
+
+/// [`Counters::waits`], counted by each thread in its own stripe and summed when they are asked
+/// for: every read counts one, so a count all readers shared moved its line between their cores.
+/// A power of two of them, so their number less one is the mask.
+struct Waits(Box<[WaitStripe]>);
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self((0..stripes()).map(|_| WaitStripe::default()).collect())
+    }
+}
+
+impl Waits {
+    fn count(&self, bucket: usize) {
+        let own = thread_number() & self.0.len().saturating_sub(1);
+        if let Some(n) = self.0.get(own).and_then(|s| s.0.get(bucket)) {
+            n.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn sums(&self) -> Vec<u64> {
+        let sum = |bucket: usize| {
+            let counts = self.0.iter().filter_map(|s| s.0.get(bucket));
+            counts.fold(0u64, |sum, n| sum.saturating_add(n.load(Ordering::Relaxed)))
+        };
+        (0..WAIT_BUCKETS).map(sum).collect()
+    }
+}
+
 /// A store's counters, bumped by its writer, its flusher and its readers as they go.
 #[derive(Default)]
 pub struct Meter {
@@ -107,7 +142,7 @@ pub struct Meter {
     longest: [AtomicU64; LONGEST],
     /// Reads that got no answer in time.
     timeouts: AtomicU64,
-    waits: [AtomicU64; WAIT_BUCKETS],
+    waits: Waits,
 }
 
 /// What a store's counters say now.
@@ -210,9 +245,7 @@ impl Meter {
     }
 
     pub fn waited(&self, d: Duration) {
-        if let Some(w) = self.waits.get(wait_bucket(d)) {
-            w.fetch_add(1, Ordering::Relaxed);
-        }
+        self.waits.count(wait_bucket(d));
     }
 
     pub fn timed_out(&self) {
@@ -244,11 +277,7 @@ impl Meter {
                 .map(|l| l.load(Ordering::Relaxed))
                 .collect(),
             timeouts: self.timeouts.load(Ordering::Relaxed),
-            waits: self
-                .waits
-                .iter()
-                .map(|w| w.load(Ordering::Relaxed))
-                .collect(),
+            waits: self.waits.sums(),
         }
     }
 }
@@ -917,6 +946,34 @@ impl FloorMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CP-T1.1 (the store's waits, which its dashboard charts). Do: count waits from twice as many
+    /// threads as there are stripes, each thread a wait more than the last in the bucket of its
+    /// number, all at once. Expect: every bucket's sum is exactly what was counted in it.
+    #[test]
+    fn waits_counted_by_many_threads_at_once_sum_exactly() {
+        let meter = Meter::default();
+        let threads = 2 * stripes();
+        let mut counted = vec![0u64; WAIT_BUCKETS];
+        let began = std::sync::Barrier::new(threads);
+        std::thread::scope(|s| {
+            for thread in 0..threads {
+                let bucket = thread % WAIT_BUCKETS;
+                // The bucket's least wait in ms: 0, 1, 2, 4, ...
+                let wait = Duration::from_millis((1u64 << bucket) >> 1);
+                let times = 1_000 + thread;
+                counted[bucket] += times as u64;
+                let (meter, began) = (&meter, &began);
+                s.spawn(move || {
+                    began.wait();
+                    for _ in 0..times {
+                        meter.waited(wait);
+                    }
+                });
+            }
+        });
+        assert_eq!(meter.counters().waits, counted);
+    }
 
     /// Waits count by power of two of milliseconds, and their quantiles read back as the top of the
     /// bucket they fall in (CP-T1.1: the store's waits, which its dashboard charts).

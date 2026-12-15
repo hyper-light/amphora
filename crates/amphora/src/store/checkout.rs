@@ -15,10 +15,11 @@
 //! (`Readers::release`) takes every slot, so no read is under way meanwhile. The log's restart
 //! takes none: it waits for no read (docs/design/store.md, decision 45).
 
-use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Instant;
+
+use crate::striped::thread_number;
 
 /// How a read takes its reader (the prototype's switch; `AMPHORA_READ_CHECKOUT` sets it for a
 /// process: `pool` or `slots`).
@@ -93,23 +94,6 @@ impl<R> Drop for Taken<'_, R> {
         drop(self.slot.take());
         self.slots.wake();
     }
-}
-
-/// Each thread's number, taken once from a counter (a write to a shared line once per thread,
-/// never per read).
-fn thread_number() -> usize {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    thread_local! {
-        static NUMBER: Cell<Option<usize>> = const { Cell::new(None) };
-    }
-    NUMBER.with(|n| match n.get() {
-        Some(v) => v,
-        None => {
-            let v = NEXT.fetch_add(1, Ordering::Relaxed);
-            n.set(Some(v));
-            v
-        }
-    })
 }
 
 impl<R> Slots<R> {
