@@ -5477,7 +5477,10 @@ or measured in W29A (see the lane report); the rule above needs no new measure.
     every member kept ticking while messages between them stopped for an election timeout. Each step-down ended a
     write pending across the term change (`changed_term`). A write still `Proposed` at that point answers
     `UnknownOutcome`; these three were not, so the test passed on. Why messages between members stopped for that long
-    is not traced. Once warmed for those 3 s, nine groups outran one in one replay (10,477 against 9,599 commits/s,
+    is not traced. One measured lead: at each of the six step-downs the leader's owner thread took 87-1,507 ms
+    between two adjacent statements whose only I/O is a print to a file on the same drive (the step-down's and
+    `become_follower`'s, `stepdown-print-gaps.txt`), so a plain write there, or the thread itself, was held that long
+    while the logs flushed; whether the owners' own writes are held the same way is not traced. Once warmed for those 3 s, nine groups outran one in one replay (10,477 against 9,599 commits/s,
     p99 1.3 ms) and not in the other (6,760 against 9,357), where the step-downs fell in the nine groups' warm-up.
   - *Where `UnknownOutcome` comes from, and the same load without the long warm-up (W33A).* A write answers it from
     the owner's pending-write check (`Actor`, the `Phase::Proposed` arm) when its term or leader moved, or a snapshot
