@@ -1627,11 +1627,11 @@ fn optimistic_leaf_lookup_bytes(
     scratch: &mut ScratchBufs,
 ) -> std::result::Result<LeafProbe, ReadRefused> {
     if let Ok(arr) = <[u8; 8]>::try_from(key) {
-        return optimistic_leaf_lookup_bytes_u64(
+        return optimistic_leaf_lookup_bytes_u64::<false>(
             snap,
             u64::from_be_bytes(arr),
             Fences::default(),
-            None,
+            0,
             scratch,
         );
     }
@@ -1702,11 +1702,11 @@ fn optimistic_leaf_lookup_bytes(
 /// the position interpolated between the leaf's [`Fences`] as the descent found them (its high
 /// key where the descent's is open), so the first probe need not wait for the high key's read.
 #[inline]
-fn optimistic_leaf_lookup_bytes_u64(
+fn optimistic_leaf_lookup_bytes_u64<const PREFIX: bool>(
     snap: &ReadSnapshot<'_>,
     target_be: u64,
     fences: Fences,
-    max_col_prefix: Option<u32>,
+    max_col_prefix: u32,
     scratch: &mut ScratchBufs,
 ) -> std::result::Result<LeafProbe, ReadRefused> {
     let key_buf = &mut scratch.key;
@@ -1823,12 +1823,12 @@ fn optimistic_leaf_lookup_bytes_u64(
     // Overflow detection (`overflow::continues`) relies on `cell_value.len() == inline_len(key)`.
     // Only prefix-copy cells strictly shorter than `inline_len` for an 8-byte rowid key so
     // overflow cells copy their full inline length and trigger standard VDBE reassembly.
-    let (val_start, val_len) = match max_col_prefix {
-        Some(max_col) if vlen > 0 && vlen < super::overflow::inline_len(&[0u8; 8]).unwrap_or(0) => {
-            snap_copy_value_prefix(snap, vstart, vlen, max_col as usize, val_buf)?
-        }
-        _ => (snap_copy_value(snap, vstart, vlen, val_buf)?, vlen),
-    };
+    let (val_start, val_len) =
+        if PREFIX && vlen > 0 && vlen < super::overflow::inline_len(&[0u8; 8]).unwrap_or(0) {
+            snap_copy_value_prefix(snap, vstart, vlen, max_col_prefix as usize, val_buf)?
+        } else {
+            (snap_copy_value(snap, vstart, vlen, val_buf)?, vlen)
+        };
     Ok(LeafProbe::Cell {
         flags,
         inline_writer,
@@ -3693,17 +3693,32 @@ impl Tree {
         key: &[u8],
         f: impl FnMut(Option<Cell<'_>>, bool) -> Result<Option<(R, bool)>>,
     ) -> Result<R> {
-        self.read_cell_prefix(pool, d, key, None, f)
+        self.read_cell_inner::<false, R>(pool, d, key, 0, f)
     }
 
     /// Like [`Self::read_cell`], optionally limiting the optimistic leaf value copy to the SQLite
     /// record prefix covering columns `0..=max_col` (never truncating cells that may overflow).
+    #[inline]
     pub(crate) fn read_cell_prefix<R>(
         &self,
         pool: &Pool,
         d: &mut Descender,
         key: &[u8],
         max_col_prefix: Option<u32>,
+        f: impl FnMut(Option<Cell<'_>>, bool) -> Result<Option<(R, bool)>>,
+    ) -> Result<R> {
+        match max_col_prefix {
+            Some(max_col) => self.read_cell_inner::<true, R>(pool, d, key, max_col, f),
+            None => self.read_cell_inner::<false, R>(pool, d, key, 0, f),
+        }
+    }
+
+    fn read_cell_inner<const PREFIX: bool, R>(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        key: &[u8],
+        max_col_prefix: u32,
         mut f: impl FnMut(Option<Cell<'_>>, bool) -> Result<Option<(R, bool)>>,
     ) -> Result<R> {
         let byte_order = self.is_byte_order();
@@ -3737,7 +3752,13 @@ impl Tree {
             loop {
                 let probed = match target_u64 {
                     Some(be) => pool.try_read_optimistic_hinted(leaf, leaf_hint, |snap| {
-                        optimistic_leaf_lookup_bytes_u64(snap, be, fences, max_col_prefix, scratch)
+                        optimistic_leaf_lookup_bytes_u64::<PREFIX>(
+                            snap,
+                            be,
+                            fences,
+                            max_col_prefix,
+                            scratch,
+                        )
                     })?,
                     None if byte_order => pool
                         .try_read_optimistic(leaf, |snap| {
@@ -4168,7 +4189,13 @@ impl Tree {
             let scratch = &mut d.scratch;
             loop {
                 let probed = pool.try_read_optimistic_hinted(leaf, leaf_hint, |snap| {
-                    optimistic_leaf_lookup_bytes_u64(snap, route.target_be, fences, None, scratch)
+                    optimistic_leaf_lookup_bytes_u64::<false>(
+                        snap,
+                        route.target_be,
+                        fences,
+                        0,
+                        scratch,
+                    )
                 })?;
                 if let Some((probe, _ver, actual_fid)) = probed {
                     if moves == 0

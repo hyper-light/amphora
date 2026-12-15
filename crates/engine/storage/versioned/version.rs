@@ -698,8 +698,9 @@ pub struct Clock {
     /// `PRAGMA synchronous = OFF` commit or read). Clean `FULL` reads pin at `durable_visible`
     /// only when `unflushed_external_ts <= durable_visible` (`AC-NS.2.1`).
     unflushed_external_ts: AtomicU64,
-    /// True when [`super::durable::Database`] enables durable-snapshot reads.
-    durable_bounded: AtomicBool,
+    /// True when [`super::durable::Database`] enables durable-snapshot reads (isolated on its own
+    /// 128-byte cache line from writer-mutated counters).
+    durable_bounded: CachePadded<AtomicBool>,
     /// Number of active connections in internal deferred group-commit mode (`SyncMode::Deferred`),
     /// where a dedicated flusher continuously advances `durable_visible`. Only while `> 0` (and
     /// `unflushed_external_ts <= durable_visible`) does GC cap at `durable_visible`; otherwise GC
@@ -773,8 +774,9 @@ pub struct Clock {
     /// Cold overflow status map touched only when open transactions pin all
     /// [`status_max_slabs`] ring slabs simultaneously.
     overflow: OnceLock<Arc<OverflowStates>>,
-    /// Lock-free 128B cache-line-isolated worker table pinning long-lived snapshots & transactions.
-    snap_workers: Arc<WorkerTable>,
+    /// Lock-free 128B cache-line-isolated worker table pinning long-lived snapshots & transactions
+    /// (pointer isolated on its own 128-byte cache line from mutable tail fields).
+    snap_workers: CachePadded<Arc<WorkerTable>>,
     /// Lock-free 128B cache-line-isolated worker table pinning short operation reclamation epochs
     /// (protects `TreeTable` reads and `TxnStatusTable` slab recycling independently of long reads).
     op_workers: Arc<WorkerTable>,
@@ -6642,7 +6644,7 @@ impl Clock {
             committed_floor: CachePadded(AtomicU64::new(0)),
             durable_visible: CachePadded(AtomicU64::new(0)),
             unflushed_external_ts: AtomicU64::new(0),
-            durable_bounded: AtomicBool::new(false),
+            durable_bounded: CachePadded(AtomicBool::new(false)),
             deferred_writers: AtomicUsize::new(0),
             gc_floor: CachePadded(AtomicU64::new(0)),
             reclaimed_floor: CachePadded(AtomicU64::new(0)),
@@ -6669,10 +6671,10 @@ impl Clock {
                 status_max_slabs(),
             )),
             overflow: OnceLock::new(),
-            snap_workers: Arc::new(WorkerTable::new_segmented_infallible(
+            snap_workers: CachePadded(Arc::new(WorkerTable::new_segmented_infallible(
                 initial_workers,
                 max_workers,
-            )),
+            ))),
             op_workers: Arc::new(WorkerTable::new_segmented_infallible(
                 initial_workers,
                 max_workers,
@@ -6914,7 +6916,7 @@ impl Clock {
     /// Shared handle to this clock's snapshot worker table for per-statement leased read slots.
     #[inline]
     pub(crate) fn snap_workers(&self) -> &Arc<WorkerTable> {
-        &self.snap_workers
+        &self.snap_workers.0
     }
 
     /// Leases a dedicated read-only snapshot slot (`in_use = true`, `snap_ts = TS_UNPINNED`) so
@@ -7056,7 +7058,7 @@ impl Clock {
             return Ok(None);
         }
         Ok(Some(SnapshotPin {
-            workers: Arc::clone(&self.snap_workers),
+            workers: Arc::clone(&self.snap_workers.0),
             slot,
             snapshot: Snapshot { start, own: None },
         }))
@@ -7276,9 +7278,9 @@ impl Clock {
         if !txn
             .snap_workers
             .as_ref()
-            .is_some_and(|w| Arc::ptr_eq(w, &self.snap_workers))
+            .is_some_and(|w| Arc::ptr_eq(w, &self.snap_workers.0))
         {
-            txn.snap_workers = Some(Arc::clone(&self.snap_workers));
+            txn.snap_workers = Some(Arc::clone(&self.snap_workers.0));
         }
         debug_assert!(!txn.is_writing);
 
@@ -7475,7 +7477,7 @@ impl Clock {
                 let reused_statuses = if same_clock { parts.statuses } else { None };
                 let reused_workers = parts
                     .snap_workers
-                    .filter(|w| Arc::ptr_eq(w, &self.snap_workers));
+                    .filter(|w| Arc::ptr_eq(w, &self.snap_workers.0));
                 (
                     parts.budget,
                     reused_workers,
@@ -7552,7 +7554,7 @@ impl Clock {
             schema_seen: start,
             snap_slot,
             snap_workers: Some(
-                parts_snap_workers.unwrap_or_else(|| Arc::clone(&self.snap_workers)),
+                parts_snap_workers.unwrap_or_else(|| Arc::clone(&self.snap_workers.0)),
             ),
             statuses: Some(parts_statuses.unwrap_or_else(|| Arc::clone(&self.statuses))),
             tx_next,

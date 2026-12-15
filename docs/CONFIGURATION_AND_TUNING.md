@@ -273,10 +273,10 @@ Enabling `--metrics 127.0.0.1:9090` serves three lock-free HTTP endpoints direct
 #### Replicated Consensus & Storage Metrics
 | Metric Name | Type | Labels | Meaning |
 |---|---|---|---|
-| `amphora_replica_commits_total` | `counter` | quorum type (`classic` / `held`) | Entries committed as leader, split by whether durable disk quorum or multi-fate held quorum won the race! |
-| `amphora_replica_flush_backlog_entries` | `gauge` | — | Applied entries waiting on background database-log flush. Sustained growth means disk write bandwidth is saturated. |
-| `amphora_replica_database_log_bytes` | `gauge` | — | Current replica database log length in bytes. |
-| `amphora_replica_database_log_limit_bytes` | `gauge` | — | Learned replica database log ceiling derived from filesystem room & restart-tail share. |
+| `amphora_replica_commits_total` | `counter` | `db="state"\|"postgres"`, `quorum="classic"\|"held"` | Entries committed as leader per replicated database, split by whether durable disk quorum or multi-fate held quorum won the race! |
+| `amphora_replica_flush_backlog_entries` | `gauge` | `db="state"\|"postgres"` | Applied entries waiting on background database-log flush per replicated database. Sustained growth means disk write bandwidth is saturated. |
+| `amphora_replica_database_log_bytes` | `gauge` | `db="state"\|"postgres"` | Current replica database log length in bytes per replicated database. |
+| `amphora_replica_database_log_limit_bytes` | `gauge` | `db="state"\|"postgres"` | Learned replica database log ceiling derived from filesystem room & restart-tail share per replicated database. |
 
 ---
 

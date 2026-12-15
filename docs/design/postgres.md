@@ -2293,6 +2293,10 @@ Any lost wakeup or hang in `DurableFlusher` under `register_waker` or `wait_bloc
   - `pipe128:tcp:64`: `540,657 -> 564,295 TPS` (**`+4.4%`, `1.04×`**, r1 peak **`627,834 TPS`**, `c/fl 2,533.4 -> 2,945.6` **`+16.3%`**).
   - `sel:uds:32` `+1.6%`, `su:tcp:32` `+5.6%`, `tpcb:uds:32` `+2.2%`, `tpcb:tcp:64` `+0.1%`; noisy load-skewed cells `sel:uds:1` `-3.4%`, `sel:tcp:32` `-7.2%`, `pipe128:tcp:32` `-13.9%` (r3 cand load `13.5–15.1` vs base `10.5–11.5`; needs drained-host Clamber confirmation).
   - **100% exact parity & resource guardrails:** `hist_rows == expected` (up to `7,887,716` rows) and `sum(abalance) == sum(delta)` 6/6 runs; post-burst idle CPU **`0.000%`**; Idle @ 1M fds **`23.58 MiB`** RSS (`< 25 MiB`, base `23.70 MiB`) and **`0.000%`** CPU.
+- **Rebased W38B 3-round alternating PG A/B (`ab_pg_w38b.json`, vs `4d536d95db42`, `scale=10`, host load `10.1–16.7`):**
+  - `pipe128:uds:64`: `511,890 -> 543,597 TPS` (`+6.2%`, `2/3` wins, r2 peak **`684,537 TPS`**, `c/fl 2,262.9 -> 2,499.5` `+10.5%`).
+  - `pipe128:tcp:64`: `634,341 -> 670,642 TPS` (`+5.7%`, `2/3` wins, r1 peak **`703,281 TPS`**, `c/fl 2,911.6 -> 2,976.3`).
+  - `sel:tcp:32` `+7.0%`, `sel:uds:32` `-1.1%` (`2/3` wins), `su:tcp:32` `-1.3%`, `su:uds:32` `-3.5%` (`c/fl 31.7 -> 32.5`, NVMe flush `3.81ms -> 3.95ms`), `sel:uds:1` `-6.5%` (r2 `170.8k -> 169.2k` `-0.9%`); **6/6 exact parity** (`hist_rows == expected` up to `4,592,941` rows, `sum(abalance) == sum(delta)`), post-burst idle CPU **`0.000%`**, Idle @ 1M fds **`23.72 MiB`** RSS (`0.000%` CPU).
 
 **What would falsify it.** Any `pipe128:64` shard-count collapse to `1–2` shards under sustained load, any `sel:uds:1` failure to stay compact, any post-burst or 1M-fd idle CPU `> 0.0%` or idle RSS `>= 25 MiB`, or any PG 19 balance/row parity or `pg_uds_and_select_fast` failure.
 

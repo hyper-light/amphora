@@ -596,17 +596,7 @@ fn read_atomic_bytes_aligned(
     }
     let w0 = start >> 3;
     let rem = start & 7;
-    // Since `rem <= 7`, `len` bytes span either `k = len.div_ceil(8)` or `k + 1` aligned words.
-    // Copying `k + 1` words whenever inside the page frame and output buffer makes the word count
-    // independent of `rem`, eliminating unpredictable `rem`-driven branch mispredictions.
-    let fixed_words = len.div_ceil(8).saturating_add(1);
-    let words = if w0.saturating_add(fixed_words) <= PAGE_WORDS
-        && fixed_words.saturating_mul(8) <= out.len()
-    {
-        fixed_words
-    } else {
-        rem.checked_add(len)?.div_ceil(8)
-    };
+    let words = rem.checked_add(len)?.div_ceil(8);
     let padded_len = words.checked_mul(8)?;
     let dst = out.get_mut(..padded_len)?;
     let src_words = words_all.get(w0..w0.checked_add(words)?)?;
