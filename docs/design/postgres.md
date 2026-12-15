@@ -2320,6 +2320,8 @@ leader fenced by the load above; or balances that differ between members once th
 
 ## Decision 40A: a replicated statement wakes nobody, and a full log ends no session (W40A)
 
+**Not ready to merge:** under 64 clients the group can hang (replication.md, "Decision (W40A)").
+
 **Decision.** A session holds its replica behind one `Arc` of its own (`Executor::replica`), and a copy of the replica's
 handle no longer rings the Raft owner as it drops. Every statement did, several times. While a member's log has no room, a
 statement's read barrier, an OID floor and a commit wait for it, to the session's own deadline; a barrier used to be refused

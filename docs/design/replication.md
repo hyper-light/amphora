@@ -5872,6 +5872,12 @@ stated risk ("What it guarantees").
 
 ## Decision (W40A): a statement wakes no owner, and a full log refuses no session (2026-12-15, CP-T1.8, AC-T1.8.3, AC-T1.8.5)
 
+**Not ready to merge: the group can hang.** Three of eight 64-client `simple_update` soaks on this build stopped answering;
+none of four did on `a490fbcf`. In the one sampled (`live/hang.2.n2.txt`) the leader's owner waited without end for a page's
+write lock while it applied a commit (`Pool::write_direct_hinted`), every session shard idle: a session that waits holds that
+page. It came about where the log fills its 65,536 entries, so the likely trigger, not shown, is the wait this decision adds:
+a session now waits out the stall with its page held, where a refusal let go of it.
+
 ### What was wrong
 
 W39A's binary ran 12,475 `tpcb_like` transactions a second at 64 clients over TCP on three processes of one host, its
@@ -5931,7 +5937,8 @@ One build each, 2 to 3 s a cell, one round (`prof/`):
 - Three `amphora serve` members of the replicated class, stopped together and started again, elect: 3 of 3 runs, where
   `a490fbcf` failed both of W39A's (`live/serve_restart.log`).
 - One soak each, 64 clients, the host also building (`live/crash-*.txt`, `red/crash-su-base.txt`): `tpcb_like` for 20 s
-  answered 262,370 transactions and `simple_update` for 15 s 262,002 and then 254,965, no client cut off; `a490fbcf` cut one
+  answered 262,370 transactions and `simple_update` for 15 s 262,002 and then 254,965, no client cut off, though after
+  the first a follower answered nothing for 8 s; `a490fbcf` cut one
   off in 15 s of `simple_update`. Each run refused 0.037% to 0.045% of its transactions `40001`, before and now.
 - A paired A/B against `a490fbcf`, stock PostgreSQL 19 `pgbench -M prepared`, 1 s a cell, three rounds, arms alternating, a
   fresh 3-process cluster an arm and round, load 5.0 to 7.9 (above section 7's bar of 2, so no bench record;
