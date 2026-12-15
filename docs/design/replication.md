@@ -784,9 +784,8 @@ average 3.3 to 5.4, above the bar of 2, so these are a loaded host's numbers; lo
   28 ms; at 1 client its p50 rose from 11.3 to 15.6 ms.
 - Every member's flushes traced (W16D's interposer): at 1 client each member made one raft-log `F_FULLFSYNC` a
   transaction under either class, and at 32 clients about 70 a second under either, the replicated class fitting
-  twice the transactions into each. A PostgreSQL group's commit still waits for a log flush under the replicated
-  class, so its answer is a flush away from the held commit's (the native bench's `replicated:1`, 0.42 ms p50). That
-  wait is the next wall, open.
+  twice the transactions into each. The commit wasn't what waited: the next one was, until its leader's own flush
+  ended ("Decision (W37A)", which releases it at the commit).
 
 Falsified by:
 - a group that `amphora start` opens in a class its flags don't state;
@@ -4159,7 +4158,7 @@ Live 3-node loopback `sample` profiles on `52f453d9` showed four avoidable walls
 - **O(lanes) `storage_redo_bytes` + cached `Flushing` byte counter (`crates/amphora/src/database/replicated.rs`):** `storage_redo_bytes()` now sums `disk.len(File::Redo { lane, turn })` over active redo lanes via `storage.active_disk()` without reading, hashing, or decompressing frames, and `Flushing` refreshes the cached total off-thread after each flush/checkpoint so `Actor::flush()` runs lock-free on the hot path.
 - **Direct `Op::Put` metadata encoding + `StateMachine::apply_batch` (`crates/amphora/src/replication.rs`):** `Machine` caches `MetaRoots { replica, closed, pitr_state }` and `conf_encoded` (refreshed on open/seed/install/configuration/schema change) and encodes the three single-row (`id = 1`) metadata updates directly via `rowid_key(1)` + `ImmutableRecord::from_values` (byte-for-byte identical to SQL `INSERT OR REPLACE`). `StateMachine::apply_batch` reuses one `Vec<Op>` buffer, preserves exact per-entry `raft_index = Some(at.index)` for PITR `RecoveryCut::RaftIndex`, and publishes `publish_read_point` once at batch end.
 - **Coalesced `Input::ReadIndex` + trimmed PG non-reading barriers (`crates/amphora/src/database/replicated.rs`, `crates/amphora/src/postgres/execute.rs`):** `read_index_waiters` maps one Raft read context to `Vec<ReadIndexWaiter>`, draining consecutive ready `ReadIndex` inputs onto one quorum heartbeat round (preserving strict linearizability because the heartbeat starts after every coalesced waiter arrived). `postgres/execute.rs` skips `ReadIndex` for pure single-statement transaction control (`BEGIN`/`COMMIT`/`ROLLBACK`), `Bind` of prepared `PairedKind::Dml | PairedKind::Txn`, and `Execute` of portals with `!runs_at_execute`.
-- **Natural group-committed `Input::ProposePgPrepared` with single-pass incremental rebase (`crates/amphora/src/database/replicated.rs`):** leader `ProposePgPrepared` starts immediately with zero wait when idle (`!leader_log_busy()`) and accumulates FIFO in `waiting` while the leader Raft log flushes. `propose_pg_batch` drains ready PG commits up to `BatchRoom`, loads intervening Raft log entries at most once per batch, incrementally rebases disjoint writes against both log and in-batch staged deltas, preserves atomic `spent_pg_next_oid` floors on conflict, and submits the entire wave in one `propose_entries` call (`1` Raft flush + `1` `MsgAppend`).
+- **Natural group-committed `Input::ProposePgPrepared` with single-pass incremental rebase (`crates/amphora/src/database/replicated.rs`):** leader `ProposePgPrepared` starts immediately with zero wait when idle (`!leader_log_busy()`) and accumulates FIFO in `waiting` while the leader Raft log flushes. In the replicated class it accumulates only until the wave ahead commits ("Decision (W37A)"). `propose_pg_batch` drains ready PG commits up to `BatchRoom`, loads intervening Raft log entries at most once per batch, incrementally rebases disjoint writes against both log and in-batch staged deltas, preserves atomic `spent_pg_next_oid` floors on conflict, and submits the entire wave in one `propose_entries` call (`1` Raft flush + `1` `MsgAppend`).
 - **Actor drain claim cache (`crates/amphora/src/database/replicated.rs`):** caches passing `claim_refused` validations across identical `application` claims within one `Actor::drain()` pass at the same applied snapshot.
 
 ### Evidence
@@ -5635,6 +5634,82 @@ No constant is picked: the rate and the period are measured on the clock, and th
   than its replica's budget, while its leader keeps sending (H-R8e).
 - A trace of nine groups below one in which every follower's reach already covers its period at its fill rate when
   the window opens: the wall would then be elsewhere than the reach (H-R8f).
+
+## Decision (W37A): a held commit releases the PostgreSQL writes behind it (2026-12-15, CP-T1.8, AC-T1.8.3, AC-T1.8.5)
+
+### What was wrong
+
+W36A ran a 3-process PostgreSQL cluster in the replicated class and found one client slower than in the persisted
+class: 66 `tpcb_like` transactions a second against 88, p50 15.6 ms, where the native bench's `replicated:1` answers
+in 0.42 ms on the same core.
+
+- The leader put a `ProposePgPrepared` in its log only while that log was idle (`leader_log_busy`, "Decision
+  (W3D-3a)"), at both places that take one. In the persisted class that is natural group commit: the flush is what a
+  commit waits on, so writes that come meanwhile lose nothing by going together at its end.
+- In the replicated class the quorum holding a write commits it in a fraction of a millisecond, its leader's flush
+  still running. The client was answered, sent its next commit, and that commit waited out the rest of the flush,
+  each time. SQLite's writes never did: `Input::Submit` waits for the batch ahead to be answered, not to be flushed.
+- Two other causes were looked for and not found. The PostgreSQL group agrees its class: every member's
+  `class_agreed()` held, none was held suspected for it, and the leader counted 25,878 held commits against 13
+  classic over one run. And no apply waits for `postgres.db` to reach the disk: W36A's trace has at most 0.02
+  flushes of its log a transaction.
+
+### The decision
+
+A leader takes PostgreSQL writes (`Actor::takes_pg_writes`, the one rule at both places) unless a wave of them is on
+its way. The wave ahead is out of the way once the leader's log has flushed it or, where the group states fates, once
+it is committed. Writes that come before that go as one batch, as before. Nothing about what commits a write changed,
+so the class promises what it did: a write is answered when a quorum across fates holds it, and an unflushed tail at
+the leader is bounded by the log's own limits (`Limits::unstable_entries`, the queues' memory), past which a write is
+refused, typed, as a native write is.
+
+```mermaid
+flowchart LR
+  W["PostgreSQL commit reaches the leader"] --> B{"leader's log flushing?"}
+  B -- no --> P["propose, with every write waiting"]
+  B -- yes --> F{"group states fates?"}
+  F -- "no (persisted)" --> E["wait for the flush's end"] --> P
+  F -- "yes (replicated)" --> C{"wave ahead committed?"}
+  C -- yes --> P
+  C -- no --> H["wait for its held commit"] --> P
+```
+
+**Options measured** (one build with a switch, one round, 2 s cells over TCP, a fresh 3-process cluster an arm, load
+4.5 to 5.3; transactions a second; `exp1.jsonl` in
+`~/.astack/amphora/logging/metrics/w37a_3node_pg_replicated_subms/`):
+
+| replicated class | `tpcb_like` 1 | 8 | 32 | 64 | `simple_update` 1 | 64 |
+|---|---|---|---|---|---|---|
+| release at the flush's end (before) | 65 | 627 | 2,345 | 4,913 | 64 | 5,004 |
+| release at the commit (kept) | 1,834 | 2,386 | 3,738 | 4,536 | 1,973 | 5,523 |
+| never wait | 1,452 | 2,395 | 2,802 | 3,243 | 1,984 | 4,172 |
+
+Never waiting loses at 32 and 64 clients: writes that would have shared an append each took their own. The persisted
+class keeps its release at the flush's end: released at the commit too, it ran 325, 1,160 and 2,390 at 8, 32 and 64
+clients against 370, 1,337 and 2,483. Those are single runs, so they show no more than that nothing argued for
+changing it.
+
+**Evidence.**
+- `w37a_postgres_writes_commit_one_after_another_while_their_leaders_flush_is_held`: three PostgreSQL members of
+  three fates agree their class; with the leader's log flushes held, eight writes, each sent once the one before was
+  answered, all commit, each on a held quorum, and every member holds every row once the flushes go on. Red on the
+  old rule: the second write is never answered.
+- `w37a_postgres_writes_behind_an_uncommitted_one_go_as_one_batch`, in either class: three writes that come while one
+  is uncommitted go as one batch after it.
+- The paired A/B against W36A's binary, over TCP, a Unix socket and `--pg-shm`, and the SIGKILL failover on the new
+  path, are in [postgres.md](postgres.md), "Decision (W37A)".
+
+**What is left: the first commits after a quiet spell.** In 5 s at one client (20,011 `simple_update` transactions)
+19 took over 3 ms, all in the first 0.64 s, and then 4,211 to 4,462 a second ran with none. A follower that took
+nothing for an election timeout drops its promise and halves its reach ("Decision (`W15B`)", H-R8b′), so the writes
+after it wait for a flush each time they pass what is promised, until the reach covers a flush's time again (H-R8f).
+That bounds what a whole-site power loss can take, and this gate doesn't move it.
+
+### Falsified by
+
+- A fated leader with no uncommitted entry that leaves a PostgreSQL write waiting for its log's flush.
+- A persisted group whose writes, coming during its leader's flush, no longer go as one batch.
+- A write answered in the replicated class that its surviving members lack after the leader is killed.
 
 ## Decision (W30A): only a follower that answers for memory measures the reach (2026-12-14, CP-T1.8, AC-T1.8.5; hyper-raft patch 0046)
 

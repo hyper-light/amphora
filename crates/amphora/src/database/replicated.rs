@@ -5848,9 +5848,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             && !self.class_in_flight()
             && match self.waiting.front().map(|e| &e.command) {
                 Some(Input::ReadIndex { .. }) => true,
-                Some(Input::ProposePgPrepared { .. }) => {
-                    !self.replica.is_leader() || (self.pitr_ready() && !self.leader_log_busy())
-                }
+                Some(Input::ProposePgPrepared { .. }) => self.takes_pg_writes(),
                 Some(Input::AdvancePgNextOid { .. }) => {
                     !self.replica.is_leader() || self.pitr_ready()
                 }
@@ -7925,7 +7923,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 } else if self.replica.leader() == 0
                     || self.replica.machine().bootstrap_pending()
                     || self.class_in_flight()
-                    || (self.replica.is_leader() && (!self.pitr_ready() || self.leader_log_busy()))
+                    || !self.takes_pg_writes()
                 {
                     let envelope = Envelope {
                         command: Input::ProposePgPrepared {
@@ -12473,6 +12471,22 @@ impl<F: BlockFile + 'static> Actor<F> {
                 .entries()
                 .is_empty()
     }
+    /// Whether this member puts a PostgreSQL write in the log now. A follower forwards each as it
+    /// comes. A leader that applied its term's first entry does so unless a wave of them is on its
+    /// way, so those that come meanwhile go as one batch (natural group commit). The wave ahead is
+    /// out of the way once this leader's log has flushed it or, where members answer from memory,
+    /// once the quorum that holds it commits it, that flush still in flight (replication.md,
+    /// "Decision (W37A)").
+    fn takes_pg_writes(&self) -> bool {
+        if !self.replica.is_leader() {
+            return true;
+        }
+        let raft = &self.replica.core().raft;
+        let log = raft.log();
+        let held_commits = raft.config().fates.is_some()
+            && log.last_index().is_ok_and(|last| log.committed() >= last);
+        self.pitr_ready() && (held_commits || !self.leader_log_busy())
+    }
     /// Whether this owner has no work in hand: nothing in flight in its log, and no write on its
     /// way there.
     fn idle(&self) -> bool {
@@ -16737,8 +16751,6 @@ mod tests {
         ) -> (Client, (Actor<F>, mpsc::Receiver<Envelope>)) {
             let machine_lease =
                 Owned::unbudgeted(lease(&dir.join(format!("state-{node_id}.lease"))), None);
-            let log_owner =
-                Arc::try_unwrap(lease(&dir.join(format!("raft-{node_id}.lease")))).unwrap();
             let replicated = matches!(durability, Durability::Replicated(_));
             let mut machine = crate::replication::Machine::open_on(
                 Path::new(&format!("/power/state-{node_id}.db")),
@@ -16754,6 +16766,35 @@ mod tests {
             .unwrap();
             // The simulated disk is no filesystem: one of the test's, all of it free.
             machine.stand_in_filesystem(0, u64::MAX);
+            let config = ReplicaConfig {
+                node_id,
+                voters,
+                learners: Vec::new(),
+                bootstrap: None,
+            };
+            self.owner_of(
+                dir,
+                (machine, machine_lease),
+                config,
+                durability,
+                log,
+                reading,
+            )
+        }
+        /// The owner `config` names over its machine and the machine's lease, its log on `log`,
+        /// leased on a file under `dir`, its clock `reading`.
+        fn owner_of(
+            &self,
+            dir: &Path,
+            (machine, machine_lease): (crate::replication::Machine, Owned),
+            config: ReplicaConfig,
+            durability: Durability,
+            log: F,
+            reading: Arc<AtomicU64>,
+        ) -> (Client, (Actor<F>, mpsc::Receiver<Envelope>)) {
+            let log_owner =
+                Arc::try_unwrap(lease(&dir.join(format!("raft-{}.lease", config.node_id))))
+                    .unwrap();
             let base = self.base;
             let read = Arc::clone(&reading);
             let clock: Clock = Arc::new(move || base + offset(&read));
@@ -16764,12 +16805,7 @@ mod tests {
                     file: log,
                     lease: log_owner,
                 },
-                ReplicaConfig {
-                    node_id,
-                    voters,
-                    learners: Vec::new(),
-                    bootstrap: None,
-                },
+                config,
                 durability,
                 QuorumPolicy::default(),
                 Arc::new(Changed::default()),
@@ -16989,6 +17025,51 @@ mod tests {
             self.clocks.push(reading);
             client
         }
+        /// [`Driven::open_gated`], its database PostgreSQL's (`start_postgres`), on files under `dir`.
+        fn open_gated_postgres(
+            &mut self,
+            dir: &Path,
+            node_id: u64,
+            voters: Vec<u64>,
+            durability: Durability,
+            power: &Power,
+            gate: &Arc<Gate>,
+        ) -> Client {
+            let path = dir.join(format!("postgres-{node_id}.db"));
+            let machine_lease = Owned::unbudgeted(lease(&path), None);
+            let machine = crate::replication::Machine::open_with_dialect(
+                &path,
+                ConfState {
+                    voters: voters.clone(),
+                    ..ConfState::default()
+                },
+                machine_lease.clone(),
+                node_id,
+                None,
+                matches!(durability, Durability::Replicated(_)),
+                crate::db::MachineDialect::Postgres,
+            )
+            .unwrap();
+            let reading = Arc::new(AtomicU64::new(0));
+            let log = self.gated_log(self.owners.len(), power, gate);
+            let config = ReplicaConfig {
+                node_id,
+                voters,
+                learners: Vec::new(),
+                bootstrap: None,
+            };
+            let (client, owner) = self.owner_of(
+                dir,
+                (machine, machine_lease),
+                config,
+                durability,
+                log,
+                Arc::clone(&reading),
+            );
+            self.owners.push(Some(owner));
+            self.clocks.push(reading);
+            client
+        }
     }
 
     impl Driven<Gated> {
@@ -17024,17 +17105,15 @@ mod tests {
         /// held gate (`Gate::pass`), never a timer. With no such work out, two still rounds running
         /// are the stall: the first round's relay takes what the step before it sent, and only the
         /// second's shows that step sent nothing.
-        fn answer_or_stall(
+        fn settled_or_stall<T>(
             &mut self,
             pump: &mut Pump<'_>,
-            answer: &mpsc::Receiver<Result<Answered, Refusal>>,
-        ) -> Option<Result<Vec<u8>, Refusal>> {
+            settled: impl Fn() -> Option<T>,
+        ) -> Option<T> {
             let mut still = 0;
             for _ in 0..ROUNDS {
-                match answer.try_recv() {
-                    Ok(result) => return Some(result.map(called)),
-                    Err(mpsc::TryRecvError::Empty) => {}
-                    Err(error) => panic!("owner ended: {error}"),
+                if let Some(answer) = settled() {
+                    return Some(answer);
                 }
                 let admitted = pump.drive_until(self.until());
                 let quiet = admitted == 0 && pump.records == 0;
@@ -17074,6 +17153,18 @@ mod tests {
                 "a driven operation neither answered nor stalled in {ROUNDS} rounds: records admitted by member {:?}; (member, term, leads, writes out, gate held and waited at) {members:?}",
                 pump.delivered
             );
+        }
+        /// [`Driven::settled_or_stall`] for a submitted call's `answer`.
+        fn answer_or_stall(
+            &mut self,
+            pump: &mut Pump<'_>,
+            answer: &mpsc::Receiver<Result<Answered, Refusal>>,
+        ) -> Option<Result<Vec<u8>, Refusal>> {
+            self.settled_or_stall(pump, || match answer.try_recv() {
+                Ok(result) => Some(result.map(called)),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(error) => panic!("owner ended: {error}"),
+            })
         }
     }
 
@@ -32890,5 +32981,191 @@ mod tests {
 
         driven.drain(&mut pump);
         pump.finish();
+    }
+
+    type PgAnswer = Result<crate::replication::AppliedReadPoint, Refusal>;
+
+    /// `sql` prepared at `owner`'s applied point and proposed there, as a PostgreSQL session's
+    /// commit is.
+    fn pg_write(
+        driven: &Driven<Gated>,
+        clients: &[Client],
+        owner: usize,
+        sql: &str,
+    ) -> ReplicaWaiter<crate::replication::AppliedReadPoint> {
+        let machine = driven.owner(owner).replica.machine();
+        let base = machine.session_base().unwrap();
+        let mut session = machine.session_connection().unwrap();
+        let (prepared, ()) =
+            crate::replication::prepare_at(&mut session, &base, None, |db| db.exec(sql)).unwrap();
+        clients[owner]
+            .handle
+            .propose_pg_prepared_async(prepared, 0, driven.until())
+            .unwrap()
+    }
+    /// What a proposed write was answered, if it is yet.
+    fn pg_answer(write: &ReplicaWaiter<crate::replication::AppliedReadPoint>) -> Option<PgAnswer> {
+        write.reply.state.lock().unwrap().result.take()
+    }
+    /// Three PostgreSQL voters of `durability`, each log behind its own gate, and their clients.
+    fn gated_postgres(
+        dir: &Path,
+        durability: &Durability,
+    ) -> (Driven<Gated>, Vec<Power>, Vec<Arc<Gate>>, Vec<Client>) {
+        let mut driven = Driven::<Gated>::empty();
+        let powers: Vec<Power> = (1..=3).map(Power::new).collect();
+        let gates: Vec<Arc<Gate>> = (0..3).map(|_| Arc::new(Gate::default())).collect();
+        let clients = (0..3)
+            .map(|i| {
+                driven.open_gated_postgres(
+                    dir,
+                    u64::try_from(i + 1).unwrap(),
+                    vec![1, 2, 3],
+                    durability.clone(),
+                    &powers[i],
+                    &gates[i],
+                )
+            })
+            .collect();
+        (driven, powers, gates, clients)
+    }
+    /// A leader elected, the table `kept` made there, and rows 1 to 4 written to it one after
+    /// another, so each follower states a durable promise. Returns the leader.
+    fn kept_in_postgres(
+        driven: &mut Driven<Gated>,
+        pump: &mut Pump<'_>,
+        clients: &[Client],
+    ) -> usize {
+        let leader = driven.elect(pump, clients, 0, 1);
+        let rows = (1..=4).map(|id| format!("INSERT INTO kept VALUES ({id})"));
+        for sql in
+            std::iter::once("CREATE TABLE kept(id INTEGER PRIMARY KEY)".to_owned()).chain(rows)
+        {
+            let write = pg_write(driven, clients, leader, &sql);
+            let answer = driven.settled_or_stall(pump, || pg_answer(&write));
+            assert!(matches!(answer, Some(Ok(_))), "{sql}: {answer:?}");
+            driven.quiet(pump);
+        }
+        leader
+    }
+    /// The rows of `kept` each member holds, once each has applied what the leader has.
+    fn kept_everywhere(
+        driven: &mut Driven<Gated>,
+        pump: &mut Pump<'_>,
+        clients: &[Client],
+        leader: usize,
+    ) -> Vec<Vec<i64>> {
+        let applied = driven.owner(leader).replica.applied().index;
+        driven.follow(pump, clients, applied);
+        (0..clients.len())
+            .map(|member| {
+                let machine = driven.owner(member).replica.machine();
+                let mut rows = Vec::new();
+                machine
+                    .session_connection()
+                    .unwrap()
+                    .query("SELECT id FROM kept ORDER BY id", [], |row| {
+                        rows.push(row.get(0)?);
+                        Ok(true)
+                    })
+                    .unwrap();
+                rows
+            })
+            .collect()
+    }
+
+    /// CP-T1.8 (AC-T1.8.3, AC-T1.8.5; replication.md, "Decision (W37A)"): a PostgreSQL group of the
+    /// replicated class commits one write after another on the quorum that holds them, its
+    /// leader's own log flush standing still. Do: three PostgreSQL voters, each its own fate, two
+    /// to span; a table and four rows; the leader's log flushes held; then eight writes at the
+    /// leader, each proposed once the one before is answered. Expect: every member agreed on the
+    /// class, none held suspected for it; each write answered with the leader's flush still out;
+    /// each counted a held commit and none a classic one; every row on every member once the
+    /// flushes go on.
+    #[test]
+    fn w37a_postgres_writes_commit_one_after_another_while_their_leaders_flush_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _powers, gates, clients) = gated_postgres(dir.path(), &fated());
+        let mut pump = Pump::new(&clients);
+        let leader = kept_in_postgres(&mut driven, &mut pump, &clients);
+        for (owner, _) in driven.owners.iter().flatten() {
+            assert!(owner.replica.machine().class_agreed());
+            assert!(owner.gated.is_empty(), "held suspected: {:?}", owner.gated);
+        }
+        let before = clients[leader].handle().counters();
+        gates[leader].hold();
+        for id in 5..=12 {
+            let sql = format!("INSERT INTO kept VALUES ({id})");
+            let write = pg_write(&driven, &clients, leader, &sql);
+            let answer = driven.settled_or_stall(&mut pump, || pg_answer(&write));
+            assert!(
+                matches!(answer, Some(Ok(_))),
+                "row {id}, the leader's flush held: {answer:?}"
+            );
+            assert!(driven.owner(leader).leader_log_busy());
+        }
+        driven.step();
+        let after = clients[leader].handle().counters();
+        assert_eq!(after.commits_held - before.commits_held, 8, "{after:?}");
+        assert_eq!(after.commits_classic, before.commits_classic, "{after:?}");
+        gates[leader].release();
+        let rows = kept_everywhere(&mut driven, &mut pump, &clients, leader);
+        assert_eq!(rows, vec![(1..=12).collect::<Vec<i64>>(); 3]);
+        driven.quiet(&mut pump);
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// CP-T1.8 (AC-T1.8.2; replication.md, "Decision (W37A)"): PostgreSQL writes that come while the
+    /// one ahead is uncommitted go together once it is out of their way, in either class. Do: three
+    /// PostgreSQL voters, a table and four rows; the leader's log flushes held; a write at the
+    /// leader, stepped but not relayed; three more; a step; then the flushes let go and the group
+    /// run on. Expect: the first alone in the log until then, the three proposed as one batch, and
+    /// every row on every member.
+    #[test]
+    fn w37a_postgres_writes_behind_an_uncommitted_one_go_as_one_batch() {
+        for durability in [Durability::Persisted, fated()] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut driven, _powers, gates, clients) = gated_postgres(dir.path(), &durability);
+            let mut pump = Pump::new(&clients);
+            let leader = kept_in_postgres(&mut driven, &mut pump, &clients);
+            let before = clients[leader].handle().counters();
+            gates[leader].hold();
+            let mut writes = vec![pg_write(
+                &driven,
+                &clients,
+                leader,
+                "INSERT INTO kept VALUES (5)",
+            )];
+            driven.step();
+            assert_eq!(driven.owner(leader).pg_waiters.len(), 1);
+            writes.extend((6..=8).map(|id| {
+                let sql = format!("INSERT INTO kept VALUES ({id})");
+                pg_write(&driven, &clients, leader, &sql)
+            }));
+            driven.step();
+            assert_eq!(
+                driven.owner(leader).pg_waiters.len(),
+                1,
+                "{durability:?}: a write went past an uncommitted one"
+            );
+            gates[leader].release();
+            for write in &writes {
+                let answer = driven.settled_or_stall(&mut pump, || pg_answer(write));
+                assert!(matches!(answer, Some(Ok(_))), "{durability:?}: {answer:?}");
+            }
+            let after = clients[leader].handle().counters();
+            let of_three = crate::meter::batch_bucket(3);
+            assert_eq!(
+                after.batch_writes[of_three] - before.batch_writes[of_three],
+                1,
+                "{durability:?}: {after:?}"
+            );
+            let rows = kept_everywhere(&mut driven, &mut pump, &clients, leader);
+            assert_eq!(rows, vec![(1..=8).collect::<Vec<i64>>(); 3]);
+            driven.quiet(&mut pump);
+            driven.drain(&mut pump);
+            pump.finish();
+        }
     }
 }
