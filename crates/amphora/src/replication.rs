@@ -1588,6 +1588,8 @@ pub struct Machine {
     conf_encoded: Vec<u8>,
     /// Cached root tree IDs for direct metadata `Op::Put` on ordinary applies.
     meta_roots: Option<MetaRoots>,
+    /// Cached root tree IDs of the bookkeeping tables ([`Machine::internal_trees`]).
+    internal_trees: Vec<u64>,
     baseline: bootstrap::Baseline,
     /// The group's closed time at the last entry applied (`None` before first stamped entry).
     time: Option<u64>,
@@ -2156,6 +2158,21 @@ fn load_meta_roots(db: &Db) -> Option<MetaRoots> {
         closed: u64::from(db.root_page("__amphora_closed").ok()?),
         pitr_state: u64::from(db.root_page("__amphora_pitr_state").ok()?),
     })
+}
+
+/// Root tree IDs of the replica's bookkeeping tables.
+fn load_internal_trees(db: &Db) -> Vec<u64> {
+    [
+        "__amphora_replica",
+        "__amphora_closed",
+        "__amphora_pitr",
+        "__amphora_pitr_state",
+        "__amphora_class",
+        "__amphora_member_bound",
+    ]
+    .into_iter()
+    .filter_map(|name| db.root_page(name).ok().map(u64::from))
+    .collect()
 }
 
 fn direct_meta_ops(
@@ -2785,6 +2802,7 @@ impl Machine {
         let published = Arc::new(PublishedReadPoint::new(initial_rp, time.is_some()));
         let conf_encoded = encode_conf_state(&configuration);
         let meta_roots = load_meta_roots(&db);
+        let internal_trees = load_internal_trees(&db);
         Ok(Self {
             db,
             storage,
@@ -2802,6 +2820,7 @@ impl Machine {
             configuration,
             conf_encoded,
             meta_roots,
+            internal_trees,
             baseline,
             time,
             pitr_state,
@@ -3395,7 +3414,7 @@ impl Machine {
         self.opened_bytes = installed_bytes;
         self.last_installed_meta = Some(restored);
         self.take_configuration(configuration);
-        self.meta_roots = load_meta_roots(&self.db);
+        self.load_roots();
         self.configuration_at = at.index;
         self.baseline.completed();
         self.class = validated.class;
@@ -3715,22 +3734,24 @@ impl Machine {
         })
     }
 
+    /// Reads the bookkeeping tables' root tree IDs again, where they may have moved: an installed
+    /// image, a seed, a schema change.
+    fn load_roots(&mut self) {
+        self.meta_roots = load_meta_roots(&self.db);
+        self.internal_trees = load_internal_trees(&self.db);
+    }
+
     /// Root tree IDs of internal replica bookkeeping tables ignored by OCC rebase when disjoint.
+    /// They are read as they change, never here: a leader asks for each wave it proposes, and a
+    /// query that waited on a lock would hold its heartbeats behind it (replication.md, "Decision
+    /// (W37A)").
     pub(crate) fn internal_trees(&self) -> Vec<u64> {
-        let mut trees = Vec::with_capacity(4);
-        for name in [
-            "__amphora_replica",
-            "__amphora_closed",
-            "__amphora_pitr",
-            "__amphora_pitr_state",
-            "__amphora_class",
-            "__amphora_member_bound",
-        ] {
-            if let Ok(root) = self.db.root_page(name) {
-                trees.push(u64::from(root));
-            }
-        }
-        trees
+        self.internal_trees.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stored_internal_trees(&self) -> Vec<u64> {
+        load_internal_trees(&self.db)
     }
 
     /// Reads one raw row record at the currently applied snapshot (for pure `EscrowSpec` rebase).
@@ -3854,7 +3875,7 @@ impl Machine {
                 self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
             }
             if touches_schema {
-                self.meta_roots = load_meta_roots(&self.db);
+                self.load_roots();
             }
         }
         if flush {
@@ -4249,7 +4270,7 @@ impl Machine {
                 self.record_lifted(next);
                 self.pitr_state = closed::pitr_load_state(&self.db).map_err(failed)?;
                 self.pitr_history = closed::pitr_load_history(&self.db).map_err(failed)?;
-                self.meta_roots = load_meta_roots(&self.db);
+                self.load_roots();
                 self.publish_read_point(self.storage.latest_sealed());
                 answers.push(Applied {
                     index: entry.index,

@@ -33091,6 +33091,9 @@ mod tests {
         for (owner, _) in driven.owners.iter().flatten() {
             assert!(owner.replica.machine().class_agreed());
             assert!(owner.gated.is_empty(), "held suspected: {:?}", owner.gated);
+            let machine = owner.replica.machine();
+            assert_eq!(machine.internal_trees(), machine.stored_internal_trees());
+            assert_eq!(machine.internal_trees().len(), 6);
         }
         let before = clients[leader].handle().counters();
         gates[leader].hold();
