@@ -240,8 +240,9 @@ pub struct WorkerSlot {
     /// Optional secondary snapshot timestamp for PostgreSQL EvalPlanQual (`Clock::follow`),
     /// or [`TS_UNPINNED`] when inactive.
     epq_snap_ts: AtomicU64,
-    /// Published timestamp for lock-free read-only snapshot close (`Clock::close`), or
-    /// [`TS_UNPINNED`] when not a published read-only snapshot.
+    /// Timestamp a read-only snapshot closes by ([`WorkerTable::close_read_snapshot`]), or
+    /// [`TS_UNPINNED`] on a free slot and on one its holder releases by number, which no close of
+    /// another snapshot at the same timestamp may take.
     read_closable: AtomicU64,
     /// Active reclamation epoch, or [`EPOCH_UNPINNED`] when unpinned.
     epoch: AtomicU64,
@@ -813,7 +814,10 @@ impl WorkerTable {
     /// Pins a lock-free read-only snapshot against `visible` into a free [`WorkerSlot`], paired
     /// with [`WorkerTable::close_read_snapshot`].
     pub fn pin_read_snapshot(&self, visible: &AtomicU64) -> Result<u64> {
-        let (_, start) = self.pin_read_snapshot_slot(visible, None)?;
+        let (slot_index, start) = self.pin_read_snapshot_slot(visible, None)?;
+        if let Some(slot) = self.slot(slot_index) {
+            slot.read_closable.store(start, Ordering::Release);
+        }
         Ok(start)
     }
 
@@ -843,7 +847,6 @@ impl WorkerTable {
             slot.release_slot();
             return Err(LimboError::IntegerOverflow);
         };
-        slot.read_closable.store(v1, Ordering::Release);
         Ok((slot_index, v1))
     }
 
@@ -2839,6 +2842,32 @@ impl TxnStatusTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AC-NS.2.1, AC-T1.8.5 (docs/design/replication.md, "Decision (W38A)"): a snapshot released by
+    /// its slot is nobody else's to close. Do: in a table of two slots pin one snapshot released by
+    /// its slot and one closed by its timestamp, both at 7, and close timestamp 7.
+    /// Expect: the first still holds its slot and its timestamp; once it lets go, both slots can be
+    /// taken again.
+    #[test]
+    fn closing_a_timestamp_never_takes_a_slot_released_by_its_number() {
+        let visible = AtomicU64::new(7);
+        let table = WorkerTable::new(2).unwrap();
+        let (slot, start) = table.pin_read_snapshot_slot(&visible, None).unwrap();
+        assert_eq!(start, 7);
+        assert_eq!(table.pin_read_snapshot(&visible).unwrap(), 7);
+
+        table.close_read_snapshot(7);
+        let held = table.slot(slot).unwrap();
+        assert!(held.is_in_use(), "its slot was freed under it");
+        assert_eq!(held.active_snap_ts(), Some(7), "collection may pass it");
+
+        table.release_read_snapshot_slot(slot);
+        let both = [table.acquire(), table.acquire()];
+        assert!(
+            both.iter().all(Result::is_ok),
+            "a slot was never given back"
+        );
+    }
 
     /// S1.1.4. Do: occupy ring slot 0 with `slab_id = 0`, trigger `LimboError::Busy` on wrapped
     /// `slab_id = 2`, retire and reclaim slab 0, then skip generation `slab_id = 2` the way the

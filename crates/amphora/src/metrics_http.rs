@@ -20,6 +20,7 @@ use hyper_rt::tcp::TcpStream;
 
 use crate::lifecycle::{Lifecycle, Refused};
 use crate::memory::{Budget, Use};
+use crate::meter::ReplicaCounters;
 use crate::replication::ReplicaHandle;
 
 /// RFC 9112 §3 recommended minimum request-line + header limit (8 KiB).
@@ -301,7 +302,9 @@ pub struct MetricsContext {
     pub lifecycle: Arc<Lifecycle>,
     pub metrics: Arc<DaemonMetrics>,
     pub budget: Arc<Budget>,
-    pub replica: Option<ReplicaHandle>,
+    /// The replicated databases this process holds, each by the `db` its series carry
+    /// (docs/design/replication.md, "Metrics"); none on a standalone node.
+    pub replica: Option<Vec<(&'static str, ReplicaHandle)>>,
 }
 
 /// Parsed HTTP/1.1 request line (sans-IO core).
@@ -643,56 +646,49 @@ pub fn render_metrics(ctx: &MetricsContext) -> String {
         m.scrapes.load(Ordering::Relaxed)
     );
 
-    if let Some(replica) = &ctx.replica {
-        let c = replica.counters();
+    if let Some(replicas) = &ctx.replica {
+        let counted: Vec<(&str, ReplicaCounters)> = replicas
+            .iter()
+            .map(|(db, replica)| (*db, replica.counters()))
+            .collect();
         let _ = writeln!(
             out,
             "# HELP amphora_replica_commits_total Entries committed as leader by quorum type."
         );
         let _ = writeln!(out, "# TYPE amphora_replica_commits_total counter");
-        let _ = writeln!(
-            out,
-            "amphora_replica_commits_total{{quorum=\"held\"}} {}",
-            c.commits_held
-        );
-        let _ = writeln!(
-            out,
-            "amphora_replica_commits_total{{quorum=\"classic\"}} {}",
-            c.commits_classic
-        );
-
-        let _ = writeln!(
-            out,
-            "# HELP amphora_replica_flush_backlog_entries Applied entries not yet flushed to the database log."
-        );
-        let _ = writeln!(out, "# TYPE amphora_replica_flush_backlog_entries gauge");
-        let _ = writeln!(
-            out,
-            "amphora_replica_flush_backlog_entries {}",
-            c.flush_backlog
-        );
-
-        let _ = writeln!(
-            out,
-            "# HELP amphora_replica_database_log_bytes Database log length in bytes."
-        );
-        let _ = writeln!(out, "# TYPE amphora_replica_database_log_bytes gauge");
-        let _ = writeln!(
-            out,
-            "amphora_replica_database_log_bytes {}",
-            c.database_log_bytes
-        );
-
-        let _ = writeln!(
-            out,
-            "# HELP amphora_replica_database_log_limit_bytes Learned database log byte limit."
-        );
-        let _ = writeln!(out, "# TYPE amphora_replica_database_log_limit_bytes gauge");
-        let _ = writeln!(
-            out,
-            "amphora_replica_database_log_limit_bytes {}",
-            c.database_log_limit_bytes
-        );
+        for (db, c) in &counted {
+            for (quorum, commits) in [("held", c.commits_held), ("classic", c.commits_classic)] {
+                let _ = writeln!(
+                    out,
+                    "amphora_replica_commits_total{{db=\"{db}\",quorum=\"{quorum}\"}} {commits}"
+                );
+            }
+        }
+        type Gauge = (&'static str, &'static str, fn(&ReplicaCounters) -> u64);
+        let gauges: [Gauge; 3] = [
+            (
+                "amphora_replica_flush_backlog_entries",
+                "Applied entries not yet flushed to the database log.",
+                |c| c.flush_backlog,
+            ),
+            (
+                "amphora_replica_database_log_bytes",
+                "Database log length in bytes.",
+                |c| c.database_log_bytes,
+            ),
+            (
+                "amphora_replica_database_log_limit_bytes",
+                "Learned database log byte limit.",
+                |c| c.database_log_limit_bytes,
+            ),
+        ];
+        for (name, help, value) in gauges {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} gauge");
+            for (db, c) in &counted {
+                let _ = writeln!(out, "{name}{{db=\"{db}\"}} {}", value(c));
+            }
+        }
     }
 
     out

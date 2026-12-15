@@ -5263,56 +5263,44 @@ impl Executor {
             let Some(overlay) = guard.as_ref() else {
                 return Ok(None);
             };
-            let base_gen = overlay.base_gen();
-            let base_ts = overlay.base_ts();
             let generation = storage.current_generation();
-            if generation.gen_id != base_gen {
+            if generation.gen_id != overlay.base_gen() {
                 return Ok(None);
             }
-            let mut snap = generation.db.snapshot()?;
-            snap.start = base_ts;
+            let snap = overlay.base_snapshot();
             let mut desc = Descender::new();
-            type EscrowLookupRow = (i64, Option<u64>, Vec<u8>);
-            let resolved_lookup = (|| -> Result<Option<EscrowLookupRow>, LimboError> {
-                let (rowid, index_tree) = match pk_route {
-                    PgEscrowRoute::Rowid => (pk_val, None),
-                    PgEscrowRoute::UniqueIntIndex(idx_tree) => {
-                        let key8 = rowid_key(pk_val);
-                        let idx_val = match overlay.lookup(idx_tree, &key8) {
-                            OverlayLookup::Put(bytes) => Some(bytes.to_vec()),
-                            OverlayLookup::Removed | OverlayLookup::TreeNewEmpty => None,
-                            OverlayLookup::Fallthrough => {
-                                generation.db.get(&mut desc, &snap, idx_tree, &key8)?
-                            }
-                        };
-                        let Some(idx_val) = idx_val else {
-                            return Ok(None);
-                        };
-                        let Ok(raw_rowid): Result<[u8; 8], _> = idx_val.as_slice().try_into()
-                        else {
-                            return Ok(None);
-                        };
-                        (i64::from_be_bytes(raw_rowid), Some(idx_tree))
-                    }
-                };
-                let rowid8 = rowid_key(rowid);
-                let row = match overlay.lookup(table_tree, &rowid8) {
-                    OverlayLookup::Put(bytes) => Some(bytes.to_vec()),
-                    OverlayLookup::Removed | OverlayLookup::TreeNewEmpty => None,
-                    OverlayLookup::Fallthrough => {
-                        generation.db.get(&mut desc, &snap, table_tree, &rowid8)?
-                    }
-                };
-                let Some(row) = row else {
-                    return Ok(None);
-                };
-                Ok(Some((rowid, index_tree, row)))
-            })();
-            generation.db.close_snapshot(snap);
-            match resolved_lookup? {
-                Some(found) => found,
-                None => return Ok(None),
-            }
+            let (rowid, index_tree) = match pk_route {
+                PgEscrowRoute::Rowid => (pk_val, None),
+                PgEscrowRoute::UniqueIntIndex(idx_tree) => {
+                    let key8 = rowid_key(pk_val);
+                    let idx_val = match overlay.lookup(idx_tree, &key8) {
+                        OverlayLookup::Put(bytes) => Some(bytes.to_vec()),
+                        OverlayLookup::Removed | OverlayLookup::TreeNewEmpty => None,
+                        OverlayLookup::Fallthrough => {
+                            generation.db.get(&mut desc, &snap, idx_tree, &key8)?
+                        }
+                    };
+                    let Some(idx_val) = idx_val else {
+                        return Ok(None);
+                    };
+                    let Ok(raw_rowid): Result<[u8; 8], _> = idx_val.as_slice().try_into() else {
+                        return Ok(None);
+                    };
+                    (i64::from_be_bytes(raw_rowid), Some(idx_tree))
+                }
+            };
+            let rowid8 = rowid_key(rowid);
+            let row = match overlay.lookup(table_tree, &rowid8) {
+                OverlayLookup::Put(bytes) => Some(bytes.to_vec()),
+                OverlayLookup::Removed | OverlayLookup::TreeNewEmpty => None,
+                OverlayLookup::Fallthrough => {
+                    generation.db.get(&mut desc, &snap, table_tree, &rowid8)?
+                }
+            };
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            (rowid, index_tree, row)
         };
 
         let rowid8 = rowid_key(rowid);
@@ -10905,16 +10893,8 @@ mod tests {
         assert_eq!(names(), before);
     }
 
-    /// AC-T1.8.6 (CP-T1.8, replication.md "Decision (W17A)"): a write transaction begun while the
-    /// replica has applied a commit to storage and not yet published its read point (one an
-    /// apply batch holds back until its last entry) starts and commits: nothing serializes it
-    /// against a commit it never raced. Do: publish the point before the other session's commit
-    /// again, so storage is ahead of it, then update a different row. Expect: no SQLSTATE, and
-    /// both commits read back.
-    #[test]
-    fn a_write_begun_while_storage_is_ahead_of_the_published_point_commits() {
-        use super::super::runtime::{PgRuntime, ReplicatedPgOpen};
-        use amphora_api::replication::{Durability, QuorumPolicy, ReplicaConfig};
+    /// Runs `sql` on `exec`, its commits waited for, and expects no SQLSTATE.
+    fn ran(exec: &mut Executor, sql: &str) -> Vec<u8> {
         use std::task::{Context, Poll, Wake, Waker};
 
         struct ThreadWaker(std::thread::Thread);
@@ -10927,33 +10907,35 @@ mod tests {
             }
         }
 
-        fn run(exec: &mut Executor, sql: &str) -> Vec<u8> {
-            let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut out = Vec::new();
-            let mut flow = exec.simple_query(sql, &mut out).unwrap();
-            while flow == Flow::Committing {
-                let mut cx = Context::from_waker(&waker);
-                while exec.poll_commit(&mut cx) == Poll::Pending {
-                    assert!(
-                        Instant::now() < deadline,
-                        "{sql}: waited past the hang guard"
-                    );
-                    std::thread::park_timeout(Duration::from_millis(50));
-                }
-                flow = exec.finish_commit(&mut out).unwrap();
+        let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut out = Vec::new();
+        let mut flow = exec.simple_query(sql, &mut out).unwrap();
+        while flow == Flow::Committing {
+            let mut cx = Context::from_waker(&waker);
+            while exec.poll_commit(&mut cx) == Poll::Pending {
+                assert!(
+                    Instant::now() < deadline,
+                    "{sql}: waited past the hang guard"
+                );
+                std::thread::park_timeout(Duration::from_millis(50));
             }
-            assert_eq!(flow, Flow::Done, "{sql}");
-            assert_eq!(sqlstates(&out), Vec::<String>::new(), "{sql}");
-            out
+            flow = exec.finish_commit(&mut out).unwrap();
         }
+        assert_eq!(flow, Flow::Done, "{sql}");
+        assert_eq!(sqlstates(&out), Vec::<String>::new(), "{sql}");
+        out
+    }
 
-        let dir = tempfile::tempdir().unwrap();
-        let budget = crate::memory::process();
+    /// A replicated group of one voter under `dir`, leading, and two sessions on it.
+    fn replicated_pair(dir: &std::path::Path) -> (super::super::runtime::PgRuntime, [Executor; 2]) {
+        use super::super::runtime::{PgRuntime, ReplicatedPgOpen};
+        use amphora_api::replication::{Durability, QuorumPolicy, ReplicaConfig};
+
         let until = Instant::now() + Duration::from_secs(15);
         let runtime = PgRuntime::open_replicated(ReplicatedPgOpen {
-            path: &dir.path().join("postgres.db"),
-            log_path: &dir.path().join("postgres-raft.log"),
+            path: &dir.join("postgres.db"),
+            log_path: &dir.join("postgres-raft.log"),
             config: ReplicaConfig {
                 node_id: 1,
                 voters: vec![1],
@@ -10962,36 +10944,114 @@ mod tests {
             },
             durability: Durability::Persisted,
             policy: QuorumPolicy::default(),
-            budget: &budget,
+            budget: &crate::memory::process(),
             require_tls: false,
             deadline: Duration::from_secs(10),
             until,
         })
         .unwrap();
-        runtime
-            .replica
-            .as_ref()
-            .unwrap()
-            .wait_leader(0, until)
-            .unwrap();
-        let role = SessionRole {
-            name: "alice",
-            superuser: true,
+        let replica = runtime.replica.as_ref().unwrap();
+        replica.wait_leader(0, until).unwrap();
+        let sessions = [1, 2].map(|pid| {
+            let role = SessionRole {
+                name: "alice",
+                superuser: true,
+            };
+            runtime.db.session(role, "UTC", pid).unwrap()
+        });
+        (runtime, sessions)
+    }
+
+    /// CP-T1.8 (AC-T1.8.5; replication.md, "Decision (W38A)"): a transaction standing at an older
+    /// point than the newest commit takes no snapshot slot for good, however many rows it changes
+    /// by `n = n + x`. Do: a REPEATABLE READ transaction takes its snapshot with one such UPDATE,
+    /// another session commits, the first runs one more than the storage has slots, each behind that
+    /// commit, the other commits again, and the first rolls back. Expect: no statement refused, the
+    /// replica unfenced and leading, and the other's additions alone counted.
+    #[test]
+    fn a_transaction_behind_the_newest_commit_leaves_no_snapshot_slot_taken() {
+        use amphora_engine::storage::versioned::undo_slab::VersionHandle;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, [mut behind, mut other]) = replicated_pair(dir.path());
+        ran(
+            &mut behind,
+            "CREATE TABLE counted (id bigint NOT NULL, n bigint); ALTER TABLE counted ADD PRIMARY KEY (id)",
+        );
+        ran(&mut behind, "INSERT INTO counted VALUES (1, 0), (2, 0)");
+
+        let add = "UPDATE counted SET n = n + 1 WHERE id = 1";
+        ran(&mut behind, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        ran(&mut behind, add);
+        ran(&mut other, "UPDATE counted SET n = n + 1 WHERE id = 2");
+        let spec = behind.replicated_spec.as_ref().unwrap();
+        let stands_at = spec.active_overlay.lock().as_ref().unwrap().base_ts();
+        let newest = behind.storage.as_ref().unwrap().newest();
+        assert!(stands_at < newest, "{stands_at} is not behind {newest}");
+        let changes = usize::from(VersionHandle::MAX_WORKERS) + 1;
+        for _ in 0..changes {
+            ran(&mut behind, add);
+        }
+        ran(&mut other, "UPDATE counted SET n = n + 1 WHERE id = 2");
+        ran(&mut behind, "ROLLBACK");
+
+        let status = runtime.replica.as_ref().unwrap().status().unwrap();
+        assert_eq!((status.leader, status.fenced), (1, None));
+        let rows = ran(&mut other, "SELECT n FROM counted ORDER BY id");
+        assert_eq!(
+            first_columns(&rows),
+            vec![Some("0".to_owned()), Some("2".to_owned())]
+        );
+    }
+
+    /// CP-T1.8 (replication.md, "Metrics"): a PostgreSQL group's commits are scraped under its own
+    /// `db`, by the quorum that committed them. Do: commit on a group of one voter, which holds no
+    /// commit in another's memory, and scrape. Expect: classic commits counted, held ones at 0.
+    #[test]
+    fn a_postgres_groups_commits_are_scraped_under_its_own_db() {
+        use crate::metrics_http::{DaemonMetrics, MetricsContext, render_metrics};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, [mut writer, _]) = replicated_pair(dir.path());
+        ran(&mut writer, "CREATE TABLE kept (id bigint)");
+        let scraped = render_metrics(&MetricsContext {
+            lifecycle: Arc::new(crate::lifecycle::Lifecycle::new()),
+            metrics: Arc::new(DaemonMetrics::new()),
+            budget: crate::memory::process(),
+            replica: Some(vec![("postgres", runtime.replica.clone().unwrap())]),
+        });
+        let commits = |quorum: &str| -> u64 {
+            let series =
+                format!("amphora_replica_commits_total{{db=\"postgres\",quorum=\"{quorum}\"}} ");
+            let count = scraped.lines().find_map(|l| l.strip_prefix(&series));
+            count.unwrap().parse().unwrap()
         };
-        let mut writer = runtime.db.session(role, "UTC", 1).unwrap();
-        let mut other = runtime.db.session(role, "UTC", 2).unwrap();
-        run(
+        assert!(commits("classic") > 0, "{scraped}");
+        assert_eq!(commits("held"), 0);
+    }
+
+    /// AC-T1.8.6 (CP-T1.8, replication.md "Decision (W17A)"): a write transaction begun while the
+    /// replica has applied a commit to storage and not yet published its read point (one an
+    /// apply batch holds back until its last entry) starts and commits: nothing serializes it
+    /// against a commit it never raced. Do: publish the point before the other session's commit
+    /// again, so storage is ahead of it, then update a different row. Expect: no SQLSTATE, and
+    /// both commits read back.
+    #[test]
+    fn a_write_begun_while_storage_is_ahead_of_the_published_point_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_runtime, [mut writer, mut other]) = replicated_pair(dir.path());
+        ran(
             &mut writer,
             "CREATE TABLE seen (id bigint NOT NULL, v bigint); ALTER TABLE seen ADD PRIMARY KEY (id)",
         );
-        run(
+        ran(
             &mut writer,
             "INSERT INTO seen VALUES (1, 10), (2, 20), (3, 30)",
         );
 
         let published = &writer.replica.as_ref().unwrap().published;
         let (before, has_closed) = published.load();
-        run(&mut other, "UPDATE seen SET v = 21 WHERE id = 2");
+        ran(&mut other, "UPDATE seen SET v = 21 WHERE id = 2");
         let (after, _) = published.load();
         assert!(
             after.mvcc_ts > before.mvcc_ts,
@@ -10999,10 +11059,10 @@ mod tests {
         );
         published.publish(before, has_closed);
 
-        run(&mut writer, "BEGIN");
-        run(&mut writer, "UPDATE seen SET v = 31 WHERE id = 3");
-        run(&mut writer, "COMMIT");
-        let rows = run(&mut writer, "SELECT v FROM seen ORDER BY id");
+        ran(&mut writer, "BEGIN");
+        ran(&mut writer, "UPDATE seen SET v = 31 WHERE id = 3");
+        ran(&mut writer, "COMMIT");
+        let rows = ran(&mut writer, "SELECT v FROM seen ORDER BY id");
         assert_eq!(
             first_columns(&rows),
             vec![

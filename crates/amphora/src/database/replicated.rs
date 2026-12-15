@@ -20,8 +20,8 @@ use api::replication::{
 use hyper_block::block::BlockFile;
 use hyper_block::file::{Caching, CachingRequest, DeviceFile};
 use hyper_durable::{
-    Bytes, EvictionBudget, EvictionDecision, GroupStore, Output, Point, QuorumGuard, Replica,
-    ShrinkDecision, StateMachine,
+    Bytes, Cause, EvictionBudget, EvictionDecision, GroupStore, Output, Point, QuorumGuard,
+    Replica, ShrinkDecision, StateMachine,
 };
 use hyper_raft::proto::{
     ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, ConfState, Message, Plan,
@@ -5326,7 +5326,10 @@ impl<F: BlockFile + 'static> Actor<F> {
         let reason = match result {
             Ok(()) => fenced("replica owner stopped"),
             Err(_) if self.control.superseded.load(Ordering::Acquire) => superseded(),
-            Err(error) => fenced(error),
+            Err(error) => match (self.replica.fenced(), crate::replication::failure()) {
+                (Some(Cause::Machine(_)), Some(failed)) => fenced(format!("{error}: {failed}")),
+                _ => fenced(error),
+            },
         };
         if let Some(mut pending) = self.pending.take() {
             if let Some(response) = pending.response.take() {
@@ -12476,7 +12479,8 @@ impl<F: BlockFile + 'static> Actor<F> {
     /// way, so those that come meanwhile go as one batch (natural group commit). The wave ahead is
     /// out of the way once this leader's log has flushed it or, where members answer from memory,
     /// once the quorum that holds it commits it, that flush still in flight (replication.md,
-    /// "Decision (W37A)").
+    /// "Decision (W37A)"). While the log has no room they wait for it, to their own deadlines: the
+    /// log would refuse each one, and the owner compacts at once to make room.
     fn takes_pg_writes(&self) -> bool {
         if !self.replica.is_leader() {
             return true;
@@ -12485,7 +12489,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         let log = raft.log();
         let held_commits = raft.config().fates.is_some()
             && log.last_index().is_ok_and(|last| log.committed() >= last);
-        self.pitr_ready() && (held_commits || !self.leader_log_busy())
+        self.pitr_ready() && !self.replica.is_stalled() && (held_commits || !self.leader_log_busy())
     }
     /// Whether this owner has no work in hand: nothing in flight in its log, and no write on its
     /// way there.

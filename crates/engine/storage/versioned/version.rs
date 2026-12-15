@@ -22984,6 +22984,17 @@ impl VersionedOverlay {
         self.base_gen
     }
 
+    /// The snapshot a lookup this overlay doesn't hold falls through to, pinned for as long as its
+    /// capture is open: a read there takes no snapshot slot of its own and has none to close.
+    #[inline]
+    #[must_use]
+    pub const fn base_snapshot(&self) -> Snapshot {
+        Snapshot {
+            start: self.base_ts,
+            own: None,
+        }
+    }
+
     #[inline]
     #[must_use]
     pub const fn mutation_seq(&self) -> u64 {

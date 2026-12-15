@@ -1669,11 +1669,39 @@ pub(crate) struct DaemonContext {
     pub(crate) deadline: Duration,
     mock_nonce: [u8; 32],
     time_zone: String,
+    /// Which database's replica ended this daemon's serving, and why, once one did.
+    fenced: std::sync::OnceLock<String>,
 }
+
+/// The `db` a replicated group's series and fences carry (docs/design/replication.md, "Metrics"):
+/// its database file's name.
+const STATE_DB: &str = "state";
+const POSTGRES_DB: &str = "postgres";
 
 impl DaemonContext {
     fn pg_replica(&self) -> Option<ReplicaHandle> {
         self.pg_runtime.as_ref().and_then(|rt| rt.replica.clone())
+    }
+
+    /// The replicated databases this daemon holds, none on a standalone node.
+    fn replicas(&self) -> Option<Vec<(&'static str, ReplicaHandle)>> {
+        let held: Vec<_> = [
+            (STATE_DB, self.storage.replica()),
+            (POSTGRES_DB, self.pg_replica()),
+        ]
+        .into_iter()
+        .filter_map(|(db, replica)| replica.map(|replica| (db, replica)))
+        .collect();
+        if held.is_empty() { None } else { Some(held) }
+    }
+
+    /// Ends serving because `db`'s replica ended, for `why`. A daemon already stopping ended its
+    /// replicas itself, so it has nothing to report.
+    fn fence(&self, db: &str, why: &Refusal) {
+        if !self.lifecycle.is_stopping() {
+            let _ = self.fenced.set(format!("{db}: {why}"));
+        }
+        self.lifecycle.mark_fenced();
     }
 
     fn reload_tls(&self) -> anyhow::Result<()> {
@@ -3789,6 +3817,7 @@ impl<S> Daemon<S> {
             deadline: spec.deadline,
             mock_nonce,
             time_zone: std::env::var("TZ").unwrap_or_else(|_| "UTC".to_owned()),
+            fenced: std::sync::OnceLock::new(),
         });
 
         let conn_budget_cap = u64::try_from(
@@ -3899,7 +3928,7 @@ impl<S> Daemon<S> {
                     lifecycle: Arc::clone(&ctx.lifecycle),
                     metrics: Arc::clone(&ctx.metrics),
                     budget: Arc::clone(&ctx.budget),
-                    replica: ctx.storage.replica(),
+                    replica: ctx.replicas(),
                 });
                 let metrics_deadline = ctx.deadline;
                 let serving = hyper_rt::tcp::serve(
@@ -3933,12 +3962,13 @@ impl<S> Daemon<S> {
         let mut peer_queues = Vec::new();
         let mut peer_threads = Vec::new();
         let mut relay_stops = Vec::new();
-        let mut relay_groups: Vec<(ReplicaHandle, u8, u8, &'static str, &'static str)> = Vec::new();
+        let mut relay_groups = Vec::new();
         if let Some(replica) = ctx.storage.replica() {
-            relay_groups.push((replica, RECORDS, CONTROL, "peer", "peer-control"));
+            relay_groups.push((STATE_DB, replica, RECORDS, CONTROL, "peer", "peer-control"));
         }
         if let Some(pg_replica) = ctx.pg_replica() {
             relay_groups.push((
+                POSTGRES_DB,
                 pg_replica,
                 PG_RECORDS,
                 PG_CONTROL,
@@ -3954,7 +3984,7 @@ impl<S> Daemon<S> {
                 .shard_ids()
                 .first()
                 .ok_or_else(|| anyhow!("runtime has no shards"))?;
-            for (replica, log_kind, ctrl_kind, log_label, ctrl_label) in relay_groups {
+            for (db, replica, log_kind, ctrl_kind, log_label, ctrl_label) in relay_groups {
                 let mut routes: BTreeMap<(u64, Route), Arc<PeerQueue>> = BTreeMap::new();
                 for m in peer_members.iter().filter(|m| m.node != node_id) {
                     for (route, kind, label) in [
@@ -3979,13 +4009,15 @@ impl<S> Daemon<S> {
                 runtime
                     .spawn_on(shard0, async move {
                         loop {
-                            let Ok(learned) = replica.outgoing_limits() else {
-                                relay_ctx.lifecycle.mark_fenced();
-                                break;
-                            };
-                            let Ok(room) = replica.outgoing_room() else {
-                                relay_ctx.lifecycle.mark_fenced();
-                                break;
+                            let limits = replica
+                                .outgoing_limits()
+                                .and_then(|learned| Ok((learned, replica.outgoing_room()?)));
+                            let (learned, room) = match limits {
+                                Ok(limits) => limits,
+                                Err(why) => {
+                                    relay_ctx.fence(db, &why);
+                                    break;
+                                }
                             };
                             let Some(drained) = ReplicaDrainReady {
                                 replica: &replica,
@@ -3998,8 +4030,8 @@ impl<S> Daemon<S> {
                             };
                             let out = match drained {
                                 Ok(records) => records,
-                                Err(_) => {
-                                    relay_ctx.lifecycle.mark_fenced();
+                                Err(why) => {
+                                    relay_ctx.fence(db, &why);
                                     break;
                                 }
                             };
@@ -4928,7 +4960,12 @@ fn serve_until_stopping<S>(daemon: Daemon<S>, ready: impl FnOnce(&str)) -> anyho
     let summary = parts.join(" ");
     ready(&summary);
     daemon.wait_until_stopping();
-    let _ = daemon.shutdown()?;
+    let fenced = daemon.ctx.fenced.get().cloned();
+    let stopped = daemon.shutdown();
+    if let Some(why) = fenced {
+        bail!("stopped serving, a replica fenced: {why}");
+    }
+    let _ = stopped?;
     Ok(String::new())
 }
 
@@ -6900,6 +6937,37 @@ fn cli_status(rest: &[String]) -> anyhow::Result<String> {
 #[cfg(test)]
 mod control_tests {
     use super::*;
+
+    /// CP-T1.13 (docs/design/replication.md, "Decision (W38A)"): a daemon whose replica fenced ends
+    /// in a failure naming the database and the cause, so no supervisor takes it for a clean stop.
+    /// Do: serve until a replica fences; and until told to stop, its replica ending with it.
+    /// Expect: the first ends in an error naming both, the second in none.
+    #[cfg(feature = "cli")]
+    #[test]
+    fn a_daemon_that_fenced_ends_in_an_error_naming_why_and_a_stopped_one_in_none() {
+        let served = |stopping: bool, why: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut spec = ServerSpec::local(dir.path().to_path_buf());
+            spec.pg_listen = None;
+            spec.native_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            spec.local_owner = None;
+            spec.install_signals = false;
+            let daemon = Daemon::start_versioned(spec).unwrap();
+            let ctx = Arc::clone(&daemon.ctx);
+            serve_until_stopping(daemon, |_| {
+                if stopping {
+                    ctx.lifecycle.begin_shutdown();
+                }
+                ctx.fence(POSTGRES_DB, &Refusal::Fenced(why.to_owned()));
+            })
+        };
+        let error = served(false, "Database is busy").unwrap_err().to_string();
+        assert!(
+            error.contains(POSTGRES_DB) && error.contains("Database is busy"),
+            "{error}"
+        );
+        assert_eq!(served(true, "replica owner stopped").unwrap(), "");
+    }
 
     /// REV-SQLITE-W3B-R3 P2 #5 (T-T1.3.1, CLAUDE.md §2): an `exec` on the versioned engine with
     /// 500 µs of its deadline left, its statement an insert of a million generated rows. Expect

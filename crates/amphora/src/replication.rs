@@ -2137,7 +2137,19 @@ fn unavailable(e: impl std::fmt::Display) -> Refusal {
     Refusal::Unavailable(e.to_string())
 }
 
+std::thread_local! {
+    /// What [`failed`] was last given on this thread. A [`Fatal`] carries a fixed text only, and the
+    /// replica's owner, whose thread runs its machine, names the cause as it fences.
+    static FAILURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The cause behind this thread's last [`Fatal`], taken.
+pub(crate) fn failure() -> Option<String> {
+    FAILURE.take()
+}
+
 fn failed(e: impl std::fmt::Display) -> Fatal {
+    FAILURE.set(Some(e.to_string()));
     tracing::error!(target: "amphora.replication", event = "machine_failed", error = %e, "replica must reopen from durable state");
     Fatal("Amphora state machine failed; see amphora.replication event")
 }
