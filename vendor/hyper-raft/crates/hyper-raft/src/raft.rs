@@ -549,6 +549,31 @@ impl Fates {
     }
 }
 
+/// How a promise filled (H-R8f), on the owner's clock: its period began at the reading `began`,
+/// the log's last index `from`; the first append past `from` came at a reading, the log's last
+/// index after it beside it (`first`); and the log first reached the promise at `reached`. The
+/// rate is timed from the first append, not from `began`: until it comes the writers may wait on
+/// another member, and that wait is no measure of the rate entries come at. A reading is none
+/// where the owner reads no clock.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Fill {
+    pub(crate) from: u64,
+    pub(crate) began: Option<u64>,
+    pub(crate) first: Option<(Option<u64>, u64)>,
+    pub(crate) reached: Option<u64>,
+}
+impl Fill {
+    /// A fill whose period begins at the reading `now`, the log's last index `last`.
+    fn new(last: u64, now: Option<u64>) -> Self {
+        Self {
+            from: last,
+            began: now,
+            first: None,
+            reached: None,
+        }
+    }
+}
+
 /// What a member keeps for commits on entries held in memory (core step R-8, `docs/raft.md` §3.7).
 /// Unused, and empty, in a group whose owner states no fates, except that a member whose hard
 /// state names a promise its log does not reach opens marked through it, whatever its owner
@@ -563,14 +588,25 @@ pub(crate) struct HeldCommit {
     /// wrote it was taken.
     pub(crate) durable: (Lost, u64),
     /// The promises of the hard states taken to write and not yet durable, by the number of their
-    /// `Ready`, with the log's last index when each was taken, in order; at most the readies in
-    /// flight. A held answer leaves only for entries every one of them covers, and the durable one.
-    pub(crate) pending: VecDeque<(u64, Lost, u64)>,
+    /// `Ready`, with their fills from the log's last index and the clock when each was taken, in
+    /// order; at most the readies in flight. A held answer leaves only for entries every one of
+    /// them covers, and the durable one.
+    pub(crate) pending: VecDeque<(u64, Lost, Fill)>,
+    /// The durable promise's fill from the log's last index and the clock as it became durable:
+    /// the entries under it after that came while answers flowed.
+    pub(crate) serving: Fill,
+    /// The owner's monotonic clock in nanoseconds as last read ([`Raft::set_lease_clock`]), none
+    /// where it reads none: it times fills, a measure of the reach and never of safety.
+    pub(crate) now: Option<u64>,
     /// How far past its log a promise reaches, measured as a promise becomes durable: at least as
     /// far as the log ran while the promise before served, from where it was when that one was
-    /// taken; doubled where the log reached the promise before (it held answers back, so what
-    /// came is less than would have: TCP's slow start, RFC 5681 §3.1, probing what a measure of
-    /// the limited rate cannot show). It never shrinks while entries come: where the log fell
+    /// taken. Where the log reached the promise before, it held answers back, so what came is
+    /// less than would have: the reach is then the greater of twice itself (TCP's slow start,
+    /// RFC 5681 §3.1) and what the period would have brought at the rate a promise's entries came
+    /// before the log reached it, timed on the owner's clock (H-R8f): the bandwidth-delay product
+    /// that slow start probes for one doubling a period. The owner's tick follows its flushes
+    /// (amphora's `database/pace.rs`), so only a clock finer than a tick times that rate (W33A).
+    /// It never shrinks while entries come: where the log fell
     /// short of the promise, a write held up elsewhere (another member's flush, the leader's)
     /// came late here too, so what came is that stall, not the rate the next period brings
     /// (H-R8b′). A quiet spell halves it, as TCP halves the window of a sender idle for a
@@ -4707,6 +4743,7 @@ impl<S: Storage> Raft<S> {
                 // It holds them in memory now: said at once (R-8), as far as its promises cover
                 // them, its durable answer after.
                 self.held_commit.through = self.held_commit.through.max(last);
+                self.held_reached(last);
                 self.held_commit.taken = true;
                 self.held_commit.untaken = 0;
                 self.held_commit.idle = false;
@@ -5524,10 +5561,57 @@ impl<S: Storage> Raft<S> {
             .pending
             .try_reserve(1)
             .map_err(|_| Error::Memory)?;
+        let fill = Fill::new(last, self.held_commit.now);
         self.held_commit
             .pending
-            .push_back((number, self.held_commit.promise, last));
+            .push_back((number, self.held_commit.promise, fill));
         Ok(())
+    }
+    /// The log reached `last`: each fill, the durable promise's and those of the promises out,
+    /// takes its first append now if it has none, and each promise of this term the log reaches
+    /// first now is reached at the clock's reading.
+    fn held_reached(&mut self, last: u64) {
+        let (term, now) = (self.term, self.held_commit.now);
+        let held = &mut self.held_commit;
+        let fills = std::iter::once((held.durable.0, &mut held.serving)).chain(
+            held.pending
+                .iter_mut()
+                .map(|(_, promise, fill)| (*promise, fill)),
+        );
+        for (promise, fill) in fills {
+            if fill.first.is_none() && last > fill.from {
+                fill.first = Some((now, last));
+            }
+            if fill.reached.is_none() && promise.term == term && last >= promise.index {
+                fill.reached = now;
+            }
+        }
+    }
+    /// What the period from `fill.began` to `now` brings at the rate the entries under `promise`
+    /// came as it filled: those after its first append, through it, until the log reached it.
+    /// None (zero) for a promise of another term, one not reached, one the first append reached,
+    /// or a clock that read none, stood still or ran back; at most the entries a member holds
+    /// unpersisted ([`Limits::unstable_entries`]), past which no promise is reached before it is
+    /// written.
+    fn held_brought(&self, promise: Lost, fill: Fill, now: Option<u64>) -> u64 {
+        let (Some(began), Some((Some(at), after)), Some(reached), Some(now)) =
+            (fill.began, fill.first, fill.reached, now)
+        else {
+            return 0;
+        };
+        if promise.term != self.term {
+            return 0;
+        }
+        let filled = promise.index.saturating_sub(after);
+        let (Some(took), Some(period)) = (reached.checked_sub(at), now.checked_sub(began)) else {
+            return 0;
+        };
+        let brought = u128::from(filled)
+            .checked_mul(u128::from(period))
+            .and_then(|product| product.checked_div(u128::from(took)))
+            .unwrap_or(0);
+        let held = u64::try_from(self.config.limits.unstable_entries).unwrap_or(LAST);
+        u64::try_from(brought).unwrap_or(LAST).min(held)
     }
     /// The writes through `number` are durable: the promise of the last of them is the durable
     /// one, and what it covers is answered for at once. The reach of the next is measured
@@ -5540,21 +5624,29 @@ impl<S: Storage> Raft<S> {
             }
             became = self.held_commit.pending.pop_front();
         }
-        let Some((_, promise, base)) = became else {
+        let Some((_, promise, fill)) = became else {
             return Ok(());
         };
-        let served = std::mem::replace(&mut self.held_commit.durable, (promise, base));
-        let last = self.log.last_index()?;
+        let (last, now) = (self.log.last_index()?, self.held_commit.now);
+        let served = std::mem::replace(&mut self.held_commit.durable, (promise, fill.from));
+        let serving = std::mem::replace(&mut self.held_commit.serving, Fill::new(last, now));
         // Only a member that answers for memory states a promise past its log, so only its
         // periods measure the reach: a leader's own writes, which no promise serves, teach none.
         if last > served.1 && self.answers_held() {
             let came = last.saturating_sub(served.1);
             // The log reached what the promise that served covered: answers waited on it, and
             // what came is what that let come. Where it did not, what came is no measure of the
-            // next period (`HeldCommit::ahead`), and the reach stands.
+            // next period (`HeldCommit::ahead`), and the reach stands. Each rate is timed from a
+            // fill's first append (`Fill`), over a period that began as the served promise became
+            // durable, or, for the one durable now where the log reached it while it was written,
+            // as it was taken.
             let reached = served.0.term != self.term || last >= served.0.index;
             let grown = if reached {
-                self.held_commit.ahead.saturating_mul(2)
+                self.held_commit
+                    .ahead
+                    .saturating_mul(2)
+                    .max(self.held_brought(served.0, serving, now))
+                    .max(self.held_brought(promise, fill, now))
             } else {
                 self.held_commit.ahead
             };
@@ -5904,10 +5996,13 @@ impl<S: Storage> Raft<S> {
     pub(crate) fn has_answers_now(&self) -> bool {
         self.has_held_answers() || !self.beat_answers.is_empty()
     }
-    /// Feeds the monotonic clock `now_ns` (nanoseconds) for opt-in `LeaseRead`.
-    /// No-op when `Config::lease_read` is `None`. If `now_ns` regresses below a previously
-    /// observed reading, all leader lease state is immediately revoked until the clock catches up.
+    /// Feeds the monotonic clock `now_ns` (nanoseconds) for opt-in `LeaseRead`, and for the
+    /// fills that measure the reach of held promises (R-8, `HeldCommit::ahead`), which never
+    /// count on it for safety. The lease part is a no-op when `Config::lease_read` is `None`. If
+    /// `now_ns` regresses below a previously observed reading, all leader lease state is
+    /// immediately revoked until the clock catches up.
     pub fn set_lease_clock(&mut self, now_ns: u64) {
+        self.held_commit.now = Some(now_ns);
         let Some(lease) = self.lease.as_deref_mut() else {
             return;
         };

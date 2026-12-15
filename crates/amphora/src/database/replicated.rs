@@ -5777,8 +5777,11 @@ impl<F: BlockFile + 'static> Actor<F> {
         let mut output = Output::default();
         let nanos = self.now()?;
         let (began, applying) = ((self.clock)(), self.replica.machine().applied_bytes());
-        // This drive takes what was asked of a drive so far; what comes after it asks again.
+        // This drive takes what was asked of a drive so far; what comes after it asks again. The
+        // writes it takes and those it finds durable are timed on the lease clock, as the appends
+        // its steps take are: the fills that measure a held promise's reach (H-R8f).
         self.driving = false;
+        self.replica.set_lease_clock((self.control.lease_clock)());
         self.replica
             .replicate(nanos, &self.waker, &mut output)
             .map_err(raft_error)?;

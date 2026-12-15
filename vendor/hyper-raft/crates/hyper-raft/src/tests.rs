@@ -5538,6 +5538,172 @@ fn a_period_that_brought_few_entries_never_shrinks_the_reach_while_entries_come(
     persist(&mut node, &seventh);
 }
 
+/// The held answers among `messages`, by index.
+fn held_of(messages: &[Message]) -> Vec<u64> {
+    messages
+        .iter()
+        .filter(|message| message.held)
+        .map(|message| message.index)
+        .collect()
+}
+
+/// The reached period of `a_period_that_brought_few_entries_never_shrinks_the_reach_while_entries_come`
+/// with the owner's clock read at `at` (none: no clock read): as the promise of 8 (stated at 6)
+/// becomes durable, as entry 7 comes and the promise of 15 is taken, as entries 8 and 9 come (8
+/// reaches the promise) and the promise of 17 is taken, and as both become durable. The node,
+/// and the write that entry 10 brings.
+fn reached_period_timed(at: Option<[u64; 4]>) -> (RawNode<Memory>, Issued) {
+    let clock = |node: &mut RawNode<Memory>, reading: usize| {
+        if let Some(at) = at {
+            node.set_lease_clock(at[reading]);
+        }
+    };
+    let mut node = follower_with(apart(2));
+    node.step(append_of_two(4)).unwrap();
+    let first = issue(&mut node);
+    node.step(append_of_two(5)).unwrap();
+    let second = issue(&mut node);
+    persist(&mut node, &first);
+    node.step(append_of_two(6)).unwrap();
+    let third = issue(&mut node);
+    assert_eq!(promise_of(third.2), Some((8, 2)));
+    persist(&mut node, &second);
+    clock(&mut node, 0);
+    persist(&mut node, &third);
+    clock(&mut node, 1);
+    node.step(append_of_two(7)).unwrap();
+    assert_eq!(held_of(&node.messages_now()), vec![7]);
+    let fourth = issue(&mut node);
+    assert_eq!(promise_of(fourth.2), Some((15, 2)));
+    clock(&mut node, 2);
+    node.step(append_of_two(8)).unwrap();
+    assert_eq!(held_of(&node.messages_now()), vec![8]);
+    node.step(append_of_two(9)).unwrap();
+    assert!(!held_of(&node.messages_now()).contains(&9), "9 is past 8");
+    let fifth = issue(&mut node);
+    clock(&mut node, 3);
+    persist(&mut node, &fourth);
+    persist(&mut node, &fifth);
+    node.step(append_of_two(10)).unwrap();
+    let sixth = issue(&mut node);
+    (node, sixth)
+}
+
+/// R-8 (H-R8f, CP-T1.8, AC-T1.8.5): a period whose promise the log reached early grows the reach
+/// to what the period would have brought at the rate the promise's entries came, timed on the
+/// owner's clock, in one write, where doubling alone waits a write for each step: nine groups on
+/// one drive spent their whole measured window doubling (W33A). Do: the promise of 8 becomes
+/// durable with the log at 6; entry 7 comes 0.25 ms later and 8, reaching it, 0.25 ms after 7;
+/// the next promise becomes durable 150 ms after it did. Expect: the reach is 1 × 150 / 0.25 =
+/// 600 where doubling gave 16, so entry 10 states the promise of 610, and every append through
+/// 610 is answered from memory once it is durable, and 611 is not.
+#[test]
+fn a_promise_reached_early_in_its_period_grows_the_reach_to_what_the_period_brings_at_its_rate() {
+    const AT: u64 = 1_000_000_000;
+    let at = [AT, AT + 250_000, AT + 500_000, AT + 150_000_000];
+    let (mut node, sixth) = reached_period_timed(Some(at));
+    assert_eq!(
+        promise_of(sixth.2),
+        Some((610, 2)),
+        "1 entry in 0.25 ms of a 150 ms period: it brings 600"
+    );
+    persist(&mut node, &sixth);
+    for index in 11..=610 {
+        node.step(append_of_two(index)).unwrap();
+        assert_eq!(
+            held_of(&node.messages_now()),
+            vec![index],
+            "{index} is under the durable promise of 610"
+        );
+    }
+    node.step(append_of_two(611)).unwrap();
+    assert!(
+        !held_of(&node.messages_now()).contains(&611),
+        "611 is past the durable promise of 610: its answer waits"
+    );
+}
+
+/// R-8 (H-R8f): where no clock times the fill, or it times none, the reach is slow start's
+/// alone, and a fill as slow as its period measures no more than came. Do: run the reached
+/// period with no clock read, a clock that stands still, one that runs back before the promise
+/// of 15 is durable, and one that times entries 7 and 8 coming over the whole 150 ms period.
+/// Expect: each doubles the reach of 8 to 16 (`1 × 150 / 75 = 2` entries for the slow fill), so
+/// entry 10 states the promise of 26, as with no clock at all.
+#[test]
+fn a_fill_no_clock_times_or_as_slow_as_its_period_leaves_the_reach_to_slow_start() {
+    const AT: u64 = 1_000_000_000;
+    let schedules = [
+        ("no clock", None),
+        ("a clock standing still", Some([AT; 4])),
+        (
+            "a clock running back",
+            Some([AT, AT + 250_000, AT + 500_000, AT - 1]),
+        ),
+        (
+            "a fill as slow as its period",
+            Some([AT, AT + 75_000_000, AT + 150_000_000, AT + 150_000_000]),
+        ),
+    ];
+    for (schedule, at) in schedules {
+        let (_, sixth) = reached_period_timed(at);
+        assert_eq!(promise_of(sixth.2), Some((26, 2)), "{schedule}");
+    }
+}
+
+/// R-8 (H-R8f): a promise the log reached while its own write was out grows the reach as it
+/// becomes durable, over the period from its taking: a member whose reach is below the writes its
+/// leader has out reaches each promise before it is written, so a measure of its service alone
+/// would leave it doubling. Do: take the promise of 15 with the log at 7, 10 ms after the promise
+/// of 8 became durable; entry 8 comes 0.1 ms after the taking, and 9 to 15 0.3 ms after 8; it
+/// becomes durable 170 ms after the promise of 8 did. Expect: the reach is 7 × 160 / 0.3 = 3,733
+/// (the promise of 8 brought 1 × 170 / 0.1 = 1,700 from entry 7, its first, to 8; doubling 16),
+/// so entry 16 states the promise of 3,749, and every append through it is answered from memory
+/// once it is durable.
+#[test]
+fn a_promise_reached_while_written_grows_the_reach_from_its_taking() {
+    const AT: u64 = 1_000_000_000;
+    let mut node = follower_with(apart(2));
+    node.step(append_of_two(4)).unwrap();
+    let first = issue(&mut node);
+    node.step(append_of_two(5)).unwrap();
+    let second = issue(&mut node);
+    persist(&mut node, &first);
+    node.step(append_of_two(6)).unwrap();
+    let third = issue(&mut node);
+    assert_eq!(promise_of(third.2), Some((8, 2)));
+    persist(&mut node, &second);
+    node.set_lease_clock(AT);
+    persist(&mut node, &third);
+    node.set_lease_clock(AT + 10_000_000);
+    node.step(append_of_two(7)).unwrap();
+    let fourth = issue(&mut node);
+    assert_eq!(promise_of(fourth.2), Some((15, 2)));
+    node.set_lease_clock(AT + 10_100_000);
+    node.step(append_of_two(8)).unwrap();
+    node.set_lease_clock(AT + 10_400_000);
+    for index in 9..=15 {
+        node.step(append_of_two(index)).unwrap();
+    }
+    node.set_lease_clock(AT + 170_000_000);
+    persist(&mut node, &fourth);
+    node.step(append_of_two(16)).unwrap();
+    let fifth = issue(&mut node);
+    assert_eq!(
+        promise_of(fifth.2),
+        Some((3_749, 2)),
+        "7 entries in 0.3 ms of 160 ms: a period brings 3,733"
+    );
+    persist(&mut node, &fifth);
+    for index in 17..=3_749 {
+        node.step(append_of_two(index)).unwrap();
+        assert_eq!(
+            held_of(&node.messages_now()),
+            vec![index],
+            "{index} is under the durable promise of 3,749"
+        );
+    }
+}
+
 /// H-R8b′ (REV-L131-L133 P3 #2): only a follower that answers for memory states a promise past
 /// its log, so only its periods measure the reach. Do: make seventy of a fated leader's own
 /// proposals durable, one write at a time. Expect: its reach stays none, where each write had

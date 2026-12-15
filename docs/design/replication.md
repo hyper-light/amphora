@@ -5489,13 +5489,79 @@ or measured in W29A (see the lane report); the rule above needs no new measure.
     Three groups writing fresh keys for an 8 s window, twice, ran at 20,836 and 20,365 commits/s (166,702 and 163,006
     commits, p99 3.4-3.5 ms) with no unknown outcome and no election after setup (`n3_light_8s_{1,2}.log`).
   - *Open: a choice about the guarantee, or about the test.* The contended flush every follower owes after a quiet
-    spell, before it answers from memory, remains: 156-690 ms at 27 logs on one drive, about 10 ms at 3, and each
-    doubling of the reach after it waits another. Lifting it means keeping a promise past the log through a quiet
+    spell, before it answers from memory, remains: 156-690 ms at 27 logs on one drive, about 10 ms at 3, and the
+    reach after it grows by the rate its fills measure (H-R8f, below), one write at a time. Lifting it means keeping a promise past the log through a quiet
     spell, which a whole-site power loss while quiet would turn into marks. That is a decision about that
     guarantee, not a bug fix. Measuring nine groups only after the reach settles needs a longer warm-up or window,
     a decision about what the test measures.
   `replicated:128` is open: its runs all fell below base's median, and fewer entries per append once the window no
   longer waits a flush could cost it; counting appends per write at `w=128` on both arms would settle it.
+
+### H-R8f: a reach grows to what a period brings at its timed rate (W34A, hyper-raft patch 0048)
+
+**What was wrong.** Where the log reached the promise that served, `held_durable` only doubled the reach (H-R8b′'s
+`grown`). In a closed loop the writers stop at the promise, so a reached period brings the promise and the few writes
+out past it, and slow start grows the reach one doubling per durable write. At 27 logs on one drive each write waits
+44-280 ms behind the others' `F_FULLFSYNC`s, so nine groups' followers spent `multi_raft_scale`'s whole 600 ms window
+doubling (W33A, above). W33A's rate timed in owner ticks failed because the owner paces its ticks by the flushes it
+measures (`database/pace.rs`): a contended period spans one or two ticks, and that rate comes out at the doubling.
+
+**The rule.** Each promise keeps a fill (`Fill`, hyper-raft `raft.rs`), on the owner's clock: when its period began,
+when the first append under it came (and the log's end after it), and when the log first reached it.
+- A promise out begins its period when its `Ready` is taken (`held_taken`); the durable promise begins its period as it
+  becomes durable (`held_durable`).
+- The first append past the log's end at the period's start starts the fill's timing, and an append that brings the
+  log to a promise of this term marks it reached (`held_reached`). The rate is timed from that first append, not
+  from the period's start: until it comes, the writers may be waiting on another member's flush, and that wait is
+  no measure of the rate entries come at.
+- Where the log reached the promise that served, the reach is the greater of twice itself and what the period would
+  have brought at the rate a promise filled, `filled × period / took` (`held_brought`): the served promise over its
+  service, and the promise durable now, where the log reached it while its write was out, over the time since its
+  taking. That is the bandwidth-delay product the doubling probes for.
+- At most `Limits::unstable_entries`: a member holds no more entries not yet durable, so a promise past that is never
+  reached before it is written.
+- The clock is the lease clock the owner already reads before each step (`clocked`). The owner now also reads it
+  before each drive (`run_step`), whose `Replica::replicate` takes the writes and finds them durable.
+
+No constant is picked: the rate and the period are measured on the clock, and the cap is the member's own bound.
+
+**Why it holds.**
+- *Safety never reads the clock.* A held answer still leaves only for entries every promise out covers, the durable
+  one and those taken and not yet durable (`held_cover`). The clock only sizes how far the next promise states.
+- *Nothing measured, nothing grown.* No clock (hyper-sim feeds none), a clock that stands still or runs back, or a
+  promise of another term measures nothing, and the reach is slow start's alone, as before.
+- *A slow fill measures no more than came.* A promise filled over its whole period projects what came, so steady low
+  rates keep the reach they had (one entry a period projects one).
+- *H-R8b′'s bounds hold.* The reach is still what a period showed, now timed. A whole-site power loss loses at most
+  what arrived within the reach, and only arrived entries can be acknowledged. The mark after a crash reaches the
+  durable promise, which stands as far past the log as the measured rate would have carried it in one period: about
+  as far as its log could have (`refresh_held_promise`), the bound seed 2 of the crash campaign needs.
+
+**Evidence.**
+- hyper-raft test `a_promise_reached_early_in_its_period_grows_the_reach_to_what_the_period_brings_at_its_rate`:
+  entry 7 comes 0.25 ms after the promise of 8 became durable, and 8, reaching it, 0.25 ms after 7; the next promise
+  becomes durable 150 ms after it did. The reach is `1 × 150 / 0.25 = 600`, so entry 10 states the promise of 610.
+  Every append through 610 is then answered from memory, and 611 waits. Red on the old rule: 26, the doubling
+  (`~/.astack/amphora/logging/metrics/w34a_hr8f_ns_reach/red-run.log`).
+- hyper-raft test `a_promise_reached_while_written_grows_the_reach_from_its_taking`: entry 8 comes 0.1 ms after the
+  promise of 15 is taken, and 9-15, reaching it, 0.3 ms after 8; it becomes durable 160 ms after its taking. The reach
+  is `7 × 160 / 0.3 = 3,733`, so entry 16 states the promise of 3,749. Red on the old rule: 32.
+- hyper-raft test `a_fill_no_clock_times_or_as_slow_as_its_period_leaves_the_reach_to_slow_start`: no clock, a clock
+  standing still, one running back, and a fill as slow as its period each leave the doubling (26).
+- *Measured: a fill timed from its period's start passed 2 of 5.* The first build timed each fill from its period's
+  start. `multi_raft_horizontal_scaling_n_1_3_9_18`, release, load 2.1-6.6 (`scale_{1,2,3}.log`,
+  `scale_diag_{1,2}.log`): nine groups ran 5,162, 9,387, 3,152, 5,442 and 2,235 commits/s against one group's
+  7,488, 5,975, 5,623, 5,159 and 6,512 (W32A and W33A: 1,893-3,905, 0 of 6). An in-memory trace of each follower's
+  `held_durable`, dumped after the run (`with-diag-full.diff`, `diag_1/summary_n9.txt`), showed the window opening
+  while most followers' reach was 8-96, and their fills slow: two entries in 11-90 ms of a 44-376 ms period. A fill
+  timed from its period's start counts the time its writers waited on the other follower's flush, so it measured
+  the pair's stalled rate and projected little more than the doubling. The rule above times from the first append.
+- *Measured: the rule above passed 1 of 3.* Release, load 5.3-6.4 from other work on the host (`scaleb_{1,2,3}.log`):
+  nine groups 4,628, 10,075 and 4,179 commits/s against one group's 6,299, 6,881 and 5,563, p99 124-197 ms. Over
+  both builds nine groups beat one in 3 of 8 runs and ran 2,235-10,075 commits/s, where W32A and W33A saw 0 of 6
+  and 1,893-3,905. The reach now grows within a few contended flushes, not one doubling per flush, but the window
+  still opens with followers whose reach is short, and p99 at about one contended flush says writers still wait
+  one there. Open, with the choice H-R8e's last item states: what the test measures, or the guarantee.
 
 ### Falsified by
 
