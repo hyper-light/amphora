@@ -73,7 +73,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use amphora_api::replication::{
-    Durability, Fates, MemberChange, QuorumPolicy, ReplicaConfig, Route,
+    Durability, Fates, MemberChange, Outbound, QuorumPolicy, ReplicaConfig, Route,
 };
 use amphora_api::{Refusal, Statement, Value};
 use anyhow::{Context, anyhow, bail, ensure};
@@ -87,7 +87,9 @@ use crate::OutgoingBound;
 use crate::daemon::DaemonStopError;
 #[cfg(feature = "cli")]
 use crate::daemon::runtime_config;
-use crate::database::replicated::{DirectPush, OutboundSink, PeerDrainSample};
+use crate::database::replicated::{
+    CONTROL_RECORD_BYTES, DirectPush, OutboundSink, PeerDrainSample,
+};
 use crate::database::{Database, LogDisk};
 use crate::lifecycle::{Lifecycle, LifecycleState, graceful_shutdown};
 #[cfg(feature = "cli")]
@@ -692,35 +694,84 @@ pub(crate) enum PeerPushOutcome {
     Closed,
 }
 
+/// The bytes one replica's peer queues hold together: each record's, from before its queue takes it
+/// until its sender is done with it (MB.1). No queue's own limits bound their sum, for an empty queue
+/// takes a record of any length.
+#[derive(Default)]
+pub(crate) struct PeerRoom(AtomicU64);
+
+impl PeerRoom {
+    /// Takes `bytes` more if they `fit` beside what is held, and answers whether they did.
+    fn take(&self, bytes: u64, fit: impl Fn(u64) -> bool) -> bool {
+        self.0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                fit(held).then(|| held.saturating_add(bytes))
+            })
+            .is_ok()
+    }
+
+    fn give(&self, bytes: u64) {
+        let _ = self
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                Some(held.saturating_sub(bytes))
+            });
+    }
+
+    fn held(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// Event-driven outbound peer queue dynamically bounded by the replica's learned drain limits
 /// ([`OutgoingBound`]) and process queue memory room, replacing any fixed message constant.
 #[derive(Default)]
 struct PeerQueueState {
     messages: VecDeque<QueuedPeerRecord>,
     bytes: u64,
+    /// Bytes and records its sender took and is not done with yet.
+    sending: (u64, u64),
     closed: bool,
+    /// The owner is to be rung when the sender is next done with a batch.
+    resend_armed: bool,
     busy_since: Option<Instant>,
+    /// Bytes and records written to the peer's socket since the owner last looked.
     drained_bytes: u64,
     drained_messages: u64,
     drained_busy_ns: u64,
 }
 
+impl PeerQueueState {
+    /// The bytes and records held, waiting or with the sender.
+    fn held(&self) -> (u64, u64) {
+        let waiting = u64::try_from(self.messages.len()).unwrap_or(u64::MAX);
+        (
+            self.bytes.saturating_add(self.sending.0),
+            waiting.saturating_add(self.sending.1),
+        )
+    }
+
+    /// Drops the oldest waiting record raft sends again, its bytes given back to `room`; whether
+    /// there was one.
+    fn evict(&mut self, room: &PeerRoom) -> bool {
+        let oldest = self.messages.iter().position(|rec| rec.sheddable);
+        let Some(evicted) = oldest.and_then(|at| self.messages.remove(at)) else {
+            return false;
+        };
+        let len = u64::try_from(evicted.bytes.len()).unwrap_or(u64::MAX);
+        self.bytes = self.bytes.saturating_sub(len);
+        room.give(len);
+        self.resend_armed = true;
+        true
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct PeerQueue {
     state: Mutex<PeerQueueState>,
     ready: Condvar,
-    resend_armed: AtomicBool,
+    room: Arc<PeerRoom>,
     on_resend: Option<Arc<dyn Fn() + Send + Sync>>,
-}
-
-impl Default for PeerQueue {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(PeerQueueState::default()),
-            ready: Condvar::new(),
-            resend_armed: AtomicBool::new(false),
-            on_resend: None,
-        }
-    }
 }
 
 impl PeerQueue {
@@ -729,17 +780,34 @@ impl PeerQueue {
         Arc::new(Self::default())
     }
 
-    pub(crate) fn with_wake(wake: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
+    /// A queue whose records hold `room`, which its replica's other queues hold too.
+    pub(crate) fn with_wake(wake: Arc<dyn Fn() + Send + Sync>, room: &Arc<PeerRoom>) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(PeerQueueState::default()),
-            ready: Condvar::new(),
-            resend_armed: AtomicBool::new(false),
+            room: Arc::clone(room),
             on_resend: Some(wake),
+            ..Self::default()
         })
     }
 
+    /// Rings the owner when the sender is next done with a batch. Armed under the lock a batch is
+    /// finished under, so an owner that arms and then looks at what is held never misses the room a
+    /// batch leaves: it sees it, or is rung for it.
     pub(crate) fn arm_resend_wake(&self) {
-        self.resend_armed.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.resend_armed = true;
+        }
+    }
+
+    /// Drops waiting records raft sends again, oldest first, until `enough`; how many.
+    fn evict_until(&self, enough: impl Fn() -> bool) -> u64 {
+        let Ok(mut guard) = self.state.lock() else {
+            return 0;
+        };
+        let mut evicted = 0u64;
+        while !enough() && guard.evict(&self.room) {
+            evicted = evicted.saturating_add(1);
+        }
+        evicted
     }
 
     /// Enqueues `bytes` using Raft's `sheddable` classification:
@@ -749,6 +817,9 @@ impl PeerQueue {
     ///   never shed below `hard_bytes`; evicts older sheddable records first and admits up to the
     ///   replica's `MemoryBudget`-derived `hard_bytes` share so sent-once RPCs are not lost under
     ///   concurrent follower load.
+    ///
+    /// The caller took the record's bytes from the queue's [`PeerRoom`], and gives them back unless
+    /// it is queued. A record shed or evicted arms the resend wake.
     pub(crate) fn try_push_classified(
         &self,
         bytes: Vec<u8>,
@@ -770,6 +841,7 @@ impl PeerQueue {
             let within_bytes =
                 guard.messages.is_empty() || guard.bytes.saturating_add(len) <= byte_limit;
             if !within_messages || !within_bytes {
+                guard.resend_armed = true;
                 return PeerPushOutcome::Shed;
             }
             if guard.busy_since.is_none() {
@@ -785,14 +857,10 @@ impl PeerQueue {
         }
         let mut evicted = 0u64;
         while guard.messages.len() >= msg_limit || guard.bytes.saturating_add(len) > byte_limit {
-            let Some(pos) = guard.messages.iter().position(|rec| rec.sheddable) else {
+            if !guard.evict(&self.room) {
                 break;
-            };
-            if let Some(removed) = guard.messages.remove(pos) {
-                let removed_len = u64::try_from(removed.bytes.len()).unwrap_or(u64::MAX);
-                guard.bytes = guard.bytes.saturating_sub(removed_len);
-                evicted = evicted.saturating_add(1);
             }
+            evicted = evicted.saturating_add(1);
         }
         let hard_limit = hard_bytes.max(byte_limit);
         if !guard.messages.is_empty() && guard.bytes.saturating_add(len) > hard_limit {
@@ -811,54 +879,68 @@ impl PeerQueue {
     }
 
     /// Waits event-driven for up to `max_records` queued records, returning `false` once closed
-    /// and drained (or poisoned). Keeps the busy interval active across the socket write until a
-    /// subsequent poll observes an empty queue, so drain-rate learning reflects actual socket
-    /// delivery time.
+    /// and drained (or poisoned). The queue holds them still, until [`Self::finish_batch`]. Keeps
+    /// the busy interval active across the socket write until a subsequent poll observes an empty
+    /// queue, so drain-rate learning reflects actual socket delivery time.
     pub(crate) fn pop_batch(&self, out: &mut Vec<Vec<u8>>, max_records: usize) -> bool {
         out.clear();
         let take_limit = max_records.max(1);
-        let popped = {
-            let Ok(mut guard) = self.state.lock() else {
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        loop {
+            if !guard.messages.is_empty() {
+                while out.len() < take_limit {
+                    let Some(rec) = guard.messages.pop_front() else {
+                        break;
+                    };
+                    let len = u64::try_from(rec.bytes.len()).unwrap_or(u64::MAX);
+                    guard.bytes = guard.bytes.saturating_sub(len);
+                    guard.sending.0 = guard.sending.0.saturating_add(len);
+                    guard.sending.1 = guard.sending.1.saturating_add(1);
+                    out.push(rec.bytes);
+                }
+                return true;
+            }
+            if let Some(since) = guard.busy_since.take() {
+                let elapsed = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                guard.drained_busy_ns = guard.drained_busy_ns.saturating_add(elapsed);
+            }
+            if guard.closed {
+                return false;
+            }
+            let Ok(next) = self.ready.wait(guard) else {
                 return false;
             };
-            loop {
-                if !guard.messages.is_empty() {
-                    while out.len() < take_limit {
-                        let Some(rec) = guard.messages.pop_front() else {
-                            break;
-                        };
-                        let len = u64::try_from(rec.bytes.len()).unwrap_or(u64::MAX);
-                        guard.bytes = guard.bytes.saturating_sub(len);
-                        guard.drained_bytes = guard.drained_bytes.saturating_add(len);
-                        guard.drained_messages = guard.drained_messages.saturating_add(1);
-                        out.push(rec.bytes);
-                    }
-                    break true;
-                }
-                if let Some(since) = guard.busy_since.take() {
-                    let elapsed = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    guard.drained_busy_ns = guard.drained_busy_ns.saturating_add(elapsed);
-                }
-                if guard.closed {
-                    break false;
-                }
-                let Ok(next) = self.ready.wait(guard) else {
-                    break false;
-                };
-                guard = next;
-            }
-        };
-        if popped
-            && self.resend_armed.load(Ordering::Relaxed)
-            && self.resend_armed.swap(false, Ordering::AcqRel)
-            && let Some(wake) = &self.on_resend
-        {
-            wake();
+            guard = next;
         }
-        popped
     }
 
-    /// Reads and resets drained byte/message/busy-time counters plus current held bytes/messages.
+    /// The sender is done with the `batch` it took: its bytes are freed and their room given back,
+    /// and the owner rung if it asked to be. Only a batch `sent`, written to the peer's socket,
+    /// counts as drained; one lost to a failed dial or an open breaker says nothing of how fast the
+    /// peer's link carries.
+    pub(crate) fn finish_batch(&self, batch: &mut Vec<Vec<u8>>, sent: bool) {
+        batch.clear();
+        let ring = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            let (bytes, messages) = std::mem::take(&mut guard.sending);
+            if sent {
+                guard.drained_bytes = guard.drained_bytes.saturating_add(bytes);
+                guard.drained_messages = guard.drained_messages.saturating_add(messages);
+            }
+            self.room.give(bytes);
+            std::mem::take(&mut guard.resend_armed)
+        };
+        if ring && let Some(wake) = &self.on_resend {
+            wake();
+        }
+    }
+
+    /// Reads and resets drained byte/message/busy-time counters plus current held bytes/messages
+    /// ([`Self::held`]).
     pub(crate) fn take_drain_sample(&self) -> (u64, u64, u64, u64, u64) {
         let Ok(mut guard) = self.state.lock() else {
             return (0, 0, 0, 0, 0);
@@ -873,19 +955,13 @@ impl PeerQueue {
         let bytes = std::mem::take(&mut guard.drained_bytes);
         let msgs = std::mem::take(&mut guard.drained_messages);
         let busy_ns = std::mem::take(&mut guard.drained_busy_ns);
-        let held_bytes = guard.bytes;
-        let held_msgs = u64::try_from(guard.messages.len()).unwrap_or(u64::MAX);
+        let (held_bytes, held_msgs) = guard.held();
         (bytes, msgs, busy_ns, held_bytes, held_msgs)
     }
 
+    /// The bytes and records the queue holds, waiting or with its sender.
     pub(crate) fn held(&self) -> (u64, u64) {
-        let Ok(guard) = self.state.lock() else {
-            return (0, 0);
-        };
-        (
-            guard.bytes,
-            u64::try_from(guard.messages.len()).unwrap_or(u64::MAX),
-        )
+        self.state.lock().map_or((0, 0), |guard| guard.held())
     }
 
     pub(crate) fn close(&self) {
@@ -900,6 +976,8 @@ impl PeerQueue {
 /// eliminating intermediate shard or OS relay tasks (`W44B`).
 pub(crate) struct PeerRoutesSink {
     routes: BTreeMap<(u64, Route), Arc<PeerQueue>>,
+    /// What `routes`' queues hold together.
+    room: Arc<PeerRoom>,
     peer_ids: Vec<u64>,
     group_route_count: usize,
     total_route_count: usize,
@@ -911,9 +989,11 @@ pub(crate) struct PeerRoutesSink {
 }
 
 impl PeerRoutesSink {
+    /// A sink into `routes`, every queue of them made with `room`. The process's replicas share the
+    /// memory budget's room by their routes, `total_route_count` of them all.
     pub(crate) fn new(
         routes: BTreeMap<(u64, Route), Arc<PeerQueue>>,
-        group_route_count: usize,
+        room: Arc<PeerRoom>,
         total_route_count: usize,
         cut: Option<Arc<AtomicBool>>,
         log_target: &'static str,
@@ -922,11 +1002,13 @@ impl PeerRoutesSink {
     ) -> Self {
         let mut peer_ids: Vec<u64> = routes.keys().map(|(id, _)| *id).collect();
         peer_ids.dedup();
+        let group_route_count = routes.len().max(1);
         Self {
             routes,
+            room,
             peer_ids,
-            group_route_count: group_route_count.max(1),
-            total_route_count: total_route_count.max(1),
+            group_route_count,
+            total_route_count: total_route_count.max(group_route_count),
             cut,
             log_target,
             on_shed,
@@ -940,58 +1022,138 @@ impl PeerRoutesSink {
             q.close();
         }
     }
+
+    /// This replica's share of `room`, the memory budget's room for queues, which each replica of
+    /// the process reads whole. Two replicas' shares are the half a wire record is bounded by
+    /// (`wire_room`), so a share holds any one record.
+    fn share(&self, room: u64) -> u64 {
+        let of = |routes: usize| u128::try_from(routes).unwrap_or(u128::MAX);
+        u128::from(room)
+            .saturating_mul(of(self.group_route_count))
+            .checked_div(of(self.total_route_count))
+            .and_then(|share| u64::try_from(share).ok())
+            .unwrap_or(room)
+    }
+
+    /// Takes `len` bytes of this replica's `share` for a record to `to`; whether they fit. A record
+    /// `kept`, which raft sends once, first evicts those waiting that raft sends again, whichever
+    /// peer they are for, each such peer added to `lost`; how many went is added to `evicted`.
+    fn reserve(
+        &self,
+        len: u64,
+        share: u64,
+        kept: bool,
+        lost: &mut Vec<u64>,
+        evicted: &mut u64,
+    ) -> bool {
+        // More than a control record leaves room for one on each route, so that bytes on their way
+        // to a slow peer hold back no heartbeat or vote. Alone, a record may take the whole share.
+        let control = u64::try_from(CONTROL_RECORD_BYTES).unwrap_or(u64::MAX);
+        let routes = u64::try_from(self.group_route_count).unwrap_or(u64::MAX);
+        let most = if len <= control {
+            share
+        } else {
+            share.saturating_sub(control.saturating_mul(routes))
+        };
+        let fit = |held: u64| {
+            let all = held.saturating_add(len);
+            all <= most || (held == 0 && all <= share)
+        };
+        if self.room.take(len, fit) {
+            return true;
+        }
+        // Armed before the room is looked at again: what a sender gives back later rings the owner.
+        self.arm_resend_wake();
+        if kept && len <= share {
+            for ((peer, _), queue) in &self.routes {
+                let gone = queue.evict_until(|| fit(self.room.held()));
+                *evicted = evicted.saturating_add(gone);
+                if gone > 0 && !lost.contains(peer) {
+                    lost.push(*peer);
+                }
+            }
+        }
+        self.room.take(len, fit)
+    }
+
+    /// Counts and reports `records` shed.
+    fn shed(&self, records: u64) {
+        if let Some(on_shed) = &self.on_shed {
+            for _ in 0..records {
+                on_shed();
+            }
+        }
+    }
 }
 
 impl OutboundSink for PeerRoutesSink {
     fn deliver(
         &self,
-        to: u64,
-        route: Route,
-        bytes: Vec<u8>,
+        record: Outbound,
         sheddable: bool,
         bound: OutgoingBound,
-        hard_bytes: u64,
+        room: u64,
+        lost: &mut Vec<u64>,
     ) -> DirectPush {
         if self
             .cut
             .as_ref()
             .is_some_and(|cut| cut.load(Ordering::Relaxed))
         {
-            return DirectPush::Queued {
-                evicted_messages: 0,
-            };
+            return DirectPush::Queued { evicted: 0 };
         }
+        let Outbound { to, bytes, route } = record;
         let Some(q) = self.routes.get(&(to, route)) else {
             return DirectPush::Closed;
         };
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if !sheddable && len > room {
+            return DirectPush::PastRoom;
+        }
+        let share = self.share(room);
+        let bound = OutgoingBound {
+            bytes: bound.bytes.min(share),
+            ..bound
+        };
         let peer_limit = per_peer_bound(bound, self.group_route_count);
-        let per_route_hard = hard_bytes
+        let per_route_hard = room
             .checked_div(u64::try_from(self.total_route_count).unwrap_or(1).max(1))
-            .unwrap_or(hard_bytes)
+            .unwrap_or(room)
             .max(1);
-        match q.try_push_classified(bytes, sheddable, peer_limit, per_route_hard) {
-            PeerPushOutcome::Queued { evicted } => {
-                if evicted > 0
-                    && let Some(on_shed) = &self.on_shed
-                {
-                    for _ in 0..evicted {
-                        on_shed();
-                    }
+        // Taken before the queue has the record, and given back by its sender ([`PeerRoom`]).
+        let mut evicted = 0;
+        let taken = self.reserve(len, share, !sheddable, lost, &mut evicted);
+        let pushed = if taken {
+            q.try_push_classified(bytes, sheddable, peer_limit, per_route_hard)
+        } else if sheddable {
+            PeerPushOutcome::Shed
+        } else {
+            PeerPushOutcome::Full
+        };
+        if taken && !matches!(pushed, PeerPushOutcome::Queued { .. }) {
+            self.room.give(len);
+        }
+        let lose = |lost: &mut Vec<u64>| {
+            if !lost.contains(&to) {
+                lost.push(to);
+            }
+        };
+        match pushed {
+            PeerPushOutcome::Queued { evicted: here } => {
+                if here > 0 {
+                    lose(lost);
                 }
-                DirectPush::Queued {
-                    evicted_messages: evicted,
-                }
+                let evicted = evicted.saturating_add(here);
+                self.shed(evicted);
+                DirectPush::Queued { evicted }
             }
             PeerPushOutcome::Shed => {
-                if let Some(on_shed) = &self.on_shed {
-                    on_shed();
-                }
+                lose(lost);
+                self.shed(1);
                 DirectPush::Shed
             }
             PeerPushOutcome::Full => {
-                if let Some(on_shed) = &self.on_shed {
-                    on_shed();
-                }
+                self.shed(evicted.saturating_add(1));
                 tracing::warn!(
                     target: "amphora.serve",
                     component = self.log_target,
@@ -1000,7 +1162,7 @@ impl OutboundSink for PeerRoutesSink {
                     route = ?route,
                     "non-sheddable Raft record refused at hard queue memory room"
                 );
-                DirectPush::Full
+                DirectPush::Full { evicted }
             }
             PeerPushOutcome::Closed => DirectPush::Closed,
         }
@@ -1169,6 +1331,7 @@ fn serve_until(
     });
     // Each peer's two paths, one sender each: its log's records and its control records.
     let owner_wake = handle.owner_bell();
+    let room = Arc::new(PeerRoom::default());
     let mut peers: BTreeMap<(u64, Route), Arc<PeerQueue>> = BTreeMap::new();
     let mut peer_threads = Vec::new();
     for m in config.members.iter().filter(|m| m.node != config.node) {
@@ -1176,7 +1339,7 @@ fn serve_until(
             (Route::Log, RECORDS, "peer"),
             (Route::Control, CONTROL, "peer-control"),
         ] {
-            let queue = PeerQueue::with_wake(Arc::clone(&owner_wake));
+            let queue = PeerQueue::with_wake(Arc::clone(&owner_wake), &room);
             let rx = Arc::clone(&queue);
             let (addr, node, keys, deadline) = (
                 m.addr.clone(),
@@ -1192,13 +1355,13 @@ fn serve_until(
         }
     }
     let ended_reason: Arc<Mutex<Option<Refusal>>> = Arc::new(Mutex::new(None));
-    let route_count = peers.len().max(1);
+    let route_count = peers.len();
     let sink_queues: Vec<Arc<PeerQueue>> = peers.values().cloned().collect();
     let sink_lifecycle = Arc::clone(lifecycle);
     let sink_ended = Arc::clone(&ended_reason);
     let sink = Arc::new(PeerRoutesSink::new(
         peers,
-        route_count,
+        room,
         route_count,
         Some(Arc::clone(&shared.cut)),
         "amphora.serve",
@@ -3130,7 +3293,7 @@ pub(crate) fn to_peer(
     let mut batch: Vec<Vec<u8>> = Vec::with_capacity(PEER_IOV_RECORDS);
     let mut staging: Vec<u8> = Vec::new();
     while records.pop_batch(&mut batch, PEER_IOV_RECORDS) {
-        let _ = sender.send_batch(
+        let outcome = sender.send_batch(
             &batch,
             Instant::now,
             rand_u64,
@@ -3141,6 +3304,7 @@ pub(crate) fn to_peer(
             },
             |s, frames| s.get_mut().write_batch(frames, &mut staging),
         );
+        records.finish_batch(&mut batch, outcome == PeerOutcome::Sent);
     }
 }
 
@@ -5607,10 +5771,12 @@ mod tests {
         assert_eq!(batch.len(), PEER_IOV_RECORDS);
         assert_eq!(batch[0], vec![0u8; 4]);
         assert_eq!(batch[PEER_IOV_RECORDS - 1], vec![7u8; 4]);
+        q.finish_batch(&mut batch, true);
         assert!(q.pop_batch(&mut batch, PEER_IOV_RECORDS));
         assert_eq!(batch.len(), 2);
         assert_eq!(batch[0], vec![8u8; 4]);
         assert_eq!(batch[1], vec![9u8; 4]);
+        q.finish_batch(&mut batch, true);
         q.close();
         assert!(!q.pop_batch(&mut batch, PEER_IOV_RECORDS));
         let (drained_bytes, drained_msgs, _busy_ns, held_bytes, held_msgs) = q.take_drain_sample();
@@ -5618,6 +5784,158 @@ mod tests {
             (drained_bytes, drained_msgs, held_bytes, held_msgs),
             (40, 10, 0, 0)
         );
+    }
+
+    /// One replica's sink into both routes of `peers` peers, and how often its queues rang its owner.
+    fn peer_sink(peers: u64) -> (PeerRoutesSink, Arc<AtomicU64>) {
+        let (room, rung) = (Arc::new(PeerRoom::default()), Arc::new(AtomicU64::new(0)));
+        let rings = Arc::clone(&rung);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            rings.fetch_add(1, Ordering::SeqCst);
+        });
+        let routes: BTreeMap<_, _> = (1..=peers)
+            .flat_map(|peer| [(peer, Route::Log), (peer, Route::Control)])
+            .map(|at| (at, PeerQueue::with_wake(Arc::clone(&wake), &room)))
+            .collect();
+        let sink = PeerRoutesSink::new(routes, room, 0, None, "test", None, |_| {});
+        (sink, rung)
+    }
+
+    /// REV-MAIN-L143-L145 P2 (MB.1, CP-T1.13): a replica's peer queues never hold more together than
+    /// the memory budget's room, though each is empty. Do: offer four peers an append of three
+    /// tenths of the room each, then a heartbeat. Expect: three queued and the fourth shed, with
+    /// room still for the heartbeat; the fourth queued once a sender is done with one, and not while
+    /// it is still writing it.
+    #[test]
+    fn peer_queues_hold_no_more_together_than_the_memory_budgets_room() {
+        let (sink, rung) = peer_sink(4);
+        let room = 100_000;
+        let bound = OutgoingBound {
+            bytes: room,
+            messages: 64,
+        };
+        let mut lost = Vec::new();
+        let mut offer = |to, route, len| {
+            let record = Outbound {
+                to,
+                bytes: vec![0; len],
+                route,
+            };
+            sink.deliver(record, true, bound, room, &mut lost)
+        };
+        let queued = DirectPush::Queued { evicted: 0 };
+        let offered: Vec<_> = (1..=4).map(|to| offer(to, Route::Log, 30_000)).collect();
+        assert_eq!(offered, [queued, queued, queued, DirectPush::Shed]);
+        assert_eq!(sink.held_totals(), (90_000, 3));
+        assert_eq!(offer(4, Route::Control, 100), queued);
+
+        let first = &sink.routes[&(1, Route::Log)];
+        let mut batch = Vec::new();
+        assert!(first.pop_batch(&mut batch, 1));
+        assert_eq!(offer(4, Route::Log, 30_000), DirectPush::Shed);
+        assert_eq!(rung.load(Ordering::SeqCst), 0);
+        first.finish_batch(&mut batch, false);
+        assert_eq!(rung.load(Ordering::SeqCst), 1);
+        assert_eq!(offer(4, Route::Log, 30_000), queued);
+        assert_eq!(sink.held_totals(), (90_100, 4));
+        assert_eq!(lost, [4]);
+    }
+
+    /// REV-MAIN-L143-L145 P2 (MB.1, QB.2): a record raft sends once takes the room of those it sends
+    /// again. Do: fill the room with appends to three peers, and offer a fourth a forwarded write;
+    /// then take every waiting record as its sender does and offer one more; then one longer than
+    /// the whole room. Expect: one append gone for the first, its peer named; the second refused,
+    /// nothing waiting being left to drop; the last told from it.
+    #[test]
+    fn a_record_sent_once_takes_the_room_of_those_raft_sends_again() {
+        let (sink, _) = peer_sink(4);
+        let room = 100_000;
+        let bound = OutgoingBound {
+            bytes: room,
+            messages: 64,
+        };
+        let record = |to, len| Outbound {
+            to,
+            bytes: vec![0; len],
+            route: Route::Log,
+        };
+        let mut lost = Vec::new();
+        for to in 1..=3 {
+            let pushed = sink.deliver(record(to, 30_000), true, bound, room, &mut lost);
+            assert_eq!(pushed, DirectPush::Queued { evicted: 0 });
+        }
+        let pushed = sink.deliver(record(4, 20_000), false, bound, room, &mut lost);
+        assert_eq!(pushed, DirectPush::Queued { evicted: 1 });
+        assert_eq!(
+            (lost.as_slice(), sink.held_totals()),
+            ([1].as_slice(), (80_000, 3))
+        );
+        for queue in sink.routes.values().filter(|queue| queue.held().1 > 0) {
+            assert!(queue.pop_batch(&mut Vec::new(), 1));
+        }
+        let pushed = sink.deliver(record(1, 30_000), false, bound, room, &mut lost);
+        assert_eq!(pushed, DirectPush::Full { evicted: 0 });
+        assert_eq!(sink.held_totals(), (80_000, 3));
+        let pushed = sink.deliver(record(1, 100_001), false, bound, room, &mut lost);
+        assert_eq!(pushed, DirectPush::PastRoom);
+    }
+
+    /// REV-MAIN-L143-L145 P3 (QB.1): only what reached a peer's socket says how fast its link
+    /// carries. Do: send three records to a peer nobody listens for. Expect: every one let go, and
+    /// none counted as drained.
+    #[test]
+    fn records_lost_to_a_failed_dial_never_count_as_drained() {
+        let nobody = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+        let (keys, deadline) = (Keys::plain(vec![7; 32]), Duration::from_secs(5));
+        let bound = OutgoingBound {
+            bytes: 1024,
+            messages: 64,
+        };
+        let queue = PeerQueue::new();
+        for _ in 0..3 {
+            let pushed = queue.try_push_classified(vec![0; 4], true, bound, 1024);
+            assert_eq!(pushed, PeerPushOutcome::Queued { evicted: 0 });
+        }
+        queue.close();
+        to_peer(
+            1,
+            &nobody.unwrap().to_string(),
+            &keys,
+            deadline,
+            RECORDS,
+            &queue,
+        );
+        let (bytes, records, _, held_bytes, held) = queue.take_drain_sample();
+        assert_eq!((bytes, records, held_bytes, held), (0, 0, 0, 0));
+    }
+
+    /// REV-MAIN-L143-L145 P3 (QB.2): an owner that asks to be rung and then finds no room is rung
+    /// for the room that comes. Do: ask while the one record held is with its sender, so nothing
+    /// waits whose drain could ring later. Expect: the record still counted, and one ring as its
+    /// sender is done; asked again with nothing held, the room seen at once.
+    #[test]
+    fn an_owner_that_asked_is_rung_as_the_last_batch_is_finished() {
+        let (sink, rung) = peer_sink(1);
+        let bound = OutgoingBound {
+            bytes: 1024,
+            messages: 64,
+        };
+        let record = Outbound {
+            to: 1,
+            bytes: vec![0; 400],
+            route: Route::Log,
+        };
+        let pushed = sink.deliver(record, true, bound, 4096, &mut Vec::new());
+        assert_eq!(pushed, DirectPush::Queued { evicted: 0 });
+        let queue = &sink.routes[&(1, Route::Log)];
+        let mut batch = Vec::new();
+        assert!(queue.pop_batch(&mut batch, PEER_IOV_RECORDS));
+        sink.arm_resend_wake();
+        assert_eq!(sink.held_totals(), (400, 1));
+        queue.finish_batch(&mut batch, true);
+        assert_eq!(rung.load(Ordering::SeqCst), 1);
+        sink.arm_resend_wake();
+        assert_eq!(sink.held_totals(), (0, 0));
     }
 
     #[test]

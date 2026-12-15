@@ -404,12 +404,14 @@ flowchart LR
 - **Direct owner -> `PeerQueue` dispatch (no shard-0 relay task).** `ReplicaHandle::attach_outbound`
   binds one shared `serve::PeerRoutesSink` (`replicated::OutboundSink`) straight onto the replica
   owner (`Actor::send` and `Actor::enqueue_snapshot_wire_frame`). Outgoing records go straight into
-  each `(peer, Route::{Log, Control})` `PeerQueue` with the same `OutgoingBound` and `MemoryBudget`
-  hard-room accounting, shed/unreachable reporting, event-driven resend wakes (`PeerQueue::with_wake`
-  holding only `Arc<Bell>`, zero reference cycles), and `Weak<DaemonContext>` fence notification
-  (including lone voters with zero remote peers). `Actor::rebound` and `Actor::carry` read exact
-  per-peer bytes, messages, busy socket-drain time, and live queued bytes from `PeerQueue` so
-  `Use::Queues` charging and `Window::Carried` reflect real peer socket throughput. Both the
+  each `(peer, Route::{Log, Control})` `PeerQueue` with the same `OutgoingBound`, shed/unreachable
+  reporting, event-driven resend wakes (`PeerQueue::with_wake` holding only `Arc<Bell>`, zero
+  reference cycles), and `Weak<DaemonContext>` fence notification (including lone voters with zero
+  remote peers). A replica's queues hold together no more than its share of the `MemoryBudget`'s room
+  (`PeerRoom`; replication.md, "Decision (W46C)"). `Actor::rebound` and `Actor::carry` read exact
+  per-peer bytes, messages, busy socket-drain time, and held bytes from `PeerQueue` so
+  `Use::Queues` charging and `Window::Carried` reflect real peer socket throughput: bytes count as
+  drained once written to the peer's socket, and as held until their sender is done with them. Both the
   shard-0 `ReplicaDrainReady` task in `daemon.rs` and the `amphora-relay` OS thread in `serve.rs`
   are deleted.
 - **Dedicated peer runtime for inbound peer links (`ClusterMode::Replicated` only).** Replicated
@@ -432,5 +434,6 @@ flowchart LR
 Falsified by: `w44b_replicated_cluster_keeps_leader_and_term_while_all_session_shards_are_saturated`
 and `w44b_replicated_native_sql_and_control_handoff_work_alongside_isolated_peer_links`
 (`crates/amphora/tests/replicated_liveness.rs`), and
-`w44b_vectored_peer_batch_coalesces_lengths_and_payloads_and_handles_partial_writes`
-(`crates/amphora/src/serve.rs`).
+`w44b_vectored_peer_batch_coalesces_lengths_and_payloads_and_handles_partial_writes`,
+`peer_queues_hold_no_more_together_than_the_memory_budgets_room` and
+`records_lost_to_a_failed_dial_never_count_as_drained` (`crates/amphora/src/serve.rs`).

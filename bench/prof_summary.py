@@ -38,7 +38,7 @@ def run(path):
     try:
         r = json.loads(open(path).read().strip().splitlines()[-1])
         x = r["results"][0]
-        return {"n": x["ops_per_s"] * r["seconds"], "rate": x["ops_per_s"], "user": x.get("cpu_user_s"), "sys": x.get("cpu_sys_s")}
+        return {"n": x["ms"]["n"] if x["ms"] else 0, "rate": x["ops_per_s"], "user": x.get("cpu_user_s"), "sys": x.get("cpu_sys_s")}
     except (OSError, ValueError, IndexError, KeyError):
         return None
 

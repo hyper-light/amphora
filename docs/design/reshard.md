@@ -273,7 +273,8 @@ Before this, a node kept the groups it retired only in memory, so after a restar
 made an empty group with the retired id. Now each node keeps the groups it retired in one file of
 its own (`Groups::on`'s `retired`), replaced whole and flushed before the retire is answered. A
 restart reads it back: a retired group is neither started nor made again, and a Create of it is
-refused as of an ended operation (T-T1.9.R6). The file keeps the directory the node routed by when
+refused as of an ended operation (T-T1.9.R6). What makes a group looks for it among the retired with
+the route held for the change, so a Create that came beside the retire can't make it after. The file keeps the directory the node routed by when
 it was written, with the retired groups that directory doesn't show retired (its id given out, the
 group placed nowhere). A restart routes by the newer of that directory and the one it is started
 by, so a router never goes back past what it routed by, and every group retired here shows retired

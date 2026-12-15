@@ -106,8 +106,9 @@ use crate::replication::bootstrap::is_replica_unleased;
 use crate::serve;
 use crate::serve::{
     ALPN as SERVE_ALPN, CLIENT, CONTROL, Keys, LINE_MAX, Member, NONCE, PG_CONTROL, PG_RECORDS,
-    PeerQueue, PeerRoutesSink, PreparedSql, RECORDS, SECRET_MIN, SQL, SQL_VERSION, SQL_VERSION_MIN,
-    SQL_VERSION_SERIALIZATION, SqlAnswer, SqlPipe, SqlRequest, TAG, Table, TlsFiles, to_peer,
+    PeerQueue, PeerRoom, PeerRoutesSink, PreparedSql, RECORDS, SECRET_MIN, SQL, SQL_VERSION,
+    SQL_VERSION_MIN, SQL_VERSION_SERIALIZATION, SqlAnswer, SqlPipe, SqlRequest, TAG, Table,
+    TlsFiles, to_peer,
 };
 use crate::sqlite_wire::server::{run_native_q_loop, spawn_local_listener};
 use crate::sqlite_wire::{FrameWriter, Op, ROWS_MAX, Session, SqliteVersionedDb};
@@ -4131,17 +4132,18 @@ impl<S> Daemon<S> {
             ));
         }
         let remote_peer_count = peer_members.iter().filter(|m| m.node != node_id).count();
-        let group_route_count = remote_peer_count.saturating_mul(2).max(1);
-        let total_route_count = group_route_count.saturating_mul(relay_groups.len()).max(1);
+        let group_route_count = remote_peer_count.saturating_mul(2);
+        let total_route_count = group_route_count.saturating_mul(relay_groups.len());
         for (db, replica, log_kind, ctrl_kind, log_label, ctrl_label) in relay_groups {
             let owner_wake = replica.owner_bell();
+            let room = Arc::new(PeerRoom::default());
             let mut routes: BTreeMap<(u64, Route), Arc<PeerQueue>> = BTreeMap::new();
             for m in peer_members.iter().filter(|m| m.node != node_id) {
                 for (route, kind, label) in [
                     (Route::Log, log_kind, log_label),
                     (Route::Control, ctrl_kind, ctrl_label),
                 ] {
-                    let q = PeerQueue::with_wake(Arc::clone(&owner_wake));
+                    let q = PeerQueue::with_wake(Arc::clone(&owner_wake), &room);
                     let rx = Arc::clone(&q);
                     let (addr, keys, deadline) =
                         (m.addr.clone(), ctx.peer_keys.clone(), ctx.deadline);
@@ -4159,7 +4161,7 @@ impl<S> Daemon<S> {
             let fence_ctx = Arc::downgrade(&ctx);
             let sink = Arc::new(PeerRoutesSink::new(
                 routes,
-                group_route_count,
+                room,
                 total_route_count,
                 None,
                 TARGET,
@@ -4331,42 +4333,23 @@ impl<S> Daemon<S> {
         }
     }
 
-    /// Settles every replica held against one shared deadline and answers those that did not, each
-    /// with why. Each settles on a thread of its own: one whose queue has no room for the request,
-    /// or that is slow to answer it, takes none of the others' time. One whose end is what stopped
-    /// this daemon has been reported ([`DaemonContext::fence`]).
+    /// Settles every replica held against one shared deadline ([`settle_apart`]) and answers those
+    /// that did not, each with why. One whose end is what stopped this daemon has been reported
+    /// ([`DaemonContext::fence`]).
     fn settle_replicas(&self) -> Vec<(&'static str, Refusal)> {
         let until = Instant::now()
             .checked_add(self.ctx.deadline)
             .unwrap_or_else(Instant::now);
         let replicas = self.ctx.replicas().unwrap_or_default();
-        std::thread::scope(|scope| {
-            let settling: Vec<_> = replicas
-                .iter()
-                .map(|(db, replica)| {
-                    let thread = std::thread::Builder::new()
-                        .name(format!("amphora-settle-{db}"))
-                        .spawn_scoped(scope, move || replica.settle(until));
-                    (*db, replica, thread)
-                })
-                .collect();
-            let mut unsettled = Vec::new();
-            for (db, replica, thread) in settling {
-                let settled = match thread {
-                    Ok(thread) => thread.join().unwrap_or_else(|_| {
-                        Err(Refusal::Unavailable("its settling thread ended".to_owned()))
-                    }),
-                    // The machine has no thread to give: settled here, the others under way.
-                    Err(_) => replica.settle(until),
-                };
-                match settled {
-                    Ok(()) => {}
-                    Err(Refusal::Fenced(_)) if self.ctx.fenced.get().is_some() => {}
-                    Err(why) => unsettled.push((db, why)),
-                }
-            }
-            unsettled
-        })
+        let named = |db| std::thread::Builder::new().name(format!("amphora-settle-{db}"));
+        settle_apart(&replicas, until, named, ReplicaHandle::settle)
+            .into_iter()
+            .filter_map(|(db, settled)| match settled {
+                Ok(()) => None,
+                Err(Refusal::Fenced(_)) if self.ctx.fenced.get().is_some() => None,
+                Err(why) => Some((db, why)),
+            })
+            .collect()
     }
 
     fn teardown(&mut self) {
@@ -4398,6 +4381,59 @@ impl<S> Drop for Daemon<S> {
     fn drop(&mut self) {
         self.teardown();
     }
+}
+
+/// What each of `replicas` answered to `settle`, all by `until`. Each settles on a thread of its
+/// own, made by `thread`: one whose queue has no room for the request, or that is slow to answer it,
+/// takes none of the others' time. Those the machine has no thread for settle here, before any
+/// thread is waited for, each within an equal share of the time left.
+fn settle_apart<R: Sync>(
+    replicas: &[(&'static str, R)],
+    until: Instant,
+    thread: impl Fn(&'static str) -> std::thread::Builder,
+    settle: impl Fn(&R, Instant) -> Result<(), Refusal> + Sync,
+) -> Vec<(&'static str, Result<(), Refusal>)> {
+    let settle = &settle;
+    std::thread::scope(|scope| {
+        let begun: Vec<_> = replicas
+            .iter()
+            .map(|(db, replica)| {
+                let thread = thread(db).spawn_scoped(scope, move || settle(replica, until));
+                (*db, replica, thread)
+            })
+            .collect();
+        let mut here = begun
+            .iter()
+            .filter(|(_, _, thread)| thread.is_err())
+            .count();
+        let settling: Vec<_> = begun
+            .into_iter()
+            .map(|(db, replica, thread)| {
+                let thread = thread.map_err(|_| {
+                    let now = Instant::now();
+                    let share = until
+                        .saturating_duration_since(now)
+                        .checked_div(u32::try_from(here).unwrap_or(u32::MAX))
+                        .and_then(|share| now.checked_add(share));
+                    here = here.saturating_sub(1);
+                    settle(replica, share.unwrap_or(until))
+                });
+                (db, thread)
+            })
+            .collect();
+        settling
+            .into_iter()
+            .map(|(db, thread)| {
+                let settled = match thread {
+                    Ok(thread) => thread.join().unwrap_or_else(|_| {
+                        Err(Refusal::Unavailable("its settling thread ended".to_owned()))
+                    }),
+                    Err(settled) => settled,
+                };
+                (db, settled)
+            })
+            .collect()
+    })
 }
 
 // -----------------------------------------------------------------------------
@@ -7122,22 +7158,23 @@ fn cli_backup(rest: &[String]) -> anyhow::Result<String> {
         .checked_add(Duration::from_secs(60))
         .unwrap_or_else(Instant::now);
     let object_max = amphora_api::RESULT_MAX;
-    let blobs = crate::backup::FolderBlobs::open(archive_path, object_max)
-        .map_err(|e| anyhow!("opening backup archive {}: {e}", archive_path.display()))?;
     let hooks = crate::backup::Hooks::new(
         crate::backup::system_clock(),
         u64::try_from(amphora_api::TX_MAX).unwrap_or(u64::MAX),
     );
     let mut db = crate::db::Db::open(db_path)?;
     db.back_up(Arc::clone(&hooks));
+    // Read before the archive's folder is made, so a path that names no database leaves none.
+    let mut user_version: i64 = 0;
+    db.query("PRAGMA user_version", [], |r| {
+        user_version = r.get::<i64>(0).map_err(|e| anyhow!("{e}"))?;
+        Ok(false)
+    })?;
+    let blobs = crate::backup::FolderBlobs::open(archive_path, object_max)
+        .map_err(|e| anyhow!("opening backup archive {}: {e}", archive_path.display()))?;
     if db.log_end().1 == 0 {
         // An already-checkpointed database has zero WAL frames; rewriting the same `user_version`
         // creates a single non-destructive WAL commit so the shipper anchors a restorable second.
-        let mut user_version: i64 = 0;
-        db.query("PRAGMA user_version", [], |r| {
-            user_version = r.get::<i64>(0).map_err(|e| anyhow!("{e}"))?;
-            Ok(false)
-        })?;
         amphora_api::sql::Session::execute_batch(
             &db,
             &format!("PRAGMA user_version = {user_version};"),
@@ -9856,6 +9893,84 @@ mod control_tests {
                 "{unsettled:?}"
             );
             daemon.shutdown().unwrap();
+        }
+
+        /// REV-MAIN-L143-L145 P2 (CP-T1.8): a replica the machine has no thread for settles while
+        /// the others do. Do: settle two, `postgres` denied its thread by a stack no machine has,
+        /// and `state` answering only once `postgres` has. Expect: both settled, `state` never
+        /// waited for first. Then deny both, `state` answering at its deadline only. Expect: `state`
+        /// refused at a share of the time, `postgres` asked with the rest of it left.
+        #[test]
+        fn a_replica_with_no_thread_settles_before_any_thread_is_waited_for() {
+            let denied = || std::thread::Builder::new().stack_size(1 << 60);
+            let in_time = |by: Instant| match Instant::now() < by {
+                true => Ok(()),
+                false => Err(Refusal::Timeout),
+            };
+            let replicas = [(STATE_DB, ()), (POSTGRES_DB, ())];
+            let (settled, done) = std::sync::mpsc::channel();
+            let done = Mutex::new(done);
+            let waited = |by: Instant| {
+                let left = by.saturating_duration_since(Instant::now());
+                let done = done.lock().unwrap().recv_timeout(left);
+                done.map_err(|_| Refusal::Timeout)
+            };
+
+            let until = Instant::now() + Duration::from_secs(2);
+            let own_thread = |db| match db {
+                POSTGRES_DB => denied(),
+                _ => std::thread::Builder::new(),
+            };
+            let here = std::thread::current().id();
+            let answered = settle_apart(&replicas, until, own_thread, |(), by| {
+                if std::thread::current().id() != here {
+                    return waited(by);
+                }
+                settled.send(()).unwrap();
+                in_time(by)
+            });
+            assert_eq!(answered, [(STATE_DB, Ok(())), (POSTGRES_DB, Ok(()))]);
+
+            let until = Instant::now() + Duration::from_millis(200);
+            let asked = Mutex::new(Vec::new());
+            let answered = settle_apart(
+                &replicas,
+                until,
+                |_| denied(),
+                |(), by| {
+                    let mut asked = asked.lock().unwrap();
+                    asked.push(by);
+                    match asked.len() {
+                        1 => waited(by),
+                        _ => in_time(by),
+                    }
+                },
+            );
+            assert_eq!(
+                answered,
+                [(STATE_DB, Err(Refusal::Timeout)), (POSTGRES_DB, Ok(()))]
+            );
+            let asked = asked.into_inner().unwrap();
+            assert!(asked[0] < until && asked[1] <= until, "{asked:?} {until:?}");
+        }
+
+        /// REV-MAIN-L143-L145 P3: a path that names no database leaves no archive. Do: back up a
+        /// text file, then a folder. Expect: each refused with status 2, nothing made.
+        #[test]
+        fn a_backup_of_what_is_no_database_makes_no_archive() {
+            let dir = tempfile::tempdir().unwrap();
+            let text = dir.path().join("notes.txt");
+            std::fs::write(&text, "Ordinary text file.\n").unwrap();
+            let folder = dir.path().join("folder");
+            std::fs::create_dir(&folder).unwrap();
+            let archive = dir.path().join("archive");
+            for source in [&text, &folder] {
+                let asked = format!("backup {} {}", source.display(), archive.display());
+                let reply = command(&args(&asked), |_| {}).unwrap();
+                assert_eq!((reply.status, reply.to_stderr), (2, true), "{}", reply.text);
+                assert!(!archive.exists(), "{}", source.display());
+            }
+            assert_eq!(std::fs::read(&text).unwrap(), b"Ordinary text file.\n");
         }
 
         /// REV-MAIN-L137-L139 P2 #4: `--roots` without both `--cert` and `--key` must be refused

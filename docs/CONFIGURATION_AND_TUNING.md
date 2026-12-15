@@ -294,7 +294,7 @@ Enabling `--metrics 127.0.0.1:9090` serves three lock-free HTTP endpoints direct
 | `amphora_replica_write_slot_held_seconds_total` | `counter` | `db` | Seconds this leader held its own writes for those turns. |
 | `amphora_replica_write_slot_length_seconds` | `gauge` | `db` | Length of the last such turn. |
 
-`amphora start` doesn't serve the three replica histograms (flush seconds, checkpoint seconds, batch writes). A process that embeds Amphora reads their buckets from `ReplicaHandle::counters` and exports them itself ([replication.md, "Metrics"](design/replication.md)).
+The four replica histograms are served beside them, each as its `_bucket`, `_sum` and `_count` series with `db`: `amphora_replica_flush_seconds`, `amphora_replica_checkpoint_seconds`, `amphora_replica_batch_writes` and `amphora_replica_wave_seconds`, which adds `part` ([replication.md, "Metrics"](design/replication.md)).
 
 ---
 

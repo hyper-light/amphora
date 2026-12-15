@@ -5849,7 +5849,10 @@ shows it where the log ends. With every follower marked, no one can be that lead
   relays to its peers still run: a member that opened marked itself needs its leader's word to settle. Each replica
   settles on a thread of its own against one deadline (W45A): the request waits for room in its replica's command queue
   like any call, so asked one after the other, a full `state` queue spent the whole deadline before `postgres` was asked.
-  Falsified by `a_replica_with_a_full_queue_leaves_the_other_its_time_to_settle` (`daemon.rs`).
+  A replica the machine has no thread for settles on the stopping thread before any other is waited for, and several
+  share the time left equally (W46C).
+  Falsified by `a_replica_with_a_full_queue_leaves_the_other_its_time_to_settle` and
+  `a_replica_with_no_thread_settles_before_any_thread_is_waited_for` (`daemon.rs`).
 - A stop that can't settle still stops, and says so: `DaemonStopError::Unsettled` names each database and why, and
   `amphora start` ends with status 2. It exited 0 whatever was left.
 - `/readyz` answers 503, naming the database, while a replicated one has no leader. A node of a cluster with no majority
@@ -6094,7 +6097,7 @@ syscalls and splitting length prefixes from payloads under `TCP_NODELAY`.
   and `amphora serve` attach one shared `serve::PeerRoutesSink` directly onto each replica via
   `ReplicaHandle::attach_outbound`. `Actor::send` and `Actor::enqueue_snapshot_wire_frame` push
   each encoded Raft record straight into its `(peer, Route::{Log, Control})` `PeerQueue` while
-  preserving `OutgoingBound`, `MemoryBudget` hard-room enforcement, shed/unreachable reporting,
+  preserving `OutgoingBound`, the `MemoryBudget`'s room ("Decision (W46C)"), shed/unreachable reporting,
   event-driven resend wakes (`ReplicaHandle::owner_bell`, cycle-free `Arc<Bell>`), and `on_ended`
   fence notification (`Weak<DaemonContext>`, including lone voters with no remote peers).
   `Actor::rebound` and `Actor::carry` read exact drained bytes, message counts, busy socket-drain
@@ -6134,6 +6137,42 @@ syscalls and splitting length prefixes from payloads under `TCP_NODELAY`.
 - Any leader flip or `"outcome unknown across leadership change"` failure during repeated
   `pgbench -i -s 1` loads on a healthy 3-node cluster.
 - Any increase in standalone idle RSS (`>= 25 MiB` at 1M fds) or idle CPU (`> 0.000%`).
+
+## Decision (W46C): a replica's peer queues share one room (2026-12-15, CP-T1.13, QB.1, QB.2, MB.1)
+
+### What was wrong
+
+Since W44B each `(peer, route)` queue had limits of its own and none bounded their sum. An empty queue takes a record
+of any length, so a leader of five queued four copies of an append longer than a quarter of the memory budget's room,
+past the bound its own queue had kept. Two counts were off beside it. A batch counted as drained when its sender took
+it, so one lost to a failed dial said its peer's link was fast, and the bytes being written were charged to nobody. And
+an owner looked at what its queues held before it asked to be rung, so the drain between the two rang no one.
+
+### The decision
+
+- **One count a replica (`serve::PeerRoom`).** A record's bytes are taken from it before its queue has the record and
+  given back when its sender is done with it, sent or lost. The process's replicas divide the room by their routes: two
+  have half each, which is what bounds a wire record (`wire_room`), so a share holds any one record.
+- **Past the share.** A record raft sends again is shed, as past a queue's own bound (QB.2). One it sends once first
+  drops those waiting that raft sends again, whichever peer they are for, each such peer reported unreachable; with
+  none left to drop it is refused and logged, as at its queue's own hard limit. One longer than the whole room fences
+  the replica, as before W44B: no drain would make room for it.
+- **Heartbeats and votes keep a place.** A record longer than a control record leaves room for one on every route, so
+  that a large append on its way to a slow peer holds back none of them. Alone, a record may take the whole share.
+- **Drained is written.** A batch counts toward `Window::Carried` and the outgoing bound once its peer's socket took it.
+  Until its sender is done with it, it counts as held: charged to `Use::Queues`, and no room for a beat.
+- **Asked, then looked.** An owner asks to be rung before it looks for room, and a queue that drops a record asks for it
+  under the lock its sender finishes a batch under. Each batch finished after that rings.
+
+### Falsified by
+
+- Bytes held by a replica's peer queues past its share (`peer_queues_hold_no_more_together_than_the_memory_budgets_room`),
+  or a record sent once refused while one raft sends again waits
+  (`a_record_sent_once_takes_the_room_of_those_raft_sends_again`).
+- A lost batch counted as drained (`records_lost_to_a_failed_dial_never_count_as_drained`).
+- A beat still owed, with room for it and no ring to come
+  (`an_owner_that_asked_is_rung_as_the_last_batch_is_finished` in `serve.rs`,
+  `an_owner_hears_the_drain_behind_its_look_and_is_fenced_past_the_room` in `replicated.rs`).
 
 ## Decision (W46B): a session seals its write, and the floor asks when its answer can change (2026-12-15, CP-T1.8, AC-T1.8.3, AC-T1.8.5)
 

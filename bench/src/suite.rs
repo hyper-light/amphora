@@ -20,7 +20,8 @@
 //!   each client runs it again as soon as it is answered; writes answered once durable). A run
 //!   counts in the window if it is answered within it, whenever it began. The window is one stretch
 //!   of wall-clock time for every client, the CPU clock and perf's counting, so what they measure
-//!   holds the runs counted and no other. Drawing parameters is the suite's own work, not the
+//!   holds the runs counted and no other. It opens once perf counts ([`perf_ctl`]): until then the
+//!   clients go on with the warmup, or wait where `--warmup` is 0. Drawing parameters is the suite's own work, not the
 //!   database's: the window goes on, and `ops_per_s` is the runs over the time the clients left the
 //!   database to work in it (`active_s`, a client's mean). A statement a database's dialect has no
 //!   form for is recorded unsupported; one it refuses, failed, with the first error: both are
@@ -35,12 +36,15 @@
 //! counts Rust's global allocator only, omitting C `malloc` and external server processes).
 //!
 //! Profiling: `--only name$` runs the one statement it names, `--reuse` runs on the database a run
-//! left in `--dir` instead of loading again, and AMPHORA_PERF_CTL turns perf's counting on and off
+//! left in `--dir` instead of loading again, new rows taking ids past those it holds, and
+//! AMPHORA_PERF_CTL turns perf's counting on and off
 //! around each measured window (`perf_ctl`), so a profile holds that window alone.
 
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
 
 use crate::suite_db::{self, Target};
 use crate::{Hist, Rng, WORDS, summary};
@@ -92,6 +96,20 @@ impl Shape {
             regions: 20,
             next: AtomicI64::new(items + 1),
         }
+    }
+
+    /// Gives the rows inserted from now on ids past the newest `target` holds: a run on the database
+    /// another left writes beside that one's rows. Answers that newest id, 0 where there is no row.
+    fn take_ids_past(&self, target: &dyn Target) -> anyhow::Result<i64> {
+        let newest = ["SELECT max(id) FROM items".to_owned()];
+        let rows = target
+            .session()?
+            .answer(&newest, &[vec![]])
+            .context("reading the newest id of the database to reuse")?;
+        let newest = rows.first().and_then(|row| row.first()?.as_deref());
+        let newest = newest.map(str::parse).transpose()?.unwrap_or(0);
+        self.next.fetch_max(newest + 1, Ordering::Relaxed);
+        Ok(newest)
     }
 
     /// An id the load wrote.
@@ -1154,16 +1172,23 @@ const fn drawn_ahead(kind: Kind) -> usize {
     }
 }
 
-/// What one of a statement's clients runs: client `c.0` of `c.1`, from now until `until`, counting
-/// the runs answered from `from` on.
+/// The stretch of time a statement is measured over.
+#[derive(Clone, Copy)]
+struct Window {
+    from: Instant,
+    until: Instant,
+}
+
+/// What one of a statement's clients runs: client `c.0` of `c.1`, from now until the window closes,
+/// counting the runs answered within it.
 struct Client<'a> {
     op: &'a Op,
     stmts: &'a [String],
     shape: &'a Shape,
     dialect: Dialect,
     c: (usize, usize),
-    from: Instant,
-    until: Instant,
+    /// Set as the window opens.
+    window: &'a OnceLock<Window>,
 }
 
 impl Client<'_> {
@@ -1178,19 +1203,20 @@ impl Client<'_> {
         let mut draws = Vec::with_capacity(ahead);
         let mut drawing = Duration::ZERO;
         let mut failing = 0u32;
+        let closed = |at: Instant| self.window.get().is_some_and(|w| at >= w.until);
         let mut ended = now();
-        'window: while ended < self.until {
+        'window: while !closed(ended) {
             draws.clear();
             draws.extend(
                 (0..ahead)
                     .map(|_| params(self.op.name, &mut rng, self.shape, self.c, self.dialect)),
             );
             let mut t = now();
-            drawing += t
-                .min(self.until)
-                .saturating_duration_since(ended.max(self.from));
+            if let Some(w) = self.window.get() {
+                drawing += t.min(w.until).saturating_duration_since(ended.max(w.from));
+            }
             for p in &draws {
-                if t >= self.until && kind == Kind::Read {
+                if closed(t) && kind == Kind::Read {
                     break 'window;
                 }
                 let mut got = session.run(t, kind, stmts, p);
@@ -1213,7 +1239,11 @@ impl Client<'_> {
                         // began. Counting runs begun in the window instead dropped every run a slow
                         // one ahead of it pushed past the warmup, and counted runs answered long
                         // after the window closed.
-                        if ended >= self.from && ended <= self.until {
+                        if self
+                            .window
+                            .get()
+                            .is_some_and(|w| ended >= w.from && ended <= w.until)
+                        {
                             out.hist.record(us);
                             out.rows += rows as u64;
                         }
@@ -1231,13 +1261,14 @@ impl Client<'_> {
                         }
                     }
                 }
-                if ended >= self.until {
+                if closed(ended) {
                     break 'window;
                 }
                 t = ended;
             }
         }
-        let window = self.until.saturating_duration_since(self.from);
+        let window = self.window.wait();
+        let window = window.until.saturating_duration_since(window.from);
         out.active_s = window.saturating_sub(drawing).as_secs_f64();
         if out.active_s > 0.0 {
             out.ops_per_s = out.hist.n as f64 / out.active_s;
@@ -1247,42 +1278,48 @@ impl Client<'_> {
 }
 
 /// Runs `op` from `clients` clients for the warmup and then `seconds`, each client on a session of
-/// its own ([`Client::run`]).
+/// its own ([`Client::run`]). `perf` turns its counting on and off ([`perf_ctl`]): the window opens
+/// once "enable" returns, however long that took.
 fn run_op(
     target: &Arc<dyn Target>,
     op: &Op,
     stmts: &Arc<Vec<String>>,
     shape: &Arc<Shape>,
     clients: usize,
-    warmup: f64,
-    seconds: f64,
+    (warmup, seconds): (f64, f64),
+    perf: impl Fn(&str) + Sync,
 ) -> Outcome {
-    let began = Instant::now();
-    let count_from = began + Duration::from_secs_f64(warmup);
-    let until = count_from + Duration::from_secs_f64(seconds);
+    let warmup = Duration::from_secs_f64(warmup);
+    let measured = Duration::from_secs_f64(seconds);
+    let warmed = Instant::now() + warmup;
     let total = Mutex::new(Outcome::none(None));
+    let opened = OnceLock::new();
     let cpu = std::thread::scope(|s| {
-        // The measured window's own thread: the process's CPU time in it, and perf on and off
-        // around it (perf_ctl).
-        let window = s.spawn(move || {
+        // The measured window's own thread: perf on and off around it, and the process's CPU time
+        // in it.
+        let window = s.spawn(|| {
             let never = crate::Stop::default();
-            never.wait_until(count_from);
-            let before = cpu_times();
+            never.wait_until(warmed);
             // An empty window turns nothing on, so perf counts nothing for it.
-            let counted = until > count_from;
+            let counted = !measured.is_zero();
             if counted {
-                perf_ctl("enable");
+                perf("enable");
             }
+            let before = cpu_times();
+            let from = Instant::now();
+            let until = from + measured;
+            opened.get_or_init(|| Window { from, until });
             never.wait_until(until);
+            let after = cpu_times();
             if counted {
-                perf_ctl("disable");
+                perf("disable");
             }
             before
-                .zip(cpu_times())
+                .zip(after)
                 .map(|((u0, s0), (u1, s1))| (u1 - u0, s1 - s0))
         });
         for c in 0..clients {
-            let total = &total;
+            let (total, opened) = (&total, &opened);
             s.spawn(move || {
                 let client = Client {
                     op,
@@ -1290,11 +1327,15 @@ fn run_op(
                     shape,
                     dialect: target.dialect(),
                     c: (c, clients),
-                    from: count_from,
-                    until,
+                    window: opened,
                 };
                 let mine = match target.session() {
-                    Ok(mut session) => client.run(session.as_mut(), Instant::now),
+                    Ok(mut session) => {
+                        if warmup.is_zero() {
+                            opened.wait();
+                        }
+                        client.run(session.as_mut(), Instant::now)
+                    }
                     Err(e) => Outcome {
                         errors: 1,
                         active_s: seconds,
@@ -1400,6 +1441,9 @@ pub fn main() -> anyhow::Result<()> {
         load_all(&target, d, &shape, o.target == "cedardb", o.columnar)?
     };
     target.ready()?;
+    if o.reuse {
+        shape.take_ids_past(target.as_ref())?;
+    }
     if let Some(s) = servers.as_mut() {
         s.sample();
     }
@@ -1464,7 +1508,8 @@ pub fn main() -> anyhow::Result<()> {
                 Some(_) => Some(crate::profile_start()?),
                 None => None,
             };
-            let out = run_op(&target, op, &stmts, &shape, clients, o.warmup, o.seconds);
+            let times = (o.warmup, o.seconds);
+            let out = run_op(&target, op, &stmts, &shape, clients, times, perf_ctl);
             if let (Some(prefix), Some(guard)) = (&profile, profiler) {
                 crate::write_profile(
                     &format!("{prefix}-{}-{}-{clients}", o.target, op.name),
@@ -1599,14 +1644,17 @@ mod tests {
     ) -> (Outcome, Vec<String>) {
         let start = Instant::now();
         let at = |ms: f64| start + Duration::from_secs_f64(ms / 1000.0);
+        let window = OnceLock::from(Window {
+            from: at(from),
+            until: at(until),
+        });
         let client = Client {
             op: OPS.iter().find(|o| o.name == op).unwrap(),
             stmts: &statements(op, Dialect::Sqlite).unwrap(),
             shape,
             dialect: Dialect::Sqlite,
             c: (c, 2),
-            from: at(from),
-            until: at(until),
+            window: &window,
         };
         let asked = Arc::default();
         let out = client.run(
@@ -1686,9 +1734,103 @@ mod tests {
         let shape = Arc::new(Shape::new(1000));
         let op = OPS.iter().find(|op| op.name == "insert_one").unwrap();
         let stmts = Arc::new(statements(op.name, Dialect::Sqlite).unwrap());
-        run_op(&target, op, &stmts, &shape, 2, 0.0, 0.02);
+        run_op(&target, op, &stmts, &shape, 2, (0.0, 0.02), |_| ());
         let runs = asked.lock().unwrap().iter().map(Vec::len).sum::<usize>() as i64;
         assert_eq!(shape.next.load(Ordering::Relaxed), 1001 + runs);
+    }
+
+    /// A target that counts the sessions opened and the runs made as they are.
+    #[derive(Clone, Default)]
+    struct Counted(Arc<(AtomicI64, AtomicI64)>);
+
+    impl Target for Counted {
+        fn dialect(&self) -> Dialect {
+            Dialect::Sqlite
+        }
+        fn setup(&self, _: &[(String, Vec<P>)]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn session(&self) -> anyhow::Result<Box<dyn suite_db::Session>> {
+            self.0.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    impl suite_db::Session for Counted {
+        fn run(
+            &mut self,
+            _: Instant,
+            _: Kind,
+            _: &[String],
+            _: &[Vec<P>],
+        ) -> anyhow::Result<usize> {
+            self.0.1.fetch_add(1, Ordering::SeqCst);
+            Ok(1)
+        }
+    }
+
+    /// REV-MAIN-L143-L145 P2: no run answered before perf counts is counted. Do: two clients write,
+    /// and perf takes its "enable" only once `held` more runs were made, or with no warmup once both
+    /// clients have their sessions. Expect: every run made by then left out, and none made at all
+    /// with no warmup.
+    #[test]
+    fn no_run_counts_until_perf_says_it_is_counting() {
+        let op = OPS.iter().find(|op| op.name == "insert_one").unwrap();
+        let stmts = Arc::new(statements(op.name, Dialect::Sqlite).unwrap());
+        for (warmup, held) in [(0.001, 1000), (0.0, 0)] {
+            let counted = Counted::default();
+            let target: Arc<dyn Target> = Arc::new(counted.clone());
+            let shape = Arc::new(Shape::new(1000));
+            let (sessions, runs) = (&counted.0.0, &counted.0.1);
+            let before = AtomicI64::new(-1);
+            let out = run_op(&target, op, &stmts, &shape, 2, (warmup, 0.02), |cmd| {
+                if cmd == "enable" {
+                    let most = runs.load(Ordering::SeqCst) + held;
+                    while sessions.load(Ordering::SeqCst) < 2 || runs.load(Ordering::SeqCst) < most
+                    {
+                        std::thread::yield_now();
+                    }
+                    before.store(runs.load(Ordering::SeqCst), Ordering::SeqCst);
+                }
+            });
+            let (before, made) = (before.into_inner(), runs.load(Ordering::SeqCst));
+            let answered = i64::try_from(out.hist.n).unwrap();
+            assert!(answered > 0, "warmup {warmup}");
+            assert!(
+                answered <= made - before,
+                "warmup {warmup}: {answered} counted of {made}, {before} of them made too soon"
+            );
+            assert_eq!(before > 0, held > 0, "warmup {warmup}: {before} too soon");
+        }
+    }
+
+    /// REV-MAIN-L143-L145 P3: a run on the database another left writes rows of its own. Do: load
+    /// SQLite, insert, then reopen it as `--reuse` does and insert again. Expect: no error, and the
+    /// second run's rows beside the first's.
+    #[test]
+    fn a_reused_database_takes_new_ids_past_its_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let op = OPS.iter().find(|op| op.name == "insert_one").unwrap();
+        let stmts = Arc::new(statements(op.name, Dialect::Sqlite).unwrap());
+        let insert = |target: &Arc<dyn Target>, shape: &Arc<Shape>| {
+            let out = run_op(target, op, &stmts, shape, 1, (0.0, 0.05), |_| ());
+            assert_eq!((out.errors, out.error), (0, None));
+            assert!(out.hist.n > 0);
+        };
+        let target = suite_db::open("sqlite", path, None, 1, false).unwrap();
+        let shape = Arc::new(Shape::new(100));
+        load_all(&target, Dialect::Sqlite, &shape, false, false).unwrap();
+        assert_eq!(shape.take_ids_past(target.as_ref()).unwrap(), 100);
+        insert(&target, &shape);
+        drop(target);
+
+        let target = suite_db::open("sqlite", path, None, 1, true).unwrap();
+        let shape = Arc::new(Shape::new(100));
+        let left = shape.take_ids_past(target.as_ref()).unwrap();
+        assert!(left > 100);
+        insert(&target, &shape);
+        assert!(shape.take_ids_past(target.as_ref()).unwrap() > left);
     }
 
     #[test]

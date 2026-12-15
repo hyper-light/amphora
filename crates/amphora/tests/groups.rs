@@ -948,6 +948,16 @@ fn t_t1_9_r6_r16_a_retired_group_stays_retired_across_a_restart_and_its_files_go
     );
     assert_eq!(ended, 2);
     assert!(groups.holding_of(GroupId(1)).is_none());
+    // REV-MAIN-L143-L145 P3: what makes a group is what refuses a retired one, so no Create that
+    // looked before the retire makes it after.
+    let again = groups
+        .create(GroupId(1), || events(dir.path(), "1"))
+        .unwrap_err();
+    assert!(matches!(
+        again.downcast_ref(),
+        Some(amphora::reshard::Refused::Invalid(_))
+    ));
+    assert_eq!(groups.len(), 1);
     // T-T1.9.R16: of the groups whose files are found, the retired one is named, not the one
     // held nor one never given out.
     let found = [GroupId(0), GroupId(1), GroupId(2)];

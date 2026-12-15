@@ -1818,7 +1818,7 @@ fn error_severity(body: &[u8]) -> String {
 
 /// Red-first (rev-w4d3a-codex P2 #1): Standalone `COPY FROM STDIN` and final-command
 /// multi-statement `COPY FROM STDIN` must not emit `CommandComplete(COPY N)` when the
-/// implicit-transaction commit fails (`40001` or concurrent DDL `XX000`), while Extended
+/// implicit-transaction commit fails (`40001`, as for concurrent DDL), while Extended
 /// `Execute` preserves its separate `CommandComplete` and `Sync` commit boundary.
 #[test]
 fn copy_commit_failure_omits_command_complete_for_standalone_and_multi_statement() {
@@ -1862,7 +1862,7 @@ fn copy_commit_failure_omits_command_complete_for_standalone_and_multi_statement
         "0"
     );
 
-    // 2. Standalone COPY with real concurrent DDL (CREATE TABLE) failing commit with XX000.
+    // 2. Standalone COPY with real concurrent DDL (CREATE TABLE) failing commit with 40001.
     client.send_query("COPY receipts FROM STDIN");
     assert_eq!(client.recv().unwrap().0, b'G');
     client.send(&frontend(b'd', b"8\n\\.\n"));
@@ -1878,7 +1878,7 @@ fn copy_commit_failure_omits_command_complete_for_standalone_and_multi_statement
         "standalone COPY DDL conflict must not emit COPY tag: {ans:?}"
     );
     assert_eq!(ans[0].0, b'E');
-    assert_eq!(sqlstate(&ans[0].1), "XX000");
+    assert_eq!(sqlstate(&ans[0].1), "40001");
     assert_eq!(ans[1], (b'Z', b"I".to_vec()));
     assert_eq!(
         data_row_single_text(&peer.query("SELECT count(*) FROM receipts")[1].1),
@@ -1904,7 +1904,7 @@ fn copy_commit_failure_omits_command_complete_for_standalone_and_multi_statement
         "multi-statement final COPY commit failure must not emit COPY tag: {ans:?}"
     );
     assert_eq!(ans[0].0, b'E');
-    assert_eq!(sqlstate(&ans[0].1), "XX000");
+    assert_eq!(sqlstate(&ans[0].1), "40001");
     assert_eq!(ans[1], (b'Z', b"I".to_vec()));
     assert_eq!(
         data_row_single_text(&peer.query("SELECT count(*) FROM receipts")[1].1),
@@ -2011,7 +2011,7 @@ fn copy_commit_failure_omits_command_complete_for_standalone_and_multi_statement
             "sync multi-statement COPY failure must emit only ErrorResponse: {frames:?}"
         );
         assert_eq!(frames[0].0, b'E');
-        assert_eq!(sqlstate(&frames[0].1), "XX000");
+        assert_eq!(sqlstate(&frames[0].1), "40001");
 
         let mut verify = Vec::new();
         assert_eq!(

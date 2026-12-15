@@ -49,7 +49,7 @@ const CONTEXT_BYTES: usize = std::mem::size_of::<u64>().saturating_mul(4);
 /// barrier context (`CONTEXT_BYTES` + `WRITE_DEADLINE` tag + `u64` remaining nanos). Covers
 /// `MsgHeartbeat`, `MsgVote`, `MsgReadIndex`, `MsgReadIndexResp`, and snapshot control frames
 /// (`Ack`, `Abort`).
-const CONTROL_RECORD_BYTES: usize = RECORD_BYTES
+pub(crate) const CONTROL_RECORD_BYTES: usize = RECORD_BYTES
     .saturating_add(hyper_raft::wire::ENTRY_FIXED_BYTES)
     .saturating_add(CONTEXT_BYTES)
     .saturating_add(1)
@@ -405,10 +405,26 @@ impl PgWaiter {
 /// Outcome of delivering one outbound Raft record straight to a host peer queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirectPush {
-    Queued { evicted_messages: u64 },
+    /// Queued, `evicted` waiting records that raft sends again dropped for it.
+    Queued {
+        evicted: u64,
+    },
+    /// Dropped for want of room: raft sends it again.
     Shed,
-    Full,
+    /// Refused, though `evicted` were dropped for it: raft sends it once.
+    Full {
+        evicted: u64,
+    },
+    /// Longer than the memory budget's whole room for queues: no drain makes room for it.
+    PastRoom,
     Closed,
+}
+
+/// The fence of a replica whose outgoing records the memory budget has no room for (MB.1).
+fn past_room() -> Refusal {
+    fenced(
+        "replica outgoing queue is past the memory budget's room for queues; drain and reopen from durable state",
+    )
 }
 
 /// Per-peer live queue and drain sample reported by an attached [`OutboundSink`] to
@@ -425,20 +441,25 @@ pub(crate) struct PeerDrainSample {
 
 /// Direct owner-to-peer-queue outbound sink removing intermediate shard relay tasks (`W44B`).
 pub(crate) trait OutboundSink: Send + Sync {
+    /// Hands `record` to its peer's queue. What the sink's queues hold together stays within `room`,
+    /// the memory budget's room for queues (MB.1), taken before a queue has the record and given
+    /// back once its sender is done with it. Each peer a record was dropped for is added to `lost`.
     fn deliver(
         &self,
-        to: u64,
-        route: Route,
-        bytes: Vec<u8>,
+        record: Outbound,
         sheddable: bool,
         bound: OutgoingBound,
-        hard_bytes: u64,
+        room: u64,
+        lost: &mut Vec<u64>,
     ) -> DirectPush;
 
     fn take_drain_samples(&self, out: &mut Vec<PeerDrainSample>);
 
+    /// The bytes and records held, waiting or with their senders.
     fn held_totals(&self) -> (u64, u64);
 
+    /// Rings the owner when a sender is next done with a batch. Asked before [`Self::held_totals`],
+    /// it leaves no drain unheard.
     fn arm_resend_wake(&self);
 
     fn on_ended(&self, reason: &Refusal);
@@ -1376,6 +1397,21 @@ struct Outgoing {
     sink: Option<Arc<dyn OutboundSink>>,
 }
 impl Outgoing {
+    /// Counts what a peer queue made of a record: a beat is owed for each dropped one that raft
+    /// sends again. Fenced where the memory budget has no room the record could ever have.
+    fn pushed(&mut self, pushed: DirectPush) -> Result<(), Refusal> {
+        let shed = match pushed {
+            DirectPush::Queued { evicted } | DirectPush::Full { evicted } => evicted,
+            DirectPush::Shed => 1,
+            DirectPush::Closed => 0,
+            DirectPush::PastRoom => return Err(past_room()),
+        };
+        if shed > 0 {
+            self.shed = self.shed.saturating_add(shed);
+            self.owed = true;
+        }
+        Ok(())
+    }
     fn queued_for(&self, to: u64) -> usize {
         self.messages
             .iter()
@@ -3305,6 +3341,7 @@ impl ReplicaHandle {
                     .max(1),
             };
             let room = outgoing.room.max(1);
+            let mut lost = Vec::new();
             while let Some(queued) = outgoing.messages.pop_front() {
                 let sheddable = is_sheddable(&queued);
                 let len = queued.outbound.bytes.len();
@@ -3312,26 +3349,8 @@ impl ReplicaHandle {
                     .bytes
                     .checked_sub(len)
                     .ok_or_else(|| fenced("outgoing accounting underflow"))?;
-                match sink.deliver(
-                    queued.outbound.to,
-                    queued.outbound.route,
-                    queued.outbound.bytes,
-                    sheddable,
-                    learned,
-                    room,
-                ) {
-                    DirectPush::Queued { evicted_messages } if evicted_messages > 0 => {
-                        outgoing.shed = outgoing.shed.saturating_add(evicted_messages);
-                        outgoing.owed = true;
-                        sink.arm_resend_wake();
-                    }
-                    DirectPush::Shed => {
-                        outgoing.shed = outgoing.shed.saturating_add(1);
-                        outgoing.owed = true;
-                        sink.arm_resend_wake();
-                    }
-                    DirectPush::Queued { .. } | DirectPush::Full | DirectPush::Closed => {}
-                }
+                let pushed = sink.deliver(queued.outbound, sheddable, learned, room, &mut lost);
+                outgoing.pushed(pushed)?;
                 ring_owner = outgoing.paused || outgoing.owed;
             }
             outgoing.over = None;
@@ -6366,10 +6385,10 @@ impl<F: BlockFile + 'static> Actor<F> {
         if !outgoing.owed {
             return Ok(());
         }
-        let (sink_bytes, sink_msgs) = outgoing
-            .sink
-            .as_ref()
-            .map_or((0, 0), |sink| sink.held_totals());
+        let (sink_bytes, sink_msgs) = outgoing.sink.as_ref().map_or((0, 0), |sink| {
+            sink.arm_resend_wake();
+            sink.held_totals()
+        });
         let held = u64::try_from(outgoing.bytes)
             .unwrap_or(u64::MAX)
             .saturating_add(sink_bytes);
@@ -6378,9 +6397,6 @@ impl<F: BlockFile + 'static> Actor<F> {
             .saturating_add(sink_msgs);
         // Not yet room for the beat: the host's next drain rings the owner again.
         if super::drain::past(outgoing.bound, held, count.saturating_add(peers)) {
-            if let Some(sink) = outgoing.sink.as_ref() {
-                sink.arm_resend_wake();
-            }
             return Ok(());
         }
         outgoing.owed = false;
@@ -10008,29 +10024,13 @@ impl<F: BlockFile + 'static> Actor<F> {
                 };
                 let room = outgoing.room.max(1);
                 let sheddable = resent(message.msg_type);
-                match sink.deliver(message.to, route(&message), bytes, sheddable, learned, room) {
-                    DirectPush::Queued { evicted_messages } if evicted_messages > 0 => {
-                        sink.arm_resend_wake();
-                        outgoing.shed = outgoing.shed.saturating_add(evicted_messages);
-                        outgoing.owed = true;
-                        if message.msg_type != hyper_raft::proto::MessageType::MsgSnapshot
-                            && !unreachable.contains(&message.to)
-                        {
-                            unreachable.push(message.to);
-                        }
-                    }
-                    DirectPush::Shed => {
-                        sink.arm_resend_wake();
-                        outgoing.shed = outgoing.shed.saturating_add(1);
-                        outgoing.owed = true;
-                        if message.msg_type != hyper_raft::proto::MessageType::MsgSnapshot
-                            && !unreachable.contains(&message.to)
-                        {
-                            unreachable.push(message.to);
-                        }
-                    }
-                    DirectPush::Queued { .. } | DirectPush::Full | DirectPush::Closed => {}
-                }
+                let record = Outbound {
+                    to: message.to,
+                    bytes,
+                    route: route(&message),
+                };
+                let pushed = sink.deliver(record, sheddable, learned, room, &mut unreachable);
+                outgoing.pushed(pushed)?;
                 continue;
             }
             any = true;
@@ -10071,9 +10071,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             let total_bytes = u64::try_from(total).unwrap_or(u64::MAX);
             // Past the memory budget's room for queues: fenced at once (MB.1).
             if total_bytes > outgoing.room {
-                return Err(fenced(
-                    "replica outgoing queue is past the memory budget's room for queues; drain and reopen from durable state",
-                ));
+                return Err(past_room());
             }
             // Under the fence policy, the queue may exceed its learned rate for one election
             // timeout. Its cold byte bound is the memory room (QB.1).
@@ -10170,21 +10168,23 @@ impl<F: BlockFile + 'static> Actor<F> {
                     .max(1),
             };
             let room = outgoing.room.max(1);
-            return Ok(
-                match sink.deliver(to, route, bytes, sheddable, learned, room) {
-                    DirectPush::Queued { evicted_messages } => {
-                        if evicted_messages > 0 {
-                            sink.arm_resend_wake();
-                            outgoing.shed = outgoing.shed.saturating_add(evicted_messages);
-                            outgoing.owed = true;
-                        }
-                        SnapshotEnqueue::Enqueued
-                    }
-                    DirectPush::Shed | DirectPush::Full | DirectPush::Closed => {
-                        SnapshotEnqueue::QueueFull
-                    }
-                },
-            );
+            let record = Outbound { to, bytes, route };
+            let pushed = sink.deliver(record, sheddable, learned, room, &mut Vec::new());
+            // Its stream sends the frame again, so a frame with no room owes no beat and fences
+            // nothing: only what was dropped for it does.
+            return Ok(match pushed {
+                DirectPush::Queued { .. } => {
+                    outgoing.pushed(pushed)?;
+                    SnapshotEnqueue::Enqueued
+                }
+                DirectPush::Full { .. } => {
+                    outgoing.pushed(pushed)?;
+                    SnapshotEnqueue::QueueFull
+                }
+                DirectPush::Shed | DirectPush::PastRoom | DirectPush::Closed => {
+                    SnapshotEnqueue::QueueFull
+                }
+            });
         }
         if route == Route::Log
             && let Some(pos) = outgoing.messages.iter().position(|queued| {
@@ -14035,6 +14035,81 @@ mod tests {
             queued.contains(&(heir, MessageType::MsgTimeoutNow)),
             "the order to campaign was shed: {queued:?}"
         );
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// A sink that answers every record `pushed`, and whose last batch drains the moment after its
+    /// owner looked at what it holds, ringing if the owner had asked by then.
+    struct DrainedBehind {
+        pushed: DirectPush,
+        asked: AtomicBool,
+        rung: AtomicU64,
+    }
+    impl OutboundSink for DrainedBehind {
+        fn deliver(
+            &self,
+            _: Outbound,
+            _: bool,
+            _: OutgoingBound,
+            _: u64,
+            _: &mut Vec<u64>,
+        ) -> DirectPush {
+            self.pushed
+        }
+        fn take_drain_samples(&self, _: &mut Vec<PeerDrainSample>) {}
+        fn held_totals(&self) -> (u64, u64) {
+            if self.asked.swap(false, Ordering::SeqCst) {
+                self.rung.fetch_add(1, Ordering::SeqCst);
+            }
+            (u64::MAX, u64::MAX)
+        }
+        fn arm_resend_wake(&self) {
+            self.asked.store(true, Ordering::SeqCst);
+        }
+        fn on_ended(&self, _: &Refusal) {}
+    }
+
+    /// REV-MAIN-L143-L145 P3 (QB.2) and P2 (MB.1). Do: give a leader a sink that sheds its record,
+    /// and whose queues drain just after it looked at them and found no room. Expect: the beat still
+    /// owed, and the drain heard. Then a sink with no room the record could ever have. Expect: the
+    /// owner fenced, as for its own queue past the room.
+    #[test]
+    fn an_owner_hears_the_drain_behind_its_look_and_is_fenced_past_the_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let clients: Vec<Client> = (1..=3)
+            .map(|n| driven.open(dir.path(), n, vec![1, 2, 3], None))
+            .collect();
+        let mut pump = Pump::new(&clients);
+        let leader = driven.elect(&mut pump, &clients, 0, 0);
+        let owner = driven.owner_mut(leader);
+        let (id, term) = (owner.replica.id(), owner.replica.term());
+        let mut beat = |pushed: DirectPush| {
+            let sink = Arc::new(DrainedBehind {
+                pushed,
+                asked: AtomicBool::new(false),
+                rung: AtomicU64::new(0),
+            });
+            locked(&owner.control.outgoing).unwrap().sink = Some(sink.clone());
+            let to = (1..=3).find(|&peer| peer != id).unwrap();
+            let mut message =
+                hyper_raft::proto::message(to, hyper_raft::proto::MessageType::MsgHeartbeat);
+            message.from = id;
+            message.term = term;
+            let sent = owner.send(vec![message]).and_then(|()| owner.resend());
+            let mut outgoing = locked(&owner.control.outgoing).unwrap();
+            outgoing.sink = None;
+            (
+                sent,
+                std::mem::take(&mut outgoing.owed),
+                sink.rung.load(Ordering::SeqCst),
+            )
+        };
+        assert_eq!(beat(DirectPush::Shed), (Ok(()), true, 1));
+        let (sent, owed, _) = beat(DirectPush::PastRoom);
+        assert!(matches!(sent, Err(Refusal::Fenced(_))), "{sent:?}");
+        assert!(!owed);
         driven.drain(&mut pump);
         pump.finish();
     }

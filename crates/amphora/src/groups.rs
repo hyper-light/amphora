@@ -584,15 +584,31 @@ impl<E: Engine> Groups<E> {
 
     /// A new group (the driver's `Do::Create`), holding nothing until an operation hands it a
     /// span (or what its engine kept, if it is made again after a restart), its store started on
-    /// `engine`. Making one that is here already does nothing.
+    /// `engine`. Making one that is here already does nothing, and one that was retired is refused.
     pub fn create(
         &self,
         group: GroupId,
         engine: impl FnOnce() -> anyhow::Result<E>,
     ) -> anyhow::Result<()> {
+        let made = self.make(group, engine)?;
+        let retired = reshard::Refused::Invalid("a retired group is never made again");
+        anyhow::ensure!(made, retired);
+        Ok(())
+    }
+
+    /// [`Groups::create`], answering whether `group` is here now: not where it was retired. Looked
+    /// up with the route held for the change, so a retire is wholly before it or wholly after.
+    fn make(
+        &self,
+        group: GroupId,
+        engine: impl FnOnce() -> anyhow::Result<E>,
+    ) -> anyhow::Result<bool> {
         let route = self.route.change();
+        if route.was_retired(group) {
+            return Ok(false);
+        }
         if route.groups.contains_key(&group) {
-            return Ok(());
+            return Ok(true);
         }
         let mut engine = engine()?;
         let holding = kept(&mut engine, None)?;
@@ -600,7 +616,7 @@ impl<E: Engine> Groups<E> {
         let mut next = Route::clone(&route);
         next.groups.insert(group, Group::new(store, holding));
         route.publish(next);
-        Ok(())
+        Ok(true)
     }
 
     /// `f` on `group`'s holding: how the shell carries out a driver's action at the group (its
@@ -690,11 +706,11 @@ impl<E: Engine> Groups<E> {
         };
         match action.what {
             Do::Create { group, .. } => {
-                if self.route.read().was_retired(group) {
-                    return Ok(Reply::Failed(Failure::Refused(reshard::Refused::Ended(op))));
+                if self.make(group, || engine(group))? {
+                    Ok(Reply::Created)
+                } else {
+                    Ok(Reply::Failed(Failure::Refused(reshard::Refused::Ended(op))))
                 }
-                self.create(group, || engine(group))?;
-                Ok(Reply::Created)
             }
             Do::Copy { from, to, span } => {
                 if self.store_of(to).is_none() {

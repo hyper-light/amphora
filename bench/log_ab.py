@@ -24,7 +24,7 @@ for line in open(sys.argv[1]):
         cells.add(cell)
         key = cell + (r["log"],)
         best[key] = max(best[key], res["ops_per_s"])
-        n = res["ops_per_s"] * r["seconds"]
+        n = (res.get("ms") or {}).get("n")
         if n and res.get("cpu_user_s") is not None:
             us = (res["cpu_user_s"] + (res.get("cpu_sys_s") or 0.0)) * 1e6 / n
             cpu[key] = min(cpu.get(key, us), us)
