@@ -1802,6 +1802,33 @@ flowchart TD
 
 **Falsified by.** Any divergence between columnar execution and an independent row-store VDBE oracle (refusing `BLOCKS`) across SQLite 3.54.1 or PostgreSQL 19.0 for aggregates, projected rows, expression bodies, 2-way/3-way star/3-way chain/composite joins, `RIGHT JOIN` unmatched rows, `VIRTUAL` generated columns, NULLs, duplicates, integer/float coercions, empty build sides, or active-transaction `INSERT`/`UPDATE`/`DELETE`/`SAVEPOINT`/`ROLLBACK TO`/`ROLLBACK`/`COMMIT`; any concurrent reader seeing uncommitted transaction overlay rows; any `SERIALIZABLE` write skew after early statement drop or `Statement::reset()`; any pure read-only `SELECT` returning `WriteWriteConflict` or quiescing active escrow on a plain table; pure OLTP PK point lookups auto-renting a copy (`auto_rented > 0`); tight `MemoryBudget` runs exceeding cap, OOMing, leaking unbuilt build copies or `BLOCKS`, returning stale rows, or leaking budget bytes after database drop; `bloom_probes == 0`, `bloom_rejects == 0`, `bloom_skipped_granules == 0`, `joins_served == 0`, `txn_overlays == 0`, or non-zero `Skip::{Rows,Body,Join,Transaction}` on eligible HTAP workloads; or `c3_sum_midway_overflow_in_order_and_parallel_merge` failing in debug or `--release` (`crates/engine/tests/columnar_htap_joins.rs`, `crates/engine/storage/versioned/columns/scan.rs`, `crates/engine/storage/versioned/columns_sql.rs`).
 
+### 16.10 A speculative transaction's read keys, found by their hash (W45B)
+
+**Decision** (`crates/engine/storage/versioned/version.rs`, `ReadKeyIndex`, 2026-12-15; AC-NS.2.1, AC-MB.1.2). A write on a replicated node runs over a `VersionedOverlay`, which lists every key it read once (`read_keys`): the leader checks that list against what was committed since. Before a key joined the list, it was compared with every key there. A `COPY` reads each key it adds, so 100,000 rows cost 5 billion comparisons, and that was most of the time `pgbench -i` took. Past four keys, the overlay now also keeps where each key is in the list, by its hash.
+
+- **The list is still the one record.** The index holds places in it, not keys, and never reorders it, so a log entry carries the same bytes as before.
+- **Layout.** A power of two of 8-byte slots, at most half taken, searched from the slot the hash picks. A slot holds the top half of the key's hash and its place, counted from 1; 0 is free. Two keys are compared only when those halves match.
+- **Up to four keys are searched in place** and cost nothing more: as many entries as one cache line pair holds (128 / 32 bytes).
+- **The hash is seeded at random** (`RandomState`). The keys are a client's bytes. Under a hash it could compute, a client could send keys that all meet in one slot, and bring the old cost back on a thread others share.
+- **Memory** is charged before it is held. One charge covers the key and the larger index; refused by the budget or the allocator, nothing has changed. The old index is given back once the new one is in place, and the last when the overlay is frozen, so a frozen overlay is charged what it was before. That is 16 to 32 bytes a key past four, beside 32 and the key.
+- **A rollback leaves both alone.** The transaction did read those keys; forgetting one would let a conflict through.
+
+**Evidence** (Apple M5 Max, macOS, 2026-12-15; a fresh cluster of three nodes on one machine for every load, class `replicated`, 4 pairs, each build first in turn; load 4 to 5; raw runs in `w45b_lockfree_groups_readkeys_sealthrough/load_ab.jsonl`). `pgbench -i -s 1 -I tgp`, medians in seconds:
+
+| | Before | After | |
+|---|---|---|---|
+| The whole load | 15.02 (14.78 to 15.29) | 0.88 (0.86 to 0.90) | x17 |
+| `COPY` of 100,000 rows | 7.65 | 0.53 | x14 |
+| `ADD PRIMARY KEY`, three tables | 7.30 | 0.27 | x27 |
+
+- **Every load kept its leader and its term**, and every member held the same rows after every one: the counts of the three tables, and the sums of `aid`, `bid`, `abalance` and `tid`.
+- **`COPY` gained more than its share of a saved profile allows** (0.87, so x7.7). Each scan walked a list of 3.2 MB, so it likely also pushed out of the cache what the rest of the work used (inferred, not measured).
+- **Comparisons**, each key read twice: 4,000,000 at 2,000 keys and 16,000,000 at 4,000 before. After, one for each key found again.
+
+**Still linear.** The leader compares each operation of an entry committed meanwhile with every read key (`replication/readsets.rs`), and each read walks the transaction's escrow changes (`veto_escrow_for_key`); a `COPY` has none.
+
+**Falsified by.** `read_key_index_tests` (`version.rs`), a replicated entry whose bytes differ from the plain list's, or a load whose time grows faster than its rows.
+
 ## Stages, each measured
 
 1. The buffer pool and the B-link tree, versioned rows, in memory: concurrent inserts and reads

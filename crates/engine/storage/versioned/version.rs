@@ -83,6 +83,7 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::cmp::Ordering as Order;
 use std::collections::{BTreeMap, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::mem::size_of;
 use std::num::NonZeroUsize;
 use std::task::Waker;
@@ -23004,6 +23005,109 @@ enum OverlayUndoEntry {
     },
 }
 
+/// As many of [`VersionedOverlay`]'s read keys as lie in one cache line pair, searched in place:
+/// 128 / 32 = 4. [`ReadKeyIndex`] finds them past that.
+const READ_KEYS_SCANNED: usize =
+    match align_of::<CachePadded<u8>>().checked_div(size_of::<(u64, Vec<u8>)>()) {
+        Some(keys) => keys,
+        None => 1,
+    };
+
+/// Where each key of [`VersionedOverlay`]'s `read_keys` is, by its hash. It holds places in that
+/// list and no key, so the list stays the one record of what was read, in the order it was.
+struct ReadKeyIndex<S = RandomState> {
+    /// 0 is free; else the top half of a key's hash over its place in the list, counted from 1. A
+    /// power of two of them, at most half taken, so a probe always comes to a free one.
+    slots: Box<[u64]>,
+    /// Seeded at random: the keys are a client's bytes, and under a hash it could compute it could
+    /// send keys that all meet in one slot.
+    hasher: S,
+}
+
+/// The half of a [`ReadKeyIndex`] slot that is a place in the list, and the keys one can index.
+const READ_PLACE: u64 = u32::MAX as u64;
+
+impl<S: BuildHasher> ReadKeyIndex<S> {
+    /// The slots `keys` keys take, at most half of them.
+    fn slots_for(keys: usize) -> Result<usize> {
+        keys.checked_mul(2)
+            .and_then(usize::checked_next_power_of_two)
+            .ok_or(LimboError::IntegerOverflow)
+    }
+
+    fn slot_bytes(slots: usize) -> Result<u64> {
+        slots
+            .checked_mul(size_of::<u64>())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(LimboError::IntegerOverflow)
+    }
+
+    /// An index of `keys` over `slots` slots ([`Self::slots_for`] of them and of every key
+    /// [`Self::add`]ed later), unless the allocator refuses them.
+    fn over(slots: usize, hasher: S, keys: &[(u64, Vec<u8>)]) -> Result<Self> {
+        let mut free = Vec::new();
+        free.try_reserve_exact(slots)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        free.resize(slots, 0);
+        let mut index = Self {
+            slots: free.into_boxed_slice(),
+            hasher,
+        };
+        for (place, (tree, key)) in keys.iter().enumerate() {
+            index.add(place, *tree, key);
+        }
+        Ok(index)
+    }
+
+    /// The slots a probe for `hash` tries, in order.
+    fn probe(&self, hash: u64) -> impl Iterator<Item = usize> + use<S> {
+        let mask = self.slots.len().saturating_sub(1);
+        let first = usize::try_from(hash & READ_PLACE).unwrap_or(0);
+        (0..=mask).map(move |step| first.wrapping_add(step) & mask)
+    }
+
+    /// Indexes the key at `place` of the list, one it doesn't index yet.
+    fn add(&mut self, place: usize, tree: u64, key: &[u8]) {
+        let hash = self.hasher.hash_one((tree, key));
+        let place = u64::try_from(place).map_or(READ_PLACE, |place| place.saturating_add(1));
+        for at in self.probe(hash) {
+            if let Some(free) = self.slots.get_mut(at).filter(|slot| **slot == 0) {
+                *free = (hash & !READ_PLACE) | (place & READ_PLACE);
+                return;
+            }
+        }
+    }
+
+    /// Whether `keys`, the list it indexes, holds `key` of `tree`.
+    fn holds(&self, keys: &[(u64, Vec<u8>)], tree: u64, key: &[u8]) -> bool {
+        let hash = self.hasher.hash_one((tree, key));
+        self.probe(hash)
+            .map_while(|at| self.slots.get(at).copied().filter(|slot| *slot != 0))
+            .filter(|slot| (slot ^ hash) & !READ_PLACE == 0)
+            .any(|slot| {
+                usize::try_from(slot & READ_PLACE)
+                    .ok()
+                    .and_then(|place| keys.get(place.checked_sub(1)?))
+                    .is_some_and(|read| is_read_key(read, tree, key))
+            })
+    }
+}
+
+/// Whether `read`, an entry of a read-key list, is `key` of `tree`.
+fn is_read_key((of, read): &(u64, Vec<u8>), tree: u64, key: &[u8]) -> bool {
+    #[cfg(test)]
+    read_key_index_tests::COMPARED.with(|n| n.set(n.get().saturating_add(1)));
+    *of == tree && read.as_slice() == key
+}
+
+/// What an entry of a read-key list is charged.
+fn read_key_bytes(key: &[u8]) -> Result<u64> {
+    key.len()
+        .checked_add(size_of::<(u64, Vec<u8>)>())
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or(LimboError::IntegerOverflow)
+}
+
 /// O(1) statement savepoint inside a [`VersionedOverlay`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverlaySavepoint {
@@ -23034,6 +23138,8 @@ pub struct VersionedOverlay {
     header_delta: HeaderDelta,
     spent_pg_next_oid: u32,
     read_keys: Vec<(u64, Vec<u8>)>,
+    /// `None`: the list is searched itself, as it can be at any length.
+    read_index: Option<ReadKeyIndex>,
     read_ranges: Vec<SpeculativeReadRange>,
     /// Trees on which a non-byte-ordered range read occurred (conservatively treated as prior
     /// reads in `has_prior_read` when no tree comparator is passed).
@@ -23066,6 +23172,7 @@ impl Drop for VersionedOverlay {
         drop(std::mem::take(&mut self.dropped_trees));
         drop(std::mem::take(&mut self.ordered_trees));
         drop(std::mem::take(&mut self.read_keys));
+        drop(self.read_index.take());
         drop(std::mem::take(&mut self.read_ranges));
         drop(std::mem::take(&mut self.non_byte_order_read_trees));
         drop(std::mem::take(&mut self.escrow_specs));
@@ -23196,6 +23303,7 @@ impl VersionedOverlay {
             header_delta: HeaderDelta::default(),
             spent_pg_next_oid: eff_header.pg_next_oid,
             read_keys: Vec::new(),
+            read_index: None,
             read_ranges: Vec::new(),
             non_byte_order_read_trees: Vec::new(),
             header_fields_read: 0,
@@ -23290,6 +23398,71 @@ impl VersionedOverlay {
             ));
         }
         Ok(())
+    }
+
+    /// Whether `key` of `tree` is in `read_keys`.
+    fn was_read(&self, tree: u64, key: &[u8]) -> bool {
+        match &self.read_index {
+            Some(index) => index.holds(&self.read_keys, tree, key),
+            None => self.read_keys.iter().any(|r| is_read_key(r, tree, key)),
+        }
+    }
+
+    /// [`Self::charge`]s `bytes` and what `more` read keys add to the index, and makes the index
+    /// ready for them, so [`Self::push_read`] can't fail. Refused by the budget or the allocator,
+    /// nothing has changed and nothing more is held.
+    fn charge_reads(&mut self, bytes: u64, more: usize) -> Result<()> {
+        let keys = self
+            .read_keys
+            .len()
+            .checked_add(more)
+            .filter(|keys| u64::try_from(*keys).is_ok_and(|keys| keys <= READ_PLACE))
+            .ok_or(LimboError::IntegerOverflow)?;
+        let has = self.read_index.as_ref().map_or(0, |i| i.slots.len());
+        let slots = if keys <= READ_KEYS_SCANNED {
+            0
+        } else {
+            ReadKeyIndex::<RandomState>::slots_for(keys)?
+        };
+        if slots <= has {
+            return self.charge(bytes);
+        }
+        let total = ReadKeyIndex::<RandomState>::slot_bytes(slots)?
+            .checked_add(bytes)
+            .ok_or(LimboError::IntegerOverflow)?;
+        self.charge(total)?;
+        let hasher = self
+            .read_index
+            .as_ref()
+            .map_or_else(RandomState::new, |index| index.hasher.clone());
+        match ReadKeyIndex::over(slots, hasher, &self.read_keys) {
+            Ok(grown) => {
+                self.unindex_reads();
+                self.read_index = Some(grown);
+                Ok(())
+            }
+            Err(refused) => {
+                self.refund(total);
+                Err(refused)
+            }
+        }
+    }
+
+    /// Lets the index go and gives its bytes back.
+    fn unindex_reads(&mut self) {
+        if let Some(index) = self.read_index.take() {
+            let bytes = ReadKeyIndex::<RandomState>::slot_bytes(index.slots.len()).unwrap_or(0);
+            drop(index);
+            self.refund(bytes);
+        }
+    }
+
+    /// Adds a key that wasn't read yet, [`Self::charge_reads`]'s room made for it.
+    fn push_read(&mut self, tree: u64, key: Vec<u8>) {
+        if let Some(index) = &mut self.read_index {
+            index.add(self.read_keys.len(), tree, &key);
+        }
+        self.read_keys.push((tree, key));
     }
 
     /// Takes an O(1) savepoint for statement-level rollback inside speculative execution.
@@ -23687,14 +23860,7 @@ impl VersionedOverlay {
     /// directly via `read_keys` or covered by a `read_ranges` scan).
     #[must_use]
     pub fn has_prior_read(&self, tree: u64, key: &[u8]) -> bool {
-        if self
-            .read_keys
-            .iter()
-            .any(|(t, k)| *t == tree && k.as_slice() == key)
-        {
-            return true;
-        }
-        if self.non_byte_order_read_trees.contains(&tree) {
+        if self.was_read(tree, key) || self.non_byte_order_read_trees.contains(&tree) {
             return true;
         }
         self.read_ranges.iter().any(|r| {
@@ -23810,19 +23976,11 @@ impl VersionedOverlay {
     /// Atomically charges memory for both `read_keys` and the demoted `Put` cell BEFORE mutating
     /// `read_keys`, `escrow_specs`, `writes`, or `undo_log`.
     fn demote_put_with_read_key(&mut self, tree: u64, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
-        let already_read = self
-            .read_keys
-            .iter()
-            .any(|(t, k)| *t == tree && k.as_slice() == key.as_slice());
-        let read_key_bytes = if already_read {
-            0
+        let already_read = self.was_read(tree, &key);
+        let (new_reads, read_bytes) = if already_read {
+            (0, 0)
         } else {
-            u64::try_from(
-                key.len()
-                    .checked_add(size_of::<(u64, Vec<u8>)>())
-                    .ok_or(LimboError::IntegerOverflow)?,
-            )
-            .map_err(|_| LimboError::IntegerOverflow)?
+            (1, read_key_bytes(&key)?)
         };
         let next_val = OverlayValue::Put(value);
         let new_cell_bytes = overlay_entry_bytes(key.len(), &next_val)?;
@@ -23856,13 +24014,13 @@ impl VersionedOverlay {
             .checked_add(undo_bytes)
             .ok_or(LimboError::IntegerOverflow)?
             .saturating_sub(prev_cell_bytes);
-        let total_charge = read_key_bytes
+        let total_charge = read_bytes
             .checked_add(cell_charged_delta)
             .ok_or(LimboError::IntegerOverflow)?;
-        self.charge(total_charge)?;
+        self.charge_reads(total_charge, new_reads)?;
 
         if !already_read {
-            self.read_keys.push((tree, key.clone()));
+            self.push_read(tree, key.clone());
         }
         self.veto_escrow_for_key(tree, &key);
         let prev = self
@@ -23926,19 +24084,9 @@ impl VersionedOverlay {
     /// (`later-read veto`). Charges memory strictly BEFORE mutating `escrow_specs` or `read_keys`.
     pub fn record_read_key(&mut self, tree: u64, key: &[u8]) -> Result<()> {
         self.check_mutable()?;
-        let already = self
-            .read_keys
-            .iter()
-            .any(|(t, k)| *t == tree && k.as_slice() == key);
-        if !already {
-            let bytes = u64::try_from(
-                key.len()
-                    .checked_add(size_of::<(u64, Vec<u8>)>())
-                    .ok_or(LimboError::IntegerOverflow)?,
-            )
-            .map_err(|_| LimboError::IntegerOverflow)?;
-            self.charge(bytes)?;
-            self.read_keys.push((tree, key.to_vec()));
+        if !self.was_read(tree, key) {
+            self.charge_reads(read_key_bytes(key)?, 1)?;
+            self.push_read(tree, key.to_vec());
         }
         self.veto_escrow_for_key(tree, key);
         Ok(())
@@ -23993,19 +24141,9 @@ impl VersionedOverlay {
         let mut new_read_keys: Vec<Vec<u8>> = Vec::new();
         let mut total_charge: u64 = 0;
         for key in &vetoed_keys {
-            if !self
-                .read_keys
-                .iter()
-                .any(|(t, k)| *t == tree && k.as_slice() == key.as_slice())
-            {
-                let kb = u64::try_from(
-                    key.len()
-                        .checked_add(size_of::<(u64, Vec<u8>)>())
-                        .ok_or(LimboError::IntegerOverflow)?,
-                )
-                .map_err(|_| LimboError::IntegerOverflow)?;
+            if !self.was_read(tree, key) {
                 total_charge = total_charge
-                    .checked_add(kb)
+                    .checked_add(read_key_bytes(key)?)
                     .ok_or(LimboError::IntegerOverflow)?;
                 new_read_keys.push(key.clone());
             }
@@ -24030,11 +24168,11 @@ impl VersionedOverlay {
             .ok_or(LimboError::IntegerOverflow)?;
 
         // 2. Charge ALL memory BEFORE mutating any overlay field.
-        self.charge(total_charge)?;
+        self.charge_reads(total_charge, new_read_keys.len())?;
 
         // 3. Apply mutations atomically (infallible from here).
         for key in new_read_keys {
-            self.read_keys.push((tree, key));
+            self.push_read(tree, key);
         }
         for key in &vetoed_keys {
             self.veto_escrow_for_key(tree, key);
@@ -24135,10 +24273,11 @@ impl VersionedOverlay {
         rows
     }
 
-    /// Freezes this overlay, frees and refunds `undo_log`, and extracts the resolved [`Op`] batch,
-    /// read/write/escrow sets, and chainable `Arc<VersionedOverlay>` WITHOUT publishing anything to
-    /// live [`Versioned`].
+    /// Freezes this overlay, frees and refunds `undo_log` and the read keys' index, and extracts the
+    /// resolved [`Op`] batch, read/write/escrow sets, and chainable `Arc<VersionedOverlay>` WITHOUT
+    /// publishing anything to live [`Versioned`].
     pub fn into_resolved_commit(mut self) -> ResolvedCommit {
+        self.unindex_reads();
         // Drop and refund `undo_log` (including any moved vetoed specs) immediately on freeze so
         // frozen chained overlays retain zero rollback history.
         let mut undo_refund = self.undo_bytes;
@@ -31219,5 +31358,318 @@ mod kept_write_sets {
                 .unwrap(),
             Some(b"new".to_vec())
         );
+    }
+}
+
+#[cfg(test)]
+mod read_key_index_tests {
+    use super::super::memory::Capped;
+    use super::*;
+    use std::cell::Cell;
+    use std::collections::HashSet;
+    use std::hash::{BuildHasherDefault, Hasher};
+
+    thread_local! {
+        /// Whole keys compared with one of a list of read keys, on this thread.
+        pub(super) static COMPARED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    fn overlay(source: Arc<dyn Source>) -> VersionedOverlay {
+        VersionedOverlay::new(source, None, 1, 0, HeaderMetadata::default(), 4)
+    }
+
+    fn key(n: u64) -> Vec<u8> {
+        n.to_be_bytes().to_vec()
+    }
+
+    fn escrow(tree: u64, key: Vec<u8>) -> EscrowSpec {
+        EscrowSpec {
+            tree,
+            key,
+            col_idx: 1,
+            delta: 1,
+            domain: super::super::escrow_bamboo::IntDomain::Int8,
+            min_bound: None,
+            max_bound: None,
+            where_min: None,
+            where_max: None,
+            max_inline_bytes: 1024,
+        }
+    }
+
+    /// What a key of 8 bytes in the list is charged.
+    const KEY_BYTES: u64 = 8 + 32;
+
+    /// The slots an index of `keys` keys has: the least power of two at least twice as many.
+    fn slots(keys: u64) -> u64 {
+        match keys {
+            0..=4 => 0,
+            _ => (2 * keys).next_power_of_two(),
+        }
+    }
+
+    /// AC-NS.2.1 (a replicated `COPY` reads every key it adds). Do: read 2,000 keys twice each in
+    /// one transaction, then 4,000. Expect: each key once in the list, and twice the keys take at
+    /// most twice the comparisons (four times, searching the list).
+    #[test]
+    fn twice_the_read_keys_take_at_most_twice_the_comparisons() {
+        let compared = |keys: u64| {
+            let mut ov = overlay(Arc::new(Capped::new(u64::MAX)));
+            let before = COMPARED.get();
+            for n in (0..keys).chain(0..keys) {
+                ov.record_read_key(7, &key(n)).unwrap();
+            }
+            assert_eq!(ov.read_keys.len() as u64, keys);
+            COMPARED.get() - before
+        };
+        let (once, twice) = (compared(2_000), compared(4_000));
+        assert!(once >= 2_000, "a key found again is compared whole: {once}");
+        assert!(twice <= 2 * once, "{once} comparisons, then {twice}");
+    }
+
+    /// AC-NS.2.1. Do: from a seed, read keys, read ranges over staged escrow updates, demote escrow
+    /// updates, and roll statements back, keeping a plain list and set beside. Expect: after every
+    /// step the same keys in the same order, and the same answer for any key.
+    #[test]
+    fn reads_of_every_kind_keep_the_list_a_plain_list_keeps() {
+        const ESCROW_TREE: u64 = 9;
+        let eligible = EscrowEligibility {
+            has_returning: false,
+            read_col_before: false,
+            read_col_after: false,
+            has_triggers: false,
+            has_secondary_index_on_col: false,
+            has_foreign_key: false,
+            is_generated_col: false,
+            has_multi_col_check: false,
+            is_non_null_int_cell: true,
+            affected_rows: 1,
+        };
+        let returning = EscrowEligibility {
+            has_returning: true,
+            ..eligible
+        };
+        for seed in 1..=8u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut draw = |below: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % below
+            };
+            let budget = Arc::new(Capped::new(u64::MAX));
+            let mut ov = overlay(budget.clone());
+            let mut list: Vec<(u64, Vec<u8>)> = Vec::new();
+            let mut set: HashSet<(u64, Vec<u8>)> = HashSet::new();
+            let mut staged: Vec<Vec<u8>> = Vec::new();
+            let mut fresh = 0;
+            for _ in 0..600 {
+                let mut read = |of: (u64, Vec<u8>)| {
+                    if set.insert(of.clone()) {
+                        list.push(of);
+                    }
+                };
+                match draw(5) {
+                    0 | 1 => {
+                        let of = (draw(3), key(draw(300)));
+                        ov.record_read_key(of.0, &of.1).unwrap();
+                        read(of);
+                    }
+                    2 => {
+                        let of = (draw(3), key(draw(300)));
+                        let spec = escrow(of.0, of.1.clone());
+                        assert!(!ov
+                            .put_escrow_or_demote(spec, vec![1; 8], returning)
+                            .unwrap());
+                        read(of);
+                    }
+                    3 => {
+                        fresh += 1;
+                        let spec = escrow(ESCROW_TREE, key(fresh));
+                        if ov.has_prior_read(ESCROW_TREE, &spec.key) {
+                            continue;
+                        }
+                        assert!(ov
+                            .put_escrow_or_demote(spec.clone(), vec![1; 8], eligible)
+                            .unwrap());
+                        staged.push(spec.key);
+                        if draw(4) == 0 {
+                            let (lo, hi) = (key(draw(fresh + 1)), key(fresh));
+                            ov.record_read_range(ESCROW_TREE, Some(&lo), Some(&hi))
+                                .unwrap();
+                            staged.retain(|k| {
+                                let hit = *k >= lo && *k <= hi;
+                                if hit {
+                                    read((ESCROW_TREE, k.clone()));
+                                }
+                                !hit
+                            });
+                        }
+                    }
+                    _ => {
+                        let sp = ov.savepoint();
+                        let of = (draw(3), key(draw(300)));
+                        ov.put(of.0, of.1.clone(), vec![2; 8]).unwrap();
+                        ov.record_read_key(of.0, &of.1).unwrap();
+                        read(of);
+                        ov.rollback_to(sp).unwrap();
+                    }
+                }
+                assert_eq!(ov.read_keys, list, "seed {seed}");
+                let any = (draw(3), key(draw(300)));
+                assert_eq!(ov.was_read(any.0, &any.1), set.contains(&any), "{any:?}");
+            }
+            assert!(list.len() > 200, "seed {seed} read {} keys", list.len());
+            assert!(list.iter().any(|(tree, _)| *tree == ESCROW_TREE));
+            let commit = ov.into_resolved_commit();
+            assert_eq!(commit.read_set.read_keys, list);
+            drop(commit);
+            assert_eq!(budget.held(), 0);
+        }
+    }
+
+    /// A source whose limit a test moves.
+    #[derive(Default)]
+    struct Limited {
+        limit: AtomicU64,
+        held: AtomicU64,
+    }
+
+    impl Source for Limited {
+        fn take(&self, what: &'static str, bytes: u64) -> Result<()> {
+            let held = self.held.load(Ordering::Relaxed);
+            let limit = self.limit.load(Ordering::Relaxed);
+            if held + bytes > limit {
+                return Err(LimboError::MemoryBudget(Box::new(crate::BudgetFull {
+                    what,
+                    asked: bytes,
+                    held,
+                    limit,
+                })));
+            }
+            self.held.store(held + bytes, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn give(&self, bytes: u64) {
+            self.held.fetch_sub(bytes, Ordering::Relaxed);
+        }
+
+        fn room(&self) -> Result<u64> {
+            Ok(self.limit.load(Ordering::Relaxed) - self.held.load(Ordering::Relaxed))
+        }
+    }
+
+    /// AC-MB.1.2 (what a transaction holds is charged before it is held, and refused typed). Do:
+    /// read 200 keys one by one, each first with a byte less room than it and the index it grows
+    /// take, then with exactly that. Expect: refused with the list, its charge and the budget as
+    /// they were, then read; after each, exactly the list and one index are held, the index's
+    /// bytes given back when the overlay is frozen and the rest when it is dropped.
+    #[test]
+    fn a_read_key_is_refused_whole_and_charged_exactly_at_every_growth() {
+        let source = Arc::new(Limited::default());
+        let held = || source.held.load(Ordering::Relaxed);
+        let mut ov = overlay(source.clone());
+        let mut grew = 0;
+        for n in 0..200u64 {
+            let grown = if slots(n + 1) > slots(n) {
+                grew += 1;
+                8 * slots(n + 1)
+            } else {
+                0
+            };
+            let (keys, charged, was) = (ov.read_keys.clone(), ov.charged_bytes(), held());
+            let need = KEY_BYTES + grown;
+            source.limit.store(was + need - 1, Ordering::Relaxed);
+            assert!(matches!(
+                ov.record_read_key(7, &key(n)),
+                Err(LimboError::MemoryBudget(_))
+            ));
+            assert_eq!(
+                (&ov.read_keys, ov.charged_bytes(), held()),
+                (&keys, charged, was)
+            );
+            assert!(!ov.was_read(7, &key(n)));
+            source.limit.store(was + need, Ordering::Relaxed);
+            ov.record_read_key(7, &key(n)).unwrap();
+            assert!(ov.was_read(7, &key(n)));
+            assert_eq!(
+                held(),
+                (n + 1) * KEY_BYTES + 8 * slots(n + 1),
+                "{} keys",
+                n + 1
+            );
+            assert_eq!(ov.charged_bytes(), held());
+        }
+        assert_eq!(
+            grew, 6,
+            "at 5, 9, 17, 33, 65 and 129 keys, and none before 5"
+        );
+        let commit = ov.into_resolved_commit();
+        assert_eq!(held(), 200 * KEY_BYTES);
+        assert_eq!(commit.overlay.charged_bytes(), held());
+        assert!(commit.overlay.has_prior_read(7, &key(199)));
+        drop(commit);
+        assert_eq!(held(), 0);
+
+        source.limit.store(u64::MAX, Ordering::Relaxed);
+        let mut ov = overlay(source.clone());
+        for n in 0..200 {
+            ov.record_read_key(7, &key(n)).unwrap();
+        }
+        drop(ov);
+        assert_eq!(held(), 0);
+    }
+
+    /// AC-NS.2.1 (a conflict a rolled-back statement's read would show is still found). Do: read
+    /// more keys than are searched in place, take a savepoint, read another, and roll back.
+    /// Expect: every one still read, the last among them.
+    #[test]
+    fn a_rolled_back_statements_read_is_still_read() {
+        let mut ov = overlay(Arc::new(Capped::new(u64::MAX)));
+        let first = 2 * READ_KEYS_SCANNED as u64;
+        for n in 0..first {
+            ov.record_read_key(7, &key(n)).unwrap();
+        }
+        let sp = ov.savepoint();
+        ov.put(7, key(first), vec![1]).unwrap();
+        ov.record_read_key(7, &key(first)).unwrap();
+        ov.rollback_to(sp).unwrap();
+        assert!((0..=first).all(|n| ov.has_prior_read(7, &key(n))));
+        assert!(!ov.has_prior_read(8, &key(first)));
+    }
+
+    /// A hasher under which every key has one hash.
+    struct Same<const HASH: u64>;
+
+    impl<const HASH: u64> Default for Same<HASH> {
+        fn default() -> Self {
+            Self
+        }
+    }
+
+    impl<const HASH: u64> Hasher for Same<HASH> {
+        fn finish(&self) -> u64 {
+            HASH
+        }
+
+        fn write(&mut self, _: &[u8]) {}
+    }
+
+    /// AC-NS.2.1. Do: index 32 keys that all have one hash, at the first slot and at the last, so
+    /// that the probe goes round. Expect: each found, and no other key or tree.
+    #[test]
+    fn keys_of_one_hash_are_told_apart() {
+        fn told_apart<const HASH: u64>() {
+            let keys: Vec<(u64, Vec<u8>)> = (0..32).map(|n| (7, key(n))).collect();
+            let slots = ReadKeyIndex::<RandomState>::slots_for(keys.len()).unwrap();
+            let hasher = BuildHasherDefault::<Same<HASH>>::default();
+            let index = ReadKeyIndex::over(slots, hasher, &keys).unwrap();
+            assert!(keys.iter().all(|(tree, k)| index.holds(&keys, *tree, k)));
+            assert!(!index.holds(&keys, 7, &key(32)));
+            assert!(!index.holds(&keys, 8, &key(0)));
+        }
+        told_apart::<0>();
+        told_apart::<{ u64::MAX }>();
     }
 }
