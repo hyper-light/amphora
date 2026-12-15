@@ -85,8 +85,12 @@ pub struct Reply {
 
 #[cfg(feature = "cli")]
 pub const USAGE: &str = "usage: amphora [--version | --help]
-       amphora start [--data DIR] [--pg ADDR] [--listen ADDR] [--local PATH] [--metrics ADDR]
-                     [--peers ID@HOST:PORT,... [--durability persisted|replicated] [--fates NODE=FATE,...] [--spanning N]]
+       amphora start [--data DIR] [--sqlite-engine versioned|store] [--deadline-ms MS] [--max-connections N]
+                     [--pg ADDR|off] [--pg-unix-dir DIR|off] [--pg-shm PATH|off] [--roles FILE]
+                     [--listen ADDR|off] [--local PATH|off] [--metrics ADDR|off]
+                     [--cert PEM --key PEM [--roots PEM] [--tls-mode required|optional]]
+                     [--peers ID@HOST:PORT,... --node ID [--region NAME]
+                      [--durability persisted|replicated] [--fates NODE=FATE,...] [--spanning N]]
        amphora sql [TARGET] [--dialect sqlite|postgres] [QUERY]
        amphora bench [--data DIR] [--rows N]
        amphora status TARGET

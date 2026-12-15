@@ -81,17 +81,22 @@ Amphora ships as **one single self-contained executable** (`amphora` on Linux/ma
 
 ### `amphora start` Flag Reference
 
-Every flag in [`crates/amphora/src/daemon.rs`](../crates/amphora/src/daemon.rs):
+Every flag in [`crates/amphora/src/daemon.rs`](../crates/amphora/src/daemon.rs). Give each at most once, followed by its value (`--flag VALUE`, never `--flag=VALUE`). An unknown flag, a flag given twice or one without its value ends `amphora start` with status 2 before it opens anything; `amphora start --help` lists them.
 
 | Flag | Default | Description |
 |---|---|---|
 | `--data DIR` | `./amphora-data` | Data directory holding `state.db` (`SqliteDialect` + `Records` + Raft) and `postgres.db` (`PostgresDialect`). Protected by a single-owner process lock so two daemons can never corrupt the same directory. |
 | `--pg ADDR\|off` | `127.0.0.1:5432` (single-node)<br>`off` (when `--peers` is set) | PostgreSQL 19 wire listener address. Supports plaintext (loopback), `SSLRequest` + `SCRAM-SHA-256-PLUS`, and direct TLS with ALPN `postgresql`. |
+| `--pg-unix-dir DIR\|off` | `off` | Also serves PostgreSQL 19 on the Unix domain socket `DIR/.s.PGSQL.<port>` (`--pg`'s port, or 5432). Linux and macOS. |
+| `--pg-shm PATH\|off` | `off` | Also serves PostgreSQL 19 to clients on this machine over shared-memory rings, which they reach through the socket `PATH`. |
 | `--listen ADDR\|off` | `off` (single-node)<br>required for peers | Native Amphora wire (`Q`/`C`/`R`/`H`) and Raft peer transport address (TLS 1.3 / mTLS). |
 | `--metrics ADDR\|off` | `off` | Lock-free HTTP observability listener serving `/metrics`, `/healthz`, and `/readyz`. |
-| `--local PATH\|off\|none` | `<data>/amphora.sock` | Authenticated local `AF_UNIX` owner socket (verifies caller OS UID via peer credentials) for ultra-low-latency same-host CLI and SDK handoff. |
+| `--local PATH\|off\|none` | `<data>/amphora.sock` | Authenticated local `AF_UNIX` owner socket (verifies caller OS UID via peer credentials) for ultra-low-latency same-host CLI and SDK handoff. Bound before storage opens. A socket a killed daemon left at `PATH` is taken over; anything else there (a file, a folder, a link, a live listener) is refused and left as it is. |
 | `--peers ID@HOST:PORT,...` | *(single-node)* | Enables replicated Raft cluster mode (`ClusterMode::Replicated`) with the listed peer IDs and addresses. Requires `--node`. |
 | `--node ID` | *(required with `--peers`)* | Unique, never-reused `u64` Raft node ID for this replica. |
+| `--durability persisted\|replicated` | `persisted` | Write class of every group this node serves. `persisted`: a commit is acknowledged once it is on a majority's disks. `replicated`: once a majority holds it across `--spanning` fates, some of them in memory. A power loss of every fate at once can then lose the latest acknowledged writes. Requires `--peers` and `--fates`. The folder keeps the class it was made with: a start that states another is refused. |
+| `--fates NODE=FATE,...` | *(required with `--durability replicated`)* | What each member fails with (its host, rack or zone), as a label of 1 to 8 ASCII letters, digits, `-` or `_`: `--fates 1=az-a,2=az-b,3=az-c`. Name every member, and state the same labels on every node. Refused with `persisted`. |
+| `--spanning N` | `2` | Distinct fates the holders of an acknowledged write must span, at least 2. Refused when the voters span fewer, and with `persisted`. |
 | `--region NAME` | *(none)* | Region label used by `Rule::Home` / `Rule::Global` placement and locality-optimized routing (e.g., `us-west`, `eu-central`). |
 | `--roles FILE` | loopback default `amphora`/`amphora` | PostgreSQL role & SCRAM credential file. **Mandatory whenever `--pg` binds to a non-loopback address** (fail-closed!). |
 | `--max-connections N` | *(auto-derived)* | Caps concurrent client sessions below the auto-derived file-descriptor & memory limit. |
@@ -99,6 +104,7 @@ Every flag in [`crates/amphora/src/daemon.rs`](../crates/amphora/src/daemon.rs):
 | `--cert PEM` & `--key PEM` | *(none)* | Server TLS 1.3 certificate chain and private key (must be provided together). Supports live reload without restarting! |
 | `--roots PEM` | *(none)* | Client CA bundle enabling **mutual TLS (mTLS)** peer & client certificate verification (`WebPkiClientVerifier`). |
 | `--tls-mode required\|optional` | `optional` (or `required` if mTLS) | When `required`, rejects all plaintext connections (requires `--cert` and `--key`; fails closed at startup if missing). |
+| `--sqlite-engine versioned\|store` | `versioned` on a new standalone folder | Engine that serves `state.db` on a standalone node. A folder stays on the engine that made it, and a replicated node uses the store. |
 
 ### Data Directory Layout & Storage Separation
 
@@ -247,7 +253,7 @@ Enabling `--metrics 127.0.0.1:9090` serves three lock-free HTTP endpoints direct
 | Endpoint | HTTP Response | Operational Purpose |
 |---|---|---|
 | `GET /healthz` | `200 OK` | Pure process liveness probe (Kubernetes `livenessProbe`). Returns `200` as long as the daemon event loop is alive. |
-| `GET /readyz` | `200 OK` or `503 Service Unavailable` | Traffic readiness probe (Kubernetes `readinessProbe` / load balancer health check). Immediately flips to `503` during startup, graceful `SIGTERM` drain, or if this replica is **fenced**. |
+| `GET /readyz` | `200 OK` or `503 Service Unavailable` | Traffic readiness probe (Kubernetes `readinessProbe` / load balancer health check). `503` during startup and the graceful `SIGTERM` drain, if a replica is **fenced**, and while a replicated database (`state`, `postgres`) has no leader, since it can then answer no write and no linearizable read. The body says which: `starting`, `draining`, `fenced`, or `postgres: no leader`. The nodes of a new or fully stopped cluster turn ready only once a majority runs, so start them together rather than waiting for each in turn. |
 | `GET /metrics` | `200 OK` (Prometheus text 0.0.4) | Full daemon + memory + Raft replica telemetry in standard Prometheus base units (`_total`, `_seconds`, `_bytes`). |
 
 ### Complete Prometheus Metric Reference
@@ -256,7 +262,7 @@ Enabling `--metrics 127.0.0.1:9090` serves three lock-free HTTP endpoints direct
 | Metric Name | Type | Labels | Meaning |
 |---|---|---|---|
 | `amphora_daemon_up` | `gauge` | — | `1` while the daemon process is alive. |
-| `amphora_daemon_ready` | `gauge` | — | `1` when accepting new traffic; `0` when starting, draining, fenced, or stopped. |
+| `amphora_daemon_ready` | `gauge` | — | `1` while `/readyz` answers `200`; `0` when starting, draining, fenced or stopped, or while a replicated database has no leader. |
 | `amphora_daemon_sessions_active` | `gauge` | `protocol="pg"\|"native"\|"local"` | Currently open client sessions per protocol. |
 | `amphora_daemon_sessions_limit` | `gauge` | — | Current learned (or `--max-connections` capped) session admission ceiling. |
 | `amphora_daemon_connections_accepted_total` | `counter` | `protocol="pg"\|"native"\|"local"\|"metrics"` | Total accepted connections since start. |
@@ -277,6 +283,18 @@ Enabling `--metrics 127.0.0.1:9090` serves three lock-free HTTP endpoints direct
 | `amphora_replica_flush_backlog_entries` | `gauge` | `db="state"\|"postgres"` | Applied entries waiting on background database-log flush per replicated database. Sustained growth means disk write bandwidth is saturated. |
 | `amphora_replica_database_log_bytes` | `gauge` | `db="state"\|"postgres"` | Current replica database log length in bytes per replicated database. |
 | `amphora_replica_database_log_limit_bytes` | `gauge` | `db="state"\|"postgres"` | Learned replica database log ceiling derived from filesystem room & restart-tail share per replicated database. |
+| `amphora_replica_database_log_restarts_total` | `counter` | `db` | Times the database log was started again from its beginning. |
+| `amphora_replica_quorum_patience_seconds` | `gauge` | `db` | How long past its election timeout this leader waits before its quorum check; `0` on a follower. |
+| `amphora_replica_quorum_patience_refused_total` | `counter` | `db` | Answer gaps this leader did not learn its patience from, their voter being suspected. |
+| `amphora_replica_own_sessions_expired_total` | `counter` | `db` | The owner's own sessions that reached their lease while it led. Many in one term mean the quorum patience is too short. |
+| `amphora_replica_local_reads_total` | `counter` | `db` | Reads answered from this replica's own state, asking no leader. |
+| `amphora_replica_local_reads_refused_total` | `counter` | `db`, `reason="timeout"\|"fenced"\|"bootstrapping"` | Local reads turned away. |
+| `amphora_replica_local_readers_in_use` | `gauge` | `db` | Local readers reading now. |
+| `amphora_replica_write_slot_holds_total` | `counter` | `db`, `outcome="forwarded"\|"expired"\|"released"` | Turns this leader held for a follower's refused write, by how each ended. |
+| `amphora_replica_write_slot_held_seconds_total` | `counter` | `db` | Seconds this leader held its own writes for those turns. |
+| `amphora_replica_write_slot_length_seconds` | `gauge` | `db` | Length of the last such turn. |
+
+`amphora start` doesn't serve the three replica histograms (flush seconds, checkpoint seconds, batch writes). A process that embeds Amphora reads their buckets from `ReplicaHandle::counters` and exports them itself ([replication.md, "Metrics"](design/replication.md)).
 
 ---
 
@@ -285,7 +303,7 @@ Enabling `--metrics 127.0.0.1:9090` serves three lock-free HTTP endpoints direct
 | # | Symptom | Key Metrics to Check First | Likely Root Cause | Immediate Operator Action |
 |---|---|---|---|---|
 | **1** | **Clients rejected with `MemoryBudget` or `Busy`** | `amphora_daemon_connections_refused_total{reason="full"\|"memory"}` & `amphora_daemon_memory_held_bytes{use}` | Session limit hit, unclosed cursors/branches pinning memory, or container cgroup limit too small | Inspect `use` breakdown; fix leaked client handles (`with` / `await using`); raise container memory limit or add a connection pooler |
-| **2** | **Node stops serving traffic (`/readyz` = `503`)** | `amphora_daemon_ready == 0`, `amphora_daemon_connections_refused_total{reason="fenced"}` | Replica was fenced (contradictory fate map, removed from membership, or reshard cutover fence) | Check daemon logs for exact `Refusal::Fenced` reason; reconcile membership / fate config or route traffic to new group owner |
+| **2** | **Node stops serving traffic (`/readyz` = `503`)** | `amphora_daemon_ready == 0`, `amphora_daemon_connections_refused_total{reason="fenced"}` | Replica was fenced (contradictory fate map, removed from membership, or reshard cutover fence) | Check daemon logs for exact `Refusal::Fenced` reason; reconcile membership / fate config or route traffic to new group owner. When the body is `<db>: no leader`, a majority of that group is down or unreachable: see 11 |
 | **3** | **Write `p99` / `p99.9` suddenly jumps from 2 ms to 200+ ms** | `amphora_replica_commits_total` (drop in `held` share), `amphora_replica_flush_backlog_entries` | A peer is suspected by `hyper-liveness` (forcing fallback from fast `Replicated` held quorum to disk flush), OR local disk is stalling (e.g., btrfs CoW / Windows Defender / dying SSD) | Check peer liveness & `dmesg`/SMART on all 3 voters; verify Defender exclusions on Windows or `nodatacow`/ext4 on Linux |
 | **4** | **Leader changing repeatedly ("flapping")** | `FlappingStatus` logs, `amphora_daemon_peer_records_shed_total`, `amphora_replica_flush_backlog_entries` | Chronic packet loss, severe asymmetric partition, or extreme host CPU starvation stalling the leader's owner thread | Inspect NIC drops/retransmits (`ethtool -S` / `netstat -s`), check CPU steal/cgroup throttling, verify heartbeats aren't hitting a misconfigured firewall |
 | **5** | **Leader shedding peer records** | `rate(amphora_daemon_peer_records_shed_total[5m]) > 0` | One follower is offline or severely slower than leader's write rate; leader is protecting its own RAM by shedding excess outbound frames (follower will catch up via log/snapshot once healthy) | Identify the lagging/down follower via `amphora health`; restore network or replace dead disk |
@@ -295,3 +313,4 @@ Enabling `--metrics 127.0.0.1:9090` serves three lock-free HTTP endpoints direct
 | **9** | **TLS certificate rotation failing** | `amphora_daemon_tls_reloads_total{outcome="error"} > 0` | New PEM file unreadable, key/cert mismatch, or expired CA chain (daemon kept previous valid cert live!) | Inspect error log (`native_mtls_failed` / reload error), fix PEM permissions/chain, re-trigger reload before old cert expires |
 | **10** | **`Record::Uncertain` or `Corrupt` logged** | Storage / `hyper-log` error logs | Silent disk bit-rot or non-power-safe storage cache violating write barriers | **Take node offline immediately** (add replacement learner → promote → remove bad node); run SMART/NVMe diagnostics on hardware |
 | **11** | **A new cluster never elects a leader; every query times out** | `refused a connection ... doesn't hold this cluster's secret` on standard error (event `cluster_secret_refused`) | The nodes hold different `<data>/secret` files: each made its own at its first start | Copy one node's `secret` into every data folder and restart ([Share the cluster secret](#2-share-the-cluster-secret)) |
+| **12** | **`amphora start` exits 2 on `SIGTERM`: `stopped with replicated writes answered from memory and not settled on disk`** | Standard error names each database and why | With `--durability replicated`, this node stopped before its disk held all it had acknowledged from memory, within `--deadline-ms` (a stalled disk, or a node itself still catching up after a crash) | Start the group's other nodes first, then this one: it votes again once their leader has shown it where the log ends. If every node reported it, keep every data folder and don't remove any: no majority can prove it holds the last writes |

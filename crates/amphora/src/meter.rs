@@ -503,6 +503,15 @@ pub struct ReplicaMeter {
     batch_writes_total: AtomicU64,
 }
 
+/// What one counter or gauge of [`REPLICA_METRICS`] says now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reading {
+    Count(u64),
+    /// One count for each value of the family's one label.
+    CountBy(&'static str, Vec<(&'static str, u64)>),
+    Seconds(Duration),
+}
+
 /// What a replica owner's counters say now ([`REPLICA_METRICS`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReplicaCounters {
@@ -547,6 +556,44 @@ pub struct ReplicaCounters {
 }
 
 impl ReplicaCounters {
+    /// What each counter and gauge of [`REPLICA_METRICS`] says, in its order: every family but the
+    /// histograms, which a host reads as their buckets here.
+    #[must_use]
+    pub fn readings(&self) -> [Reading; 14] {
+        [
+            Reading::Count(self.flush_backlog),
+            Reading::CountBy(
+                "quorum",
+                vec![
+                    ("held", self.commits_held),
+                    ("classic", self.commits_classic),
+                ],
+            ),
+            Reading::Seconds(self.quorum_patience),
+            Reading::Count(self.quorum_patience_refused),
+            Reading::Count(self.own_sessions_expired),
+            Reading::Count(self.local_reads),
+            Reading::CountBy(
+                "reason",
+                LocalRefusal::ALL
+                    .map(|reason| (reason.reason(), self.local_refused(reason)))
+                    .to_vec(),
+            ),
+            Reading::Count(self.local_readers_in_use),
+            Reading::Count(self.database_log_restarts),
+            Reading::Count(self.database_log_bytes),
+            Reading::Count(self.database_log_limit_bytes),
+            Reading::CountBy(
+                "outcome",
+                SlotEnd::ALL
+                    .map(|how| (how.outcome(), self.write_slot_ended(how)))
+                    .to_vec(),
+            ),
+            Reading::Seconds(self.write_slot_held),
+            Reading::Seconds(self.write_slot_length),
+        ]
+    }
+
     /// The local reads turned away for `reason`.
     #[must_use]
     pub fn local_refused(&self, reason: LocalRefusal) -> u64 {

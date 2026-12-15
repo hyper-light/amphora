@@ -559,7 +559,10 @@ goes, and its host reads the counts through `ReplicaHandle::counters`, a plain s
 - Labels: Amphora adds only `quorum`, two values. The host adds its own: kiln adds `db`, the record family's
   name (a fixed, small set: one kiln holds several replicated databases, and a sum by machine would hide which
   one is behind), and its machine labels. `amphora start` adds the same `db`: `state` and `postgres`, its two databases'
-  file names.
+  file names. Its `/metrics` serves every counter and gauge of `meter::REPLICA_METRICS`
+  (`metrics_http::render_replicas`), so the backlog, commits, quorum patience and refused gaps below read its scrape. It
+  doesn't serve the three histograms: the panels of flush seconds, checkpoint seconds and proposed batch size read a
+  host that exports `ReplicaHandle::counters` whole, as kiln does.
 
 Dashboard row **Amphora replicated class**, one panel each, in PromQL (any host's form) and in kiln's own
 queries. kiln carries it as a group of a built-in "Stores" dashboard (crates/kiln/src/observe/dashboards.rs) and
@@ -5574,7 +5577,9 @@ No constant is picked: the rate and the period are measured on the clock, and th
 - *Safety never reads the clock.* A held answer still leaves only for entries every promise out covers, the durable
   one and those taken and not yet durable (`held_cover`). The clock only sizes how far the next promise states.
 - *Nothing measured, nothing grown.* No clock (hyper-sim feeds none), a clock that stands still or runs back, or a
-  promise of another term measures nothing, and the reach is slow start's alone, as before.
+  promise of another term measures nothing, and the reach is slow start's alone, as before. A clock that ran back at
+  any reading of a period ends every fill under way (`HeldCommit::read_clock`, patch 0049), also where its last
+  reading passed where it had stood; comparing the period's ends alone missed both.
 - *A slow fill measures little.* A promise that filled over most of its period projects about what came: one entry
   75 ms after the first, in a 150 ms period, projects two (the fallback test). A promise its first append fills
   measures nothing.
@@ -5818,6 +5823,51 @@ rose from 0 to 4,096 over 38,862 applies, the oldest still at timestamp 234, whi
 - A leader's taken snapshot slots growing with the transactions it has served rather than with those open.
 - A snapshot whose slot is freed by anyone but its holder.
 - `amphora start` exiting 0 after one of its replicas fenced, or other than 0 when told to stop.
+
+## Decision (W39A): a planned stop (2026-12-15, CP-T1.8, AC-T1.8.5)
+
+### What was wrong
+
+Three members of the replicated class told to stop together each exited 0. Started again, none led and every query
+timed out, past 75 s (REV-MAIN-L134-L136 P1, both trials; the base binary, `red/restart.log`). Each follower had a
+promise past its log in its last durable hard state, stated for an election timeout after the last write ("Decision
+(`W15B`)"). Opened on it, a member is marked: it may lack what it answered for, so it votes for no one until a leader
+shows it where the log ends. With every follower marked, no one can be that leader. hyper-raft has the way out
+(`Raft::quiet_held`, core step R-8), and nothing called it.
+
+`/readyz` answered 200 throughout, as it read the daemon's own state and nothing of its groups'.
+
+### The decision
+
+- `ReplicaHandle::settle` quiets the member and answers once it states no promise, durable or out (`held_settled`): its
+  disk then holds all it answered for. That takes one write of its log. The answer waits on the owner's step that finds
+  the write durable, not on a timer, and is refused `Timeout` at its deadline.
+- `Daemon::shutdown` refuses new work, drains, hands off both groups' leads, and then settles both replicas, while the
+  relays to its peers still run: a member that opened marked itself needs its leader's word to settle.
+- A stop that can't settle still stops, and says so: `DaemonStopError::Unsettled` names each database and why, and
+  `amphora start` ends with status 2. It exited 0 whatever was left.
+- `/readyz` answers 503, naming the database, while a replicated one has no leader. A node of a cluster with no majority
+  up is alive and not ready.
+- A replica's end stops its daemon with no peers too: each replica held has its relay, whose wait for records hears the
+  end, and a lone voter's has no one to send to. It ran only where there were peers, so a lone voter's daemon served on
+  with its storage gone.
+
+A member stopped with no chance to settle (killed, or its power lost) opens marked as before: that is the class's
+stated risk ("What it guarantees").
+
+### Evidence
+
+- `a_group_whose_members_all_settle_before_they_stop_opens_unmarked_and_elects`, and in it the control: unsettled, a
+  majority opens marked and no one leads in eight election timeouts.
+- `a_replicated_cluster_stopped_together_serves_every_row_once_started_again`: three daemons, both databases.
+- `a_lone_voters_daemon_ends_when_either_of_its_replicas_does`, `readyz_refuses_while_a_replicated_database_has_no_leader`.
+- The audit's `release_acceptance.py --restart --same-class-only --reopen-seconds 30` on three processes.
+
+### Falsified by
+
+- A group whose members each answered `settle` before they stopped that opens with one marked, or can't elect.
+- An `amphora start` told to stop that exits 0 with a promise standing.
+- `/readyz` answering 200 on a node whose PostgreSQL or native writes have no leader to take them.
 
 ## Decision (W30A): only a follower that answers for memory measures the reach (2026-12-14, CP-T1.8, AC-T1.8.5; hyper-raft patch 0046)
 

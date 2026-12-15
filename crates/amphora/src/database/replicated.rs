@@ -1328,6 +1328,11 @@ enum Input {
         until: Instant,
         response: Response<ReplicaStatus>,
     },
+    /// The member's process is about to stop ([`ReplicaHandle::settle`]).
+    Settle {
+        until: Instant,
+        response: Response<()>,
+    },
     Verdict {
         verdict: Verdict,
         until: Instant,
@@ -1418,6 +1423,13 @@ struct Transferring {
     term: u64,
     until: Instant,
     response: Response<ReplicaStatus>,
+    _reservation: Reservation,
+}
+/// The planned stop asked of this member ([`ReplicaHandle::settle`]): answered once it states no
+/// promise.
+struct Settling {
+    until: Instant,
+    response: Response<()>,
     _reservation: Reservation,
 }
 /// The change of members under way (replication.md, "Membership"): one at a time, beside the
@@ -1894,6 +1906,7 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     refused: u64,
     changing: Option<Changing>,
     transferring: Option<Transferring>,
+    settling: Option<Settling>,
     // The application this member's handles are bound to, which it keeps attested.
     attesting: Option<crate::database::Application>,
     // The applied index the floor's keeper last looked at, and the configuration_at at which it
@@ -2892,6 +2905,7 @@ impl ReplicaHandle {
             // that no line of writes holds off the group's own changes.
             Input::Change { until, .. }
             | Input::Transfer { until, .. }
+            | Input::Settle { until, .. }
             | Input::CatchUp { until, .. }
             | Input::ReadIndex { until, .. }
             | Input::ProposePgPrepared { until, .. }
@@ -3448,6 +3462,29 @@ impl ReplicaHandle {
             Some(err) => Err(err),
             None => Ok(None),
         }
+    }
+
+    /// Readies this member for its process's planned stop (hyper-raft core step R-8,
+    /// `Raft::quiet_held`): from now on it answers its leader for nothing it holds only in memory,
+    /// and this returns once its disk holds all it answered for and it states no promise past that,
+    /// so that it opens unmarked. A member stopped with a promise standing opens marked, and votes
+    /// for no one until a leader of its group resolves it: a group whose members all stop so never
+    /// elects again. The member goes on voting, and taking and answering entries from its disk,
+    /// until its owner is dropped; its answers from memory come back only with a new opening.
+    /// Refused Timeout at `until`, the promise still standing; Unavailable while another caller
+    /// waits for this; Fenced once the owner ended.
+    pub fn settle(&self, until: Instant) -> Result<(), Refusal> {
+        if Instant::now() >= until {
+            return Err(Refusal::Timeout);
+        }
+        let (response, receiver) = mpsc::sync_channel(1);
+        self.enqueue(Input::Settle { until, response }, 0)?;
+        receiver
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => Refusal::Timeout,
+                mpsc::RecvTimeoutError::Disconnected => fenced("replica owner ended"),
+            })?
     }
 
     /// The replicated class's counters (`crate::meter::REPLICA_METRICS`), for the host to export:
@@ -4793,6 +4830,7 @@ fn open_on<F: BlockFile + 'static>(
         refused: 0,
         changing: None,
         transferring: None,
+        settling: None,
         attesting: None,
         floor_checked: 0,
         floor_settled: None,
@@ -5364,6 +5402,9 @@ impl<F: BlockFile + 'static> Actor<F> {
         if let Some(transferring) = self.transferring.take() {
             answer(transferring.response, Err(unknown()));
         }
+        if let Some(settling) = self.settling.take() {
+            answer(settling.response, Err(reason.clone()));
+        }
         for (_, waiters) in std::mem::take(&mut self.read_index_waiters) {
             for waiter in waiters {
                 waiter.response.answer(Err(reason.clone()));
@@ -5423,6 +5464,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                     answer(response, Err(reason.clone()))
                 }
                 Input::CatchUp { response, .. } => answer(response, Err(reason.clone())),
+                Input::Settle { response, .. } => answer(response, Err(reason.clone())),
                 Input::ReadIndex { response, .. } => response.answer(Err(reason.clone())),
                 Input::ProposePgPrepared { response, .. } => response.complete(Err(reason.clone())),
                 Input::AdvancePgNextOid { response, .. } => response.complete(Err(reason.clone())),
@@ -5448,6 +5490,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                     answer(response, Err(reason.clone()))
                 }
                 Input::CatchUp { response, .. } => answer(response, Err(reason.clone())),
+                Input::Settle { response, .. } => answer(response, Err(reason.clone())),
                 Input::ReadIndex { response, .. } => response.answer(Err(reason.clone())),
                 Input::ProposePgPrepared { response, .. } => response.complete(Err(reason.clone())),
                 Input::AdvancePgNextOid { response, .. } => response.complete(Err(reason.clone())),
@@ -5602,6 +5645,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.transferring
                 .as_ref()
                 .map(|transferring| transferring.until),
+            self.settling.as_ref().map(|settling| settling.until),
             self.slots.until(),
             self.read_index_waiters
                 .values()
@@ -5763,6 +5807,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.expire()?;
             self.settle_chain();
             self.expire_change();
+            self.settle_stop();
             self.prune_detected();
             self.publish_status()?;
             self.observe_flapping()?;
@@ -5835,6 +5880,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         self.expire_change();
         self.settle_change();
         self.settle_transfer();
+        self.settle_stop();
         self.bootstrap()?;
         self.propose_class()?;
         self.raise_waiting();
@@ -7839,6 +7885,29 @@ impl<F: BlockFile + 'static> Actor<F> {
                     }
                 }
             }
+            Input::Settle { until, response } => {
+                if self.at >= until {
+                    answer(response, Err(Refusal::Timeout));
+                } else if self.settling.is_some() {
+                    answer(
+                        response,
+                        Err(unavailable(
+                            "this member's planned stop is already under way",
+                        )),
+                    );
+                } else {
+                    match self.replica.quiet_held() {
+                        Ok(()) => {
+                            self.settling = Some(Settling {
+                                until,
+                                response,
+                                _reservation: reservation,
+                            })
+                        }
+                        Err(error) => answer(response, Err(raft_error(error))),
+                    }
+                }
+            }
             Input::CatchUp { until, response } => {
                 if self.at >= until {
                     answer(response, Err(Refusal::Timeout));
@@ -8207,6 +8276,23 @@ impl<F: BlockFile + 'static> Actor<F> {
         };
         if let Some(transferring) = self.transferring.take() {
             answer(transferring.response, result);
+        }
+    }
+    /// The planned stop under way: answered once this member states no promise, durable or out, or
+    /// past its deadline.
+    fn settle_stop(&mut self) {
+        let Some(settling) = self.settling.as_ref() else {
+            return;
+        };
+        let result = if self.replica.held_settled() {
+            Ok(())
+        } else if self.at >= settling.until {
+            Err(Refusal::Timeout)
+        } else {
+            return;
+        };
+        if let Some(settling) = self.settling.take() {
+            answer(settling.response, result);
         }
     }
     /// Whether this owner takes a change of members now.
@@ -18198,6 +18284,81 @@ mod tests {
             !answered,
             "a write was answered from memory under no promise"
         );
+    }
+
+    /// REV-MAIN-L134-L136 P1 (hyper-raft core step R-8; AC-T1.8.5): a planned stop of a whole group
+    /// leaves it able to elect. Do: three voters of three fates; four writes, each answered, leave
+    /// the followers promises past their logs; then every member is asked to settle, or none is,
+    /// and all stop at once and open again. Expect: settled, no member states a promise as it stops
+    /// or as it opens, and the group elects and reads all four back; unsettled, the followers open
+    /// marked through their promises, and no member leads however many election timeouts pass.
+    #[test]
+    fn a_group_whose_members_all_settle_before_they_stop_opens_unmarked_and_elects() {
+        for settled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut driven, mut power, gates, mut clients) = gated(dir.path());
+            let leader = kept_made(&mut driven, &clients);
+            let mut pump = Pump::new(&clients);
+            for value in 0..4_u64 {
+                driven
+                    .call(&mut pump, &clients[leader], move |db| {
+                        db.exec(&format!("INSERT INTO kept VALUES ({value})"))?;
+                        Ok(Vec::new())
+                    })
+                    .unwrap();
+            }
+            if settled {
+                let until = driven.until();
+                let asked: Vec<_> = clients
+                    .iter()
+                    .map(|client| {
+                        let (response, answer) = mpsc::sync_channel(1);
+                        let settle = Input::Settle { until, response };
+                        client.handle.enqueue(settle, 0).unwrap();
+                        answer
+                    })
+                    .collect();
+                for answer in &asked {
+                    driven.answer(&mut pump, answer).unwrap();
+                }
+            }
+            let promising = |driven: &Driven<Gated>| {
+                (0..3)
+                    .filter(|at| !driven.owner(*at).replica.held_settled())
+                    .count()
+            };
+            assert_eq!(promising(&driven) == 0, settled, "as the group stops");
+            driven.drain(&mut pump);
+            pump.finish();
+            for power in &mut power {
+                power.cut();
+            }
+            for (at, client) in clients.iter_mut().enumerate() {
+                *client = driven.gated_cut(dir.path(), at, fated(), &mut power[at], &gates[at]);
+            }
+            let mut pump = Pump::new(&clients);
+            if settled {
+                assert_eq!(promising(&driven), 0, "as the group opens");
+                let leader = driven.elect_after_cut(&mut pump, &clients, 1);
+                assert_eq!(
+                    kept(&mut driven, &mut pump, &clients[leader]),
+                    vec![0, 1, 2, 3]
+                );
+            } else {
+                assert!(promising(&driven) > 1, "no majority opened marked");
+                let election = driven.owner(0).replica.core().raft.config().election_tick;
+                for _ in 0..election.saturating_mul(8) {
+                    for owner in 0..3 {
+                        driven.tick(&mut pump, owner);
+                    }
+                }
+                for client in &clients {
+                    assert_eq!(client.handle().status().unwrap().leader, 0);
+                }
+            }
+            driven.drain(&mut pump);
+            pump.finish();
+        }
     }
 
     /// A write at the leader of three voters of `durability`, each its raft log behind a gate, once

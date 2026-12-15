@@ -4,10 +4,17 @@
 //! Integrated directly into `hyper-rt` via [`hyper_rt::local::serve`] so accepted Unix connections
 //! are placed on the runtime's shards as TCP's are and execute on the single unified
 //! [`super::listener::serve_pg_session`] path (zero `unsafe`, clean non-Unix stub for
-//! Windows amd64/arm64 parity). [`SocketFile`] is the path a local listener binds, this one's and the
-//! shared-memory one's ([`super::shm`]).
+//! Windows amd64/arm64 parity). [`SocketFile`] is the path a local listener binds: this one's, the
+//! shared-memory one's ([`super::shm`]) and the daemon's owner's ([`crate::daemon`]).
 
 use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail};
+use hyper_rt::RtError;
+use hyper_rt::local::LocalStream;
+use hyper_rt::runtime::LocalRuntime;
+
+use imp::Identity;
 
 /// PostgreSQL default port (`DEF_PGPORT`, `src/include/pg_config_manual.h`).
 pub const DEFAULT_PG_PORT: u16 = 5432;
@@ -19,15 +26,126 @@ pub fn pg_unix_socket_path(dir: &Path, port: u16) -> PathBuf {
     dir.join(format!(".s.PGSQL.{port}"))
 }
 
+/// What a path a local listener is to bind holds. A live listener's socket, and anything that isn't
+/// a socket, is neither: [`look`] refuses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    Nothing,
+    /// This very socket, which no listener answers on.
+    DeadSocket(Identity),
+}
+
+/// What `path` holds, changing nothing. Refused for a file that isn't a socket, followed through no
+/// link, and for a socket a listener answers on.
+fn look(path: &Path) -> Result<Holds> {
+    let Some(found) = imp::socket_at(path)? else {
+        return Ok(Holds::Nothing);
+    };
+    if answers(path)? {
+        bail!("another listener is already active at {}", path.display());
+    }
+    // It is the socket found that refused the connection, not one that took its name meanwhile.
+    match imp::socket_at(path)? {
+        None => Ok(Holds::Nothing),
+        Some(now) if now == found => Ok(Holds::DeadSocket(found)),
+        Some(_) => bail!(
+            "the socket at {} was replaced as it was read",
+            path.display()
+        ),
+    }
+}
+
+/// Whether a listener answers at `path`, asked without waiting for it. Only a refused connection
+/// says none does.
+fn answers(path: &Path) -> Result<bool> {
+    let mut runtime = LocalRuntime::new(&crate::daemon::runtime_config(1, 16)?)
+        .map_err(|e| anyhow!("starting the runtime that probes a socket: {e}"))?;
+    let target = path.to_path_buf();
+    let reached = runtime
+        .block_on(async move { LocalStream::connect(&target).await.map(drop) })
+        .map_err(|e| anyhow!("probing the socket at {}: {e}", path.display()))?;
+    match reached {
+        // No room in the accept queue of a listener that is there (Linux's `EAGAIN`, unix(7)).
+        Ok(()) | Err(RtError::WouldBlock { .. }) => Ok(true),
+        Err(RtError::DriverRefused {
+            code: Some(code), ..
+        }) if imp::no_listener(code) => Ok(false),
+        Err(e) => bail!("probing the socket at {}: {e}", path.display()),
+    }
+}
+
+/// Unlinks the socket `dead` that [`look`] found at `path`, and nothing else: one listener starting
+/// in its folder at a time ([`imp::lock_folder`]) looks again and unlinks only what it found before.
+/// Refused, leaving the path as it is, when a listener answers there by now, or it holds another
+/// object; and while another start holds the folder.
+fn reclaim(path: &Path, dead: Identity) -> Result<()> {
+    let folder = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let _alone = imp::lock_folder(folder)?;
+    match look(path)? {
+        Holds::Nothing => Ok(()),
+        Holds::DeadSocket(now) if now == dead => std::fs::remove_file(path)
+            .with_context(|| format!("removing the dead socket {}", path.display())),
+        Holds::DeadSocket(_) => bail!(
+            "the socket at {} was replaced before it was cleared",
+            path.display()
+        ),
+    }
+}
+
+/// Read-only check that a listener may bind `path`: it holds nothing, or a socket no listener
+/// answers on.
+pub(crate) fn check_socket_path_available(path: &Path) -> Result<()> {
+    look(path).map(|_| ())
+}
+
+/// The path a local listener binds. Claimed before the bind, it holds nothing; bound, it is unlinked
+/// when dropped if it still holds the socket bound.
+pub struct SocketFile {
+    path: PathBuf,
+    bound: Option<Identity>,
+}
+
+impl SocketFile {
+    /// Claims `path`, clearing a socket no one listens on. Refused when it holds anything else.
+    pub(crate) fn claim(path: &Path) -> Result<Self> {
+        if let Holds::DeadSocket(dead) = look(path)? {
+            reclaim(path, dead)?;
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            bound: None,
+        })
+    }
+
+    /// The path once a listener bound it.
+    pub(crate) fn bound(mut self) -> Self {
+        self.bound = imp::socket_at(&self.path).ok().flatten();
+        self
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        if self.bound.is_some() && imp::socket_at(&self.path).ok().flatten() == self.bound {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 #[cfg(unix)]
 mod imp {
+    use std::fs::{File, TryLockError};
     use std::future::Future;
     use std::io::ErrorKind;
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    use std::os::unix::net::{
-        SocketAddr as StdUnixSocketAddr, UnixListener as StdUnixListener,
-        UnixStream as StdUnixStream,
-    };
+    use std::os::unix::net::{SocketAddr as StdUnixSocketAddr, UnixListener as StdUnixListener};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -36,7 +154,7 @@ mod imp {
     use hyper_rt::runtime::Runtime;
     use hyper_rt::tcp::{ConnectionBudget, Serving};
 
-    use super::pg_unix_socket_path;
+    use super::{SocketFile, check_socket_path_available, pg_unix_socket_path};
 
     static PROBE_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -63,54 +181,68 @@ mod imp {
         }
     }
 
-    /// The path a local listener binds. Claimed before the bind, it names nothing or a dead listener's
-    /// socket no longer there; bound, it is unlinked when dropped if it is still the inode bound.
-    pub struct SocketFile {
-        path: PathBuf,
-        identity: Option<(u64, u64)>,
+    /// Which file a path names, as its file system does.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct Identity {
+        device: u64,
+        inode: u64,
     }
 
-    impl SocketFile {
-        /// Claims `path`, removing a socket no one listens on. Refused when it holds anything else.
-        pub(crate) fn claim(path: &Path) -> Result<Self> {
-            clear_dead_socket(path)?;
-            Ok(Self {
-                path: path.to_path_buf(),
-                identity: None,
-            })
-        }
-
-        /// The path once a listener bound it.
-        pub(crate) fn bound(mut self) -> Self {
-            self.identity = std::fs::symlink_metadata(&self.path)
-                .ok()
-                .filter(|meta| meta.file_type().is_socket())
-                .map(|meta| (meta.dev(), meta.ino()));
-            self
-        }
-
-        pub(crate) fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    impl Drop for SocketFile {
-        fn drop(&mut self) {
-            let Some(bound) = self.identity else {
-                return;
-            };
-            let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
-                return;
-            };
-            if meta.file_type().is_socket() && (meta.dev(), meta.ino()) == bound {
-                let _ = std::fs::remove_file(&self.path);
+    /// The socket `path` names, if it names anything. Refused when it names any other file.
+    pub(super) fn socket_at(path: &Path) -> Result<Option<Identity>> {
+        let found = match std::fs::symlink_metadata(path) {
+            Ok(found) => found,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("inspecting socket path {}", path.display()));
             }
+        };
+        if !found.file_type().is_socket() {
+            bail!(
+                "refusing to overwrite non-socket file at {}",
+                path.display()
+            );
+        }
+        Ok(Some(Identity {
+            device: found.dev(),
+            inode: found.ino(),
+        }))
+    }
+
+    /// Holds `folder` against every other start that clears a socket in it, until it is dropped, as
+    /// PostgreSQL's postmaster holds an interlock file beside its socket (`CreateSocketLockFile`,
+    /// REL_19_0 src/backend/utils/init/miscinit.c); the folder's own lock leaves no file behind.
+    /// Refused while another holds it.
+    pub(super) fn lock_folder(folder: &Path) -> Result<File> {
+        let lock = File::open(folder)
+            .with_context(|| format!("opening the socket's folder {}", folder.display()))?;
+        match lock.try_lock() {
+            Ok(()) => Ok(lock),
+            Err(TryLockError::WouldBlock) => bail!(
+                "another start is clearing a socket in {}; start again once it is done",
+                folder.display()
+            ),
+            Err(TryLockError::Error(err)) => Err(err)
+                .with_context(|| format!("locking the socket's folder {}", folder.display())),
         }
     }
 
-    /// Validates `dir`, refuses to overwrite any existing non-socket file or live socket, removes
-    /// verified stale sockets, and returns `<dir>/.s.PGSQL.<port>`.
+    /// Whether a connection refused with `code` found no listener.
+    pub(super) fn no_listener(code: i32) -> bool {
+        use rustix::io::Errno;
+        [Errno::CONNREFUSED, Errno::NOENT]
+            .map(Errno::raw_os_error)
+            .contains(&code)
+    }
+
+    /// [`claim_pg_unix_socket`]'s path.
     pub fn prepare_pg_unix_socket_path(dir: &Path, port: u16) -> Result<PathBuf> {
+        Ok(claim_pg_unix_socket(dir, port)?.path().to_path_buf())
+    }
+
+    /// Makes `dir` if it is missing and claims `<dir>/.s.PGSQL.<port>` in it ([`SocketFile::claim`]).
+    fn claim_pg_unix_socket(dir: &Path, port: u16) -> Result<SocketFile> {
         if let Ok(meta) = std::fs::symlink_metadata(dir)
             && !meta.file_type().is_dir()
         {
@@ -125,44 +257,7 @@ mod imp {
                 dir.display()
             )
         })?;
-        let sock_path = pg_unix_socket_path(dir, port);
-        clear_dead_socket(&sock_path)?;
-        Ok(sock_path)
-    }
-
-    /// Read-only check that `path` does not hold a non-socket file or an active listening socket,
-    /// without unlinking a stale socket.
-    pub(crate) fn check_socket_path_available(path: &Path) -> Result<()> {
-        match std::fs::symlink_metadata(path) {
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err)
-                .with_context(|| format!("inspecting PostgreSQL socket path {}", path.display())),
-            Ok(meta) => {
-                if !meta.file_type().is_socket() {
-                    bail!(
-                        "refusing to overwrite non-socket file at {}",
-                        path.display()
-                    );
-                }
-                match StdUnixStream::connect(path) {
-                    Ok(_) => bail!(
-                        "another PostgreSQL listener is already active at {}",
-                        path.display()
-                    ),
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            ErrorKind::ConnectionRefused | ErrorKind::NotFound
-                        ) =>
-                    {
-                        Ok(())
-                    }
-                    Err(err) => Err(err).with_context(|| {
-                        format!("probing existing PostgreSQL socket {}", path.display())
-                    }),
-                }
-            }
-        }
+        SocketFile::claim(&pg_unix_socket_path(dir, port))
     }
 
     /// Probes `dir` by binding and immediately removing a short temporary Unix socket whose name
@@ -310,19 +405,6 @@ mod imp {
         probe_unix_socket_dir_bindable(dir)
     }
 
-    /// Leaves nothing at `path`: a socket no one listens on is removed. Refuses any other file, and a
-    /// socket a listener answers on.
-    fn clear_dead_socket(path: &Path) -> Result<()> {
-        check_socket_path_available(path)?;
-        match std::fs::symlink_metadata(path) {
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err)
-                .with_context(|| format!("inspecting PostgreSQL socket path {}", path.display())),
-            Ok(_) => std::fs::remove_file(path)
-                .with_context(|| format!("removing stale PostgreSQL socket {}", path.display())),
-        }
-    }
-
     /// Binds `<dir>/.s.PGSQL.<port>` and serves accepted connections on the shards of `runtime`
     /// via [`hyper_rt::local::serve`].
     pub fn serve_pg_unix<H, F>(
@@ -337,10 +419,7 @@ mod imp {
         H: Fn(LocalStream) -> F + Clone + Send + 'static,
         F: Future<Output = ()> + 'static,
     {
-        let file = SocketFile {
-            path: prepare_pg_unix_socket_path(dir, port)?,
-            identity: None,
-        };
+        let file = claim_pg_unix_socket(dir, port)?;
         let serving = hyper_rt::local::serve(runtime, file.path(), backlog, budget, handler)
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -358,6 +437,8 @@ mod imp {
 #[cfg(not(unix))]
 mod imp {
     use std::future::Future;
+    use std::io::ErrorKind;
+    use std::os::windows::fs::MetadataExt;
     use std::path::{Path, PathBuf};
 
     use anyhow::{Context, Result, bail};
@@ -378,55 +459,58 @@ mod imp {
         }
     }
 
-    /// The path a local listener binds, unlinked when dropped once bound.
-    pub struct SocketFile {
-        path: PathBuf,
-        bound: bool,
+    /// Which file a path names: when it was made and last written. A file that takes its name within
+    /// NTFS's tunnelling time is given the first, never the second.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct Identity {
+        made: u64,
+        written: u64,
     }
 
-    impl SocketFile {
-        /// Claims `path`. Refused when it holds anything: Windows tells a dead listener's socket from no
-        /// other file here.
-        pub(crate) fn claim(path: &Path) -> Result<Self> {
-            if path
-                .try_exists()
-                .with_context(|| format!("inspecting PostgreSQL socket path {}", path.display()))?
-            {
-                bail!("refusing to overwrite the file at {}", path.display());
+    /// `FILE_ATTRIBUTE_REPARSE_POINT` (Microsoft, File Attribute Constants).
+    const REPARSE_POINT: u32 = 0x400;
+
+    /// The socket `path` names, if it names anything: a reparse point of no bytes that is no link
+    /// (`IO_REPARSE_TAG_AF_UNIX`, [MS-FSCC] section 2.1.2.1). Refused when it names any other file.
+    pub(super) fn socket_at(path: &Path) -> Result<Option<Identity>> {
+        let found = match std::fs::symlink_metadata(path) {
+            Ok(found) => found,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("inspecting socket path {}", path.display()));
             }
-            Ok(Self {
-                path: path.to_path_buf(),
-                bound: false,
-            })
+        };
+        let kind = found.file_type();
+        let socket = found.file_attributes() & REPARSE_POINT != 0
+            && !kind.is_symlink()
+            && !kind.is_dir()
+            && found.len() == 0;
+        if !socket {
+            bail!(
+                "refusing to overwrite non-socket file at {}",
+                path.display()
+            );
         }
-
-        /// The path once a listener bound it.
-        pub(crate) fn bound(mut self) -> Self {
-            self.bound = true;
-            self
-        }
-
-        pub(crate) fn path(&self) -> &Path {
-            &self.path
-        }
+        Ok(Some(Identity {
+            made: found.creation_time(),
+            written: found.last_write_time(),
+        }))
     }
 
-    impl Drop for SocketFile {
-        fn drop(&mut self) {
-            if self.bound {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
+    /// What [`lock_folder`] holds here: nothing. Windows locks no folder (`LockFileEx` takes files),
+    /// so two starts that clear one socket are kept apart only by each looking again just before it
+    /// unlinks.
+    pub(super) struct Unlocked;
+
+    pub(super) fn lock_folder(_folder: &Path) -> Result<Unlocked> {
+        Ok(Unlocked)
     }
 
-    pub(crate) fn check_socket_path_available(path: &Path) -> Result<()> {
-        if path
-            .try_exists()
-            .with_context(|| format!("inspecting PostgreSQL socket path {}", path.display()))?
-        {
-            bail!("refusing to overwrite the file at {}", path.display());
-        }
-        Ok(())
+    /// Whether a connection refused with `code` found no listener: `WSAECONNREFUSED` (Microsoft,
+    /// Windows Sockets Error Codes).
+    pub(super) fn no_listener(code: i32) -> bool {
+        code == 10_061
     }
 
     pub(crate) fn preflight_pg_unix_dir(
@@ -469,5 +553,100 @@ mod imp {
     }
 }
 
-pub use imp::{PgUnixServing, SocketFile, prepare_pg_unix_socket_path, serve_pg_unix};
-pub(crate) use imp::{check_socket_path_available, preflight_pg_unix_dir};
+pub(crate) use imp::preflight_pg_unix_dir;
+pub use imp::{PgUnixServing, prepare_pg_unix_socket_path, serve_pg_unix};
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    use super::*;
+
+    /// A socket at `path` whose listener is gone.
+    fn dead_socket(path: &Path) -> Identity {
+        drop(UnixListener::bind(path).unwrap());
+        match look(path).unwrap() {
+            Holds::DeadSocket(dead) => dead,
+            Holds::Nothing => panic!("no socket was left at {}", path.display()),
+        }
+    }
+
+    /// REV-MAIN-L134-L136 P2 (a listener's path, CLAUDE.md section 3). Do: claim a path that holds
+    /// nothing, then have another listener take it before ours binds. Expect: the claim made and
+    /// unlinked nothing, and the listener that came first keeps its path and answers.
+    #[test]
+    fn a_claim_of_an_absent_path_unlinks_nothing_a_listener_put_there_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        assert_eq!(look(&path).unwrap(), Holds::Nothing);
+        let claimed = SocketFile::claim(&path).unwrap();
+        assert!(!path.exists());
+        let first = UnixListener::bind(&path).unwrap();
+        assert!(UnixListener::bind(&path).is_err(), "bound over a listener");
+        drop(claimed);
+        UnixStream::connect(&path).unwrap();
+        first.accept().unwrap();
+    }
+
+    /// REV-MAIN-L134-L136 P2. Do: find a dead socket, then have a live listener, a regular file, and
+    /// another dead socket in turn take its name before it is cleared. Expect: each clearing is
+    /// refused, the listener still answering, the file's bytes and the other socket left as they
+    /// were; and with nothing in its place, the dead socket itself cleared.
+    #[test]
+    fn a_dead_socket_is_cleared_only_while_it_is_the_one_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        // The found socket's inode is held by a second name, so that none after takes its number.
+        let found = |path: &Path, kept: &str| {
+            let dead = dead_socket(path);
+            std::fs::rename(path, dir.path().join(kept)).unwrap();
+            dead
+        };
+
+        let dead = found(&path, "first");
+        let live = UnixListener::bind(&path).unwrap();
+        reclaim(&path, dead).unwrap_err();
+        UnixStream::connect(&path).unwrap();
+        live.accept().unwrap();
+        drop(live);
+        std::fs::remove_file(&path).unwrap();
+
+        let dead = found(&path, "second");
+        std::fs::write(&path, b"a file of the operator's").unwrap();
+        reclaim(&path, dead).unwrap_err();
+        assert_eq!(std::fs::read(&path).unwrap(), b"a file of the operator's");
+        std::fs::remove_file(&path).unwrap();
+
+        let dead = found(&path, "third");
+        let other = dead_socket(&path);
+        assert_ne!(other, dead);
+        reclaim(&path, dead).unwrap_err();
+        assert_eq!(look(&path).unwrap(), Holds::DeadSocket(other));
+
+        reclaim(&path, other).unwrap();
+        assert_eq!(look(&path).unwrap(), Holds::Nothing);
+    }
+
+    /// Do: look at and claim a regular file, a folder, a link to a dead socket and a live listener's
+    /// socket. Expect: each refused and left as it was, the dead socket behind the link with it.
+    #[test]
+    fn a_path_that_holds_anything_but_a_dead_socket_is_refused_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("file"), b"kept").unwrap();
+        std::fs::create_dir(at("folder")).unwrap();
+        let dead = dead_socket(&at("dead"));
+        std::os::unix::fs::symlink(at("dead"), at("link")).unwrap();
+        let live = UnixListener::bind(at("live")).unwrap();
+        for name in ["file", "folder", "link", "live"] {
+            assert!(check_socket_path_available(&at(name)).is_err(), "{name}");
+            assert!(SocketFile::claim(&at(name)).is_err(), "{name}");
+        }
+        assert_eq!(std::fs::read(at("file")).unwrap(), b"kept");
+        assert!(at("folder").is_dir());
+        assert_eq!(std::fs::read_link(at("link")).unwrap(), at("dead"));
+        assert_eq!(look(&at("dead")).unwrap(), Holds::DeadSocket(dead));
+        UnixStream::connect(at("live")).unwrap();
+        drop(live);
+    }
+}

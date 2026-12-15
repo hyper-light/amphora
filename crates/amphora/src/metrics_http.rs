@@ -4,9 +4,10 @@
 //! Serves `/metrics` (Prometheus text exposition format version 0.0.4 in base units `_total`,
 //! `_seconds`, `_bytes` with strictly bounded low-cardinality labels), `/healthz` (`200 OK` pure
 //! process liveness), and `/readyz` (`200 OK` when accepting traffic, `503 Service Unavailable`
-//! when starting, draining, fenced, or stopped).
+//! when starting, draining, fenced, or stopped, or while a replicated database has no leader).
 //!
 //! Every counter and gauge is read straight from `AtomicU64`s with zero locks on the commit path.
+//! Readiness alone (`/readyz`, `amphora_daemon_ready`) reads each replica's published status.
 
 use std::fmt::Write as _;
 use std::future::Future;
@@ -20,7 +21,7 @@ use hyper_rt::tcp::TcpStream;
 
 use crate::lifecycle::{Lifecycle, Refused};
 use crate::memory::{Budget, Use};
-use crate::meter::ReplicaCounters;
+use crate::meter::{REPLICA_METRICS, Reading, ReplicaCounters};
 use crate::replication::ReplicaHandle;
 
 /// RFC 9112 §3 recommended minimum request-line + header limit (8 KiB).
@@ -405,26 +406,22 @@ pub fn handle_http_request(method: &str, path: &str, ctx: &MetricsContext) -> Ht
             body: "ok\n".to_owned(),
             head_only,
         },
-        "/readyz" => {
-            let state = ctx.lifecycle.state();
-            if state.is_ready() {
-                HttpResponse {
-                    status: 200,
-                    reason: "OK",
-                    content_type: "text/plain; charset=utf-8",
-                    body: "ready\n".to_owned(),
-                    head_only,
-                }
-            } else {
-                HttpResponse {
-                    status: 503,
-                    reason: "Service Unavailable",
-                    content_type: "text/plain; charset=utf-8",
-                    body: format!("{}\n", state.as_str()),
-                    head_only,
-                }
-            }
-        }
+        "/readyz" => match unready(ctx) {
+            None => HttpResponse {
+                status: 200,
+                reason: "OK",
+                content_type: "text/plain; charset=utf-8",
+                body: "ready\n".to_owned(),
+                head_only,
+            },
+            Some(why) => HttpResponse {
+                status: 503,
+                reason: "Service Unavailable",
+                content_type: "text/plain; charset=utf-8",
+                body: format!("{why}\n"),
+                head_only,
+            },
+        },
         "/metrics" => {
             ctx.metrics.record_scrape();
             HttpResponse {
@@ -445,6 +442,25 @@ pub fn handle_http_request(method: &str, path: &str, ctx: &MetricsContext) -> Ht
     }
 }
 
+/// Why this daemon can't serve now, or `None` when it can: it takes new traffic, and each replicated
+/// database it holds knows its group's leader, without which it answers no write and no
+/// linearizable read.
+fn unready(ctx: &MetricsContext) -> Option<String> {
+    let state = ctx.lifecycle.state();
+    if !state.is_ready() {
+        return Some(state.as_str().to_owned());
+    }
+    ctx.replica
+        .iter()
+        .flatten()
+        .find_map(|(db, replica)| match replica.status() {
+            Ok(status) if status.fenced.is_some() => Some(format!("{db}: fenced")),
+            Ok(status) if status.leader == 0 => Some(format!("{db}: no leader")),
+            Ok(_) => None,
+            Err(_) => Some(format!("{db}: ended")),
+        })
+}
+
 /// Renders Prometheus text exposition (version 0.0.4) directly from lock-free atomics.
 #[must_use]
 pub fn render_metrics(ctx: &MetricsContext) -> String {
@@ -461,13 +477,13 @@ pub fn render_metrics(ctx: &MetricsContext) -> String {
 
     let _ = writeln!(
         out,
-        "# HELP amphora_daemon_ready 1 when the daemon is accepting new traffic, 0 when starting, draining, fenced, or stopped."
+        "# HELP amphora_daemon_ready 1 when /readyz answers 200: the daemon accepts new traffic and every replicated database it holds has a leader."
     );
     let _ = writeln!(out, "# TYPE amphora_daemon_ready gauge");
     let _ = writeln!(
         out,
         "amphora_daemon_ready {}",
-        if lc.is_ready() { 1 } else { 0 }
+        if unready(ctx).is_none() { 1 } else { 0 }
     );
 
     let _ = writeln!(
@@ -651,47 +667,42 @@ pub fn render_metrics(ctx: &MetricsContext) -> String {
             .iter()
             .map(|(db, replica)| (*db, replica.counters()))
             .collect();
-        let _ = writeln!(
-            out,
-            "# HELP amphora_replica_commits_total Entries committed as leader by quorum type."
-        );
-        let _ = writeln!(out, "# TYPE amphora_replica_commits_total counter");
-        for (db, c) in &counted {
-            for (quorum, commits) in [("held", c.commits_held), ("classic", c.commits_classic)] {
-                let _ = writeln!(
-                    out,
-                    "amphora_replica_commits_total{{db=\"{db}\",quorum=\"{quorum}\"}} {commits}"
-                );
-            }
-        }
-        type Gauge = (&'static str, &'static str, fn(&ReplicaCounters) -> u64);
-        let gauges: [Gauge; 3] = [
-            (
-                "amphora_replica_flush_backlog_entries",
-                "Applied entries not yet flushed to the database log.",
-                |c| c.flush_backlog,
-            ),
-            (
-                "amphora_replica_database_log_bytes",
-                "Database log length in bytes.",
-                |c| c.database_log_bytes,
-            ),
-            (
-                "amphora_replica_database_log_limit_bytes",
-                "Learned database log byte limit.",
-                |c| c.database_log_limit_bytes,
-            ),
-        ];
-        for (name, help, value) in gauges {
-            let _ = writeln!(out, "# HELP {name} {help}");
-            let _ = writeln!(out, "# TYPE {name} gauge");
-            for (db, c) in &counted {
-                let _ = writeln!(out, "{name}{{db=\"{db}\"}} {}", value(c));
-            }
-        }
+        render_replicas(&mut out, &counted);
     }
 
     out
+}
+
+/// Every counter and gauge of [`REPLICA_METRICS`], once, with its series of each database in
+/// `counted` under their `db` (docs/design/replication.md, "Metrics").
+fn render_replicas(out: &mut String, counted: &[(&str, ReplicaCounters)]) {
+    let said: Vec<(&str, [Reading; 14])> = counted
+        .iter()
+        .map(|(db, counters)| (*db, counters.readings()))
+        .collect();
+    let rendered = REPLICA_METRICS
+        .iter()
+        .filter(|(_, kind, _)| *kind != "histogram");
+    for (at, (name, kind, help)) in rendered.enumerate() {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        for (db, readings) in &said {
+            match readings.get(at) {
+                Some(Reading::Count(value)) => {
+                    let _ = writeln!(out, "{name}{{db=\"{db}\"}} {value}");
+                }
+                Some(Reading::CountBy(label, values)) => {
+                    for (value, count) in values {
+                        let _ = writeln!(out, "{name}{{db=\"{db}\",{label}=\"{value}\"}} {count}");
+                    }
+                }
+                Some(Reading::Seconds(span)) => {
+                    let _ = writeln!(out, "{name}{{db=\"{db}\"}} {}", span.as_secs_f64());
+                }
+                None => {}
+            }
+        }
+    }
 }
 
 fn duration_nanos(span: Duration) -> u64 {
@@ -855,5 +866,74 @@ mod tests {
         ctx.metrics.peer_record_shed();
         let body = render_metrics(&ctx);
         assert!(body.contains("amphora_daemon_peer_records_shed_total 2\n"));
+    }
+
+    /// REV-MAIN-L134-L136 P3 (docs/design/replication.md, "Metrics"). Do: render the counters of two
+    /// databases, one of whose replicas waits a patience of 1.5 s, refused one answer gap, began a
+    /// 20 ms write slot and let it expire, held for 250 ms, and turned one local read away. Expect:
+    /// every counter and gauge the design names declared once, with a series of each database under
+    /// its `db`, each family's own value under its own name, and the other database's at zero.
+    #[test]
+    fn every_replica_counter_and_gauge_is_rendered_for_each_database() {
+        let meter = crate::meter::ReplicaMeter::default();
+        meter.stepped(7, 3, 2);
+        meter.patience(Duration::from_millis(1_500));
+        meter.refused();
+        meter.local_refused(crate::meter::LocalRefusal::Fenced);
+        meter.slot_began(Duration::from_millis(20));
+        meter.slot_ended(crate::meter::SlotEnd::Expired, Duration::from_millis(250));
+        meter.log_bytes(4_120);
+        meter.log_limit_bytes(8_240);
+        let mut body = String::new();
+        render_replicas(
+            &mut body,
+            &[
+                ("state", ReplicaCounters::default()),
+                ("postgres", meter.counters()),
+            ],
+        );
+        let series: std::collections::BTreeMap<&str, &str> = body
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| line.rsplit_once(' ').unwrap())
+            .collect();
+        for (name, kind, _) in REPLICA_METRICS {
+            let declared = body.matches(&format!("# TYPE {name} {kind}\n")).count();
+            assert_eq!(declared, usize::from(kind != "histogram"), "{name}");
+            for db in ["state", "postgres"] {
+                let of = format!("{name}{{db=\"{db}\"");
+                let has = series.keys().any(|key| key.starts_with(&of));
+                assert_eq!(has, kind != "histogram", "{name} of {db}");
+            }
+        }
+        for (key, value) in [
+            ("flush_backlog_entries{db=\"postgres\"}", "7"),
+            ("commits_total{db=\"postgres\",quorum=\"held\"}", "3"),
+            ("commits_total{db=\"postgres\",quorum=\"classic\"}", "2"),
+            ("quorum_patience_seconds{db=\"postgres\"}", "1.5"),
+            ("quorum_patience_refused_total{db=\"postgres\"}", "1"),
+            ("own_sessions_expired_total{db=\"postgres\"}", "0"),
+            (
+                "local_reads_refused_total{db=\"postgres\",reason=\"fenced\"}",
+                "1",
+            ),
+            (
+                "local_reads_refused_total{db=\"postgres\",reason=\"timeout\"}",
+                "0",
+            ),
+            ("database_log_bytes{db=\"postgres\"}", "4120"),
+            ("database_log_limit_bytes{db=\"postgres\"}", "8240"),
+            (
+                "write_slot_holds_total{db=\"postgres\",outcome=\"expired\"}",
+                "1",
+            ),
+            ("write_slot_held_seconds_total{db=\"postgres\"}", "0.25"),
+            ("write_slot_length_seconds{db=\"postgres\"}", "0.02"),
+            ("quorum_patience_seconds{db=\"state\"}", "0"),
+            ("commits_total{db=\"state\",quorum=\"held\"}", "0"),
+        ] {
+            let key = format!("amphora_replica_{key}");
+            assert_eq!(series.get(key.as_str()), Some(&value), "{key}");
+        }
     }
 }

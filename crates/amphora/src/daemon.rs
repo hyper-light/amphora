@@ -95,7 +95,7 @@ use crate::postgres::session::{
 };
 use crate::postgres::shm::{PgShmServing, PreparedPgShm, prepare_pg_shm, serve_prepared_pg_shm};
 use crate::postgres::unix::{
-    DEFAULT_PG_PORT, PgUnixServing, check_socket_path_available, preflight_pg_unix_dir,
+    DEFAULT_PG_PORT, PgUnixServing, SocketFile, check_socket_path_available, preflight_pg_unix_dir,
     serve_pg_unix,
 };
 use crate::postgres::wire::{self, PgError};
@@ -154,6 +154,19 @@ pub enum DaemonStartError {
         path.display()
     )]
     LockFileTooLarge { path: PathBuf, limit: usize },
+}
+
+/// Why a [`Daemon::shutdown`] that otherwise ended was no clean stop.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DaemonStopError {
+    /// These databases' replicas stopped before their disks held all they had answered for in memory
+    /// ([`ReplicaHandle::settle`]): each opens marked, and votes once a leader of its group resolves
+    /// the mark.
+    #[error(
+        "stopped with replicated writes answered from memory and not settled on disk ({}); start a majority of the group's other members before this one",
+        .0.iter().map(|(db, why)| format!("{db}: {why}")).collect::<Vec<_>>().join(", ")
+    )]
+    Unsettled(Vec<(&'static str, Refusal)>),
 }
 
 /// Default PG role name for zero-config loopback `amphora start`.
@@ -1648,9 +1661,16 @@ impl DaemonStorage {
     }
 }
 
-pub(crate) struct DaemonContext {
+/// What a daemon's sessions run on, once it is open.
+struct Hosted {
     storage: DaemonStorage,
     pg_runtime: Option<PgRuntime>,
+}
+
+pub(crate) struct DaemonContext {
+    /// Set once [`Daemon::launch`] opened the storage. The local owner socket answers before that,
+    /// and admission refuses each of its sessions until the daemon is ready ([`Refused::Starting`]).
+    hosted: OnceLock<Hosted>,
     pool: Arc<DbExecutorPool>,
     gate: Arc<SessionGate>,
     pub(crate) lifecycle: Arc<Lifecycle>,
@@ -1679,14 +1699,29 @@ const STATE_DB: &str = "state";
 const POSTGRES_DB: &str = "postgres";
 
 impl DaemonContext {
+    fn storage(&self) -> Result<&DaemonStorage, Refusal> {
+        self.hosted
+            .get()
+            .map(|hosted| &hosted.storage)
+            .ok_or_else(|| Refused::Starting.into())
+    }
+
+    fn pg_runtime(&self) -> Option<&PgRuntime> {
+        self.hosted.get()?.pg_runtime.as_ref()
+    }
+
+    fn state_replica(&self) -> Option<ReplicaHandle> {
+        self.hosted.get()?.storage.replica()
+    }
+
     fn pg_replica(&self) -> Option<ReplicaHandle> {
-        self.pg_runtime.as_ref().and_then(|rt| rt.replica.clone())
+        self.pg_runtime()?.replica.clone()
     }
 
     /// The replicated databases this daemon holds, none on a standalone node.
     fn replicas(&self) -> Option<Vec<(&'static str, ReplicaHandle)>> {
         let held: Vec<_> = [
-            (STATE_DB, self.storage.replica()),
+            (STATE_DB, self.state_replica()),
             (POSTGRES_DB, self.pg_replica()),
         ]
         .into_iter()
@@ -1746,7 +1781,7 @@ async fn handle_pg_transport(
     allow_tls: bool,
     ctx: Arc<DaemonContext>,
 ) {
-    let Some(pg_rt) = ctx.pg_runtime.as_ref() else {
+    let Some(pg_rt) = ctx.pg_runtime() else {
         return;
     };
     let seed = match pg_seed() {
@@ -1993,9 +2028,12 @@ pub(crate) enum SqlEngine {
 
 impl SqlEngine {
     pub(crate) fn for_connection(ctx: &DaemonContext) -> Self {
-        match &ctx.storage {
-            DaemonStorage::Records(_) => Self::Records(PreparedSql::default()),
-            DaemonStorage::Sqlite(db) => Self::Sqlite(Session::new(db, Arc::clone(&ctx.budget))),
+        match ctx.storage() {
+            Ok(DaemonStorage::Records(_)) => Self::Records(PreparedSql::default()),
+            Ok(DaemonStorage::Sqlite(db)) => {
+                Self::Sqlite(Session::new(db, Arc::clone(&ctx.budget)))
+            }
+            Err(refusal) => Self::Sqlite(Err(refusal)),
         }
     }
 
@@ -2161,7 +2199,7 @@ impl SqlEngine {
 
 /// `sql`'s columns' names on the store, read on its reader pool.
 async fn native_columns(ctx: &Arc<DaemonContext>, sql: String) -> Result<Vec<String>, Refusal> {
-    let DaemonStorage::Records(db) = &ctx.storage else {
+    let DaemonStorage::Records(db) = ctx.storage()? else {
         return Err(Refusal::Unavailable(
             "this daemon's SQL runs on its connections' sessions".to_owned(),
         ));
@@ -2197,7 +2235,7 @@ async fn execute_native_async(
     if Instant::now() >= until {
         return Err(Refusal::Timeout);
     }
-    let DaemonStorage::Records(db) = &ctx.storage else {
+    let DaemonStorage::Records(db) = ctx.storage()? else {
         return Err(Refusal::Unavailable(
             "this daemon's SQL runs on its connections' sessions".to_owned(),
         ));
@@ -2336,7 +2374,7 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
         "status" => {
             let ready = ctx.lifecycle.is_ready();
             let state = ctx.lifecycle.state().as_str();
-            if let Some(replica) = ctx.storage.replica() {
+            if let Some(replica) = ctx.state_replica() {
                 let s = replica.status().map_err(|e| anyhow!("{e:?}"))?;
                 let voters = s
                     .voters
@@ -2371,7 +2409,7 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
         "exec" => {
             let _guard = ctx.lifecycle.enter_in_flight()?;
             let sql = rest.to_owned();
-            match &ctx.storage {
+            match ctx.storage()? {
                 DaemonStorage::Records(db) => db
                     .call(until, AnswerMax::fixed(), move |c| {
                         c.execute_batch(&sql)?;
@@ -2385,7 +2423,7 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
         "count" => {
             let _guard = ctx.lifecycle.enter_in_flight()?;
             let sql = rest.to_owned();
-            let n = match &ctx.storage {
+            let n = match ctx.storage()? {
                 DaemonStorage::Records(db) => db
                     .query(until, AnswerMax::fixed(), move |c| {
                         Ok(c.query_row(&sql, [], |r| r.get::<_, i64>(0usize))?)
@@ -2407,7 +2445,7 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
         },
         "leader" => {
             let wait_ms: u64 = rest.trim().parse().context("leader WAIT_MS")?;
-            if let Some(replica) = ctx.storage.replica() {
+            if let Some(replica) = ctx.state_replica() {
                 let wait_until = Instant::now()
                     .checked_add(Duration::from_millis(wait_ms))
                     .unwrap_or_else(Instant::now);
@@ -2422,8 +2460,7 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
         }
         "member" => {
             let replica = ctx
-                .storage
-                .replica()
+                .state_replica()
                 .ok_or_else(|| anyhow!("member changes require replicated mode"))?;
             let tokens: Vec<&str> = rest.split_whitespace().collect();
             let change = match tokens.as_slice() {
@@ -2740,7 +2777,7 @@ async fn handle_native_connection(tcp: TcpStream, ctx: Arc<DaemonContext>) {
     }
     match kind {
         [RECORDS] | [CONTROL] => {
-            if let Some(replica) = ctx.storage.replica() {
+            if let Some(replica) = ctx.state_replica() {
                 let _ =
                     run_peer_records_loop(&mut stream, &ctx, replica, kind[0], kind[0] == RECORDS)
                         .await;
@@ -2884,27 +2921,6 @@ fn persist_secret(secret: &PreparedSecret, cleanup: &mut StartupCleanup) -> anyh
     Ok(())
 }
 
-fn prepare_local_socket_path(path: &Path, deadline: Duration) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating socket directory {}", parent.display()))?;
-    }
-    if path.exists() {
-        // Probe whether a live owner is already listening before removing a stale socket file.
-        if LocalOwnerClient::connect(path, deadline).is_ok() {
-            bail!(
-                "another amphora owner is already listening on {}",
-                path.display()
-            );
-        }
-        std::fs::remove_file(path)
-            .with_context(|| format!("removing stale local socket {}", path.display()))?;
-    }
-    Ok(())
-}
-
 /// Event-driven future that resolves when a replica's outgoing queue has records ready, the
 /// replica ends/fences, or the daemon signals relay teardown — zero polling, zero sleep.
 struct ReplicaDrainReady<'a> {
@@ -2950,7 +2966,7 @@ pub struct Daemon<S = Arc<Database>> {
     pg_shm_serving: Option<PgShmServing>,
     native_serving: Option<Serving>,
     metrics_serving: Option<Serving>,
-    local_path: Option<PathBuf>,
+    local_owner: Option<SocketFile>,
     pg_db_path: Option<PathBuf>,
     runtime: Option<Runtime>,
     peer_queues: Vec<Arc<PeerQueue>>,
@@ -2960,14 +2976,10 @@ pub struct Daemon<S = Arc<Database>> {
     _daemon_lock: DaemonLock,
 }
 
-/// What a daemon opened `state.db` on, and the node it is.
+/// What a daemon opened `state.db` on.
 struct Opened<S> {
     handle: S,
     storage: DaemonStorage,
-    node_id: u64,
-    peer_ids: Vec<u64>,
-    peer_addrs: BTreeMap<u64, String>,
-    peer_members: Vec<Member>,
 }
 
 /// The replica configuration a [`ClusterMode::Replicated`] member opens each of its groups with:
@@ -2994,9 +3006,9 @@ fn open_records(
 ) -> anyhow::Result<Opened<Arc<Database>>> {
     let state_db = spec.data_dir.join("state.db");
     let raft_log = spec.data_dir.join("raft.log");
-    let (db, node_id, peer_ids, peer_addrs, peer_members) = match &spec.cluster {
+    let db = match &spec.cluster {
         ClusterMode::SingleVoterLocal => {
-            let db = if raft_log.exists() {
+            if raft_log.exists() {
                 cleanup.record_replicated_pair(&state_db, &raft_log);
                 let replica_cfg = ReplicaConfig {
                     node_id: 1,
@@ -3021,13 +3033,11 @@ fn open_records(
                 cleanup.record_legacy_store(&state_db);
                 Database::open(&state_db, until)
                     .map_err(|e| anyhow!("opening database {}: {e:?}", state_db.display()))?
-            };
-            (db, 1u64, vec![1u64], BTreeMap::new(), Vec::new())
+            }
         }
         ClusterMode::Replicated {
             node_id,
             voters,
-            peers,
             durability,
             quorum_guard,
             ..
@@ -3039,7 +3049,7 @@ fn open_records(
             } else {
                 QuorumPolicy::default()
             };
-            let db = Database::open_replicated_with_policy(
+            Database::open_replicated_with_policy(
                 &state_db,
                 &raft_log,
                 replica_cfg,
@@ -3047,21 +3057,13 @@ fn open_records(
                 policy,
                 until,
             )
-            .map_err(|e| anyhow!("opening replicated node {node_id}: {e:?}"))?;
-            let peer_ids: Vec<u64> = peers.iter().map(|m| m.node).collect();
-            let peer_addrs: BTreeMap<u64, String> =
-                peers.iter().map(|m| (m.node, m.addr.clone())).collect();
-            (db, *node_id, peer_ids, peer_addrs, peers.clone())
+            .map_err(|e| anyhow!("opening replicated node {node_id}: {e:?}"))?
         }
     };
     let db = Arc::new(db);
     Ok(Opened {
         storage: DaemonStorage::Records(Arc::clone(&db)),
         handle: db,
-        node_id,
-        peer_ids,
-        peer_addrs,
-        peer_members,
     })
 }
 
@@ -3130,10 +3132,6 @@ fn open_sqlite(
     Ok(Opened {
         storage: DaemonStorage::Sqlite(Arc::clone(&db)),
         handle: db,
-        node_id: 1,
-        peer_ids: vec![1],
-        peer_addrs: BTreeMap::new(),
-        peer_members: Vec::new(),
     })
 }
 
@@ -3282,11 +3280,15 @@ impl StartupCleanup {
         let sidecar_dir = PathBuf::from(sidecar);
         // Push directory BEFORE its known files so LIFO rollback removes files before `remove_dir`.
         self.record_absent_empty_dir(sidecar_dir.clone());
-        self.record_absent_file(sidecar_dir.join("database-owner"));
-        self.record_absent_file(sidecar_dir.join("owner"));
+        for name in ["database-owner", "owner", "lock"] {
+            self.record_absent_file(sidecar_dir.join(name));
+        }
     }
 
     fn record_versioned_db(&mut self, db_path: &Path) {
+        for log in crate::db::log_paths(db_path) {
+            self.record_absent_file(log);
+        }
         let vdir = versioned_dir_of(db_path);
         // Push directory BEFORE its known files so LIFO rollback removes files before `remove_dir`.
         self.record_absent_empty_dir(vdir.clone());
@@ -3432,31 +3434,7 @@ fn preflight_listeners(
                 cleanup.record_empty_dir(made);
             }
         }
-        match std::fs::symlink_metadata(&endpoint.path) {
-            Ok(meta) if meta.file_type().is_dir() => {
-                bail!(
-                    "local owner socket path {} is a directory",
-                    endpoint.path.display()
-                );
-            }
-            Ok(_) => {
-                if LocalOwnerClient::connect(&endpoint.path, spec.deadline).is_ok() {
-                    bail!(
-                        "another amphora owner is already listening on {}",
-                        endpoint.path.display()
-                    );
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!(
-                        "inspecting local owner socket path {}",
-                        endpoint.path.display()
-                    )
-                });
-            }
-        }
+        check_socket_path_available(&endpoint.path).context("the local owner socket")?;
     }
 
     // 4. Read-only validate PG shared-memory path before claiming/binding it.
@@ -3740,20 +3718,71 @@ impl<S> Daemon<S> {
         };
 
         let prepared_shm = preflight_listeners(&spec, &pg_local, &mut startup_cleanup)?;
+
+        let runtime = Runtime::start(&rt_config)
+            .map_err(|e| anyhow!("starting hyper-rt daemon runtime: {e}"))?;
+        let (node_id, peer_members) = match &spec.cluster {
+            ClusterMode::SingleVoterLocal => (1, Vec::new()),
+            ClusterMode::Replicated { node_id, peers, .. } => (*node_id, peers.clone()),
+        };
+        let pool = DbExecutorPool::new(shard_count, session_limit.saturating_mul(4));
+        let ctx = Arc::new(DaemonContext {
+            hosted: OnceLock::new(),
+            pool,
+            gate,
+            lifecycle: Arc::clone(&lifecycle),
+            metrics: Arc::clone(&metrics),
+            budget: Arc::clone(&budget),
+            pg_roles,
+            pg_tls,
+            native_mtls,
+            peer_keys,
+            node_id,
+            peer_ids: match &spec.cluster {
+                ClusterMode::SingleVoterLocal => vec![node_id],
+                ClusterMode::Replicated { .. } => peer_members.iter().map(|m| m.node).collect(),
+            },
+            peer_addrs: peer_members
+                .iter()
+                .map(|m| (m.node, m.addr.clone()))
+                .collect(),
+            peer_link_seq: AtomicU64::new(1),
+            peer_links: std::sync::Mutex::new(BTreeMap::new()),
+            secret_refusals: crate::serve::SecretRefusals::default(),
+            deadline: spec.deadline,
+            mock_nonce,
+            time_zone: std::env::var("TZ").unwrap_or_else(|_| "UTC".to_owned()),
+            fenced: std::sync::OnceLock::new(),
+        });
+
+        let conn_budget_cap = u64::try_from(
+            session_limit
+                .saturating_mul(2)
+                .saturating_add(16)
+                .min(fd_half),
+        )
+        .unwrap_or(u64::MAX)
+        .max(1);
+        let backlog = u32::try_from(conn_budget_cap).unwrap_or(u32::MAX).max(16);
+
+        // Bound, and kept, before any storage is opened: a path this daemon can't bind refuses the
+        // start with no file of the storage's made.
+        let local_owner = match &spec.local_owner {
+            Some(endpoint) => {
+                let claimed =
+                    SocketFile::claim(&endpoint.path).context("the local owner socket")?;
+                spawn_local_listener(&runtime, &endpoint.path, backlog, &ctx)?;
+                Some(claimed.bound())
+            }
+            None => None,
+        };
         persist_secret(&prepared_secret, &mut startup_cleanup)?;
 
-        let Opened {
-            handle,
-            storage,
-            node_id,
-            peer_ids,
-            peer_addrs,
-            peer_members,
-        } = open(&spec, until, &mut startup_cleanup)?;
+        let Opened { handle, storage } = open(&spec, until, &mut startup_cleanup)?;
 
         let (pg_runtime, pg_db_path) = if serves_pg {
             let path = selected_pg_path.unwrap_or_else(|| spec.data_dir.join("postgres.db"));
-            let require_tls = pg_tls.is_some() && spec.pg_tls_mode == PgTlsMode::Require;
+            let require_tls = ctx.pg_tls.is_some() && spec.pg_tls_mode == PgTlsMode::Require;
             let runtime = match &spec.cluster {
                 ClusterMode::Replicated {
                     node_id,
@@ -3792,43 +3821,16 @@ impl<S> Daemon<S> {
             (None, None)
         };
 
-        let runtime = Runtime::start(&rt_config)
-            .map_err(|e| anyhow!("starting hyper-rt daemon runtime: {e}"))?;
-
-        let pool = DbExecutorPool::new(shard_count, session_limit.saturating_mul(4));
-        let ctx = Arc::new(DaemonContext {
-            storage,
-            pg_runtime,
-            pool,
-            gate,
-            lifecycle: Arc::clone(&lifecycle),
-            metrics: Arc::clone(&metrics),
-            budget: Arc::clone(&budget),
-            pg_roles,
-            pg_tls,
-            native_mtls,
-            peer_keys,
-            node_id,
-            peer_ids,
-            peer_addrs,
-            peer_link_seq: AtomicU64::new(1),
-            peer_links: std::sync::Mutex::new(BTreeMap::new()),
-            secret_refusals: crate::serve::SecretRefusals::default(),
-            deadline: spec.deadline,
-            mock_nonce,
-            time_zone: std::env::var("TZ").unwrap_or_else(|_| "UTC".to_owned()),
-            fenced: std::sync::OnceLock::new(),
-        });
-
-        let conn_budget_cap = u64::try_from(
-            session_limit
-                .saturating_mul(2)
-                .saturating_add(16)
-                .min(fd_half),
-        )
-        .unwrap_or(u64::MAX)
-        .max(1);
-        let backlog = u32::try_from(conn_budget_cap).unwrap_or(u32::MAX).max(16);
+        if ctx
+            .hosted
+            .set(Hosted {
+                storage,
+                pg_runtime,
+            })
+            .is_err()
+        {
+            bail!("the daemon's storage was opened twice");
+        }
 
         let fd_metrics = fd_bound.checked_div(8).unwrap_or(1).max(1);
         let mem_metrics = usize::try_from(
@@ -3946,24 +3948,15 @@ impl<S> Daemon<S> {
             None => None,
         };
 
-        let local_path = match spec.local_owner {
-            Some(endpoint) => {
-                prepare_local_socket_path(&endpoint.path, spec.deadline)?;
-                spawn_local_listener(&runtime, &endpoint.path, backlog, &ctx)?;
-                startup_cleanup.record_file(endpoint.path.clone());
-                Some(endpoint.path)
-            }
-            None => None,
-        };
-
-        // Start event-driven peer outbound relays for all active replicated groups (`state.db` and,
-        // when `--pg` + `--peers` is enabled, `postgres.db`), dividing learned `OutgoingBound`
-        // fairly across every active route (`MemoryBudget`-bounded, zero picked constants).
+        // Start an event-driven relay for each replicated database held (`state.db` and, when `--pg`
+        // + `--peers` is enabled, `postgres.db`), dividing learned `OutgoingBound` fairly across every
+        // active route (`MemoryBudget`-bounded, zero picked constants). It also hears its replica end
+        // ([`DaemonContext::fence`]), so a lone voter's runs too, with no peer to send to.
         let mut peer_queues = Vec::new();
         let mut peer_threads = Vec::new();
         let mut relay_stops = Vec::new();
         let mut relay_groups = Vec::new();
-        if let Some(replica) = ctx.storage.replica() {
+        if let Some(replica) = ctx.state_replica() {
             relay_groups.push((STATE_DB, replica, RECORDS, CONTROL, "peer", "peer-control"));
         }
         if let Some(pg_replica) = ctx.pg_replica() {
@@ -3979,7 +3972,7 @@ impl<S> Daemon<S> {
         let remote_peer_count = peer_members.iter().filter(|m| m.node != node_id).count();
         let group_route_count = remote_peer_count.saturating_mul(2).max(1);
         let total_route_count = group_route_count.saturating_mul(relay_groups.len()).max(1);
-        if remote_peer_count > 0 && !relay_groups.is_empty() {
+        if !relay_groups.is_empty() {
             let shard0 = *runtime
                 .shard_ids()
                 .first()
@@ -4112,7 +4105,7 @@ impl<S> Daemon<S> {
             pg_shm_serving,
             native_serving,
             metrics_serving,
-            local_path,
+            local_owner,
             pg_db_path,
             runtime: Some(runtime),
             peer_queues,
@@ -4159,7 +4152,7 @@ impl<S> Daemon<S> {
 
     #[must_use]
     pub fn local_path(&self) -> Option<&Path> {
-        self.local_path.as_deref()
+        self.local_owner.as_ref().map(SocketFile::path)
     }
 
     #[must_use]
@@ -4208,14 +4201,16 @@ impl<S> Daemon<S> {
     }
 
     /// Runs the full graceful shutdown sequence: refuses new admissions (`57P01`/`ShuttingDown`),
-    /// drains in-flight operations, transfers Raft leadership cleanly while peer links are still
-    /// live, tears down the `hyper-rt` runtime and worker pool, removes the local owner socket,
-    /// and flushes storage cleanly.
+    /// drains in-flight operations, transfers Raft leadership and settles each replica's answers
+    /// from memory on its disk while peer links are still live ([`ReplicaHandle::settle`]), tears
+    /// down the `hyper-rt` runtime and worker pool, removes the local owner socket, and flushes
+    /// storage cleanly. Refused [`DaemonStopError::Unsettled`], the daemon stopped all the same, when
+    /// a replica did not settle within the deadline.
     pub fn shutdown(mut self) -> anyhow::Result<ShutdownReport> {
         let drain_until = Instant::now()
             .checked_add(self.ctx.deadline)
             .unwrap_or_else(Instant::now);
-        let replica = self.ctx.storage.replica();
+        let replica = self.ctx.state_replica();
         // Refuse new admissions and drain all in-flight native & PG sessions BEFORE transferring
         // leadership of either Raft group, matching `lifecycle::graceful_shutdown`.
         let report = graceful_shutdown(&self.ctx.lifecycle, replica.as_ref(), drain_until);
@@ -4226,8 +4221,31 @@ impl<S> Daemon<S> {
                 .max(drain_until);
             let _ = pg_replica.transfer_any(transfer_until);
         }
+        let unsettled = self.settle_replicas();
         self.teardown();
-        Ok(report)
+        if unsettled.is_empty() {
+            Ok(report)
+        } else {
+            Err(DaemonStopError::Unsettled(unsettled).into())
+        }
+    }
+
+    /// Settles every replica held, and answers those that did not, each with why. One whose end is
+    /// what stopped this daemon has been reported ([`DaemonContext::fence`]).
+    fn settle_replicas(&self) -> Vec<(&'static str, Refusal)> {
+        let until = Instant::now()
+            .checked_add(self.ctx.deadline)
+            .unwrap_or_else(Instant::now);
+        self.ctx
+            .replicas()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(db, replica)| match replica.settle(until) {
+                Ok(()) => None,
+                Err(Refusal::Fenced(_)) if self.ctx.fenced.get().is_some() => None,
+                Err(why) => Some((db, why)),
+            })
+            .collect()
     }
 
     fn teardown(&mut self) {
@@ -4250,9 +4268,7 @@ impl<S> Daemon<S> {
             let _ = rt.shutdown();
         }
         self.ctx.pool.stop_and_join();
-        if let Some(path) = self.local_path.take() {
-            let _ = std::fs::remove_file(path);
-        }
+        self.local_owner.take();
         self.ctx.lifecycle.mark_stopped();
     }
 }
@@ -4591,16 +4607,81 @@ pub fn command(args: &[String], ready: impl FnOnce(&str)) -> Option<crate::Reply
     })
 }
 
+/// Why a subcommand's arguments were refused, before anything they name is opened.
 #[cfg(feature = "cli")]
-fn flag_value<'a>(args: &'a [String], name: &str) -> anyhow::Result<Option<&'a str>> {
-    let Some(pos) = args.iter().position(|a| a == name) else {
-        return Ok(None);
-    };
-    let val = args
-        .get(pos.saturating_add(1))
-        .ok_or_else(|| anyhow!("{name} requires a value"))?;
-    Ok(Some(val.as_str()))
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+enum OptionRefused {
+    #[error("unknown argument {0:?}")]
+    Unknown(String),
+    #[error("{0} is given twice")]
+    Repeated(&'static str),
+    #[error("{0} requires a value")]
+    NoValue(&'static str),
 }
+
+/// A subcommand's options, each given at most once, with its value.
+#[cfg(feature = "cli")]
+#[derive(Debug)]
+struct Options<'a>(Vec<(&'static str, &'a str)>);
+
+#[cfg(feature = "cli")]
+impl<'a> Options<'a> {
+    /// Reads all of `args` in one pass as options named in `known`, each followed by its value.
+    fn parse(known: &[&'static str], args: &'a [String]) -> Result<Self, OptionRefused> {
+        let mut given: Vec<(&'static str, &'a str)> = Vec::new();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let name = known
+                .iter()
+                .copied()
+                .find(|name| name == arg)
+                .ok_or_else(|| OptionRefused::Unknown(arg.clone()))?;
+            if given.iter().any(|(stated, _)| *stated == name) {
+                return Err(OptionRefused::Repeated(name));
+            }
+            // What begins as an option does is the next option, its own value left out.
+            let value = args
+                .next()
+                .filter(|value| !value.starts_with("--"))
+                .ok_or(OptionRefused::NoValue(name))?;
+            given.push((name, value));
+        }
+        Ok(Self(given))
+    }
+
+    fn get(&self, name: &str) -> Option<&'a str> {
+        self.0
+            .iter()
+            .find(|(stated, _)| *stated == name)
+            .map(|(_, value)| *value)
+    }
+}
+
+/// Every option of `amphora start` (docs/CONFIGURATION_AND_TUNING.md).
+#[cfg(feature = "cli")]
+const START_OPTIONS: [&str; 21] = [
+    "--data",
+    "--pg",
+    "--pg-unix-dir",
+    "--pg-shm",
+    "--listen",
+    "--metrics",
+    "--local",
+    "--peers",
+    "--node",
+    "--region",
+    "--durability",
+    "--fates",
+    "--spanning",
+    "--roles",
+    "--max-connections",
+    "--deadline-ms",
+    "--cert",
+    "--key",
+    "--roots",
+    "--tls-mode",
+    "--sqlite-engine",
+];
 
 #[cfg(feature = "cli")]
 fn parse_opt_addr(
@@ -4734,12 +4815,12 @@ fn fate_number(label: &str) -> Option<u64> {
 /// give; `None` without `--peers`) by the check each open makes, before any file is touched.
 #[cfg(feature = "cli")]
 fn parse_durability(
-    rest: &[String],
+    given: &Options<'_>,
     members: Option<&ReplicaConfig>,
 ) -> anyhow::Result<Durability> {
-    let fates = flag_value(rest, "--fates")?;
-    let spanning = flag_value(rest, "--spanning")?;
-    match flag_value(rest, "--durability")? {
+    let fates = given.get("--fates");
+    let spanning = given.get("--spanning");
+    match given.get("--durability") {
         None | Some("persisted") => {
             if fates.is_some() {
                 return Err(ClassRefused::PersistedWith("--fates").into());
@@ -4783,29 +4864,32 @@ fn parse_durability(
 
 #[cfg(feature = "cli")]
 fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String> {
-    let data_dir = PathBuf::from(flag_value(rest, "--data")?.unwrap_or("./amphora-data"));
+    if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(crate::USAGE.to_owned());
+    }
+    let given = Options::parse(&START_OPTIONS, rest)?;
+    let data_dir = PathBuf::from(given.get("--data").unwrap_or("./amphora-data"));
     let mut spec = ServerSpec::local(data_dir.clone());
-    let peers_flag = flag_value(rest, "--peers")?;
+    let peers_flag = given.get("--peers");
     let default_pg = if peers_flag.is_some() {
         None
     } else {
         spec.pg_listen
     };
-    spec.pg_listen = parse_opt_addr(flag_value(rest, "--pg")?, default_pg)?;
+    spec.pg_listen = parse_opt_addr(given.get("--pg"), default_pg)?;
     let local_pg = |flag: &str| {
-        flag_value(rest, flag).map(|value| {
-            value
-                .filter(|path| !matches!(*path, "off" | "none"))
-                .map(PathBuf::from)
-        })
+        given
+            .get(flag)
+            .filter(|path| !matches!(*path, "off" | "none"))
+            .map(PathBuf::from)
     };
     let pg_local = PgLocal {
-        unix_dir: local_pg("--pg-unix-dir")?,
-        shm: local_pg("--pg-shm")?,
+        unix_dir: local_pg("--pg-unix-dir"),
+        shm: local_pg("--pg-shm"),
     };
-    spec.native_listen = parse_opt_addr(flag_value(rest, "--listen")?, spec.native_listen)?;
-    spec.metrics_listen = parse_opt_addr(flag_value(rest, "--metrics")?, None)?;
-    if let Some(local) = flag_value(rest, "--local")? {
+    spec.native_listen = parse_opt_addr(given.get("--listen"), spec.native_listen)?;
+    spec.metrics_listen = parse_opt_addr(given.get("--metrics"), None)?;
+    if let Some(local) = given.get("--local") {
         spec.local_owner = if local == "off" || local == "none" {
             None
         } else {
@@ -4816,47 +4900,48 @@ fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String
     }
     if let Some(peers_str) = peers_flag {
         let peers = parse_peers(peers_str)?;
-        let node_id: u64 = flag_value(rest, "--node")?
+        let node_id: u64 = given
+            .get("--node")
             .map(str::parse)
             .transpose()
             .context("--node")?
             .unwrap_or(1);
         let voters: Vec<u64> = peers.iter().map(|m| m.node).collect();
-        let durability = parse_durability(rest, Some(&replica_config(node_id, &voters)))?;
+        let durability = parse_durability(&given, Some(&replica_config(node_id, &voters)))?;
         spec.cluster = ClusterMode::Replicated {
             node_id,
             voters,
             peers,
-            region: flag_value(rest, "--region")?.map(str::to_owned),
+            region: given.get("--region").map(str::to_owned),
             durability,
             quorum_guard: false,
         };
     } else {
-        parse_durability(rest, None)?;
+        parse_durability(&given, None)?;
     }
-    if let Some(roles_path) = flag_value(rest, "--roles")? {
+    if let Some(roles_path) = given.get("--roles") {
         let text = std::fs::read_to_string(roles_path)
             .with_context(|| format!("reading roles {roles_path}"))?;
         spec.pg_roles = Some(StoredRoles::parse(&text)?);
     }
-    if let Some(max_conn) = flag_value(rest, "--max-connections")? {
+    if let Some(max_conn) = given.get("--max-connections") {
         spec.session_budget_override = Some(max_conn.parse().context("--max-connections")?);
     }
-    if let Some(ms) = flag_value(rest, "--deadline-ms")? {
+    if let Some(ms) = given.get("--deadline-ms") {
         spec.deadline = Duration::from_millis(ms.parse().context("--deadline-ms")?);
     }
-    match (flag_value(rest, "--cert")?, flag_value(rest, "--key")?) {
+    match (given.get("--cert"), given.get("--key")) {
         (Some(cert), Some(key)) => {
             spec.tls = Some(TlsPaths {
                 cert: PathBuf::from(cert),
                 key: PathBuf::from(key),
-                roots: flag_value(rest, "--roots")?.map(PathBuf::from),
+                roots: given.get("--roots").map(PathBuf::from),
             });
         }
         (None, None) => {}
         _ => bail!("--cert and --key must be given together"),
     }
-    if let Some(mode) = flag_value(rest, "--tls-mode")? {
+    if let Some(mode) = given.get("--tls-mode") {
         spec.pg_tls_mode = match mode {
             "required" | "require" => {
                 ensure!(
@@ -4871,11 +4956,7 @@ fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String
     }
 
     let is_replicated = matches!(spec.cluster, ClusterMode::Replicated { .. });
-    match SqliteEngine::for_folder(
-        flag_value(rest, "--sqlite-engine")?,
-        &data_dir,
-        is_replicated,
-    )? {
+    match SqliteEngine::for_folder(given.get("--sqlite-engine"), &data_dir, is_replicated)? {
         SqliteEngine::Store => {
             serve_until_stopping(Daemon::start_with_pg_local(spec, pg_local)?, ready)
         }
@@ -4963,7 +5044,11 @@ fn serve_until_stopping<S>(daemon: Daemon<S>, ready: impl FnOnce(&str)) -> anyho
     let fenced = daemon.ctx.fenced.get().cloned();
     let stopped = daemon.shutdown();
     if let Some(why) = fenced {
-        bail!("stopped serving, a replica fenced: {why}");
+        let unclean = stopped
+            .err()
+            .map(|e| format!("; {e:#}"))
+            .unwrap_or_default();
+        bail!("stopped serving, a replica fenced: {why}{unclean}");
     }
     let _ = stopped?;
     Ok(String::new())
@@ -5566,7 +5651,9 @@ fn block_on<F: Future>(future: F) -> F::Output {
 
 #[cfg(feature = "cli")]
 fn cli_bench(rest: &[String]) -> anyhow::Result<String> {
-    let rows: u64 = flag_value(rest, "--rows")?
+    let given = Options::parse(&["--data", "--rows"], rest)?;
+    let rows: u64 = given
+        .get("--rows")
         .map(str::parse)
         .transpose()
         .context("--rows")?
@@ -5575,7 +5662,7 @@ fn cli_bench(rest: &[String]) -> anyhow::Result<String> {
     let until = Instant::now()
         .checked_add(Duration::from_secs(60))
         .unwrap_or_else(Instant::now);
-    let db = match flag_value(rest, "--data")? {
+    let db = match given.get("--data") {
         Some(dir) => {
             let dir_path = Path::new(dir);
             std::fs::create_dir_all(dir_path)?;
@@ -6871,7 +6958,8 @@ fn cli_restore(rest: &[String]) -> anyhow::Result<String> {
         bail!("usage: amphora restore ARCHIVE_DIR DEST_DB [--at-second S]");
     };
     let extra = rest.get(2..).unwrap_or_default();
-    let at_second: Option<u64> = flag_value(extra, "--at-second")?
+    let at_second: Option<u64> = Options::parse(&["--at-second"], extra)?
+        .get("--at-second")
         .map(str::parse)
         .transpose()
         .context("--at-second")?;
@@ -8946,6 +9034,305 @@ mod control_tests {
         }
     }
 
+    /// How long a test waits for what should come at once before it calls it a hang.
+    const HANG: Duration = crate::transport::HANG;
+
+    /// A folder of `data` served with no listener but a free native port, on one core.
+    fn quiet_spec(data: PathBuf) -> ServerSpec {
+        let mut spec = ServerSpec::local(data);
+        spec.pg_listen = None;
+        spec.native_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+        spec.local_owner = None;
+        spec.install_signals = false;
+        spec.cores = Some(1);
+        spec
+    }
+
+    /// Member 1 of `voters` persisted voters, none of the others running.
+    fn member_spec(data: PathBuf, voters: u64) -> ServerSpec {
+        let mut spec = quiet_spec(data);
+        spec.cluster = ClusterMode::Replicated {
+            node_id: 1,
+            voters: (1..=voters).collect(),
+            peers: (1..=voters)
+                .map(|node| Member {
+                    node,
+                    addr: "127.0.0.1:1".to_owned(),
+                })
+                .collect(),
+            region: None,
+            durability: Durability::Persisted,
+            quorum_guard: false,
+        };
+        spec
+    }
+
+    /// REV-MAIN-L134-L136 P2 (CP-T1.13; docs/design/replication.md, "Decision (W38A)"): a replica's
+    /// end stops its daemon whether or not it has peers to send to. Do: serve a group of one voter
+    /// until its `state`, then its `postgres`, replica ends of itself, as a newer opening of the
+    /// member ends it, nothing else telling the daemon. Expect: serving ends, in an error naming
+    /// that database and why.
+    #[cfg(feature = "cli")]
+    #[test]
+    fn a_lone_voters_daemon_ends_when_either_of_its_replicas_does() {
+        for db in [STATE_DB, POSTGRES_DB] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut spec = member_spec(dir.path().to_path_buf(), 1);
+            spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            let daemon = Daemon::start(spec).unwrap();
+            let replica = match db {
+                STATE_DB => daemon.database().replica(),
+                _ => daemon.pg_replica(),
+            }
+            .unwrap();
+            replica.wait_leader(0, Instant::now() + HANG).unwrap();
+            let lifecycle = Arc::clone(daemon.lifecycle());
+            let (ended, end) = std::sync::mpsc::channel();
+            let serving = std::thread::spawn(move || {
+                let _ = ended.send(serve_until_stopping(daemon, |_| replica.supersede()));
+            });
+            let heard = end.recv_timeout(HANG);
+            lifecycle.begin_shutdown();
+            serving.join().unwrap();
+            let why = heard
+                .unwrap_or_else(|_| panic!("{db}'s replica ended and its daemon served on"))
+                .unwrap_err()
+                .to_string();
+            assert!(why.contains(&format!("{db}: ")), "{why}");
+        }
+    }
+
+    /// REV-MAIN-L134-L136 P1 (docs/CONFIGURATION_AND_TUNING.md, `/readyz`): a daemon is ready only
+    /// while its replicated databases can serve. Do: ask `/readyz` of a lone voter once it leads,
+    /// then of one member of three, the others away. Expect: 200, and 503 naming the database with
+    /// no leader, `/healthz` 200 for both.
+    #[test]
+    fn readyz_refuses_while_a_replicated_database_has_no_leader() {
+        for (voters, status, body) in [(1, 200, "ready\n"), (3, 503, "state: no leader\n")] {
+            let dir = tempfile::tempdir().unwrap();
+            let daemon = Daemon::start(member_spec(dir.path().to_path_buf(), voters)).unwrap();
+            if voters == 1 {
+                let replica = daemon.database().replica().unwrap();
+                replica.wait_leader(0, Instant::now() + HANG).unwrap();
+            }
+            let sources = MetricsContext {
+                lifecycle: Arc::clone(&daemon.ctx.lifecycle),
+                metrics: Arc::clone(&daemon.ctx.metrics),
+                budget: Arc::clone(&daemon.ctx.budget),
+                replica: daemon.ctx.replicas(),
+            };
+            let ask = |path| crate::metrics_http::handle_http_request("GET", path, &sources);
+            assert_eq!(ask("/healthz").status, 200);
+            let ready = ask("/readyz");
+            assert_eq!((ready.status, ready.body.as_str()), (status, body));
+            drop(sources);
+            daemon.shutdown().unwrap();
+        }
+    }
+
+    /// `spec` started on each engine a daemon opens `state.db` on: the versioned storage, the
+    /// store, and the replica of a group of one voter.
+    fn start_on_each_engine(
+        spec: impl Fn(&str) -> ServerSpec,
+    ) -> [(&'static str, anyhow::Result<()>); 3] {
+        let replicated = |name| {
+            let mut asked = spec(name);
+            asked.cluster = member_spec(PathBuf::new(), 1).cluster;
+            asked
+        };
+        [
+            (
+                "versioned",
+                Daemon::start_versioned(spec("versioned")).map(drop),
+            ),
+            ("store", Daemon::start(spec("store")).map(drop)),
+            ("member", Daemon::start(replicated("member")).map(drop)),
+        ]
+    }
+
+    /// REV-MAIN-L134-L136 P2 (CLAUDE.md section 3): a start never removes what it didn't make. Do:
+    /// start on each engine with a regular file, a folder, a link to that file and another
+    /// process's live socket where the local owner socket goes. Expect: each refused, and every
+    /// file, with its bytes, left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_refuses_whatever_else_holds_its_owner_sockets_path_and_touches_nothing() {
+        for held in ["file", "folder", "link", "listener"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let path = root.join("owner");
+            let mut listener = None;
+            match held {
+                "file" => std::fs::write(&path, b"the operator's").unwrap(),
+                "folder" => std::fs::create_dir(&path).unwrap(),
+                "link" => {
+                    std::fs::write(root.join("file"), b"the operator's").unwrap();
+                    std::os::unix::fs::symlink("file", &path).unwrap();
+                }
+                _ => listener = Some(std::os::unix::net::UnixListener::bind(&path).unwrap()),
+            }
+            for engine in ["versioned", "store", "member"] {
+                std::fs::create_dir(root.join(engine)).unwrap();
+            }
+            let before = recursive_inventory(root);
+            let started = start_on_each_engine(|engine| {
+                let mut spec = quiet_spec(root.join(engine));
+                spec.local_owner = Some(LocalEndpoint { path: path.clone() });
+                spec
+            });
+            for (engine, started) in started {
+                assert!(started.is_err(), "{engine} started over a {held}");
+            }
+            assert_eq!(recursive_inventory(root), before, "{held}");
+            if let Some(listener) = listener {
+                std::os::unix::net::UnixStream::connect(&path).unwrap();
+                listener.accept().unwrap();
+            }
+        }
+    }
+
+    /// Do: start on each engine where a daemon killed before left its owner socket, serve, and stop.
+    /// Expect: each takes the dead socket's path over, answers there, and leaves nothing at it.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_takes_over_the_owner_socket_a_killed_daemon_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("owner");
+        for versioned in [true, false] {
+            drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+            let mut spec = quiet_spec(dir.path().join(format!("data-{versioned}")));
+            spec.local_owner = Some(LocalEndpoint { path: path.clone() });
+            let answers = || {
+                let status = LocalOwnerClient::ask_control(&path, "status", HANG).unwrap();
+                assert!(status.contains("state=ready"), "{status}");
+            };
+            if versioned {
+                let daemon = Daemon::start_versioned(spec).unwrap();
+                answers();
+                daemon.shutdown().unwrap();
+            } else {
+                let daemon = Daemon::start(spec).unwrap();
+                answers();
+                daemon.shutdown().unwrap();
+            }
+            assert!(std::fs::symlink_metadata(&path).is_err());
+        }
+    }
+
+    /// REV-MAIN-L134-L136 P3 (CLAUDE.md section 3): a start refused before or after it opened its
+    /// storage leaves its folder as it was. Do: open the storage of each engine, `postgres.db`'s
+    /// too, in folders that hold one file, as a start does, and fail there. Expect: only that file,
+    /// with its bytes, and no lock file, log or folder of the storage's.
+    #[test]
+    fn a_start_that_fails_once_its_storage_is_open_leaves_none_of_its_files() {
+        type Open = fn(&ServerSpec, Instant, &mut StartupCleanup) -> anyhow::Result<()>;
+        let engines: [(&str, u64, Open); 3] = [
+            ("versioned", 0, |s, u, c| open_sqlite(s, u, c).map(drop)),
+            ("store", 0, |s, u, c| open_records(s, u, c).map(drop)),
+            ("member", 1, |s, u, c| open_records(s, u, c).map(drop)),
+        ];
+        for (engine, voters, open) in engines {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            std::fs::create_dir(&data).unwrap();
+            std::fs::write(data.join("marker"), b"unchanged").unwrap();
+            let before = recursive_inventory(dir.path());
+            let spec = match voters {
+                0 => quiet_spec(data.clone()),
+                _ => member_spec(data.clone(), voters),
+            };
+            let until = Instant::now() + HANG;
+            let mut cleanup = StartupCleanup::acquire(&data, until).unwrap();
+            open(&spec, until, &mut cleanup).unwrap();
+            assert_ne!(recursive_inventory(dir.path()), before, "{engine}");
+            drop(cleanup);
+            assert_eq!(recursive_inventory(dir.path()), before, "{engine}");
+        }
+    }
+
+    /// `amphora start`'s arguments (REV-MAIN-L134-L136 P2; docs/CONFIGURATION_AND_TUNING.md).
+    #[cfg(feature = "cli")]
+    mod start_options {
+        use super::*;
+
+        fn args(text: &str) -> Vec<String> {
+            text.split_whitespace().map(str::to_owned).collect()
+        }
+
+        /// Do: read every option of `amphora start` once, in reverse; a negative number and an
+        /// address as values; and none. Expect: each option's own value, and none for one not given.
+        #[test]
+        fn every_option_is_read_wherever_it_stands() {
+            let stated: Vec<String> = START_OPTIONS
+                .iter()
+                .rev()
+                .flat_map(|name| [(*name).to_owned(), format!("value-of{name}")])
+                .collect();
+            let given = Options::parse(&START_OPTIONS, &stated).unwrap();
+            for name in START_OPTIONS {
+                assert_eq!(given.get(name), Some(format!("value-of{name}").as_str()));
+            }
+            let some = args("--spanning -2 --pg 127.0.0.1:0");
+            let given = Options::parse(&START_OPTIONS, &some).unwrap();
+            assert_eq!(given.get("--spanning"), Some("-2"));
+            assert_eq!(given.get("--pg"), Some("127.0.0.1:0"));
+            assert_eq!(given.get("--data"), None);
+            assert_eq!(
+                Options::parse(&START_OPTIONS, &[]).unwrap().get("--pg"),
+                None
+            );
+        }
+
+        /// Do: start on a folder not yet made with a misspelled option, one joined to its value, a
+        /// stray word, an option given twice (the same value or another), and one with no value, at
+        /// the end or before the next option. Expect: each refused with its typed reason, naming
+        /// the argument, and no folder made.
+        #[test]
+        fn a_wrong_argument_is_refused_before_anything_is_opened() {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("never-made");
+            let unknown = |what: &str| OptionRefused::Unknown(what.to_owned());
+            for (text, why) in [
+                ("--spaning 3", unknown("--spaning")),
+                ("--spanning=3", unknown("--spanning=3")),
+                ("now", unknown("now")),
+                ("--pg off off", unknown("off")),
+                (
+                    "--spanning 2 --spanning 3",
+                    OptionRefused::Repeated("--spanning"),
+                ),
+                ("--pg off --pg off", OptionRefused::Repeated("--pg")),
+                ("--pg off --listen", OptionRefused::NoValue("--listen")),
+                (
+                    "--listen --metrics 127.0.0.1:0",
+                    OptionRefused::NoValue("--listen"),
+                ),
+            ] {
+                let text = format!("--data {} {text}", data.display());
+                let error = cli_start(&args(&text), |_| panic!("started")).expect_err(&text);
+                assert_eq!(error.downcast_ref::<OptionRefused>(), Some(&why), "{text}");
+                assert!(!data.exists(), "{text}");
+            }
+        }
+
+        /// Do: ask `amphora start` for help, alone and among other arguments. Expect: the usage, on
+        /// standard output with status 0, naming every option, and nothing started.
+        #[test]
+        fn help_names_every_option_and_starts_nothing() {
+            for text in ["start --help", "start -h", "start --spaning 3 --help"] {
+                let reply = command(&args(text), |_| panic!("started")).unwrap();
+                assert_eq!((reply.status, reply.to_stderr), (0, false), "{text}");
+                for name in START_OPTIONS {
+                    assert!(
+                        reply.text.contains(&format!("[{name} "))
+                            || reply.text.contains(&format!(" {name} ")),
+                        "{name}"
+                    );
+                }
+            }
+        }
+    }
+
     /// `amphora start`'s write class (W36A, CP-T1.8, AC-T1.8.3; docs/design/replication.md,
     /// "Fast acknowledgement: the replicated class").
     #[cfg(feature = "cli")]
@@ -8960,8 +9347,12 @@ mod control_tests {
             replica_config(1, &[1, 2, 3])
         }
 
+        fn class_of(text: &str, members: Option<&ReplicaConfig>) -> anyhow::Result<Durability> {
+            parse_durability(&Options::parse(&START_OPTIONS, &args(text))?, members)
+        }
+
         fn refused(text: &str, members: Option<&ReplicaConfig>) -> ClassRefused {
-            let error = parse_durability(&args(text), members).expect_err(text);
+            let error = class_of(text, members).expect_err(text);
             error
                 .downcast_ref::<ClassRefused>()
                 .unwrap_or_else(|| panic!("{text}: untyped refusal {error:#}"))
@@ -8976,22 +9367,19 @@ mod control_tests {
         fn the_class_defaults_to_persisted_and_states_the_fates_asked() {
             let members = three_voters();
             assert_eq!(
-                parse_durability(&args("--data x"), Some(&members)).unwrap(),
+                class_of("--data x", Some(&members)).unwrap(),
                 Durability::Persisted
             );
             assert_eq!(
-                parse_durability(&args("--durability persisted"), Some(&members)).unwrap(),
+                class_of("--durability persisted", Some(&members)).unwrap(),
                 Durability::Persisted
             );
-            assert_eq!(
-                parse_durability(&args(""), None).unwrap(),
-                Durability::Persisted
-            );
+            assert_eq!(class_of("", None).unwrap(), Durability::Persisted);
             let a = 0x6100_0000_0000_0000_u64;
             let b = 0x6200_0000_0000_0000_u64;
             let c = 0x6300_0000_0000_0000_u64;
-            let stated = parse_durability(
-                &args("--durability replicated --fates 1=a,2=b,3=c"),
+            let stated = class_of(
+                "--durability replicated --fates 1=a,2=b,3=c",
                 Some(&members),
             )
             .unwrap();
@@ -9002,8 +9390,8 @@ mod control_tests {
                     spanning: 2,
                 })
             );
-            let reordered = parse_durability(
-                &args("--durability replicated --fates 3=c,1=a,2=b"),
+            let reordered = class_of(
+                "--durability replicated --fates 3=c,1=a,2=b",
                 Some(&members),
             )
             .unwrap();
@@ -9015,10 +9403,8 @@ mod control_tests {
             assert_eq!(of, vec![(1, a), (2, b), (3, c)]);
             assert_eq!(fates.spanning, 2);
             assert_eq!(
-                parse_durability(
-                    &args(
-                        "--durability replicated --fates 1=rack-a,2=rack-b,3=rack_c --spanning 3"
-                    ),
+                class_of(
+                    "--durability replicated --fates 1=rack-a,2=rack-b,3=rack_c --spanning 3",
                     Some(&members),
                 )
                 .unwrap(),

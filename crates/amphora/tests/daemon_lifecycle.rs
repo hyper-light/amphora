@@ -1748,6 +1748,137 @@ fn s11_2_3_graceful_stop_and_abrupt_kill_recovery() {
     }
 }
 
+/// REV-MAIN-L134-L136 P1 (AC-T1.8.5; docs/design/replication.md, "A planned stop"): a whole
+/// replicated cluster stopped together serves again at once. Do: three daemons in the replicated
+/// class, each its own fate; on `state` and on `postgres`, write until a held quorum, some member's
+/// memory counted, committed at the leader, so that the followers' promises stand; stop all three
+/// together at once, and start them again on their folders. Expect: every stop clean, a leader for
+/// both groups, and on every node every row written to each.
+#[test]
+fn a_replicated_cluster_stopped_together_serves_every_row_once_started_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let free_port = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let members: Vec<serve::Member> = (1..=3)
+        .map(|node| serve::Member {
+            node,
+            addr: format!("127.0.0.1:{}", free_port()),
+        })
+        .collect();
+    let start = || -> Vec<Daemon> {
+        let nodes: Vec<Daemon> = members
+            .iter()
+            .map(|member| {
+                let mut spec = base_spec(&dir.path().join(format!("n{}", member.node)));
+                spec.local_owner = None;
+                spec.metrics_listen = None;
+                spec.native_listen = Some(member.addr.parse().unwrap());
+                spec.cluster = ClusterMode::Replicated {
+                    node_id: member.node,
+                    voters: vec![1, 2, 3],
+                    peers: members.clone(),
+                    region: None,
+                    durability: amphora_api::replication::Durability::Replicated(
+                        amphora_api::replication::Fates {
+                            of: vec![(1, 1), (2, 2), (3, 3)],
+                            spanning: 2,
+                        },
+                    ),
+                    quorum_guard: false,
+                };
+                spec.cores = Some(1);
+                Daemon::start(spec).unwrap()
+            })
+            .collect();
+        for node in &nodes {
+            for replica in [node.database().replica(), node.pg_replica()] {
+                replica.unwrap().wait_leader(0, until()).unwrap();
+            }
+        }
+        nodes
+    };
+    let pg = |node: &Daemon| {
+        let mut client = PgClient::connect_plain(node.pg_addr().unwrap());
+        client.log_in();
+        client
+    };
+
+    let nodes = start();
+    let leads = |of: &dyn Fn(&Daemon) -> amphora::replication::ReplicaHandle| {
+        let deadline = until();
+        let leader = of(&nodes[0]).wait_leader(0, deadline).unwrap().leader;
+        &nodes[usize::try_from(leader - 1).unwrap()]
+    };
+    let state_leader = leads(&|node| node.database().replica().unwrap());
+    let pg_leader = leads(&|node| node.pg_replica().unwrap());
+    let mut on_pg = pg(pg_leader);
+    on_pg.query_rows("CREATE TABLE kept (id bigint NOT NULL)");
+    let held = |node: &Daemon, postgres: bool| {
+        let replica = if postgres {
+            node.pg_replica()
+        } else {
+            node.database().replica()
+        };
+        replica.unwrap().counters().commits_held
+    };
+    state_leader
+        .database()
+        .call(until(), AnswerMax::fixed(), |c| {
+            c.execute_batch("CREATE TABLE kept (id INTEGER PRIMARY KEY)")?;
+            Ok(())
+        })
+        .unwrap();
+    let deadline = until();
+    let mut rows = 0_i64;
+    while held(state_leader, false) == 0 || held(pg_leader, true) == 0 {
+        assert!(Instant::now() < deadline, "no held commit in {rows} writes");
+        rows += 1;
+        let id = rows;
+        state_leader
+            .database()
+            .call(until(), AnswerMax::fixed(), move |c| {
+                c.execute_batch(&format!("INSERT INTO kept VALUES ({id})"))?;
+                Ok(())
+            })
+            .unwrap();
+        on_pg.query_rows(&format!("INSERT INTO kept VALUES ({id})"));
+    }
+    on_pg.close();
+
+    let stopping: Vec<_> = nodes
+        .into_iter()
+        .map(|node| std::thread::spawn(move || node.shutdown().map(drop)))
+        .collect();
+    for stopped in stopping {
+        stopped.join().unwrap().unwrap();
+    }
+
+    let nodes = start();
+    for node in &nodes {
+        let on_state: i64 = node
+            .database()
+            .query(until(), AnswerMax::fixed(), |c| {
+                Ok(c.query_row("SELECT count(*) FROM kept", [], |r| r.get(0usize))?)
+            })
+            .unwrap();
+        assert_eq!(on_state, rows);
+        let mut client = pg(node);
+        assert_eq!(
+            client.query_rows("SELECT count(*) FROM kept").1,
+            vec![vec![Some(rows.to_string())]]
+        );
+        client.close();
+    }
+    for node in nodes {
+        node.shutdown().unwrap();
+    }
+}
+
 /// AC-T1.1.1 (a commit `amphora start --pg` acknowledges is durable: its daemon sessions fence
 /// every answer on the group-commit flush; REV-W2-4C-GEMINI P0). Do: on a real daemon, seed a
 /// row and stop cleanly; start again and change it by a Query and by a prepared UPDATE's Bind,
