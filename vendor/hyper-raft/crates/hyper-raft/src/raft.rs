@@ -645,6 +645,19 @@ pub(crate) struct HeldCommit {
 }
 
 impl HeldCommit {
+    /// The owner's clock reads `now`. Where it ran back since it was last read, a span across that
+    /// is no measure, so every fill under way ends timed by none (H-R8f): what began it is gone,
+    /// and the clock read on past where it stood would not show it.
+    fn read_clock(&mut self, now: u64) {
+        if self.now.is_some_and(|before| now < before) {
+            self.serving.began = None;
+            for (_, _, fill) in &mut self.pending {
+                fill.began = None;
+            }
+        }
+        self.now = Some(now);
+    }
+
     pub(crate) fn trim(&mut self) {
         self.spare = Vec::new();
         self.out.shrink_to_fit();
@@ -5590,7 +5603,8 @@ impl<S: Storage> Raft<S> {
     /// What the period from `fill.began` to `now` brings at the rate the entries under `promise`
     /// came as it filled: those after its first append, through it, until the log reached it.
     /// None (zero) for a promise of another term, one not reached, one the first append reached,
-    /// or a clock that read none, stood still or ran back; at most the entries a member holds
+    /// or a clock that read none, stood still or ran back at any reading of the period
+    /// ([`HeldCommit::read_clock`]); at most the entries a member holds
     /// unpersisted ([`Limits::unstable_entries`]), past which no promise is reached before it is
     /// written.
     fn held_brought(&self, promise: Lost, fill: Fill, now: Option<u64>) -> u64 {
@@ -6002,7 +6016,7 @@ impl<S: Storage> Raft<S> {
     /// `now_ns` regresses below a previously observed reading, all leader lease state is
     /// immediately revoked until the clock catches up.
     pub fn set_lease_clock(&mut self, now_ns: u64) {
-        self.held_commit.now = Some(now_ns);
+        self.held_commit.read_clock(now_ns);
         let Some(lease) = self.lease.as_deref_mut() else {
             return;
         };

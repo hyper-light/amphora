@@ -1,0 +1,78 @@
+Subject: hyper-raft: a clock that ran back times no fill
+Why: W39A (REV-MAIN-L134-L136 P4; CP-T1.8, AC-T1.8.5; H-R8f): held_brought refused a period only where its last reading came before its first, so a clock that ran back inside the period still measured it. A period begun at 1000, its first entry at 1200, its promise reached at 1201 and its last reading 1190 gave 190 times the one entry that filled it; and a clock that ran back as the first entry came and then on past where it stood showed nothing wrong in its last reading at all. Where a reading comes before the one before it, every fill under way now ends timed by none (HeldCommit::read_clock), so the period leaves the reach to slow start's doubling, as no clock does. The reach sizes how far a promise is stated past the log, at most Limits::unstable_entries; safety never reads the clock, and every promise, cover and durable obligation is as before. Verified red-first: a_fill_no_clock_times_or_as_slow_as_its_period_leaves_the_reach_to_slow_start failed on both new schedules on the old rule.
+
+diff --git a/crates/hyper-raft/src/raft.rs b/crates/hyper-raft/src/raft.rs
+index faac0e49cf8b96b37ef6c79153232907816a2bbe..7007ec2a95fced63a0e07a45d0d4a806c5fb5649 100644
+--- a/crates/hyper-raft/src/raft.rs
++++ b/crates/hyper-raft/src/raft.rs
+@@ -645,6 +645,19 @@ pub(crate) struct HeldCommit {
+ }
+ 
+ impl HeldCommit {
++    /// The owner's clock reads `now`. Where it ran back since it was last read, a span across that
++    /// is no measure, so every fill under way ends timed by none (H-R8f): what began it is gone,
++    /// and the clock read on past where it stood would not show it.
++    fn read_clock(&mut self, now: u64) {
++        if self.now.is_some_and(|before| now < before) {
++            self.serving.began = None;
++            for (_, _, fill) in &mut self.pending {
++                fill.began = None;
++            }
++        }
++        self.now = Some(now);
++    }
++
+     pub(crate) fn trim(&mut self) {
+         self.spare = Vec::new();
+         self.out.shrink_to_fit();
+@@ -5590,7 +5603,8 @@ impl<S: Storage> Raft<S> {
+     /// What the period from `fill.began` to `now` brings at the rate the entries under `promise`
+     /// came as it filled: those after its first append, through it, until the log reached it.
+     /// None (zero) for a promise of another term, one not reached, one the first append reached,
+-    /// or a clock that read none, stood still or ran back; at most the entries a member holds
++    /// or a clock that read none, stood still or ran back at any reading of the period
++    /// ([`HeldCommit::read_clock`]); at most the entries a member holds
+     /// unpersisted ([`Limits::unstable_entries`]), past which no promise is reached before it is
+     /// written.
+     fn held_brought(&self, promise: Lost, fill: Fill, now: Option<u64>) -> u64 {
+@@ -6002,7 +6016,7 @@ impl<S: Storage> Raft<S> {
+     /// `now_ns` regresses below a previously observed reading, all leader lease state is
+     /// immediately revoked until the clock catches up.
+     pub fn set_lease_clock(&mut self, now_ns: u64) {
+-        self.held_commit.now = Some(now_ns);
++        self.held_commit.read_clock(now_ns);
+         let Some(lease) = self.lease.as_deref_mut() else {
+             return;
+         };
+diff --git a/crates/hyper-raft/src/tests.rs b/crates/hyper-raft/src/tests.rs
+index 375d250c533b54312f4ad07b3b7583922a874384..eec5483632d8e46dc2faf829e7f098780eeb4384 100644
+--- a/crates/hyper-raft/src/tests.rs
++++ b/crates/hyper-raft/src/tests.rs
+@@ -5626,8 +5626,10 @@ fn a_promise_reached_early_in_its_period_grows_the_reach_to_what_the_period_brin
+ /// R-8 (H-R8f): where no clock times the fill, or it times none, the reach is slow start's
+ /// alone, and a fill as slow as its period measures no more than came. Do: run the reached
+ /// period with no clock read, a clock that stands still, one that runs back before the promise
+-/// of 15 is durable, and one that times entries 7 and 8 coming over the whole 150 ms period.
+-/// Expect: each doubles the reach of 8 to 16 (`1 × 150 / 75 = 2` entries for the slow fill), so
++/// of 15 is durable, to before the period and to within it, one that runs back as entry 7 comes
++/// and on past where it stood, and one that times entries 7 and 8 coming over the whole 150 ms
++/// period. Expect: each doubles the reach of 8 to 16 (`1 × 150 / 75 = 2` entries for the slow
++/// fill; the spans across a clock that ran back would have brought 1,480,000 and 25,000,000), so
+ /// entry 10 states the promise of 26, as with no clock at all.
+ #[test]
+ fn a_fill_no_clock_times_or_as_slow_as_its_period_leaves_the_reach_to_slow_start() {
+@@ -5639,6 +5641,14 @@ fn a_fill_no_clock_times_or_as_slow_as_its_period_leaves_the_reach_to_slow_start
+             "a clock running back",
+             Some([AT, AT + 250_000, AT + 500_000, AT - 1]),
+         ),
++        (
++            "a clock running back within the period",
++            Some([AT, AT + 149_000_000, AT + 149_000_100, AT + 148_000_000]),
++        ),
++        (
++            "a clock running back and on",
++            Some([AT, AT - 5, AT + 1, AT + 150_000_000]),
++        ),
+         (
+             "a fill as slow as its period",
+             Some([AT, AT + 75_000_000, AT + 150_000_000, AT + 150_000_000]),

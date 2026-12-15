@@ -5626,8 +5626,10 @@ fn a_promise_reached_early_in_its_period_grows_the_reach_to_what_the_period_brin
 /// R-8 (H-R8f): where no clock times the fill, or it times none, the reach is slow start's
 /// alone, and a fill as slow as its period measures no more than came. Do: run the reached
 /// period with no clock read, a clock that stands still, one that runs back before the promise
-/// of 15 is durable, and one that times entries 7 and 8 coming over the whole 150 ms period.
-/// Expect: each doubles the reach of 8 to 16 (`1 × 150 / 75 = 2` entries for the slow fill), so
+/// of 15 is durable, to before the period and to within it, one that runs back as entry 7 comes
+/// and on past where it stood, and one that times entries 7 and 8 coming over the whole 150 ms
+/// period. Expect: each doubles the reach of 8 to 16 (`1 × 150 / 75 = 2` entries for the slow
+/// fill; the spans across a clock that ran back would have brought 1,480,000 and 25,000,000), so
 /// entry 10 states the promise of 26, as with no clock at all.
 #[test]
 fn a_fill_no_clock_times_or_as_slow_as_its_period_leaves_the_reach_to_slow_start() {
@@ -5638,6 +5640,14 @@ fn a_fill_no_clock_times_or_as_slow_as_its_period_leaves_the_reach_to_slow_start
         (
             "a clock running back",
             Some([AT, AT + 250_000, AT + 500_000, AT - 1]),
+        ),
+        (
+            "a clock running back within the period",
+            Some([AT, AT + 149_000_000, AT + 149_000_100, AT + 148_000_000]),
+        ),
+        (
+            "a clock running back and on",
+            Some([AT, AT - 5, AT + 1, AT + 150_000_000]),
         ),
         (
             "a fill as slow as its period",
