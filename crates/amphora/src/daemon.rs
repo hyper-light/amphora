@@ -36,8 +36,7 @@ use std::net::SocketAddr;
 use std::net::ToSocketAddrs;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 use std::task::{Context, Poll};
 use std::thread::JoinHandle;
@@ -50,9 +49,10 @@ use hmac::{Hmac, Mac};
 use hyper_rt::futures::sleep;
 use hyper_rt::local::LocalStream;
 use hyper_rt::machine::calibration::{Calibration, Policy};
-use hyper_rt::runtime::{LocalRuntime, Runtime, RuntimeConfig};
-use hyper_rt::sync::{OneshotReceiver, OneshotSender, oneshot};
-use hyper_rt::tcp::{ConnectionBudget, Serving, TcpStream};
+use hyper_rt::registry::SlotHolder;
+use hyper_rt::runtime::{LocalRuntime, Runtime, RuntimeConfig, submit_to_holder};
+use hyper_rt::sync::{OneshotReceiver, oneshot};
+use hyper_rt::tcp::{ConnectionBudget, ConnectionSlot, OwnedStream, Serving, TcpStream};
 use hyper_tls::pki_types::pem::PemObject;
 use hyper_tls::pki_types::{CertificateDer, PrivateKeyDer};
 use hyper_tls::server::WebPkiClientVerifier;
@@ -106,9 +106,8 @@ use crate::replication::bootstrap::is_replica_unleased;
 use crate::serve;
 use crate::serve::{
     ALPN as SERVE_ALPN, CLIENT, CONTROL, Keys, LINE_MAX, Member, NONCE, PG_CONTROL, PG_RECORDS,
-    PeerPushOutcome, PeerQueue, PreparedSql, RECORDS, SECRET_MIN, SQL, SQL_VERSION,
-    SQL_VERSION_MIN, SQL_VERSION_SERIALIZATION, SqlAnswer, SqlPipe, SqlRequest, TAG, Table,
-    TlsFiles, per_peer_bound, to_peer,
+    PeerQueue, PeerRoutesSink, PreparedSql, RECORDS, SECRET_MIN, SQL, SQL_VERSION, SQL_VERSION_MIN,
+    SQL_VERSION_SERIALIZATION, SqlAnswer, SqlPipe, SqlRequest, TAG, Table, TlsFiles, to_peer,
 };
 use crate::sqlite_wire::server::{run_native_q_loop, spawn_local_listener};
 use crate::sqlite_wire::{FrameWriter, Op, ROWS_MAX, Session, SqliteVersionedDb};
@@ -1097,6 +1096,120 @@ impl AsyncStream {
     }
 }
 
+/// Session-shard handoff table used by replicated nodes (`W44B`): `--listen` runs on a dedicated
+/// peer runtime so saturated client session shards never block incoming Raft peer links, while
+/// authenticated native `Q`/`C` client streams move off the peer runtime onto client session
+/// shards.
+struct SessionHandoff {
+    holders: Vec<SlotHolder>,
+    next: AtomicUsize,
+}
+
+impl SessionHandoff {
+    fn new(runtime: &Runtime) -> Option<Self> {
+        let holders: Vec<SlotHolder> = runtime
+            .shard_ids()
+            .iter()
+            .filter_map(|&shard| runtime.holder_of(shard))
+            .collect();
+        if holders.is_empty() {
+            None
+        } else {
+            Some(Self {
+                holders,
+                next: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    fn next_holder(&self) -> Option<SlotHolder> {
+        let len = self.holders.len();
+        if len == 0 {
+            return None;
+        }
+        let idx = self
+            .next
+            .fetch_add(1, Ordering::Relaxed)
+            .checked_rem(len)
+            .unwrap_or(0);
+        self.holders.get(idx).copied()
+    }
+}
+
+/// Authenticated mTLS stream state boxed to keep [`DetachedStream`] compact.
+struct DetachedMtls {
+    owned: OwnedStream,
+    slot: Option<ConnectionSlot>,
+    conn: ServerConnection,
+    config: ServerConfig,
+    write_buf: Vec<u8>,
+}
+
+/// Authenticated native stream detached from the peer runtime so it can be re-adopted on a client
+/// session shard via [`TcpStream::from_parts`].
+enum DetachedStream {
+    Tcp {
+        owned: OwnedStream,
+        slot: Option<ConnectionSlot>,
+    },
+    Mtls(Box<DetachedMtls>),
+}
+
+impl DetachedStream {
+    fn from_async(stream: AsyncStream) -> Option<Self> {
+        match stream {
+            AsyncStream::Tcp(tcp) => {
+                let (owned, slot) = tcp.into_parts();
+                Some(Self::Tcp { owned, slot })
+            }
+            AsyncStream::Mtls(mtls) => {
+                let AsyncMtlsStream {
+                    stream,
+                    conn,
+                    config,
+                    write_buf,
+                } = *mtls;
+                let (owned, slot) = stream.into_parts();
+                Some(Self::Mtls(Box::new(DetachedMtls {
+                    owned,
+                    slot,
+                    conn,
+                    config,
+                    write_buf,
+                })))
+            }
+            AsyncStream::Local(_) => None,
+        }
+    }
+
+    fn into_async(self) -> anyhow::Result<AsyncStream> {
+        match self {
+            Self::Tcp { owned, slot } => {
+                let tcp = TcpStream::from_parts(owned, slot)
+                    .map_err(|e| anyhow!("adopting handed-off TCP stream: {e}"))?;
+                Ok(AsyncStream::Tcp(tcp))
+            }
+            Self::Mtls(mtls) => {
+                let DetachedMtls {
+                    owned,
+                    slot,
+                    conn,
+                    config,
+                    write_buf,
+                } = *mtls;
+                let tcp = TcpStream::from_parts(owned, slot)
+                    .map_err(|e| anyhow!("adopting handed-off mTLS stream: {e}"))?;
+                Ok(AsyncStream::Mtls(Box::new(AsyncMtlsStream {
+                    stream: tcp,
+                    conn,
+                    config,
+                    write_buf,
+                })))
+            }
+        }
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Real PostgreSQL 19 executor runtime (`postgres::execute::Executor`)
 // -----------------------------------------------------------------------------
@@ -1685,6 +1798,7 @@ pub(crate) struct DaemonContext {
     peer_addrs: BTreeMap<u64, String>,
     peer_link_seq: AtomicU64,
     peer_links: std::sync::Mutex<BTreeMap<(u64, u8), u64>>,
+    session_handoff: Option<Arc<SessionHandoff>>,
     secret_refusals: crate::serve::SecretRefusals,
     pub(crate) deadline: Duration,
     mock_nonce: [u8; 32],
@@ -2796,16 +2910,70 @@ async fn handle_native_connection(tcp: TcpStream, ctx: Arc<DaemonContext>) {
             }
         }
         [SQL] => {
-            let permit = ctx.gate.try_admit(current_core_idx(), Protocol::Native);
-            let refused = permit.as_ref().err().cloned();
-            let _ = run_native_q_loop(&mut stream, &ctx, Protocol::Native, refused).await;
-            drop(permit);
+            if let Some(handoff) = &ctx.session_handoff {
+                if let (Some(detached), Some(holder)) =
+                    (DetachedStream::from_async(stream), handoff.next_holder())
+                {
+                    let handoff_ctx = Arc::clone(&ctx);
+                    let _ = submit_to_holder(holder, async move {
+                        let _ = hyper_rt::futures::spawn_detached(async move {
+                            let Ok(mut stream) = detached.into_async() else {
+                                return;
+                            };
+                            let permit = handoff_ctx
+                                .gate
+                                .try_admit(current_core_idx(), Protocol::Native);
+                            let refused = permit.as_ref().err().cloned();
+                            let _ = run_native_q_loop(
+                                &mut stream,
+                                &handoff_ctx,
+                                Protocol::Native,
+                                refused,
+                            )
+                            .await;
+                            drop(permit);
+                        });
+                    });
+                }
+            } else {
+                let permit = ctx.gate.try_admit(current_core_idx(), Protocol::Native);
+                let refused = permit.as_ref().err().cloned();
+                let _ = run_native_q_loop(&mut stream, &ctx, Protocol::Native, refused).await;
+                drop(permit);
+            }
         }
         [CLIENT] => {
-            let permit = ctx.gate.try_admit(current_core_idx(), Protocol::Native);
-            let refused = permit.as_ref().err().cloned();
-            let _ = run_control_loop(&mut stream, &ctx, Protocol::Native, refused).await;
-            drop(permit);
+            if let Some(handoff) = &ctx.session_handoff {
+                if let (Some(detached), Some(holder)) =
+                    (DetachedStream::from_async(stream), handoff.next_holder())
+                {
+                    let handoff_ctx = Arc::clone(&ctx);
+                    let _ = submit_to_holder(holder, async move {
+                        let _ = hyper_rt::futures::spawn_detached(async move {
+                            let Ok(mut stream) = detached.into_async() else {
+                                return;
+                            };
+                            let permit = handoff_ctx
+                                .gate
+                                .try_admit(current_core_idx(), Protocol::Native);
+                            let refused = permit.as_ref().err().cloned();
+                            let _ = run_control_loop(
+                                &mut stream,
+                                &handoff_ctx,
+                                Protocol::Native,
+                                refused,
+                            )
+                            .await;
+                            drop(permit);
+                        });
+                    });
+                }
+            } else {
+                let permit = ctx.gate.try_admit(current_core_idx(), Protocol::Native);
+                let refused = permit.as_ref().err().cloned();
+                let _ = run_control_loop(&mut stream, &ctx, Protocol::Native, refused).await;
+                drop(permit);
+            }
         }
         _ => {}
     }
@@ -2921,40 +3089,10 @@ fn persist_secret(secret: &PreparedSecret, cleanup: &mut StartupCleanup) -> anyh
     Ok(())
 }
 
-/// Event-driven future that resolves when a replica's outgoing queue has records ready, the
-/// replica ends/fences, or the daemon signals relay teardown — zero polling, zero sleep.
-struct ReplicaDrainReady<'a> {
-    replica: &'a ReplicaHandle,
-    limit: usize,
-    stop: &'a mut OneshotReceiver<()>,
-}
-
-impl Future for ReplicaDrainReady<'_> {
-    type Output = Option<Result<Vec<crate::database::replicated::ClassifiedOutbound>, Refusal>>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if Pin::new(&mut *self.stop).poll(cx).is_ready() {
-            return Poll::Ready(None);
-        }
-        match self.replica.drain_classified(self.limit) {
-            Ok(records) if !records.is_empty() => return Poll::Ready(Some(Ok(records))),
-            Err(err) => return Poll::Ready(Some(Err(err))),
-            Ok(_) => {}
-        }
-        if let Err(err) = self.replica.listen(cx.waker().clone()) {
-            return Poll::Ready(Some(Err(err)));
-        }
-        match self.replica.drain_classified(self.limit) {
-            Ok(records) if !records.is_empty() => Poll::Ready(Some(Ok(records))),
-            Err(err) => Poll::Ready(Some(Err(err))),
-            Ok(_) => Poll::Pending,
-        }
-    }
-}
-
 /// Running unified thread-per-core Amphora daemon hosting PG wire (over `<data_dir>/postgres.db`
 /// via the real PostgreSQL 19 [`Executor`]), native `Q`/`C`/`R`/`H`, local `AF_UNIX` owner socket
-/// (over `<data_dir>/state.db`), and `/metrics` on one shared `hyper-rt` multi-shard runtime.
+/// (over `<data_dir>/state.db`), and `/metrics` on `hyper-rt` (replicated nodes isolate inbound
+/// Raft peer links on a dedicated single-shard peer runtime off the client session shards).
 ///
 /// `S` is the handle to what `state.db` is open on: the store's [`Database`] ([`Daemon::start`]), or
 /// a standalone node's [`SqliteVersionedDb`] ([`Daemon::start_versioned`]).
@@ -2968,10 +3106,10 @@ pub struct Daemon<S = Arc<Database>> {
     metrics_serving: Option<Serving>,
     local_owner: Option<SocketFile>,
     pg_db_path: Option<PathBuf>,
+    peer_runtime: Option<Runtime>,
     runtime: Option<Runtime>,
     peer_queues: Vec<Arc<PeerQueue>>,
     peer_threads: Vec<JoinHandle<()>>,
-    relay_stops: Vec<OneshotSender<()>>,
     // Dropped LAST so storage files, sockets, and runtimes close before releasing `daemon.lock`.
     _daemon_lock: DaemonLock,
 }
@@ -3719,8 +3857,37 @@ impl<S> Daemon<S> {
 
         let prepared_shm = preflight_listeners(&spec, &pg_local, &mut startup_cleanup)?;
 
+        let conn_budget_cap = u64::try_from(
+            session_limit
+                .saturating_mul(2)
+                .saturating_add(16)
+                .min(fd_half),
+        )
+        .unwrap_or(u64::MAX)
+        .max(1);
+        let backlog = u32::try_from(conn_budget_cap).unwrap_or(u32::MAX).max(16);
+
         let runtime = Runtime::start(&rt_config)
             .map_err(|e| anyhow!("starting hyper-rt daemon runtime: {e}"))?;
+        let is_replicated = matches!(spec.cluster, ClusterMode::Replicated { .. });
+        let peer_runtime = if is_replicated {
+            let peer_tasks = usize::try_from(conn_budget_cap)
+                .unwrap_or(tasks_per_shard)
+                .saturating_add(16)
+                .min(fd_half.saturating_add(16));
+            let peer_cfg = runtime_config(1, peer_tasks)?;
+            Some(
+                Runtime::start(&peer_cfg)
+                    .map_err(|e| anyhow!("starting hyper-rt peer runtime: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let session_handoff = if peer_runtime.is_some() {
+            SessionHandoff::new(&runtime).map(Arc::new)
+        } else {
+            None
+        };
         let (node_id, peer_members) = match &spec.cluster {
             ClusterMode::SingleVoterLocal => (1, Vec::new()),
             ClusterMode::Replicated { node_id, peers, .. } => (*node_id, peers.clone()),
@@ -3748,22 +3915,13 @@ impl<S> Daemon<S> {
                 .collect(),
             peer_link_seq: AtomicU64::new(1),
             peer_links: std::sync::Mutex::new(BTreeMap::new()),
+            session_handoff,
             secret_refusals: crate::serve::SecretRefusals::default(),
             deadline: spec.deadline,
             mock_nonce,
             time_zone: std::env::var("TZ").unwrap_or_else(|_| "UTC".to_owned()),
             fenced: std::sync::OnceLock::new(),
         });
-
-        let conn_budget_cap = u64::try_from(
-            session_limit
-                .saturating_mul(2)
-                .saturating_add(16)
-                .min(fd_half),
-        )
-        .unwrap_or(u64::MAX)
-        .max(1);
-        let backlog = u32::try_from(conn_budget_cap).unwrap_or(u32::MAX).max(16);
 
         // Bound, and kept, before any storage is opened: a path this daemon can't bind refuses the
         // start with no file of the storage's made.
@@ -3912,8 +4070,9 @@ impl<S> Daemon<S> {
                 let conn_budget = ConnectionBudget::new(conn_budget_cap)
                     .map_err(|e| anyhow!("native connection budget: {e}"))?;
                 let handler_ctx = Arc::clone(&ctx);
+                let target_rt = peer_runtime.as_ref().unwrap_or(&runtime);
                 let serving =
-                    hyper_rt::tcp::serve(&runtime, addr, backlog, conn_budget, move |stream| {
+                    hyper_rt::tcp::serve(target_rt, addr, backlog, conn_budget, move |stream| {
                         handle_native_connection(stream, Arc::clone(&handler_ctx))
                     })
                     .map_err(|e| anyhow!("binding native listener on {addr}: {e}"))?;
@@ -3948,13 +4107,12 @@ impl<S> Daemon<S> {
             None => None,
         };
 
-        // Start an event-driven relay for each replicated database held (`state.db` and, when `--pg`
-        // + `--peers` is enabled, `postgres.db`), dividing learned `OutgoingBound` fairly across every
-        // active route (`MemoryBudget`-bounded, zero picked constants). It also hears its replica end
-        // ([`DaemonContext::fence`]), so a lone voter's runs too, with no peer to send to.
+        // Attach direct owner -> `PeerQueue` sinks for each replicated database held (`state.db`
+        // and, when `--pg` + `--peers` is enabled, `postgres.db`), dividing learned `OutgoingBound`
+        // fairly across active routes (`MemoryBudget`-bounded, zero picked constants, zero shard-0
+        // relay task). Attached for a lone voter too so `DaemonContext::fence` hears replica end.
         let mut peer_queues = Vec::new();
         let mut peer_threads = Vec::new();
-        let mut relay_stops = Vec::new();
         let mut relay_groups = Vec::new();
         if let Some(replica) = ctx.state_replica() {
             relay_groups.push((STATE_DB, replica, RECORDS, CONTROL, "peer", "peer-control"));
@@ -3972,118 +4130,58 @@ impl<S> Daemon<S> {
         let remote_peer_count = peer_members.iter().filter(|m| m.node != node_id).count();
         let group_route_count = remote_peer_count.saturating_mul(2).max(1);
         let total_route_count = group_route_count.saturating_mul(relay_groups.len()).max(1);
-        if !relay_groups.is_empty() {
-            let shard0 = *runtime
-                .shard_ids()
-                .first()
-                .ok_or_else(|| anyhow!("runtime has no shards"))?;
-            for (db, replica, log_kind, ctrl_kind, log_label, ctrl_label) in relay_groups {
-                let mut routes: BTreeMap<(u64, Route), Arc<PeerQueue>> = BTreeMap::new();
-                for m in peer_members.iter().filter(|m| m.node != node_id) {
-                    for (route, kind, label) in [
-                        (Route::Log, log_kind, log_label),
-                        (Route::Control, ctrl_kind, ctrl_label),
-                    ] {
-                        let q = PeerQueue::new();
-                        let rx = Arc::clone(&q);
-                        let (addr, keys, deadline) =
-                            (m.addr.clone(), ctx.peer_keys.clone(), ctx.deadline);
-                        let th = std::thread::Builder::new()
-                            .name(format!("amphora-daemon-{label}-{}", m.node))
-                            .spawn(move || to_peer(node_id, &addr, &keys, deadline, kind, &rx))?;
-                        peer_queues.push(Arc::clone(&q));
-                        peer_threads.push(th);
-                        routes.insert((m.node, route), q);
-                    }
+        for (db, replica, log_kind, ctrl_kind, log_label, ctrl_label) in relay_groups {
+            let owner_wake = replica.owner_bell();
+            let mut routes: BTreeMap<(u64, Route), Arc<PeerQueue>> = BTreeMap::new();
+            for m in peer_members.iter().filter(|m| m.node != node_id) {
+                for (route, kind, label) in [
+                    (Route::Log, log_kind, log_label),
+                    (Route::Control, ctrl_kind, ctrl_label),
+                ] {
+                    let q = PeerQueue::with_wake(Arc::clone(&owner_wake));
+                    let rx = Arc::clone(&q);
+                    let (addr, keys, deadline) =
+                        (m.addr.clone(), ctx.peer_keys.clone(), ctx.deadline);
+                    let th = std::thread::Builder::new()
+                        .name(format!("amphora-daemon-{label}-{}", m.node))
+                        .spawn(move || to_peer(node_id, &addr, &keys, deadline, kind, &rx))?;
+                    peer_queues.push(Arc::clone(&q));
+                    peer_threads.push(th);
+                    routes.insert((m.node, route), q);
                 }
-                let relay_ctx = Arc::clone(&ctx);
-                let (stop_tx, mut stop_rx) =
-                    oneshot::<()>().map_err(|e| anyhow!("creating relay stop channel: {e}"))?;
-                runtime
-                    .spawn_on(shard0, async move {
-                        loop {
-                            let limits = replica
-                                .outgoing_limits()
-                                .and_then(|learned| Ok((learned, replica.outgoing_room()?)));
-                            let (learned, room) = match limits {
-                                Ok(limits) => limits,
-                                Err(why) => {
-                                    relay_ctx.fence(db, &why);
-                                    break;
-                                }
-                            };
-                            let Some(drained) = ReplicaDrainReady {
-                                replica: &replica,
-                                limit: learned.messages,
-                                stop: &mut stop_rx,
-                            }
-                            .await
-                            else {
-                                break;
-                            };
-                            let out = match drained {
-                                Ok(records) => records,
-                                Err(why) => {
-                                    relay_ctx.fence(db, &why);
-                                    break;
-                                }
-                            };
-                            let peer_limit = per_peer_bound(learned, group_route_count);
-                            let hard_bytes = room
-                                .checked_div(u64::try_from(total_route_count).unwrap_or(1).max(1))
-                                .unwrap_or(room)
-                                .max(1);
-                            for record in out {
-                                if let Some(q) =
-                                    routes.get(&(record.outbound.to, record.outbound.route))
-                                {
-                                    match q.try_push_classified(
-                                        record.outbound.bytes,
-                                        record.sheddable,
-                                        peer_limit,
-                                        hard_bytes,
-                                    ) {
-                                        PeerPushOutcome::Queued { evicted } => {
-                                            for _ in 0..evicted {
-                                                relay_ctx.metrics.peer_record_shed();
-                                            }
-                                        }
-                                        PeerPushOutcome::Shed => {
-                                            relay_ctx.metrics.peer_record_shed();
-                                        }
-                                        PeerPushOutcome::Full => {
-                                            relay_ctx.metrics.peer_record_shed();
-                                            tracing::warn!(
-                                                target: TARGET,
-                                                event = "peer_non_sheddable_queue_full",
-                                                to = record.outbound.to,
-                                                route = ?record.outbound.route,
-                                                "non-sheddable Raft record refused at hard queue memory room"
-                                            );
-                                        }
-                                        PeerPushOutcome::Closed => {}
-                                    }
-                                }
-                            }
-                        }
-                        for q in routes.values() {
-                            q.close();
-                        }
-                    })
-                    .map_err(|e| anyhow!("spawning peer relay task: {e}"))?;
-                relay_stops.push(stop_tx);
             }
+            let shed_metrics = Arc::clone(&ctx.metrics);
+            // Weak reference avoids an `Arc<DaemonContext>` -> `Hosted` -> `ReplicaHandle` ->
+            // `PeerRoutesSink` -> `Arc<DaemonContext>` reference cycle on shutdown.
+            let fence_ctx = Arc::downgrade(&ctx);
+            let sink = Arc::new(PeerRoutesSink::new(
+                routes,
+                group_route_count,
+                total_route_count,
+                None,
+                TARGET,
+                Some(Arc::new(move || shed_metrics.peer_record_shed())),
+                move |why| {
+                    if let Some(ctx) = fence_ctx.upgrade() {
+                        ctx.fence(db, why);
+                    }
+                },
+            ));
+            replica
+                .attach_outbound(sink)
+                .map_err(|e| anyhow!("attaching direct peer sink for {db}: {e}"))?;
         }
 
         if spec.install_signals {
-            let shard0 = *runtime
+            let sig_rt = peer_runtime.as_ref().unwrap_or(&runtime);
+            let shard0 = *sig_rt
                 .shard_ids()
                 .first()
                 .ok_or_else(|| anyhow!("runtime has no shards"))?;
             let sig_stream =
                 subscribe_signals().map_err(|e| anyhow!("subscribing to OS signals: {e}"))?;
             let sig_ctx = Arc::clone(&ctx);
-            runtime
+            sig_rt
                 .spawn_on(shard0, async move {
                     let lc = Arc::clone(&sig_ctx.lifecycle);
                     run_signal_loop(sig_stream, lc, move || sig_ctx.reload_tls()).await;
@@ -4107,10 +4205,10 @@ impl<S> Daemon<S> {
             metrics_serving,
             local_owner,
             pg_db_path,
+            peer_runtime,
             runtime: Some(runtime),
             peer_queues,
             peer_threads,
-            relay_stops,
             _daemon_lock: daemon_lock,
         })
     }
@@ -4260,9 +4358,6 @@ impl<S> Daemon<S> {
 
     fn teardown(&mut self) {
         self.ctx.lifecycle.begin_shutdown();
-        for tx in std::mem::take(&mut self.relay_stops) {
-            let _ = tx.send(());
-        }
         for q in &self.peer_queues {
             q.close();
         }
@@ -4274,6 +4369,9 @@ impl<S> Daemon<S> {
         self.pg_shm_serving.take();
         self.native_serving.take();
         self.metrics_serving.take();
+        if let Some(rt) = self.peer_runtime.take() {
+            let _ = rt.shutdown();
+        }
         if let Some(rt) = self.runtime.take() {
             let _ = rt.shutdown();
         }

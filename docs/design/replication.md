@@ -6068,3 +6068,64 @@ read 18446744073709551614 where it asks 0 on the old rule.
 - A fated leader whose reach grows while it leads (`a_leaders_own_writes_never_grow_the_reach_it_would_promise_as_a_follower`).
 - A follower that answers for memory whose reach stops growing where the log reaches its promise
   (`a_period_that_brought_few_entries_never_shrinks_the_reach_while_entries_come`).
+
+## Decision (W44B): direct owner-to-`PeerQueue` dispatch, isolated peer runtime, and vectored peer writes (2026-12-15, CP-T1.8, CP-T1.13)
+
+### What was wrong
+
+`R43B` proved why `pgbench -i -s 1` lost leadership on `fd3be5793` (4/4 successful loads flipped
+leadership, 3/10 loads failed with `"outcome unknown across leadership change"`): the daemon
+spawned its Raft outgoing relay task (`ReplicaDrainReady`) on shard 0 of the client session
+`hyper-rt` runtime, and accepted inbound peer connections (`RECORDS`/`CONTROL`/`PG_RECORDS`/`PG_CONTROL`)
+on the same client session runtime. Whenever a long-running PostgreSQL statement (`COPY`,
+`ADD PRIMARY KEY`, analytical scan) held client session shards busy, heartbeats and inbound
+heartbeat replies stopped moving for 7–8 seconds and leadership flipped. In addition, `to_peer`
+wrote each record's 4-byte length prefix and payload in two separate socket writes, doubling
+syscalls and splitting length prefixes from payloads under `TCP_NODELAY`.
+
+### The decision
+
+- **Direct owner -> `PeerQueue` dispatch (`OutboundSink` / `PeerRoutesSink`).** Both `amphora start`
+  and `amphora serve` attach one shared `serve::PeerRoutesSink` directly onto each replica via
+  `ReplicaHandle::attach_outbound`. `Actor::send` and `Actor::enqueue_snapshot_wire_frame` push
+  each encoded Raft record straight into its `(peer, Route::{Log, Control})` `PeerQueue` while
+  preserving `OutgoingBound`, `MemoryBudget` hard-room enforcement, shed/unreachable reporting,
+  event-driven resend wakes (`ReplicaHandle::owner_bell`, cycle-free `Arc<Bell>`), and `on_ended`
+  fence notification (`Weak<DaemonContext>`, including lone voters with no remote peers).
+  `Actor::rebound` and `Actor::carry` read exact drained bytes, message counts, busy socket-drain
+  intervals, and live queued bytes from `PeerQueue` for `Use::Queues` charging and
+  `Window::Carried`. Both the shard-0 relay task in `daemon.rs` and the `amphora-relay` thread in
+  `serve.rs` are deleted.
+- **Dedicated peer runtime for inbound peer links.** Replicated daemons (`ClusterMode::Replicated`)
+  bind `--listen` (`native_serving`) and OS signals on a dedicated single-shard `hyper-rt`
+  `peer_runtime`, completely off the client session shards. Authenticated peer links stay on
+  `peer_runtime` while authenticated native `Q`/`C` client streams detach via
+  `TcpStream::into_parts()` and hand off to client session shards via `submit_to_holder` +
+  `TcpStream::from_parts()`. Standalone nodes (`ClusterMode::SingleVoterLocal`) start no
+  `peer_runtime`, preserving standalone idle RSS and CPU unchanged.
+- **Vectored peer writes (`to_peer`).** `PeerQueue::pop_batch` drains up to `PEER_IOV_RECORDS = 8`
+  records (`PEER_IOV_SLOTS = 16`, derived from POSIX.1-2008 `_XOPEN_IOV_MAX`, 2 slices per record:
+  4-byte LE length + payload). `Link::write_batch` writes plaintext TCP batches through zero-copy
+  stack `IoSlice` `write_all_vectored` (`writev`/`WSASend`, handling partial writes and `EINTR`),
+  and coalesces mutual TLS batches into one reused staging buffer before one `write_all` + `flush`.
+
+### Evidence
+
+- **Red -> Green liveness (`crates/amphora/tests/replicated_liveness.rs`):** holding every client
+  session shard saturated for 3.5 s (`>= 10` election timeouts) on a 3-node replicated cluster
+  failed RED on `fd3be5793` at 205.88 ms (`leader: 1 -> 0`) and passed GREEN 2/2 on `W44B` with
+  exact initial leader and term preserved on both `postgres.db` and `state.db` plus zero FD leaks
+  under default `ulimit -n 256`.
+- **30 consecutive fresh-cluster `pgbench -i -s 1` loads (`replicated` class):** `30/30` loads
+  succeeded and `30/30` kept their exact initial leader (`n3 -> n3`, 13.53–16.24 s each, 0 leader
+  flips, 0 failures; vs 4/4 leader flips and 3/10 failures on `fd3be5793`).
+- **Vectored batch unit proof:** `w44b_vectored_peer_batch_coalesces_lengths_and_payloads_and_handles_partial_writes`
+  (`crates/amphora/src/serve.rs`).
+
+### Falsified by
+
+- Any leadership loss or term bump while all client session shards are saturated for `>= 10`
+  election timeouts (`w44b_replicated_cluster_keeps_leader_and_term_while_all_session_shards_are_saturated`).
+- Any leader flip or `"outcome unknown across leadership change"` failure during repeated
+  `pgbench -i -s 1` loads on a healthy 3-node cluster.
+- Any increase in standalone idle RSS (`>= 25 MiB` at 1M fds) or idle CPU (`> 0.000%`).

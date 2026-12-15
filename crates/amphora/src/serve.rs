@@ -63,7 +63,7 @@
 //! which records are lost as a congested link loses them, and Raft sends again what it needs.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -87,6 +87,7 @@ use crate::OutgoingBound;
 use crate::daemon::DaemonStopError;
 #[cfg(feature = "cli")]
 use crate::daemon::runtime_config;
+use crate::database::replicated::{DirectPush, OutboundSink, PeerDrainSample};
 use crate::database::{Database, LogDisk};
 use crate::lifecycle::{Lifecycle, LifecycleState, graceful_shutdown};
 #[cfg(feature = "cli")]
@@ -486,11 +487,99 @@ impl Keys {
     }
 }
 
+/// POSIX.1-2008 `_XOPEN_IOV_MAX` (minimum guaranteed iovec slots per `writev(2)` call across
+/// POSIX platforms, and well within Linux `UIO_MAXIOV` / macOS `IOV_MAX` = 1024 and Windows
+/// `WSASend`). Each framed Raft record uses 2 slices (4-byte LE length prefix + payload), bounding
+/// one zero-allocation stack vectored batch to 8 records.
+const PEER_IOV_SLOTS: usize = 16;
+const PEER_IOV_RECORDS: usize = PEER_IOV_SLOTS / 2;
+
+fn write_all_vectored<W: Write>(
+    writer: &mut W,
+    mut slices: &mut [IoSlice<'_>],
+) -> std::io::Result<()> {
+    while !slices.is_empty() {
+        match writer.write_vectored(slices) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole vectored peer batch",
+                ));
+            }
+            Ok(n) => IoSlice::advance_slices(&mut slices, n),
+            Err(ref err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 /// One link's stream: the socket, or the socket inside mutual TLS.
 enum Link {
     Plain(TcpStream),
     Accepted(Box<network::Accepted>),
     Dialed(Box<network::Dialed>),
+}
+
+impl Link {
+    /// Writes a batch of framed `(len, payload)` records, coalescing length prefixes and payloads
+    /// into a single stack `IoSlice` vectored write on plaintext TCP (`writev`/`WSASend`) or one
+    /// coalesced TLS record write on mutual TLS.
+    fn write_batch(
+        &mut self,
+        frames: &[(u32, &[u8])],
+        staging: &mut Vec<u8>,
+    ) -> std::io::Result<()> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Plain(s) => {
+                for chunk in frames.chunks(PEER_IOV_RECORDS) {
+                    let mut lens = [[0u8; 4]; PEER_IOV_RECORDS];
+                    for (slot, (len, _)) in lens.iter_mut().zip(chunk.iter()) {
+                        *slot = len.to_le_bytes();
+                    }
+                    let mut slices = [IoSlice::new(&[]); PEER_IOV_SLOTS];
+                    let mut slice_count = 0usize;
+                    for (len_bytes, (_, payload)) in lens.iter().zip(chunk.iter()) {
+                        if let Some(dst) = slices.get_mut(slice_count) {
+                            *dst = IoSlice::new(len_bytes);
+                            slice_count = slice_count.saturating_add(1);
+                        }
+                        if !payload.is_empty()
+                            && let Some(dst) = slices.get_mut(slice_count)
+                        {
+                            *dst = IoSlice::new(payload);
+                            slice_count = slice_count.saturating_add(1);
+                        }
+                    }
+                    if let Some(active) = slices.get_mut(..slice_count) {
+                        write_all_vectored(s, active)?;
+                    }
+                }
+                s.flush()
+            }
+            Self::Accepted(_) | Self::Dialed(_) => {
+                staging.clear();
+                let mut total = 0usize;
+                for (_, payload) in frames {
+                    total = total.saturating_add(4).saturating_add(payload.len());
+                }
+                staging.reserve(total);
+                for (len, payload) in frames {
+                    staging.extend_from_slice(&len.to_le_bytes());
+                    staging.extend_from_slice(payload);
+                }
+                let res = self.write_all(staging).and_then(|()| self.flush());
+                if staging.capacity() > amphora_api::REQUEST_MAX {
+                    staging.clear();
+                    staging.shrink_to(amphora_api::REQUEST_MAX);
+                }
+                res
+            }
+        }
+    }
 }
 
 impl Read for Link {
@@ -564,7 +653,7 @@ struct Shared {
     node: u64,
     ids: BTreeSet<u64>,
     db: Database,
-    cut: AtomicBool,
+    cut: Arc<AtomicBool>,
     deadline: Duration,
     keys: Keys,
     drills: bool,
@@ -610,17 +699,47 @@ struct PeerQueueState {
     messages: VecDeque<QueuedPeerRecord>,
     bytes: u64,
     closed: bool,
+    busy_since: Option<Instant>,
+    drained_bytes: u64,
+    drained_messages: u64,
+    drained_busy_ns: u64,
 }
 
-#[derive(Default)]
 pub(crate) struct PeerQueue {
     state: Mutex<PeerQueueState>,
     ready: Condvar,
+    resend_armed: AtomicBool,
+    on_resend: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Default for PeerQueue {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(PeerQueueState::default()),
+            ready: Condvar::new(),
+            resend_armed: AtomicBool::new(false),
+            on_resend: None,
+        }
+    }
 }
 
 impl PeerQueue {
+    #[cfg(test)]
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub(crate) fn with_wake(wake: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(PeerQueueState::default()),
+            ready: Condvar::new(),
+            resend_armed: AtomicBool::new(false),
+            on_resend: Some(wake),
+        })
+    }
+
+    pub(crate) fn arm_resend_wake(&self) {
+        self.resend_armed.store(true, Ordering::Release);
     }
 
     /// Enqueues `bytes` using Raft's `sheddable` classification:
@@ -653,6 +772,9 @@ impl PeerQueue {
             if !within_messages || !within_bytes {
                 return PeerPushOutcome::Shed;
             }
+            if guard.busy_since.is_none() {
+                guard.busy_since = Some(Instant::now());
+            }
             guard.bytes = guard.bytes.saturating_add(len);
             guard.messages.push_back(QueuedPeerRecord {
                 bytes,
@@ -676,6 +798,9 @@ impl PeerQueue {
         if !guard.messages.is_empty() && guard.bytes.saturating_add(len) > hard_limit {
             return PeerPushOutcome::Full;
         }
+        if guard.busy_since.is_none() {
+            guard.busy_since = Some(Instant::now());
+        }
         guard.bytes = guard.bytes.saturating_add(len);
         guard.messages.push_back(QueuedPeerRecord {
             bytes,
@@ -685,25 +810,82 @@ impl PeerQueue {
         PeerPushOutcome::Queued { evicted }
     }
 
-    /// Waits event-driven for the next record, or `None` once closed and drained (or poisoned).
-    pub(crate) fn pop(&self) -> Option<Vec<u8>> {
-        let Ok(mut guard) = self.state.lock() else {
-            return None;
-        };
-        loop {
-            if let Some(rec) = guard.messages.pop_front() {
-                let len = u64::try_from(rec.bytes.len()).unwrap_or(u64::MAX);
-                guard.bytes = guard.bytes.saturating_sub(len);
-                return Some(rec.bytes);
-            }
-            if guard.closed {
-                return None;
-            }
-            let Ok(next) = self.ready.wait(guard) else {
-                return None;
+    /// Waits event-driven for up to `max_records` queued records, returning `false` once closed
+    /// and drained (or poisoned). Keeps the busy interval active across the socket write until a
+    /// subsequent poll observes an empty queue, so drain-rate learning reflects actual socket
+    /// delivery time.
+    pub(crate) fn pop_batch(&self, out: &mut Vec<Vec<u8>>, max_records: usize) -> bool {
+        out.clear();
+        let take_limit = max_records.max(1);
+        let popped = {
+            let Ok(mut guard) = self.state.lock() else {
+                return false;
             };
-            guard = next;
+            loop {
+                if !guard.messages.is_empty() {
+                    while out.len() < take_limit {
+                        let Some(rec) = guard.messages.pop_front() else {
+                            break;
+                        };
+                        let len = u64::try_from(rec.bytes.len()).unwrap_or(u64::MAX);
+                        guard.bytes = guard.bytes.saturating_sub(len);
+                        guard.drained_bytes = guard.drained_bytes.saturating_add(len);
+                        guard.drained_messages = guard.drained_messages.saturating_add(1);
+                        out.push(rec.bytes);
+                    }
+                    break true;
+                }
+                if let Some(since) = guard.busy_since.take() {
+                    let elapsed = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    guard.drained_busy_ns = guard.drained_busy_ns.saturating_add(elapsed);
+                }
+                if guard.closed {
+                    break false;
+                }
+                let Ok(next) = self.ready.wait(guard) else {
+                    break false;
+                };
+                guard = next;
+            }
+        };
+        if popped
+            && self.resend_armed.load(Ordering::Relaxed)
+            && self.resend_armed.swap(false, Ordering::AcqRel)
+            && let Some(wake) = &self.on_resend
+        {
+            wake();
         }
+        popped
+    }
+
+    /// Reads and resets drained byte/message/busy-time counters plus current held bytes/messages.
+    pub(crate) fn take_drain_sample(&self) -> (u64, u64, u64, u64, u64) {
+        let Ok(mut guard) = self.state.lock() else {
+            return (0, 0, 0, 0, 0);
+        };
+        if let Some(since) = guard.busy_since {
+            let now = Instant::now();
+            let elapsed =
+                u64::try_from(now.saturating_duration_since(since).as_nanos()).unwrap_or(u64::MAX);
+            guard.drained_busy_ns = guard.drained_busy_ns.saturating_add(elapsed);
+            guard.busy_since = Some(now);
+        }
+        let bytes = std::mem::take(&mut guard.drained_bytes);
+        let msgs = std::mem::take(&mut guard.drained_messages);
+        let busy_ns = std::mem::take(&mut guard.drained_busy_ns);
+        let held_bytes = guard.bytes;
+        let held_msgs = u64::try_from(guard.messages.len()).unwrap_or(u64::MAX);
+        (bytes, msgs, busy_ns, held_bytes, held_msgs)
+    }
+
+    pub(crate) fn held(&self) -> (u64, u64) {
+        let Ok(guard) = self.state.lock() else {
+            return (0, 0);
+        };
+        (
+            guard.bytes,
+            u64::try_from(guard.messages.len()).unwrap_or(u64::MAX),
+        )
     }
 
     pub(crate) fn close(&self) {
@@ -711,6 +893,164 @@ impl PeerQueue {
             guard.closed = true;
             self.ready.notify_all();
         }
+    }
+}
+
+/// Direct owner-to-[`PeerQueue`] outbound sink shared by `amphora start` and `amphora serve`,
+/// eliminating intermediate shard or OS relay tasks (`W44B`).
+pub(crate) struct PeerRoutesSink {
+    routes: BTreeMap<(u64, Route), Arc<PeerQueue>>,
+    peer_ids: Vec<u64>,
+    group_route_count: usize,
+    total_route_count: usize,
+    cut: Option<Arc<AtomicBool>>,
+    log_target: &'static str,
+    on_shed: Option<Arc<dyn Fn() + Send + Sync>>,
+    ended: AtomicBool,
+    on_ended_cb: Box<dyn Fn(&Refusal) + Send + Sync>,
+}
+
+impl PeerRoutesSink {
+    pub(crate) fn new(
+        routes: BTreeMap<(u64, Route), Arc<PeerQueue>>,
+        group_route_count: usize,
+        total_route_count: usize,
+        cut: Option<Arc<AtomicBool>>,
+        log_target: &'static str,
+        on_shed: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_ended_cb: impl Fn(&Refusal) + Send + Sync + 'static,
+    ) -> Self {
+        let mut peer_ids: Vec<u64> = routes.keys().map(|(id, _)| *id).collect();
+        peer_ids.dedup();
+        Self {
+            routes,
+            peer_ids,
+            group_route_count: group_route_count.max(1),
+            total_route_count: total_route_count.max(1),
+            cut,
+            log_target,
+            on_shed,
+            ended: AtomicBool::new(false),
+            on_ended_cb: Box::new(on_ended_cb),
+        }
+    }
+
+    fn close_all(&self) {
+        for q in self.routes.values() {
+            q.close();
+        }
+    }
+}
+
+impl OutboundSink for PeerRoutesSink {
+    fn deliver(
+        &self,
+        to: u64,
+        route: Route,
+        bytes: Vec<u8>,
+        sheddable: bool,
+        bound: OutgoingBound,
+        hard_bytes: u64,
+    ) -> DirectPush {
+        if self
+            .cut
+            .as_ref()
+            .is_some_and(|cut| cut.load(Ordering::Relaxed))
+        {
+            return DirectPush::Queued {
+                evicted_messages: 0,
+            };
+        }
+        let Some(q) = self.routes.get(&(to, route)) else {
+            return DirectPush::Closed;
+        };
+        let peer_limit = per_peer_bound(bound, self.group_route_count);
+        let per_route_hard = hard_bytes
+            .checked_div(u64::try_from(self.total_route_count).unwrap_or(1).max(1))
+            .unwrap_or(hard_bytes)
+            .max(1);
+        match q.try_push_classified(bytes, sheddable, peer_limit, per_route_hard) {
+            PeerPushOutcome::Queued { evicted } => {
+                if evicted > 0
+                    && let Some(on_shed) = &self.on_shed
+                {
+                    for _ in 0..evicted {
+                        on_shed();
+                    }
+                }
+                DirectPush::Queued {
+                    evicted_messages: evicted,
+                }
+            }
+            PeerPushOutcome::Shed => {
+                if let Some(on_shed) = &self.on_shed {
+                    on_shed();
+                }
+                DirectPush::Shed
+            }
+            PeerPushOutcome::Full => {
+                if let Some(on_shed) = &self.on_shed {
+                    on_shed();
+                }
+                tracing::warn!(
+                    target: "amphora.serve",
+                    component = self.log_target,
+                    event = "peer_non_sheddable_queue_full",
+                    to,
+                    route = ?route,
+                    "non-sheddable Raft record refused at hard queue memory room"
+                );
+                DirectPush::Full
+            }
+            PeerPushOutcome::Closed => DirectPush::Closed,
+        }
+    }
+
+    fn take_drain_samples(&self, out: &mut Vec<PeerDrainSample>) {
+        out.clear();
+        out.reserve(self.peer_ids.len());
+        for &peer in &self.peer_ids {
+            let mut sample = PeerDrainSample {
+                peer,
+                ..PeerDrainSample::default()
+            };
+            for route in [Route::Log, Route::Control] {
+                if let Some(q) = self.routes.get(&(peer, route)) {
+                    let (b, m, busy_ns, hb, hm) = q.take_drain_sample();
+                    sample.drained_bytes = sample.drained_bytes.saturating_add(b);
+                    sample.drained_messages = sample.drained_messages.saturating_add(m);
+                    sample.busy_ns = sample.busy_ns.max(busy_ns);
+                    sample.held_bytes = sample.held_bytes.saturating_add(hb);
+                    sample.held_messages = sample.held_messages.saturating_add(hm);
+                }
+            }
+            out.push(sample);
+        }
+    }
+
+    fn held_totals(&self) -> (u64, u64) {
+        let mut bytes = 0u64;
+        let mut msgs = 0u64;
+        for q in self.routes.values() {
+            let (b, m) = q.held();
+            bytes = bytes.saturating_add(b);
+            msgs = msgs.saturating_add(m);
+        }
+        (bytes, msgs)
+    }
+
+    fn arm_resend_wake(&self) {
+        for q in self.routes.values() {
+            q.arm_resend_wake();
+        }
+    }
+
+    fn on_ended(&self, reason: &Refusal) {
+        if self.ended.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.close_all();
+        (self.on_ended_cb)(reason);
     }
 }
 
@@ -812,7 +1152,7 @@ fn serve_until(
         node: config.node,
         ids,
         db,
-        cut: AtomicBool::new(false),
+        cut: Arc::new(AtomicBool::new(false)),
         deadline: config.deadline,
         keys,
         drills: config.drills,
@@ -828,13 +1168,15 @@ fn serve_until(
         lifecycle: Arc::clone(lifecycle),
     });
     // Each peer's two paths, one sender each: its log's records and its control records.
+    let owner_wake = handle.owner_bell();
     let mut peers: BTreeMap<(u64, Route), Arc<PeerQueue>> = BTreeMap::new();
+    let mut peer_threads = Vec::new();
     for m in config.members.iter().filter(|m| m.node != config.node) {
         for (route, kind, name) in [
             (Route::Log, RECORDS, "peer"),
             (Route::Control, CONTROL, "peer-control"),
         ] {
-            let queue = PeerQueue::new();
+            let queue = PeerQueue::with_wake(Arc::clone(&owner_wake));
             let rx = Arc::clone(&queue);
             let (addr, node, keys, deadline) = (
                 m.addr.clone(),
@@ -842,12 +1184,40 @@ fn serve_until(
                 shared.keys.clone(),
                 config.deadline,
             );
-            std::thread::Builder::new()
+            let th = std::thread::Builder::new()
                 .name(format!("amphora-{name}-{}", m.node))
                 .spawn(move || to_peer(node, &addr, &keys, deadline, kind, &rx))?;
+            peer_threads.push(th);
             peers.insert((m.node, route), queue);
         }
     }
+    let ended_reason: Arc<Mutex<Option<Refusal>>> = Arc::new(Mutex::new(None));
+    let route_count = peers.len().max(1);
+    let sink_queues: Vec<Arc<PeerQueue>> = peers.values().cloned().collect();
+    let sink_lifecycle = Arc::clone(lifecycle);
+    let sink_ended = Arc::clone(&ended_reason);
+    let sink = Arc::new(PeerRoutesSink::new(
+        peers,
+        route_count,
+        route_count,
+        Some(Arc::clone(&shared.cut)),
+        "amphora.serve",
+        None,
+        move |why| {
+            if let Ok(mut slot) = sink_ended.lock()
+                && slot.is_none()
+            {
+                *slot = Some(why.clone());
+            }
+            sink_lifecycle.mark_fenced();
+        },
+    ));
+    handle.attach_outbound(sink).map_err(|e| {
+        anyhow!(
+            "attaching peer outbound sink on member {}: {e:?}",
+            config.node
+        )
+    })?;
     lifecycle.mark_ready();
     {
         let shared = Arc::clone(&shared);
@@ -855,84 +1225,33 @@ fn serve_until(
             .name("amphora-accept".into())
             .spawn(move || accept(&shared, &listener))?;
     }
-    let relaying = {
-        let (shared, handle) = (Arc::clone(&shared), handle.clone());
-        std::thread::Builder::new()
-            .name("amphora-relay".into())
-            .spawn(move || {
-                let why = relay(&shared, &handle, &peers);
-                for queue in peers.values() {
-                    queue.close();
-                }
-                shared.lifecycle.mark_fenced();
-                why
-            })?
-    };
     ready(&me.addr);
     lifecycle.wait_for_shutdown();
     if lifecycle.state() == LifecycleState::Fenced {
-        return Err(match relaying.join() {
-            Ok(why) => anyhow!("member {}'s replica stopped: {why:?}", config.node),
-            Err(_) => anyhow!("member {}'s relay unwound", config.node),
-        });
+        for q in &sink_queues {
+            q.close();
+        }
+        for th in peer_threads {
+            let _ = th.join();
+        }
+        let why = ended_reason
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| Refusal::Unavailable("replica stopped".into()));
+        return Err(anyhow!("member {}'s replica stopped: {why:?}", config.node));
     }
     graceful_shutdown(lifecycle, Some(&handle), after(config.deadline)?);
-    handle
+    let settled = handle
         .settle(after(config.deadline)?)
-        .map_err(|why| DaemonStopError::Unsettled(vec![("state", why)]).into())
-}
-
-/// Hands the replica's records to its peers' queues as they come, until it stops: why it did.
-fn relay(
-    shared: &Shared,
-    handle: &crate::replication::ReplicaHandle,
-    peers: &BTreeMap<(u64, Route), Arc<PeerQueue>>,
-) -> Refusal {
-    let route_count = peers.len().max(1);
-    loop {
-        let step = handle
-            .outgoing_limits()
-            .and_then(|learned| Ok((learned, handle.outgoing_room()?)))
-            .and_then(|(learned, room)| {
-                // No later than the deadline, so a wait is never one without an end.
-                let until = Instant::now()
-                    .checked_add(shared.deadline)
-                    .unwrap_or_else(Instant::now);
-                let out = handle.drain_wait_classified(learned.messages, until)?;
-                Ok((learned, room, out))
-            });
-        let (learned, room, out) = match step {
-            Ok(step) => step,
-            Err(why) => return why,
-        };
-        let peer_limit = per_peer_bound(learned, route_count);
-        let hard_bytes = room
-            .checked_div(u64::try_from(route_count).unwrap_or(1).max(1))
-            .unwrap_or(room)
-            .max(1);
-        for record in out {
-            if shared.cut.load(Ordering::Relaxed) {
-                continue;
-            }
-            if let Some(queue) = peers.get(&(record.outbound.to, record.outbound.route)) {
-                let outcome = queue.try_push_classified(
-                    record.outbound.bytes,
-                    record.sheddable,
-                    peer_limit,
-                    hard_bytes,
-                );
-                if outcome == PeerPushOutcome::Full {
-                    tracing::warn!(
-                        target: "amphora.serve",
-                        event = "peer_non_sheddable_queue_full",
-                        to = record.outbound.to,
-                        route = ?record.outbound.route,
-                        "non-sheddable Raft record refused at hard queue memory room"
-                    );
-                }
-            }
-        }
+        .map_err(|why| DaemonStopError::Unsettled(vec![("state", why)]).into());
+    for q in &sink_queues {
+        q.close();
     }
+    for th in peer_threads {
+        let _ = th.join();
+    }
+    settled
 }
 
 fn accept(shared: &Arc<Shared>, listener: &TcpListener) {
@@ -2680,6 +2999,7 @@ impl<C> PeerSender<C> {
         })
     }
 
+    #[cfg(test)]
     fn send_record(
         &mut self,
         bytes: &[u8],
@@ -2691,6 +3011,7 @@ impl<C> PeerSender<C> {
         self.send_with_len(bytes.len(), bytes, now, random, dial, write_frame)
     }
 
+    #[cfg(test)]
     fn send_with_len(
         &mut self,
         byte_len: usize,
@@ -2730,11 +3051,62 @@ impl<C> PeerSender<C> {
             PeerOutcome::Sent
         }
     }
+
+    fn send_batch(
+        &mut self,
+        records: &[Vec<u8>],
+        mut now: impl FnMut() -> Instant,
+        mut random: impl FnMut() -> u64,
+        mut dial: impl FnMut() -> anyhow::Result<C>,
+        mut write_batch: impl FnMut(&mut C, &[(u32, &[u8])]) -> std::io::Result<()>,
+    ) -> PeerOutcome {
+        let mut frames = [(0u32, [].as_slice()); PEER_IOV_RECORDS];
+        let mut count = 0usize;
+        for rec in records {
+            let Ok(len) = u32::try_from(rec.len()) else {
+                continue;
+            };
+            if let Some(slot) = frames.get_mut(count) {
+                *slot = (len, rec.as_slice());
+                count = count.saturating_add(1);
+            }
+        }
+        if count == 0 {
+            return PeerOutcome::OversizeSkipped;
+        }
+        if self.conn.is_none() {
+            if self.breaker.allow(now()).is_err() {
+                return PeerOutcome::BreakerOpen;
+            }
+            match dial() {
+                Ok(s) => self.conn = Some(s),
+                Err(_) => {
+                    self.breaker.on_failure_jittered(now(), random());
+                    return PeerOutcome::Failed;
+                }
+            }
+        }
+        let Some(s) = self.conn.as_mut() else {
+            return PeerOutcome::Failed;
+        };
+        let Some(active) = frames.get(..count) else {
+            return PeerOutcome::OversizeSkipped;
+        };
+        if write_batch(s, active).is_err() {
+            self.conn = None;
+            self.breaker.on_failure_jittered(now(), random());
+            PeerOutcome::Failed
+        } else {
+            self.breaker.on_success();
+            PeerOutcome::Sent
+        }
+    }
 }
 
 /// A peer's records of one route, in the order the member sent them, over one connection of
 /// `kind` opened when the first comes and again after a failure: a record that can't be written
-/// is lost, as a network loses it.
+/// is lost, as a network loses it. Coalesces queued records into bounded stack `IoSlice` vectored
+/// writes (`PEER_IOV_RECORDS` = `_XOPEN_IOV_MAX / 2`).
 pub(crate) fn to_peer(
     node: u64,
     addr: &str,
@@ -2746,9 +3118,11 @@ pub(crate) fn to_peer(
     let Ok(mut sender) = PeerSender::<BufReader<Link>>::new(deadline) else {
         return;
     };
-    while let Some(bytes) = records.pop() {
-        let _ = sender.send_record(
-            &bytes,
+    let mut batch: Vec<Vec<u8>> = Vec::with_capacity(PEER_IOV_RECORDS);
+    let mut staging: Vec<u8> = Vec::new();
+    while records.pop_batch(&mut batch, PEER_IOV_RECORDS) {
+        let _ = sender.send_batch(
+            &batch,
             Instant::now,
             rand_u64,
             || {
@@ -2756,12 +3130,7 @@ pub(crate) fn to_peer(
                 s.get_mut().write_all(&node.to_le_bytes())?;
                 Ok(s)
             },
-            |s, len, payload| {
-                let w = s.get_mut();
-                w.write_all(&len.to_le_bytes())
-                    .and_then(|()| w.write_all(payload))
-                    .and_then(|()| w.flush())
-            },
+            |s, frames| s.get_mut().write_batch(frames, &mut staging),
         );
     }
 }
@@ -4016,7 +4385,7 @@ mod tests {
             node: 1,
             ids: BTreeSet::from([1]),
             db,
-            cut: AtomicBool::new(false),
+            cut: Arc::new(AtomicBool::new(false)),
             deadline,
             keys: Keys {
                 secret: vec![7; 32],
@@ -5127,6 +5496,121 @@ mod tests {
     /// decodes one answer. Do: bound names whose `String`s and bytes come to exactly
     /// `RESULT_MAX`, then a byte past it. Expect the first to fit and the second refused
     /// `TooLarge`.
+    #[test]
+    fn w44b_vectored_peer_batch_coalesces_lengths_and_payloads_and_handles_partial_writes() {
+        struct PartialWriter {
+            limit: usize,
+            interrupt_next: bool,
+            calls: usize,
+            out: Vec<u8>,
+        }
+        impl Write for PartialWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.write_vectored(&[IoSlice::new(buf)])
+            }
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.interrupt_next {
+                    self.interrupt_next = false;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "eintr",
+                    ));
+                }
+                let mut left = self.limit;
+                let mut written = 0usize;
+                for slice in bufs {
+                    if left == 0 {
+                        break;
+                    }
+                    let take = slice.len().min(left);
+                    self.out.extend_from_slice(&slice[..take]);
+                    left -= take;
+                    written += take;
+                }
+                Ok(written)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Single vectored write takes multiple records (length + payload) in ONE call when room allows.
+        let mut full = PartialWriter {
+            limit: usize::MAX,
+            interrupt_next: false,
+            calls: 0,
+            out: Vec::new(),
+        };
+        let p1 = b"alpha";
+        let p2 = b"beta-payload";
+        let l1 = u32::try_from(p1.len()).unwrap().to_le_bytes();
+        let l2 = u32::try_from(p2.len()).unwrap().to_le_bytes();
+        let mut slices = [
+            IoSlice::new(&l1),
+            IoSlice::new(p1),
+            IoSlice::new(&l2),
+            IoSlice::new(p2),
+        ];
+        write_all_vectored(&mut full, &mut slices).unwrap();
+        assert_eq!(
+            full.calls, 1,
+            "all 4 slices must land in one write_vectored call"
+        );
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&l1);
+        expected.extend_from_slice(p1);
+        expected.extend_from_slice(&l2);
+        expected.extend_from_slice(p2);
+        assert_eq!(full.out, expected);
+
+        // Partial writes + EINTR advance slices cleanly and deliver exact byte stream.
+        let mut partial = PartialWriter {
+            limit: 3,
+            interrupt_next: true,
+            calls: 0,
+            out: Vec::new(),
+        };
+        let mut slices2 = [
+            IoSlice::new(&l1),
+            IoSlice::new(p1),
+            IoSlice::new(&l2),
+            IoSlice::new(p2),
+        ];
+        write_all_vectored(&mut partial, &mut slices2).unwrap();
+        assert_eq!(partial.out, expected);
+        assert!(partial.calls > 2);
+
+        // PeerQueue::pop_batch drains queued records in FIFO order up to PEER_IOV_RECORDS and tracks bytes.
+        let q = PeerQueue::new();
+        let bound = OutgoingBound {
+            bytes: 1024 * 1024,
+            messages: 64,
+        };
+        for i in 0u8..10 {
+            assert_eq!(
+                q.try_push_classified(vec![i; 4], true, bound, 1024 * 1024),
+                PeerPushOutcome::Queued { evicted: 0 }
+            );
+        }
+        let mut batch = Vec::new();
+        assert!(q.pop_batch(&mut batch, PEER_IOV_RECORDS));
+        assert_eq!(batch.len(), PEER_IOV_RECORDS);
+        assert_eq!(batch[0], vec![0u8; 4]);
+        assert_eq!(batch[PEER_IOV_RECORDS - 1], vec![7u8; 4]);
+        assert!(q.pop_batch(&mut batch, PEER_IOV_RECORDS));
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0], vec![8u8; 4]);
+        assert_eq!(batch[1], vec![9u8; 4]);
+        q.close();
+        assert!(!q.pop_batch(&mut batch, PEER_IOV_RECORDS));
+        let (drained_bytes, drained_msgs, _busy_ns, held_bytes, held_msgs) = q.take_drain_sample();
+        assert_eq!(
+            (drained_bytes, drained_msgs, held_bytes, held_msgs),
+            (40, 10, 0, 0)
+        );
+    }
+
     #[test]
     fn prepared_column_names_past_the_result_bound_are_refused() {
         let name = amphora_api::RESULT_MAX - std::mem::size_of::<String>();

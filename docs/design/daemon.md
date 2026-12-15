@@ -138,8 +138,9 @@ listener's connections over several listeners, so hand-off is the only way to us
 It is bound before the storage opens and answers from then on, refusing each session until the
 daemon is ready ("daemon is starting"), so that a second start finds the folder taken
 (replication.md, "Decision (W39A)").
-This landed in `90d8f90d`; `daemon.rs`'s remaining `spawn_on(shard0, …)` tasks are the peer relay
-and the signal loop, not accept loops.
+This landed in `90d8f90d`; `daemon.rs`'s peer relay task on shard 0 was later removed in `W44B`
+(section 5 below), leaving only the OS signal loop (`spawn_on(shard0, …)` on the dedicated peer
+runtime when replicated, or shard 0 when standalone), never accept loops or Raft relays.
 
 - **Default standalone SQLite engine.** On a fresh standalone folder (no `--peers`, no `raft.log`,
   and no pre-existing non-versioned `state.db`), `amphora start` defaults to the versioned engine
@@ -350,3 +351,68 @@ Falsified by: `sparse_param2_and_multi_param_exec_read_pipeline_never_misbinds_o
 (`crates/amphora/tests/sqlite_wire_bench_smoke.rs`); and
 `burst_charge_hold_reads_budget_once_and_refunds_zero_and_batch_metrics_flushes_once`
 (`crates/amphora/src/sqlite_wire/server.rs`).
+
+## 5. Raft peer links off client session shards (`W44B`)
+
+Replicated nodes (`amphora start --peers …` and `amphora serve`) keep both outbound and inbound
+Raft peer traffic completely off client session shards so long-running SQL statements (`COPY`,
+`ADD PRIMARY KEY`, analytical scans) on every client shard can never starve Raft heartbeats,
+votes, appends, or replies (`CP-T1.8`, `CP-T1.13`, `R43B` §4.2 #4):
+
+```mermaid
+flowchart LR
+  subgraph SessionRuntime["Session hyper-rt shards (0..N-1)"]
+    PG["PG TCP / UDS / --pg-shm sessions"]
+    NATC["Handed-off native Q / C clients"]
+  end
+  subgraph Owner["Replica owner thread (state.db / postgres.db)"]
+    SEND["Actor::send / snapshot frame"]
+  end
+  subgraph PeerOutbound["Per-(peer, route) PeerQueue + to_peer threads"]
+    PQ["PeerQueue (bounded by OutgoingBound & room)"]
+    TP["to_peer: stack IoSlice writev / coalesced TLS"]
+  end
+  subgraph PeerRuntime["Dedicated 1-shard peer hyper-rt runtime (replicated only)"]
+    ACC["--listen acceptor + mTLS/HMAC"]
+    IN["run_peer_records_loop (R / H / P / G)"]
+  end
+  SEND -->|direct PeerRoutesSink::deliver| PQ
+  PQ -->|pop_batch up to PEER_IOV_RECORDS| TP
+  ACC -->|R / H / P / G| IN
+  ACC -->|Q / C via TcpStream::into_parts -> submit_to_holder| NATC
+  IN -->|queue_record| Owner
+```
+
+- **Direct owner -> `PeerQueue` dispatch (no shard-0 relay task).** `ReplicaHandle::attach_outbound`
+  binds one shared `serve::PeerRoutesSink` (`replicated::OutboundSink`) straight onto the replica
+  owner (`Actor::send` and `Actor::enqueue_snapshot_wire_frame`). Outgoing records go straight into
+  each `(peer, Route::{Log, Control})` `PeerQueue` with the same `OutgoingBound` and `MemoryBudget`
+  hard-room accounting, shed/unreachable reporting, event-driven resend wakes (`PeerQueue::with_wake`
+  holding only `Arc<Bell>`, zero reference cycles), and `Weak<DaemonContext>` fence notification
+  (including lone voters with zero remote peers). `Actor::rebound` and `Actor::carry` read exact
+  per-peer bytes, messages, busy socket-drain time, and live queued bytes from `PeerQueue` so
+  `Use::Queues` charging and `Window::Carried` reflect real peer socket throughput. Both the
+  shard-0 `ReplicaDrainReady` task in `daemon.rs` and the `amphora-relay` OS thread in `serve.rs`
+  are deleted.
+- **Dedicated peer runtime for inbound peer links (`ClusterMode::Replicated` only).** Replicated
+  daemons start one dedicated single-shard `hyper-rt` runtime (`Daemon::peer_runtime`) that binds
+  `--listen` (`native_serving`) and the OS signal loop (`SIGHUP` TLS reload / `SIGTERM` drain).
+  Authenticated peer connections (`RECORDS`/`CONTROL`/`PG_RECORDS`/`PG_CONTROL`) stay on
+  `peer_runtime` and run `run_peer_records_loop` purely event-driven (`kqueue`/`epoll`/`IOCP`),
+  completely isolated from saturated PG or SQLite client shards. Authenticated native client
+  connections (`SQL`/`CLIENT`) detach via `TcpStream::into_parts()` and hand off to client session
+  shards via `submit_to_holder` + `TcpStream::from_parts()`. Standalone nodes
+  (`ClusterMode::SingleVoterLocal`) start no `peer_runtime`, keeping standalone idle RSS and CPU
+  unchanged (`< 25 MiB` at 1M fds, `0.000%` idle CPU).
+- **Vectored peer writes (`to_peer`).** `PeerQueue::pop_batch` drains up to `PEER_IOV_RECORDS = 8`
+  queued records (`PEER_IOV_SLOTS = 16`, derived from POSIX.1-2008 `_XOPEN_IOV_MAX`, 2 slices per
+  record for 4-byte LE length prefix + payload). `Link::write_batch` writes plaintext TCP batches
+  via zero-copy stack `IoSlice` `write_all_vectored` (`writev`/`WSASend`, handling partial writes
+  and `EINTR` safely) and coalesces mutual TLS batches into one reused staging buffer before one
+  `write_all` + `flush`, cutting syscalls and eliminating 4-byte length-prefix TCP packet splits.
+
+Falsified by: `w44b_replicated_cluster_keeps_leader_and_term_while_all_session_shards_are_saturated`
+and `w44b_replicated_native_sql_and_control_handoff_work_alongside_isolated_peer_links`
+(`crates/amphora/tests/replicated_liveness.rs`), and
+`w44b_vectored_peer_batch_coalesces_lengths_and_payloads_and_handles_partial_writes`
+(`crates/amphora/src/serve.rs`).
