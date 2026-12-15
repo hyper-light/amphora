@@ -5872,11 +5872,8 @@ stated risk ("What it guarantees").
 
 ## Decision (W40A): a statement wakes no owner, and a full log refuses no session (2026-12-15, CP-T1.8, AC-T1.8.3, AC-T1.8.5)
 
-**Not ready to merge: the group can hang.** Three of eight 64-client `simple_update` soaks on this build stopped answering;
-none of four did on `a490fbcf`. In the one sampled (`live/hang.2.n2.txt`) the leader's owner waited without end for a page's
-write lock while it applied a commit (`Pool::write_direct_hinted`), every session shard idle: a session that waits holds that
-page. It came about where the log fills its 65,536 entries, so the likely trigger, not shown, is the wait this decision adds:
-a session now waits out the stall with its page held, where a refusal let go of it.
+Three of eight 64-client `simple_update` soaks of this build hung, where none of four did on `a490fbcf`. The fault was older
+than it, and is closed by "Decision (W42A)".
 
 ### What was wrong
 
@@ -5961,6 +5958,92 @@ One build each, 2 to 3 s a cell, one round (`prof/`):
 - A handle's clone whose drop rings the owner's bell (`w40a_a_dropped_handle_wakes_its_owner_only_as_the_last_of_them`).
 - A PostgreSQL session told "stalled for room in the log" (`w40a_calls_of_a_member_whose_log_has_no_room_wait_for_it`).
 - Three `amphora serve` members of the replicated class, stopped by signal and each exiting 0, that can't elect once started.
+
+## Decision (W42A): a snapshot's stream holds no page while it waits (2026-12-15, CP-T1.8, AC-T1.8.3, AC-T1.8.5)
+
+### What was wrong
+
+A leader that streams its database to a follower could wait for itself for good:
+
+1. The exporter (`amphora-snap-tx`, `Machine::open_snapshot_export`) walked a table's leaves and wrote each row out from
+   inside the walk, the leaf's shared latch held. Its output is a channel of one chunk, so it waits there for the member's
+   owner thread to take the chunk before.
+2. The owner, which alone takes those chunks, was applying a commit to a row of that leaf, and waited for the same latch
+   to write it (`Pool::write_direct_hinted`).
+
+Neither moves again, and with the owner go the group's commits, reads and beats. W40A's sample of a hung leader
+(`live/hang.2.n2.txt` in `~/.astack/amphora/logging/metrics/w40a_pg_replicated_50k/`) holds both stacks. "Decision (W40A)" had
+taken the holder for a parked PostgreSQL session; none can be one: a page's read guard borrows from the call that took it, and
+nothing in the engine keeps one.
+
+It takes a snapshot sent while its table is written. A follower is sent one when the leader compacts its log past what the
+follower has, and a full log is compacted at once, keeping nothing (`compact_keep`): under 64 clients a healthy follower a few
+entries behind installs a whole snapshot that way. `main` runs the same walk, though none of 12 soaks of it hung. Why W40A's
+build met it is inferred, not shown: its writers wait out a full log and go on writing beside the snapshot, where `main`
+refused them and their clients left.
+
+### The decision
+
+`Versioned::for_each_row_at` reads a page's worth of rows (`VTree::page`), lets go of the leaf and the epoch, and only then
+hands the rows on. So whatever takes a snapshot's bytes may be slow, or be the thread that writes the table: a follower's
+stream, a backup's base, a group's measure. Each page costs one more descent from the root and a copy of its rows.
+
+### Evidence
+
+- `w42a_a_snapshots_stream_holds_no_page_while_its_output_waits` (`storage/versioned/durable.rs`): an output that takes each
+  write only once another thread has committed to every row. Before, seven such commits ended and the eighth waited until
+  the test let the output go; now each ends, and the stream's rows are those the snapshot saw.
+- `simple_update` at 64 clients on three processes (`live/` in
+  `~/.astack/amphora/logging/metrics/w42a_pg_replicated_deadlock_fix/`), each soak until it hung or its runs were done. "Before"
+  is this branch without the change:
+
+  | soak | `main` | before | now |
+  |---|---|---|---|
+  | 5 s a run | 8 of 8 passed | 8 of 8 passed | 8 of 8 passed |
+  | 60 s a run | not run | hung in its first | 2 of 2 passed |
+  | 20 s a run, one follower at background priority | 2 of 2 passed | hung in its first | 4 of 4 passed |
+
+  In both hung leaders the owner waited in `lock_exclusive_slow` under its apply, and `amphora-snap-tx` in `send` under its
+  walk (`live/stuck.py`). Now a snapshot streams beside the 64 writers: one was under way in 21 of 185 samples of a leader
+  (`live/exports-fixed.log`). No client was cut off in any run of this branch; `main` cut some off in 2 of its 10. A run that
+  ended while it loaded its data is not counted: see "What is left".
+- Three `amphora serve` members stopped together and started again elect: 3 of 3. `failover.py` lost no row.
+- A paired A/B against `main` at 893ed688, stock PostgreSQL 19 `pgbench -M prepared`, a fresh 3-process cluster an arm and
+  round, the arm that goes first alternating, 1 s a cell (`ab2.jsonl`). Load 9.4 to 12.3, above section 7's bar of 2, so no
+  bench record. Balances were equal on every member and the leader kept in all five clusters: three of `main`, two of this
+  branch, whose third ended as it loaded. Median transactions a second in the replicated class, W40A's gains and this change
+  together:
+
+  | clients | TCP `tpcb_like` | TCP `simple_update` | Unix socket `tpcb_like` | Unix socket `simple_update` | `--pg-shm` `tpcb_like` | `--pg-shm` `simple_update` |
+  |---|---|---|---|---|---|---|
+  | 1 | 1,300 -> 2,065 (1.59x) | 2,196 -> 2,913 (1.33x) | 2,043 -> 2,795 (1.37x) | 2,474 -> 3,272 (1.32x) | 2,021 -> 2,493 (1.23x) | 2,417 -> 3,234 (1.34x) |
+  | 8 | 5,669 -> 6,568 (1.16x) | 7,795 -> 8,873 (1.14x) | | | | |
+  | 32 | 9,838 -> 10,753 (1.09x) | 12,615 -> 14,793 (1.17x) | 11,903 -> 13,417 (1.13x) | 14,233 -> 17,433 (1.22x) | 11,318 -> 16,839 (1.49x) | 18,100 -> 21,356 (1.18x) |
+  | 64 | 11,350 -> 11,582 (1.02x) | 15,021 -> 16,580 (1.10x) | | | | |
+
+  At 32 clients every round of this branch is above every round of `main` in all but the Unix socket `simple_update`, whose
+  rounds touch. At 1 and 64 clients the rounds overlap. `select_only` at 32 is unchanged: TCP 160,814 -> 166,867, `--pg-shm`
+  2,207,848 -> 2,188,181.
+
+  In the persisted class, three rounds of 2 s cells (`ab-persisted.jsonl`): `tpcb_like` at 1 client 82 -> 86 and at 32
+  1,094 -> 1,131; `simple_update` at 32 1,070 -> 1,047, its rounds overlapping (1,052 to 1,115 before, 1,033 to 1,350 now);
+  `select_only` at 1 client 29,122 -> 32,349 and at 32 153,074 -> 162,024.
+- What the walk costs: `amphora backup` of 500,000 rows took 0.186 CPU seconds, median of seven, against `main`'s 0.214, and
+  wrote as many bytes (`live/walkcost.log`).
+
+### What is left
+
+- **A healthy follower is sent the whole database when the log fills**, as a full log is compacted keeping nothing
+  (`compact_keep`). It costs a snapshot, no longer the group.
+- **No metric counts snapshots.** `ReplicaHandle::snapshot_stats` does, and nothing exports it.
+- **A load can lose its leader on a crowded host.** With three clusters on one host each running `pgbench -i`, 8 of 21 loads
+  failed on `main` and 1 of 21 here, five and one of them told "outcome unknown across leadership change"
+  (`live/loads.log`). Why fewer fail here is not shown.
+
+### Falsified by
+
+- A commit that waits for a snapshot's output to be taken.
+- A member whose owner waits for a page's latch while its `amphora-snap-tx` thread waits in `send`.
 
 ## Decision (W30A): only a follower that answers for memory measures the reach (2026-12-14, CP-T1.8, AC-T1.8.5; hyper-raft patch 0046)
 

@@ -85,6 +85,22 @@ Logs: `journalctl --user -u amphora-member-N` (Linux), `~/Library/Logs/amphora-m
 (macOS). A member whose replica fences exits with the reason; its service manager starts it again
 on its data (`Restart=always`, `KeepAlive`).
 
+## Stopping a member
+
+Stop a member through its service manager (`systemctl --user stop amphora-member-N`), or send the `amphora serve` process
+SIGTERM or SIGINT. It then stops as planned: it refuses new requests, finishes those running, hands its lead to another
+member, and settles. Settling puts on disk every write it answered from memory, which is how `--class replicated` answers.
+Draining and settling each have up to `deadline_ms`, so let the service manager wait more than twice that before it kills.
+
+- Exit 0: settled. All three members may be stopped together, and elect a leader once started again.
+- Exit 2, with `stopped with replicated writes answered from memory and not settled on disk (state: ...)`: it could not
+  settle in time; the name is the database's. Started again, it votes for no one until a leader shows it where the log
+  ends, so start a majority of the other members first.
+
+A member killed outright (SIGKILL, a power cut) settles nothing. In the replicated class it opens as after that exit 2.
+
+SIGHUP has a running member read its TLS files again, as `amphora ask CONF N reload` does ("Renewing certificates").
+
 ## Fire drills (T-T1.13.1, AC-T1.13.5)
 
 ```sh
@@ -169,7 +185,8 @@ its files. A member doesn't wake on its files changing by other means: Amphora h
 source yet. The source to add is the OS's own, one per platform: inotify on Linux (`IN_CLOSE_WRITE`
 and `IN_MOVED_TO` on the config folder, as a rename lands), kqueue on macOS (`EVFILT_VNODE` on the
 folder), and `ReadDirectoryChangesW` on Windows (the `notify` crate wraps all three; it isn't a
-dependency today). Until then, whatever replaces the files asks `amphora ask CONF N reload`.
+dependency today). Until then, whatever replaces the files asks `amphora ask CONF N reload`, or sends
+the member SIGHUP.
 
 ## Uninstall
 

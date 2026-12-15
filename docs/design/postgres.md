@@ -2320,8 +2320,6 @@ leader fenced by the load above; or balances that differ between members once th
 
 ## Decision 40A: a replicated statement wakes nobody, and a full log ends no session (W40A)
 
-**Not ready to merge:** under 64 clients the group can hang (replication.md, "Decision (W40A)").
-
 **Decision.** A session holds its replica behind one `Arc` of its own (`Executor::replica`), and a copy of the replica's
 handle no longer rings the Raft owner as it drops. Every statement did, several times. While a member's log has no room, a
 statement's read barrier, an OID floor and a commit wait for it, to the session's own deadline; a barrier used to be refused
@@ -2338,6 +2336,22 @@ wait for the first.
 
 **What would falsify it.** A session told "stalled for room in the log", or a replicated statement that writes nothing and
 wakes its member's Raft owner with the leader's lease held.
+
+## Decision 42A: a follower's snapshot never stops its leader (W42A)
+
+**Decision.** The walk that streams a table to a follower hands its rows on with no page held
+(`Versioned::for_each_row_at`; replication.md, "Decision (W42A)"). It held each leaf's latch while it waited for the Raft owner
+to take the last chunk, and the owner could be applying a commit to that leaf: the leader then answered no PostgreSQL client
+again. A 64-client write load reaches it with every member healthy, as a log that fills sends a follower a few entries
+behind a whole snapshot.
+
+**Evidence.** With one follower slowed, this branch without the change hung in its first 64-client soak, and with it passed
+4 of 4; no client was cut off. At 32 clients against
+`main`, Decision 40A's gains included: `--pg-shm` `tpcb_like` 11,318 -> 16,839 and `simple_update` 18,100 -> 21,356
+transactions a second, TCP 9,838 -> 10,753 and 12,615 -> 14,793. The soaks, the other cells and the conditions are in
+replication.md.
+
+**What would falsify it.** A replicated leader whose clients stop being answered while it streams a snapshot.
 
 ## Decision 41B: Dynamic Segmented `CreditLease` Table for `>64`-Client Pipelined PostgreSQL (W41B)
 
