@@ -5635,7 +5635,7 @@ No constant is picked: the rate and the period are measured on the clock, and th
 - A trace of nine groups below one in which every follower's reach already covers its period at its fill rate when
   the window opens: the wall would then be elsewhere than the reach (H-R8f).
 
-## Decision (W37A): a held commit releases the PostgreSQL writes behind it (2026-12-15, CP-T1.8, AC-T1.8.3, AC-T1.8.5)
+## Decision (W37A): a held commit releases the PostgreSQL writes behind it (2026-12-15, CP-T1.8, AC-T1.8.3, AC-T1.8.5; built on the W37A branch, not ready to merge: its leader fences under load, below)
 
 ### What was wrong
 
@@ -5696,8 +5696,34 @@ changing it.
   old rule: the second write is never answered.
 - `w37a_postgres_writes_behind_an_uncommitted_one_go_as_one_batch`, in either class: three writes that come while one
   is uncommitted go as one batch after it.
-- The paired A/B against W36A's binary, over TCP, a Unix socket and `--pg-shm`, and the SIGKILL failover on the new
-  path, are in [postgres.md](postgres.md), "Decision (W37A)".
+- A paired A/B over TCP, stock PostgreSQL 19 `pgbench -M prepared`, 3 s a cell, arms alternating, a fresh 3-process
+  cluster an arm and round, load 2.8 to 6.0 (above §7's bar of 2, so no bench record; `ab-tcp.jsonl`). Medians,
+  `tpcb_like` transactions a second (p50 / p99 ms), with the rounds each cell got:
+
+  | clients | persisted | replicated, before | replicated, now |
+  |---|---|---|---|
+  | 1 | 87 (11.1 / 20.7), 3 | 63 (16.3 / 24.9), 2 | 3,004 (0.25 / 1.19), 3 |
+  | 8 | 341 (23.0 / 35.7), 3 | 639 (12.5 / 24.3), 2 | 7,388 (0.89 / 3.02), 3 |
+  | 32 | 1,245 (24.7 / 40.9), 3 | 2,468 (12.9 / 24.1), 2 | 8,232 (3.25 / 7.80), 2 |
+  | 64 | 2,336 (26.6 / 44.6), 3 | 4,852 (12.9 / 24.5), 2 | 9,091 (6.62 / 12.7), 1 |
+
+  No replicated round on this change reached its later cells: each lost its leader first, as follows. The Unix socket
+  and `--pg-shm`, and the SIGKILL failover on this path, weren't measured.
+
+**Open: the leader is lost under load.** In all three rounds the leader of the replicated class on this change was
+lost past 32,000 to 75,000 acknowledged transactions, at 8,000 to 11,000 a second; W36A's binary ran both its rounds
+whole, 48,000 transactions each, at up to 5,100 a second. Two causes:
+- *Found and fixed: SQL on the owner.* `Machine::internal_trees` asked the database for six root pages for each wave
+  proposed. Such a query can find the database busy, and these connections wait with no deadline: a sample of a
+  leader whose sessions all hung had its owner parked in one, its heartbeats stopped, another member leading
+  (`hang.sample.txt`). The IDs are now read only where they may move. Why that query is never woken isn't known.
+- *Found, not fixed: an apply that meets a busy database fences its leader.* `Machine::apply_batch` takes any error of
+  `apply_resolved_with_raft_index` as fatal, and at this rate it returns `LimboError::Busy`
+  (`why-try1.n1.log`): the leader fences, `amphora start` stops its listeners and exits 0, and says nothing, as it
+  installs no log subscriber. The versioned storage refuses with that error when its transaction-status ring comes
+  round to a slab not yet reclaimed (`TxnStatusTable::begin`) and when every epoch slot is held (`epoch_slots.rs`).
+  Which one this is, and whether the owner's parked query met the same one, isn't shown. Neither is a reason to fence:
+  the entry is committed and the storage only has to let go of something first.
 
 **What is left: the first commits after a quiet spell.** In 5 s at one client (20,011 `simple_update` transactions)
 19 took over 3 ms, all in the first 0.64 s, and then 4,211 to 4,462 a second ran with none. A follower that took
