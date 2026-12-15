@@ -5530,12 +5530,14 @@ No constant is picked: the rate and the period are measured on the clock, and th
   one and those taken and not yet durable (`held_cover`). The clock only sizes how far the next promise states.
 - *Nothing measured, nothing grown.* No clock (hyper-sim feeds none), a clock that stands still or runs back, or a
   promise of another term measures nothing, and the reach is slow start's alone, as before.
-- *A slow fill measures no more than came.* A promise filled over its whole period projects what came, so steady low
-  rates keep the reach they had (one entry a period projects one).
+- *A slow fill measures little.* A promise that filled over most of its period projects about what came: one entry
+  75 ms after the first, in a 150 ms period, projects two (the fallback test). A promise its first append fills
+  measures nothing.
 - *H-R8b′'s bounds hold.* The reach is still what a period showed, now timed. A whole-site power loss loses at most
   what arrived within the reach, and only arrived entries can be acknowledged. The mark after a crash reaches the
   durable promise, which stands as far past the log as the measured rate would have carried it in one period: about
-  as far as its log could have (`refresh_held_promise`), the bound seed 2 of the crash campaign needs.
+  as far as its log could have at that rate (`refresh_held_promise`). hyper-sim feeds no clock, so its crash
+  campaigns (seed 2 among them) run the old rule unchanged.
 
 **Evidence.**
 - hyper-raft test `a_promise_reached_early_in_its_period_grows_the_reach_to_what_the_period_brings_at_its_rate`:
@@ -5559,9 +5561,10 @@ No constant is picked: the rate and the period are measured on the clock, and th
 - *Measured: the rule above passed 1 of 3.* Release, load 5.3-6.4 from other work on the host (`scaleb_{1,2,3}.log`):
   nine groups 4,628, 10,075 and 4,179 commits/s against one group's 6,299, 6,881 and 5,563, p99 124-197 ms. Over
   both builds nine groups beat one in 3 of 8 runs and ran 2,235-10,075 commits/s, where W32A and W33A saw 0 of 6
-  and 1,893-3,905. The reach now grows within a few contended flushes, not one doubling per flush, but the window
-  still opens with followers whose reach is short, and p99 at about one contended flush says writers still wait
-  one there. Open, with the choice H-R8e's last item states: what the test measures, or the guarantee.
+  and 1,893-3,905. In build 1's trace a reached period grew the reach up to thirtyfold in one write (2 to 68, 8 to
+  196, 96 to 404) where doubling gives two, but the window still opens with followers whose reach is short, and p99
+  at about one contended flush says writers still wait one there. The final rule's runs are not traced. Open, with
+  the choice H-R8e's last item states: what the test measures, or the guarantee.
 
 ### Falsified by
 
@@ -5576,6 +5579,8 @@ No constant is picked: the rate and the period are measured on the clock, and th
   `Replicate`) while the member's held index is caught up to the log (H-R8e).
 - A member whose disk stalls holding more entries not yet durable than `Limits::unstable_entries`, or more bytes
   than its replica's budget, while its leader keeps sending (H-R8e).
+- A trace of nine groups below one in which every follower's reach already covers its period at its fill rate when
+  the window opens: the wall would then be elsewhere than the reach (H-R8f).
 
 ## Decision (W30A): only a follower that answers for memory measures the reach (2026-12-14, CP-T1.8, AC-T1.8.5; hyper-raft patch 0046)
 
