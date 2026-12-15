@@ -249,12 +249,37 @@ struct Accepting {
     user: UserId,
 }
 
-/// Binds `path` and serves the clients that connect there on every shard of `runtime`: each shard
-/// accepts, and serves what it accepted. A channel past `connections`, one `budget` has no room for, and
-/// one whose peer runs as another user are closed as they are accepted.
-pub(crate) fn serve_pg_shm<H, F>(
+/// A bound shared-memory listener held across startup before shard accept loops start.
+/// Dropped before serving, it closes the listener first and unlinks only the socket inode it bound.
+pub(crate) struct PreparedPgShm {
+    listener: ShmListener,
+    file: SocketFile,
+    user: UserId,
+}
+
+/// Validates, claims, and binds `path` before writable storage opens, retaining the bound
+/// listener for [`serve_prepared_pg_shm`].
+pub(crate) fn prepare_pg_shm(path: &Path) -> Result<PreparedPgShm> {
+    let file = SocketFile::claim(path)?;
+    let listener = ShmListener::bind(path, RING_BYTES).map_err(|e| {
+        anyhow!(
+            "binding the PostgreSQL shared-memory path {}: {e}",
+            path.display()
+        )
+    })?;
+    let file = file.bound();
+    let user = current_user().map_err(|e| anyhow!("asking this process's user: {e}"))?;
+    Ok(PreparedPgShm {
+        listener,
+        file,
+        user,
+    })
+}
+
+/// Starts shard accept loops on an already-bound [`PreparedPgShm`] listener.
+pub(crate) fn serve_prepared_pg_shm<H, F>(
     runtime: &Runtime,
-    path: &Path,
+    prepared: PreparedPgShm,
     budget: Arc<Budget>,
     connections: ConnectionBudget,
     handler: H,
@@ -263,23 +288,21 @@ where
     H: Fn(ShmStream) -> F + Clone + Send + 'static,
     F: Future<Output = ()> + 'static,
 {
-    let file = SocketFile::claim(path)?;
-    let listener = ShmListener::bind(path, RING_BYTES).map_err(|e| {
-        anyhow!(
-            "binding the PostgreSQL shared-memory path {}: {e}",
-            path.display()
-        )
-    })?;
+    let PreparedPgShm {
+        listener,
+        file,
+        user,
+    } = prepared;
     let accepting = Arc::new(Accepting {
         listener,
-        path: path.to_path_buf(),
+        path: file.path().to_path_buf(),
         shortages: Shortages::default(),
         budget,
         connections,
-        user: current_user().map_err(|e| anyhow!("asking this process's user: {e}"))?,
+        user,
     });
     let mut serving = PgShmServing {
-        file: file.bound(),
+        file,
         stops: Vec::new(),
     };
     for shard in runtime.shard_ids() {
@@ -298,6 +321,24 @@ where
         serving.stops.push(stop);
     }
     Ok(serving)
+}
+
+/// Binds `path` and serves the clients that connect there on every shard of `runtime`: each shard
+/// accepts, and serves what it accepted. A channel past `connections`, one `budget` has no room for, and
+/// one whose peer runs as another user are closed as they are accepted.
+pub(crate) fn serve_pg_shm<H, F>(
+    runtime: &Runtime,
+    path: &Path,
+    budget: Arc<Budget>,
+    connections: ConnectionBudget,
+    handler: H,
+) -> Result<PgShmServing>
+where
+    H: Fn(ShmStream) -> F + Clone + Send + 'static,
+    F: Future<Output = ()> + 'static,
+{
+    let prepared = prepare_pg_shm(path)?;
+    serve_prepared_pg_shm(runtime, prepared, budget, connections, handler)
 }
 
 /// One shard's accept loop, until its listener's handle is dropped.

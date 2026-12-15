@@ -6117,19 +6117,30 @@ impl Redo {
 /// Runs shared work-stealing `work` across up to `workers` threads (the calling thread plus up to
 /// `workers.saturating_sub(1)` background threads spawned via `Builder::spawn_scoped`). Any OS
 /// thread-creation failure falls back cleanly onto the calling thread and already-spawned workers
-/// without panicking, and every spawned worker is joined before returning.
+/// without panicking, panics in either inline or background workers become
+/// [`LimboError::InternalError`], and every spawned worker is joined before returning.
 fn run_scoped_workers<T: Send>(
     workers: usize,
     max_spawned: usize,
     panic_msg: &'static str,
     work: &(impl Fn() -> Result<T> + Sync),
 ) -> Result<Vec<T>> {
+    run_scoped_workers_indexed(workers, max_spawned, panic_msg, &|_| work())
+}
+
+fn run_scoped_workers_indexed<T: Send>(
+    workers: usize,
+    max_spawned: usize,
+    panic_msg: &'static str,
+    work: &(impl Fn(usize) -> Result<T> + Sync),
+) -> Result<Vec<T>> {
     let target_bg = workers.saturating_sub(1);
     std::thread::scope(|scope| {
         let mut handles: SmallVec<[_; 16]> = SmallVec::new();
         for spawned in 0..target_bg {
+            let worker_idx = spawned.saturating_add(1);
             let spawn_res = if spawned < max_spawned {
-                std::thread::Builder::new().spawn_scoped(scope, work)
+                std::thread::Builder::new().spawn_scoped(scope, move || work(worker_idx))
             } else {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::WouldBlock,
@@ -6142,12 +6153,14 @@ fn run_scoped_workers<T: Send>(
             }
         }
         let mut results = Vec::with_capacity(handles.len().saturating_add(1));
-        let mut first_err = match work() {
-            Ok(val) => {
+        let mut first_err = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(0)))
+        {
+            Ok(Ok(val)) => {
                 results.push(val);
                 None
             }
-            Err(e) => Some(e),
+            Ok(Err(e)) => Some(e),
+            Err(_) => Some(LimboError::InternalError(panic_msg.into())),
         };
         for handle in handles {
             match handle.join() {
@@ -9202,29 +9215,144 @@ mod tests {
             assert_eq!(redo.logged[0].load(Ordering::Acquire), 0);
         }
 
-        // Verify that when one worker fails, every already-spawned sibling is still joined
-        // before `run_scoped_workers` returns the error.
-        let entered = AtomicUsize::new(0);
-        let finished = AtomicUsize::new(0);
-        let barrier = std::sync::Barrier::new(3);
-        let err = run_scoped_workers(3, 2, "test worker ended", &|| -> Result<()> {
-            let slot = entered.fetch_add(1, Ordering::AcqRel);
-            barrier.wait();
-            if slot == 0 {
-                return Err(LimboError::InternalError("injected worker failure".into()));
-            }
-            finished.fetch_add(1, Ordering::AcqRel);
-            Ok(())
-        })
-        .expect_err("injected worker error must be returned");
+        // Verify that when one worker fails, every actually-started sibling finishes and is
+        // joined before `run_scoped_workers` returns the error — synchronizing on the caller's
+        // failure signal rather than a fixed thread count so OS spawn refusal can never hang.
+        let started_bg = AtomicUsize::new(0);
+        let finished_bg = AtomicUsize::new(0);
+        let gate = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+        let err =
+            run_scoped_workers_indexed(3, 2, "test worker ended", &|worker_idx| -> Result<()> {
+                if worker_idx == 0 {
+                    let (lock, cvar) = &gate;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                    return Err(LimboError::InternalError("injected worker failure".into()));
+                }
+                started_bg.fetch_add(1, Ordering::AcqRel);
+                let (lock, cvar) = &gate;
+                let mut caller_failed = lock.lock().unwrap();
+                while !*caller_failed {
+                    caller_failed = cvar.wait(caller_failed).unwrap();
+                }
+                drop(caller_failed);
+                finished_bg.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            })
+            .expect_err("injected worker error must be returned");
         assert!(
             matches!(err, LimboError::InternalError(ref msg) if msg == "injected worker failure"),
             "unexpected error: {err:?}"
         );
         assert_eq!(
-            finished.load(Ordering::Acquire),
-            2,
-            "all non-failing spawned workers must finish and be joined before returning"
+            finished_bg.load(Ordering::Acquire),
+            started_bg.load(Ordering::Acquire),
+            "every non-failing started background worker must finish and be joined before returning"
         );
+    }
+
+    /// REV-MAIN-L131-L133 P3 #4: a worker panic inside `run_scoped_workers` / `read_with_max_spawn`
+    /// must return `LimboError::InternalError` identically whether the panicking work was claimed
+    /// inline by the calling thread or by a scoped background worker, and still join all siblings.
+    #[test]
+    fn rev_l131_redo_scoped_workers_catch_inline_and_background_panics() {
+        struct PanickingDisk {
+            inner: Simulated,
+            panic_lane: usize,
+        }
+        impl Disk for PanickingDisk {
+            fn lanes(&self) -> usize {
+                self.inner.lanes()
+            }
+            fn read_at(&self, file: File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+                if matches!(file, File::Redo { lane, turn: 0 } if lane == self.panic_lane) {
+                    panic!("injected disk panic on lane {}", self.panic_lane);
+                }
+                self.inner.read_at(file, offset, buf)
+            }
+            fn write_at(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+                self.inner.write_at(file, offset, data)
+            }
+            fn sync(&self, file: File) -> Result<()> {
+                self.inner.sync(file)
+            }
+            fn len(&self, file: File) -> Result<u64> {
+                self.inner.len(file)
+            }
+            fn truncate(&self, file: File, len: u64) -> Result<()> {
+                self.inner.truncate(file, len)
+            }
+        }
+
+        // 1. Same failing test disk exercised inline (`max_spawned = 0`) and with bg workers.
+        for max_spawned in [0usize, 1usize, 2usize] {
+            let disk = PanickingDisk {
+                inner: Simulated::new(313 + max_spawned as u64, 2).unwrap(),
+                panic_lane: 1,
+            };
+            let err = read_with_max_spawn(&disk, max_spawned)
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("max_spawned={max_spawned}: panicking disk must return InternalError")
+                });
+            assert!(
+                matches!(
+                    err,
+                    LimboError::InternalError(ref msg)
+                        if msg == "versioned storage: a recovery reader ended"
+                ),
+                "max_spawned={max_spawned}: unexpected error {err:?}"
+            );
+        }
+
+        // 2. Deterministic inline panic (`worker_idx == 0`) with live background sibling:
+        //    must return InternalError AND join the background worker.
+        let started_bg = AtomicUsize::new(0);
+        let finished_bg = AtomicUsize::new(0);
+        let gate = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+        let inline_err = run_scoped_workers_indexed(2, 1, "inline panic msg", &|worker_idx| {
+            if worker_idx == 0 {
+                let (lock, cvar) = &gate;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+                panic!("deterministic inline worker panic");
+            }
+            started_bg.fetch_add(1, Ordering::AcqRel);
+            let (lock, cvar) = &gate;
+            let mut ready = lock.lock().unwrap();
+            while !*ready {
+                ready = cvar.wait(ready).unwrap();
+            }
+            drop(ready);
+            finished_bg.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        })
+        .expect_err("inline panic must return InternalError");
+        assert!(
+            matches!(inline_err, LimboError::InternalError(ref msg) if msg == "inline panic msg"),
+            "unexpected inline panic error: {inline_err:?}"
+        );
+        assert_eq!(
+            finished_bg.load(Ordering::Acquire),
+            started_bg.load(Ordering::Acquire),
+            "background worker must be joined even when inline worker panics"
+        );
+
+        // 3. Deterministic background panic (`worker_idx == 1`) while inline returns Ok(()).
+        let bg_panicked = AtomicUsize::new(0);
+        let bg_err = run_scoped_workers_indexed(2, 1, "bg panic msg", &|worker_idx| {
+            if worker_idx == 1 {
+                bg_panicked.fetch_add(1, Ordering::AcqRel);
+                panic!("deterministic background worker panic");
+            }
+            Ok(())
+        });
+        if bg_panicked.load(Ordering::Acquire) > 0 {
+            let err = bg_err.expect_err("background worker panic must return InternalError");
+            assert!(
+                matches!(err, LimboError::InternalError(ref msg) if msg == "bg panic msg"),
+                "unexpected bg panic error: {err:?}"
+            );
+        }
     }
 }

@@ -89,8 +89,11 @@ use crate::postgres::session::{
     Config as PgSessionConfig, Copy as PgCopy, Flow, Session as PgSession, Statements, TxStatus,
     WaitLimits,
 };
-use crate::postgres::shm::{PgShmServing, serve_pg_shm};
-use crate::postgres::unix::{DEFAULT_PG_PORT, PgUnixServing, serve_pg_unix};
+use crate::postgres::shm::{PgShmServing, PreparedPgShm, prepare_pg_shm, serve_prepared_pg_shm};
+use crate::postgres::unix::{
+    DEFAULT_PG_PORT, PgUnixServing, check_socket_path_available, preflight_pg_unix_dir,
+    serve_pg_unix,
+};
 use crate::postgres::wire::{self, PgError};
 use crate::replication::ReplicaHandle;
 #[cfg(feature = "cli")]
@@ -121,6 +124,11 @@ const TLS_RECORD_CHUNK: usize = 16_384;
 /// `F_FULLFSYNC` without slowing down normal startup or loosening per-request `spec.deadline`.
 const STARTUP_OPEN_BUDGET: Duration = Duration::from_secs(120);
 
+/// Bounded read limit for `<data_dir>/daemon.lock`: Amphora writes `pid=<u32>\n` (at most 15
+/// bytes); capping reads to one storage page (`Versioned` `PAGE_SIZE`, 4,096 B) accommodates any
+/// single-page pre-existing lock marker while bounding startup memory (`CLAUDE.md §2`).
+const DAEMON_LOCK_MAX_BYTES: usize = amphora_engine::storage::versioned::page::PAGE_SIZE;
+
 /// Typed startup configuration refusal returned by [`Daemon::start`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DaemonStartError {
@@ -135,6 +143,13 @@ pub enum DaemonStartError {
         "the versioned SQLite engine serves a standalone node only; a replicated node serves its group's store"
     )]
     VersionedRequiresStandalone,
+    /// Pre-existing `<data_dir>/daemon.lock` exceeds the single-page [`DAEMON_LOCK_MAX_BYTES`]
+    /// lock-record bound (`CLAUDE.md §2`).
+    #[error(
+        "daemon lock {} exceeds the {limit}-byte single-page lock-record limit",
+        path.display()
+    )]
+    LockFileTooLarge { path: PathBuf, limit: usize },
 }
 
 /// Default PG role name for zero-config loopback `amphora start`.
@@ -1430,6 +1445,55 @@ fn same_lock_file_identity(_file: &std::fs::File, _lock_path: &Path) -> std::io:
     Ok(true)
 }
 
+fn read_bounded_lock_bytes(
+    file: &mut std::fs::File,
+    lock_path: &Path,
+) -> Result<Vec<u8>, LockAcquireError> {
+    let limit = u64::try_from(DAEMON_LOCK_MAX_BYTES).unwrap_or(u64::MAX);
+    file.seek(SeekFrom::Start(0)).map_err(|err| {
+        LockAcquireError::Other(
+            anyhow::Error::new(err).context(format!("seeking daemon lock {}", lock_path.display())),
+        )
+    })?;
+    let mut bytes = Vec::new();
+    Read::by_ref(file)
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            LockAcquireError::Other(
+                anyhow::Error::new(err)
+                    .context(format!("reading daemon lock {}", lock_path.display())),
+            )
+        })?;
+    if bytes.len() > DAEMON_LOCK_MAX_BYTES {
+        return Err(LockAcquireError::Other(
+            DaemonStartError::LockFileTooLarge {
+                path: lock_path.to_path_buf(),
+                limit: DAEMON_LOCK_MAX_BYTES,
+            }
+            .into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_bounded_lock_owner(lock_path: &Path) -> String {
+    let limit = u64::try_from(DAEMON_LOCK_MAX_BYTES).unwrap_or(u64::MAX);
+    let Ok(file) = std::fs::File::open(lock_path) else {
+        return "active process".to_owned();
+    };
+    let mut bytes = Vec::new();
+    if file.take(limit).read_to_end(&mut bytes).is_err() {
+        return "active process".to_owned();
+    }
+    let owner = String::from_utf8_lossy(&bytes).trim().to_owned();
+    if owner.is_empty() {
+        "active process".to_owned()
+    } else {
+        owner
+    }
+}
+
 impl AcquiredLock {
     fn acquire(data_dir: &Path, until: Instant) -> Result<Self, LockAcquireError> {
         let lock_path = data_dir.join("daemon.lock");
@@ -1493,25 +1557,11 @@ impl AcquiredLock {
                             lock_path.display()
                         )));
                     }
-                    let prior_bytes =
-                        if created_by_us {
-                            None
-                        } else {
-                            let mut bytes = Vec::new();
-                            file.seek(SeekFrom::Start(0)).map_err(|err| {
-                                LockAcquireError::Other(anyhow::Error::new(err).context(format!(
-                                    "seeking daemon lock {}",
-                                    lock_path.display()
-                                )))
-                            })?;
-                            file.read_to_end(&mut bytes).map_err(|err| {
-                                LockAcquireError::Other(anyhow::Error::new(err).context(format!(
-                                    "reading daemon lock {}",
-                                    lock_path.display()
-                                )))
-                            })?;
-                            Some(bytes)
-                        };
+                    let prior_bytes = if created_by_us {
+                        None
+                    } else {
+                        Some(read_bounded_lock_bytes(&mut file, &lock_path)?)
+                    };
                     return Ok(Self {
                         lock: DaemonLock { file },
                         path: lock_path,
@@ -1520,11 +1570,7 @@ impl AcquiredLock {
                     });
                 }
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    let owner = std::fs::read_to_string(&lock_path)
-                        .ok()
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "active process".to_owned());
+                    let owner = read_bounded_lock_owner(&lock_path);
                     return Err(LockAcquireError::AlreadyOwned(anyhow!(
                         "data directory {} is already owned by another running amphora daemon ({owner})",
                         data_dir.display()
@@ -1539,12 +1585,23 @@ impl AcquiredLock {
         }
     }
 
-    fn write_pid(&mut self) {
-        let _ = self.lock.file.seek(SeekFrom::Start(0));
-        let _ = self.lock.file.set_len(0);
-        let _ = writeln!(self.lock.file, "pid={}", std::process::id());
-        let _ = self.lock.file.flush();
+    fn write_pid(&mut self) -> anyhow::Result<()> {
         self.modified = true;
+        self.lock
+            .file
+            .seek(SeekFrom::Start(0))
+            .with_context(|| format!("seeking daemon lock {}", self.path.display()))?;
+        self.lock
+            .file
+            .set_len(0)
+            .with_context(|| format!("truncating daemon lock {}", self.path.display()))?;
+        writeln!(self.lock.file, "pid={}", std::process::id())
+            .with_context(|| format!("writing daemon lock {}", self.path.display()))?;
+        self.lock
+            .file
+            .flush()
+            .with_context(|| format!("flushing daemon lock {}", self.path.display()))?;
+        Ok(())
     }
 
     fn rollback(mut self) {
@@ -2721,36 +2778,78 @@ pub(crate) async fn handle_local_connection(local: LocalStream, ctx: Arc<DaemonC
 // Daemon handle & startup / graceful shutdown
 // -----------------------------------------------------------------------------
 
-fn load_or_create_secret(data_dir: &Path) -> anyhow::Result<Vec<u8>> {
-    let path = data_dir.join("secret");
-    if path.exists() {
-        let mut bytes = std::fs::read(&path)
-            .with_context(|| format!("reading cluster secret {}", path.display()))?;
-        while bytes.last().is_some_and(u8::is_ascii_whitespace) {
-            bytes.pop();
+enum PreparedSecret {
+    Existing(Vec<u8>),
+    Generated { path: PathBuf, bytes: Vec<u8> },
+}
+
+impl PreparedSecret {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Existing(bytes) | Self::Generated { bytes, .. } => bytes,
         }
-        ensure!(
-            bytes.len() >= SECRET_MIN,
-            "{} must hold at least {SECRET_MIN} bytes",
-            path.display()
-        );
-        return Ok(bytes);
     }
-    let mut raw = [0u8; SECRET_MIN];
-    getrandom::fill(&mut raw).map_err(|e| anyhow!("generating secret: {e}"))?;
-    let mut hex = String::with_capacity(SECRET_MIN.saturating_mul(2));
-    for b in raw {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
+}
+
+fn prepare_secret(data_dir: &Path) -> anyhow::Result<PreparedSecret> {
+    let path = data_dir.join("secret");
+    match std::fs::File::open(&path) {
+        Ok(file) => {
+            let limit = u64::try_from(LINE_MAX).unwrap_or(u64::MAX);
+            let mut bytes = Vec::new();
+            file.take(limit.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .with_context(|| format!("reading cluster secret {}", path.display()))?;
+            ensure!(
+                bytes.len() <= LINE_MAX,
+                "{} exceeds {LINE_MAX} bytes",
+                path.display()
+            );
+            while bytes.last().is_some_and(u8::is_ascii_whitespace) {
+                bytes.pop();
+            }
+            ensure!(
+                bytes.len() >= SECRET_MIN,
+                "{} must hold at least {SECRET_MIN} bytes",
+                path.display()
+            );
+            Ok(PreparedSecret::Existing(bytes))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut raw = [0u8; SECRET_MIN];
+            getrandom::fill(&mut raw).map_err(|e| anyhow!("generating secret: {e}"))?;
+            let mut hex = String::with_capacity(SECRET_MIN.saturating_mul(2));
+            for b in raw {
+                use std::fmt::Write as _;
+                let _ = write!(hex, "{b:02x}");
+            }
+            Ok(PreparedSecret::Generated {
+                path,
+                bytes: hex.into_bytes(),
+            })
+        }
+        Err(err) => Err(err).with_context(|| format!("reading cluster secret {}", path.display())),
     }
-    std::fs::write(&path, hex.as_bytes())
+}
+
+fn persist_secret(secret: &PreparedSecret, cleanup: &mut StartupCleanup) -> anyhow::Result<()> {
+    let PreparedSecret::Generated { path, bytes } = secret else {
+        return Ok(());
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("writing cluster secret {}", path.display()))?;
+    cleanup.record_file(path.clone());
+    file.write_all(bytes)
         .with_context(|| format!("writing cluster secret {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
-    Ok(hex.into_bytes())
+    Ok(())
 }
 
 fn prepare_local_socket_path(path: &Path, deadline: Duration) -> anyhow::Result<()> {
@@ -2840,12 +2939,17 @@ struct Opened<S> {
 }
 
 /// Opens `state.db` on the store's [`Database`]: replicated, or a single local voter.
-fn open_records(spec: &ServerSpec, until: Instant) -> anyhow::Result<Opened<Arc<Database>>> {
+fn open_records(
+    spec: &ServerSpec,
+    until: Instant,
+    cleanup: &mut StartupCleanup,
+) -> anyhow::Result<Opened<Arc<Database>>> {
     let state_db = spec.data_dir.join("state.db");
     let raft_log = spec.data_dir.join("raft.log");
     let (db, node_id, peer_ids, peer_addrs, peer_members) = match &spec.cluster {
         ClusterMode::SingleVoterLocal => {
             let db = if raft_log.exists() {
+                cleanup.record_replicated_pair(&state_db, &raft_log);
                 let replica_cfg = ReplicaConfig {
                     node_id: 1,
                     voters: vec![1],
@@ -2866,6 +2970,7 @@ fn open_records(spec: &ServerSpec, until: Instant) -> anyhow::Result<Opened<Arc<
                 }
                 opened
             } else {
+                cleanup.record_legacy_store(&state_db);
                 Database::open(&state_db, until)
                     .map_err(|e| anyhow!("opening database {}: {e:?}", state_db.display()))?
             };
@@ -2879,6 +2984,7 @@ fn open_records(spec: &ServerSpec, until: Instant) -> anyhow::Result<Opened<Arc<
             quorum_guard,
             ..
         } => {
+            cleanup.record_replicated_pair(&state_db, &raft_log);
             let learners = if voters.contains(node_id) {
                 Vec::new()
             } else {
@@ -2953,6 +3059,7 @@ fn versioned_dir_present(dir: &Path) -> anyhow::Result<bool> {
 fn open_sqlite(
     spec: &ServerSpec,
     _until: Instant,
+    cleanup: &mut StartupCleanup,
 ) -> anyhow::Result<Opened<Arc<SqliteVersionedDb>>> {
     ensure!(
         matches!(spec.cluster, ClusterMode::SingleVoterLocal),
@@ -2960,6 +3067,7 @@ fn open_sqlite(
     );
     let state_db = spec.data_dir.join("state.db");
     let versioned_dir = versioned_dir_of(&state_db);
+    cleanup.record_versioned_db(&state_db);
     if !versioned_dir_present(&versioned_dir)? {
         let raft_log = spec.data_dir.join("raft.log");
         let has_state_db = state_db
@@ -2973,7 +3081,7 @@ fn open_sqlite(
             "{} holds the store's state; versioned storage serves only a new folder or one already on versioned storage",
             spec.data_dir.display()
         );
-        std::fs::create_dir_all(&versioned_dir)
+        std::fs::create_dir(&versioned_dir)
             .with_context(|| format!("creating {}", versioned_dir.display()))?;
         sync_dir(&spec.data_dir)?;
     }
@@ -3054,243 +3162,157 @@ fn create_missing_dirs(target: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(created)
 }
 
-fn matches_db_prefix(name: &std::ffi::OsStr, stem: &std::ffi::OsStr) -> bool {
-    let name_bytes = name.as_encoded_bytes();
-    let stem_bytes = stem.as_encoded_bytes();
-    name_bytes == stem_bytes
-        || (name_bytes.starts_with(stem_bytes) && name_bytes.get(stem_bytes.len()) == Some(&b'-'))
+/// One filesystem artifact positively owned by this locked startup attempt (`REV-MAIN-L131-L133`
+/// P2 #2, P3 #1, P3 #6).
+enum OwnedArtifact {
+    /// A single file or socket created by this attempt (removed via `remove_file`).
+    File(PathBuf),
+    /// A single directory created by this attempt (removed via non-recursive `remove_dir` once
+    /// recorded children are removed, never deleting unrecorded files).
+    EmptyDir(PathBuf),
 }
 
-struct DirSnapshot {
-    dir: PathBuf,
-    name_prefix: Option<std::ffi::OsString>,
-    preexisting: std::collections::HashSet<PathBuf>,
-    recursive: bool,
-}
-
-impl DirSnapshot {
-    fn capture(
-        dir: &Path,
-        name_prefix: Option<std::ffi::OsString>,
-        recursive: bool,
-        protected: Option<&str>,
-    ) -> anyhow::Result<Self> {
-        let mut preexisting = std::collections::HashSet::new();
-        if let Some(name) = protected {
-            preexisting.insert(PathBuf::from(name));
-        }
-        let mut stack = vec![PathBuf::new()];
-        while let Some(rel_dir) = stack.pop() {
-            let full_dir = if rel_dir.as_os_str().is_empty() {
-                dir.to_path_buf()
-            } else {
-                dir.join(&rel_dir)
-            };
-            let iter = std::fs::read_dir(&full_dir)
-                .with_context(|| format!("reading storage directory {}", full_dir.display()))?;
-            for entry in iter {
-                let entry = entry
-                    .with_context(|| format!("reading storage directory {}", full_dir.display()))?;
-                let file_name = entry.file_name();
-                if rel_dir.as_os_str().is_empty()
-                    && let Some(prefix) = &name_prefix
-                    && !matches_db_prefix(&file_name, prefix)
-                {
-                    continue;
-                }
-                let rel = if rel_dir.as_os_str().is_empty() {
-                    PathBuf::from(&file_name)
-                } else {
-                    rel_dir.join(&file_name)
-                };
-                let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
-                preexisting.insert(rel.clone());
-                if recursive && is_dir {
-                    stack.push(rel);
-                }
-            }
-        }
-        Ok(Self {
-            dir: dir.to_path_buf(),
-            name_prefix,
-            preexisting,
-            recursive,
-        })
-    }
-
-    fn unwind(&self) {
-        let mut stack = vec![PathBuf::new()];
-        while let Some(rel_dir) = stack.pop() {
-            let full_dir = if rel_dir.as_os_str().is_empty() {
-                self.dir.clone()
-            } else {
-                self.dir.join(&rel_dir)
-            };
-            let Ok(iter) = std::fs::read_dir(&full_dir) else {
-                continue;
-            };
-            for entry in iter.flatten() {
-                let file_name = entry.file_name();
-                if rel_dir.as_os_str().is_empty()
-                    && let Some(prefix) = &self.name_prefix
-                    && !matches_db_prefix(&file_name, prefix)
-                {
-                    continue;
-                }
-                let rel = if rel_dir.as_os_str().is_empty() {
-                    PathBuf::from(&file_name)
-                } else {
-                    rel_dir.join(&file_name)
-                };
-                let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
-                if !self.preexisting.contains(&rel) {
-                    let path = entry.path();
-                    if is_dir {
-                        let _ = std::fs::remove_dir_all(&path);
-                    } else {
-                        let _ = std::fs::remove_file(&path);
-                    }
-                } else if self.recursive && is_dir {
-                    stack.push(rel);
-                }
-            }
-        }
-    }
-}
-
-/// Owns the exclusive [`DaemonLock`] for the duration of `Daemon::launch` and unwinds only
-/// artifacts created by this locked attempt if startup fails (`REV-L125-L127` P2 #3,
-/// `REV-MAIN-L128-L130` P1 & P2).
+/// Owns the exclusive [`DaemonLock`] for the duration of `Daemon::launch` and unwinds ONLY
+/// artifacts positively recorded as created by this locked attempt if startup fails
+/// (`REV-L125-L127` P2 #3, `REV-MAIN-L128-L130` P1 & P2, `REV-MAIN-L131-L133` P2 #2, P3 #1, P3 #6).
 ///
-/// Exclusive ownership is acquired BEFORE any snapshot or cleanup authority is granted, and
-/// `DaemonLock` stays held until after all storage artifacts are removed, so a refused concurrent
-/// starter can never unlink another daemon's files or directory.
+/// Exclusive ownership is acquired BEFORE any storage or socket creation, `DaemonLock` stays held
+/// until after all recorded storage artifacts are removed, and rollback never walks directory
+/// trees or calls `remove_dir_all`.
 struct StartupCleanup {
     lock: Option<AcquiredLock>,
-    created_dirs: Vec<PathBuf>,
-    watched_dirs: Vec<DirSnapshot>,
+    created_data_dirs: Vec<PathBuf>,
+    artifacts: Vec<OwnedArtifact>,
     armed: bool,
 }
 
 impl StartupCleanup {
-    fn acquire_and_capture(
-        spec: &ServerSpec,
-        serves_pg: bool,
-        selected_pg_path: Option<&Path>,
-        until: Instant,
-    ) -> anyhow::Result<Self> {
-        let created_dirs = create_missing_dirs(&spec.data_dir)?;
-        let acquired = match AcquiredLock::acquire(&spec.data_dir, until) {
+    fn acquire(data_dir: &Path, until: Instant) -> anyhow::Result<Self> {
+        let created_data_dirs = create_missing_dirs(data_dir)?;
+        let acquired = match AcquiredLock::acquire(data_dir, until) {
             Ok(lock) => lock,
             Err(LockAcquireError::AlreadyOwned(err)) => {
                 // Another daemon owns `data_dir`; leave the directory and its lockfile untouched.
                 return Err(err);
             }
             Err(LockAcquireError::Other(err)) => {
-                for made in created_dirs.iter().rev() {
+                for made in created_data_dirs.iter().rev() {
                     let _ = std::fs::remove_dir(made);
                 }
                 return Err(err);
             }
         };
 
-        let mut guard = Self {
+        Ok(Self {
             lock: Some(acquired),
-            created_dirs,
-            watched_dirs: Vec::new(),
+            created_data_dirs,
+            artifacts: Vec::new(),
             armed: true,
-        };
-        guard.capture_watched_dirs(spec, serves_pg, selected_pg_path)?;
-        Ok(guard)
+        })
     }
 
-    fn capture_watched_dirs(
-        &mut self,
-        spec: &ServerSpec,
-        serves_pg: bool,
-        selected_pg_path: Option<&Path>,
-    ) -> anyhow::Result<()> {
-        let canonical_data_dir =
-            std::fs::canonicalize(&spec.data_dir).unwrap_or_else(|_| spec.data_dir.clone());
-        self.watched_dirs.push(DirSnapshot::capture(
-            &spec.data_dir,
-            None,
-            false,
-            Some("daemon.lock"),
-        )?);
+    fn record_file(&mut self, path: PathBuf) {
+        self.artifacts.push(OwnedArtifact::File(path));
+    }
 
-        let mut db_paths = Vec::new();
-        let state_db = spec.data_dir.join("state.db");
-        if let Ok(resolved) = resolved_path(&state_db) {
-            db_paths.push(resolved);
+    fn record_empty_dir(&mut self, path: PathBuf) {
+        self.artifacts.push(OwnedArtifact::EmptyDir(path));
+    }
+
+    fn record_absent_file(&mut self, path: PathBuf) {
+        if matches!(
+            std::fs::symlink_metadata(&path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        ) {
+            self.record_file(path);
         }
-        db_paths.push(state_db);
+    }
 
-        let raft_log = spec.data_dir.join("raft.log");
-        if let Ok(resolved) = resolved_path(&raft_log) {
-            db_paths.push(resolved);
+    fn record_absent_empty_dir(&mut self, path: PathBuf) {
+        if matches!(
+            std::fs::symlink_metadata(&path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        ) {
+            self.record_empty_dir(path);
         }
+    }
 
-        if serves_pg {
-            let pg_db = spec.data_dir.join("postgres.db");
-            if let Some(selected) = selected_pg_path {
-                db_paths.push(selected.to_path_buf());
-            }
-            if let Ok(resolved) = resolved_path(&pg_db) {
-                db_paths.push(resolved);
-            }
-            db_paths.push(pg_db);
+    fn record_sidecar_client(&mut self, db_path: &Path) {
+        let resolved = resolved_path(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+        let mut sidecar = resolved.as_os_str().to_os_string();
+        sidecar.push(".client");
+        let sidecar_dir = PathBuf::from(sidecar);
+        // Push directory BEFORE its known files so LIFO rollback removes files before `remove_dir`.
+        self.record_absent_empty_dir(sidecar_dir.clone());
+        self.record_absent_file(sidecar_dir.join("database-owner"));
+        self.record_absent_file(sidecar_dir.join("owner"));
+    }
 
-            let pg_log = spec.data_dir.join("postgres-raft.log");
-            if let Ok(resolved) = resolved_path(&pg_log) {
-                db_paths.push(resolved);
+    fn record_versioned_db(&mut self, db_path: &Path) {
+        let vdir = versioned_dir_of(db_path);
+        // Push directory BEFORE its known files so LIFO rollback removes files before `remove_dir`.
+        self.record_absent_empty_dir(vdir.clone());
+        for name in [
+            "data",
+            "journal",
+            "journal-next",
+            "spill",
+            "CURRENT",
+            "CURRENT.tmp",
+        ] {
+            self.record_absent_file(vdir.join(name));
+        }
+        let lanes = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        for lane in 0..lanes {
+            self.record_absent_file(vdir.join(format!("redo-{lane}-0")));
+            self.record_absent_file(vdir.join(format!("redo-{lane}-1")));
+        }
+    }
+
+    fn record_legacy_store(&mut self, db_path: &Path) {
+        let resolved = resolved_path(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+        self.record_absent_file(db_path.to_path_buf());
+        for log in crate::db::log_paths(db_path) {
+            self.record_absent_file(log);
+        }
+        if resolved != db_path {
+            self.record_absent_file(resolved.clone());
+            for log in crate::db::log_paths(&resolved) {
+                self.record_absent_file(log);
             }
         }
+        self.record_sidecar_client(&resolved);
+    }
 
-        let mut seen_versioned: std::collections::HashSet<PathBuf> =
-            std::collections::HashSet::new();
-        let mut seen_external: std::collections::HashSet<(PathBuf, std::ffi::OsString)> =
-            std::collections::HashSet::new();
+    fn record_replicated_pair(&mut self, db_path: &Path, log_path: &Path) {
+        let resolved_db = resolved_path(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+        let resolved_log = resolved_path(log_path).unwrap_or_else(|_| log_path.to_path_buf());
+        self.record_versioned_db(&resolved_db);
+        self.record_sidecar_client(&resolved_db);
+        self.record_absent_file(log_path.to_path_buf());
+        if resolved_log != log_path {
+            self.record_absent_file(resolved_log.clone());
+        }
+        self.record_sidecar_client(&resolved_log);
+    }
 
-        for db_path in &db_paths {
-            let vdir = versioned_dir_of(db_path);
-            if std::fs::metadata(&vdir).is_ok_and(|m| m.is_dir()) {
-                let canon_vdir = std::fs::canonicalize(&vdir).unwrap_or_else(|_| vdir.clone());
-                if seen_versioned.insert(canon_vdir) {
-                    self.watched_dirs
-                        .push(DirSnapshot::capture(&vdir, None, true, None)?);
+    fn write_pid(&mut self) -> anyhow::Result<()> {
+        match self.lock.as_mut() {
+            Some(lock) => lock.write_pid(),
+            None => bail!("daemon lock missing when writing PID"),
+        }
+    }
+
+    fn rollback_storage(&mut self) {
+        while let Some(artifact) = self.artifacts.pop() {
+            match artifact {
+                OwnedArtifact::File(path) => {
+                    let _ = std::fs::remove_file(&path);
+                }
+                OwnedArtifact::EmptyDir(dir) => {
+                    let _ = std::fs::remove_dir(&dir);
                 }
             }
-            if let (Some(parent), Some(stem)) = (db_path.parent(), db_path.file_name())
-                && !parent.as_os_str().is_empty()
-                && std::fs::metadata(parent).is_ok_and(|m| m.is_dir())
-            {
-                let canon_parent =
-                    std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-                if canon_parent != canonical_data_dir
-                    && seen_external.insert((canon_parent, stem.to_os_string()))
-                {
-                    self.watched_dirs.push(DirSnapshot::capture(
-                        parent,
-                        Some(stem.to_os_string()),
-                        false,
-                        None,
-                    )?);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn write_pid(&mut self) {
-        if let Some(lock) = self.lock.as_mut() {
-            lock.write_pid();
-        }
-    }
-
-    fn rollback_storage(&self) {
-        for snap in self.watched_dirs.iter().rev() {
-            snap.unwind();
         }
     }
 
@@ -3312,15 +3334,21 @@ impl Drop for StartupCleanup {
         if let Some(lock) = self.lock.take() {
             lock.rollback();
         }
-        for dir in self.created_dirs.iter().rev() {
+        for dir in self.created_data_dirs.iter().rev() {
             let _ = std::fs::remove_dir(dir);
         }
     }
 }
 
-/// Probes all configured explicit TCP ports and any active local owner socket before mutating
-/// storage or `daemon.lock` contents (`REV-MAIN-L128-L130` P2).
-fn preflight_listeners(spec: &ServerSpec) -> anyhow::Result<()> {
+/// Validates every configured TCP, PG Unix, PG shared-memory, and local-owner listener BEFORE
+/// opening writable storage (`REV-MAIN-L128-L130` P2, `REV-MAIN-L131-L133` P2 #1). Retains any
+/// bound [`PreparedPgShm`] listener across storage open so drop unlinks only its bound inode.
+fn preflight_listeners(
+    spec: &ServerSpec,
+    pg_local: &PgLocal,
+    cleanup: &mut StartupCleanup,
+) -> anyhow::Result<Option<PreparedPgShm>> {
+    // 1. Validate all configured TCP addresses (both explicit and ephemeral ports).
     let mut held = Vec::new();
     for (label, maybe_addr) in [
         ("PG", spec.pg_listen),
@@ -3330,23 +3358,80 @@ fn preflight_listeners(spec: &ServerSpec) -> anyhow::Result<()> {
         let Some(addr) = maybe_addr else {
             continue;
         };
-        if addr.port() == 0 {
-            continue;
-        }
         let listener = std::net::TcpListener::bind(addr)
             .map_err(|e| anyhow!("binding {label} listener on {addr}: {e}"))?;
-        held.push(listener);
+        if addr.port() != 0 {
+            held.push(listener);
+        }
     }
-    if let Some(endpoint) = &spec.local_owner
-        && endpoint.path.exists()
-        && LocalOwnerClient::connect(&endpoint.path, spec.deadline).is_ok()
-    {
-        bail!(
-            "another amphora owner is already listening on {}",
-            endpoint.path.display()
-        );
+
+    // 2. Validate PG Unix domain socket directory, OS `sun_path` length, target availability,
+    //    and real socket bindability before opening storage.
+    if let Some(dir) = &pg_local.unix_dir {
+        let fixed_port = match spec.pg_listen {
+            Some(addr) if addr.port() != 0 => Some(addr.port()),
+            Some(_) => None,
+            None => Some(DEFAULT_PG_PORT),
+        };
+        preflight_pg_unix_dir(dir, fixed_port, &mut |made| cleanup.record_empty_dir(made))?;
     }
-    Ok(())
+
+    // 3. Validate local owner socket endpoint before opening storage.
+    if let Some(endpoint) = &spec.local_owner {
+        #[cfg(unix)]
+        {
+            std::os::unix::net::SocketAddr::from_pathname(&endpoint.path).with_context(|| {
+                format!(
+                    "invalid local owner socket path {}",
+                    endpoint.path.display()
+                )
+            })?;
+        }
+        if let Some(parent) = endpoint.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            for made in create_missing_dirs(parent)? {
+                cleanup.record_empty_dir(made);
+            }
+        }
+        match std::fs::symlink_metadata(&endpoint.path) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                bail!(
+                    "local owner socket path {} is a directory",
+                    endpoint.path.display()
+                );
+            }
+            Ok(_) => {
+                if LocalOwnerClient::connect(&endpoint.path, spec.deadline).is_ok() {
+                    bail!(
+                        "another amphora owner is already listening on {}",
+                        endpoint.path.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "inspecting local owner socket path {}",
+                        endpoint.path.display()
+                    )
+                });
+            }
+        }
+    }
+
+    // 4. Read-only validate PG shared-memory path before claiming/binding it.
+    if let Some(shm_path) = &pg_local.shm {
+        check_socket_path_available(shm_path)?;
+    }
+    drop(held);
+
+    // 5. Retain bound PG shared-memory listener once all read-only listener checks succeed.
+    match &pg_local.shm {
+        Some(shm_path) => Ok(Some(prepare_pg_shm(shm_path)?)),
+        None => Ok(None),
+    }
 }
 
 /// Pre-validates every enabled storage path for `Daemon::start` before creating `data_dir`,
@@ -3516,10 +3601,10 @@ impl Daemon<Arc<SqliteVersionedDb>> {
 
 impl<S> Daemon<S> {
     fn launch(
-        spec: ServerSpec,
+        mut spec: ServerSpec,
         pg_local: PgLocal,
         prevalidate: impl FnOnce(&ServerSpec, bool) -> anyhow::Result<Option<PathBuf>>,
-        open: impl FnOnce(&ServerSpec, Instant) -> anyhow::Result<Opened<S>>,
+        open: impl FnOnce(&ServerSpec, Instant, &mut StartupCleanup) -> anyhow::Result<Opened<S>>,
     ) -> anyhow::Result<Self> {
         if let Some(pg_addr) = spec.pg_listen
             && !pg_addr.ip().is_loopback()
@@ -3537,43 +3622,22 @@ impl<S> Daemon<S> {
         let serves_pg =
             spec.pg_listen.is_some() || pg_local.unix_dir.is_some() || pg_local.shm.is_some();
         let selected_pg_path = prevalidate(&spec, serves_pg)?;
-        let until = Instant::now()
-            .checked_add(spec.deadline.max(STARTUP_OPEN_BUDGET))
-            .unwrap_or_else(Instant::now);
-        let mut startup_cleanup = StartupCleanup::acquire_and_capture(
-            &spec,
-            serves_pg,
-            selected_pg_path.as_deref(),
-            until,
-        )?;
-        preflight_listeners(&spec)?;
-        startup_cleanup.write_pid();
-
-        let Opened {
-            handle,
-            storage,
-            node_id,
-            peer_ids,
-            peer_addrs,
-            peer_members,
-        } = open(&spec, until)?;
         let budget = spec.memory();
 
-        let secret = match spec.cluster_secret {
-            Some(s) => {
-                ensure!(
-                    s.len() >= SECRET_MIN,
-                    "cluster secret must be at least {SECRET_MIN} bytes"
-                );
-                s
-            }
-            None => load_or_create_secret(&spec.data_dir)?,
+        // Validate pure/read-only configuration (roles, TLS materials, session gate, runtime
+        // calibration) before opening writable storage.
+        let pg_roles = match spec.pg_roles.take() {
+            Some(roles) => Arc::new(roles),
+            None => Arc::new(StoredRoles::single_user(
+                DEFAULT_PG_USER,
+                DEFAULT_PG_PASSWORD,
+                true,
+            )?),
         };
-
-        let (pg_tls, native_mtls, peer_keys) = match &spec.tls {
+        let (pg_tls, native_mtls, tls_files) = match &spec.tls {
             Some(paths) => {
                 let pg_tls = PgTls::from_pem_files(&paths.cert, &paths.key)?;
-                let (native_mtls, peer_keys) = match &paths.roots {
+                let (native_mtls, tls_files) = match &paths.roots {
                     Some(roots) => {
                         let files = TlsFiles {
                             cert: paths.cert.clone(),
@@ -3581,23 +3645,13 @@ impl<S> Daemon<S> {
                             roots: roots.clone(),
                         };
                         let mtls = NativeMtls::from_files(&files)?;
-                        let keys = Keys::from_tls_files(secret, &files)?;
-                        (Some(mtls), keys)
+                        (Some(mtls), Some(files))
                     }
-                    None => (None, Keys::plain(secret)),
+                    None => (None, None),
                 };
-                (Some(pg_tls), native_mtls, peer_keys)
+                (Some(pg_tls), native_mtls, tls_files)
             }
-            None => (None, None, Keys::plain(secret)),
-        };
-
-        let pg_roles = match spec.pg_roles {
-            Some(roles) => Arc::new(roles),
-            None => Arc::new(StoredRoles::single_user(
-                DEFAULT_PG_USER,
-                DEFAULT_PG_PASSWORD,
-                true,
-            )?),
+            None => (None, None, None),
         };
 
         let shard_count = spec.cores.unwrap_or_else(|| {
@@ -3629,6 +3683,35 @@ impl<S> Daemon<S> {
             .saturating_mul(2)
             .saturating_add(16)
             .min(fd_half.saturating_add(16));
+        let rt_config = runtime_config(shard_count, tasks_per_shard)?;
+        let mut mock_nonce = [0u8; 32];
+        getrandom::fill(&mut mock_nonce).map_err(|e| anyhow!("mock nonce: {e}"))?;
+
+        let until = Instant::now()
+            .checked_add(spec.deadline.max(STARTUP_OPEN_BUDGET))
+            .unwrap_or_else(Instant::now);
+        let mut startup_cleanup = StartupCleanup::acquire(&spec.data_dir, until)?;
+
+        let prepared_secret = match &spec.cluster_secret {
+            Some(s) => PreparedSecret::Existing(s.clone()),
+            None => prepare_secret(&spec.data_dir)?,
+        };
+        let peer_keys = match &tls_files {
+            Some(files) => Keys::from_tls_files(prepared_secret.bytes().to_vec(), files)?,
+            None => Keys::plain(prepared_secret.bytes().to_vec()),
+        };
+
+        let prepared_shm = preflight_listeners(&spec, &pg_local, &mut startup_cleanup)?;
+        persist_secret(&prepared_secret, &mut startup_cleanup)?;
+
+        let Opened {
+            handle,
+            storage,
+            node_id,
+            peer_ids,
+            peer_addrs,
+            peer_members,
+        } = open(&spec, until, &mut startup_cleanup)?;
 
         let (pg_runtime, pg_db_path) = if serves_pg {
             let path = selected_pg_path.unwrap_or_else(|| spec.data_dir.join("postgres.db"));
@@ -3642,6 +3725,7 @@ impl<S> Daemon<S> {
                     ..
                 } => {
                     let pg_log = spec.data_dir.join("postgres-raft.log");
+                    startup_cleanup.record_replicated_pair(&path, &pg_log);
                     let learners = if voters.contains(node_id) {
                         Vec::new()
                     } else {
@@ -3671,6 +3755,7 @@ impl<S> Daemon<S> {
                     })?
                 }
                 ClusterMode::SingleVoterLocal => {
+                    startup_cleanup.record_versioned_db(&path);
                     PgRuntime::open(&path, &budget, session_limit, require_tls)?
                 }
             };
@@ -3679,13 +3764,10 @@ impl<S> Daemon<S> {
             (None, None)
         };
 
-        let rt_config = runtime_config(shard_count, tasks_per_shard)?;
         let runtime = Runtime::start(&rt_config)
             .map_err(|e| anyhow!("starting hyper-rt daemon runtime: {e}"))?;
 
         let pool = DbExecutorPool::new(shard_count, session_limit.saturating_mul(4));
-        let mut mock_nonce = [0u8; 32];
-        getrandom::fill(&mut mock_nonce).map_err(|e| anyhow!("mock nonce: {e}"))?;
         let ctx = Arc::new(DaemonContext {
             storage,
             pg_runtime,
@@ -3778,16 +3860,17 @@ impl<S> Daemon<S> {
             None => None,
         };
 
-        let pg_shm_serving = match pg_local.shm {
-            Some(path) => {
+        let pg_shm_serving = match prepared_shm {
+            Some(prepared) => {
                 let conn_budget = ConnectionBudget::new(conn_budget_cap)
                     .map_err(|e| anyhow!("PG shared-memory connection budget: {e}"))?;
                 let handler_ctx = Arc::clone(&ctx);
                 let rings = Arc::clone(&ctx.budget);
-                let serving = serve_pg_shm(&runtime, &path, rings, conn_budget, move |stream| {
-                    let transport = PgTransport::Shm(Box::new(stream));
-                    handle_pg_transport(transport, None, false, Arc::clone(&handler_ctx))
-                })?;
+                let serving =
+                    serve_prepared_pg_shm(&runtime, prepared, rings, conn_budget, move |stream| {
+                        let transport = PgTransport::Shm(Box::new(stream));
+                        handle_pg_transport(transport, None, false, Arc::clone(&handler_ctx))
+                    })?;
                 Some(serving)
             }
             None => None,
@@ -3838,6 +3921,7 @@ impl<S> Daemon<S> {
             Some(endpoint) => {
                 prepare_local_socket_path(&endpoint.path, spec.deadline)?;
                 spawn_local_listener(&runtime, &endpoint.path, backlog, &ctx)?;
+                startup_cleanup.record_file(endpoint.path.clone());
                 Some(endpoint.path)
             }
             None => None,
@@ -3982,6 +4066,9 @@ impl<S> Daemon<S> {
                 .map_err(|e| anyhow!("spawning signal loop: {e}"))?;
         }
 
+        // Publish our PID into `daemon.lock` as the last fallible transition so any earlier
+        // startup refusal leaves pre-existing `daemon.lock` bytes completely untouched.
+        startup_cleanup.write_pid()?;
         ctx.lifecycle.mark_ready();
         let daemon_lock = startup_cleanup.disarm_into_lock()?;
 
@@ -8331,29 +8418,58 @@ mod control_tests {
         }
     }
 
-    /// REV-MAIN-L128-L130 P1: `StartupCleanup` keeps `DaemonLock` held through storage rollback
-    /// and restores pre-existing `daemon.lock` bytes before releasing the OS lock.
+    /// REV-MAIN-L128-L130 P1 & REV-MAIN-L131-L133 P2 #2: `StartupCleanup` keeps `DaemonLock`
+    /// held through positive-ownership storage rollback, restores pre-existing `daemon.lock`
+    /// bytes before releasing the OS lock, and preserves unrecorded concurrent sibling files in
+    /// both `state.db-versioned` and external parent directories.
     #[test]
     fn rev_l128_startup_cleanup_holds_lock_until_after_rollback() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
+        let external = dir.path().join("external");
         std::fs::create_dir_all(data.join("state.db-versioned")).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
         std::fs::write(data.join("daemon.lock"), b"pid=0\n").unwrap();
-        let mut spec = ServerSpec::local(data.clone());
-        spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
-        spec.native_listen = None;
-        spec.local_owner = None;
         let until = Instant::now() + Duration::from_secs(5);
 
-        let mut cleanup = StartupCleanup::acquire_and_capture(&spec, true, None, until).unwrap();
-        cleanup.write_pid();
-        std::fs::write(data.join("secret"), b"temp-secret").unwrap();
-        std::fs::write(data.join("state.db-versioned").join("data"), b"temp-db").unwrap();
+        let mut cleanup = StartupCleanup::acquire(&data, until).unwrap();
+        cleanup.write_pid().unwrap();
+        let secret_path = data.join("secret");
+        let versioned_data = data.join("state.db-versioned").join("data");
+        let external_vdir = external.join("postgres.db-versioned");
+        let external_vdata = external_vdir.join("data");
+        cleanup.record_file(secret_path.clone());
+        cleanup.record_versioned_db(&data.join("state.db"));
+        cleanup.record_versioned_db(&external.join("postgres.db"));
 
-        // Storage artifacts are removed while the exclusive lock is still held.
+        std::fs::write(&secret_path, b"temp-secret").unwrap();
+        std::fs::write(&versioned_data, b"temp-db").unwrap();
+        std::fs::create_dir(&external_vdir).unwrap();
+        std::fs::write(&external_vdata, b"temp-pg-db").unwrap();
+
+        // Concurrent unrecorded sibling files in a watched versioned tree and in an external
+        // parent directory sharing the `postgres.db-` stem must NEVER be deleted by rollback.
+        let unrecorded_inside = data.join("state.db-versioned").join("operator-note");
+        let unrecorded_external = external.join("postgres.db-other-writer");
+        std::fs::write(&unrecorded_inside, b"keep-inside").unwrap();
+        std::fs::write(&unrecorded_external, b"keep-external").unwrap();
+
+        // Positively recorded artifacts are removed while the exclusive lock is still held.
         cleanup.rollback_storage();
-        assert!(!data.join("secret").exists());
-        assert!(!data.join("state.db-versioned").join("data").exists());
+        assert!(!secret_path.exists());
+        assert!(!versioned_data.exists());
+        assert!(!external_vdata.exists());
+        assert!(!external_vdir.exists());
+        assert_eq!(
+            std::fs::read(&unrecorded_inside).unwrap(),
+            b"keep-inside",
+            "unrecorded file inside pre-existing versioned dir must stay untouched"
+        );
+        assert_eq!(
+            std::fs::read(&unrecorded_external).unwrap(),
+            b"keep-external",
+            "unrecorded concurrent sibling in external parent dir must stay untouched"
+        );
         assert!(
             matches!(
                 AcquiredLock::acquire(&data, until),
@@ -8368,5 +8484,258 @@ mod control_tests {
         let reacquired = AcquiredLock::acquire(&data, until)
             .expect("lock must be released cleanly once rollback completes");
         drop(reacquired);
+    }
+
+    /// REV-MAIN-L131-L133 P2 #1: refused Store starts (both pre-existing empty `state.db` and
+    /// populated Store with `state.db.client/owner` + externally aliased PG DB) must fail
+    /// listener preflight BEFORE opening writable storage, leaving every file byte-for-byte
+    /// unchanged and immediately retryable.
+    #[test]
+    fn rev_l131_store_refused_start_preserves_empty_and_populated_files() {
+        // Fixture 1: pre-existing empty 0-byte `state.db` under Store engine.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let data = root.join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("state.db"), b"").unwrap();
+            let blocker = root.join("socket-location");
+            std::fs::write(&blocker, b"a regular file").unwrap();
+
+            let mut invalid_dirs = vec![blocker];
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let ro_dir = root.join("ro_socket_dir");
+                std::fs::create_dir_all(&ro_dir).unwrap();
+                std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+                invalid_dirs.push(ro_dir);
+
+                let overlong = root.join("a".repeat(120));
+                invalid_dirs.push(overlong);
+            }
+
+            let before = recursive_inventory(root);
+            for bad_dir in &invalid_dirs {
+                let mut spec = ServerSpec::local(data.clone());
+                spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+                spec.native_listen = None;
+                spec.local_owner = None;
+                spec.cores = Some(1);
+                let pg_local = PgLocal {
+                    unix_dir: Some(bad_dir.clone()),
+                    shm: None,
+                };
+                assert!(
+                    Daemon::start_with_pg_local(spec, pg_local).is_err(),
+                    "invalid pg_unix_dir {} must refuse Store startup",
+                    bad_dir.display()
+                );
+                assert_eq!(
+                    std::fs::metadata(data.join("state.db")).unwrap().len(),
+                    0,
+                    "refused Store startup must not grow empty state.db"
+                );
+                assert_eq!(
+                    recursive_inventory(root),
+                    before,
+                    "refused Store startup for {} must preserve exact inventory",
+                    bad_dir.display()
+                );
+            }
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(
+                    root.join("ro_socket_dir"),
+                    std::fs::Permissions::from_mode(0o700),
+                );
+            }
+
+            // Corrected retry succeeds cleanly.
+            let mut retry = ServerSpec::local(data);
+            retry.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            retry.native_listen = None;
+            retry.local_owner = None;
+            retry.cores = Some(1);
+            let live = Daemon::start(retry).expect("corrected Store retry must succeed");
+            live.shutdown().unwrap();
+        }
+
+        // Fixture 2: populated Store (`state.db` + `state.db.client/owner`) with externally
+        // aliased `postgres.db` and symlinked `daemon.lock` (on Unix).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let data = root.join("node");
+            let physical = root.join("physical");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::create_dir_all(&physical).unwrap();
+
+            #[cfg(unix)]
+            let start_data = {
+                std::fs::write(physical.join("records"), b"").unwrap();
+                std::os::unix::fs::symlink("../physical/records", data.join("postgres.db"))
+                    .unwrap();
+                std::os::unix::fs::symlink("node", root.join("current")).unwrap();
+                let locks = root.join("locks");
+                std::fs::create_dir_all(&locks).unwrap();
+                std::fs::write(locks.join("node.lock"), b"operator lock\n").unwrap();
+                std::os::unix::fs::symlink("../locks/node.lock", data.join("daemon.lock")).unwrap();
+                root.join("current")
+            };
+            #[cfg(not(unix))]
+            let start_data = data.clone();
+
+            let mut seed_spec = ServerSpec::local(start_data.clone());
+            seed_spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            seed_spec.native_listen = None;
+            seed_spec.local_owner = None;
+            seed_spec.cores = Some(1);
+            let seeded = Daemon::start(seed_spec).expect("seed Store daemon must start");
+            let until = Instant::now() + Duration::from_secs(5);
+            seeded
+                .database()
+                .execute(
+                    vec![
+                        Statement {
+                            sql: "CREATE TABLE saved(id INTEGER PRIMARY KEY)".into(),
+                            params: Vec::new(),
+                        },
+                        Statement {
+                            sql: "INSERT INTO saved VALUES (13), (29)".into(),
+                            params: Vec::new(),
+                        },
+                    ],
+                    until,
+                )
+                .unwrap();
+            seeded.shutdown().unwrap();
+
+            let owner_path = data.join("state.db.client").join("owner");
+            assert!(
+                owner_path.is_file(),
+                "seeded Store must have state.db.client/owner"
+            );
+            let owner_before = std::fs::read(&owner_path).unwrap();
+
+            let blocker = root.join("not-a-socket-dir");
+            std::fs::write(&blocker, b"").unwrap();
+            let before = recursive_inventory(root);
+
+            let mut refused_spec = ServerSpec::local(start_data.clone());
+            refused_spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            refused_spec.native_listen = None;
+            refused_spec.local_owner = None;
+            refused_spec.cores = Some(1);
+            let err = Daemon::start_with_pg_local(
+                refused_spec,
+                PgLocal {
+                    unix_dir: Some(blocker),
+                    shm: None,
+                },
+            )
+            .err()
+            .expect("invalid pg_unix_dir must refuse populated Store startup");
+            assert!(
+                format!("{err:#}").contains("not-a-socket-dir"),
+                "unexpected refusal error: {err:#}"
+            );
+
+            assert_eq!(
+                std::fs::read(&owner_path).unwrap(),
+                owner_before,
+                "refused Store startup must not mutate state.db.client/owner"
+            );
+            assert_eq!(
+                recursive_inventory(root),
+                before,
+                "refused populated Store startup must preserve exact inventory"
+            );
+
+            // Reopen cleanly and verify saved rows survived untouched.
+            let mut reopen_spec = ServerSpec::local(start_data);
+            reopen_spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            reopen_spec.native_listen = None;
+            reopen_spec.local_owner = None;
+            reopen_spec.cores = Some(1);
+            let reopened = Daemon::start(reopen_spec).expect("populated Store retry must succeed");
+            let results = reopened
+                .database()
+                .execute(
+                    vec![Statement {
+                        sql: "SELECT id FROM saved ORDER BY id".into(),
+                        params: Vec::new(),
+                    }],
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .unwrap();
+            assert_eq!(
+                results[0].rows,
+                vec![vec![Value::Integer(13)], vec![Value::Integer(29)]]
+            );
+            reopened.shutdown().unwrap();
+        }
+    }
+
+    /// REV-MAIN-L131-L133 P3 #1 & P3 #6: standalone startup never inspects an unused
+    /// `raft.log-versioned` directory, and oversized `daemon.lock` files are refused with a
+    /// typed error without unbounded allocation or file mutation.
+    #[test]
+    fn rev_l131_standalone_ignores_unused_raft_archive_and_bounds_daemon_lock() {
+        // 1. Oversized `daemon.lock` (> DAEMON_LOCK_MAX_BYTES) fails closed with typed error.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("oversized_lock");
+            std::fs::create_dir_all(&data).unwrap();
+            let payload = vec![b'x'; DAEMON_LOCK_MAX_BYTES + 1];
+            std::fs::write(data.join("daemon.lock"), &payload).unwrap();
+
+            let mut spec = ServerSpec::local(data.clone());
+            spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            spec.native_listen = None;
+            spec.local_owner = None;
+            spec.cores = Some(1);
+            let err = Daemon::start_versioned(spec)
+                .err()
+                .expect("oversized daemon.lock must be refused");
+            assert!(
+                matches!(
+                    err.downcast_ref::<DaemonStartError>(),
+                    Some(DaemonStartError::LockFileTooLarge { limit, .. })
+                        if *limit == DAEMON_LOCK_MAX_BYTES
+                ),
+                "expected LockFileTooLarge, got: {err:#}"
+            );
+            assert_eq!(
+                std::fs::read(data.join("daemon.lock")).unwrap(),
+                payload,
+                "refused oversized daemon.lock must stay untouched"
+            );
+        }
+
+        // 2. Unlistable unused `raft.log-versioned` (mode 0o300) must not block standalone startup.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("standalone_archive");
+            std::fs::create_dir_all(&data).unwrap();
+            let archive = data.join("raft.log-versioned");
+            std::fs::create_dir_all(&archive).unwrap();
+            std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o300)).unwrap();
+
+            let mut spec = ServerSpec::local(data);
+            spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            spec.native_listen = None;
+            spec.local_owner = None;
+            spec.cores = Some(1);
+            let started = Daemon::start_versioned(spec);
+            let _ = std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o700));
+            let daemon =
+                started.expect("unlistable unused raft.log-versioned must not block standalone");
+            daemon.shutdown().unwrap();
+        }
     }
 }
