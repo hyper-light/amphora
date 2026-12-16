@@ -548,7 +548,7 @@ impl QueryScope {
     }
 }
 
-fn node_string<'a>(tree: &'a Tree, id: ParseNodeId) -> Option<&'a str> {
+fn node_string(tree: &Tree, id: ParseNodeId) -> Option<&str> {
     match tree.get(id).ok()? {
         Node::String(s) => Some(s.as_str()),
         _ => None,
@@ -984,10 +984,8 @@ fn build_encoding_case(tree: &mut Tree, arg: ParseNodeId) -> Result<Node, TreeFa
 fn push_expr_children(node: &Node, scope_idx: usize, stack: &mut Vec<(ParseNodeId, usize)>) {
     let mut push = |id: ParseNodeId| stack.push((id, scope_idx));
     match node {
-        Node::RawStmt { stmt, .. } => {
-            if let Some(s) = stmt {
-                push(*s);
-            }
+        Node::RawStmt { stmt: Some(s), .. } => {
+            push(*s);
         }
         Node::ReturningClause { options, exprs } => {
             for id in options {
@@ -1149,20 +1147,18 @@ fn push_expr_children(node: &Node, scope_idx: usize, stack: &mut Vec<(ParseNodeI
                 push(*q);
             }
         }
-        Node::RangeSubselect { subquery, .. } => {
-            if let Some(s) = subquery {
-                push(*s);
-            }
+        Node::RangeSubselect {
+            subquery: Some(s), ..
+        } => {
+            push(*s);
         }
         Node::RangeFunction { functions, .. } => {
             for id in functions {
                 push(*id);
             }
         }
-        Node::SortBy { node, .. } => {
-            if let Some(n) = node {
-                push(*n);
-            }
+        Node::SortBy { node: Some(n), .. } => {
+            push(*n);
         }
         Node::CopyStmt {
             query,

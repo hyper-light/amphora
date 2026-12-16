@@ -530,8 +530,12 @@ impl IndexCharge {
     }
 
     #[cfg(test)]
-    fn bytes(&self) -> u64 {
-        self.bytes
+    fn bytes(&self) -> Option<u64> {
+        if self.bytes > 0 {
+            Some(self.bytes)
+        } else {
+            None
+        }
     }
 
     fn set(&mut self, takes: u64) -> Result<(), Refusal> {
@@ -34914,7 +34918,7 @@ mod tests {
             let room = &driven.owner(leader).log_room;
             assert_eq!(room.entries, retained_entries(bytes).unwrap());
             limits.push(room.entries);
-            let charged = Some(room.charge.bytes());
+            let charged = room.charge.bytes();
             assert!(charged.is_some_and(|charged| charged > 0));
             assert!(budget.held(Use::Caches) >= before + charged.unwrap());
             let owner = driven.owner(leader);
@@ -34961,7 +34965,7 @@ mod tests {
         let (start, last) = log_span(&owner.replica).unwrap();
         let held = last - start;
         assert!(held >= 100, "{held}");
-        let charged = owner.log_room.charge.bytes();
+        let charged = owner.log_room.charge.bytes().unwrap_or(0);
         let finds = held * u64::try_from(hyper_log::ENTRY_INDEX_BYTES).unwrap();
         assert!(charged >= finds, "{charged} of {finds}");
         drop(driven);
@@ -35739,14 +35743,14 @@ mod tests {
             waits: hyper_log::Waits::Never,
         };
         let mut log_room = LogRoom::of(config, (0, 100), 0);
-        assert_eq!(log_room.charge.bytes(), small);
+        assert_eq!(log_room.charge.bytes(), Some(small));
         assert_eq!(budget.held(Use::Caches), before + small);
 
         // Attempt to grow beyond available `Use::Caches` room: must retain `small`, never `0`.
         log_room.charged(target_entries, 0);
         assert_eq!(
             log_room.charge.bytes(),
-            small,
+            Some(small),
             "existing charge dropped on budget refusal"
         );
         assert_eq!(budget.held(Use::Caches), before + small);
@@ -35755,7 +35759,7 @@ mod tests {
         // subsequent shrink refunds cleanly via `Budget::give`.
         fed.set(Some(1 << 40), Some(0));
         log_room.charged(target_entries, 0);
-        let grown = log_room.charge.bytes();
+        let grown = log_room.charge.bytes().unwrap();
         assert!(grown > small, "grown={grown} small={small}");
         assert_eq!(budget.held(Use::Caches), before + grown);
 
@@ -35763,7 +35767,7 @@ mod tests {
         // shrinks back down to `grown`.
         log_room.ticked(target_entries.saturating_mul(2), 0, 1);
         log_room.charged(target_entries, 100);
-        let with_moving = log_room.charge.bytes();
+        let with_moving = log_room.charge.bytes().unwrap();
         assert!(
             with_moving > grown,
             "with_moving={with_moving} grown={grown}"
@@ -35771,7 +35775,7 @@ mod tests {
         assert_eq!(budget.held(Use::Caches), before + with_moving);
 
         log_room.charged(target_entries, 0);
-        assert_eq!(log_room.charge.bytes(), grown);
+        assert_eq!(log_room.charge.bytes(), Some(grown));
         assert_eq!(budget.held(Use::Caches), before + grown);
 
         drop(log_room);
