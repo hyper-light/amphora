@@ -1247,6 +1247,23 @@ pub(crate) struct PgExecutorContext<'a> {
     pub(crate) coalescer: Option<Coalescer>,
 }
 
+/// The database every PostgreSQL cluster is made with, and the one this server has.
+const DATABASE: &str = "postgres";
+
+/// Refuses a session that names a database this server does not have, as PostgreSQL's InitPostgres
+/// does (`src/backend/utils/init/postinit.c`): once its role is authenticated, so that only a role
+/// that may log in learns which names exist. The server's one database answers to its own name and
+/// to the session's role, which a client that names none asks for.
+fn named_database(startup: &super::session::Startup) -> Result<(), PgError> {
+    if startup.database == DATABASE || startup.database == startup.user {
+        return Ok(());
+    }
+    Err(PgError::fatal(
+        SqlState::INVALID_CATALOG_NAME,
+        format!("database \"{}\" does not exist", startup.database),
+    ))
+}
+
 /// Single shared constructor wiring a PostgreSQL 19 [`Executor`] onto [`Database`] and, in
 /// standalone mode, [`Committer`] and [`Coalescer`] (shared by both `amphora postgres` and
 /// `amphora start`).
@@ -1255,6 +1272,7 @@ pub(crate) fn open_pg_executor(
     startup: &super::session::Startup,
     process_id: i32,
 ) -> Result<Executor, PgError> {
+    named_database(startup)?;
     let role = SessionRole {
         name: &startup.user,
         superuser: ctx

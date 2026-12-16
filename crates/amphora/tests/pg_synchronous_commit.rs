@@ -310,7 +310,7 @@ impl Client {
             held: Vec::new(),
         };
         let mut body = wire::PROTOCOL_3_2.to_be_bytes().to_vec();
-        for (name, value) in [("user", user), ("database", "bank")]
+        for (name, value) in [("user", user), ("database", user)]
             .iter()
             .chain(parameters)
         {

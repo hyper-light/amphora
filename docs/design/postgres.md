@@ -62,6 +62,14 @@ protocol 3.0 and 3.2 as PostgreSQL 19 does:
   NegotiateProtocolVersion listing them (`backend_startup.c:834`, `:883`). A startup length out of
   range closes the connection with nothing sent and is logged, as PostgreSQL logs it and closes
   (`backend_startup.c:566-571`, COMMERROR), so a client can't tell Amphora from PostgreSQL by it.
+- **The database a session names.** The server has one, `postgres`. It answers to that name and to the
+  session's role, which a client that names none asks for (the protocol's default, `backend_startup.c`,
+  and libpq's). Any other name is refused `3D000`, `database "x" does not exist`, and the connection
+  closed. It is refused where PostgreSQL's InitPostgres refuses it (`src/backend/utils/init/postinit.c`),
+  after the role is authenticated, so only a role that may log in learns which names exist. One
+  function opens every session, over TCP, a Unix socket or `--pg-shm`, standalone or replicated
+  (`listener::open_pg_executor`), and checks it there (W47B). Before, any name was served `postgres`'s
+  tables. A file served by `amphora postgres --database app.db` is no name a client may ask for.
 - **Authentication.** SCRAM-SHA-256 and SCRAM-SHA-256-PLUS (RFC 5802, RFC 7677), with channel
   binding `tls-server-end-point` (RFC 5929), the only type PostgreSQL uses
   (`src/backend/libpq/auth-scram.c:20-21`); the user name inside SCRAM ignored as PostgreSQL ignores

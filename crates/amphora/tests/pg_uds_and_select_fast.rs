@@ -92,12 +92,18 @@ mod unix_pg_tests {
     }
 
     fn startup_packet(user: &str) -> Vec<u8> {
+        startup_packet_naming(user, Some(user))
+    }
+
+    /// `user`'s startup packet, naming `database` if any.
+    fn startup_packet_naming(user: &str, database: Option<&str>) -> Vec<u8> {
         let mut body = 0x0003_0000u32.to_be_bytes().to_vec();
-        body.extend_from_slice(b"user\0");
-        body.extend_from_slice(user.as_bytes());
-        body.extend_from_slice(b"\0database\0");
-        body.extend_from_slice(user.as_bytes());
-        body.extend_from_slice(b"\0\0");
+        for (name, value) in [("user", Some(user)), ("database", database)] {
+            if let Some(value) = value {
+                body.extend_from_slice(format!("{name}\0{value}\0").as_bytes());
+            }
+        }
+        body.push(0);
         let mut p = u32::try_from(body.len() + 4)
             .unwrap()
             .to_be_bytes()
@@ -299,7 +305,24 @@ mod unix_pg_tests {
         }
 
         fn login(&mut self, user: &str, password: &str) {
-            self.send(&startup_packet(user));
+            self.authenticate(&startup_packet(user), user, password);
+            loop {
+                let (tag, body) = self.recv();
+                assert_ne!(
+                    tag,
+                    b'E',
+                    "login error: {:?}",
+                    String::from_utf8_lossy(&body)
+                );
+                if tag == b'Z' {
+                    break;
+                }
+            }
+        }
+
+        /// Sends `startup` and proves `user`'s `password`: what the server says of that is next.
+        fn authenticate(&mut self, startup: &[u8], user: &str, password: &str) {
+            self.send(startup);
             let (tag, body) = self.recv();
             assert_eq!(
                 tag, b'R',
@@ -347,19 +370,6 @@ mod unix_pg_tests {
             let proof_b64 = scram::base64_encode(&proof);
             let client_final = format!("{without_proof},p={proof_b64}");
             self.send(&frontend(b'p', client_final.as_bytes()));
-
-            loop {
-                let (tag, body) = self.recv();
-                assert_ne!(
-                    tag,
-                    b'E',
-                    "login error: {:?}",
-                    String::from_utf8_lossy(&body)
-                );
-                if tag == b'Z' {
-                    break;
-                }
-            }
         }
 
         fn simple_query(&mut self, sql: &str) -> Vec<Vec<Option<String>>> {
@@ -383,6 +393,80 @@ mod unix_pg_tests {
             }
             rows
         }
+    }
+
+    /// What a client of `connect` gets that proves its password and names `database`: the rows of
+    /// `SELECT 7`, or the SQLSTATE and message that ended its connection.
+    fn served<S: Read + Write>(
+        connect: impl Fn() -> PgClient<S>,
+        database: Option<&str>,
+    ) -> Result<Vec<Vec<Option<String>>>, String> {
+        let mut client = connect();
+        let startup = startup_packet_naming(PG_USER, database);
+        client.authenticate(&startup, PG_USER, PG_PASS);
+        let mut proved = false;
+        loop {
+            match client.recv() {
+                (b'R', body) => proved = proved || body == 0i32.to_be_bytes(),
+                (b'E', body) => {
+                    assert!(proved, "refused before its password was proved");
+                    assert_eq!(client.stream.read(&mut [0u8; 1]).unwrap(), 0, "then closed");
+                    let message = body
+                        .split(|byte| *byte == 0)
+                        .find_map(|field| field.strip_prefix(b"M"))
+                        .unwrap();
+                    let message = String::from_utf8_lossy(message);
+                    return Err(format!("{} {message}", sqlstate(&body)));
+                }
+                (b'Z', _) => return client.ask(&query("SELECT 7")),
+                _ => {}
+            }
+        }
+    }
+
+    /// CP-T1.8 (docs/design/postgres.md, section 2): a session is given the database it names, or
+    /// refused. Do: over TCP, the Unix socket and shared memory, log in with the right password
+    /// naming `no_such_database`, then `postgres`, the role's name, the empty name and none.
+    /// Expect: the first refused `3D000` after its password is proved, and closed; the others
+    /// served.
+    #[test]
+    fn w47b_unknown_pg_database_refused_3d000() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring = dir.path().join("pg.ring");
+        let local = PgLocal {
+            unix_dir: Some(dir.path().join("run")),
+            shm: Some(ring.clone()),
+        };
+        let spec = uds_spec(&dir.path().join("data"));
+        let daemon = Daemon::start_versioned_with_pg_local(spec, local).unwrap();
+        let addr = daemon.pg_addr().unwrap();
+        let tcp = || {
+            let stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            PgClient {
+                stream,
+                buf: Vec::new(),
+            }
+        };
+        let socket = daemon.pg_unix_path().unwrap().to_path_buf();
+        let unix = || UnixPgClient::connect(&socket);
+        let shared = || ShmPgClient::attach(&ring);
+        let lost = Err("3D000 database \"no_such_database\" does not exist".to_owned());
+        let seven = Ok(vec![vec![Some("7".to_owned())]]);
+        for (database, answer) in [
+            (Some("no_such_database"), &lost),
+            (Some("postgres"), &seven),
+            (Some(PG_USER), &seven),
+            (Some(""), &seven),
+            (None, &seven),
+        ] {
+            assert_eq!(&served(tcp, database), answer, "TCP: {database:?}");
+            assert_eq!(&served(unix, database), answer, "Unix: {database:?}");
+            assert_eq!(&served(shared, database), answer, "rings: {database:?}");
+        }
+        daemon.shutdown().unwrap();
     }
 
     /// The SQLSTATE of an ErrorResponse's body.

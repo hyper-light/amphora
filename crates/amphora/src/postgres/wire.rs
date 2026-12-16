@@ -46,6 +46,7 @@ impl SqlState {
     pub const INVALID_PARAMETER_VALUE: Self = Self("22023");
     pub const INVALID_AUTHORIZATION_SPECIFICATION: Self = Self("28000");
     pub const INVALID_PASSWORD: Self = Self("28P01");
+    pub const INVALID_CATALOG_NAME: Self = Self("3D000");
     pub const CHARACTER_NOT_IN_REPERTOIRE: Self = Self("22021");
     pub const SYNTAX_ERROR: Self = Self("42601");
     pub const INTERNAL_ERROR: Self = Self("XX000");
