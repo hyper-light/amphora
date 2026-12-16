@@ -2452,10 +2452,10 @@ fn judged_apart_every_disk_slow_past_the_patience_spends_no_term() {
 /// the lead on before any proposal is refused for room, by the patience's law, and the group goes on
 /// with every publish applied. One hand-over: the lead moves once, to an heir whose disk answers,
 /// which orders none; the core may give up a transfer and the leader order it again (the old test's
-/// seeds 3 and 6), and the heir's campaign may take a second term (it skips pre-vote on the core's
-/// word, its ballot's round able to end before a vote that waited on the voter's flush: seed 1,
-/// 0.2 ms), so two orders and two terms are allowed and no more. No proposal at all is refused for
-/// room, before the hand-over or after: the heir's room is its own.
+/// seeds 3 and 6), and each order's campaign may take a second term (it skips pre-vote on the
+/// core's word, its ballot's round able to end before a vote that waited on the voter's flush:
+/// seed 1, 0.2 ms), so two orders are allowed, two terms to each, and no more. No proposal at all
+/// is refused for room, before the hand-over or after: the heir's room is its own.
 #[test]
 fn judged_apart_a_leaders_disk_that_stops_hands_over_before_its_room_fills() {
     let how = How {
@@ -2479,7 +2479,7 @@ fn judged_apart_a_leaders_disk_that_stops_hands_over_before_its_room_fills() {
     for outcome in &outcomes {
         assert!(
             outcome.lost
-                && (1..=2).contains(&outcome.terms)
+                && (1..=2 * outcome.handed_over).contains(&outcome.terms)
                 && (1..=2).contains(&outcome.handed_over)
                 && outcome.first_order_ns.is_some()
                 && outcome.others_ordered == 0
