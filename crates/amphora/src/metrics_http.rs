@@ -905,7 +905,8 @@ mod tests {
     /// REV-MAIN-L134-L136 P3 (docs/design/replication.md, "Metrics"). Do: render the counters of two
     /// databases, one of whose replicas waits a patience of 1.5 s, refused one answer gap, began a
     /// 20 ms write slot and let it expire, held for 250 ms, turned one local read away, proposed
-    /// batches of 3 and 1 writes, and waited 100 us and 3 ms for a wave's quorum. Expect: every
+    /// batches of 3 and 1 writes, waited 100 us and 3 ms for a wave's quorum, began two records of a
+    /// peer's 50 us and 2 ms after they came, and stopped one apply. Expect: every
     /// family the design names declared once, with a series of each database under its `db`, each
     /// family's own value under its own name, a histogram's buckets each holding those under it, and
     /// the other database's at zero.
@@ -924,6 +925,9 @@ mod tests {
         meter.batch_proposed(1);
         meter.wave(crate::meter::WavePart::Quorum, Duration::from_micros(100));
         meter.wave(crate::meter::WavePart::Quorum, Duration::from_millis(3));
+        meter.record_waited(Duration::from_micros(50));
+        meter.record_waited(Duration::from_millis(2));
+        meter.apply_yielded();
         let mut body = String::new();
         render_replicas(
             &mut body,
@@ -999,6 +1003,22 @@ mod tests {
             ),
             ("wave_seconds_count{db=\"postgres\",part=\"line\"}", "0"),
             ("wave_seconds_count{db=\"state\",part=\"quorum\"}", "0"),
+            (
+                "record_wait_seconds_bucket{db=\"postgres\",le=\"0.0000625\"}",
+                "1",
+            ),
+            (
+                "record_wait_seconds_bucket{db=\"postgres\",le=\"0.001\"}",
+                "1",
+            ),
+            (
+                "record_wait_seconds_bucket{db=\"postgres\",le=\"0.002\"}",
+                "2",
+            ),
+            ("record_wait_seconds_sum{db=\"postgres\"}", "0.00205"),
+            ("record_wait_seconds_count{db=\"state\"}", "0"),
+            ("apply_yields_total{db=\"postgres\"}", "1"),
+            ("apply_yields_total{db=\"state\"}", "0"),
             ("quorum_patience_seconds{db=\"state\"}", "0"),
             ("commits_total{db=\"state\",quorum=\"held\"}", "0"),
         ] {

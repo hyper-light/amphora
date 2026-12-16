@@ -179,6 +179,8 @@ pub struct SimStore {
     /// The highest mark the replica gave ([`LogStore::keep_after`]), for a test to hold against the
     /// core's state: every entry is in `answered`, so the store keeps nothing apart for it.
     pub kept_after: Option<u64>,
+    /// The entries given to the replica's walks: what reading them costs, counted.
+    pub walked: std::cell::Cell<u64>,
 }
 
 impl SimStore {
@@ -204,6 +206,7 @@ impl SimStore {
             refused_epoch: None,
             full: false,
             kept_after: None,
+            walked: std::cell::Cell::new(0),
         }
     }
     /// Writes submitted and not yet durable.
@@ -405,6 +408,7 @@ impl LogStore for SimStore {
             .get(from..from.saturating_add(count).min(d.entries.len()))
         {
             let refs: Vec<EntryRef<'_>> = entries.iter().map(EntryRef::of).collect();
+            self.walked.set(self.walked.get() + refs.len() as u64);
             if !refs.is_empty() {
                 visit(&refs);
             }

@@ -1499,9 +1499,11 @@ enum Input {
         until: Instant,
         response: Response<Answered>,
     },
+    /// A peer's wire record, queued at `came`.
     Receive {
         from: u64,
         bytes: Vec<u8>,
+        came: Instant,
         until: Instant,
         response: Response<()>,
     },
@@ -3225,6 +3227,7 @@ impl ReplicaHandle {
             Input::Receive {
                 from,
                 bytes,
+                came: (self.shared.clock)(),
                 until,
                 response,
             },
@@ -3288,6 +3291,7 @@ impl ReplicaHandle {
                 command: Input::Receive {
                     from,
                     bytes,
+                    came: (self.shared.clock)(),
                     until,
                     response,
                 },
@@ -6068,10 +6072,24 @@ impl<F: BlockFile + 'static> Actor<F> {
         self.publish_lease();
         self.send(std::mem::take(&mut output.messages))?;
         self.waves_committed();
+        // Nothing but this thread answers a peer, so an apply lets go of it, between two entries, for
+        // a record that came meanwhile: the next step begins there and then, with that record. Not a
+        // leader's of its own term, whose callers wait for those very entries, while what comes to it
+        // is its followers' answers, which no one waits for (replication.md, "Decision (W47A)").
+        let answers_callers =
+            self.replica.is_leader() && self.replica.applied().term == self.replica.term();
+        let records = &self.control.room.records;
+        let mut stopped = false;
         let driven = self
             .replica
-            .apply(&self.waker, &mut output)
+            .apply(&self.waker, &mut output, &mut || {
+                stopped = !answers_callers && records.load(Ordering::Acquire) > 0;
+                stopped
+            })
             .map_err(raft_error)?;
+        if stopped {
+            self.control.meter.apply_yielded();
+        }
         // What the drive applied, and the time it took: a byte of log's replay (CT.1).
         let replayed = self
             .replica
@@ -7925,15 +7943,19 @@ impl<F: BlockFile + 'static> Actor<F> {
     ) -> Result<(), Refusal> {
         let Envelope {
             command,
-            _reservation: reservation,
+            _reservation: mut reservation,
         } = envelope;
+        reservation.begun();
         match command {
             Input::Receive {
                 from,
                 bytes,
+                came,
                 until,
                 response,
             } => {
+                let waited = (self.clock)().saturating_duration_since(came);
+                self.control.meter.record_waited(waited);
                 let result = if self.at >= until {
                     Err(Refusal::Timeout)
                 } else {
@@ -14481,6 +14503,7 @@ mod tests {
             ("calls' bytes", &control.room.called),
             ("bytes charged", &control.room.charged),
             ("inputs", &control.room.commands),
+            ("records", &control.room.records),
             ("calls in line", &control.room.line.waiting),
         ] {
             assert_eq!(held.load(Ordering::Acquire), 0, "{what}");
@@ -15592,6 +15615,7 @@ mod tests {
             ("calls' bytes", &room.called),
             ("bytes charged", &room.charged),
             ("inputs", &room.commands),
+            ("records", &room.records),
             ("calls in line", &room.line.waiting),
         ] {
             assert_eq!(held.load(Ordering::SeqCst), 0, "{what}");
@@ -34142,5 +34166,137 @@ mod tests {
         assert!(!bell.wait(Duration::ZERO).unwrap(), "a copy's drop rang");
         drop(last);
         assert!(bell.wait(Duration::ZERO).unwrap(), "the last one's didn't");
+    }
+
+    /// One step of owner `owner` as its thread makes it (`Actor::run_loop`): where it `looks` at its
+    /// channel first, with the input that holds; else as though the channel was empty when it did.
+    fn own_step(driven: &mut Driven<Gated>, owner: usize, looks: bool) {
+        let (actor, inputs) = driven.owners.get_mut(owner).unwrap().as_mut().unwrap();
+        let input = if looks { inputs.try_recv().ok() } else { None };
+        actor.run_step(input, Some(inputs)).unwrap();
+    }
+
+    /// CP-T1.8, AC-T1.8.5 (replication.md, "Decision (W47A)"): a follower answers its leader inside a
+    /// long apply. Do: three voters of three fates, two to span; one follower's log flushes held
+    /// while 1,000 writes commit without it, then let go, its applies waiting for the last of them, so
+    /// that they are one pile; its owner, whose channel was empty when it looked, steps to apply it as
+    /// one more append comes, and another link takes a place for a record it has not sent. Expect:
+    /// the answer that the append is held in memory gone before a third entry applies, the stops and
+    /// the waits counted; the whole pile applied after; and no apply of the leader's stopped for the
+    /// answers that came to it.
+    #[test]
+    fn w47a_a_record_is_answered_inside_a_long_apply() {
+        const WRITES: u64 = 1_000;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _powers, gates, clients) = gated(dir.path());
+        let mut pump = Pump::new(&clients);
+        let leader = driven.elect(&mut pump, &clients, 0, 1);
+        let (follower, third) = ((leader + 1) % 3, (leader + 2) % 3);
+        let exec = |driven: &mut Driven<Gated>, pump: &mut Pump<'_>, sql: String| {
+            let wrote = driven.call(pump, &clients[leader], move |db| {
+                db.exec(&sql)?;
+                Ok(Vec::new())
+            });
+            assert_eq!(wrote, Ok(Vec::new()));
+        };
+        exec(
+            &mut driven,
+            &mut pump,
+            "CREATE TABLE pile(value INTEGER)".into(),
+        );
+        driven.quiet(&mut pump);
+        let led = clients[leader].handle().counters().apply_yields;
+        gates[follower].hold();
+        for value in 0..WRITES {
+            let insert = format!("INSERT INTO pile VALUES ({value})");
+            exec(&mut driven, &mut pump, insert);
+        }
+        driven.owner_mut(follower).replica.hold_apply(true);
+        gates[follower].release();
+        driven.quiet(&mut pump);
+
+        // One more write, as far as the leader's log: its appends are not yet on their way.
+        let logged = |driven: &Driven<Gated>| {
+            let log = driven.owner(leader).replica.core().raft.log();
+            log.last_index().unwrap()
+        };
+        let before = logged(&driven);
+        let more = submit(&clients[leader], driven.until(), |db| {
+            db.exec("INSERT INTO pile VALUES (-1)")?;
+            Ok(Vec::new())
+        });
+        for _ in 0..ROUNDS {
+            let relayed = pump.drive_until(driven.until());
+            driven.wait_if_moving(relayed, &pump);
+            driven.looked = driven.moved.seen();
+            for owner in [follower, third, leader] {
+                own_step(&mut driven, owner, true);
+            }
+            if logged(&driven) > before {
+                break;
+            }
+        }
+        let last = logged(&driven);
+        assert!(last > before, "the leader never logged the write");
+        let room = Arc::clone(&driven.owner(follower).control.room);
+        let records = || room.records.load(Ordering::Acquire);
+        while records() > 0 {
+            own_step(&mut driven, follower, true);
+        }
+        driven.owner_mut(follower).replica.hold_apply(false);
+        let began = driven.owner(follower).replica.applied().index;
+        let log = driven.owner(follower).replica.core().raft.log();
+        let pile = log.committed().min(log.last_index().unwrap()) - began;
+        assert!(pile >= WRITES, "{pile} entries wait to apply");
+
+        for _ in 0..ROUNDS {
+            if records() > 0 {
+                break;
+            }
+            own_step(&mut driven, leader, true);
+            pump.drive_until(driven.until());
+        }
+        let unsent = Room::place(&room, ENVELOPE_BYTES, false).unwrap();
+        assert_eq!(records(), 2, "the append, and the record not yet sent");
+        let answered = || {
+            let shared = &clients[follower].handle().shared;
+            let queued = shared.outgoing.lock().unwrap();
+            queued.messages.iter().any(|queued| {
+                Message::decode(&queued.outbound.bytes).is_ok_and(|m| m.held && m.index == last)
+            })
+        };
+        let mut looks = false;
+        while !answered() && driven.owner(follower).replica.applied().index < began + pile {
+            own_step(&mut driven, follower, looks);
+            looks = true;
+        }
+        let applied = driven.owner(follower).replica.applied().index - began;
+        assert!(
+            answered() && applied < 3,
+            "{applied} of {pile} entries applied, the append answered: {}",
+            answered()
+        );
+        drop(unsent);
+        assert_eq!(driven.settle(&mut pump, &more), Ok(Vec::new()));
+        driven.follow(&mut pump, &clients, last);
+        driven.quiet(&mut pump);
+        let counted = clients[follower].handle().counters();
+        assert!(counted.apply_yields >= 2);
+        let since = clients[leader].handle().counters().apply_yields - led;
+        assert_eq!(since, 0, "a leader left its callers waiting");
+        assert!(counted.record_waits.iter().sum::<u64>() > WRITES);
+        let rows = clients[follower]
+            .read_local(Instant::now() + Duration::from_secs(5), |db| {
+                let mut rows = 0i64;
+                db.query("SELECT count(*) FROM pile", [], |row| {
+                    rows = row.get(0)?;
+                    Ok(true)
+                })?;
+                Ok(rows)
+            })
+            .unwrap();
+        assert_eq!(rows, i64::try_from(WRITES).unwrap() + 1);
+        driven.drain(&mut pump);
+        pump.finish();
     }
 }

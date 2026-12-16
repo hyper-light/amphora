@@ -542,6 +542,8 @@ goes, and its host reads the counts through `ReplicaHandle::counters`, a plain s
 | `amphora_replica_commits_total{quorum}` | counter | entries the member committed as leader, by the quorum that committed each first: `held` or `classic`; leader only, so a follower's stays at 0 |
 | `amphora_replica_batch_writes` | histogram | writes proposed together in one replicated batch (`Actor::decide_back`, when `propose_entries` succeeds); buckets of at most 2^i writes from 1 to 8,192 (14 finite bounds derived from the append page format ceiling), then the rest |
 | `amphora_replica_wave_seconds{part}` | histogram | each wave of PostgreSQL writes the member proposed together as leader, by part: `line` (its first write sealed to the wave proposed), `quorum` (proposed to the leader finding it committed) and `apply` (from there to its writes answered); on the flush's buckets ("Decision (W46B)") |
+| `amphora_replica_record_wait_seconds` | histogram | each wire record from a peer, from its link queueing it to the owner beginning it, a pause's wait with it: how long a peer waits to be heard, seen where it waits; on the flush's buckets ("Decision (W47A)") |
+| `amphora_replica_apply_yields_total` | counter | times the owner stopped an apply, entries left, for a record that waited ("Decision (W47A)") |
 
 - The names are the Kiln Metrics agent's agreement (kiln agent 01a14bf7, message key
   `amphora-class-metrics/names/v1`, 2026-11-06): "Agreed on all three names, with one change to (2)'s buckets".
@@ -562,8 +564,9 @@ goes, and its host reads the counts through `ReplicaHandle::counters`, a plain s
   one is behind), and its machine labels. `amphora start` adds the same `db`: `state` and `postgres`, its two databases'
   file names. Its `/metrics` serves every family of `meter::REPLICA_METRICS`, histograms among them
   (`metrics_http::render_replicas`), so every panel below reads its scrape.
-- `amphora_replica_wave_seconds` adds `part`, three values (`meter::WavePart`). Its name and help are still to be
-  agreed with Kiln Metrics.
+- `amphora_replica_wave_seconds` adds `part`, three values (`meter::WavePart`). Its name and help, and those of
+  `amphora_replica_record_wait_seconds` and `amphora_replica_apply_yields_total`, are still to be agreed with Kiln
+  Metrics.
 
 Dashboard row **Amphora replicated class**, one panel each, in PromQL (any host's form) and in kiln's own
 queries. kiln carries it as a group of a built-in "Stores" dashboard (crates/kiln/src/observe/dashboards.rs) and
@@ -579,6 +582,8 @@ in its Grafana overview (deploy/grafana/dashboards/kiln-overview.json):
 | Proposed batch size (writes) p50 / p99 | `histogram_quantile(0.5, sum by (le, db) (rate(amphora_replica_batch_writes_bucket[5m])))` and `histogram_quantile(0.99, sum by (le, db) (rate(amphora_replica_batch_writes_bucket[5m])))` | `p50:` and `p99:amphora_replica_batch_writes{$host} by {db}` |
 | Proposed batches/s | `sum by (db) (rate(amphora_replica_batch_writes_count[5m]))` | `count:amphora_replica_batch_writes{$host} by {db}` |
 | A PostgreSQL wave's parts, seconds p50 / p99 | `histogram_quantile(0.5 / 0.99, sum by (le, db, part) (rate(amphora_replica_wave_seconds_bucket[5m])))` | `p50:` and `p99:amphora_replica_wave_seconds{$host} by {db,part}` |
+| A peer's record waiting for the owner, seconds p50 / p99 | `histogram_quantile(0.5 / 0.99, sum by (le, db) (rate(amphora_replica_record_wait_seconds_bucket[5m])))` | `p50:` and `p99:amphora_replica_record_wait_seconds{$host} by {db}` |
+| Applies stopped for a record, a second | `sum by (db) (rate(amphora_replica_apply_yields_total[5m]))` | `sum:amphora_replica_apply_yields_total{$host} by {db}.as_count()` |
 
 Its tests: the counts a host reads, through a held flush and the flushing thread's, and in the persisted class its
 own thread's flushes and no held commit (`the_replicated_class_counts_its_backlog_flushes_and_commits`); the buckets
@@ -3475,6 +3480,9 @@ commit rate and on small-write commit latency at 1 and 32 writers before the nex
    worker hands the range back. One writer still: a session and an apply never overlap, because the worker runs one
    job at a time.
 
+   Since "Decision (W47A)" an apply of many entries no longer holds a heartbeat or an answer: the owner stops it
+   between two entries for a record that waits. What part 3 is still for is one large entry, applied whole.
+
 ### The data shapes
 
 - `Route { Log, Control }` on each `Outbound` (part 1), decided by the owner from the message's type.
@@ -6173,6 +6181,97 @@ an owner looked at what its queues held before it asked to be rung, so the drain
 - A beat still owed, with room for it and no ring to come
   (`an_owner_that_asked_is_rung_as_the_last_batch_is_finished` in `serve.rs`,
   `an_owner_hears_the_drain_behind_its_look_and_is_fenced_past_the_room` in `replicated.rs`).
+
+## Decision (W47A): a peer's record stops an apply (2026-12-16, CP-T1.8, AC-T1.8.5, QB.1; hyper-raft patches 0050 and 0051)
+
+### What was wrong
+
+In the replicated class a leader counts itself by its disk alone, so of three members a fast commit needs both
+followers' answers from memory, and either one's silence holds it. A follower was silent whenever it applied. It applies
+only what its own log has flushed, and a flush takes about 10 ms on the Mac measured, so each flush let go of a pile:
+about 95 writes at one client and 380 at 32, 40 times a second. The owner applied the pile in one call, on the one
+thread that answers the leader, and an append that came meanwhile waited 0.8 to 5 ms for it. A trace of every message and
+flush of three members (R47) found 400 of 401 waves slower than 0.5 ms waiting for such a pile, 25% to 56% of all the time
+waves spent in `quorum`.
+
+Before the pile, the follower sent one disk answer for each append the flush covered: 129 to 193 messages, 150 to 300 us
+of sends, of which a leader takes only the greatest index and commit.
+
+### The decision
+
+- **A record that waits stops an apply.** The owner asks between two entries whether its queue holds a record no caller
+  waits on (`Room::records`). If it does, the apply ends there, its readers shown the state as of the last whole entry,
+  and the next step begins at once with that record. It is the stop a drive's page makes (`Stop::Page`), so what is left
+  needs no new state, no commit write and no wake.
+- **An apply always moves.** A step with anything to apply applies one entry at least, however many records wait. A
+  record costs a step already, so stopping adds none, and no count or time is picked.
+- **A record counts until the owner begins it,** not until it leaves the channel: QB.2's pause and a batch drained ahead
+  of it put a taken record behind others, where it still waits. A caller's input never counts: on a busy leader one
+  nearly always waits.
+- **A stopped walk reads little past what it applied.** A walk reads 64 entries, what the store's batch holds without
+  allocating, and then as much again as it has read. Reading all that waits each time would cost a follower with a long
+  backlog its whole thread.
+- **One flush, one disk answer.** Plain disk answers that stand next to each other for one leader and term leave as one,
+  with the greatest index and commit among them. A refusal, a memory answer, an incarnation, a lease or another term is
+  never joined, and what is said before a refusal never joins what is said after it: a refusal takes the leader's count
+  of a member back.
+- **A leader's own entries are not stopped.** Once a leader has applied an entry of its own term, all it has left to
+  apply is what its callers wait for, and what comes to it is its followers' answers, for which no one waits. A new
+  leader with entries of earlier terms to apply stops as a follower does, so its group hears it through them. Stopped
+  too, a leader of 32 clients stopped 2,400 to 8,000 times a second, and its waves' `apply` rose from 189 to 286 us
+  over `--pg-shm` (two rounds; `smoke.summary.md`).
+
+The records that wait are bounded by the command queue (QB.1), and the entries a follower holds and has not applied by
+its memory budget and its log's limit, as before: past them it refuses appends.
+
+### What is left
+
+- One entry is applied whole, and may be 32 MiB (part 3 of "Decision (lane P9)").
+- The pile itself is still there: a follower applies behind its own flush, so its reads can be a flush behind.
+
+### Evidence
+
+Raw rows, scripts and logs: `~/.astack/amphora/logging/metrics/w47a_quorum_tail_smash/`.
+
+- **Throughput.** Stock PostgreSQL 19 `pgbench -M prepared`, 2 s a cell, eight alternating rounds against `9ac006b1`, a
+  fresh 3-process cluster an arm and round, on one Mac (`ab.summary.md`). Nothing compiled, but desktop programs kept the
+  load between 6.3 and 10.5, above section 7's bar of 2, so it is no bench record. One of the base's clusters failed to load
+  (`pgbench -i` refused with "replicated queue full"), so seven rounds pair. Balances were equal on every member and the
+  leader kept in the other 15. Medians, with the paired ratio's 95% interval:
+
+  | cell | transactions a second | paired | client p99, ms | waves over 1 ms a second | `quorum` p99, us |
+  |---|---|---|---|---|---|
+  | TCP `simple_update`, 1 client | 3,732 -> 4,086 | x1.07 (0.99 to 1.10) | 1.00 -> 0.48 | 13.3 -> 7.6 | 760 -> 187 |
+  | TCP `simple_update`, 32 | 17,368 -> 21,670 | x1.25 (1.22 to 1.29) | 5.7 -> 4.2 | 91.9 -> 1.7 | 3,226 -> 348 |
+  | TCP `simple_update`, 64 | 19,556 -> 24,292 | x1.25 (1.21 to 1.34) | 9.4 -> 7.1 | 87.0 -> 1.9 | 3,638 -> 479 |
+  | Unix socket `simple_update`, 32 | 21,826 -> 26,866 | x1.23 (1.19 to 1.29) | 5.9 -> 4.1 | 90.1 -> 1.5 | 3,465 -> 249 |
+  | `--pg-shm` `simple_update`, 32 | 24,782 -> 32,262 | x1.31 (1.28 to 1.35) | 6.3 -> 3.9 | 89.2 -> 3.1 | 3,968 -> 437 |
+  | TCP `tpcb_like`, 32 | 13,462 -> 15,817 | x1.17 (1.16 to 1.18) | 6.4 -> 5.6 | 88.4 -> 2.7 | 3,291 -> 431 |
+
+  A `quorum` p99 is read off the histogram's buckets, which double, so it is good to a factor of two.
+- **What it costs.** A follower spends more CPU a transaction at 32 and 64 clients: x1.11 over TCP and the Unix socket, x1.10
+  at 64, x1.16 for `tpcb_like`, x1.03 over `--pg-shm`; x0.98 at one client. Waves are faster, so each carries fewer writes (6.2
+  to 5.3 over TCP), and a wave costs a follower no more than it did. The leader spends x0.92 to x0.99, and the three members
+  together no more than before.
+- **The slowest one in a thousand got slower** where the rate rose: 14.2 to 30.8 ms over the Unix socket, 12.1 to 26.1 ms
+  over `--pg-shm`, 15.2 to 20.3 ms over TCP at 32 clients. It is not in `quorum`, whose p99.9 fell from 7.1 ms to 0.5 ms over
+  the Unix socket. What it is in is not established. The raft log's compaction every 65,536 entries is the first suspect:
+  it comes more often as the rate rises.
+- **The trace** (R47's, every message and flush of three members, `tracer.head.txt`): each flush sent one disk answer, where
+  it sent 129 to 193. A follower answered an append in 123 us at p99 and 218 us at p99.9. Three or four a second, of 4,300,
+  still waited longer than 0.3 ms, the longest 28 ms; both followers had them.
+
+### Falsified by
+
+- An append answered after the second entry of an apply it came into
+  (`w47a_a_record_is_answered_inside_a_long_apply`), or a step with entries to apply that applies none
+  (`w47a_an_apply_always_moves`, in hyper-durable).
+- A stopped apply that answers, orders or keeps anything otherwise than one that ran through, or a reader shown part of an
+  entry (`w47a_a_stopped_batch_is_the_same_batch`; `w47a_an_interrupted_apply_is_the_same_apply`, in hyper-durable).
+- A record that waits and is not counted, or one counted that is gone (`w47a_a_record_that_waits_is_counted_until_it_is_begun`,
+  in `crates/line-loom`).
+- A refusal, a memory answer, an incarnation or an answer of another term joined or lost
+  (`w47a_a_flush_sends_one_disk_answer`, in hyper-durable).
 
 ## Decision (W46B): a session seals its write, and the floor asks when its answer can change (2026-12-15, CP-T1.8, AC-T1.8.3, AC-T1.8.5)
 

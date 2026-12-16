@@ -23,13 +23,13 @@ use hyper_durable::{
     Budget, Bytes, Cause, Compaction, EntryRef, Fatal, Fault, LogStore, OpenError, Output, Owner,
     Point, RamStore, Replica, ReplicaError, Settings, StateMachine, StoreView, Unbounded, Write,
 };
-use hyper_raft::StorageError;
 use hyper_raft::proto::{
     ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, ConfState, Entry,
     EntryType, HardState, Message, MessageType, Snapshot, SnapshotMetadata,
 };
+use hyper_raft::{Fates, StorageError};
 use support::cluster::settings;
-use support::{Kv, SimStore};
+use support::{Kv, KvState, Seeded, SimStore};
 
 fn voters(ids: &[u64]) -> ConfState {
     ConfState {
@@ -3639,7 +3639,8 @@ impl StateMachine for BatchMachine {
         &mut self,
         entries: &[EntryRef<'_>],
         answers: &mut Vec<Self::Answer>,
-    ) -> Result<(), Fatal> {
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<usize, Fatal> {
         if let Some(fail) = self.fail_on
             && entries.iter().any(|e| e.data == fail)
         {
@@ -3647,13 +3648,17 @@ impl StateMachine for BatchMachine {
         }
         let mut recorded = Vec::with_capacity(entries.len());
         for entry in entries {
+            if !recorded.is_empty() && stop() {
+                break;
+            }
             recorded.push((entry.index, entry.data.to_vec()));
             if !entry.data.is_empty() {
                 answers.push((entry.index, entry.data.to_vec()));
             }
         }
+        let applied = recorded.len();
         self.batches.push(recorded);
-        Ok(())
+        Ok(applied)
     }
 
     fn apply_change(
@@ -4411,4 +4416,306 @@ fn witness_replica_follower_refuses_propose_batch_and_fast() {
         Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable))
     );
     assert!(pump(&mut rs[2]).messages.is_empty());
+}
+
+/// Member 1 of three voters on `store`, which member 2 leads in term 1.
+fn led_by_two(store: SimStore, machine: Kv, tune: impl FnOnce(&mut Settings)) -> Sim {
+    let mut s = settings(1, 7);
+    tune(&mut s);
+    let mut r = Replica::open(&s, store, machine, Unbounded).unwrap();
+    r.step(beat(0)).unwrap();
+    pump(&mut r);
+    r
+}
+
+/// Member 2's heartbeat to member 1 in term 1, its commit at `commit`.
+fn beat(commit: u64) -> Message {
+    Message {
+        msg_type: MessageType::MsgHeartbeat,
+        from: 2,
+        to: 1,
+        term: 1,
+        commit,
+        ..Message::default()
+    }
+}
+
+/// Member 2's append to member 1 in `term`: the entries `first..=last` after one of the term
+/// `before`, its leader's commit at the entry before them.
+fn appended(term: u64, before: u64, (first, last): (u64, u64)) -> Message {
+    Message {
+        msg_type: MessageType::MsgAppend,
+        from: 2,
+        to: 1,
+        term,
+        index: first - 1,
+        log_term: before,
+        commit: first - 1,
+        entries: (first..=last)
+            .map(|index| Entry {
+                index,
+                term,
+                data: format!("{term}/{index}").into_bytes(),
+                ..Entry::default()
+            })
+            .collect(),
+        ..Message::default()
+    }
+}
+
+/// What an append's answer says: its term and index, and what else it is besides a plain disk
+/// answer.
+type Said = (u64, u64, &'static str);
+
+fn said(messages: &[Message]) -> Vec<Said> {
+    let mut all = Vec::new();
+    for m in messages {
+        if m.msg_type == MessageType::MsgAppendResponse {
+            let what = match (m.reject, m.held, m.incarnation) {
+                (true, _, _) => "refused",
+                (_, true, _) => "held",
+                (_, _, 0) => "durable",
+                _ => "asks",
+            };
+            all.push((m.term, m.index, what));
+        }
+    }
+    all
+}
+
+/// CP-T1.8 (Amphora's replication.md, "Decision (W47A)"): one flush, one disk answer. Do: 100
+/// appends, each in a write of its own and all out at once, then one flush; the same with a refused
+/// append among them, with the leader's term moving among them, with memory answered before the disk,
+/// and at a member that asks its leader where its log ends on every answer. Expect: one disk answer,
+/// the last append's; and each refusal, each term's answer, each memory answer and each question
+/// still sent, what is said before a refusal never joined with what is said after it.
+#[test]
+fn w47a_a_flush_sends_one_disk_answer() {
+    let in_one_flush = |r: &mut Sim, appends: &mut dyn Iterator<Item = Message>| {
+        let (mut before, mut out) = (Vec::new(), Output::default());
+        for append in appends {
+            r.step(append).unwrap();
+            out.clear();
+            r.drive(now(), waker(), &mut out).unwrap();
+            before.extend(said(&out.messages));
+        }
+        while r.log_mut().make_durable() {}
+        out.clear();
+        r.drive(now(), waker(), &mut out).unwrap();
+        (before, said(&out.messages))
+    };
+    let machine = || Kv::new(voters(&[1, 2, 3]), false);
+    let one = |index: u64| appended(1, u64::from(index > 1), (index, index));
+
+    let mut r = led_by_two(SimStore::new(128), machine(), |_| {});
+    let (before, after) = in_one_flush(&mut r, &mut (1..=100).map(one));
+    assert_eq!(before, [], "a disk answer waits for its write");
+    assert_eq!(after, [(1, 100, "durable")]);
+
+    let mut r = led_by_two(SimStore::new(128), machine(), |_| {});
+    let hole = appended(1, 1, (1_001, 1_001));
+    let (_, after) = in_one_flush(
+        &mut r,
+        &mut (1..=50).map(one).chain([hole]).chain((51..=100).map(one)),
+    );
+    let apart = [(1, 50, "durable"), (1, 1_000, "refused"), (1, 100, "durable")];
+    assert_eq!(after, apart);
+
+    let mut r = led_by_two(SimStore::new(128), machine(), |_| {});
+    let next = |index: u64| appended(2, 1 + u64::from(index > 51), (index, index));
+    let (_, after) = in_one_flush(&mut r, &mut (1..=50).map(one).chain((51..=100).map(next)));
+    assert_eq!(after, [(1, 50, "durable"), (2, 100, "durable")]);
+
+    let fated = |incarnation: u64| {
+        move |s: &mut Settings| {
+            s.core.incarnation = incarnation;
+            s.core.fates = Some(Fates {
+                of: vec![(1, 10), (2, 20), (3, 30)],
+                spanning: 2,
+            });
+        }
+    };
+    let mut r = led_by_two(SimStore::new(128), machine(), fated(1));
+    // One at a time, each flushed, until a durable promise lets it answer for what comes next.
+    for index in 1..=8 {
+        r.step(one(index)).unwrap();
+        pump(&mut r);
+    }
+    let (before, after) = in_one_flush(&mut r, &mut (9..=108).map(one));
+    assert!(!before.is_empty(), "no append was answered from memory");
+    assert!(before.iter().all(|(_, _, what)| *what == "held"), "{before:?}");
+    let (kept, joined): (Vec<Said>, Vec<Said>) =
+        after.into_iter().partition(|(_, _, what)| *what == "held");
+    assert_eq!(joined, [(1, 108, "durable")], "beside {kept:?}");
+
+    // It stops with its promise past its log, so it opens marked through it.
+    let disk = r.log_mut().disk.clone();
+    assert!(disk.hard.held_index > disk.last(), "{:?}", disk.hard);
+    let machine = r.machine().crashed();
+    let mut r = led_by_two(SimStore::from_disk(disk, 128), machine, fated(2));
+    let (_, after) = in_one_flush(&mut r, &mut (109..=118).map(one));
+    let asks: Vec<Said> = (109..=118).map(|index| (1, index, "asks")).collect();
+    assert_eq!(after, asks);
+}
+
+/// CP-T1.8 (Amphora's replication.md, "Decision (W47A)"): an apply always moves, and stopping it
+/// costs no more than the entries it did apply. Do: a follower with 4,096 entries committed and
+/// durable, whose owner has a message waiting before every entry. Expect: each drive applies one and
+/// asks to be driven again while any is left; all are applied, in order; and the walks read no more
+/// than a batch of 64 a drive, where reading all that waits each time reads 8 million.
+#[test]
+fn w47a_an_apply_always_moves() {
+    const ENTRIES: u64 = 4_096;
+    let mut r = led_by_two(
+        SimStore::new(2),
+        Kv::new(voters(&[1, 2, 3]), false),
+        |s| s.core.max_committed_size_per_ready = 1 << 30,
+    );
+    r.step(appended(1, 0, (1, ENTRIES))).unwrap();
+    pump(&mut r);
+    assert_eq!(r.log_mut().disk.last(), ENTRIES);
+    assert_eq!(r.applied().index, 0, "nothing is committed yet");
+    r.step(beat(ENTRIES)).unwrap();
+    r.log_mut().walked.set(0);
+    let mut answered = Vec::new();
+    for applied in 1..=ENTRIES {
+        let mut out = Output::default();
+        r.replicate(now(), waker(), &mut out).unwrap();
+        let driven = r.apply(waker(), &mut out, &mut || true).unwrap();
+        assert_eq!(r.applied().index, applied, "a drive applies one entry");
+        assert_eq!(r.behind_fence(), None, "a stopped apply waits for no fence");
+        assert!(driven.more || applied == ENTRIES, "what is left is due now");
+        answered.extend(out.answers);
+        while r.log_mut().make_durable() {}
+    }
+    assert!(answered.iter().map(|(index, _)| *index).eq(1..=ENTRIES));
+    let walked = r.log_mut().walked.get();
+    assert!(walked <= 64 * ENTRIES, "{walked} entries read to apply {ENTRIES}");
+}
+
+/// The log three voters made of plain entries, entries a member acts on at its start, and changes of
+/// configuration.
+fn mixed_log() -> Vec<Entry> {
+    let mut rs = trio();
+    rs[0].campaign().unwrap();
+    carry(&mut rs);
+    for i in 0..96u32 {
+        let done = match i % 16 {
+            5 => rs[0].propose(Vec::new(), format!("fence:{i}").into_bytes()).map(drop),
+            11 => rs[0]
+                .change(Vec::new(), &change(ConfChangeType::AddLearnerNode, 3))
+                .map(drop),
+            13 => rs[0]
+                .change(Vec::new(), &change(ConfChangeType::AddNode, 3))
+                .map(drop),
+            _ => rs[0].propose(Vec::new(), format!("{i}").into_bytes()).map(drop),
+        };
+        done.unwrap();
+        carry(&mut rs);
+    }
+    rs[0].log_mut().disk.entries.clone()
+}
+
+/// What member 2 answered and holds once it was sent all of `log` by member 1, its owner stopping
+/// its applies `stops` times in a hundred it is asked; the member stopped once `cut` of its writes
+/// were durable, and opened again on what they and its state machine left. With them, the writes made
+/// durable and the applies stopped short.
+fn followed(
+    log: &[Entry],
+    seed: u64,
+    stops: u64,
+    cut: Option<u64>,
+) -> (Vec<(u64, Vec<u8>)>, KvState, u64, u64) {
+    let mut s = settings(2, 7);
+    s.core.max_committed_size_per_ready = 1 << 30;
+    let (last, term) = log.last().map(|e| (e.index, e.term)).unwrap();
+    let from_leader = |msg_type, index: u64, commit, entries| Message {
+        msg_type,
+        from: 1,
+        to: 2,
+        term,
+        index,
+        log_term: index.checked_sub(1).map_or(0, |at| log[at as usize].term),
+        commit,
+        entries,
+        ..Message::default()
+    };
+    let machine = Kv::new(voters(&[1, 2, 3]), false);
+    let mut r: Sim = Replica::open(&s, SimStore::new(3), machine, Unbounded).unwrap();
+    let (mut script, mut asked) = (Seeded(seed), Seeded(!seed));
+    let (mut answered, mut sent, mut durable, mut short) = (Vec::new(), 0u64, 0u64, 0u64);
+    for _ in 0..100_000 {
+        if sent < last && script.chance(40) {
+            let end = (sent + 1 + script.below(12)).min(last);
+            let entries = log[sent as usize..end as usize].to_vec();
+            r.step(from_leader(MessageType::MsgAppend, sent, sent, entries))
+                .unwrap();
+            sent = end;
+        } else if sent == last {
+            r.step(Message {
+                log_term: 0,
+                index: 0,
+                ..from_leader(MessageType::MsgHeartbeat, 0, last, Vec::new())
+            })
+            .unwrap();
+        }
+        let mut out = Output::default();
+        r.replicate(now(), waker(), &mut out).unwrap();
+        let mut stopped = false;
+        let mut stop = || {
+            stopped = asked.chance(stops);
+            stopped
+        };
+        r.apply(waker(), &mut out, &mut stop).unwrap();
+        short += u64::from(stopped);
+        answered.append(&mut out.answers);
+        if script.chance(10) {
+            r.machine_mut().persist().unwrap();
+        }
+        if script.chance(60) && r.log_mut().make_durable() {
+            durable += 1;
+            if cut == Some(durable) {
+                let (disk, machine) = (r.log_mut().disk.clone(), r.machine().crashed());
+                r = Replica::open(&s, SimStore::from_disk(disk, 3), machine, Unbounded).unwrap();
+                sent = r.core().raft.log().last_index().unwrap();
+                let kept = r.machine().durable().index;
+                answered.retain(|(index, _): &(u64, Vec<u8>)| *index <= kept);
+            }
+        }
+        if r.applied().index == last {
+            return (answered, r.machine().now.clone(), durable, short);
+        }
+    }
+    panic!("member 2 applied through {} of {last}", r.applied().index);
+}
+
+/// CP-T1.8 (Amphora's replication.md, "Decision (W47A)"): an apply stopped anywhere is the same
+/// apply. Do: a follower sent a log of plain entries, entries acted on at start and changes of
+/// configuration, on 16 seeded schedules of appends, flushes and stops; then the member stopped after
+/// each of its writes and opened again. Expect: every entry answered once, in the log's order, and the
+/// state the log makes, whatever the stops and wherever it stopped.
+#[test]
+fn w47a_an_interrupted_apply_is_the_same_apply() {
+    let log = mixed_log();
+    let answers: Vec<(u64, Vec<u8>)> = log
+        .iter()
+        .filter(|e| e.entry_type == EntryType::EntryNormal)
+        .map(|e| (e.index, e.data.clone()))
+        .collect();
+    assert!(answers.len() < log.len(), "the log changes no configuration");
+    let (mut short, mut cuts) = (0, 0);
+    for seed in 0..16 {
+        let (whole, state, writes, never) = followed(&log, seed, 0, None);
+        assert_eq!((&whole, never), (&answers, 0), "seed {seed}");
+        for stops in [30, 100] {
+            for cut in std::iter::once(None).chain((1..=writes).map(Some)) {
+                let (answered, reached, _, stopped) = followed(&log, seed, stops, cut);
+                assert_eq!(answered, answers, "seed {seed}, {stops}%, cut {cut:?}");
+                assert_eq!(reached, state, "seed {seed}, {stops}%, cut {cut:?}");
+                short += stopped;
+                cuts += u64::from(cut.is_some());
+            }
+        }
+    }
+    assert!(short > 1_000 && cuts > 100, "{short} stops, {cuts} cuts");
 }

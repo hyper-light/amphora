@@ -293,8 +293,11 @@ Enabling `--metrics 127.0.0.1:9090` serves three lock-free HTTP endpoints direct
 | `amphora_replica_write_slot_holds_total` | `counter` | `db`, `outcome="forwarded"\|"expired"\|"released"` | Turns this leader held for a follower's refused write, by how each ended. |
 | `amphora_replica_write_slot_held_seconds_total` | `counter` | `db` | Seconds this leader held its own writes for those turns. |
 | `amphora_replica_write_slot_length_seconds` | `gauge` | `db` | Length of the last such turn. |
+| `amphora_replica_apply_yields_total` | `counter` | `db` | Times this replica stopped applying committed entries to take a record from a peer. It rises with write load on a follower, whose applies come in bursts after each log flush. |
 
-The four replica histograms are served beside them, each as its `_bucket`, `_sum` and `_count` series with `db`: `amphora_replica_flush_seconds`, `amphora_replica_checkpoint_seconds`, `amphora_replica_batch_writes` and `amphora_replica_wave_seconds`, which adds `part` ([replication.md, "Metrics"](design/replication.md)).
+The five replica histograms are served beside them, each as its `_bucket`, `_sum` and `_count` series with `db`: `amphora_replica_flush_seconds`, `amphora_replica_checkpoint_seconds`, `amphora_replica_batch_writes`, `amphora_replica_wave_seconds`, which adds `part`, and `amphora_replica_record_wait_seconds` ([replication.md, "Metrics"](design/replication.md)).
+
+`amphora_replica_record_wait_seconds` is how long a peer's record waits in this replica's queue. In the `replicated` class a commit with three members needs both followers' answers from memory, so a follower whose p99 rises here slows the leader's commits by as much: the leader shows it as `amphora_replica_wave_seconds{part="quorum"}`.
 
 ---
 

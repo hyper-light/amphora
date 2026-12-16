@@ -4759,12 +4759,17 @@ impl StateMachine for Machine {
         &mut self,
         entries: &[EntryRef<'_>],
         answers: &mut Vec<Applied>,
-    ) -> Result<(), Fatal> {
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<usize, Fatal> {
         let mut buf = Vec::new();
         let mut unpublished_ts: Option<u64> = None;
-        let last_idx = entries.len().saturating_sub(1);
-        for (idx, entry) in entries.iter().enumerate() {
-            let publish = idx == last_idx;
+        let mut applied = 0usize;
+        for entry in entries {
+            if applied > 0 && stop() {
+                break;
+            }
+            let count = applied.saturating_add(1);
+            let publish = count == entries.len();
             match self.apply_entry_inner(entry, answers, &mut buf, publish) {
                 Ok(ts) => unpublished_ts = ts,
                 Err(err) => {
@@ -4774,11 +4779,12 @@ impl StateMachine for Machine {
                     return Err(err);
                 }
             }
+            applied = count;
         }
         if let Some(ts) = unpublished_ts {
             self.publish_read_point(ts);
         }
-        Ok(())
+        Ok(applied)
     }
 
     fn apply_change(
@@ -6681,7 +6687,8 @@ mod batch_tests {
             },
         ];
         let mut answers = Vec::new();
-        batch_m.apply_batch(&batch_entries, &mut answers).unwrap();
+        let applied = batch_m.apply_batch(&batch_entries, &mut answers, &mut || false);
+        assert_eq!(applied, Ok(4));
         assert_eq!(batch_m.applied(), Point { index: 4, term: 1 });
         assert_eq!(batch_m.closed(), Some(1_004_000_000));
         assert_eq!(batch_m.pitr_history(), &[pitr_close]);
@@ -6733,6 +6740,128 @@ mod batch_tests {
             vec![(1, "a".into()), (2, "b".into())],
             "apply_batch must preserve exact per-entry raft_index for middle-of-batch PITR cuts"
         );
+    }
+
+    /// CP-T1.8 (replication.md, "Decision (W47A)"): a batch stopped anywhere is the same batch. Do:
+    /// 24 writes applied as one batch; then on 24 seeded schedules, in batches stopped where the
+    /// schedule says, the machine flushed or not and opened again after some of them, what is left
+    /// given from the point it opened at. Expect: at each stop the readers' count of rows is that of
+    /// the writes applied, at least one a batch; and at the end the same answers, in order, the same
+    /// rows and the same closed time, opened again too.
+    #[test]
+    fn w47a_a_stopped_batch_is_the_same_batch() {
+        const WRITES: u64 = 24;
+        let dir = tempfile::tempdir().unwrap();
+        let initial = ConfState {
+            voters: vec![1, 2, 3],
+            ..ConfState::default()
+        };
+        let open = |name: &str| Machine::open(&dir.path().join(name), initial.clone()).unwrap();
+        let mut whole = open("whole.db");
+        let mut data = Vec::new();
+        for index in 1..=WRITES {
+            let (prepared, ()) = whole
+                .prepare(|c| {
+                    if index == 1 {
+                        c.execute_batch("CREATE TABLE items(id INTEGER PRIMARY KEY, v TEXT)")?;
+                    }
+                    c.execute_batch(&format!("INSERT INTO items VALUES ({index}, 'v{index}')"))?;
+                    Ok(())
+                })
+                .unwrap();
+            let stamped = closed::stamp((1_000 + index) * 1_000_000, &prepared.encode().unwrap());
+            let entry = EntryRef {
+                index,
+                term: 1,
+                kind: hyper_raft::proto::EntryType::EntryNormal,
+                context: b"w",
+                data: &stamped,
+            };
+            whole.apply(&entry, &mut Vec::new()).unwrap();
+            data.push(stamped);
+        }
+        let entries: Vec<EntryRef<'_>> = (1..=WRITES)
+            .zip(&data)
+            .map(|(index, data)| EntryRef {
+                index,
+                term: 1,
+                kind: hyper_raft::proto::EntryType::EntryNormal,
+                context: b"w",
+                data,
+            })
+            .collect();
+        let rows = |m: &mut Machine| -> Vec<(i64, String)> {
+            m.read(|c| {
+                let mut out = Vec::new();
+                let mut stmt = c.prepare("SELECT id, v FROM items ORDER BY id")?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    out.push((r.get(0usize)?, r.get(1usize)?));
+                }
+                Ok(out)
+            })
+            .unwrap()
+        };
+        let mut expected = Vec::new();
+        let mut at_once = open("at-once.db");
+        let applied = at_once.apply_batch(&entries, &mut expected, &mut || false);
+        assert_eq!(applied, Ok(entries.len()));
+        let all = rows(&mut whole);
+        assert_eq!(rows(&mut at_once), all);
+
+        let mut stops = 0;
+        for seed in 0..24u64 {
+            let mut draw = seed;
+            let mut chance = |of: u64| {
+                draw = draw
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (draw >> 33) % of == 0
+            };
+            let name = format!("stopped-{seed}.db");
+            let mut m = open(&name);
+            let mut answers: Vec<Applied> = Vec::new();
+            while m.applied().index < WRITES {
+                let from = usize::try_from(m.applied().index).unwrap();
+                let left = &entries[from..];
+                let done = m
+                    .apply_batch(left, &mut answers, &mut || chance(3))
+                    .unwrap();
+                assert!(done > 0, "seed {seed}: a batch that moved nothing");
+                stops += u32::from(done < left.len());
+                assert_eq!(m.applied().index, u64::try_from(from + done).unwrap());
+                assert_eq!(
+                    rows(&mut m).len(),
+                    from + done,
+                    "seed {seed}: a reader's rows"
+                );
+                if chance(2) {
+                    m.flush_durable().unwrap();
+                }
+                if chance(4) {
+                    drop(m);
+                    m = open(&name);
+                    let kept = m.applied().index;
+                    answers.retain(|answer| answer.index <= kept);
+                }
+            }
+            let said = |answers: &[Applied]| -> Vec<(u64, Option<u64>, bool)> {
+                let each = answers.iter();
+                each.map(|a| (a.index, a.time, a.result.is_ok())).collect()
+            };
+            assert_eq!(said(&answers), said(&expected), "seed {seed}");
+            m.flush_durable().unwrap();
+            let closed = m.closed();
+            drop(m);
+            let mut reopened = open(&name);
+            assert_eq!(rows(&mut reopened), all, "seed {seed}");
+            assert_eq!(
+                (reopened.closed(), closed),
+                (whole.closed(), whole.closed())
+            );
+            assert_eq!(reopened.applied(), whole.applied());
+        }
+        assert!(stops > 100, "{stops} batches stopped short");
     }
 
     /// A `[NULL, a, b]` record, as a table with a rowid alias and two integers keeps it.

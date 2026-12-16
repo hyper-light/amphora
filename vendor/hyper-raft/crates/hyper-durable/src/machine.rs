@@ -24,17 +24,27 @@ pub trait StateMachine {
     fn apply(&mut self, entry: &EntryRef<'_>, answers: &mut Vec<Self::Answer>)
     -> Result<(), Fatal>;
 
-    /// Applies a contiguous batch of committed entries that change no configuration, appending
-    /// what each answers in log-index order. Defaults to calling [`StateMachine::apply`] in turn.
+    /// Applies a contiguous batch of committed entries that change no configuration, in log-index
+    /// order, appending what each answers, until none is left or `stop` says the owner's thread is
+    /// wanted elsewhere. `stop` is asked before each entry but the first, so a batch always moves,
+    /// and is not asked again once it said so. How many were applied, each whole: what the machine
+    /// shows its readers as this returns is the state as of the last of them. Defaults to calling
+    /// [`StateMachine::apply`] in turn.
     fn apply_batch(
         &mut self,
         entries: &[EntryRef<'_>],
         answers: &mut Vec<Self::Answer>,
-    ) -> Result<(), Fatal> {
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<usize, Fatal> {
+        let mut applied = 0usize;
         for entry in entries {
+            if applied > 0 && stop() {
+                break;
+            }
             self.apply(entry, answers)?;
+            applied = applied.saturating_add(1);
         }
-        Ok(())
+        Ok(applied)
     }
 
     /// A committed change of configuration at `at`, as its entry stated it (`change`, its

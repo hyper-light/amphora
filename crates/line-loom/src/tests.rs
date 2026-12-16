@@ -53,6 +53,7 @@ fn holds_nothing(room: &Arc<Room>) {
         ("calls' bytes", &room.called),
         ("bytes charged", &room.charged),
         ("inputs", &room.commands),
+        ("records", &room.records),
         ("calls in line", &room.line.waiting),
     ] {
         assert_eq!(held.load(Ordering::SeqCst), 0, "{what}");
@@ -575,4 +576,59 @@ fn waits(
 /// Nothing is charged on `budget` and none waits for it.
 fn ended_holding_nothing(budget: &memory::Budget) {
     assert_eq!((budget.held(), budget.waiting()), (0, 0));
+}
+
+/// T-QB.1.19 (replication.md, "Decision (W47A)"): a record that waits is seen at every look an apply
+/// takes, and none is counted once it is begun or gone. Do: one link queues its record and another
+/// gives its place up unsent, as a call comes and goes; the owner meanwhile looks, takes what has come
+/// and puts it behind what it holds, and looks again; then it begins the record. Expect: at each look
+/// all that is queued or put behind is counted and nothing that never came, the call never; at the
+/// end nothing is.
+#[test]
+fn w47a_a_record_that_waits_is_counted_until_it_is_begun() {
+    every(Some(3), || {
+        let room = queue(4);
+        assert!(Room::place(&room, 1_000, false).is_err());
+        assert_eq!(
+            room.records.load(Ordering::Acquire),
+            0,
+            "refused, yet counted"
+        );
+        let queued = Arc::new(Mutex::new(Vec::new()));
+        let sends = {
+            let (room, queued) = (Arc::clone(&room), Arc::clone(&queued));
+            thread::spawn(move || {
+                let place = Room::place(&room, RECORD, false).unwrap();
+                queued.lock().unwrap().push(place);
+            })
+        };
+        let gives_up = {
+            let room = Arc::clone(&room);
+            thread::spawn(move || {
+                drop(Room::place(&room, RECORD, false).unwrap());
+                drop(Room::place(&room, CALL, true).unwrap());
+            })
+        };
+        let mut behind: Vec<Reservation> = Vec::new();
+        for _ in 0..2 {
+            let mut came = queued.lock().unwrap();
+            let counted = room.records.load(Ordering::Acquire);
+            let waits = came.len() + behind.len();
+            assert!((waits..=2).contains(&counted), "{counted} of {waits}");
+            for mut record in came.drain(..) {
+                record.taken();
+                behind.push(record);
+            }
+        }
+        sends.join().unwrap();
+        gives_up.join().unwrap();
+        behind.append(&mut queued.lock().unwrap());
+        assert_eq!(room.records.load(Ordering::Acquire), 1);
+        let mut record = behind.pop().unwrap();
+        record.taken();
+        record.begun();
+        assert_eq!(room.records.load(Ordering::Acquire), 0);
+        drop(record);
+        holds_nothing(&room);
+    });
 }

@@ -55,7 +55,8 @@ use crate::held::Held;
 use crate::machine::{Fatal, StateMachine};
 use crate::patience::{self, Patience};
 use crate::store::{
-    Entries, EntryRef, Fault, Health, LogStore, Point, Write, visit_entries_in_batches,
+    Entries, EntryRef, Fault, Health, LogStore, Point, STACK_BATCH, Write,
+    visit_entries_in_batches,
 };
 
 /// How a replica runs.
@@ -321,7 +322,8 @@ enum Stop {
     Done,
     /// This entry waits for the commit fence.
     Fence(u64),
-    /// This entry is past the drive's page: it waits for the next drive.
+    /// This entry is past the drive's page, or past where the owner stopped the drive: it waits for
+    /// the next drive.
     Page(u64),
     /// A change of configuration, applied by the core before the walk goes on.
     Change(Point, ConfChangeV2),
@@ -378,7 +380,8 @@ pub struct Replica<L: LogStore, M: StateMachine, B: Budget = Unbounded> {
     /// Committed entries given to apply that wait: the first and last. They wait for the commit
     /// fence, or, when `paged`, for the next drive.
     fence: Option<(u64, u64)>,
-    /// The entries that wait are past a drive's page, not behind the commit fence.
+    /// The entries that wait are past a drive's page, or past where its owner stopped it, not
+    /// behind the commit fence.
     paged: bool,
     /// The owner holds what is committed from its state machine (`Replica::hold_apply`): the
     /// entries given to apply meanwhile wait behind the fence, and the fence's release waits too.
@@ -509,6 +512,63 @@ fn keeps_something(message: &Message) -> bool {
     !message.entries.is_empty()
         || message.snapshot.is_some()
         || (!message.context.is_empty() && message.msg_type != MessageType::MsgHeartbeatResponse)
+}
+
+/// Who a plain disk answer is for and from, in which term and at which priority; none for any other
+/// message. A plain disk answer says one thing: its member's disk holds the leader's log through
+/// `index`, and it knows `commit`. Every field is named, so that one the core adds is looked at here
+/// before it compiles.
+fn disk_answer(message: &Message) -> Option<(u64, u64, u64, i64)> {
+    let Message {
+        msg_type: MessageType::MsgAppendResponse,
+        to,
+        from,
+        term,
+        priority,
+        index: _,
+        commit: _,
+        log_term: 0,
+        entries,
+        commit_term: 0,
+        snapshot: None,
+        request_snapshot: 0,
+        reject: false,
+        lost: false,
+        kept: false,
+        held: false,
+        incarnation: 0,
+        end: 0,
+        reject_hint: 0,
+        context,
+        classic: None,
+        lease_ns: 0,
+    } = message
+    else {
+        return None;
+    };
+    if entries.is_empty() && context.is_empty() {
+        Some((*to, *from, *term, *priority))
+    } else {
+        None
+    }
+}
+
+/// One flush answers many appends: of the plain disk answers that stand next to each other, for one
+/// leader in one term, the first says what they all say. In one term a leader's log is only added to,
+/// so the greatest index and the greatest commit among them hold together, and they are all a leader
+/// takes of such an answer (`Raft::handle_append_response`). Any other message between two keeps them
+/// apart: a refusal takes the leader's count of a member back, so an answer from before one never
+/// joins an answer from after it.
+fn join_disk_answers(messages: &mut Vec<Message>) {
+    messages.dedup_by(|later, kept| {
+        let said = disk_answer(kept);
+        let joins = said.is_some() && said == disk_answer(later);
+        if joins {
+            kept.index = kept.index.max(later.index);
+            kept.commit = kept.commit.max(later.commit);
+        }
+        joins
+    });
 }
 
 /// Whether `message` answers what this member asked, which it answers with nothing.
@@ -1899,8 +1959,8 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     }
 
     /// Does what there is to do (`docs/durable.md` §2.2): [`Replica::replicate`], then
-    /// [`Replica::apply`]. An owner whose applies are long sends what the first gives between the
-    /// two.
+    /// [`Replica::apply`], which nothing stops. An owner whose applies are long sends what the first
+    /// gives between the two, and stops the second while a peer waits for it.
     pub fn drive(
         &mut self,
         now: u64,
@@ -1908,7 +1968,7 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         out: &mut Output<M::Answer>,
     ) -> Result<Driven, ReplicaError> {
         self.replicate(now, waker, out)?;
-        self.apply(waker, out)
+        self.apply(waker, out, &mut || false)
     }
 
     /// All a drive does but apply: takes the log's answers and at most one `Ready`, whose write
@@ -1926,6 +1986,7 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             r.drive_applied = 0;
             r.driven_at = now;
             r.take_answers(now, out)?;
+            join_disk_answers(&mut out.messages);
             if r.stall.is_some() {
                 r.make_again(now, waker)?;
             }
@@ -1948,14 +2009,20 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     /// Applies what the fence allows of what [`Replica::replicate`] committed, and gives out its
     /// answers and the reads it lets go. A commit applied and stated by no write begins its quiet
     /// period here, or ends it with a write that goes out with `waker`.
+    ///
+    /// `stop` is asked before each entry but the drive's first; once it says so, what is left waits
+    /// as a range past the drive's page does, and [`Driven::more`] asks for the next drive at once.
+    /// So a drive that has anything to apply applies one entry at least, and an owner that stops for
+    /// each message it has waiting takes one after no more than one entry.
     pub fn apply(
         &mut self,
         waker: &Waker,
         out: &mut Output<M::Answer>,
+        stop: &mut dyn FnMut() -> bool,
     ) -> Result<Driven, ReplicaError> {
         self.guarded(|r| {
             let now = r.driven_at;
-            r.release_fence(out)?;
+            r.release_fence(out, stop)?;
             if r.stall.is_none() {
                 r.quiet_commit(now, waker)?;
             }
@@ -2709,7 +2776,11 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
 
     /// What waits behind the fence is applied once the durable commit covers its first entry;
     /// what waits past a drive's page, at the next drive, a page of it.
-    fn release_fence(&mut self, out: &mut Output<M::Answer>) -> Result<(), ReplicaError> {
+    fn release_fence(
+        &mut self,
+        out: &mut Output<M::Answer>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<(), ReplicaError> {
         let Some((first, last)) = self.fence else {
             return Ok(());
         };
@@ -2719,7 +2790,7 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         self.fence = None;
         self.paged = false;
         self.node.resume_apply();
-        self.apply_from(first, last, out)?;
+        self.apply_from(first, last, out, stop)?;
         self.tell_applied()
     }
 
@@ -2730,10 +2801,11 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         first: u64,
         last: u64,
         out: &mut Output<M::Answer>,
+        stop: &mut dyn FnMut() -> bool,
     ) -> Result<(), ReplicaError> {
         let mut next = first;
         while next <= last {
-            match self.walk(next, last, out) {
+            match self.walk(next, last, out, stop) {
                 Stop::Done => break,
                 Stop::Fence(index) => {
                     self.fence = Some((index, last));
@@ -2764,7 +2836,17 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     /// nothing of the core and is not held by the fence: those the store holds read where it
     /// holds them, and a leader's own past it, given before its write is durable
     /// (`Config::apply_unpersisted`, core step R-6), where the core holds them.
-    fn walk(&mut self, next: u64, last: u64, out: &mut Output<M::Answer>) -> Stop {
+    ///
+    /// It reads what the store's batch holds without allocating, then each time as much again as it
+    /// has read: a walk its owner stops has read no more than that first batch past twice what it
+    /// applied, however much waits, so many stops never read a long range over and over.
+    fn walk(
+        &mut self,
+        next: u64,
+        last: u64,
+        out: &mut Output<M::Answer>,
+        owner_stops: &mut dyn FnMut() -> bool,
+    ) -> Stop {
         let durable = self.durable_commit();
         let Self {
             node,
@@ -2794,30 +2876,40 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             durable,
             page,
             witness,
+            owner_stops,
             stop: Stop::Done,
         };
         let end = last.saturating_add(1);
         let mut stopped = false;
-        if next < tail {
-            let walked = held
-                .log
-                .visit_batches(next, end.min(tail), held.page, &mut |batch| {
+        let mut from = next;
+        while !stopped && from < end {
+            let read = bytes(STACK_BATCH).max(from.saturating_sub(next));
+            let through = from.saturating_add(read).min(end);
+            let walked = if from < tail {
+                let through = through.min(tail);
+                let walked = held
+                    .log
+                    .visit_batches(from, through, held.page, &mut |batch| {
+                        stopped = walk.step_batch(batch);
+                        stopped
+                    });
+                from = through;
+                walked
+            } else {
+                let at = |index: u64| {
+                    usize::try_from(index.saturating_sub(tail)).unwrap_or(usize::MAX)
+                };
+                let slice = unstable
+                    .get(at(from)..at(through).min(unstable.len()))
+                    .unwrap_or(&[]);
+                from = through;
+                visit_entries_in_batches(slice, &mut |batch| {
                     stopped = walk.step_batch(batch);
                     stopped
-                });
+                })
+                .map(drop)
+            };
             if let Err(error) = walked {
-                return Stop::Failed(Cause::Core(hyper_raft::Error::Storage(error)));
-            }
-        }
-        if !stopped && end > tail {
-            let from = next.max(tail);
-            let skip = usize::try_from(from.saturating_sub(tail)).unwrap_or(usize::MAX);
-            let take = usize::try_from(end.saturating_sub(from)).unwrap_or(usize::MAX);
-            let slice = unstable
-                .get(skip..skip.saturating_add(take).min(unstable.len()))
-                .unwrap_or(&[]);
-            if let Err(error) = visit_entries_in_batches(slice, &mut |batch| walk.step_batch(batch))
-            {
                 return Stop::Failed(Cause::Core(hyper_raft::Error::Storage(error)));
             }
         }
@@ -3398,39 +3490,54 @@ struct BatchWalk<'a, M: StateMachine> {
     durable: u64,
     page: u64,
     witness: bool,
+    /// Whether the drive's owner wants its thread back ([`Replica::apply`]).
+    owner_stops: &'a mut dyn FnMut() -> bool,
     stop: Stop,
 }
 
 impl<M: StateMachine> BatchWalk<'_, M> {
+    /// Applies `batch`'s entries up to the first that has to wait, and whether the walk ends there.
     fn step_batch(&mut self, batch: &[EntryRef<'_>]) -> bool {
+        if let Some(first) = batch.first()
+            && *self.drive_applied > 0
+            && (self.owner_stops)()
+        {
+            self.stop = Stop::Page(first.index);
+            return true;
+        }
+        // The drive's bytes as they will stand once the batch's entries before this one are applied.
+        let mut drive = *self.drive_applied;
         for (i, entry) in batch.iter().enumerate() {
-            if let Some(reason) = self.stop_before(entry, i.saturating_add(1)) {
-                if !self.flush(batch.get(..i).unwrap_or(&[])) {
-                    return true;
+            if let Some(reason) = self.stop_before(entry, drive, i.saturating_add(1)) {
+                if self.flush(batch.get(..i).unwrap_or(&[])) {
+                    self.stop = reason;
                 }
-                self.stop = reason;
                 return true;
             }
             if entry.changes_configuration() {
-                if !self.flush(batch.get(..i).unwrap_or(&[])) {
-                    return true;
+                if self.flush(batch.get(..i).unwrap_or(&[])) {
+                    self.take_change(entry);
                 }
-                self.take_change(entry);
                 return true;
             }
-            *self.drive_applied = self.drive_applied.saturating_add(entry.encoded_bytes());
+            drive = drive.saturating_add(entry.encoded_bytes());
         }
         !self.flush(batch)
     }
 
-    fn stop_before(&mut self, entry: &EntryRef<'_>, pending_after: usize) -> Option<Stop> {
+    fn stop_before(
+        &mut self,
+        entry: &EntryRef<'_>,
+        drive: u64,
+        pending_after: usize,
+    ) -> Option<Stop> {
         let fenced =
             entry.changes_configuration() || (!self.witness && self.machine.acts_at_start(entry));
         if fenced && entry.index > self.durable {
             return Some(Stop::Fence(entry.index));
         }
         let bytes = entry.encoded_bytes();
-        if *self.drive_applied > 0 && self.drive_applied.saturating_add(bytes) > self.page {
+        if drive > 0 && drive.saturating_add(bytes) > self.page {
             return Some(Stop::Page(entry.index));
         }
         if u32::try_from(bytes).is_err() {
@@ -3444,35 +3551,57 @@ impl<M: StateMachine> BatchWalk<'_, M> {
         None
     }
 
+    /// Applies `slice` as far as the owner lets it, counting only what was applied, and whether all
+    /// of it was: what is left waits for the next drive.
     fn flush(&mut self, slice: &[EntryRef<'_>]) -> bool {
         if slice.is_empty() {
             return true;
         }
-        if !self.witness
-            && let Err(fatal) = self.machine.apply_batch(slice, self.answers)
-        {
-            self.stop = Stop::Failed(Cause::Machine(fatal));
+        let applied = if self.witness {
+            slice.len()
+        } else {
+            match self
+                .machine
+                .apply_batch(slice, self.answers, self.owner_stops)
+            {
+                Ok(applied) => applied,
+                Err(fatal) => {
+                    self.stop = Stop::Failed(Cause::Machine(fatal));
+                    return false;
+                }
+            }
+        };
+        let Some((done, left)) = slice.split_at_checked(applied).filter(|_| applied > 0) else {
+            self.stop = Stop::Failed(Cause::Invariant(
+                "the state machine applied none of its batch, or more than it",
+            ));
             return false;
-        }
-        for entry in slice {
-            self.record_size(entry);
+        };
+        for entry in done {
+            self.count(entry);
             *self.applied = point_of(entry);
         }
-        true
+        match left.first() {
+            Some(next) => {
+                self.stop = Stop::Page(next.index);
+                false
+            }
+            None => true,
+        }
     }
 
     fn take_change(&mut self, entry: &EntryRef<'_>) {
-        let bytes = entry.encoded_bytes();
-        *self.drive_applied = self.drive_applied.saturating_add(bytes);
-        self.record_size(entry);
+        self.count(entry);
         self.stop = match change_of(entry) {
             Ok(change) => Stop::Change(point_of(entry), change),
             Err(cause) => Stop::Failed(cause),
         };
     }
 
-    fn record_size(&mut self, entry: &EntryRef<'_>) {
+    /// Counts an entry applied: in what the drive applied, and in what a compaction frees.
+    fn count(&mut self, entry: &EntryRef<'_>) {
         let bytes = entry.encoded_bytes();
+        *self.drive_applied = self.drive_applied.saturating_add(bytes);
         let size = u32::try_from(bytes).unwrap_or(u32::MAX);
         if self.sizes.is_empty() {
             *self.sizes_from = entry.index;
@@ -3489,4 +3618,73 @@ enum Confirm {
     Round,
     /// By the leader's lease while it holds, else by a quorum's round.
     Lease,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CP-T1.8 (Amphora's replication.md, "Decision (W47A)"): only what a leader takes alike is
+    /// joined. Do: three plain disk answers to one leader, the last for an append sent again; then
+    /// two beside one that says one thing more, for each thing a message can say. Expect: the three
+    /// as one with the greatest index and commit; the others every one as they were.
+    #[test]
+    fn only_neighbouring_plain_disk_answers_of_one_leader_and_term_are_joined() {
+        let plain = |index, commit| Message {
+            msg_type: MessageType::MsgAppendResponse,
+            to: 2,
+            from: 1,
+            term: 3,
+            index,
+            commit,
+            ..Message::default()
+        };
+        let mut messages = vec![plain(5, 2), plain(9, 1), plain(7, 4)];
+        join_disk_answers(&mut messages);
+        assert_eq!(messages, [plain(9, 4)]);
+
+        let more: [(&str, fn(&mut Message)); 19] = [
+            ("another kind", |m| {
+                m.msg_type = MessageType::MsgHeartbeatResponse;
+            }),
+            ("to another member", |m| m.to = 3),
+            ("from another member", |m| m.from = 4),
+            ("another term", |m| m.term = 4),
+            ("an entry's term", |m| m.log_term = 3),
+            ("an entry", |m| m.entries.push(Entry::default())),
+            ("a commit's term", |m| m.commit_term = 3),
+            ("a snapshot", |m| m.snapshot = Some(Box::default())),
+            ("a snapshot asked for", |m| m.request_snapshot = 1),
+            ("a refusal", |m| m.reject = true),
+            ("entries lost", |m| m.lost = true),
+            ("entries kept ahead", |m| m.kept = true),
+            ("memory alone", |m| m.held = true),
+            ("an incarnation", |m| m.incarnation = 1),
+            ("a log's end", |m| m.end = 1),
+            ("a hint, or a read sub-lease asked for", |m| {
+                m.reject_hint = 1;
+            }),
+            ("a context", |m| m.context.push(1)),
+            ("another priority", |m| m.priority = 1),
+            ("a lease granted", |m| m.lease_ns = 1),
+        ];
+        for (what, say) in more {
+            let mut other = plain(9, 4);
+            say(&mut other);
+            for messages in [
+                vec![plain(5, 2), other.clone()],
+                vec![other.clone(), plain(5, 2)],
+                vec![plain(5, 2), other.clone(), plain(7, 3)],
+            ] {
+                let mut sent = messages.clone();
+                join_disk_answers(&mut sent);
+                assert_eq!(sent, messages, "{what}");
+            }
+        }
+        let mut classic = [plain(5, 2), plain(7, 3)].to_vec();
+        classic.iter_mut().for_each(|m| m.classic = Some(1));
+        let before = classic.clone();
+        join_disk_answers(&mut classic);
+        assert_eq!(classic, before, "a classic commit");
+    }
 }

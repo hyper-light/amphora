@@ -1,0 +1,271 @@
+Subject: hyper-durable: one flush, one disk answer
+Why: W47A (CP-T1.8; R47): a flush that made many appends durable let go of one disk answer for each, 129 to 193 messages that took 150 to 300 us to send and that a leader takes only the greatest index and commit of (Raft::handle_append_response). Replica::replicate now joins the plain disk answers that stand next to each other for one leader in one term: the first takes the greatest index and the greatest commit among them. An answer that says anything more is never joined: a refusal, memory alone, an incarnation, entries lost or kept ahead, a lease, another term, or any field set that a plain one leaves unset (disk_answer names every field, so a new one does not compile until it is looked at). Any other message between two keeps them apart, so an answer from before a refusal, which takes the leader's count of the member back, never joins one from after it. Verified red-first: w47a_a_flush_sends_one_disk_answer had 100 answers of a flush of 100 appends where one is asked for.
+
+diff --git a/crates/hyper-durable/src/replica.rs b/crates/hyper-durable/src/replica.rs
+index 5fd725a1e44e7071cdf50cc0993fe873fb45417d..c877dc8fad1b1030609534ea0a05020a0c51c1fe 100644
+--- a/crates/hyper-durable/src/replica.rs
++++ b/crates/hyper-durable/src/replica.rs
+@@ -514,6 +514,63 @@ fn keeps_something(message: &Message) -> bool {
+         || (!message.context.is_empty() && message.msg_type != MessageType::MsgHeartbeatResponse)
+ }
+ 
++/// Who a plain disk answer is for and from, in which term and at which priority; none for any other
++/// message. A plain disk answer says one thing: its member's disk holds the leader's log through
++/// `index`, and it knows `commit`. Every field is named, so that one the core adds is looked at here
++/// before it compiles.
++fn disk_answer(message: &Message) -> Option<(u64, u64, u64, i64)> {
++    let Message {
++        msg_type: MessageType::MsgAppendResponse,
++        to,
++        from,
++        term,
++        priority,
++        index: _,
++        commit: _,
++        log_term: 0,
++        entries,
++        commit_term: 0,
++        snapshot: None,
++        request_snapshot: 0,
++        reject: false,
++        lost: false,
++        kept: false,
++        held: false,
++        incarnation: 0,
++        end: 0,
++        reject_hint: 0,
++        context,
++        classic: None,
++        lease_ns: 0,
++    } = message
++    else {
++        return None;
++    };
++    if entries.is_empty() && context.is_empty() {
++        Some((*to, *from, *term, *priority))
++    } else {
++        None
++    }
++}
++
++/// One flush answers many appends: of the plain disk answers that stand next to each other, for one
++/// leader in one term, the first says what they all say. In one term a leader's log is only added to,
++/// so the greatest index and the greatest commit among them hold together, and they are all a leader
++/// takes of such an answer (`Raft::handle_append_response`). Any other message between two keeps them
++/// apart: a refusal takes the leader's count of a member back, so an answer from before one never
++/// joins an answer from after it.
++fn join_disk_answers(messages: &mut Vec<Message>) {
++    messages.dedup_by(|later, kept| {
++        let said = disk_answer(kept);
++        let joins = said.is_some() && said == disk_answer(later);
++        if joins {
++            kept.index = kept.index.max(later.index);
++            kept.commit = kept.commit.max(later.commit);
++        }
++        joins
++    });
++}
++
+ /// Whether `message` answers what this member asked, which it answers with nothing.
+ fn answers(message: &Message) -> bool {
+     matches!(
+@@ -1929,6 +1986,7 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
+             r.drive_applied = 0;
+             r.driven_at = now;
+             r.take_answers(now, out)?;
++            join_disk_answers(&mut out.messages);
+             if r.stall.is_some() {
+                 r.make_again(now, waker)?;
+             }
+@@ -3561,3 +3619,72 @@ enum Confirm {
+     /// By the leader's lease while it holds, else by a quorum's round.
+     Lease,
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// CP-T1.8 (Amphora's replication.md, "Decision (W47A)"): only what a leader takes alike is
++    /// joined. Do: three plain disk answers to one leader, the last for an append sent again; then
++    /// two beside one that says one thing more, for each thing a message can say. Expect: the three
++    /// as one with the greatest index and commit; the others every one as they were.
++    #[test]
++    fn only_neighbouring_plain_disk_answers_of_one_leader_and_term_are_joined() {
++        let plain = |index, commit| Message {
++            msg_type: MessageType::MsgAppendResponse,
++            to: 2,
++            from: 1,
++            term: 3,
++            index,
++            commit,
++            ..Message::default()
++        };
++        let mut messages = vec![plain(5, 2), plain(9, 1), plain(7, 4)];
++        join_disk_answers(&mut messages);
++        assert_eq!(messages, [plain(9, 4)]);
++
++        let more: [(&str, fn(&mut Message)); 19] = [
++            ("another kind", |m| {
++                m.msg_type = MessageType::MsgHeartbeatResponse;
++            }),
++            ("to another member", |m| m.to = 3),
++            ("from another member", |m| m.from = 4),
++            ("another term", |m| m.term = 4),
++            ("an entry's term", |m| m.log_term = 3),
++            ("an entry", |m| m.entries.push(Entry::default())),
++            ("a commit's term", |m| m.commit_term = 3),
++            ("a snapshot", |m| m.snapshot = Some(Box::default())),
++            ("a snapshot asked for", |m| m.request_snapshot = 1),
++            ("a refusal", |m| m.reject = true),
++            ("entries lost", |m| m.lost = true),
++            ("entries kept ahead", |m| m.kept = true),
++            ("memory alone", |m| m.held = true),
++            ("an incarnation", |m| m.incarnation = 1),
++            ("a log's end", |m| m.end = 1),
++            ("a hint, or a read sub-lease asked for", |m| {
++                m.reject_hint = 1;
++            }),
++            ("a context", |m| m.context.push(1)),
++            ("another priority", |m| m.priority = 1),
++            ("a lease granted", |m| m.lease_ns = 1),
++        ];
++        for (what, say) in more {
++            let mut other = plain(9, 4);
++            say(&mut other);
++            for messages in [
++                vec![plain(5, 2), other.clone()],
++                vec![other.clone(), plain(5, 2)],
++                vec![plain(5, 2), other.clone(), plain(7, 3)],
++            ] {
++                let mut sent = messages.clone();
++                join_disk_answers(&mut sent);
++                assert_eq!(sent, messages, "{what}");
++            }
++        }
++        let mut classic = [plain(5, 2), plain(7, 3)].to_vec();
++        classic.iter_mut().for_each(|m| m.classic = Some(1));
++        let before = classic.clone();
++        join_disk_answers(&mut classic);
++        assert_eq!(classic, before, "a classic commit");
++    }
++}
+diff --git a/crates/hyper-durable/tests/shell.rs b/crates/hyper-durable/tests/shell.rs
+index 6af25e70de2f1685b63d7c28ec95d0637d2fc953..8209cc4702e302d6a3565c5b20aadf609a04a2c6 100644
+--- a/crates/hyper-durable/tests/shell.rs
++++ b/crates/hyper-durable/tests/shell.rs
+@@ -23,11 +23,11 @@ use hyper_durable::{
+     Budget, Bytes, Cause, Compaction, EntryRef, Fatal, Fault, LogStore, OpenError, Output, Owner,
+     Point, RamStore, Replica, ReplicaError, Settings, StateMachine, StoreView, Unbounded, Write,
+ };
+-use hyper_raft::StorageError;
+ use hyper_raft::proto::{
+     ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, ConfState, Entry,
+     EntryType, HardState, Message, MessageType, Snapshot, SnapshotMetadata,
+ };
++use hyper_raft::{Fates, StorageError};
+ use support::cluster::settings;
+ use support::{Kv, KvState, Seeded, SimStore};
+ 
+@@ -4463,6 +4463,101 @@ fn appended(term: u64, before: u64, (first, last): (u64, u64)) -> Message {
+     }
+ }
+ 
++/// What an append's answer says: its term and index, and what else it is besides a plain disk
++/// answer.
++type Said = (u64, u64, &'static str);
++
++fn said(messages: &[Message]) -> Vec<Said> {
++    let mut all = Vec::new();
++    for m in messages {
++        if m.msg_type == MessageType::MsgAppendResponse {
++            let what = match (m.reject, m.held, m.incarnation) {
++                (true, _, _) => "refused",
++                (_, true, _) => "held",
++                (_, _, 0) => "durable",
++                _ => "asks",
++            };
++            all.push((m.term, m.index, what));
++        }
++    }
++    all
++}
++
++/// CP-T1.8 (Amphora's replication.md, "Decision (W47A)"): one flush, one disk answer. Do: 100
++/// appends, each in a write of its own and all out at once, then one flush; the same with a refused
++/// append among them, with the leader's term moving among them, with memory answered before the disk,
++/// and at a member that asks its leader where its log ends on every answer. Expect: one disk answer,
++/// the last append's; and each refusal, each term's answer, each memory answer and each question
++/// still sent, what is said before a refusal never joined with what is said after it.
++#[test]
++fn w47a_a_flush_sends_one_disk_answer() {
++    let in_one_flush = |r: &mut Sim, appends: &mut dyn Iterator<Item = Message>| {
++        let (mut before, mut out) = (Vec::new(), Output::default());
++        for append in appends {
++            r.step(append).unwrap();
++            out.clear();
++            r.drive(now(), waker(), &mut out).unwrap();
++            before.extend(said(&out.messages));
++        }
++        while r.log_mut().make_durable() {}
++        out.clear();
++        r.drive(now(), waker(), &mut out).unwrap();
++        (before, said(&out.messages))
++    };
++    let machine = || Kv::new(voters(&[1, 2, 3]), false);
++    let one = |index: u64| appended(1, u64::from(index > 1), (index, index));
++
++    let mut r = led_by_two(SimStore::new(128), machine(), |_| {});
++    let (before, after) = in_one_flush(&mut r, &mut (1..=100).map(one));
++    assert_eq!(before, [], "a disk answer waits for its write");
++    assert_eq!(after, [(1, 100, "durable")]);
++
++    let mut r = led_by_two(SimStore::new(128), machine(), |_| {});
++    let hole = appended(1, 1, (1_001, 1_001));
++    let (_, after) = in_one_flush(
++        &mut r,
++        &mut (1..=50).map(one).chain([hole]).chain((51..=100).map(one)),
++    );
++    let apart = [(1, 50, "durable"), (1, 1_000, "refused"), (1, 100, "durable")];
++    assert_eq!(after, apart);
++
++    let mut r = led_by_two(SimStore::new(128), machine(), |_| {});
++    let next = |index: u64| appended(2, 1 + u64::from(index > 51), (index, index));
++    let (_, after) = in_one_flush(&mut r, &mut (1..=50).map(one).chain((51..=100).map(next)));
++    assert_eq!(after, [(1, 50, "durable"), (2, 100, "durable")]);
++
++    let fated = |incarnation: u64| {
++        move |s: &mut Settings| {
++            s.core.incarnation = incarnation;
++            s.core.fates = Some(Fates {
++                of: vec![(1, 10), (2, 20), (3, 30)],
++                spanning: 2,
++            });
++        }
++    };
++    let mut r = led_by_two(SimStore::new(128), machine(), fated(1));
++    // One at a time, each flushed, until a durable promise lets it answer for what comes next.
++    for index in 1..=8 {
++        r.step(one(index)).unwrap();
++        pump(&mut r);
++    }
++    let (before, after) = in_one_flush(&mut r, &mut (9..=108).map(one));
++    assert!(!before.is_empty(), "no append was answered from memory");
++    assert!(before.iter().all(|(_, _, what)| *what == "held"), "{before:?}");
++    let (kept, joined): (Vec<Said>, Vec<Said>) =
++        after.into_iter().partition(|(_, _, what)| *what == "held");
++    assert_eq!(joined, [(1, 108, "durable")], "beside {kept:?}");
++
++    // It stops with its promise past its log, so it opens marked through it.
++    let disk = r.log_mut().disk.clone();
++    assert!(disk.hard.held_index > disk.last(), "{:?}", disk.hard);
++    let machine = r.machine().crashed();
++    let mut r = led_by_two(SimStore::from_disk(disk, 128), machine, fated(2));
++    let (_, after) = in_one_flush(&mut r, &mut (109..=118).map(one));
++    let asks: Vec<Said> = (109..=118).map(|index| (1, index, "asks")).collect();
++    assert_eq!(after, asks);
++}
++
+ /// CP-T1.8 (Amphora's replication.md, "Decision (W47A)"): an apply always moves, and stopping it
+ /// costs no more than the entries it did apply. Do: a follower with 4,096 entries committed and
+ /// durable, whose owner has a message waiting before every entry. Expect: each drive applies one and

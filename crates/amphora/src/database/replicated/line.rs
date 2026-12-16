@@ -16,6 +16,10 @@ pub(super) struct Room {
     /// The inputs in the command queue's channel, not yet taken by the owner: no more than
     /// `command_bound` (QB.1, lane constants-20), as a channel of that many slots held them.
     pub(super) commands: AtomicUsize,
+    /// The inputs no caller waits on, a peer's wire records above all, that came to the queue and the
+    /// owner has not begun: what stops an apply (replication.md, "Decision (W47A)"). Never the calls:
+    /// on a busy leader one nearly always waits.
+    pub(super) records: AtomicUsize,
     /// The calls waiting for the command queue's room (lane perf-A26).
     pub(super) line: Line,
     /// The most inputs the command queue holds, as the owner last learned it (`Bounds::commands`).
@@ -46,6 +50,7 @@ impl Room {
         Arc::new(Self {
             admitted: AtomicUsize::new(0),
             commands: AtomicUsize::new(0),
+            records: AtomicUsize::new(0),
             line: Line::new(),
             command_bound: AtomicUsize::new(commands),
             called: AtomicUsize::new(0),
@@ -254,6 +259,12 @@ impl Room {
                 None => Refusal::Full { limit },
             })?;
         reservation.bytes = bytes;
+        // Counted last, so that a place refused was never counted, and before its sender has the
+        // place to send it by, so that the owner never begins one that is not.
+        if !call {
+            room.records.fetch_add(1, Ordering::AcqRel);
+            reservation.record = true;
+        }
         Ok(reservation)
     }
 }
@@ -264,6 +275,8 @@ pub(super) struct Reservation {
     /// An input's place in the command queue's channel (`Room::commands`), given back once the
     /// owner takes it or it is dropped untaken (QB.1, lane constants-20).
     slot: bool,
+    /// Counted in `Room::records`, until the owner begins its input or it is dropped unbegun.
+    record: bool,
     pub(super) bytes: usize,
     /// An application call's bytes in `called`, given back with it.
     pub(super) called: usize,
@@ -277,6 +290,7 @@ impl Reservation {
         Self {
             room: Arc::clone(room),
             slot: false,
+            record: false,
             bytes: 0,
             called: 0,
             charge: None,
@@ -295,10 +309,19 @@ impl Reservation {
             self.room.line.room_came();
         }
     }
+    /// The owner begins its input: no apply stops for it any more. Not where it leaves the channel,
+    /// as the owner may put it behind others it holds (QB.2's pause, a batch drained ahead of it),
+    /// where it waits as before.
+    pub(super) fn begun(&mut self) {
+        if std::mem::take(&mut self.record) {
+            self.room.records.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.taken();
+        self.begun();
         self.room.admitted.fetch_sub(self.bytes, Ordering::SeqCst);
         self.room.called.fetch_sub(self.called, Ordering::SeqCst);
         if let Some(charge) = self.charge.take() {

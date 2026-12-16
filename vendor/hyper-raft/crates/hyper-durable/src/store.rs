@@ -85,7 +85,7 @@ const EMPTY_ENTRY_REF: EntryRef<'static> = EntryRef {
 
 /// Maximum entries batched on the stack (64 * 48 B = 3,072 B) with zero heap allocation before
 /// falling back to an exact-sized vector.
-const STACK_BATCH: usize = 64;
+pub(crate) const STACK_BATCH: usize = 64;
 
 /// Feeds `count` decoded [`EntryRef`]s into `visit` as one contiguous slice, using a stack buffer
 /// up to [`STACK_BATCH`] entries and an exact-reserved vector beyond that.

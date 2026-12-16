@@ -360,7 +360,7 @@ pub fn batch_bound(bucket: usize) -> Option<u64> {
 
 /// The replicated class's metrics, as their host exports them: name, type and help, in the
 /// order of [`ReplicaCounters`]' fields (docs/design/replication.md, "Metrics").
-pub const REPLICA_METRICS: [(&str, &str, &str); 18] = [
+pub const REPLICA_METRICS: [(&str, &str, &str); 20] = [
     (
         "amphora_replica_flush_backlog_entries",
         "gauge",
@@ -461,6 +461,16 @@ pub const REPLICA_METRICS: [(&str, &str, &str); 18] = [
         "amphora_replica_wave_seconds",
         "histogram",
         "The time of each wave of PostgreSQL writes this member proposed together as leader, by part (line: its first write sealed to the wave proposed; quorum: proposed to committed; apply: committed to answered).",
+    ),
+    (
+        "amphora_replica_record_wait_seconds",
+        "histogram",
+        "How long each wire record from a peer waited in this member's queue before its owner began it.",
+    ),
+    (
+        "amphora_replica_apply_yields_total",
+        "counter",
+        "Times this member's owner stopped an apply, with entries left, to begin a record from a peer.",
     ),
 ];
 
@@ -583,6 +593,9 @@ pub struct ReplicaMeter {
     batch_writes_total: AtomicU64,
     waves: [[AtomicU64; FLUSH_BUCKETS]; 3],
     wave_ns: [AtomicU64; 3],
+    record_waits: [AtomicU64; FLUSH_BUCKETS],
+    record_wait_ns: AtomicU64,
+    apply_yields: AtomicU64,
 }
 
 /// What one family of [`REPLICA_METRICS`] says now.
@@ -648,6 +661,12 @@ pub struct ReplicaCounters {
     /// [`flush_bucket`], and how long it took in all.
     pub waves: [[u64; FLUSH_BUCKETS]; 3],
     pub wave_time: [Duration; 3],
+    /// The peers' wire records, by [`flush_bucket`] of how long each waited for the owner to begin
+    /// it, and how long they waited in all.
+    pub record_waits: [u64; FLUSH_BUCKETS],
+    pub record_wait_time: Duration,
+    /// The applies stopped short for a record.
+    pub apply_yields: u64,
 }
 
 impl ReplicaCounters {
@@ -697,6 +716,8 @@ impl ReplicaCounters {
                     })
                     .to_vec(),
             ),
+            Reading::Times(self.record_waits, self.record_wait_time),
+            Reading::Count(self.apply_yields),
         ]
     }
 
@@ -843,6 +864,22 @@ impl ReplicaMeter {
         }
     }
 
+    /// A peer's wire record waited `waited` for the owner to begin it.
+    pub fn record_waited(&self, waited: Duration) {
+        if let Some(count) = self.record_waits.get(flush_bucket(waited)) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        self.record_wait_ns.fetch_add(
+            u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// The owner stopped an apply, with entries left, for a record that waits.
+    pub fn apply_yielded(&self) {
+        self.apply_yields.fetch_add(1, Ordering::Relaxed);
+    }
+
     #[must_use]
     pub fn counters(&self) -> ReplicaCounters {
         ReplicaCounters {
@@ -900,6 +937,13 @@ impl ReplicaMeter {
                         .map_or(0, |total| total.load(Ordering::Relaxed)),
                 )
             }),
+            record_waits: std::array::from_fn(|i| {
+                self.record_waits
+                    .get(i)
+                    .map_or(0, |count| count.load(Ordering::Relaxed))
+            }),
+            record_wait_time: Duration::from_nanos(self.record_wait_ns.load(Ordering::Relaxed)),
+            apply_yields: self.apply_yields.load(Ordering::Relaxed),
         }
     }
 }
