@@ -1628,6 +1628,18 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         })
     }
 
+    /// A leader sends each member what follows its progress, its commit with it though nothing does:
+    /// for an owner whose core leaves a commit to the next append
+    /// ([`hyper_raft::Config::skip_bcast_commit`]) and has none to come. Not a heartbeat, which states
+    /// no more of a commit than its member has on disk.
+    pub fn say_commit(&mut self) -> Result<(), ReplicaError> {
+        self.guarded(|r| {
+            r.takes()?;
+            let said = r.node.raft.bcast_append();
+            r.heard(said)
+        })
+    }
+
     /// The election timeout, in ticks, from the owner's own pace: within one to two of the
     /// core's `election_tick`, or refused.
     pub fn set_randomized_election_timeout(&mut self, ticks: usize) -> Result<(), ReplicaError> {

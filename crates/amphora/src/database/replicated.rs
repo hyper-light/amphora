@@ -2358,6 +2358,8 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     // What this leader worked out for the PostgreSQL writes first in that line, and the waves of them
     // it proposed that aren't answered yet: no more of them than `pg_waiters`.
     checked: Checked,
+    /// The term and commit this leader last said with nothing to carry it ([`Actor::say_commit`]).
+    said: (u64, u64),
     waves: VecDeque<Wave>,
     // The leader's write slot (replication.md, "A follower's write under steady leader writes"):
     // the members whose writes it refused, queued, and the forwards and barrier it holds, each
@@ -5364,6 +5366,7 @@ fn open_on<F: BlockFile + 'static>(
         floor_published: None,
         waiting: waiting::Waiting::new(),
         checked: Checked::new(),
+        said: (0, 0),
         waves: VecDeque::new(),
         slots,
         slot_deferred: false,
@@ -5618,6 +5621,9 @@ fn settings(
         // A follower answers a heartbeat with what its disk holds without waiting for its write,
         // so its flush doesn't hold the read barrier of the leader's next write (AC-T1.8.3).
         answer_beats_now: true,
+        // A commit rides on the next wave's append, and the owner says one that none will carry
+        // (`Actor::say_commit`).
+        skip_bcast_commit: true,
         check_quorum: true,
         pre_vote: true,
         forbid_even_quorum_shrink: policy.forbid_even_quorum_shrink,
@@ -6483,6 +6489,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             ));
         }
         self.keep_log()?;
+        self.say_commit()?;
         #[cfg(test)]
         if let Some(stalls) = &self.stalls {
             let (term, leader, id) = (
@@ -6506,6 +6513,23 @@ impl<F: BlockFile + 'static> Actor<F> {
             commits.held,
             commits.classic,
         );
+        Ok(())
+    }
+    /// Says this leader's commit once where no append will: one that moved past all its log holds. A
+    /// wave behind it carries it, and a quiet group would hear it at a tick, or never of a commit
+    /// made on entries in memory.
+    fn say_commit(&mut self) -> Result<(), Refusal> {
+        let log = self.replica.core().raft.log();
+        let commit = (self.replica.term(), log.committed());
+        if !self.replica.is_leader()
+            || commit == self.said
+            || commit.1 < log.last_index().map_err(unavailable)?
+        {
+            return Ok(());
+        }
+        self.said = commit;
+        self.replica.say_commit().map_err(raft_error)?;
+        self.driving = true;
         Ok(())
     }
     /// Compacts this member's log once it is due: at once while it stalls admission, as a
@@ -34215,6 +34239,75 @@ mod tests {
         pump.finish();
     }
 
+    /// The appends without entries in `member`'s outgoing queue.
+    fn bare_appends(clients: &[Client], member: usize) -> usize {
+        let shared = &clients[member].handle().shared;
+        let queued = shared.outgoing.lock().unwrap();
+        let messages = queued.messages.iter();
+        messages
+            .filter(|queued| {
+                Message::decode(&queued.outbound.bytes).is_ok_and(|message| {
+                    message.msg_type == hyper_raft::proto::MessageType::MsgAppend
+                        && message.entries.is_empty()
+                })
+            })
+            .count()
+    }
+    /// CP-T1.8 (AC-T1.8.3; replication.md, "Decision (W47C)"): a commit made on followers' memory reaches
+    /// them though no write follows and no tick comes. Do: three PostgreSQL voters, a table and four
+    /// rows; every log flush held; a write, answered on memory; the flushes let go, and steps with no
+    /// tick. Expect: the row on every member. Red where the commit is said by a heartbeat, which
+    /// states no more than a member has on disk.
+    #[test]
+    fn w47c_a_quiet_group_hears_its_last_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _powers, gates, clients) = gated_postgres(dir.path(), &fated());
+        let mut pump = Pump::new(&clients);
+        let leader = kept_in_postgres(&mut driven, &mut pump, &clients);
+        let held: Vec<Held> = gates.iter().map(Held::at).collect();
+        let write = pg_write(&driven, &clients, leader, "INSERT INTO kept VALUES (5)");
+        let answer = driven.settled_or_stall(&mut pump, || pg_answer(&write));
+        assert!(matches!(answer, Some(Ok(_))), "{answer:?}");
+        let at = driven.owner(leader).replica.applied().index;
+        held.into_iter().for_each(Held::release);
+        driven.quiet(&mut pump);
+        for member in 0..3 {
+            assert!(driven.owner(member).replica.applied().index >= at, "{member}");
+        }
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+    /// CP-T1.8 (AC-T1.8.5; replication.md, "Decision (W47C)"): a commit with a wave behind it costs no
+    /// message of its own. Do: three PostgreSQL voters, a table and four rows; a write, and before it
+    /// commits three more in line; and steps until all are answered. Expect: no append without entries
+    /// from the leader before the last wave is in its log. Red today: one to each follower a wave.
+    #[test]
+    fn w47c_a_busy_group_sends_no_bare_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driven, _powers, _gates, clients) = gated_postgres(dir.path(), &fated());
+        let mut pump = Pump::new(&clients);
+        let leader = kept_in_postgres(&mut driven, &mut pump, &clients);
+        let mut writes = vec![pg_write(&driven, &clients, leader, "INSERT INTO kept VALUES (5)")];
+        driven.step();
+        writes.extend((6..=8).map(|id| {
+            pg_write(&driven, &clients, leader, &format!("INSERT INTO kept VALUES ({id})"))
+        }));
+        let before = driven.owner(leader).last_point().unwrap().index;
+        let mut bare = 0;
+        while driven.owner(leader).last_point().unwrap().index < before + 3 {
+            bare += bare_appends(&clients, leader);
+            pump.drive_until(driven.until());
+            driven.step();
+        }
+        assert_eq!(bare, 0, "commits said alone while a wave waited");
+        for write in &writes {
+            let answer = driven.settled_or_stall(&mut pump, || pg_answer(write));
+            assert!(matches!(answer, Some(Ok(_))), "{answer:?}");
+        }
+        driven.quiet(&mut pump);
+        driven.drain(&mut pump);
+        pump.finish();
+    }
     /// The memory the owners a test opens keep their logs' recent entries in, until it drops.
     struct LogMemory(u64);
     impl LogMemory {
