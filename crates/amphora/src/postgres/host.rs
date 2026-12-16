@@ -2111,8 +2111,11 @@ mod tests {
         // Wait event-driven for `MuxGroupSink::on_ended -> isolated_on_ended ->
         // GroupHost::drain_fenced_events` to drain and isolate Group 2.
         dbs.wait_catalog_until(until, |_| {
-            (dbs.isolated_failures_drained() >= 1 && !dbs.is_group_open(GroupId(2)))
-                .then_some(Ok(()))
+            if dbs.isolated_failures_drained() >= 1 && !dbs.is_group_open(GroupId(2)) {
+                Some(Ok(()))
+            } else {
+                None
+            }
         })
         .unwrap();
 
