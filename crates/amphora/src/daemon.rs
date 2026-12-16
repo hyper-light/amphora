@@ -20,7 +20,8 @@
 //!   PostgreSQL 19 wire sessions through [`crate::postgres::runtime::PgRuntime::open`] and
 //!   Raft-replicated PostgreSQL 19 clusters (`--peers` + `--pg`) through
 //!   [`crate::postgres::runtime::PgRuntime::open_replicated`] on `<data_dir>/postgres.db` +
-//!   `<data_dir>/postgres-raft.log` over multi-group authenticated peer links (`PG_RECORDS`/`PG_CONTROL`).
+//!   `<data_dir>/postgres-raft.log` over shared node-wide multiplexed peer links
+//!   (`MUX_RECORDS`/`MUX_CONTROL`/`MUX_SNAPSHOT`, accepting legacy `R`/`H`/`P`/`G` on receive).
 //!   CLI `amphora start --peers ...` keeps `--pg` disabled by default unless `--pg <addr>` is passed.
 //! - Every group a `--peers` member opens (`state.db` and `postgres.db`) takes one write class:
 //!   `--durability persisted` (the default) or `--durability replicated --fates NODE=FATE,...
@@ -42,7 +43,7 @@ use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use amphora_api::replication::{Durability, MemberChange, QuorumPolicy, ReplicaConfig, Route};
+use amphora_api::replication::{Durability, MemberChange, QuorumPolicy, ReplicaConfig};
 use amphora_api::{Refusal, Statement, Value};
 use anyhow::{Context as _, anyhow, bail, ensure};
 use hmac::{Hmac, Mac};
@@ -59,6 +60,7 @@ use hyper_tls::server::WebPkiClientVerifier;
 use hyper_tls::{RootCertStore, ServerConfig, ServerConnection};
 use sha2::Sha256;
 
+use crate::database::replicated::MuxIntake;
 use crate::database::{
     AnswerMax, Database, VersionedDirState, VersionedPathProbe, probe_versioned_dir,
     probe_versioned_paths, resolved_path, versioned_dir_of,
@@ -75,6 +77,7 @@ use crate::metrics_http::{
     DaemonMetrics, MAX_HTTP_HEADER_BYTES, MetricsContext, Protocol, RefusalReason,
     serve_http_connection,
 };
+use crate::postgres::catalog::CONTROL_GROUP_ID;
 use crate::postgres::databases::PgDatabases;
 #[cfg(feature = "cli")]
 use crate::postgres::execute::Database as PgDatabase;
@@ -103,13 +106,15 @@ use crate::postgres::wire::{self, PgError};
 use crate::replication::ReplicaHandle;
 #[cfg(feature = "cli")]
 use crate::replication::bootstrap::is_replica_unleased;
+use crate::reshard::GroupId;
 #[cfg(feature = "cli")]
 use crate::serve;
 use crate::serve::{
-    ALPN as SERVE_ALPN, CLIENT, CONTROL, Keys, LINE_MAX, Member, NONCE, PG_CONTROL, PG_RECORDS,
-    PeerQueue, PeerRoom, PeerRoutesSink, PreparedSql, RECORDS, SECRET_MIN, SQL, SQL_VERSION,
-    SQL_VERSION_MIN, SQL_VERSION_SERIALIZATION, SqlAnswer, SqlPipe, SqlRequest, TAG, Table,
-    TlsFiles, to_peer,
+    ALPN as SERVE_ALPN, CLIENT, CONTROL, Keys, LINE_MAX, MUX_CONTROL, MUX_FRAME_HEADER_BYTES,
+    MUX_GROUP_ID_BYTES, MUX_RECORDS, MUX_SNAPSHOT, Member, MuxHubPolicy, MuxPeerHub, NONCE,
+    PG_CONTROL, PG_RECORDS, PreparedSql, RECORDS, SECRET_MIN, SQL, SQL_VERSION, SQL_VERSION_MIN,
+    SQL_VERSION_SERIALIZATION, STATE_GROUP_ID, SqlAnswer, SqlPipe, SqlRequest, TAG, Table,
+    TlsFiles,
 };
 use crate::sqlite_wire::server::{run_native_q_loop, spawn_local_listener};
 use crate::sqlite_wire::{FrameWriter, Op, ROWS_MAX, Session, SqliteVersionedDb};
@@ -1800,6 +1805,7 @@ pub(crate) struct DaemonContext {
     peer_addrs: BTreeMap<u64, String>,
     peer_link_seq: AtomicU64,
     peer_links: std::sync::Mutex<BTreeMap<(u64, u8), u64>>,
+    peer_hub: OnceLock<Arc<MuxPeerHub>>,
     session_handoff: Option<Arc<SessionHandoff>>,
     secret_refusals: crate::serve::SecretRefusals,
     pub(crate) deadline: Duration,
@@ -2754,6 +2760,263 @@ async fn run_control_loop(
     Ok(())
 }
 
+/// Buffered async reader over one multiplexed peer link (`R48 §4.5`), sized to one RFC 8446
+/// §5.1 TLS record (`TLS_RECORD_CHUNK`) so a coalesced `writev` batch drains in one syscall while
+/// large frames bypass the staging buffer into their destination `Vec<u8>`.
+struct MuxStreamReader<'a> {
+    stream: &'a mut AsyncStream,
+    buf: Vec<u8>,
+    pos: usize,
+    end: usize,
+}
+
+impl<'a> MuxStreamReader<'a> {
+    fn new(stream: &'a mut AsyncStream) -> Self {
+        Self {
+            stream,
+            buf: vec![0u8; TLS_RECORD_CHUNK],
+            pos: 0,
+            end: 0,
+        }
+    }
+
+    fn avail(&self) -> usize {
+        self.end.saturating_sub(self.pos)
+    }
+
+    async fn read_header(&mut self) -> anyhow::Result<Option<[u8; MUX_FRAME_HEADER_BYTES]>> {
+        let mut hdr = [0u8; MUX_FRAME_HEADER_BYTES];
+        let mut filled = 0usize;
+        while filled < hdr.len() {
+            let have = self.avail();
+            if have > 0 {
+                let take = have.min(hdr.len().saturating_sub(filled));
+                let src_end = self.pos.saturating_add(take);
+                if let (Some(src), Some(dst)) = (
+                    self.buf.get(self.pos..src_end),
+                    hdr.get_mut(filled..filled.saturating_add(take)),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+                self.pos = src_end;
+                filled = filled.saturating_add(take);
+                continue;
+            }
+            self.pos = 0;
+            self.end = 0;
+            let n = self.stream.read(&mut self.buf).await?;
+            if n == 0 {
+                if filled == 0 {
+                    return Ok(None);
+                }
+                bail!("mux peer connection ended inside frame header");
+            }
+            self.end = n;
+        }
+        Ok(Some(hdr))
+    }
+
+    async fn read_payload(&mut self, len: usize) -> anyhow::Result<Vec<u8>> {
+        let mut payload = vec![0u8; len];
+        let have = self.avail();
+        let take = have.min(len);
+        if take > 0 {
+            let src_end = self.pos.saturating_add(take);
+            if let (Some(src), Some(dst)) =
+                (self.buf.get(self.pos..src_end), payload.get_mut(..take))
+            {
+                dst.copy_from_slice(src);
+            }
+            self.pos = src_end;
+        }
+        if take < len
+            && let Some(rest) = payload.get_mut(take..)
+            && !fill(self.stream, rest).await?
+        {
+            bail!("mux peer connection ended inside frame payload");
+        }
+        Ok(payload)
+    }
+
+    async fn discard(&mut self, mut len: usize) -> anyhow::Result<()> {
+        let have = self.avail();
+        let skip = have.min(len);
+        self.pos = self.pos.saturating_add(skip);
+        len = len.saturating_sub(skip);
+        while len > 0 {
+            self.pos = 0;
+            self.end = 0;
+            let n = self.stream.read(&mut self.buf).await?;
+            if n == 0 {
+                bail!("mux peer connection ended inside discarded frame");
+            }
+            let take = n.min(len);
+            self.pos = take;
+            self.end = n;
+            len = len.saturating_sub(take);
+        }
+        Ok(())
+    }
+}
+
+/// Non-blocking inbound reader loop for shared multiplexed peer links (`MUX_RECORDS`,
+/// `MUX_CONTROL`, `MUX_SNAPSHOT`; `R48 §4.5`). Never blocks waiting for one target group's inbox:
+/// unknown/closed groups are discarded cleanly, full sheddable records drop immediately (Raft
+/// resends), and non-sheddable sent-once RPCs evict older sheddable records in that group's inbox
+/// without stalling any other group sharing the link.
+async fn run_mux_peer_loop(
+    stream: &mut AsyncStream,
+    ctx: &Arc<DaemonContext>,
+    kind: u8,
+) -> anyhow::Result<()> {
+    let mut from_buf = [0u8; 8];
+    if !stream.read_exact(&mut from_buf).await? {
+        return Ok(());
+    }
+    let from = u64::from_le_bytes(from_buf);
+    ensure!(
+        from != ctx.node_id && ctx.peer_ids.contains(&from),
+        "records from {from}, not a configured peer"
+    );
+    let Some(hub) = ctx.peer_hub.get().cloned() else {
+        return Ok(());
+    };
+    let conn_id = ctx.peer_link_seq.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut links) = ctx.peer_links.lock() {
+        links.insert((from, kind), conn_id);
+    }
+    struct MuxPeerLinkGuard<'a> {
+        ctx: &'a DaemonContext,
+        hub: Arc<MuxPeerHub>,
+        from: u64,
+        kind: u8,
+        conn_id: u64,
+    }
+    impl Drop for MuxPeerLinkGuard<'_> {
+        fn drop(&mut self) {
+            let still_current = self.ctx.peer_links.lock().ok().is_some_and(|mut links| {
+                if links.get(&(self.from, self.kind)) == Some(&self.conn_id) {
+                    links.remove(&(self.from, self.kind));
+                    true
+                } else {
+                    false
+                }
+            });
+            if matches!(self.kind, MUX_RECORDS | MUX_SNAPSHOT) && still_current {
+                self.hub.peer_disconnected_all(self.from);
+            }
+        }
+    }
+    let _link_guard = MuxPeerLinkGuard {
+        ctx,
+        hub: Arc::clone(&hub),
+        from,
+        kind,
+        conn_id,
+    };
+    let mut reader = MuxStreamReader::new(stream);
+    let res: anyhow::Result<()> = loop {
+        let hdr = match reader.read_header().await {
+            Ok(Some(hdr)) => hdr,
+            Ok(None) => break Ok(()),
+            Err(err) => break Err(err),
+        };
+        let payload_len = usize::try_from(u32::from_be_bytes([
+            hdr.first().copied().unwrap_or(0),
+            hdr.get(1).copied().unwrap_or(0),
+            hdr.get(2).copied().unwrap_or(0),
+            hdr.get(3).copied().unwrap_or(0),
+        ]))?;
+        let record_len = payload_len
+            .checked_sub(MUX_GROUP_ID_BYTES)
+            .ok_or_else(|| anyhow!("mux frame length {payload_len} below group header"))?;
+        let group_id = GroupId(u64::from_be_bytes([
+            hdr.get(4).copied().unwrap_or(0),
+            hdr.get(5).copied().unwrap_or(0),
+            hdr.get(6).copied().unwrap_or(0),
+            hdr.get(7).copied().unwrap_or(0),
+            hdr.get(8).copied().unwrap_or(0),
+            hdr.get(9).copied().unwrap_or(0),
+            hdr.get(10).copied().unwrap_or(0),
+            hdr.get(11).copied().unwrap_or(0),
+        ]));
+        let node_wire_max = hub.max_wire_bytes();
+        if record_len > node_wire_max {
+            break Err(anyhow!(
+                "mux frame length {record_len} past node wire limit {node_wire_max}"
+            ));
+        }
+        let Some(replica) = hub.lookup_group(group_id) else {
+            reader.discard(record_len).await?;
+            tracing::debug!(
+                target: TARGET,
+                event = "mux_unknown_group_ignored",
+                from,
+                group = group_id.0,
+                bytes = record_len,
+                "ignored multiplexed peer frame for unknown or closed group"
+            );
+            continue;
+        };
+        let group_wire = replica.wire_bytes();
+        if record_len > group_wire {
+            reader.discard(record_len).await?;
+            ctx.metrics.peer_record_shed();
+            tracing::warn!(
+                target: TARGET,
+                event = "mux_record_past_group_wire_bound",
+                from,
+                group = group_id.0,
+                bytes = record_len,
+                limit = group_wire,
+                "discarded multiplexed peer record past target group wire bound"
+            );
+            continue;
+        }
+        let bytes = reader.read_payload(record_len).await?;
+        let until = Instant::now()
+            .checked_add(ctx.deadline)
+            .unwrap_or_else(Instant::now);
+        match replica.try_queue_mux_record(from, bytes, until) {
+            MuxIntake::Queued { evicted } => {
+                for _ in 0..evicted {
+                    ctx.metrics.peer_record_shed();
+                }
+            }
+            MuxIntake::Shed => {
+                ctx.metrics.peer_record_shed();
+            }
+            MuxIntake::Full { evicted } => {
+                for _ in 0..evicted.saturating_add(1) {
+                    ctx.metrics.peer_record_shed();
+                }
+                tracing::warn!(
+                    target: TARGET,
+                    event = "mux_inbox_full_non_sheddable",
+                    from,
+                    group = group_id.0,
+                    evicted,
+                    "dropped non-sheddable multiplexed record at full group inbox without blocking peer link"
+                );
+            }
+            MuxIntake::PastWireBound => {
+                ctx.metrics.peer_record_shed();
+            }
+            MuxIntake::Closed => {
+                tracing::debug!(
+                    target: TARGET,
+                    event = "mux_group_closed_ignored",
+                    from,
+                    group = group_id.0,
+                    "ignored multiplexed peer frame for closed group"
+                );
+            }
+        }
+    };
+    drop(_link_guard);
+    res
+}
+
 async fn run_peer_records_loop(
     stream: &mut AsyncStream,
     ctx: &Arc<DaemonContext>,
@@ -2881,6 +3144,9 @@ async fn handle_native_connection(tcp: TcpStream, ctx: Arc<DaemonContext>) {
         return;
     }
     match kind {
+        [MUX_RECORDS] | [MUX_CONTROL] | [MUX_SNAPSHOT] => {
+            let _ = run_mux_peer_loop(&mut stream, &ctx, kind[0]).await;
+        }
         [RECORDS] | [CONTROL] => {
             if let Some(replica) = ctx.state_replica() {
                 let _ =
@@ -3099,8 +3365,7 @@ pub struct Daemon<S = Arc<Database>> {
     pg_db_path: Option<PathBuf>,
     peer_runtime: Option<Runtime>,
     runtime: Option<Runtime>,
-    peer_queues: Vec<Arc<PeerQueue>>,
-    peer_threads: Vec<JoinHandle<()>>,
+    peer_hub: Option<Arc<MuxPeerHub>>,
     // Dropped LAST so storage files, sockets, and runtimes close before releasing `daemon.lock`.
     _daemon_lock: DaemonLock,
 }
@@ -3916,6 +4181,7 @@ impl<S> Daemon<S> {
                 .collect(),
             peer_link_seq: AtomicU64::new(1),
             peer_links: std::sync::Mutex::new(BTreeMap::new()),
+            peer_hub: OnceLock::new(),
             session_handoff,
             secret_refusals: crate::serve::SecretRefusals::default(),
             deadline: spec.deadline,
@@ -3995,6 +4261,52 @@ impl<S> Daemon<S> {
         {
             bail!("the daemon's storage was opened twice");
         }
+
+        // Start ONE node-wide multiplexed peer hub (`3 * remote_peers` sender threads:
+        // `MUX_RECORDS`, `MUX_CONTROL`, `MUX_SNAPSHOT` — 6 threads & 12 sockets for a 3-node
+        // cluster at ANY group count; `R48 §4.5`) and register `state.db` (`GroupId(0)`) and
+        // `postgres.db` (`GroupId(1)`) BEFORE binding `native_serving` so accepted inbound mux
+        // connections always see the live hub and initial groups. Attached for a lone voter too so
+        // `DaemonContext::fence` hears replica end; skipped on standalone nodes with no replicas.
+        let mut initial_groups: Vec<(&'static str, GroupId, ReplicaHandle)> = Vec::new();
+        if let Some(replica) = ctx.state_replica() {
+            initial_groups.push((STATE_DB, STATE_GROUP_ID, replica));
+        }
+        if let Some(pg_replica) = ctx.pg_replica() {
+            initial_groups.push((POSTGRES_DB, CONTROL_GROUP_ID, pg_replica));
+        }
+        let peer_hub = if initial_groups.is_empty() {
+            None
+        } else {
+            let shed_metrics = Arc::clone(&ctx.metrics);
+            let hub = MuxPeerHub::start(
+                node_id,
+                &peer_members,
+                &ctx.peer_keys,
+                ctx.deadline,
+                "amphora-daemon",
+                MuxHubPolicy {
+                    cut: None,
+                    log_target: TARGET,
+                    on_shed: Some(Arc::new(move || shed_metrics.peer_record_shed())),
+                },
+            )?;
+            for (db, group_id, replica) in initial_groups {
+                // Weak reference avoids an `Arc<DaemonContext>` -> `Hosted` -> `ReplicaHandle` ->
+                // `MuxGroupSink` -> `Arc<DaemonContext>` reference cycle on shutdown.
+                let fence_ctx = Arc::downgrade(&ctx);
+                let sink = hub.register_group(group_id, replica.clone(), move |why| {
+                    if let Some(ctx) = fence_ctx.upgrade() {
+                        ctx.fence(db, why);
+                    }
+                });
+                replica
+                    .attach_outbound(sink)
+                    .map_err(|e| anyhow!("attaching multiplexed peer sink for {db}: {e}"))?;
+            }
+            let _ = ctx.peer_hub.set(Arc::clone(&hub));
+            Some(hub)
+        };
 
         let fd_metrics = fd_bound.checked_div(8).unwrap_or(1).max(1);
         let mem_metrics = usize::try_from(
@@ -4113,72 +4425,6 @@ impl<S> Daemon<S> {
             None => None,
         };
 
-        // Attach direct owner -> `PeerQueue` sinks for each replicated database held (`state.db`
-        // and, when `--pg` + `--peers` is enabled, `postgres.db`), dividing learned `OutgoingBound`
-        // fairly across active routes (`MemoryBudget`-bounded, zero picked constants, zero shard-0
-        // relay task). Attached for a lone voter too so `DaemonContext::fence` hears replica end.
-        let mut peer_queues = Vec::new();
-        let mut peer_threads = Vec::new();
-        let mut relay_groups = Vec::new();
-        if let Some(replica) = ctx.state_replica() {
-            relay_groups.push((STATE_DB, replica, RECORDS, CONTROL, "peer", "peer-control"));
-        }
-        if let Some(pg_replica) = ctx.pg_replica() {
-            relay_groups.push((
-                POSTGRES_DB,
-                pg_replica,
-                PG_RECORDS,
-                PG_CONTROL,
-                "pg-peer",
-                "pg-peer-control",
-            ));
-        }
-        let remote_peer_count = peer_members.iter().filter(|m| m.node != node_id).count();
-        let group_route_count = remote_peer_count.saturating_mul(2);
-        let total_route_count = group_route_count.saturating_mul(relay_groups.len());
-        for (db, replica, log_kind, ctrl_kind, log_label, ctrl_label) in relay_groups {
-            let owner_wake = replica.owner_bell();
-            let room = Arc::new(PeerRoom::default());
-            let mut routes: BTreeMap<(u64, Route), Arc<PeerQueue>> = BTreeMap::new();
-            for m in peer_members.iter().filter(|m| m.node != node_id) {
-                for (route, kind, label) in [
-                    (Route::Log, log_kind, log_label),
-                    (Route::Control, ctrl_kind, ctrl_label),
-                ] {
-                    let q = PeerQueue::with_wake(Arc::clone(&owner_wake), &room);
-                    let rx = Arc::clone(&q);
-                    let (addr, keys, deadline) =
-                        (m.addr.clone(), ctx.peer_keys.clone(), ctx.deadline);
-                    let th = std::thread::Builder::new()
-                        .name(format!("amphora-daemon-{label}-{}", m.node))
-                        .spawn(move || to_peer(node_id, &addr, &keys, deadline, kind, &rx))?;
-                    peer_queues.push(Arc::clone(&q));
-                    peer_threads.push(th);
-                    routes.insert((m.node, route), q);
-                }
-            }
-            let shed_metrics = Arc::clone(&ctx.metrics);
-            // Weak reference avoids an `Arc<DaemonContext>` -> `Hosted` -> `ReplicaHandle` ->
-            // `PeerRoutesSink` -> `Arc<DaemonContext>` reference cycle on shutdown.
-            let fence_ctx = Arc::downgrade(&ctx);
-            let sink = Arc::new(PeerRoutesSink::new(
-                routes,
-                room,
-                total_route_count,
-                None,
-                TARGET,
-                Some(Arc::new(move || shed_metrics.peer_record_shed())),
-                move |why| {
-                    if let Some(ctx) = fence_ctx.upgrade() {
-                        ctx.fence(db, why);
-                    }
-                },
-            ));
-            replica
-                .attach_outbound(sink)
-                .map_err(|e| anyhow!("attaching direct peer sink for {db}: {e}"))?;
-        }
-
         if spec.install_signals {
             let sig_rt = peer_runtime.as_ref().unwrap_or(&runtime);
             let shard0 = *sig_rt
@@ -4214,10 +4460,23 @@ impl<S> Daemon<S> {
             pg_db_path,
             peer_runtime,
             runtime: Some(runtime),
-            peer_queues,
-            peer_threads,
+            peer_hub,
             _daemon_lock: daemon_lock,
         })
+    }
+
+    /// Number of node-wide multiplexed peer sender threads owned by this daemon (`3 * remote_peers`
+    /// on replicated nodes, `0` on standalone/single-voter nodes; constant at any group count).
+    #[must_use]
+    pub fn mux_peer_sender_threads(&self) -> usize {
+        self.peer_hub
+            .as_ref()
+            .map_or(0, |hub| hub.sender_thread_count())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_hub(&self) -> Option<&Arc<MuxPeerHub>> {
+        self.peer_hub.as_ref()
     }
 
     /// Dedicated Raft replica handle for `<data_dir>/postgres.db` when running replicated PG 19.
@@ -4366,11 +4625,8 @@ impl<S> Daemon<S> {
 
     fn teardown(&mut self) {
         self.ctx.lifecycle.begin_shutdown();
-        for q in &self.peer_queues {
-            q.close();
-        }
-        for th in std::mem::take(&mut self.peer_threads) {
-            let _ = th.join();
+        if let Some(hub) = self.peer_hub.take() {
+            hub.close_and_join();
         }
         self.pg_serving.take();
         self.pg_unix_serving.take();
@@ -10055,6 +10311,317 @@ mod control_tests {
                 "restore must open source archive read-only and never create missing archive dir"
             );
             assert!(!dest.exists());
+        }
+    }
+
+    fn w48a_free_port() -> u16 {
+        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn w48a_start_three_node_cluster(root: &Path, secret: &[u8]) -> (Vec<Daemon>, Vec<SocketAddr>) {
+        let ports: Vec<u16> = (0..3).map(|_| w48a_free_port()).collect();
+        let addrs: Vec<SocketAddr> = ports
+            .iter()
+            .map(|&p| SocketAddr::from(([127, 0, 0, 1], p)))
+            .collect();
+        let members: Vec<Member> = addrs
+            .iter()
+            .enumerate()
+            .map(|(i, a)| Member {
+                node: u64::try_from(i + 1).unwrap(),
+                addr: a.to_string(),
+            })
+            .collect();
+        let daemons: Vec<Daemon> = (0..3)
+            .map(|i| {
+                let node_id = u64::try_from(i + 1).unwrap();
+                let data_dir = root.join(format!("n{node_id}"));
+                let mut spec = ServerSpec::local(data_dir);
+                spec.pg_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+                spec.native_listen = Some(addrs[i]);
+                spec.local_owner = None;
+                spec.install_signals = false;
+                spec.deadline = Duration::from_secs(10);
+                spec.cluster_secret = Some(secret.to_vec());
+                spec.cluster = ClusterMode::Replicated {
+                    node_id,
+                    voters: vec![1, 2, 3],
+                    peers: members.clone(),
+                    region: None,
+                    durability: Durability::Persisted,
+                    quorum_guard: false,
+                };
+                Daemon::start(spec).unwrap()
+            })
+            .collect();
+        for d in &daemons {
+            d.database()
+                .replica()
+                .unwrap()
+                .wait_leader(0, Instant::now() + Duration::from_secs(15))
+                .unwrap();
+            d.pg_replica()
+                .unwrap()
+                .wait_leader(0, Instant::now() + Duration::from_secs(15))
+                .unwrap();
+        }
+        (daemons, addrs)
+    }
+
+    fn w48a_open_peer_tcp(
+        addr: SocketAddr,
+        secret: &[u8],
+        kind: u8,
+        from_node: u64,
+    ) -> std::net::TcpStream {
+        use std::io::{Read as _, Write as _};
+        let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+        s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(&[kind]).unwrap();
+        let mut nonce = [0u8; NONCE];
+        s.read_exact(&mut nonce).unwrap();
+        let mut mac = keyed_hmac(secret).unwrap();
+        mac.update(&nonce);
+        mac.update(&[kind]);
+        s.write_all(&mac.finalize().into_bytes()).unwrap();
+        s.write_all(&from_node.to_le_bytes()).unwrap();
+        s.flush().unwrap();
+        s
+    }
+
+    /// W48A-2 (`R48 §4.5, §4.7`): holding one group's owner paused with a full inbox MUST NEVER
+    /// stall records for another group sharing the exact same multiplexed peer links (`MUX_RECORDS`,
+    /// `MUX_CONTROL`, `MUX_SNAPSHOT`).
+    #[test]
+    fn w48a_a_stuck_group_never_holds_anothers_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = vec![0x48u8; SECRET_MIN];
+        let (daemons, _addrs) = w48a_start_three_node_cluster(dir.path(), &secret);
+
+        // Verify constant 6 sender threads (`3 * 2` remote peers) on every node.
+        for d in &daemons {
+            assert_eq!(d.mux_peer_sender_threads(), 6);
+        }
+
+        // Find current leaders for both groups.
+        let state_status = daemons[0]
+            .database()
+            .replica()
+            .unwrap()
+            .wait_leader(0, Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        let pg_status = daemons[0]
+            .pg_replica()
+            .unwrap()
+            .wait_leader(0, Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        let state_leader_idx = usize::try_from(state_status.leader - 1).unwrap();
+        let pg_leader_idx = usize::try_from(pg_status.leader - 1).unwrap();
+        // Pick a follower of `state` to pause & fill (never pausing `state`'s leader so `state`
+        // keeps pumping records to the stuck node over the shared mux links!).
+        let stuck_idx = (0..3).find(|&i| i != state_leader_idx).unwrap();
+        let stuck_state = daemons[stuck_idx].database().replica().unwrap();
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        stuck_state
+            .test_hold_actor(release_rx)
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let full_state_queue = stuck_state.test_fill_queue();
+
+        // Pump `state` (GroupId(0)) writes so the leader continuously transmits `GroupId(0)`
+        // appends and heartbeats to `stuck_idx` over the shared multiplexed links whose
+        // `GroupId(0)` inbox is completely full and paused.
+        let state_leader_db = Arc::clone(daemons[state_leader_idx].database());
+        let state_pump = std::thread::spawn(move || {
+            let _ = state_leader_db.execute(
+                vec![Statement {
+                    sql: "CREATE TABLE IF NOT EXISTS w48a_state (id INTEGER PRIMARY KEY, v TEXT)"
+                        .to_owned(),
+                    params: Vec::new(),
+                }],
+                Instant::now() + Duration::from_secs(10),
+            );
+            for i in 0..8 {
+                let _ = state_leader_db.execute(
+                    vec![Statement {
+                        sql: format!(
+                            "INSERT OR REPLACE INTO w48a_state VALUES ({i}, 'state-row-{i}')"
+                        ),
+                        params: Vec::new(),
+                    }],
+                    Instant::now() + Duration::from_secs(10),
+                );
+            }
+        });
+
+        // Commit real PostgreSQL transactions (`GroupId(1)`) on the SAME shared multiplexed links
+        // and verify `stuck_idx` itself receives and applies them cleanly while its `state` actor
+        // is STILL paused and full!
+        let pg_leader_db = Arc::clone(
+            &daemons[pg_leader_idx]
+                .pg_databases()
+                .unwrap()
+                .control()
+                .home()
+                .db,
+        );
+        let role = crate::postgres::execute::SessionRole {
+            name: "postgres",
+            superuser: true,
+        };
+        let mut pg_exec = pg_leader_db.session(role, "UTC", 1).unwrap();
+        let mut out = Vec::new();
+        pg_exec
+            .simple_query(
+                "CREATE TABLE w48a_pg (id integer NOT NULL, v text); ALTER TABLE w48a_pg ADD PRIMARY KEY (id)",
+                &mut out,
+            )
+            .unwrap();
+        for i in 1..=10 {
+            out.clear();
+            pg_exec
+                .simple_query(
+                    &format!("INSERT INTO w48a_pg VALUES ({i}, 'pg-row-{i}')"),
+                    &mut out,
+                )
+                .unwrap();
+        }
+        let target_applied = daemons[pg_leader_idx]
+            .pg_replica()
+            .unwrap()
+            .status()
+            .unwrap()
+            .applied;
+
+        // Wait until `stuck_idx`'s `postgres` replica applies all 10 committed writes over the
+        // SAME shared mux links while its `state` actor is STILL held paused!
+        let stuck_pg = daemons[stuck_idx].pg_replica().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while stuck_pg.status().unwrap().applied < target_applied {
+            assert!(
+                Instant::now() < deadline,
+                "stuck state group stalled postgres GroupId(1) on shared mux link (applied={} < target={target_applied})",
+                stuck_pg.status().unwrap().applied
+            );
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+
+        // Release the paused state group and verify clean cluster recovery & shutdown.
+        drop(full_state_queue);
+        let _ = release_tx.send(());
+        let _ = state_pump.join();
+        drop(pg_exec);
+        for d in daemons {
+            d.shutdown().unwrap();
+        }
+    }
+
+    /// W48A-2 (`R48 §4.5, §4.7`): dynamic `register_group` / `unregister_group` keeps constant
+    /// `3 * peers` sender threads with zero new threads/sockets, unknown/unregistered groups are
+    /// ignored without tearing down the shared mux link, and legacy `R`/`H`/`P`/`G` peer links
+    /// remain accepted on receive for rolling-upgrade compatibility.
+    #[test]
+    fn w48a_2_mux_dynamic_register_and_legacy_receive_compat() {
+        use hyper_raft::wire::Record as _;
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret = vec![0x48u8; SECRET_MIN];
+        let (daemons, addrs) = w48a_start_three_node_cluster(dir.path(), &secret);
+
+        let hub = daemons[0].peer_hub().unwrap();
+        assert_eq!(daemons[0].mux_peer_sender_threads(), 6);
+        assert_eq!(hub.registered_group_count(), 2);
+
+        // Dynamically register 6 more groups (`GroupId(2)..GroupId(7)`): sender threads stay 6!
+        let state_handle = daemons[0].database().replica().unwrap();
+        let mut extra_sinks = Vec::new();
+        for g in 2..8u64 {
+            let sink = hub.register_group(GroupId(g), state_handle.clone(), |_| {});
+            extra_sinks.push(sink);
+        }
+        assert_eq!(
+            daemons[0].mux_peer_sender_threads(),
+            6,
+            "registering 6 additional groups must spawn ZERO new sender threads"
+        );
+        assert_eq!(hub.registered_group_count(), 8);
+
+        // Open a real authenticated `MUX_RECORDS` link from peer 2 -> node 1, send an unknown
+        // group frame (`GroupId(999)`), then a frame for registered `GroupId(0)` on the SAME TCP
+        // connection: unknown group must be ignored cleanly without closing the link.
+        let hb_msg = hyper_raft::proto::Message {
+            msg_type: hyper_raft::proto::MessageType::MsgHeartbeat,
+            from: 2,
+            to: 1,
+            term: 0,
+            ..hyper_raft::proto::Message::default()
+        }
+        .encode_to_vec();
+        {
+            let mut mux_sock = w48a_open_peer_tcp(addrs[0], &secret, MUX_RECORDS, 2);
+            let write_mux_frame = |sock: &mut std::net::TcpStream, gid: u64, payload: &[u8]| {
+                let len = u32::try_from(MUX_GROUP_ID_BYTES + payload.len()).unwrap();
+                sock.write_all(&len.to_be_bytes()).unwrap();
+                sock.write_all(&gid.to_be_bytes()).unwrap();
+                sock.write_all(payload).unwrap();
+                sock.flush().unwrap();
+            };
+            write_mux_frame(&mut mux_sock, 999, &hb_msg);
+            write_mux_frame(&mut mux_sock, STATE_GROUP_ID.0, &hb_msg);
+            // Unregister extra groups and send a frame for unregistered `GroupId(2)` on the same
+            // live connection; link must remain healthy and sender threads stay 6.
+            for g in 2..8u64 {
+                hub.unregister_group(GroupId(g));
+            }
+            assert_eq!(hub.registered_group_count(), 2);
+            assert_eq!(daemons[0].mux_peer_sender_threads(), 6);
+            write_mux_frame(&mut mux_sock, 2, &hb_msg);
+            write_mux_frame(&mut mux_sock, CONTROL_GROUP_ID.0, &hb_msg);
+        }
+        drop(extra_sinks);
+
+        // Verify legacy `R`, `H`, `P`, `G` peer links are STILL accepted on receive for rolling
+        // upgrades: each authenticates and accepts a valid legacy `u32` LE framed record cleanly.
+        for legacy_kind in [RECORDS, CONTROL, PG_RECORDS, PG_CONTROL] {
+            let mut sock = w48a_open_peer_tcp(addrs[0], &secret, legacy_kind, 2);
+            let len = u32::try_from(hb_msg.len()).unwrap();
+            sock.write_all(&len.to_le_bytes()).unwrap();
+            sock.write_all(&hb_msg).unwrap();
+            sock.flush().unwrap();
+            // Send a second frame on the same legacy link to verify the server kept it open.
+            sock.write_all(&len.to_le_bytes()).unwrap();
+            sock.write_all(&hb_msg).unwrap();
+            sock.flush().unwrap();
+        }
+
+        // Verify both groups remain healthy and can still commit after mux + legacy traffic.
+        daemons[0]
+            .database()
+            .execute(
+                vec![Statement {
+                    sql: "CREATE TABLE IF NOT EXISTS w48a_compat (id INTEGER PRIMARY KEY)"
+                        .to_owned(),
+                    params: Vec::new(),
+                }],
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap();
+        daemons[0]
+            .pg_replica()
+            .unwrap()
+            .wait_leader(0, Instant::now() + Duration::from_secs(10))
+            .unwrap();
+
+        for d in daemons {
+            d.shutdown().unwrap();
         }
     }
 }

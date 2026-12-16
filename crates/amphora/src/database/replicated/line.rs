@@ -242,7 +242,7 @@ impl Room {
     /// A wire record's place if there is one now, looked at before it is taken as a call's is
     /// ([`Room::place_by`]): a place taken in part and given back would wake the links that wait,
     /// and one that looks again at each wake would look without end.
-    fn record_place(room: &Arc<Self>, bytes: usize) -> Option<Reservation> {
+    pub(super) fn record_place(room: &Arc<Self>, bytes: usize) -> Option<Reservation> {
         let free = room.commands.load(Ordering::Acquire)
             < room.command_bound.load(Ordering::Acquire)
             && room.admitted.load(Ordering::Acquire).saturating_add(bytes)

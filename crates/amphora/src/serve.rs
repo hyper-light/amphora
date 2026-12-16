@@ -69,7 +69,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use amphora_api::replication::{
@@ -88,13 +88,15 @@ use crate::daemon::DaemonStopError;
 #[cfg(feature = "cli")]
 use crate::daemon::runtime_config;
 use crate::database::replicated::{
-    CONTROL_RECORD_BYTES, DirectPush, OutboundSink, PeerDrainSample,
+    CONTROL_RECORD_BYTES, DirectPush, MuxIntake, OutboundSink, PeerDrainSample,
 };
 use crate::database::{Database, LogDisk};
 use crate::lifecycle::{Lifecycle, LifecycleState, graceful_shutdown};
 #[cfg(feature = "cli")]
 use crate::lifecycle::{run_signal_loop, subscribe_signals};
 use crate::memory::{self, Use};
+use crate::replication::ReplicaHandle;
+use crate::reshard::GroupId;
 use crate::transport::network::{self, Credentials};
 
 pub(crate) const RECORDS: u8 = b'R';
@@ -104,11 +106,28 @@ pub(crate) const SQL: u8 = b'Q';
 /// `RECORDS` (CP-T1.13, replication.md "Decision (lane P9)"): a heartbeat, a vote and their answers
 /// are never written, read or stepped behind an append. A kind appended; framed as `RECORDS` is.
 pub(crate) const CONTROL: u8 = b'H';
-/// Peer log & snapshot replication connection for the dedicated PostgreSQL 19 Raft group
-/// (`postgres.db` + `postgres-raft.log`, `S2b`), authenticated identically via `HMAC(secret, nonce || kind)`.
+/// Legacy peer log replication connection for `postgres.db`, still accepted on receive for rolling
+/// upgrades (`R48 §4.5`).
 pub(crate) const PG_RECORDS: u8 = b'P';
-/// Peer control connection (`Route::Control`) for the dedicated PostgreSQL 19 Raft group (`S2b`).
+/// Legacy peer control connection for `postgres.db`, still accepted on receive for rolling
+/// upgrades (`R48 §4.5`).
 pub(crate) const PG_CONTROL: u8 = b'G';
+/// Multiplexed peer log appends (`Route::Log`) for all Raft groups on a node (`R48 §4.5`).
+/// Frame layout: `u32` BE payload length (`8 + record.len()`) + `u64` BE `group_id` + record bytes.
+pub(crate) const MUX_RECORDS: u8 = b'M';
+/// Multiplexed peer control records (`Route::Control`: heartbeats, votes, `ReadIndex`, leases,
+/// snapshot `Ack`/`Abort`) for all Raft groups on a node (`R48 §4.5`).
+pub(crate) const MUX_CONTROL: u8 = b'N';
+/// Multiplexed peer bulk snapshot transfers (`Route::Snapshot`: `MsgSnapshot` / `snap_wire`
+/// `Start`/`Data` chunks) for all Raft groups on a node (`R48 §4.5`), isolated from appends and
+/// control links.
+pub(crate) const MUX_SNAPSHOT: u8 = b'S';
+/// Raft group ID of `<data_dir>/state.db` (`R48 §4.1`).
+pub(crate) const STATE_GROUP_ID: GroupId = GroupId(0);
+/// Size of the `u64` big-endian group ID prefix inside every multiplexed peer frame payload.
+pub(crate) const MUX_GROUP_ID_BYTES: usize = 8;
+/// Size of the multiplexed peer frame header (`u32` BE payload length + `u64` BE group ID).
+pub(crate) const MUX_FRAME_HEADER_BYTES: usize = 4 + MUX_GROUP_ID_BYTES;
 /// The newest version of a `Q` connection's frames this side speaks. A variant appended to
 /// [`SqlRequest`] or [`SqlAnswer`] raises it and is sent only at a version agreed that takes it
 /// (docs/design/client-protocol.md, decision 2). A format value. 3: Refusal gained
@@ -524,12 +543,13 @@ enum Link {
 }
 
 impl Link {
-    /// Writes a batch of framed `(len, payload)` records, coalescing length prefixes and payloads
-    /// into a single stack `IoSlice` vectored write on plaintext TCP (`writev`/`WSASend`) or one
-    /// coalesced TLS record write on mutual TLS.
-    fn write_batch(
+    /// Writes a batch of multiplexed `(payload_len, group_id, record)` frames (`u32` BE
+    /// `8 + record.len()` + `u64` BE `group_id` + `record`), coalescing headers and payloads across
+    /// groups into a single stack `IoSlice` vectored write on plaintext TCP (`writev`/`WSASend`) or
+    /// one coalesced TLS record write on mutual TLS (`R48 §4.5`).
+    fn write_mux_batch(
         &mut self,
-        frames: &[(u32, &[u8])],
+        frames: &[(u32, u64, &[u8])],
         staging: &mut Vec<u8>,
     ) -> std::io::Result<()> {
         if frames.is_empty() {
@@ -538,15 +558,17 @@ impl Link {
         match self {
             Self::Plain(s) => {
                 for chunk in frames.chunks(PEER_IOV_RECORDS) {
-                    let mut lens = [[0u8; 4]; PEER_IOV_RECORDS];
-                    for (slot, (len, _)) in lens.iter_mut().zip(chunk.iter()) {
-                        *slot = len.to_le_bytes();
+                    let mut headers = [[0u8; MUX_FRAME_HEADER_BYTES]; PEER_IOV_RECORDS];
+                    for (slot, (len, group_id, _)) in headers.iter_mut().zip(chunk.iter()) {
+                        let (len_dst, gid_dst) = slot.split_at_mut(4);
+                        len_dst.copy_from_slice(&len.to_be_bytes());
+                        gid_dst.copy_from_slice(&group_id.to_be_bytes());
                     }
                     let mut slices = [IoSlice::new(&[]); PEER_IOV_SLOTS];
                     let mut slice_count = 0usize;
-                    for (len_bytes, (_, payload)) in lens.iter().zip(chunk.iter()) {
+                    for (hdr_bytes, (_, _, payload)) in headers.iter().zip(chunk.iter()) {
                         if let Some(dst) = slices.get_mut(slice_count) {
-                            *dst = IoSlice::new(len_bytes);
+                            *dst = IoSlice::new(hdr_bytes);
                             slice_count = slice_count.saturating_add(1);
                         }
                         if !payload.is_empty()
@@ -565,12 +587,15 @@ impl Link {
             Self::Accepted(_) | Self::Dialed(_) => {
                 staging.clear();
                 let mut total = 0usize;
-                for (_, payload) in frames {
-                    total = total.saturating_add(4).saturating_add(payload.len());
+                for (_, _, payload) in frames {
+                    total = total
+                        .saturating_add(MUX_FRAME_HEADER_BYTES)
+                        .saturating_add(payload.len());
                 }
                 staging.reserve(total);
-                for (len, payload) in frames {
-                    staging.extend_from_slice(&len.to_le_bytes());
+                for (len, group_id, payload) in frames {
+                    staging.extend_from_slice(&len.to_be_bytes());
+                    staging.extend_from_slice(&group_id.to_be_bytes());
                     staging.extend_from_slice(payload);
                 }
                 let res = self.write_all(staging).and_then(|()| self.flush());
@@ -695,9 +720,10 @@ pub(crate) enum PeerPushOutcome {
     Closed,
 }
 
-/// The bytes one replica's peer queues hold together: each record's, from before its queue takes it
-/// until its sender is done with it (MB.1). No queue's own limits bound their sum, for an empty queue
-/// takes a record of any length.
+/// Node-wide outbound peer queue byte counter shared across every Raft group on the node
+/// (`R48 §4.5`, MB.1). Eliminates the `1 / replica_count` memory division that broke from 3+
+/// replicas while bounding aggregate outbound bytes and guaranteeing every group can always hold at
+/// least one record of any wire-legal size.
 #[derive(Default)]
 pub(crate) struct PeerRoom(AtomicU64);
 
@@ -711,6 +737,15 @@ impl PeerRoom {
             .is_ok()
     }
 
+    /// Unconditionally accounts `bytes` for a group's guaranteed single-record reservation.
+    fn take_guaranteed(&self, bytes: u64) {
+        let _ = self
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                Some(held.saturating_add(bytes))
+            });
+    }
+
     fn give(&self, bytes: u64) {
         let _ = self
             .0
@@ -719,8 +754,64 @@ impl PeerRoom {
             });
     }
 
-    fn held(&self) -> u64 {
+    pub(crate) fn held(&self) -> u64 {
         self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Pairs the node-wide [`PeerRoom`] with one group's own live outbound byte counter so every
+/// reservation and release keeps node and per-group accounting strictly in lockstep.
+#[derive(Clone, Default)]
+struct GroupRoom {
+    node: Arc<PeerRoom>,
+    group: Arc<AtomicU64>,
+}
+
+impl GroupRoom {
+    fn new(node: &Arc<PeerRoom>) -> Self {
+        Self {
+            node: Arc::clone(node),
+            group: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn take_if(&self, bytes: u64, fit: impl Fn(u64) -> bool) -> bool {
+        if self.node.take(bytes, fit) {
+            let _ = self
+                .group
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                    Some(held.saturating_add(bytes))
+                });
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_guaranteed(&self, bytes: u64) {
+        self.node.take_guaranteed(bytes);
+        let _ = self
+            .group
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                Some(held.saturating_add(bytes))
+            });
+    }
+
+    fn give(&self, bytes: u64) {
+        self.node.give(bytes);
+        let _ = self
+            .group
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                Some(held.saturating_sub(bytes))
+            });
+    }
+
+    fn node_held(&self) -> u64 {
+        self.node.held()
+    }
+
+    fn group_held(&self) -> u64 {
+        self.group.load(Ordering::Acquire)
     }
 }
 
@@ -732,7 +823,6 @@ struct PeerQueueState {
     bytes: u64,
     /// Bytes and records its sender took and is not done with yet.
     sending: (u64, u64),
-    closed: bool,
     /// The owner is to be rung when the sender is next done with a batch.
     resend_armed: bool,
     busy_since: Option<Instant>,
@@ -754,7 +844,7 @@ impl PeerQueueState {
 
     /// Drops the oldest waiting record raft sends again, its bytes given back to `room`; whether
     /// there was one.
-    fn evict(&mut self, room: &PeerRoom) -> bool {
+    fn evict(&mut self, room: &GroupRoom) -> bool {
         let oldest = self.messages.iter().position(|rec| rec.sheddable);
         let Some(evicted) = oldest.and_then(|at| self.messages.remove(at)) else {
             return false;
@@ -767,62 +857,140 @@ impl PeerQueueState {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct PeerQueue {
-    state: Mutex<PeerQueueState>,
-    ready: Condvar,
-    room: Arc<PeerRoom>,
-    on_resend: Option<Arc<dyn Fn() + Send + Sync>>,
+struct GroupQueue {
+    queue: PeerQueueState,
+    group_room: GroupRoom,
+    on_resend: Arc<dyn Fn() + Send + Sync>,
+    queued_in_turn: bool,
 }
 
-impl PeerQueue {
-    #[cfg(test)]
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
+#[derive(Default)]
+struct LinkState {
+    groups: BTreeMap<GroupId, GroupQueue>,
+    turn: VecDeque<GroupId>,
+    closed: bool,
+}
 
-    /// A queue whose records hold `room`, which its replica's other queues hold too.
-    pub(crate) fn with_wake(wake: Arc<dyn Fn() + Send + Sync>, room: &Arc<PeerRoom>) -> Arc<Self> {
-        Arc::new(Self {
-            room: Arc::clone(room),
-            on_resend: Some(wake),
-            ..Self::default()
-        })
-    }
+struct BatchGroup {
+    group: GroupId,
+    group_room: GroupRoom,
+    bytes: u64,
+    messages: u64,
+}
 
-    /// Rings the owner when the sender is next done with a batch. Armed under the lock a batch is
-    /// finished under, so an owner that arms and then looks at what is held never misses the room a
-    /// batch leaves: it sees it, or is rung for it.
-    pub(crate) fn arm_resend_wake(&self) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.resend_armed = true;
+/// One coalesced batch popped from a shared [`PeerLink`] across one or more groups.
+#[derive(Default)]
+pub(crate) struct MuxBatch {
+    frames: Vec<(GroupId, Vec<u8>)>,
+    groups: Vec<BatchGroup>,
+}
+
+impl MuxBatch {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            frames: Vec::with_capacity(cap),
+            groups: Vec::with_capacity(cap),
         }
     }
 
-    /// Drops waiting records raft sends again, oldest first, until `enough`; how many.
-    fn evict_until(&self, enough: impl Fn() -> bool) -> u64 {
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.groups.clear();
+    }
+
+    fn record_group(&mut self, group: GroupId, group_room: &GroupRoom, bytes: u64) {
+        if let Some(entry) = self.groups.iter_mut().find(|g| g.group == group) {
+            entry.bytes = entry.bytes.saturating_add(bytes);
+            entry.messages = entry.messages.saturating_add(1);
+        } else {
+            self.groups.push(BatchGroup {
+                group,
+                group_room: group_room.clone(),
+                bytes,
+                messages: 1,
+            });
+        }
+    }
+}
+
+/// One `(peer, route)` shared outbound link multiplexing every registered group's records onto a
+/// single sender thread and TCP connection (`R48 §4.5`).
+pub(crate) struct PeerLink {
+    state: Mutex<LinkState>,
+    ready: Condvar,
+}
+
+impl PeerLink {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(LinkState::default()),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn register_group(
+        &self,
+        group_id: GroupId,
+        group_room: GroupRoom,
+        on_resend: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(old) = guard.groups.insert(
+                group_id,
+                GroupQueue {
+                    queue: PeerQueueState::default(),
+                    group_room,
+                    on_resend,
+                    queued_in_turn: false,
+                },
+            )
+            && old.queue.bytes > 0
+        {
+            old.group_room.give(old.queue.bytes);
+        }
+    }
+
+    fn unregister_group(&self, group_id: GroupId) {
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(old) = guard.groups.remove(&group_id)
+            && old.queue.bytes > 0
+        {
+            old.group_room.give(old.queue.bytes);
+        }
+    }
+
+    /// Rings `group_id`'s owner when the sender is next done with a batch containing that group.
+    pub(crate) fn arm_resend_wake(&self, group_id: GroupId) {
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(gq) = guard.groups.get_mut(&group_id)
+        {
+            gq.queue.resend_armed = true;
+        }
+    }
+
+    /// Drops waiting sheddable records belonging to `group_id`, oldest first, until `enough`; how
+    /// many.
+    fn evict_until(&self, group_id: GroupId, enough: impl Fn() -> bool) -> u64 {
         let Ok(mut guard) = self.state.lock() else {
             return 0;
         };
+        let Some(gq) = guard.groups.get_mut(&group_id) else {
+            return 0;
+        };
         let mut evicted = 0u64;
-        while !enough() && guard.evict(&self.room) {
+        while !enough() && gq.queue.evict(&gq.group_room) {
             evicted = evicted.saturating_add(1);
         }
         evicted
     }
 
-    /// Enqueues `bytes` using Raft's `sheddable` classification:
-    /// - `sheddable == true` (appends, heartbeats, bulk snapshot chunks): held to `bound`, shed on
-    ///   congestion because Raft resends them.
-    /// - `sheddable == false` (`MsgReadIndex`, `MsgPropose`, `MsgReadIndexResp`, votes, hand-offs):
-    ///   never shed below `hard_bytes`; evicts older sheddable records first and admits up to the
-    ///   replica's `MemoryBudget`-derived `hard_bytes` share so sent-once RPCs are not lost under
-    ///   concurrent follower load.
-    ///
-    /// The caller took the record's bytes from the queue's [`PeerRoom`], and gives them back unless
-    /// it is queued. A record shed or evicted arms the resend wake.
+    /// Enqueues `bytes` for `group_id` using Raft's `sheddable` classification:
+    /// - `sheddable == true`: held to `bound`, shed on congestion because Raft resends them.
+    /// - `sheddable == false`: evicts older sheddable records of `group_id` first and admits up to
+    ///   `hard_bytes` (or unconditionally when `group_id`'s queue on this link is empty).
     pub(crate) fn try_push_classified(
         &self,
+        group_id: GroupId,
         bytes: Vec<u8>,
         sheddable: bool,
         bound: OutgoingBound,
@@ -835,77 +1003,126 @@ impl PeerQueue {
         if guard.closed {
             return PeerPushOutcome::Closed;
         }
+        let Some(gq) = guard.groups.get_mut(&group_id) else {
+            return PeerPushOutcome::Closed;
+        };
         let msg_limit = bound.messages.max(1);
         let byte_limit = bound.bytes.max(1);
         if sheddable {
-            let within_messages = guard.messages.len() < msg_limit;
+            let within_messages = gq.queue.messages.len() < msg_limit;
             let within_bytes =
-                guard.messages.is_empty() || guard.bytes.saturating_add(len) <= byte_limit;
+                gq.queue.messages.is_empty() || gq.queue.bytes.saturating_add(len) <= byte_limit;
             if !within_messages || !within_bytes {
-                guard.resend_armed = true;
+                gq.queue.resend_armed = true;
                 return PeerPushOutcome::Shed;
             }
-            if guard.busy_since.is_none() {
-                guard.busy_since = Some(Instant::now());
+            if gq.queue.busy_since.is_none() {
+                gq.queue.busy_since = Some(Instant::now());
             }
-            guard.bytes = guard.bytes.saturating_add(len);
-            guard.messages.push_back(QueuedPeerRecord {
+            gq.queue.bytes = gq.queue.bytes.saturating_add(len);
+            gq.queue.messages.push_back(QueuedPeerRecord {
                 bytes,
                 sheddable: true,
             });
+            let enqueue_turn = !gq.queued_in_turn;
+            if enqueue_turn {
+                gq.queued_in_turn = true;
+            }
+            if enqueue_turn {
+                guard.turn.push_back(group_id);
+            }
             self.ready.notify_one();
             return PeerPushOutcome::Queued { evicted: 0 };
         }
         let mut evicted = 0u64;
-        while guard.messages.len() >= msg_limit || guard.bytes.saturating_add(len) > byte_limit {
-            if !guard.evict(&self.room) {
+        while gq.queue.messages.len() >= msg_limit
+            || gq.queue.bytes.saturating_add(len) > byte_limit
+        {
+            if !gq.queue.evict(&gq.group_room) {
                 break;
             }
             evicted = evicted.saturating_add(1);
         }
         let hard_limit = hard_bytes.max(byte_limit);
-        if !guard.messages.is_empty() && guard.bytes.saturating_add(len) > hard_limit {
+        if !gq.queue.messages.is_empty() && gq.queue.bytes.saturating_add(len) > hard_limit {
             return PeerPushOutcome::Full { evicted };
         }
-        if guard.busy_since.is_none() {
-            guard.busy_since = Some(Instant::now());
+        if gq.queue.busy_since.is_none() {
+            gq.queue.busy_since = Some(Instant::now());
         }
-        guard.bytes = guard.bytes.saturating_add(len);
-        guard.messages.push_back(QueuedPeerRecord {
+        gq.queue.bytes = gq.queue.bytes.saturating_add(len);
+        gq.queue.messages.push_back(QueuedPeerRecord {
             bytes,
             sheddable: false,
         });
+        let enqueue_turn = !gq.queued_in_turn;
+        if enqueue_turn {
+            gq.queued_in_turn = true;
+        }
+        if enqueue_turn {
+            guard.turn.push_back(group_id);
+        }
         self.ready.notify_one();
         PeerPushOutcome::Queued { evicted }
     }
 
-    /// Waits event-driven for up to `max_records` queued records, returning `false` once closed
-    /// and drained (or poisoned). The queue holds them still, until [`Self::finish_batch`]. Keeps
-    /// the busy interval active across the socket write until a subsequent poll observes an empty
-    /// queue, so drain-rate learning reflects actual socket delivery time.
-    pub(crate) fn pop_batch(&self, out: &mut Vec<Vec<u8>>, max_records: usize) -> bool {
+    /// Waits event-driven for up to `max_records` queued frames across waiting groups in fair
+    /// round-robin `turn` order (draining a full batch from the sole active group when uncontended,
+    /// or one record per turn per group when multiple groups are active so no busy group starves a
+    /// quiet one), returning `false` once closed and drained (or poisoned).
+    pub(crate) fn pop_batch(&self, out: &mut MuxBatch, max_records: usize) -> bool {
         out.clear();
         let take_limit = max_records.max(1);
         let Ok(mut guard) = self.state.lock() else {
             return false;
         };
         loop {
-            if !guard.messages.is_empty() {
-                while out.len() < take_limit {
-                    let Some(rec) = guard.messages.pop_front() else {
-                        break;
+            while out.frames.len() < take_limit {
+                let Some(gid) = guard.turn.pop_front() else {
+                    break;
+                };
+                let contended = !guard.turn.is_empty();
+                let mut re_enqueue = false;
+                if let Some(gq) = guard.groups.get_mut(&gid) {
+                    gq.queued_in_turn = false;
+                    let slice_cap = if contended {
+                        1
+                    } else {
+                        take_limit.saturating_sub(out.frames.len())
                     };
-                    let len = u64::try_from(rec.bytes.len()).unwrap_or(u64::MAX);
-                    guard.bytes = guard.bytes.saturating_sub(len);
-                    guard.sending.0 = guard.sending.0.saturating_add(len);
-                    guard.sending.1 = guard.sending.1.saturating_add(1);
-                    out.push(rec.bytes);
+                    let mut taken = 0usize;
+                    while taken < slice_cap {
+                        let Some(rec) = gq.queue.messages.pop_front() else {
+                            break;
+                        };
+                        let len = u64::try_from(rec.bytes.len()).unwrap_or(u64::MAX);
+                        gq.queue.bytes = gq.queue.bytes.saturating_sub(len);
+                        gq.queue.sending.0 = gq.queue.sending.0.saturating_add(len);
+                        gq.queue.sending.1 = gq.queue.sending.1.saturating_add(1);
+                        out.record_group(gid, &gq.group_room, len);
+                        out.frames.push((gid, rec.bytes));
+                        taken = taken.saturating_add(1);
+                    }
+                    if !gq.queue.messages.is_empty() {
+                        gq.queued_in_turn = true;
+                        re_enqueue = true;
+                    }
                 }
+                if re_enqueue {
+                    guard.turn.push_back(gid);
+                }
+            }
+            if !out.frames.is_empty() {
                 return true;
             }
-            if let Some(since) = guard.busy_since.take() {
-                let elapsed = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                guard.drained_busy_ns = guard.drained_busy_ns.saturating_add(elapsed);
+            for gq in guard.groups.values_mut() {
+                if gq.queue.messages.is_empty()
+                    && gq.queue.sending.1 == 0
+                    && let Some(since) = gq.queue.busy_since.take()
+                {
+                    let elapsed = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    gq.queue.drained_busy_ns = gq.queue.drained_busy_ns.saturating_add(elapsed);
+                }
             }
             if guard.closed {
                 return false;
@@ -917,52 +1134,78 @@ impl PeerQueue {
         }
     }
 
-    /// The sender is done with the `batch` it took: its bytes are freed and their room given back,
-    /// and the owner rung if it asked to be. Only a batch `sent`, written to the peer's socket,
-    /// counts as drained; one lost to a failed dial or an open breaker says nothing of how fast the
-    /// peer's link carries.
-    pub(crate) fn finish_batch(&self, batch: &mut Vec<Vec<u8>>, sent: bool) {
-        batch.clear();
-        let ring = {
+    /// Releases a completed `batch`'s bytes back to each group's [`GroupRoom`] (and the node-wide
+    /// [`PeerRoom`]), records socket-drained counters when `sent`, closes per-group busy intervals
+    /// once dry, and rings any group owner that armed a resend wake.
+    pub(crate) fn finish_batch(&self, batch: &mut MuxBatch, sent: bool) {
+        let mut wakes: Vec<Arc<dyn Fn() + Send + Sync>> = Vec::new();
+        {
             let Ok(mut guard) = self.state.lock() else {
+                for bg in &batch.groups {
+                    bg.group_room.give(bg.bytes);
+                }
+                batch.clear();
                 return;
             };
-            let (bytes, messages) = std::mem::take(&mut guard.sending);
-            if sent {
-                guard.drained_bytes = guard.drained_bytes.saturating_add(bytes);
-                guard.drained_messages = guard.drained_messages.saturating_add(messages);
+            for bg in &batch.groups {
+                bg.group_room.give(bg.bytes);
+                if let Some(gq) = guard.groups.get_mut(&bg.group) {
+                    gq.queue.sending.0 = gq.queue.sending.0.saturating_sub(bg.bytes);
+                    gq.queue.sending.1 = gq.queue.sending.1.saturating_sub(bg.messages);
+                    if sent {
+                        gq.queue.drained_bytes = gq.queue.drained_bytes.saturating_add(bg.bytes);
+                        gq.queue.drained_messages =
+                            gq.queue.drained_messages.saturating_add(bg.messages);
+                    }
+                    if gq.queue.messages.is_empty()
+                        && gq.queue.sending.1 == 0
+                        && let Some(since) = gq.queue.busy_since.take()
+                    {
+                        let elapsed = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        gq.queue.drained_busy_ns = gq.queue.drained_busy_ns.saturating_add(elapsed);
+                    }
+                    if std::mem::take(&mut gq.queue.resend_armed) {
+                        wakes.push(Arc::clone(&gq.on_resend));
+                    }
+                }
             }
-            self.room.give(bytes);
-            std::mem::take(&mut guard.resend_armed)
-        };
-        if ring && let Some(wake) = &self.on_resend {
+        }
+        batch.clear();
+        for wake in wakes {
             wake();
         }
     }
 
     /// Reads and resets drained byte/message/busy-time counters plus current held bytes/messages
-    /// ([`Self::held`]).
-    pub(crate) fn take_drain_sample(&self) -> (u64, u64, u64, u64, u64) {
+    /// for `group_id`.
+    pub(crate) fn take_drain_sample(&self, group_id: GroupId) -> (u64, u64, u64, u64, u64) {
         let Ok(mut guard) = self.state.lock() else {
             return (0, 0, 0, 0, 0);
         };
-        if let Some(since) = guard.busy_since {
+        let Some(gq) = guard.groups.get_mut(&group_id) else {
+            return (0, 0, 0, 0, 0);
+        };
+        if let Some(since) = gq.queue.busy_since {
             let now = Instant::now();
             let elapsed =
                 u64::try_from(now.saturating_duration_since(since).as_nanos()).unwrap_or(u64::MAX);
-            guard.drained_busy_ns = guard.drained_busy_ns.saturating_add(elapsed);
-            guard.busy_since = Some(now);
+            gq.queue.drained_busy_ns = gq.queue.drained_busy_ns.saturating_add(elapsed);
+            gq.queue.busy_since = Some(now);
         }
-        let bytes = std::mem::take(&mut guard.drained_bytes);
-        let msgs = std::mem::take(&mut guard.drained_messages);
-        let busy_ns = std::mem::take(&mut guard.drained_busy_ns);
-        let (held_bytes, held_msgs) = guard.held();
+        let bytes = std::mem::take(&mut gq.queue.drained_bytes);
+        let msgs = std::mem::take(&mut gq.queue.drained_messages);
+        let busy_ns = std::mem::take(&mut gq.queue.drained_busy_ns);
+        let (held_bytes, held_msgs) = gq.queue.held();
         (bytes, msgs, busy_ns, held_bytes, held_msgs)
     }
 
-    /// The bytes and records the queue holds, waiting or with its sender.
-    pub(crate) fn held(&self) -> (u64, u64) {
-        self.state.lock().map_or((0, 0), |guard| guard.held())
+    /// The bytes and records held for `group_id`, waiting or with this link's sender.
+    pub(crate) fn held(&self, group_id: GroupId) -> (u64, u64) {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.groups.get(&group_id).map(|gq| gq.queue.held()))
+            .unwrap_or((0, 0))
     }
 
     pub(crate) fn close(&self) {
@@ -973,113 +1216,108 @@ impl PeerQueue {
     }
 }
 
-/// Direct owner-to-[`PeerQueue`] outbound sink shared by `amphora start` and `amphora serve`,
-/// eliminating intermediate shard or OS relay tasks (`W44B`).
-pub(crate) struct PeerRoutesSink {
-    routes: BTreeMap<(u64, Route), Arc<PeerQueue>>,
-    /// What `routes`' queues hold together.
-    room: Arc<PeerRoom>,
+/// Shared policies attached to a [`MuxPeerHub`] and its per-group [`MuxGroupSink`]s.
+#[derive(Clone)]
+pub(crate) struct MuxHubPolicy {
+    pub(crate) cut: Option<Arc<AtomicBool>>,
+    pub(crate) log_target: &'static str,
+    pub(crate) on_shed: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Direct owner-to-shared-[`PeerLink`] outbound sink for one Raft group (`R48 §4.5`).
+pub(crate) struct MuxGroupSink {
+    group_id: GroupId,
+    links: BTreeMap<(u64, Route), Arc<PeerLink>>,
+    group_room: GroupRoom,
     peer_ids: Vec<u64>,
-    group_route_count: usize,
-    total_route_count: usize,
-    cut: Option<Arc<AtomicBool>>,
-    log_target: &'static str,
-    on_shed: Option<Arc<dyn Fn() + Send + Sync>>,
+    policy: MuxHubPolicy,
+    hub: Weak<MuxPeerHub>,
     ended: AtomicBool,
     on_ended_cb: Box<dyn Fn(&Refusal) + Send + Sync>,
 }
 
-impl PeerRoutesSink {
-    /// A sink into `routes`, every queue of them made with `room`. The process's replicas share the
-    /// memory budget's room by their routes, `total_route_count` of them all.
-    pub(crate) fn new(
-        routes: BTreeMap<(u64, Route), Arc<PeerQueue>>,
-        room: Arc<PeerRoom>,
-        total_route_count: usize,
-        cut: Option<Arc<AtomicBool>>,
-        log_target: &'static str,
-        on_shed: Option<Arc<dyn Fn() + Send + Sync>>,
+impl MuxGroupSink {
+    fn new(
+        group_id: GroupId,
+        links: BTreeMap<(u64, Route), Arc<PeerLink>>,
+        group_room: GroupRoom,
+        policy: MuxHubPolicy,
+        hub: Weak<MuxPeerHub>,
         on_ended_cb: impl Fn(&Refusal) + Send + Sync + 'static,
     ) -> Self {
-        let mut peer_ids: Vec<u64> = routes.keys().map(|(id, _)| *id).collect();
+        let mut peer_ids: Vec<u64> = links.keys().map(|(id, _)| *id).collect();
         peer_ids.dedup();
-        let group_route_count = routes.len().max(1);
         Self {
-            routes,
-            room,
+            group_id,
+            links,
+            group_room,
             peer_ids,
-            group_route_count,
-            total_route_count: total_route_count.max(group_route_count),
-            cut,
-            log_target,
-            on_shed,
+            policy,
+            hub,
             ended: AtomicBool::new(false),
             on_ended_cb: Box::new(on_ended_cb),
         }
     }
 
-    fn close_all(&self) {
-        for q in self.routes.values() {
-            q.close();
-        }
-    }
-
-    /// This replica's share of `room`, the memory budget's room for queues, which each replica of
-    /// the process reads whole. Two replicas' shares are the half a wire record is bounded by
-    /// (`wire_room`), so a share holds any one record.
-    fn share(&self, room: u64) -> u64 {
-        let of = |routes: usize| u128::try_from(routes).unwrap_or(u128::MAX);
-        u128::from(room)
-            .saturating_mul(of(self.group_route_count))
-            .checked_div(of(self.total_route_count))
-            .and_then(|share| u64::try_from(share).ok())
-            .unwrap_or(room)
-    }
-
-    /// Takes `len` bytes of this replica's `share` for a record to `to`; whether they fit. A record
-    /// `kept`, which raft sends once, first evicts those waiting that raft sends again, whichever
-    /// peer they are for, each such peer added to `lost`; how many went is added to `evicted`.
+    /// Reserves `len` bytes from the node-wide [`PeerRoom`] while guaranteeing every group can
+    /// always hold at least one record of any wire-legal size (`<= room_limit`), regardless of
+    /// group count (`R48 §4.5`). Non-sheddable (`kept`) records evict only this group's waiting
+    /// sheddable records first.
     fn reserve(
         &self,
         len: u64,
-        share: u64,
+        room_limit: u64,
         kept: bool,
         lost: &mut Vec<u64>,
         evicted: &mut u64,
     ) -> bool {
-        // More than a control record leaves room for one on each route, so that bytes on their way
-        // to a slow peer hold back no heartbeat or vote. Alone, a record may take the whole share.
         let control = u64::try_from(CONTROL_RECORD_BYTES).unwrap_or(u64::MAX);
-        let routes = u64::try_from(self.group_route_count).unwrap_or(u64::MAX);
+        let link_count = u64::try_from(self.links.len().max(1)).unwrap_or(u64::MAX);
+        let control_reserve = control.saturating_mul(link_count);
         let most = if len <= control {
-            share
+            room_limit
         } else {
-            share.saturating_sub(control.saturating_mul(routes))
+            room_limit.saturating_sub(control_reserve)
         };
-        let fit = |held: u64| {
-            let all = held.saturating_add(len);
-            all <= most || (held == 0 && all <= share)
-        };
-        if self.room.take(len, fit) {
+        let fit_global = |held: u64| held.saturating_add(len) <= most;
+        if self.group_room.take_if(len, fit_global) {
             return true;
         }
-        // Armed before the room is looked at again: what a sender gives back later rings the owner.
+        let group_held = self.group_room.group_held();
+        if (group_held == 0 && len <= room_limit)
+            || (group_held <= control_reserve && group_held.saturating_add(len) <= room_limit)
+        {
+            self.group_room.take_guaranteed(len);
+            return true;
+        }
+        // Armed before looking again: what a sender gives back later rings this group's owner.
         self.arm_resend_wake();
-        if kept && len <= share {
-            for ((peer, _), queue) in &self.routes {
-                let gone = queue.evict_until(|| fit(self.room.held()));
+        if kept && len <= room_limit {
+            for ((peer, _), link) in &self.links {
+                let gone = link.evict_until(self.group_id, || {
+                    fit_global(self.group_room.node_held()) || self.group_room.group_held() == 0
+                });
                 *evicted = evicted.saturating_add(gone);
                 if gone > 0 && !lost.contains(peer) {
                     lost.push(*peer);
                 }
             }
         }
-        self.room.take(len, fit)
+        if self.group_room.take_if(len, fit_global) {
+            return true;
+        }
+        let group_held = self.group_room.group_held();
+        if (group_held == 0 && len <= room_limit)
+            || (group_held <= control_reserve && group_held.saturating_add(len) <= room_limit)
+        {
+            self.group_room.take_guaranteed(len);
+            return true;
+        }
+        false
     }
 
-    /// Counts and reports `records` shed.
     fn shed(&self, records: u64) {
-        if let Some(on_shed) = &self.on_shed {
+        if let Some(on_shed) = &self.policy.on_shed {
             for _ in 0..records {
                 on_shed();
             }
@@ -1087,7 +1325,7 @@ impl PeerRoutesSink {
     }
 }
 
-impl OutboundSink for PeerRoutesSink {
+impl OutboundSink for MuxGroupSink {
     fn deliver(
         &self,
         record: Outbound,
@@ -1097,6 +1335,7 @@ impl OutboundSink for PeerRoutesSink {
         lost: &mut Vec<u64>,
     ) -> DirectPush {
         if self
+            .policy
             .cut
             .as_ref()
             .is_some_and(|cut| cut.load(Ordering::Relaxed))
@@ -1104,35 +1343,34 @@ impl OutboundSink for PeerRoutesSink {
             return DirectPush::Queued { evicted: 0 };
         }
         let Outbound { to, bytes, route } = record;
-        let Some(q) = self.routes.get(&(to, route)) else {
+        let Some(link) = self.links.get(&(to, route)) else {
             return DirectPush::Closed;
         };
         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if !sheddable && len > room {
             return DirectPush::PastRoom;
         }
-        let share = self.share(room);
+        let group_routes = self.links.len().max(1);
         let bound = OutgoingBound {
-            bytes: bound.bytes.min(share),
+            bytes: bound.bytes.min(room),
             ..bound
         };
-        let peer_limit = per_peer_bound(bound, self.group_route_count);
+        let peer_limit = per_peer_bound(bound, group_routes);
         let per_route_hard = room
-            .checked_div(u64::try_from(self.total_route_count).unwrap_or(1).max(1))
+            .checked_div(u64::try_from(group_routes).unwrap_or(1).max(1))
             .unwrap_or(room)
             .max(1);
-        // Taken before the queue has the record, and given back by its sender ([`PeerRoom`]).
         let mut evicted = 0;
-        let taken = self.reserve(len, share, !sheddable, lost, &mut evicted);
+        let taken = self.reserve(len, room, !sheddable, lost, &mut evicted);
         let pushed = if taken {
-            q.try_push_classified(bytes, sheddable, peer_limit, per_route_hard)
+            link.try_push_classified(self.group_id, bytes, sheddable, peer_limit, per_route_hard)
         } else if sheddable {
             PeerPushOutcome::Shed
         } else {
             PeerPushOutcome::Full { evicted: 0 }
         };
         if taken && !matches!(pushed, PeerPushOutcome::Queued { .. }) {
-            self.room.give(len);
+            self.group_room.give(len);
         }
         let lose = |lost: &mut Vec<u64>| {
             if !lost.contains(&to) {
@@ -1161,8 +1399,9 @@ impl OutboundSink for PeerRoutesSink {
                 self.shed(evicted.saturating_add(1));
                 tracing::warn!(
                     target: "amphora.serve",
-                    component = self.log_target,
+                    component = self.policy.log_target,
                     event = "peer_non_sheddable_queue_full",
+                    group = self.group_id.0,
                     to,
                     route = ?route,
                     "non-sheddable Raft record refused at hard queue memory room"
@@ -1181,9 +1420,9 @@ impl OutboundSink for PeerRoutesSink {
                 peer,
                 ..PeerDrainSample::default()
             };
-            for route in [Route::Log, Route::Control] {
-                if let Some(q) = self.routes.get(&(peer, route)) {
-                    let (b, m, busy_ns, hb, hm) = q.take_drain_sample();
+            for route in [Route::Log, Route::Control, Route::Snapshot] {
+                if let Some(link) = self.links.get(&(peer, route)) {
+                    let (b, m, busy_ns, hb, hm) = link.take_drain_sample(self.group_id);
                     sample.drained_bytes = sample.drained_bytes.saturating_add(b);
                     sample.drained_messages = sample.drained_messages.saturating_add(m);
                     sample.busy_ns = sample.busy_ns.max(busy_ns);
@@ -1198,8 +1437,8 @@ impl OutboundSink for PeerRoutesSink {
     fn held_totals(&self) -> (u64, u64) {
         let mut bytes = 0u64;
         let mut msgs = 0u64;
-        for q in self.routes.values() {
-            let (b, m) = q.held();
+        for link in self.links.values() {
+            let (b, m) = link.held(self.group_id);
             bytes = bytes.saturating_add(b);
             msgs = msgs.saturating_add(m);
         }
@@ -1207,8 +1446,8 @@ impl OutboundSink for PeerRoutesSink {
     }
 
     fn arm_resend_wake(&self) {
-        for q in self.routes.values() {
-            q.arm_resend_wake();
+        for link in self.links.values() {
+            link.arm_resend_wake(self.group_id);
         }
     }
 
@@ -1216,8 +1455,187 @@ impl OutboundSink for PeerRoutesSink {
         if self.ended.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.close_all();
+        // Unregister ONLY this group; never close shared links serving other live groups.
+        if let Some(hub) = self.hub.upgrade() {
+            hub.unregister_group(self.group_id);
+        } else {
+            for link in self.links.values() {
+                link.unregister_group(self.group_id);
+            }
+        }
         (self.on_ended_cb)(reason);
+    }
+}
+
+/// Node-wide multiplexed peer transport owning ONE shared [`PeerRoom`], ONE inbound group
+/// registry, and a constant `3 * remote_peer_count` sender threads (`MUX_RECORDS`, `MUX_CONTROL`,
+/// `MUX_SNAPSHOT` — 6 threads & 12 sockets for a 3-node cluster at any group count; `R48 §4.5`).
+pub(crate) struct MuxPeerHub {
+    room: Arc<PeerRoom>,
+    links: BTreeMap<(u64, Route), Arc<PeerLink>>,
+    inbound: RwLock<BTreeMap<GroupId, ReplicaHandle>>,
+    policy: MuxHubPolicy,
+    sender_threads: usize,
+    threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+impl MuxPeerHub {
+    /// Starts the node-wide shared peer links (`3 * remote_peers` sender threads). Groups attach
+    /// dynamically via [`Self::register_group`] with zero additional threads or sockets.
+    pub(crate) fn start(
+        node_id: u64,
+        members: &[Member],
+        keys: &Keys,
+        deadline: Duration,
+        thread_prefix: &str,
+        policy: MuxHubPolicy,
+    ) -> anyhow::Result<Arc<Self>> {
+        let room = Arc::new(PeerRoom::default());
+        let mut links: BTreeMap<(u64, Route), Arc<PeerLink>> = BTreeMap::new();
+        let mut threads = Vec::new();
+        for m in members.iter().filter(|m| m.node != node_id) {
+            for (route, kind, label) in [
+                (Route::Log, MUX_RECORDS, "mux-records"),
+                (Route::Control, MUX_CONTROL, "mux-control"),
+                (Route::Snapshot, MUX_SNAPSHOT, "mux-snapshot"),
+            ] {
+                let link = PeerLink::new();
+                let rx = Arc::clone(&link);
+                let (addr, peer_keys) = (m.addr.clone(), keys.clone());
+                let th = std::thread::Builder::new()
+                    .name(format!("{thread_prefix}-{label}-{}", m.node))
+                    .spawn(move || to_peer_mux(node_id, &addr, &peer_keys, deadline, kind, &rx))?;
+                threads.push(th);
+                links.insert((m.node, route), link);
+            }
+        }
+        let sender_threads = threads.len();
+        Ok(Arc::new(Self {
+            room,
+            links,
+            inbound: RwLock::new(BTreeMap::new()),
+            policy,
+            sender_threads,
+            threads: Mutex::new(threads),
+        }))
+    }
+
+    /// Registers `group_id` onto every shared outbound [`PeerLink`] and the inbound dispatch table
+    /// without creating any new threads or sockets, returning its [`OutboundSink`].
+    pub(crate) fn register_group(
+        self: &Arc<Self>,
+        group_id: GroupId,
+        replica: ReplicaHandle,
+        on_ended: impl Fn(&Refusal) + Send + Sync + 'static,
+    ) -> Arc<dyn OutboundSink> {
+        let wake = replica.owner_bell();
+        let group_room = GroupRoom::new(&self.room);
+        for link in self.links.values() {
+            link.register_group(group_id, group_room.clone(), Arc::clone(&wake));
+        }
+        if let Ok(mut inbound) = self.inbound.write() {
+            inbound.insert(group_id, replica);
+        }
+        Arc::new(MuxGroupSink::new(
+            group_id,
+            self.links.clone(),
+            group_room,
+            self.policy.clone(),
+            Arc::downgrade(self),
+            on_ended,
+        ))
+    }
+
+    /// Detaches `group_id` from the inbound table and all outbound [`PeerLink`]s, returning any
+    /// queued bytes to the node-wide [`PeerRoom`] while keeping all shared sender threads live.
+    pub(crate) fn unregister_group(&self, group_id: GroupId) {
+        if let Ok(mut inbound) = self.inbound.write() {
+            inbound.remove(&group_id);
+        }
+        for link in self.links.values() {
+            link.unregister_group(group_id);
+        }
+    }
+
+    /// Looks up the active replica for `group_id` without blocking other groups.
+    pub(crate) fn lookup_group(&self, group_id: GroupId) -> Option<ReplicaHandle> {
+        self.inbound
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&group_id).cloned())
+    }
+
+    /// Upper frame bound across currently registered groups for framing sanity checks on inbound
+    /// multiplexed links.
+    pub(crate) fn max_wire_bytes(&self) -> usize {
+        let max_registered = self
+            .inbound
+            .read()
+            .ok()
+            .map(|guard| {
+                guard
+                    .values()
+                    .map(ReplicaHandle::wire_bytes)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        if max_registered > 0 {
+            return max_registered;
+        }
+        memory::process()
+            .room(Use::Queues)
+            .ok()
+            .and_then(|room| usize::try_from(room.checked_div(2).unwrap_or(room)).ok())
+            .unwrap_or(CONTROL_RECORD_BYTES)
+            .max(CONTROL_RECORD_BYTES)
+    }
+
+    /// Notifies every currently registered group that peer `from`'s shared link disconnected.
+    pub(crate) fn peer_disconnected_all(&self, from: u64) {
+        let handles: Vec<ReplicaHandle> = self
+            .inbound
+            .read()
+            .ok()
+            .map(|guard| guard.values().cloned().collect())
+            .unwrap_or_default();
+        for handle in handles {
+            let _ = handle.peer_disconnected(from);
+        }
+    }
+
+    /// Closes every shared [`PeerLink`], releases all inbound [`ReplicaHandle`] references, and
+    /// joins every sender thread cleanly.
+    pub(crate) fn close_and_join(&self) {
+        if let Ok(mut inbound) = self.inbound.write() {
+            inbound.clear();
+        }
+        for link in self.links.values() {
+            link.close();
+        }
+        let threads = self
+            .threads
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        for th in threads {
+            let _ = th.join();
+        }
+    }
+
+    pub(crate) fn sender_thread_count(&self) -> usize {
+        self.sender_threads
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registered_group_count(&self) -> usize {
+        self.inbound.read().map_or(0, |guard| guard.len())
+    }
+}
+
+impl Drop for MuxPeerHub {
+    fn drop(&mut self) {
+        self.close_and_join();
     }
 }
 
@@ -1334,52 +1752,30 @@ fn serve_until(
         secret_refusals: SecretRefusals::default(),
         lifecycle: Arc::clone(lifecycle),
     });
-    // Each peer's two paths, one sender each: its log's records and its control records.
-    let owner_wake = handle.owner_bell();
-    let room = Arc::new(PeerRoom::default());
-    let mut peers: BTreeMap<(u64, Route), Arc<PeerQueue>> = BTreeMap::new();
-    let mut peer_threads = Vec::new();
-    for m in config.members.iter().filter(|m| m.node != config.node) {
-        for (route, kind, name) in [
-            (Route::Log, RECORDS, "peer"),
-            (Route::Control, CONTROL, "peer-control"),
-        ] {
-            let queue = PeerQueue::with_wake(Arc::clone(&owner_wake), &room);
-            let rx = Arc::clone(&queue);
-            let (addr, node, keys, deadline) = (
-                m.addr.clone(),
-                config.node,
-                shared.keys.clone(),
-                config.deadline,
-            );
-            let th = std::thread::Builder::new()
-                .name(format!("amphora-{name}-{}", m.node))
-                .spawn(move || to_peer(node, &addr, &keys, deadline, kind, &rx))?;
-            peer_threads.push(th);
-            peers.insert((m.node, route), queue);
-        }
-    }
+    // Shared multiplexed peer links (`MUX_RECORDS`, `MUX_CONTROL`, `MUX_SNAPSHOT`).
+    let hub = MuxPeerHub::start(
+        config.node,
+        &config.members,
+        &shared.keys,
+        config.deadline,
+        "amphora",
+        MuxHubPolicy {
+            cut: Some(Arc::clone(&shared.cut)),
+            log_target: "amphora.serve",
+            on_shed: None,
+        },
+    )?;
     let ended_reason: Arc<Mutex<Option<Refusal>>> = Arc::new(Mutex::new(None));
-    let route_count = peers.len();
-    let sink_queues: Vec<Arc<PeerQueue>> = peers.values().cloned().collect();
     let sink_lifecycle = Arc::clone(lifecycle);
     let sink_ended = Arc::clone(&ended_reason);
-    let sink = Arc::new(PeerRoutesSink::new(
-        peers,
-        room,
-        route_count,
-        Some(Arc::clone(&shared.cut)),
-        "amphora.serve",
-        None,
-        move |why| {
-            if let Ok(mut slot) = sink_ended.lock()
-                && slot.is_none()
-            {
-                *slot = Some(why.clone());
-            }
-            sink_lifecycle.mark_fenced();
-        },
-    ));
+    let sink = hub.register_group(STATE_GROUP_ID, handle.clone(), move |why| {
+        if let Ok(mut slot) = sink_ended.lock()
+            && slot.is_none()
+        {
+            *slot = Some(why.clone());
+        }
+        sink_lifecycle.mark_fenced();
+    });
     handle.attach_outbound(sink).map_err(|e| {
         anyhow!(
             "attaching peer outbound sink on member {}: {e:?}",
@@ -1396,12 +1792,7 @@ fn serve_until(
     ready(&me.addr);
     lifecycle.wait_for_shutdown();
     if lifecycle.state() == LifecycleState::Fenced {
-        for q in &sink_queues {
-            q.close();
-        }
-        for th in peer_threads {
-            let _ = th.join();
-        }
+        hub.close_and_join();
         let why = ended_reason
             .lock()
             .ok()
@@ -1413,12 +1804,7 @@ fn serve_until(
     let settled = handle
         .settle(after(config.deadline)?)
         .map_err(|why| DaemonStopError::Unsettled(vec![("state", why)]).into());
-    for q in &sink_queues {
-        q.close();
-    }
-    for th in peer_threads {
-        let _ = th.join();
-    }
+    hub.close_and_join();
     settled
 }
 
@@ -1469,6 +1855,111 @@ fn connection(shared: &Shared, s: TcpStream) -> anyhow::Result<()> {
     // pooled client between requests. A dead peer's link is closed when it opens its next.
     socket.set_read_timeout(None)?;
     match kind {
+        [kind @ (MUX_RECORDS | MUX_CONTROL | MUX_SNAPSHOT)] => {
+            let mut from = [0u8; 8];
+            r.read_exact(&mut from)?;
+            let from = u64::from_le_bytes(from);
+            ensure!(
+                from != shared.node && shared.ids.contains(&from),
+                "records from {from}, not a peer"
+            );
+            let handle = shared.db.replica().ok_or_else(|| anyhow!("no replica"))?;
+            let link = socket.try_clone()?;
+            let conn_id = shared.next_link_id.fetch_add(1, Ordering::Relaxed);
+            if let Some((_, old)) = shared
+                .links
+                .lock()
+                .map_err(|_| anyhow!("links poisoned"))?
+                .insert((from, kind), (conn_id, link))
+            {
+                let _ = old.shutdown(std::net::Shutdown::Both);
+            }
+            struct MuxPeerLinkGuard<'a> {
+                shared: &'a Shared,
+                handle: &'a crate::replication::ReplicaHandle,
+                from: u64,
+                kind: u8,
+                conn_id: u64,
+            }
+            impl Drop for MuxPeerLinkGuard<'_> {
+                fn drop(&mut self) {
+                    let still_current = self.shared.links.lock().ok().is_some_and(|mut links| {
+                        if links
+                            .get(&(self.from, self.kind))
+                            .is_some_and(|(id, _)| *id == self.conn_id)
+                        {
+                            links.remove(&(self.from, self.kind));
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if matches!(self.kind, MUX_RECORDS | MUX_SNAPSHOT) && still_current {
+                        let _ = self.handle.peer_disconnected(self.from);
+                    }
+                }
+            }
+            let _link_guard = MuxPeerLinkGuard {
+                shared,
+                handle: &handle,
+                from,
+                kind,
+                conn_id,
+            };
+            let mut discard_buf = [0u8; 4096];
+            loop {
+                let wire = handle.wire_bytes().max(CONTROL_RECORD_BYTES);
+                let mut hdr = [0u8; MUX_FRAME_HEADER_BYTES];
+                r.read_exact(&mut hdr)?;
+                let (len_bytes, gid_bytes) = hdr.split_at(4);
+                let payload_len = usize::try_from(u32::from_be_bytes([
+                    len_bytes.first().copied().unwrap_or(0),
+                    len_bytes.get(1).copied().unwrap_or(0),
+                    len_bytes.get(2).copied().unwrap_or(0),
+                    len_bytes.get(3).copied().unwrap_or(0),
+                ]))?;
+                let record_len = payload_len
+                    .checked_sub(MUX_GROUP_ID_BYTES)
+                    .ok_or_else(|| anyhow!("mux frame length {payload_len} below group header"))?;
+                if record_len > wire {
+                    return Err(anyhow!(
+                        "a mux record of {record_len} bytes, past the replica's {wire}"
+                    ));
+                }
+                let group_id = GroupId(u64::from_be_bytes([
+                    gid_bytes.first().copied().unwrap_or(0),
+                    gid_bytes.get(1).copied().unwrap_or(0),
+                    gid_bytes.get(2).copied().unwrap_or(0),
+                    gid_bytes.get(3).copied().unwrap_or(0),
+                    gid_bytes.get(4).copied().unwrap_or(0),
+                    gid_bytes.get(5).copied().unwrap_or(0),
+                    gid_bytes.get(6).copied().unwrap_or(0),
+                    gid_bytes.get(7).copied().unwrap_or(0),
+                ]));
+                if group_id != STATE_GROUP_ID {
+                    let mut left = record_len;
+                    while left > 0 {
+                        let chunk = left.min(discard_buf.len());
+                        if let Some(dst) = discard_buf.get_mut(..chunk) {
+                            r.read_exact(dst)?;
+                        }
+                        left = left.saturating_sub(chunk);
+                    }
+                    continue;
+                }
+                let mut bytes = vec![0u8; record_len];
+                r.read_exact(&mut bytes)?;
+                if !shared.cut.load(Ordering::Relaxed) {
+                    match handle.try_queue_mux_record(from, bytes, after(shared.deadline)?) {
+                        MuxIntake::Queued { .. }
+                        | MuxIntake::Shed
+                        | MuxIntake::Full { .. }
+                        | MuxIntake::PastWireBound
+                        | MuxIntake::Closed => (),
+                    }
+                }
+            }
+        }
         [kind @ (RECORDS | CONTROL)] => {
             let mut from = [0u8; 8];
             r.read_exact(&mut from)?;
@@ -3229,22 +3720,26 @@ impl<C> PeerSender<C> {
         }
     }
 
-    fn send_batch(
+    fn send_mux_batch(
         &mut self,
-        records: &[Vec<u8>],
+        records: &[(GroupId, Vec<u8>)],
         mut now: impl FnMut() -> Instant,
         mut random: impl FnMut() -> u64,
         mut dial: impl FnMut() -> anyhow::Result<C>,
-        mut write_batch: impl FnMut(&mut C, &[(u32, &[u8])]) -> std::io::Result<()>,
+        mut write_batch: impl FnMut(&mut C, &[(u32, u64, &[u8])]) -> std::io::Result<()>,
     ) -> PeerOutcome {
-        let mut frames = [(0u32, [].as_slice()); PEER_IOV_RECORDS];
+        let mut frames = [(0u32, 0u64, [].as_slice()); PEER_IOV_RECORDS];
         let mut count = 0usize;
-        for rec in records {
-            let Ok(len) = u32::try_from(rec.len()) else {
+        for (group_id, rec) in records {
+            let Some(payload_len) = rec
+                .len()
+                .checked_add(MUX_GROUP_ID_BYTES)
+                .and_then(|n| u32::try_from(n).ok())
+            else {
                 continue;
             };
             if let Some(slot) = frames.get_mut(count) {
-                *slot = (len, rec.as_slice());
+                *slot = (payload_len, group_id.0, rec.as_slice());
                 count = count.saturating_add(1);
             }
         }
@@ -3280,26 +3775,26 @@ impl<C> PeerSender<C> {
     }
 }
 
-/// A peer's records of one route, in the order the member sent them, over one connection of
-/// `kind` opened when the first comes and again after a failure: a record that can't be written
-/// is lost, as a network loses it. Coalesces queued records into bounded stack `IoSlice` vectored
-/// writes (`PEER_IOV_RECORDS` = `_XOPEN_IOV_MAX / 2`).
-pub(crate) fn to_peer(
+/// One shared `(peer, route)` sender thread carrying every registered group's multiplexed records
+/// over one connection of `kind` (`MUX_RECORDS`, `MUX_CONTROL`, or `MUX_SNAPSHOT`). Coalesces
+/// frames across groups into bounded stack `IoSlice` vectored writes (`PEER_IOV_RECORDS` =
+/// `_XOPEN_IOV_MAX / 2`; `R48 §4.5`).
+pub(crate) fn to_peer_mux(
     node: u64,
     addr: &str,
     keys: &Keys,
     deadline: Duration,
     kind: u8,
-    records: &PeerQueue,
+    link: &PeerLink,
 ) {
     let Ok(mut sender) = PeerSender::<BufReader<Link>>::new(deadline) else {
         return;
     };
-    let mut batch: Vec<Vec<u8>> = Vec::with_capacity(PEER_IOV_RECORDS);
+    let mut batch = MuxBatch::with_capacity(PEER_IOV_RECORDS);
     let mut staging: Vec<u8> = Vec::new();
-    while records.pop_batch(&mut batch, PEER_IOV_RECORDS) {
-        let outcome = sender.send_batch(
-            &batch,
+    while link.pop_batch(&mut batch, PEER_IOV_RECORDS) {
+        let outcome = sender.send_mux_batch(
+            &batch.frames,
             Instant::now,
             rand_u64,
             || {
@@ -3307,9 +3802,9 @@ pub(crate) fn to_peer(
                 s.get_mut().write_all(&node.to_le_bytes())?;
                 Ok(s)
             },
-            |s, frames| s.get_mut().write_batch(frames, &mut staging),
+            |s, frames| s.get_mut().write_mux_batch(frames, &mut staging),
         );
-        records.finish_batch(&mut batch, outcome == PeerOutcome::Sent);
+        link.finish_batch(&mut batch, outcome == PeerOutcome::Sent);
     }
 }
 
@@ -5759,50 +6254,78 @@ mod tests {
         assert_eq!(partial.out, expected);
         assert!(partial.calls > 2);
 
-        // PeerQueue::pop_batch drains queued records in FIFO order up to PEER_IOV_RECORDS and tracks bytes.
-        let q = PeerQueue::new();
+        // PeerLink::pop_batch drains queued records in FIFO order up to PEER_IOV_RECORDS and tracks bytes.
+        let room = Arc::new(PeerRoom::default());
+        let q = PeerLink::new();
+        let group = STATE_GROUP_ID;
+        q.register_group(group, GroupRoom::new(&room), Arc::new(|| ()));
         let bound = OutgoingBound {
             bytes: 1024 * 1024,
             messages: 64,
         };
         for i in 0u8..10 {
             assert_eq!(
-                q.try_push_classified(vec![i; 4], true, bound, 1024 * 1024),
+                q.try_push_classified(group, vec![i; 4], true, bound, 1024 * 1024),
                 PeerPushOutcome::Queued { evicted: 0 }
             );
         }
-        let mut batch = Vec::new();
+        let mut batch = MuxBatch::with_capacity(PEER_IOV_RECORDS);
         assert!(q.pop_batch(&mut batch, PEER_IOV_RECORDS));
-        assert_eq!(batch.len(), PEER_IOV_RECORDS);
-        assert_eq!(batch[0], vec![0u8; 4]);
-        assert_eq!(batch[PEER_IOV_RECORDS - 1], vec![7u8; 4]);
+        assert_eq!(batch.frames.len(), PEER_IOV_RECORDS);
+        assert_eq!(batch.frames[0].1, vec![0u8; 4]);
+        assert_eq!(batch.frames[PEER_IOV_RECORDS - 1].1, vec![7u8; 4]);
         q.finish_batch(&mut batch, true);
         assert!(q.pop_batch(&mut batch, PEER_IOV_RECORDS));
-        assert_eq!(batch.len(), 2);
-        assert_eq!(batch[0], vec![8u8; 4]);
-        assert_eq!(batch[1], vec![9u8; 4]);
+        assert_eq!(batch.frames.len(), 2);
+        assert_eq!(batch.frames[0].1, vec![8u8; 4]);
+        assert_eq!(batch.frames[1].1, vec![9u8; 4]);
         q.finish_batch(&mut batch, true);
         q.close();
         assert!(!q.pop_batch(&mut batch, PEER_IOV_RECORDS));
-        let (drained_bytes, drained_msgs, _busy_ns, held_bytes, held_msgs) = q.take_drain_sample();
+        let (drained_bytes, drained_msgs, _busy_ns, held_bytes, held_msgs) =
+            q.take_drain_sample(group);
         assert_eq!(
             (drained_bytes, drained_msgs, held_bytes, held_msgs),
             (40, 10, 0, 0)
         );
     }
 
-    /// One replica's sink into both routes of `peers` peers, and how often its queues rang its owner.
-    fn peer_sink(peers: u64) -> (PeerRoutesSink, Arc<AtomicU64>) {
+    /// One replica's multiplexed sink into all routes of `peers` peers, and how often its links
+    /// rang its owner.
+    fn peer_sink(peers: u64) -> (MuxGroupSink, Arc<AtomicU64>) {
         let (room, rung) = (Arc::new(PeerRoom::default()), Arc::new(AtomicU64::new(0)));
         let rings = Arc::clone(&rung);
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             rings.fetch_add(1, Ordering::SeqCst);
         });
-        let routes: BTreeMap<_, _> = (1..=peers)
-            .flat_map(|peer| [(peer, Route::Log), (peer, Route::Control)])
-            .map(|at| (at, PeerQueue::with_wake(Arc::clone(&wake), &room)))
+        let group = STATE_GROUP_ID;
+        let group_room = GroupRoom::new(&room);
+        let links: BTreeMap<_, _> = (1..=peers)
+            .flat_map(|peer| {
+                [
+                    (peer, Route::Log),
+                    (peer, Route::Control),
+                    (peer, Route::Snapshot),
+                ]
+            })
+            .map(|at| {
+                let link = PeerLink::new();
+                link.register_group(group, group_room.clone(), Arc::clone(&wake));
+                (at, link)
+            })
             .collect();
-        let sink = PeerRoutesSink::new(routes, room, 0, None, "test", None, |_| {});
+        let sink = MuxGroupSink::new(
+            group,
+            links,
+            group_room,
+            MuxHubPolicy {
+                cut: None,
+                log_target: "test",
+                on_shed: None,
+            },
+            Weak::new(),
+            |_| {},
+        );
         (sink, rung)
     }
 
@@ -5834,8 +6357,8 @@ mod tests {
         assert_eq!(sink.held_totals(), (90_000, 3));
         assert_eq!(offer(4, Route::Control, 100), queued);
 
-        let first = &sink.routes[&(1, Route::Log)];
-        let mut batch = Vec::new();
+        let first = &sink.links[&(1, Route::Log)];
+        let mut batch = MuxBatch::with_capacity(1);
         assert!(first.pop_batch(&mut batch, 1));
         assert_eq!(offer(4, Route::Log, 30_000), DirectPush::Shed);
         assert_eq!(rung.load(Ordering::SeqCst), 0);
@@ -5875,8 +6398,12 @@ mod tests {
             (lost.as_slice(), sink.held_totals()),
             ([1].as_slice(), (80_000, 3))
         );
-        for queue in sink.routes.values().filter(|queue| queue.held().1 > 0) {
-            assert!(queue.pop_batch(&mut Vec::new(), 1));
+        for link in sink
+            .links
+            .values()
+            .filter(|link| link.held(STATE_GROUP_ID).1 > 0)
+        {
+            assert!(link.pop_batch(&mut MuxBatch::with_capacity(1), 1));
         }
         let pushed = sink.deliver(record(1, 30_000), false, bound, room, &mut lost);
         assert_eq!(pushed, DirectPush::Full { evicted: 0 });
@@ -5896,22 +6423,28 @@ mod tests {
             bytes: 1024,
             messages: 64,
         };
-        let queue = PeerQueue::new();
+        let room = Arc::new(PeerRoom::default());
+        let group = STATE_GROUP_ID;
+        let group_room = GroupRoom::new(&room);
+        let link = PeerLink::new();
+        link.register_group(group, group_room.clone(), Arc::new(|| ()));
         for _ in 0..3 {
-            let pushed = queue.try_push_classified(vec![0; 4], true, bound, 1024);
+            group_room.take_guaranteed(4);
+            let pushed = link.try_push_classified(group, vec![0; 4], true, bound, 1024);
             assert_eq!(pushed, PeerPushOutcome::Queued { evicted: 0 });
         }
-        queue.close();
-        to_peer(
+        link.close();
+        to_peer_mux(
             1,
             &nobody.unwrap().to_string(),
             &keys,
             deadline,
-            RECORDS,
-            &queue,
+            MUX_RECORDS,
+            &link,
         );
-        let (bytes, records, _, held_bytes, held) = queue.take_drain_sample();
+        let (bytes, records, _, held_bytes, held) = link.take_drain_sample(group);
         assert_eq!((bytes, records, held_bytes, held), (0, 0, 0, 0));
+        assert_eq!(room.held(), 0);
     }
 
     /// REV-MAIN-L146-L148 P3 (QB.2): records dropped for one that is then refused are as lost as any.
@@ -5922,14 +6455,31 @@ mod tests {
     #[test]
     fn w47c_records_dropped_for_one_then_refused_are_counted_and_named() {
         let (room, shed) = (Arc::new(PeerRoom::default()), Arc::new(AtomicU64::new(0)));
-        let routes: BTreeMap<_, _> = [Route::Log, Route::Control]
-            .map(|route| ((1, route), PeerQueue::with_wake(Arc::new(|| ()), &room)))
+        let group = STATE_GROUP_ID;
+        let group_room = GroupRoom::new(&room);
+        let links: BTreeMap<_, _> = [Route::Log, Route::Control]
+            .map(|route| {
+                let link = PeerLink::new();
+                link.register_group(group, group_room.clone(), Arc::new(|| ()));
+                ((1, route), link)
+            })
             .into();
         let sheds = Arc::clone(&shed);
         let on_shed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             sheds.fetch_add(1, Ordering::SeqCst);
         });
-        let sink = PeerRoutesSink::new(routes, room, 2, None, "test", Some(on_shed), |_| {});
+        let sink = MuxGroupSink::new(
+            group,
+            links,
+            group_room,
+            MuxHubPolicy {
+                cut: None,
+                log_target: "test",
+                on_shed: Some(on_shed),
+            },
+            Weak::new(),
+            |_| {},
+        );
         let bound = OutgoingBound {
             bytes: 100_000,
             messages: 64,
@@ -5973,12 +6523,12 @@ mod tests {
         };
         let pushed = sink.deliver(record, true, bound, 4096, &mut Vec::new());
         assert_eq!(pushed, DirectPush::Queued { evicted: 0 });
-        let queue = &sink.routes[&(1, Route::Log)];
-        let mut batch = Vec::new();
-        assert!(queue.pop_batch(&mut batch, PEER_IOV_RECORDS));
+        let link = &sink.links[&(1, Route::Log)];
+        let mut batch = MuxBatch::with_capacity(PEER_IOV_RECORDS);
+        assert!(link.pop_batch(&mut batch, PEER_IOV_RECORDS));
         sink.arm_resend_wake();
         assert_eq!(sink.held_totals(), (400, 1));
-        queue.finish_batch(&mut batch, true);
+        link.finish_batch(&mut batch, true);
         assert_eq!(rung.load(Ordering::SeqCst), 1);
         sink.arm_resend_wake();
         assert_eq!(sink.held_totals(), (0, 0));
@@ -5992,5 +6542,193 @@ mod tests {
             columns_fit(&["x".repeat(name + 1)]),
             Err(Refusal::TooLarge { .. })
         ));
+    }
+
+    /// W48A-2 (`R48 §2, §4.5, §4.7`): 8 groups sharing ONE node-wide `PeerRoom` and ONE shared
+    /// `PeerLink` each admit a record at the full wire limit (`room / 2`) concurrently without
+    /// `1 / replica_count` starvation, drain fairly in round-robin order in one coalesced batch,
+    /// and return `PeerRoom` to zero when finished.
+    #[test]
+    fn w48a_a_record_of_any_size_fits_whatever_the_group_count() {
+        let room = Arc::new(PeerRoom::default());
+        let links: BTreeMap<_, _> = (1..=2u64)
+            .flat_map(|peer| {
+                [
+                    (peer, Route::Log),
+                    (peer, Route::Control),
+                    (peer, Route::Snapshot),
+                ]
+            })
+            .map(|at| (at, PeerLink::new()))
+            .collect();
+        let mut sinks = Vec::new();
+        for g in 0..8u64 {
+            let gid = GroupId(g);
+            let group_room = GroupRoom::new(&room);
+            for link in links.values() {
+                link.register_group(gid, group_room.clone(), Arc::new(|| ()));
+            }
+            sinks.push(MuxGroupSink::new(
+                gid,
+                links.clone(),
+                group_room,
+                MuxHubPolicy {
+                    cut: None,
+                    log_target: "test",
+                    on_shed: None,
+                },
+                Weak::new(),
+                |_| {},
+            ));
+        }
+        let room_bytes = 100_000u64;
+        let wire_limit = room_bytes / 2;
+        let bound = OutgoingBound {
+            bytes: room_bytes,
+            messages: 64,
+        };
+        for (idx, sink) in sinks.iter().enumerate() {
+            let tag = u8::try_from(idx).unwrap();
+            let pushed = sink.deliver(
+                Outbound {
+                    to: 1,
+                    bytes: vec![tag; usize::try_from(wire_limit).unwrap()],
+                    route: Route::Log,
+                },
+                true,
+                bound,
+                room_bytes,
+                &mut Vec::new(),
+            );
+            assert_eq!(
+                pushed,
+                DirectPush::Queued { evicted: 0 },
+                "group {idx} wire-limit record must fit with 8 groups sharing one PeerRoom"
+            );
+        }
+        assert_eq!(room.held(), wire_limit * 8);
+        // Once every group holds one record and total held exceeds room_bytes, a second record on
+        // group 0 is shed cleanly until senders drain.
+        let second = sinks[0].deliver(
+            Outbound {
+                to: 1,
+                bytes: vec![0xFF; usize::try_from(wire_limit).unwrap()],
+                route: Route::Log,
+            },
+            true,
+            bound,
+            room_bytes,
+            &mut Vec::new(),
+        );
+        assert_eq!(second, DirectPush::Shed);
+
+        // One fair round-robin pop_batch coalesces all 8 groups' frames in turn order.
+        let mut batch = MuxBatch::with_capacity(PEER_IOV_RECORDS);
+        assert!(links[&(1, Route::Log)].pop_batch(&mut batch, PEER_IOV_RECORDS));
+        let popped_groups: Vec<u64> = batch.frames.iter().map(|(gid, _)| gid.0).collect();
+        assert_eq!(popped_groups, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        links[&(1, Route::Log)].finish_batch(&mut batch, true);
+        assert_eq!(room.held(), 0);
+    }
+
+    /// W48A-2 (`R48 §4.5`): bulk snapshot frames (`Route::Snapshot` -> `MUX_SNAPSHOT`) never block
+    /// or queue ahead of appends (`Route::Log` -> `MUX_RECORDS`) or heartbeats/votes
+    /// (`Route::Control` -> `MUX_CONTROL`) for the same or any other group.
+    #[test]
+    fn w48a_2_snapshot_link_never_blocks_appends() {
+        let room = Arc::new(PeerRoom::default());
+        let links: BTreeMap<_, _> = [Route::Log, Route::Control, Route::Snapshot]
+            .map(|route| ((2u64, route), PeerLink::new()))
+            .into();
+        let make_sink = |gid: GroupId| {
+            let group_room = GroupRoom::new(&room);
+            for link in links.values() {
+                link.register_group(gid, group_room.clone(), Arc::new(|| ()));
+            }
+            MuxGroupSink::new(
+                gid,
+                links.clone(),
+                group_room,
+                MuxHubPolicy {
+                    cut: None,
+                    log_target: "test",
+                    on_shed: None,
+                },
+                Weak::new(),
+                |_| {},
+            )
+        };
+        let snap_group = make_sink(GroupId(0));
+        let busy_group = make_sink(GroupId(1));
+        let room_bytes = 256 * 1024;
+        let bound = OutgoingBound {
+            bytes: room_bytes,
+            messages: 64,
+        };
+
+        // Hold a large bulk snapshot chunk mid-send on MUX_SNAPSHOT (simulating slow 32 MiB chunk).
+        assert_eq!(
+            snap_group.deliver(
+                Outbound {
+                    to: 2,
+                    bytes: vec![0x53; 64 * 1024],
+                    route: Route::Snapshot,
+                },
+                true,
+                bound,
+                room_bytes,
+                &mut Vec::new(),
+            ),
+            DirectPush::Queued { evicted: 0 }
+        );
+        let mut stuck_snap = MuxBatch::with_capacity(PEER_IOV_RECORDS);
+        assert!(links[&(2, Route::Snapshot)].pop_batch(&mut stuck_snap, 1));
+        assert_eq!(stuck_snap.frames.len(), 1);
+        assert_eq!(stuck_snap.frames[0].0, GroupId(0));
+
+        // While MUX_SNAPSHOT is held mid-send, appends (Route::Log) and heartbeats (Route::Control)
+        // for BOTH groups queue and drain immediately on their own dedicated links.
+        assert_eq!(
+            busy_group.deliver(
+                Outbound {
+                    to: 2,
+                    bytes: b"append-g1".to_vec(),
+                    route: Route::Log,
+                },
+                true,
+                bound,
+                room_bytes,
+                &mut Vec::new(),
+            ),
+            DirectPush::Queued { evicted: 0 }
+        );
+        assert_eq!(
+            snap_group.deliver(
+                Outbound {
+                    to: 2,
+                    bytes: b"hb-g0".to_vec(),
+                    route: Route::Control,
+                },
+                true,
+                bound,
+                room_bytes,
+                &mut Vec::new(),
+            ),
+            DirectPush::Queued { evicted: 0 }
+        );
+
+        let mut log_batch = MuxBatch::with_capacity(PEER_IOV_RECORDS);
+        assert!(links[&(2, Route::Log)].pop_batch(&mut log_batch, PEER_IOV_RECORDS));
+        assert_eq!(log_batch.frames, vec![(GroupId(1), b"append-g1".to_vec())]);
+        links[&(2, Route::Log)].finish_batch(&mut log_batch, true);
+
+        let mut ctrl_batch = MuxBatch::with_capacity(PEER_IOV_RECORDS);
+        assert!(links[&(2, Route::Control)].pop_batch(&mut ctrl_batch, PEER_IOV_RECORDS));
+        assert_eq!(ctrl_batch.frames, vec![(GroupId(0), b"hb-g0".to_vec())]);
+        links[&(2, Route::Control)].finish_batch(&mut ctrl_batch, true);
+
+        // Release snapshot batch and verify accounting returns to zero cleanly.
+        links[&(2, Route::Snapshot)].finish_batch(&mut stuck_snap, true);
+        assert_eq!(room.held(), 0);
     }
 }

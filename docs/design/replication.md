@@ -6614,3 +6614,41 @@ Raw rows, scripts and logs: `~/.astack/amphora/logging/metrics/w46b_raft_wave_ov
 - Reopening an existing 1-group `Own` `postgres-raft.log` as a shared multi-group log failing to recover Group 1 rows, commit new Group 1 writes, open/commit Group 2 on the same log, or survive a second reopen (`w48a_a_one_group_log_reopens_holding_more`).
 - `PgRuntime::open_replicated` adopting a standalone database directory or creating `postgres-raft.log` on a refused open (`a_replicated_group_refuses_a_standalone_database_and_leaves_its_folder_as_it_was`).
 - Any statistically significant single-database throughput, flush-rate, or RSS regression versus `prev-main-release/amphora`.
+
+## Decision (W48A-2): Multiplexed Shared Peer Links, Node-Wide `PeerRoom`, & Non-Blocking Group Inbox Receiving (2026-12-16, CP-T1.13, QB.1, QB.2, MB.1, R48 §4.5)
+
+### What was wrong
+
+1. **Per-group peer thread and socket growth:** `daemon.rs` previously spawned `2 * remote_peers` sender threads and sockets for every Raft group (`RECORDS`/`CONTROL` for `state.db`, `PG_RECORDS`/`PG_CONTROL` for `postgres.db`), scaling linearly to `1,024` sender threads and `2,048` sockets per node at 256 groups.
+2. **`1 / replica_count` room starvation (`R48 §2, §4.5`):** W46C's `PeerRoutesSink::share` divided the node's outbound `Use::Queues` room by `replica_count`. Because `wire_room` bounds a single wire record at `room / 2`, from the 3rd replica onward (`state.db` + `postgres.db` + 1 user database) `room / 3 < room / 2`, causing wire-legal records to be shed/refused even when all other groups were idle.
+3. **Bulk snapshots sharing the append link:** `MsgSnapshot` and streaming `snap_wire` `Start`/`Data` frames rode on `Route::Log` behind and ahead of normal log appends.
+4. **Blocking multiplexed receive hazard:** `daemon.rs::run_peer_records_loop` awaited `replica.queue_record(...)` on `Room::poll_record`. Over a shared link, one paused or full group would stall the reader task for every other group sharing that connection.
+
+### The decision
+
+- **Three multiplexed wire kinds + `Route::Snapshot` (`crates/api/src/replication.rs`, `crates/amphora/src/serve.rs`, `crates/amphora/src/database/replicated.rs`):**
+  - Appended `Route::Snapshot` to `amphora_api::replication::Route` so `MsgSnapshot` and streaming `snap_wire` `Start`/`Data` chunks travel on their own link (`Ack`/`Abort` stay on `Route::Control`).
+  - Added `MUX_RECORDS = b'M'` (`Route::Log`), `MUX_CONTROL = b'N'` (`Route::Control`), and `MUX_SNAPSHOT = b'S'` (`Route::Snapshot`), authenticated identically via mTLS + `HMAC-SHA256(secret, nonce || kind)` + 8-byte LE sender `node_id`.
+  - Multiplexed frame layout: `u32` big-endian payload length (`8 + record.len()`) + `u64` big-endian `group_id` (`GroupId(0)` = `state.db`, `GroupId(1)` = `postgres`, `GroupId(2+)` = dynamic databases/ranges) + raw Raft record bytes. Each frame still uses two `IoSlice`s (12-byte stack header + payload), preserving zero-allocation stack `writev`/`WSASend` coalescing of up to `PEER_IOV_RECORDS = 8` frames across multiple groups in one syscall.
+  - Legacy `RECORDS` (`b'R'`), `CONTROL` (`b'H'`), `PG_RECORDS` (`b'P'`), and `PG_CONTROL` (`b'G'`) remain accepted on receive for rolling-upgrade compatibility.
+- **Constant sender threads & dynamic group hub (`serve::MuxPeerHub`, `serve::PeerLink`):**
+  - Both `amphora start` and `amphora serve` own ONE `MuxPeerHub` running a constant `3 * remote_peers` sender threads (`6` threads and `12` sockets for a 3-node cluster at any group count).
+  - `MuxPeerHub::register_group(group_id, replica, on_ended) -> Arc<dyn OutboundSink>` and `MuxPeerHub::unregister_group(group_id)` attach and detach groups on the live links with zero new threads or sockets. `MuxGroupSink::on_ended` unregisters only its own group and never closes shared links.
+  - `PeerLink::pop_batch` drains waiting groups in fair round-robin `turn` order (taking 1 record per turn when multiple groups contend so a busy group cannot starve a quiet one, or draining up to `PEER_IOV_RECORDS` when a single group is active so single-database coalescing pays zero extra overhead). `MuxBatch` carries per-group `GroupRoom` handles so `finish_batch` returns bytes cleanly even if a group unregisters mid-send.
+- **Node-wide `PeerRoom` with single-record guarantee:**
+  - Removed the `1 / replica_count` division. All groups share ONE node-wide `PeerRoom` paired with per-group `GroupRoom` accounting (`node` + `group` atomics updated in lockstep).
+  - Normal admission enforces the node-wide `PeerRoom` bound (preserving `CONTROL_RECORD_BYTES * link_count` headroom for heartbeats/votes). Whenever a group currently holds no bytes (or only `<= control_reserve` bytes) and `group_held + len <= room`, it is always guaranteed admission for one record of any wire-legal size regardless of group count (`8`, `32`, or `256` groups).
+- **Non-blocking multiplexed receive (`ReplicaHandle::try_queue_mux_record`, `daemon::run_mux_peer_loop`):**
+  - Inbound mux links buffer reads in a `TLS_RECORD_CHUNK` (`16 KiB`, RFC 8446 §5.1) `MuxStreamReader`, read the 12-byte BE header, and never block waiting on any group's inbox.
+  - Unknown or closed group IDs are discarded cleanly using the staging buffer without closing the shared peer link.
+  - Inbound records are stored in a bounded per-group `Control::mux_inbox` accounted under `Room::record_place` (every entry holds a `Reservation`; `Actor::run_loop` alternates 1:1 between `mux_inbox` and `receiver` with a lock-free `mux_len` fast path, and `Input::Receive` uses `response: Option<Response<()>>` to eliminate per-record `sync_channel` allocations).
+  - When a group's inbox is full: sheddable records (`MsgAppend`, `MsgAppendResponse`, non-lease heartbeats, `snap_wire` `Start`/`Data`, classified in O(1) via wire bytes derived once from `hyper_raft::wire::Record::encode` and `snap_wire::encode`) are dropped immediately (`MuxIntake::Shed`, incremented on `peer_records_shed`) because Raft resends them; non-sheddable sent-once RPCs (`MsgPropose`, votes, `MsgReadIndex`, `MsgReadIndexResp`, lease heartbeats, `MsgTimeoutNow`, `snap_wire` `Ack`/`Abort`) evict older sheddable records from that group's inbox in place (`MuxIntake::Queued { evicted }`) without stalling other groups.
+  - On `MUX_RECORDS` or `MUX_SNAPSHOT` disconnect (ABA-guarded by `conn_id`), `MuxPeerHub::peer_disconnected_all(from)` notifies every currently registered group.
+
+### Falsified by
+
+- Holding one group's owner paused with a full inbox stalling another group's commits over the same shared multiplexed link (`daemon::control_tests::w48a_a_stuck_group_never_holds_anothers_records`).
+- Any wire-legal record refused when 8 groups share ONE node-wide `PeerRoom` (`serve::tests::w48a_a_record_of_any_size_fits_whatever_the_group_count`).
+- Bulk snapshot traffic on `Route::Snapshot` blocking appends or heartbeats (`serve::tests::w48a_2_snapshot_link_never_blocks_appends`).
+- Dynamic `register_group` / `unregister_group` spawning new sender threads, unknown/unregistered groups tearing down the shared mux link, or legacy `R`/`H`/`P`/`G` peer frames failing on receive (`daemon::control_tests::w48a_2_mux_dynamic_register_and_legacy_receive_compat`).
+- Sheddable records blocking or non-sheddable sent-once RPCs failing to evict sheddable records on a full group inbox (`database::replicated::tests::w48a_2_mux_inbox_sheds_sheddable_and_evicts_for_sent_once_and_routes_snapshot`).

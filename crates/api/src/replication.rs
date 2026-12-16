@@ -155,11 +155,16 @@ pub struct Outbound {
 /// them; it may deliver one route's ahead of the other's, as Raft allows any network to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Route {
-    /// Appends and snapshots: the records that carry the log, as large as its entries.
+    /// Appends: the records that carry the log, as large as its entries.
     Log,
-    /// Everything else: heartbeats, votes, their answers, appends' answers, read confirmations
-    /// and a hand-over's order to campaign, each bounded by its fields, never by an entry.
+    /// Everything else: heartbeats, votes, their answers, appends' answers, read confirmations,
+    /// snapshot control frames (`Ack`/`Abort`), and a hand-over's order to campaign, each bounded
+    /// by its fields, never by an entry.
     Control,
+    /// Bulk snapshot frames (`MsgSnapshot`, streaming snapshot `Start`/`Data` chunks): carried on
+    /// their own link so bulk transfers never hold back appends or heartbeats of any group
+    /// (`R48 §4.5`).
+    Snapshot,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplicaStatus {

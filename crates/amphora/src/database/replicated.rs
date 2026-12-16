@@ -616,6 +616,24 @@ impl PgWaiter {
     }
 }
 
+/// Outcome of non-blocking inbound delivery of one multiplexed wire record into a group's inbox
+/// (`R48 §4.5`). Never blocks the shared peer link reader loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MuxIntake {
+    /// Enqueued and owner woken; `evicted` counts older sheddable records displaced for a
+    /// non-sheddable sent-once RPC.
+    Queued { evicted: u64 },
+    /// Sheddable record dropped immediately because this group's inbox was full; Raft resends it.
+    Shed,
+    /// Non-sheddable record could not be admitted after evicting `evicted` sheddable records
+    /// because the group's inbox remained at its memory/slot bound.
+    Full { evicted: u64 },
+    /// Record exceeded this replica's live `wire_bytes` bound.
+    PastWireBound,
+    /// Replica owner has ended or been superseded.
+    Closed,
+}
+
 /// Outcome of delivering one outbound Raft record straight to a host peer queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirectPush {
@@ -1122,6 +1140,12 @@ impl SnapshotStreamMeter {
 struct Control {
     /// The command queue's room, and the calls waiting for it.
     room: Arc<Room>,
+    /// Bounded non-blocking inbox for multiplexed peer wire records (`R48 §4.5`), accounted under
+    /// `room` so every entry holds a [`Reservation`] and non-sheddable RPCs can evict older
+    /// sheddable records in place without blocking the shared peer reader.
+    mux_inbox: Mutex<VecDeque<QueuedMuxRecord>>,
+    /// Lock-free count mirroring `mux_inbox.len()` so `Actor::run_loop` skips locking when empty.
+    mux_len: AtomicUsize,
     // A wire record's most bytes, as the owner last learned it (`queue_bounds`; QB.1).
     wire: AtomicUsize,
     // The application this member's handles last bound, so that binding it again asks nothing.
@@ -1196,6 +1220,33 @@ struct Control {
     snapshot_meter: SnapshotStreamMeter,
 }
 impl Control {
+    fn pop_mux_record(&self) -> Option<Envelope> {
+        if self.mux_len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut inbox = self.mux_inbox.lock().ok()?;
+        let rec = inbox.pop_front()?;
+        self.mux_len.store(inbox.len(), Ordering::Release);
+        drop(inbox);
+        Some(Envelope {
+            command: Input::Receive {
+                from: rec.from,
+                bytes: rec.bytes,
+                came: rec.came,
+                until: rec.until,
+                response: None,
+            },
+            _reservation: rec.reservation,
+        })
+    }
+
+    fn drain_mux_inbox(&self) {
+        if let Ok(mut inbox) = self.mux_inbox.lock() {
+            inbox.clear();
+            self.mux_len.store(0, Ordering::Release);
+        }
+    }
+
     fn now(&self) -> Result<u64, Refusal> {
         u64::try_from(
             (self.clock)()
@@ -1535,7 +1586,7 @@ struct Queued {
 
 fn is_sheddable_snapshot(queued: &Queued) -> bool {
     queued.kind == hyper_raft::proto::MessageType::MsgSnapshot
-        && queued.outbound.route == Route::Log
+        && queued.outbound.route == Route::Snapshot
         && crate::replication::snap_wire::is_snapshot_chunk_frame(&queued.outbound.bytes)
 }
 
@@ -1719,7 +1770,7 @@ enum Input {
         bytes: Vec<u8>,
         came: Instant,
         until: Instant,
-        response: Response<()>,
+        response: Option<Response<()>>,
     },
     Change {
         change: MemberChange,
@@ -2392,6 +2443,8 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     built: usize,
     /// Inputs taken while QB.2's pause held the owner, in order.
     paused_inputs: VecDeque<Envelope>,
+    /// Fair 1:1 alternation toggle between `control.mux_inbox` and `receiver` when both hold work.
+    prefer_mux: bool,
     // The log's writes and compactions wake the owner through this, its bell's waker.
     waker: std::task::Waker,
     // The instant this owner last read from its clock: at its step's start, and again after a
@@ -3258,13 +3311,152 @@ fn fenced(reason: impl std::fmt::Display) -> Refusal {
 fn superseded() -> Refusal {
     unavailable("this member opened again on its node's reopened log: use its new handle")
 }
-/// The path `message` takes to its peer (CP-T1.13, replication.md "Decision (lane P9)"): only
-/// the records that carry entries go behind the log; a heartbeat, a vote and their answers never
-/// wait for one.
+struct QueuedMuxRecord {
+    from: u64,
+    bytes: Vec<u8>,
+    came: Instant,
+    until: Instant,
+    sheddable: bool,
+    reservation: Reservation,
+}
+
+/// Wire byte offsets and type tags derived once from `hyper_raft::wire` and `snap_wire` so
+/// inbound multiplexed record classification runs in O(1) with zero allocations and zero
+/// hardcoded wire constants (`no-picked-constants`).
+struct InboundWireClass {
+    msg_min_len: usize,
+    sheddable_msg_kinds: [u8; 4],
+    heartbeat_kinds: [u8; 2],
+    lease_flag_bit: u8,
+    snap_kind_offset: usize,
+    snap_sheddable_kinds: [u8; 2],
+}
+
+fn inbound_wire_class() -> &'static InboundWireClass {
+    static CLASS: std::sync::OnceLock<InboundWireClass> = std::sync::OnceLock::new();
+    CLASS.get_or_init(|| {
+        let msg_byte = |msg_type: hyper_raft::proto::MessageType| -> u8 {
+            let encoded = Message {
+                msg_type,
+                ..Message::default()
+            }
+            .encode_to_vec();
+            encoded
+                .get(hyper_raft::wire::HEADER_BYTES)
+                .copied()
+                .unwrap_or(u8::MAX)
+        };
+        let lease_encoded = Message {
+            msg_type: hyper_raft::proto::MessageType::MsgHeartbeat,
+            lease_ns: 1,
+            ..Message::default()
+        }
+        .encode_to_vec();
+        let plain_hb_encoded = Message {
+            msg_type: hyper_raft::proto::MessageType::MsgHeartbeat,
+            ..Message::default()
+        }
+        .encode_to_vec();
+        let flags_offset = hyper_raft::wire::HEADER_BYTES.saturating_add(1);
+        let lease_flag_bit = lease_encoded.get(flags_offset).copied().unwrap_or(0)
+            ^ plain_hb_encoded.get(flags_offset).copied().unwrap_or(0);
+
+        let mut start_buf = Vec::new();
+        let _ = crate::replication::snap_wire::encode(
+            &crate::replication::snap_wire::Frame::Start {
+                from: 0,
+                to: 0,
+                term: 0,
+                stream_id: 0,
+                point: Point { index: 0, term: 0 },
+                classic: None,
+                estimated_bytes: 0,
+                conf_bytes: Vec::new(),
+                meta_envelope: Vec::new(),
+            },
+            &mut start_buf,
+        );
+        let mut data_buf = Vec::new();
+        let _ = crate::replication::snap_wire::encode(
+            &crate::replication::snap_wire::Frame::Data {
+                from: 0,
+                to: 0,
+                term: 0,
+                stream_id: 0,
+                seq: 0,
+                is_final: false,
+                stream_digest: [0; 32],
+                payload: Vec::new(),
+            },
+            &mut data_buf,
+        );
+        let snap_kind_offset = start_buf
+            .iter()
+            .zip(data_buf.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or(0);
+        let start_kind = start_buf.get(snap_kind_offset).copied().unwrap_or(u8::MAX);
+        let data_kind = data_buf.get(snap_kind_offset).copied().unwrap_or(u8::MAX);
+
+        let append = msg_byte(hyper_raft::proto::MessageType::MsgAppend);
+        let append_resp = msg_byte(hyper_raft::proto::MessageType::MsgAppendResponse);
+        let hb = msg_byte(hyper_raft::proto::MessageType::MsgHeartbeat);
+        let hb_resp = msg_byte(hyper_raft::proto::MessageType::MsgHeartbeatResponse);
+        InboundWireClass {
+            msg_min_len: hyper_raft::wire::MESSAGE_HEADER_BYTES
+                .saturating_add(hyper_raft::wire::CHECKSUM_BYTES),
+            sheddable_msg_kinds: [append, append_resp, hb, hb_resp],
+            heartbeat_kinds: [hb, hb_resp],
+            lease_flag_bit,
+            snap_kind_offset,
+            snap_sheddable_kinds: [start_kind, data_kind],
+        }
+    })
+}
+
+/// Classifies an inbound peer wire frame in O(1) without allocating:
+/// - `true` (sheddable): `MsgAppend`, `MsgAppendResponse`, non-lease `MsgHeartbeat`/
+///   `MsgHeartbeatResponse`, streaming snapshot `Start`/`Data` chunks, or malformed/unknown frames
+///   (so corrupt bytes never evict legitimate sent-once RPCs when a group inbox is full).
+/// - `false` (non-sheddable): votes, pre-votes, `MsgPropose`, `MsgReadIndex`, `MsgReadIndexResp`,
+///   lease-carrying heartbeats, `MsgTransferLeader`, `MsgTimeoutNow`, fast-track RPCs, and
+///   snapshot `Ack`/`Abort` control frames.
+fn inbound_record_sheddable(bytes: &[u8]) -> bool {
+    let class = inbound_wire_class();
+    if crate::replication::snap_wire::is_snapshot_chunk_frame(bytes) {
+        return bytes
+            .get(class.snap_kind_offset)
+            .is_none_or(|kind| class.snap_sheddable_kinds.contains(kind));
+    }
+    if bytes.len() < class.msg_min_len {
+        return true;
+    }
+    let version = bytes.first().copied();
+    let record_kind = bytes.get(1).copied();
+    if version != Some(hyper_raft::wire::VERSION) || record_kind != Some(Message::KIND) {
+        return true;
+    }
+    let Some(&msg_kind) = bytes.get(hyper_raft::wire::HEADER_BYTES) else {
+        return true;
+    };
+    let flags = bytes
+        .get(hyper_raft::wire::HEADER_BYTES.saturating_add(1))
+        .copied()
+        .unwrap_or(0);
+    if class.heartbeat_kinds.contains(&msg_kind) && (flags & class.lease_flag_bit) != 0 {
+        return false;
+    }
+    class.sheddable_msg_kinds.contains(&msg_kind)
+}
+
+/// The path `message` takes to its peer (CP-T1.13, replication.md "Decision (lane P9)",
+/// `R48 §4.5`): appends go on `Route::Log`, bulk snapshots go on `Route::Snapshot`, and
+/// heartbeats, votes, and their answers go on `Route::Control`.
 fn route(message: &Message) -> Route {
     use hyper_raft::proto::MessageType;
     match message.msg_type {
-        MessageType::MsgAppend | MessageType::MsgSnapshot => Route::Log,
+        MessageType::MsgAppend => Route::Log,
+        MessageType::MsgSnapshot => Route::Snapshot,
         _ => Route::Control,
     }
 }
@@ -3501,7 +3693,7 @@ impl ReplicaHandle {
                 bytes,
                 came: (self.shared.clock)(),
                 until,
-                response,
+                response: Some(response),
             },
             charge,
         )?;
@@ -3557,7 +3749,6 @@ impl ReplicaHandle {
             std::future::poll_fn(|cx| Room::poll_record(&self.shared.room, charge, cx.waker()))
                 .await?;
         // What the step makes of a record is the owner's to hear: a link answers its peer nothing.
-        let (response, _) = mpsc::sync_channel(1);
         self.sender
             .send(Envelope {
                 command: Input::Receive {
@@ -3565,13 +3756,87 @@ impl ReplicaHandle {
                     bytes,
                     came: (self.shared.clock)(),
                     until,
-                    response,
+                    response: None,
                 },
                 _reservation: reservation,
             })
             .map_err(|_| fenced("replica owner ended; reopen from durable state"))?;
         self.shared.bell.ring();
         Ok(())
+    }
+
+    /// Non-blocking inbound delivery for multiplexed peer links (`R48 §4.5`).
+    ///
+    /// NEVER blocks waiting for this group's inbox room so one stuck group can never stall records
+    /// for other groups sharing the same peer connection:
+    /// - When the group inbox has room, enqueues immediately and wakes this group's owner thread.
+    /// - When full and the record is sheddable (`MsgAppend`, `MsgAppendResponse`, non-lease
+    ///   heartbeats, snapshot `Start`/`Data`), drops immediately (`MuxIntake::Shed`) so Raft
+    ///   resends automatically.
+    /// - When full and the record is non-sheddable (votes, `MsgPropose`, `MsgReadIndex`,
+    ///   `MsgReadIndexResp`, lease heartbeats, hand-offs, snapshot `Ack`/`Abort`), evicts older
+    ///   sheddable records from this group's inbox first so sent-once RPCs are preserved without
+    ///   blocking other groups.
+    pub(crate) fn try_queue_mux_record(
+        &self,
+        from: u64,
+        bytes: Vec<u8>,
+        until: Instant,
+    ) -> MuxIntake {
+        if self.shared.superseded.load(Ordering::Acquire)
+            || self.shared.fenced.load(Ordering::Acquire)
+            || self.shared.room.line.ending.reason().is_some()
+        {
+            return MuxIntake::Closed;
+        }
+        if bytes.len() > self.wire_bytes() {
+            return MuxIntake::PastWireBound;
+        }
+        let charge = bytes.len().saturating_add(ENVELOPE_BYTES);
+        let sheddable = inbound_record_sheddable(&bytes);
+        let Ok(mut inbox) = self.shared.mux_inbox.lock() else {
+            return MuxIntake::Closed;
+        };
+        if let Some(reservation) = Room::record_place(&self.shared.room, charge) {
+            inbox.push_back(QueuedMuxRecord {
+                from,
+                bytes,
+                came: (self.shared.clock)(),
+                until,
+                sheddable,
+                reservation,
+            });
+            self.shared.mux_len.store(inbox.len(), Ordering::Release);
+            drop(inbox);
+            self.shared.bell.ring();
+            return MuxIntake::Queued { evicted: 0 };
+        }
+        if sheddable {
+            return MuxIntake::Shed;
+        }
+        let mut evicted = 0u64;
+        while let Some(pos) = inbox.iter().position(|rec| rec.sheddable) {
+            if let Some(removed) = inbox.remove(pos) {
+                self.shared.mux_len.store(inbox.len(), Ordering::Release);
+                drop(removed);
+                evicted = evicted.saturating_add(1);
+            }
+            if let Some(reservation) = Room::record_place(&self.shared.room, charge) {
+                inbox.push_back(QueuedMuxRecord {
+                    from,
+                    bytes,
+                    came: (self.shared.clock)(),
+                    until,
+                    sheddable: false,
+                    reservation,
+                });
+                self.shared.mux_len.store(inbox.len(), Ordering::Release);
+                drop(inbox);
+                self.shared.bell.ring();
+                return MuxIntake::Queued { evicted };
+            }
+        }
+        MuxIntake::Full { evicted }
     }
 
     /// The queue's learned message limit (QB.1). It can fall below the records already
@@ -5407,6 +5672,8 @@ fn open_on<F: BlockFile + 'static>(
             first.alone,
             first.commands,
         ),
+        mux_inbox: Mutex::new(VecDeque::new()),
+        mux_len: AtomicUsize::new(0),
         wire: AtomicUsize::new(first.wire),
         attesting: Mutex::new(None),
         floor: Mutex::new(None),
@@ -5566,6 +5833,7 @@ fn open_on<F: BlockFile + 'static>(
         driving: false,
         built: first.wire,
         paused_inputs: VecDeque::new(),
+        prefer_mux: false,
         waker: std::task::Waker::from(Arc::clone(&bell)),
         at,
     };
@@ -6108,9 +6376,12 @@ impl<F: BlockFile + 'static> Actor<F> {
         while let Some(envelope) = self.paused_inputs.pop_front() {
             match envelope.command {
                 Input::Submit { response, .. } => answer(response, Err(reason.clone())),
-                Input::Receive { response, .. } | Input::Verdict { response, .. } => {
-                    answer(response, Err(reason.clone()))
+                Input::Receive { response, .. } => {
+                    if let Some(response) = response {
+                        answer(response, Err(reason.clone()));
+                    }
                 }
+                Input::Verdict { response, .. } => answer(response, Err(reason.clone())),
                 Input::Change { response, .. } | Input::Transfer { response, .. } => {
                     answer(response, Err(reason.clone()))
                 }
@@ -6136,9 +6407,12 @@ impl<F: BlockFile + 'static> Actor<F> {
             };
             match envelope.command {
                 Input::Submit { response, .. } => answer(response, Err(reason.clone())),
-                Input::Receive { response, .. } | Input::Verdict { response, .. } => {
-                    answer(response, Err(reason.clone()))
+                Input::Receive { response, .. } => {
+                    if let Some(response) = response {
+                        answer(response, Err(reason.clone()));
+                    }
                 }
+                Input::Verdict { response, .. } => answer(response, Err(reason.clone())),
                 Input::Change { response, .. } | Input::Transfer { response, .. } => {
                     answer(response, Err(reason.clone()))
                 }
@@ -6157,6 +6431,28 @@ impl<F: BlockFile + 'static> Actor<F> {
                 Input::TestHold { .. } => (),
             }
         }
+        self.control.drain_mux_inbox();
+    }
+    /// Pulls the next available input across `control.mux_inbox` and `receiver`, alternating 1:1
+    /// when both are non-empty so neither inbound peer traffic nor local client calls can starve
+    /// the other.
+    fn next_input(
+        &mut self,
+        receiver: &mpsc::Receiver<Envelope>,
+    ) -> Result<Envelope, mpsc::TryRecvError> {
+        let prefer_mux = self.prefer_mux;
+        self.prefer_mux = !self.prefer_mux;
+        if prefer_mux {
+            if let Some(env) = self.control.pop_mux_record() {
+                return Ok(env);
+            }
+            receiver.try_recv()
+        } else {
+            match receiver.try_recv() {
+                Ok(env) => Ok(env),
+                Err(err) => self.control.pop_mux_record().ok_or(err),
+            }
+        }
     }
     /// The owner thread: a step for each input queued, at once while the last step's drive left
     /// more to drive, and otherwise once its bell rings or its next deadline comes, whichever is
@@ -6167,7 +6463,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             if self.control.superseded.load(Ordering::Acquire) {
                 return Err(superseded());
             }
-            let input = match receiver.try_recv() {
+            let input = match self.next_input(receiver) {
                 Ok(envelope) => Some(envelope),
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                 Err(mpsc::TryRecvError::Empty) if self.driving => None,
@@ -6187,7 +6483,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                         };
                         self.pace.waited(since(deadline)?, since(woke)?);
                     }
-                    match receiver.try_recv() {
+                    match self.next_input(receiver) {
                         Ok(envelope) => Some(envelope),
                         Err(mpsc::TryRecvError::Empty) => None,
                         Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
@@ -8502,7 +8798,9 @@ impl<F: BlockFile + 'static> Actor<F> {
                 };
                 let fatal = matches!(&result, Err(Refusal::Fenced(_)));
                 let error = result.as_ref().err().cloned();
-                answer(response, result);
+                if let Some(response) = response {
+                    answer(response, result);
+                }
                 if fatal && let Some(error) = error {
                     return Err(error);
                 }
@@ -10747,10 +11045,10 @@ impl<F: BlockFile + 'static> Actor<F> {
                 }
             });
         }
-        if route == Route::Log
+        if route == Route::Snapshot
             && let Some(pos) = outgoing.messages.iter().position(|queued| {
                 queued.outbound.to == to
-                    && queued.outbound.route == Route::Log
+                    && queued.outbound.route == Route::Snapshot
                     && crate::replication::snap_wire::is_snapshot_chunk_frame(
                         &queued.outbound.bytes,
                     )
@@ -10781,7 +11079,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 if held <= outgoing.room && !super::drain::past(outgoing.bound, held, count) {
                     break;
                 }
-                // Bulk `Route::Log` snapshot frames (`sheddable == true`) never evict Raft
+                // Bulk `Route::Snapshot` frames (`sheddable == true`) never evict Raft
                 // heartbeats or appends; only older sheddable snapshot frames may be evicted.
                 let at = outgoing.messages.iter().position(|queued| {
                     if sheddable {
@@ -10982,7 +11280,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             .snapshot_meter
             .observe_peak_ram(frame_charge.bytes());
         let sent_at =
-            match self.enqueue_snapshot_wire_frame(peer, Route::Log, frame.clone(), true)? {
+            match self.enqueue_snapshot_wire_frame(peer, Route::Snapshot, frame.clone(), true)? {
                 SnapshotEnqueue::Enqueued | SnapshotEnqueue::AlreadyQueued => Some(self.at),
                 SnapshotEnqueue::QueueFull => None,
                 SnapshotEnqueue::OverWireBound => {
@@ -11665,7 +11963,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                     self.cancel_outbound_snapshot(peer, true, true, reason);
                 }
                 PollAction::SendNewChunk { frame, payload_len } => {
-                    match self.enqueue_snapshot_wire_frame(peer, Route::Log, frame, true)? {
+                    match self.enqueue_snapshot_wire_frame(peer, Route::Snapshot, frame, true)? {
                         SnapshotEnqueue::Enqueued | SnapshotEnqueue::AlreadyQueued => {
                             self.control
                                 .snapshot_meter
@@ -11698,7 +11996,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 PollAction::SendRetry {
                     frame,
                     first_chunk_send,
-                } => match self.enqueue_snapshot_wire_frame(peer, Route::Log, frame, true)? {
+                } => match self.enqueue_snapshot_wire_frame(peer, Route::Snapshot, frame, true)? {
                     SnapshotEnqueue::Enqueued | SnapshotEnqueue::AlreadyQueued => {
                         if let Some(payload_len) = first_chunk_send {
                             self.control
@@ -35833,5 +36131,174 @@ mod tests {
             drop(opener);
             shared_log.close().unwrap();
         }
+    }
+
+    /// W48A-2 (`R48 §4.5`): `Route::Snapshot` separates snapshot traffic from appends/control,
+    /// `inbound_record_sheddable` classifies sheddable vs sent-once frames in O(1), and
+    /// `try_queue_mux_record` drops sheddable frames on inbox-full while evicting older
+    /// sheddable frames to admit non-sheddable RPCs without blocking.
+    #[test]
+    fn w48a_2_mux_inbox_sheds_sheddable_and_evicts_for_sent_once_and_routes_snapshot() {
+        use hyper_raft::proto::MessageType as M;
+
+        assert_eq!(
+            route(&Message {
+                msg_type: M::MsgAppend,
+                ..Message::default()
+            }),
+            Route::Log
+        );
+        assert_eq!(
+            route(&Message {
+                msg_type: M::MsgSnapshot,
+                ..Message::default()
+            }),
+            Route::Snapshot
+        );
+        assert_eq!(
+            route(&Message {
+                msg_type: M::MsgHeartbeat,
+                ..Message::default()
+            }),
+            Route::Control
+        );
+
+        let encode_msg = |msg_type: M, lease_ns: u64| {
+            Message {
+                msg_type,
+                from: 2,
+                to: 1,
+                term: 1,
+                lease_ns,
+                ..Message::default()
+            }
+            .encode_to_vec()
+        };
+        assert!(inbound_record_sheddable(&encode_msg(M::MsgAppend, 0)));
+        assert!(inbound_record_sheddable(&encode_msg(
+            M::MsgAppendResponse,
+            0
+        )));
+        assert!(inbound_record_sheddable(&encode_msg(M::MsgHeartbeat, 0)));
+        assert!(inbound_record_sheddable(&encode_msg(
+            M::MsgHeartbeatResponse,
+            0
+        )));
+        assert!(
+            !inbound_record_sheddable(&encode_msg(M::MsgHeartbeat, 10_000)),
+            "lease-carrying heartbeat must be non-sheddable"
+        );
+        assert!(!inbound_record_sheddable(&encode_msg(M::MsgRequestVote, 0)));
+        assert!(!inbound_record_sheddable(&encode_msg(M::MsgPropose, 0)));
+        assert!(!inbound_record_sheddable(&encode_msg(M::MsgReadIndex, 0)));
+        assert!(!inbound_record_sheddable(&encode_msg(
+            M::MsgReadIndexResp,
+            0
+        )));
+        assert!(!inbound_record_sheddable(&encode_msg(M::MsgTimeoutNow, 0)));
+
+        let mut snap_data = Vec::new();
+        crate::replication::snap_wire::encode(
+            &crate::replication::snap_wire::Frame::Data {
+                from: 2,
+                to: 1,
+                term: 1,
+                stream_id: 1,
+                seq: 0,
+                is_final: false,
+                stream_digest: [0; 32],
+                payload: vec![1, 2, 3],
+            },
+            &mut snap_data,
+        )
+        .unwrap();
+        assert!(inbound_record_sheddable(&snap_data));
+        let mut snap_ack = Vec::new();
+        crate::replication::snap_wire::encode(
+            &crate::replication::snap_wire::Frame::Ack {
+                from: 2,
+                to: 1,
+                term: 1,
+                stream_id: 1,
+                acked_seq: 0,
+                max_chunk_bytes: 4096,
+                completed: true,
+            },
+            &mut snap_ack,
+        )
+        .unwrap();
+        assert!(!inbound_record_sheddable(&snap_ack));
+
+        // Exercise live non-blocking inbox shedding & sent-once eviction on a paused actor.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let log_path = dir.path().join("raft.log");
+        let cfg = ReplicaConfig {
+            node_id: 1,
+            voters: vec![1],
+            learners: Vec::new(),
+            bootstrap: None,
+        };
+        let db = crate::database::Database::open_replicated(
+            &db_path,
+            &log_path,
+            cfg,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap();
+        let handle = db.replica().unwrap();
+        handle
+            .wait_leader(0, Instant::now() + Duration::from_secs(10))
+            .unwrap();
+
+        let (release_tx, release_rx) = mpsc::channel();
+        let entered = handle.test_hold_actor(release_rx);
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Tighten command_bound temporarily to exercise full-inbox eviction deterministically.
+        let prev_bound = handle.shared.room.command_bound.swap(3, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(5);
+        let append_bytes = encode_msg(M::MsgAppend, 0);
+        let mut queued_appends = 0usize;
+        let mut saw_shed = false;
+        for _ in 0..8 {
+            match handle.try_queue_mux_record(2, append_bytes.clone(), until) {
+                MuxIntake::Queued { .. } => queued_appends += 1,
+                MuxIntake::Shed => {
+                    saw_shed = true;
+                    break;
+                }
+                other => panic!("unexpected intake outcome while filling inbox: {other:?}"),
+            }
+        }
+        assert!(
+            queued_appends >= 1 && saw_shed,
+            "sheddable records must fill inbox and then shed without blocking (queued={queued_appends}, saw_shed={saw_shed})"
+        );
+
+        // Non-sheddable sent-once MsgReadIndex must evict an older sheddable record immediately.
+        let read_idx_bytes = encode_msg(M::MsgReadIndex, 0);
+        let outcome = handle.try_queue_mux_record(2, read_idx_bytes, until);
+        assert!(
+            matches!(outcome, MuxIntake::Queued { evicted } if evicted >= 1),
+            "sent-once RPC must evict sheddable record on full inbox, got {outcome:?}"
+        );
+
+        // Oversize record is rejected cleanly without blocking.
+        let too_big = vec![0u8; handle.wire_bytes() + 1];
+        assert_eq!(
+            handle.try_queue_mux_record(2, too_big, until),
+            MuxIntake::PastWireBound
+        );
+
+        handle
+            .shared
+            .room
+            .command_bound
+            .store(prev_bound, Ordering::SeqCst);
+        let _ = release_tx.send(());
+        handle
+            .settle(Instant::now() + Duration::from_secs(5))
+            .unwrap();
     }
 }
