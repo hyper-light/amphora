@@ -3098,7 +3098,9 @@ impl Executor {
         if name.is_empty() {
             self.prepared.clear_unnamed(self.lease.as_ref());
         }
-        if let Some((existing_id, what, parsed_gen)) = self.prepared.lookup_spec(sql, types) {
+        if !super::catalog::may_need_catalog_rewrite(sql)
+            && let Some((existing_id, what, parsed_gen)) = self.prepared.lookup_spec(sql, types)
+        {
             if self.block == Block::Failed && !what.is_exit() {
                 return Err(aborted());
             }
@@ -3132,7 +3134,8 @@ impl Executor {
                 return Ok(());
             }
         }
-        let (tree, statements) = gram::parse(sql.as_bytes()).map_err(unparsed)?;
+        let normalized = super::catalog::normalize_pg_database_alias(sql);
+        let (tree, statements) = gram::parse(normalized.as_bytes()).map_err(unparsed)?;
         let statement = match statements.as_slice() {
             [] => None,
             [one] => Some(*one),
@@ -3216,7 +3219,7 @@ impl Executor {
     fn analyzed(
         &mut self,
         sql: &str,
-        tree: Tree,
+        mut tree: Tree,
         statement: Option<NodeId>,
         types: &[u32],
     ) -> Result<(Prepared, Option<u64>), PgError> {
@@ -3227,12 +3230,16 @@ impl Executor {
         let mut pending_analyzed = None;
         let mut parsed_generation = None;
         if let Some(id) = statement {
-            let node = raw(&tree, id)?;
-            what = What::of(node);
+            {
+                let node = raw(&tree, id)?;
+                what = What::of(node);
+            }
             if self.block == Block::Failed && !what.is_exit() {
                 return Err(aborted());
             }
             refuse_reserved_amphora_names(&tree, id)?;
+            self.rewrite_catalog_stmt(sql, &mut tree, id)?;
+            let node = raw(&tree, id)?;
             match (what, node) {
                 (What::Optimizable(_), _) => {
                     self.take_snapshot()?;

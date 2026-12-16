@@ -75,6 +75,7 @@ use crate::metrics_http::{
     DaemonMetrics, MAX_HTTP_HEADER_BYTES, MetricsContext, Protocol, RefusalReason,
     serve_http_connection,
 };
+use crate::postgres::databases::PgDatabases;
 #[cfg(feature = "cli")]
 use crate::postgres::execute::Database as PgDatabase;
 use crate::postgres::execute::Executor;
@@ -1778,7 +1779,7 @@ impl DaemonStorage {
 /// What a daemon's sessions run on, once it is open.
 struct Hosted {
     storage: DaemonStorage,
-    pg_runtime: Option<PgRuntime>,
+    pg_databases: Option<Arc<PgDatabases>>,
 }
 
 pub(crate) struct DaemonContext {
@@ -1821,8 +1822,8 @@ impl DaemonContext {
             .ok_or_else(|| Refused::Starting.into())
     }
 
-    fn pg_runtime(&self) -> Option<&PgRuntime> {
-        self.hosted.get()?.pg_runtime.as_ref()
+    fn pg_databases(&self) -> Option<&Arc<PgDatabases>> {
+        self.hosted.get()?.pg_databases.as_ref()
     }
 
     fn state_replica(&self) -> Option<ReplicaHandle> {
@@ -1830,7 +1831,7 @@ impl DaemonContext {
     }
 
     fn pg_replica(&self) -> Option<ReplicaHandle> {
-        self.pg_runtime()?.replica.clone()
+        self.pg_databases()?.control().home().replica.clone()
     }
 
     /// The replicated databases this daemon holds, none on a standalone node.
@@ -1896,9 +1897,10 @@ async fn handle_pg_transport(
     allow_tls: bool,
     ctx: Arc<DaemonContext>,
 ) {
-    let Some(pg_rt) = ctx.pg_runtime() else {
+    let Some(pg_databases) = ctx.pg_databases().cloned() else {
         return;
     };
+    let require_tls = pg_databases.control().home().require_tls;
     let seed = match pg_seed() {
         Ok(s) => s,
         Err(e) => {
@@ -1935,9 +1937,6 @@ async fn handle_pg_transport(
     };
     let lifecycle_refused = ctx.lifecycle.check_admission().err();
     let core_idx = current_core_idx();
-    let pg_db = Arc::clone(&pg_rt.db);
-    let pg_commits = pg_rt.commits.clone();
-    let pg_coalescer = pg_rt.coalescer.clone();
     let pg_roles = Arc::clone(&ctx.pg_roles);
     let gate = Arc::clone(&ctx.gate);
     let lifecycle = Arc::clone(&ctx.lifecycle);
@@ -1954,12 +1953,10 @@ async fn handle_pg_transport(
             .map_err(|refused| refused.to_pg_error())?;
         let executor = open_pg_executor(
             PgExecutorContext {
-                database: &pg_db,
+                databases: &pg_databases,
                 roles: &pg_roles,
                 time_zone: &time_zone,
                 budget,
-                commits: pg_commits,
-                coalescer: pg_coalescer,
             },
             startup,
             process_id,
@@ -1985,7 +1982,7 @@ async fn handle_pg_transport(
         budget: Arc::clone(&ctx.budget),
         policy: PgSessionPolicy {
             charge_frames: !pre_refused,
-            require_tls: allow_tls && pg_rt.require_tls,
+            require_tls: allow_tls && require_tls,
             auth_deadline: Some(ctx.deadline),
         },
         tls_material,
@@ -3942,10 +3939,10 @@ impl<S> Daemon<S> {
 
         let Opened { handle, storage } = open(&spec, until, &mut startup_cleanup)?;
 
-        let (pg_runtime, pg_db_path) = if serves_pg {
+        let (pg_databases, pg_db_path) = if serves_pg {
             let path = selected_pg_path.unwrap_or_else(|| spec.data_dir.join("postgres.db"));
             let require_tls = ctx.pg_tls.is_some() && spec.pg_tls_mode == PgTlsMode::Require;
-            let runtime = match &spec.cluster {
+            let databases = match &spec.cluster {
                 ClusterMode::Replicated {
                     node_id,
                     voters,
@@ -3961,7 +3958,7 @@ impl<S> Daemon<S> {
                     } else {
                         QuorumPolicy::default()
                     };
-                    PgRuntime::open_replicated(ReplicatedPgOpen {
+                    PgDatabases::open_replicated(ReplicatedPgOpen {
                         path: &path,
                         log_path: &pg_log,
                         config: replica_cfg,
@@ -3975,10 +3972,15 @@ impl<S> Daemon<S> {
                 }
                 ClusterMode::SingleVoterLocal => {
                     startup_cleanup.record_versioned_db(&path);
-                    PgRuntime::open(&path, &budget, session_limit, require_tls)?
+                    PgDatabases::standalone(PgRuntime::open(
+                        &path,
+                        &budget,
+                        session_limit,
+                        require_tls,
+                    )?)
                 }
             };
-            (Some(runtime), Some(path))
+            (Some(databases), Some(path))
         } else {
             (None, None)
         };
@@ -3987,7 +3989,7 @@ impl<S> Daemon<S> {
             .hosted
             .set(Hosted {
                 storage,
-                pg_runtime,
+                pg_databases,
             })
             .is_err()
         {
@@ -4261,6 +4263,16 @@ impl<S> Daemon<S> {
     #[must_use]
     pub fn pg_database_path(&self) -> Option<&Path> {
         self.pg_db_path.as_deref()
+    }
+
+    #[must_use]
+    pub fn pg_databases(&self) -> Option<&Arc<PgDatabases>> {
+        self.ctx.pg_databases()
+    }
+
+    #[must_use]
+    pub fn pg_shared_log_capacity(&self) -> Option<usize> {
+        self.ctx.pg_databases()?.shared_log_capacity()
     }
 
     #[must_use]

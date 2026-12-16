@@ -41,7 +41,9 @@ use hyper_tls::{ServerConfig, ServerConnection};
 use sha2::{Digest, Sha256};
 
 use super::coalesce::{Coalescer, has_non_default_startup_gucs};
+use super::databases::PgDatabases;
 use super::execute::{Committer, Database, Executor, SessionRole};
+use super::runtime::PgRuntime;
 use super::scram::{self, Binding, ScramSecret};
 use super::session::{Config, Next, Role, Roles, Seed, Session, direct_tls_alpn};
 use super::shm::{PgShmServing, ShmStream, serve_pg_shm};
@@ -1206,9 +1208,8 @@ impl Roles for StoredRoles {
 pub struct Listener {
     config: Config,
     roles: Arc<StoredRoles>,
-    database: Arc<Database>,
+    databases: Arc<PgDatabases>,
     budget: Arc<Budget>,
-    commits: Committer,
     coalescer: Coalescer,
     max_connections: usize,
     live: Arc<AtomicUsize>,
@@ -1239,40 +1240,25 @@ pub(crate) struct PgSessionPolicy {
 
 /// Shared backend resources used to open a PostgreSQL 19 [`Executor`] for an authenticated session.
 pub(crate) struct PgExecutorContext<'a> {
-    pub(crate) database: &'a Database,
+    pub(crate) databases: &'a Arc<PgDatabases>,
     pub(crate) roles: &'a StoredRoles,
     pub(crate) time_zone: &'a str,
     pub(crate) budget: Arc<Budget>,
-    pub(crate) commits: Option<Committer>,
-    pub(crate) coalescer: Option<Coalescer>,
 }
 
-/// The database every PostgreSQL cluster is made with, and the one this server has.
-const DATABASE: &str = "postgres";
-
-/// Refuses a session that names a database this server does not have, as PostgreSQL's InitPostgres
-/// does (`src/backend/utils/init/postinit.c`): once its role is authenticated, so that only a role
-/// that may log in learns which names exist. The server's one database answers to its own name and
-/// to the session's role, which a client that names none asks for.
-fn named_database(startup: &super::session::Startup) -> Result<(), PgError> {
-    if startup.database == DATABASE || startup.database == startup.user {
-        return Ok(());
-    }
-    Err(PgError::fatal(
-        SqlState::INVALID_CATALOG_NAME,
-        format!("database \"{}\" does not exist", startup.database),
-    ))
-}
-
-/// Single shared constructor wiring a PostgreSQL 19 [`Executor`] onto [`Database`] and, in
-/// standalone mode, [`Committer`] and [`Coalescer`] (shared by both `amphora postgres` and
-/// `amphora start`).
+/// Single shared constructor wiring a PostgreSQL 19 [`Executor`] onto the session's bound
+/// [`DatabaseTarget`] from [`PgDatabases`] (shared by `amphora postgres` and `amphora start`,
+/// across standalone and replicated modes, and across TCP, UDS, and `--pg-shm`).
+///
+/// Resolves `startup.database` once after authentication (`InitPostgres`,
+/// `src/backend/utils/init/postinit.c`) so unauthenticated clients never learn database names and
+/// bound sessions incur zero per-statement database lookups (`R48 §4.2`).
 pub(crate) fn open_pg_executor(
     ctx: PgExecutorContext<'_>,
     startup: &super::session::Startup,
     process_id: i32,
 ) -> Result<Executor, PgError> {
-    named_database(startup)?;
+    let target = ctx.databases.bind_login(&startup.database, &startup.user)?;
     let role = SessionRole {
         name: &startup.user,
         superuser: ctx
@@ -1280,14 +1266,18 @@ pub(crate) fn open_pg_executor(
             .role(&startup.user)
             .is_some_and(|role| role.superuser),
     };
-    let mut executor = ctx
-        .database
+    let commits = target.home().commits.clone();
+    let coalescer = target.home().coalescer.clone();
+    let mut executor = target
+        .home()
+        .db
         .session(role, ctx.time_zone, process_id)?
-        .charged_to(ctx.budget);
-    if let Some(commits) = ctx.commits {
+        .charged_to(ctx.budget)
+        .with_database(target, Arc::clone(ctx.databases));
+    if let Some(commits) = commits {
         executor = executor.with_committer(commits);
     }
-    if let Some(coalescer) = ctx.coalescer {
+    if let Some(coalescer) = coalescer {
         executor = executor.with_coalescer(coalescer);
     }
     if has_non_default_startup_gucs(startup.client_encoding, &startup.options) {
@@ -1340,13 +1330,16 @@ impl Listener {
     ) -> Result<Self, getrandom::Error> {
         let mut mock_nonce = [0; 32];
         getrandom::fill(&mut mock_nonce)?;
+        let db = Arc::new(database);
         let commits = Committer::new(max_connections);
-        let coalescer = Coalescer::new(
-            &database,
-            commits.clone(),
-            Arc::clone(&budget),
-            max_connections,
-        );
+        let coalescer = Coalescer::new(&db, commits.clone(), Arc::clone(&budget), max_connections);
+        let databases = PgDatabases::standalone(PgRuntime {
+            db,
+            commits: Some(commits),
+            coalescer: Some(coalescer.clone()),
+            replica: None,
+            require_tls: false,
+        });
         Ok(Self {
             config: Config {
                 tls: None,
@@ -1354,9 +1347,8 @@ impl Listener {
                 mock_nonce,
             },
             roles: Arc::new(roles),
-            database: Arc::new(database),
+            databases,
             budget,
-            commits,
             coalescer,
             max_connections,
             live: Arc::default(),
@@ -1382,14 +1374,28 @@ impl Listener {
     /// the shared autocommit `INSERT` coalescer onto it.
     #[must_use]
     pub fn with_committer(mut self, commits: Committer) -> Self {
-        self.coalescer = Coalescer::new(
-            &self.database,
+        let db = Arc::clone(&self.databases.control().home().db);
+        let coalescer = Coalescer::new(
+            &db,
             commits.clone(),
             Arc::clone(&self.budget),
             self.max_connections,
         );
-        self.commits = commits;
+        self.coalescer = coalescer.clone();
+        self.databases = PgDatabases::standalone(PgRuntime {
+            db,
+            commits: Some(commits),
+            coalescer: Some(coalescer),
+            replica: None,
+            require_tls: false,
+        });
         self
+    }
+
+    /// Returns the hosted database registry for diagnostics and tests.
+    #[must_use]
+    pub fn databases(&self) -> &Arc<PgDatabases> {
+        &self.databases
     }
 
     /// Returns the shared event-driven autocommit `INSERT` coalescer for diagnostics and tests.
@@ -1532,21 +1538,17 @@ impl Listener {
         let mut config = self.config.clone();
         config.tls = tls_material.as_ref().map(|m| m.binding());
 
-        let (database, time_zone) = (Arc::clone(&self.database), config.time_zone.clone());
+        let (databases, time_zone) = (Arc::clone(&self.databases), config.time_zone.clone());
         let process_id = seed.process_id;
         let superusers = Arc::clone(&self.roles);
         let budget = Arc::clone(&self.budget);
-        let commits = self.commits.clone();
-        let coalescer = self.coalescer.clone();
         let mut session = Session::new(config, seed).with_database(Box::new(move |startup| {
             let executor = open_pg_executor(
                 PgExecutorContext {
-                    database: &database,
+                    databases: &databases,
                     roles: &superusers,
                     time_zone: &time_zone,
                     budget,
-                    commits: Some(commits),
-                    coalescer: Some(coalescer),
                 },
                 startup,
                 process_id,

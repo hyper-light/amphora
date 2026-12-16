@@ -62,14 +62,21 @@ protocol 3.0 and 3.2 as PostgreSQL 19 does:
   NegotiateProtocolVersion listing them (`backend_startup.c:834`, `:883`). A startup length out of
   range closes the connection with nothing sent and is logged, as PostgreSQL logs it and closes
   (`backend_startup.c:566-571`, COMMERROR), so a client can't tell Amphora from PostgreSQL by it.
-- **The database a session names.** The server has one, `postgres`. It answers to that name and to the
-  session's role, which a client that names none asks for (the protocol's default, `backend_startup.c`,
-  and libpq's). Any other name is refused `3D000`, `database "x" does not exist`, and the connection
-  closed. It is refused where PostgreSQL's InitPostgres refuses it (`src/backend/utils/init/postinit.c`),
-  after the role is authenticated, so only a role that may log in learns which names exist. One
-  function opens every session, over TCP, a Unix socket or `--pg-shm`, standalone or replicated
-  (`listener::open_pg_executor`), and checks it there (W47B). Before, any name was served `postgres`'s
-  tables. A file served by `amphora postgres --database app.db` is no name a client may ask for.
+- **The database a session names.** `PgCatalog` (`postgres/catalog.rs`) keeps the control group's committed
+  database list (`epoch`, `BTreeMap<String, Arc<DatabaseRow>>`), where each `DatabaseRow` pairs a PostgreSQL
+  OID (`postgres` is OID `5`, `home: GroupId(1)`) with its home Raft `GroupId`, preferred leader `NodeId`,
+  explicit `DatabaseState` (`Creating`, `Ready`, `Dropping`), and an Option-B-ready `RangeMap` (empty in
+  Option A, meaning all tables reside at `home`). Node-side `PgDatabases` (`postgres/databases.rs`) holds the
+  `postgres` control database directly and tracks live sessions per database via RAII `DatabaseTarget` handles
+  (incrementing on login bind and decrementing on `Drop`). One unified path (`listener::open_pg_executor`,
+  shared by standalone `amphora postgres`, standalone `amphora start`, and replicated `amphora start` across
+  TCP, UDS, and `--pg-shm`) resolves `(startup.database, startup.user)` **once at login**, after the role is
+  authenticated (`InitPostgres`, `src/backend/utils/init/postinit.c`): exact database name match first, else
+  role-name default resolves to `postgres`, else fatal `3D000` (`database "x" does not exist`); `Creating`,
+  `Dropping`, or not-yet-open databases refuse fatal `57P03` (`cannot_connect_now`). Sessions query their bound
+  database via `SELECT current_database()` (`name` OID `19`) and the node's live catalog via
+  `pg_catalog.pg_database` (18 PostgreSQL 19 columns plus `psql` `\l` compatibility helpers). A file served by
+  `amphora postgres --database app.db` is no name a client may ask for.
 - **Authentication.** SCRAM-SHA-256 and SCRAM-SHA-256-PLUS (RFC 5802, RFC 7677), with channel
   binding `tls-server-end-point` (RFC 5929), the only type PostgreSQL uses
   (`src/backend/libpq/auth-scram.c:20-21`); the user name inside SCRAM ignored as PostgreSQL ignores
@@ -2378,6 +2385,17 @@ replication.md.
   - **10/10 exact parity** (`hist_rows == expected` up to `11,708,783` rows, `sum(abalance) == sum(delta)`), post-burst idle CPU **`0.000%`** on all 10 runs, Idle RSS @ 1M fds **`23.62 MiB`** (`< 25 MiB`, base `23.53 MiB`, `0.000%` idle CPU).
 
 **What would falsify it.** Any 65th–128th concurrent session losing `CreditLease` or `SpareTxn::Warm` in-place reuse (`w41b_dynamic_credit_lease_128_sessions_reuse_in_place`), any dynamic segment growth exceeding the shared memory budget or leaking bytes after drop, any `begin_with_scratch` sample at 128c, any PG 19 balance/row parity failure, or Idle RSS @ 1M fds `>= 25 MiB`.
+
+## Decision 48A-1: `PgCatalog`, `PgDatabases`, `pg_database`, `current_database()`, and Shared Multi-Group `postgres-raft.log` (W48A-1)
+
+**Decision.** Built the Option-B-ready multi-database foundations on one unified path across standalone and replicated modes (`R48 §4.1–4.2`, `§4.4`, `§4.6–4.7`):
+
+1. **Pure sans-IO catalog (`crates/amphora/src/postgres/catalog.rs`):** `PgCatalog { epoch, databases }` and `DatabaseRow { oid, name, owner, state, home, lead, ranges }` separate PostgreSQL database OIDs (`postgres` = OID `5`) from monotonic Raft `GroupId`s (`postgres` = `GroupId(1)`) and carry an Option-B-ready serializable `RangeMap` (empty in Option A = all tables at `home`). Pure `resolve_login(database, user)` resolves exact matches first, role-name defaults to `postgres`, unknown names to fatal `3D000`, and `Creating`/`Dropping` states to fatal `57P03`.
+2. **Node-side `PgDatabases` and RAII `DatabaseTarget` (`crates/amphora/src/postgres/databases.rs`, `daemon.rs`, `listener.rs`):** Replaced `DaemonContext`'s single `Option<PgRuntime>` and `Listener`'s standalone fields with `Arc<PgDatabases>` (`control` held directly for zero-map-lookup `postgres` logins, `catalog: RwLock<Arc<PgCatalog>>`, `open: RwLock<BTreeMap<GroupId, Arc<PgDatabase>>>`, and `shared_log: Option<SharedPgLog>` dropped last). Login resolves once in `open_pg_executor` (zero per-statement lookup overhead), binding an RAII `DatabaseTarget` held by `Executor` that keeps exact live session counts across disconnects and unwinds.
+3. **Dynamic `pg_catalog.pg_database` and `current_database()` (`postgres/catalog.rs`, `execute.rs`, `portal.rs`):** Rewrites `current_database()` (`name`, OID `19`), `pg_catalog.pg_database` / unqualified `pg_database` (18 PostgreSQL 19 `FormData_pg_database` columns sourced from the live `PgCatalog` snapshot), and `psql \l` helpers (`pg_get_userbyid`, `pg_encoding_to_char`, `array_to_string(datacl, ...)`, legacy `daticulocale`) in the parsed AST after reserved-name validation, gated by an O(1) keyword pre-filter so user OLTP statements incur zero AST traversal.
+4. **Shared multi-group `postgres-raft.log` (`database/replicated.rs`, `postgres/runtime.rs`):** `start_postgres` accepts `MemberOpen<'_>` directly; `SharedPgLog::open` reopens existing 1-group `Own` `postgres-raft.log` files in place with `max_groups = single_block_group_capacity(block)` (`(block - persist_len(0)) / PERSIST_GROUP_LEN` = `41` at 4 KiB blocks, `168` at 16 KiB blocks, derived from `hyper-log`'s persist-record layout with zero hardcoded constants) while keeping identical segment, cache, and `Waits::Never` settings (`docs/design/replication.md`).
+
+**What would falsify it.** Reopening an existing 1-group `Own` `postgres-raft.log` failing to recover Group 1 or admit Group 2 (`w48a_a_one_group_log_reopens_holding_more`), any session leak in `PgDatabase::sessions()` on disconnect/unwind, stale `pg_database` rows after a `PgCatalog` update, real `psql` failing `SELECT current_database();`, `SELECT oid, datname FROM pg_database;`, or `\l`, or any single-database throughput/flush/RSS regression.
 
 ## Choices for Ada
 

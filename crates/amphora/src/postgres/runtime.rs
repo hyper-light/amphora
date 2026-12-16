@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use amphora_api::replication::{Durability, QuorumPolicy, ReplicaConfig};
 use anyhow::{Context as _, anyhow};
 
+use crate::database::replicated::{MemberOpen, SharedPgLog};
 use crate::memory::{Budget, StorageMemory};
+use crate::postgres::catalog::CONTROL_GROUP_ID;
 use crate::postgres::coalesce::Coalescer;
 use crate::postgres::execute::{Committer, Database};
 use crate::replication::ReplicaHandle;
@@ -256,12 +258,16 @@ impl PgRuntime {
         })
     }
 
-    /// Opens a Raft-replicated PostgreSQL 19 database at `open.path` (`postgres.db`) +
-    /// `open.log_path` (`postgres-raft.log`) on the unified `Versioned` Raft `Machine`.
+    /// Opens a Raft-replicated PostgreSQL 19 control database (`postgres`, `GroupId(1)`) at
+    /// `open.path` (`postgres.db`) on a shared multi-group `open.log_path` (`postgres-raft.log`)
+    /// sized from its block-derived group capacity (`R48 §4.4`).
+    ///
     /// A standalone database's versioned storage at `open.path`, with no replication log beside it
     /// and no first image declared, is refused before anything is made, as
     /// `Database::open_replicated` refuses it (`database.rs`, the versioned path probe).
-    pub(crate) fn open_replicated(open: ReplicatedPgOpen<'_>) -> anyhow::Result<Self> {
+    pub(crate) fn open_replicated(
+        open: ReplicatedPgOpen<'_>,
+    ) -> anyhow::Result<(Self, SharedPgLog)> {
         validate_replicated_storage(open.path, open.log_path, open.config.bootstrap.is_some())?;
         let descriptor = crate::descriptors::process()
             .map_err(|e| anyhow!("postgres replica descriptor budget: {e}"))?
@@ -270,36 +276,49 @@ impl PgRuntime {
         let lock_file = crate::database::exclusive_file(open.path)
             .map_err(|e| anyhow!("locking postgres database {}: {e}", open.path.display()))?;
         let lease = crate::database::Owned::new(Arc::new(lock_file), descriptor, None);
-        let replica =
-            crate::database::replicated::start_postgres(crate::database::replicated::ReplicaOpen {
-                path: open.path,
-                log_path: open.log_path,
-                config: open.config,
-                durability: open.durability,
-                policy: open.policy,
-                lease,
-                until: open.until,
-            })
-            .map_err(|e| anyhow!("starting replicated postgres group: {e}"))?;
-        let db = Arc::new(
-            Database::from_replicated(
-                replica.clone(),
-                open.deadline,
-                Arc::new(StorageMemory(Arc::clone(open.budget))),
-            )
-            .with_context(|| {
-                format!(
-                    "opening replicated postgres database {}",
-                    open.path.display()
-                )
-            })?,
-        );
-        Ok(Self {
-            db,
-            commits: None,
-            coalescer: None,
-            replica: Some(replica),
-            require_tls: open.require_tls,
-        })
+        let shared_log = SharedPgLog::open(open.log_path, open.config.node_id)
+            .map_err(|e| anyhow!("opening shared postgres replication log: {e}"))?;
+        let replica = match crate::database::replicated::start_postgres(MemberOpen {
+            path: open.path,
+            log: shared_log.raft_log(CONTROL_GROUP_ID),
+            config: open.config,
+            durability: open.durability,
+            policy: open.policy,
+            lease,
+            until: open.until,
+        }) {
+            Ok(replica) => replica,
+            Err(err) => {
+                shared_log.cleanup_if_created(open.path);
+                return Err(anyhow!("starting replicated postgres group: {err}"));
+            }
+        };
+        let db = match Database::from_replicated(
+            replica.clone(),
+            open.deadline,
+            Arc::new(StorageMemory(Arc::clone(open.budget))),
+        ) {
+            Ok(db) => Arc::new(db),
+            Err(err) => {
+                drop(replica);
+                shared_log.cleanup_if_created(open.path);
+                return Err(err).with_context(|| {
+                    format!(
+                        "opening replicated postgres database {}",
+                        open.path.display()
+                    )
+                });
+            }
+        };
+        Ok((
+            Self {
+                db,
+                commits: None,
+                coalescer: None,
+                replica: Some(replica),
+                require_tls: open.require_tls,
+            },
+            shared_log,
+        ))
     }
 }

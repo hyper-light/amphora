@@ -6598,3 +6598,19 @@ Raw rows, scripts and logs: `~/.astack/amphora/logging/metrics/w46b_raft_wave_ov
   (`w46b_a_staged_wave_is_the_wave_checked_at_once`).
 - A floor that stays unproven, or a raise that waits, because its keeper wasn't told of a change
   (`every_falsifier_of_the_floor_holds_under_a_nemesis`).
+
+## Decision (W48A-1): `MemberOpen` and Shared Multi-Group `postgres-raft.log` (2026-12-16, CP-T1.8, R48 §4.4)
+
+### Decision
+
+`database::replicated::start_postgres` now accepts `MemberOpen<'_>` directly instead of restricting PostgreSQL replicas to `ReplicaOpen<'_>` (`RaftLog::Own`). `PgRuntime::open_replicated` opens `<data_dir>/postgres-raft.log` through `SharedPgLog::open` (`database/replicated.rs`) and claims the `postgres` control database as `GroupId(1)` (`CONTROL_GROUP_ID`) via `RaftLog::Shared`, storing the owning `SharedPgLog` inside `PgDatabases` (dropped last, after all hosted `PgDatabase` / `ReplicaHandle` instances release their group handles) so subsequent databases (`GroupId(2+)`) open on the exact same WAL with zero second flush.
+
+- **Block-derived multi-group capacity (no picked constants):** `hyper-log` places its two alternating persist records at offsets `0` and `persist_slot = align_up(persist_len(max_groups), block_size)`, where `persist_len(g) = PERSIST_HEADER_LEN + 4 + g * PERSIST_GROUP_LEN` (`48 + 97 * g` unsealed). `single_block_group_capacity(block)` derives `max_groups = (block - persist_len(0)) / PERSIST_GROUP_LEN` directly from `hyper_log::format` (`41` on 4 KiB blocks, `168` on 16 KiB blocks). Because `persist_len(1) = 145 <= persist_len(max_groups) <= block_size`, the second persist slot remains at exact offset `block_size`, so existing 1-group `Own` `postgres-raft.log` files reopen in place with zero migration copy.
+- **Identical single-database WAL settings:** `SharedPgLog` shares `pg_raft_log_config(max_groups)` with `open_own_log` (`segment_bytes = 64 MiB`, `max_segments = 16`, `group_bytes = 512 MiB`, `group_cache = log_memory()`, `waits = Waits::Never`, `queue_submissions = 16.max(max_groups)`), avoiding `SharedLogConfig`'s `Waits::Measured` defaults so single-database latency, throughput, and flushes/sec remain unchanged.
+- **Fail-closed storage validation & E2 cleanup:** `validate_replicated_storage` still runs before acquiring locks or opening `SharedPgLog`, refusing standalone versioned directories, dangling symlinks, unreadable directories, and populated legacy Store files. If `start_postgres` fails after `SharedPgLog::open` freshly created `postgres-raft.log`, `SharedPgLog::cleanup_if_created` removes the newly created file when no versioned directory was made, preserving E2 and folder cleanliness.
+
+### Falsified by
+
+- Reopening an existing 1-group `Own` `postgres-raft.log` as a shared multi-group log failing to recover Group 1 rows, commit new Group 1 writes, open/commit Group 2 on the same log, or survive a second reopen (`w48a_a_one_group_log_reopens_holding_more`).
+- `PgRuntime::open_replicated` adopting a standalone database directory or creating `postgres-raft.log` on a refused open (`a_replicated_group_refuses_a_standalone_database_and_leaves_its_folder_as_it_was`).
+- Any statistically significant single-database throughput, flush-rate, or RSS regression versus `prev-main-release/amphora`.

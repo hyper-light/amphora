@@ -49,12 +49,14 @@ use amphora_pg_parser::tree::{
     LockStrength, LockWait, Node, NodeId, TransactionStmtKind, Tree, Val,
 };
 
+use super::catalog::{POSTGRES_DB_NAME, PgCatalog, rewrite_catalog_queries};
 use super::coalesce::{
     CoalesceOutcome, CoalesceTicket, Coalescer, CoalescerInner, TableStaging, WaveKey, WaveSession,
     build_wave_key, check_table_eligibility, eligible_simple_insert_target, is_guc_sensitive_type,
     is_plain_single_row_insert_ast,
 };
 use super::copy::{CopyIn, Then};
+use super::databases::{DatabaseTarget, PgDatabases};
 use super::extended::{FormatSpec, Message, Object, Paired, Values};
 use super::portal::{
     AnyKeysScratch, Compiled, FusedInsertPlan, Keep, LoweredStmt, PairedKind, Portal, Portals,
@@ -2806,6 +2808,11 @@ pub struct Executor {
     replicated_deferred_out: ReplicatedDeferredOut,
     /// The Execute the open extended cycle can be run again by.
     replicated_lone: Option<LoneExecute>,
+    /// RAII binding to this session's target database (`R48 §4.2`), keeping exact live session
+    /// counts across disconnects and unwinds and supplying `current_database()`.
+    database_target: Option<DatabaseTarget>,
+    /// Node-wide database registry for dynamic `pg_catalog.pg_database` snapshots (`R48 §4.6`).
+    databases: Option<Arc<PgDatabases>>,
 }
 
 /// A Query's statements, the next one to run at `at`.
@@ -3006,8 +3013,76 @@ impl Executor {
             replicated_storage_gen: 0,
             replicated_deferred_out: ReplicatedDeferredOut::default(),
             replicated_lone: None,
+            database_target: None,
+            databases: None,
         }
         .at_level(Level::ReadCommitted)
+    }
+
+    /// Binds this session to `target` and `databases` once at login (`R48 §4.2`): holds the RAII
+    /// session counter for the lifetime of the executor and serves `current_database()` and
+    /// `pg_catalog.pg_database` dynamically.
+    #[must_use]
+    pub(crate) fn with_database(
+        mut self,
+        target: DatabaseTarget,
+        databases: Arc<PgDatabases>,
+    ) -> Self {
+        self.database_target = Some(target);
+        self.databases = Some(databases);
+        self
+    }
+
+    /// Canonical name of the database bound to this session (`current_database()`).
+    pub(super) fn session_database_name(&self) -> &str {
+        self.database_target
+            .as_ref()
+            .map_or(POSTGRES_DB_NAME, DatabaseTarget::name)
+    }
+
+    /// Live [`PgCatalog`] snapshot for `pg_catalog.pg_database` queries.
+    pub(super) fn catalog_snapshot(&self) -> Arc<PgCatalog> {
+        self.databases.as_ref().map_or_else(
+            || Arc::new(PgCatalog::initial(crate::reshard::NodeId(1))),
+            |dbs| dbs.catalog(),
+        )
+    }
+
+    /// Whether a user table in any schema ahead of `pg_catalog` on `self.path` shadows
+    /// unqualified `pg_database`.
+    fn shadows_pg_database(&self) -> bool {
+        for ns in self.path.namespaces(amphora_pg_catalog::Kind::Relation) {
+            if ns == PG_CATALOG_NAMESPACE {
+                return false;
+            }
+            if self.catalog.relation(ns, "pg_database").is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Rewrites `current_database()` and `pg_catalog.pg_database` references in `tree` for
+    /// statement `id` against this session's bound database name and live [`PgCatalog`].
+    pub(super) fn rewrite_catalog_stmt(
+        &self,
+        sql: &str,
+        tree: &mut Tree,
+        id: NodeId,
+    ) -> Result<(), PgError> {
+        if !super::catalog::may_need_catalog_rewrite(sql) {
+            return Ok(());
+        }
+        let catalog = self.catalog_snapshot();
+        rewrite_catalog_queries(
+            sql,
+            tree,
+            id,
+            self.session_database_name(),
+            &catalog,
+            || self.shadows_pg_database(),
+        )
+        .map_err(|_| internal("a parse tree node is missing"))
     }
 
     pub(super) fn conn(&self) -> Result<&Arc<Connection>, PgError> {
@@ -5937,6 +6012,12 @@ impl Executor {
                     }
                     // exec_simple_query runs each statement in the unnamed portal.
                     self.close_portal("");
+                    if self.block != Block::Failed
+                        && super::catalog::may_need_catalog_rewrite(&query.sql)
+                    {
+                        refuse_reserved_amphora_names(&query.tree, id)?;
+                        self.rewrite_catalog_stmt(&query.sql, &mut query.tree, id)?;
+                    }
                     self.statement(&query.sql, &query.tree, id, out)?;
                 }
             }
@@ -7049,13 +7130,14 @@ impl Executor {
         if self.block == Block::Started {
             self.start_command()?;
         }
-        let flow = match gram::parse(sql.as_bytes()) {
+        let normalized = super::catalog::normalize_pg_database_alias(sql);
+        let flow = match gram::parse(normalized.as_bytes()) {
             Ok((tree, statements)) => {
                 if statements.is_empty() {
                     wire::message(out, b'I', |_| {})?;
                 }
                 let query = Query {
-                    sql: sql.to_owned(),
+                    sql: normalized.into_owned(),
                     tree,
                     statements,
                     at: 0,
@@ -10924,17 +11006,22 @@ mod tests {
             flow = exec.finish_commit(&mut out).unwrap();
         }
         assert_eq!(flow, Flow::Done, "{sql}");
-        assert_eq!(sqlstates(&out), Vec::<String>::new(), "{sql}");
+        assert_eq!(
+            sqlstates(&out),
+            Vec::<String>::new(),
+            "{sql} -> {}",
+            String::from_utf8_lossy(&out)
+        );
         out
     }
 
     /// A replicated group of one voter under `dir`, leading, and two sessions on it.
-    fn replicated_pair(dir: &std::path::Path) -> (super::super::runtime::PgRuntime, [Executor; 2]) {
-        use super::super::runtime::{PgRuntime, ReplicatedPgOpen};
+    fn replicated_pair(dir: &std::path::Path) -> (Arc<PgDatabases>, [Executor; 2]) {
+        use super::super::runtime::ReplicatedPgOpen;
         use amphora_api::replication::{Durability, QuorumPolicy, ReplicaConfig};
 
         let until = Instant::now() + Duration::from_secs(15);
-        let runtime = PgRuntime::open_replicated(ReplicatedPgOpen {
+        let dbs = PgDatabases::open_replicated(ReplicatedPgOpen {
             path: &dir.join("postgres.db"),
             log_path: &dir.join("postgres-raft.log"),
             config: ReplicaConfig {
@@ -10951,6 +11038,7 @@ mod tests {
             until,
         })
         .unwrap();
+        let runtime = dbs.control().home();
         let replica = runtime.replica.as_ref().unwrap();
         replica.wait_leader(0, until).unwrap();
         let sessions = [1, 2].map(|pid| {
@@ -10958,9 +11046,13 @@ mod tests {
                 name: "alice",
                 superuser: true,
             };
-            runtime.db.session(role, "UTC", pid).unwrap()
+            runtime
+                .db
+                .session(role, "UTC", pid)
+                .unwrap()
+                .with_database(dbs.control().bind(), Arc::clone(&dbs))
         });
-        (runtime, sessions)
+        (dbs, sessions)
     }
 
     /// CP-T1.8 (AC-T1.8.5; replication.md, "Decision (W38A)"): a transaction standing at an older
@@ -10996,7 +11088,14 @@ mod tests {
         ran(&mut other, "UPDATE counted SET n = n + 1 WHERE id = 2");
         ran(&mut behind, "ROLLBACK");
 
-        let status = runtime.replica.as_ref().unwrap().status().unwrap();
+        let status = runtime
+            .control()
+            .home()
+            .replica
+            .as_ref()
+            .unwrap()
+            .status()
+            .unwrap();
         assert_eq!((status.leader, status.fenced), (1, None));
         let rows = ran(&mut other, "SELECT n FROM counted ORDER BY id");
         assert_eq!(
@@ -11019,7 +11118,10 @@ mod tests {
             lifecycle: Arc::new(crate::lifecycle::Lifecycle::new()),
             metrics: Arc::new(DaemonMetrics::new()),
             budget: crate::memory::process(),
-            replica: Some(vec![("postgres", runtime.replica.clone().unwrap())]),
+            replica: Some(vec![(
+                "postgres",
+                runtime.control().home().replica.clone().unwrap(),
+            )]),
         });
         let commits = |quorum: &str| -> u64 {
             let series =
@@ -11137,7 +11239,7 @@ mod tests {
         let log_path = dir.path().join("postgres-raft.log");
         let budget = crate::memory::process();
         let until = Instant::now() + Duration::from_secs(15);
-        let runtime = PgRuntime::open_replicated(ReplicatedPgOpen {
+        let (runtime, _shared_log) = PgRuntime::open_replicated(ReplicatedPgOpen {
             path: &db_path,
             log_path: &log_path,
             config: ReplicaConfig {
@@ -11173,7 +11275,12 @@ mod tests {
             let first = exec.simple_query(sql, &mut out).unwrap();
             let final_flow = settle(exec, first, &mut out);
             assert_eq!(final_flow, Flow::Done, "{sql}");
-            assert_eq!(sqlstates(&out), Vec::<String>::new(), "{sql}");
+            assert_eq!(
+                sqlstates(&out),
+                Vec::<String>::new(),
+                "{sql} -> {}",
+                String::from_utf8_lossy(&out)
+            );
             (first, out)
         };
         let run_extended = |exec: &mut Executor, tag: u8, body: &[u8]| -> (Flow, Vec<u8>) {
@@ -11392,7 +11499,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let budget = crate::memory::process();
         let until = Instant::now() + Duration::from_secs(15);
-        let runtime = PgRuntime::open_replicated(ReplicatedPgOpen {
+        let (runtime, _shared_log) = PgRuntime::open_replicated(ReplicatedPgOpen {
             path: &dir.path().join("postgres.db"),
             log_path: &dir.path().join("postgres-raft.log"),
             config: ReplicaConfig {
@@ -11426,7 +11533,12 @@ mod tests {
             let mut out = Vec::new();
             let flow = exec.simple_query(sql, &mut out).unwrap();
             assert_eq!(settle(exec, flow, &mut out), Flow::Done, "{sql}");
-            assert_eq!(sqlstates(&out), Vec::<String>::new(), "{sql}");
+            assert_eq!(
+                sqlstates(&out),
+                Vec::<String>::new(),
+                "{sql} -> {}",
+                String::from_utf8_lossy(&out)
+            );
             out
         };
         let extended = |exec: &mut Executor, tag: u8, body: &[u8]| -> Flow {
@@ -11493,5 +11605,254 @@ mod tests {
 
         let seen = simple(&mut reader, "SELECT v FROM seen WHERE id = 1");
         assert_eq!(first_columns(&seen), vec![Some("11".to_owned())]);
+    }
+
+    /// W48A-1 Step 3 (`R48 §4.6`): `current_database()`, `pg_catalog.pg_database` (qualified and
+    /// unqualified), dynamic `PgCatalog` updates, `SELECT *`, `psql` 16/19 `\l` queries, and
+    /// extended protocol `Parse`/`Describe`/`Bind`/`Execute` all return exact PG 19 types and rows.
+    #[test]
+    fn w48a_1_current_database_and_pg_database_dynamic_catalog_and_psql_l() {
+        use super::super::catalog::{DatabaseRow, DatabaseState, PG_DATABASE_COLUMNS, RangeMap};
+        use super::super::databases::PgDatabase;
+        use super::super::runtime::PgRuntime;
+        use crate::reshard::{GroupId, NodeId};
+
+        fn parse_row_desc(wire: &[u8]) -> Vec<(String, u32)> {
+            let mut cols = Vec::new();
+            let mut pos = 0usize;
+            while pos + 5 <= wire.len() {
+                let tag = wire[pos];
+                let len = u32::from_be_bytes(wire[pos + 1..pos + 5].try_into().unwrap()) as usize;
+                let body = &wire[pos + 5..pos + 1 + len];
+                pos += 1 + len;
+                if tag == b'T' {
+                    let count = u16::from_be_bytes(body[0..2].try_into().unwrap()) as usize;
+                    let mut p = 2usize;
+                    for _ in 0..count {
+                        let nul = body[p..].iter().position(|&b| b == 0).unwrap();
+                        let name = String::from_utf8(body[p..p + nul].to_vec()).unwrap();
+                        p += nul + 1;
+                        // rel_oid (4) + attnum (2) + type_oid (4) + type_size (2) + typmod (4) + fmt (2)
+                        let type_oid = u32::from_be_bytes(body[p + 6..p + 10].try_into().unwrap());
+                        p += 18;
+                        cols.push((name, type_oid));
+                    }
+                }
+            }
+            cols
+        }
+
+        fn parse_data_rows(wire: &[u8]) -> Vec<Vec<Option<String>>> {
+            let mut rows = Vec::new();
+            let mut pos = 0usize;
+            while pos + 5 <= wire.len() {
+                let tag = wire[pos];
+                let len = u32::from_be_bytes(wire[pos + 1..pos + 5].try_into().unwrap()) as usize;
+                let body = &wire[pos + 5..pos + 1 + len];
+                pos += 1 + len;
+                assert_ne!(
+                    tag,
+                    b'E',
+                    "unexpected ErrorResponse: {}",
+                    String::from_utf8_lossy(body)
+                );
+                if tag == b'D' {
+                    let count = u16::from_be_bytes(body[0..2].try_into().unwrap()) as usize;
+                    let mut p = 2usize;
+                    let mut row = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let flen = i32::from_be_bytes(body[p..p + 4].try_into().unwrap());
+                        p += 4;
+                        if flen < 0 {
+                            row.push(None);
+                        } else {
+                            let n = usize::try_from(flen).unwrap();
+                            row.push(Some(String::from_utf8(body[p..p + n].to_vec()).unwrap()));
+                            p += n;
+                        }
+                    }
+                    rows.push(row);
+                }
+            }
+            rows
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let budget = crate::memory::process();
+        let rt = PgRuntime::open(&dir.path().join("postgres.db"), &budget, 4, false).unwrap();
+        let dbs = PgDatabases::standalone(rt);
+        let role = SessionRole {
+            name: "postgres",
+            superuser: true,
+        };
+        let target = dbs.bind_login("postgres", "postgres").unwrap();
+        let mut exec = dbs
+            .control()
+            .home()
+            .db
+            .session(role, "UTC", 1)
+            .unwrap()
+            .with_database(target, Arc::clone(&dbs));
+
+        // 1. current_database() — bare, schema-qualified, aliased, exact `name` OID 19.
+        let out = ran(&mut exec, "SELECT current_database()");
+        assert_eq!(
+            parse_row_desc(&out),
+            vec![("current_database".to_owned(), 19)]
+        );
+        assert_eq!(
+            parse_data_rows(&out),
+            vec![vec![Some("postgres".to_owned())]]
+        );
+
+        let out = ran(&mut exec, "SELECT pg_catalog.current_database() AS db");
+        assert_eq!(parse_row_desc(&out), vec![("db".to_owned(), 19)]);
+        assert_eq!(
+            parse_data_rows(&out),
+            vec![vec![Some("postgres".to_owned())]]
+        );
+
+        // 2. pg_database — qualified, unqualified, and SELECT * (all 18 PG 19 columns).
+        let out = ran(&mut exec, "SELECT oid, datname FROM pg_database");
+        assert_eq!(
+            parse_data_rows(&out),
+            vec![vec![Some("5".to_owned()), Some("postgres".to_owned())]]
+        );
+
+        let out = ran(&mut exec, "SELECT * FROM pg_catalog.pg_database");
+        let desc = parse_row_desc(&out);
+        let col_names: Vec<&str> = desc.iter().map(|(n, _)| n.as_str()).collect();
+        let expected_names: Vec<&str> = PG_DATABASE_COLUMNS.iter().map(|c| c.name).collect();
+        assert_eq!(col_names, expected_names);
+        assert_eq!(parse_data_rows(&out).len(), 1);
+
+        // 3. Dynamic PgCatalog update: adding `app` (Ready) and `old` (Dropping) shows immediately.
+        let mut next = (*dbs.catalog()).clone();
+        next.epoch = 1;
+        let app_row = Arc::new(DatabaseRow {
+            oid: 16384,
+            name: "app".to_owned(),
+            owner: "alice".to_owned(),
+            state: DatabaseState::Ready,
+            home: GroupId(2),
+            lead: NodeId(1),
+            ranges: RangeMap::default(),
+        });
+        next.databases
+            .insert("app".to_owned(), Arc::clone(&app_row));
+        next.databases.insert(
+            "old".to_owned(),
+            Arc::new(DatabaseRow {
+                oid: 16385,
+                name: "old".to_owned(),
+                owner: "postgres".to_owned(),
+                state: DatabaseState::Dropping {
+                    op: 9,
+                    force: false,
+                },
+                home: GroupId(3),
+                lead: NodeId(1),
+                ranges: RangeMap::default(),
+            }),
+        );
+        dbs.set_catalog(Arc::new(next));
+
+        let out = ran(
+            &mut exec,
+            "SELECT oid, datname, datallowconn, datconnlimit FROM pg_catalog.pg_database ORDER BY oid",
+        );
+        assert_eq!(
+            parse_data_rows(&out),
+            vec![
+                vec![
+                    Some("5".to_owned()),
+                    Some("postgres".to_owned()),
+                    Some("t".to_owned()),
+                    Some("-1".to_owned()),
+                ],
+                vec![
+                    Some("16384".to_owned()),
+                    Some("app".to_owned()),
+                    Some("t".to_owned()),
+                    Some("-1".to_owned()),
+                ],
+                vec![
+                    Some("16385".to_owned()),
+                    Some("old".to_owned()),
+                    Some("f".to_owned()),
+                    Some("-2".to_owned()),
+                ],
+            ]
+        );
+
+        // 4. Session bound to `app` reports `app` from `current_database()`.
+        let app_rt = PgRuntime::open(&dir.path().join("app.db"), &budget, 4, false).unwrap();
+        dbs.register_open(PgDatabase::new(app_row, app_rt));
+        let app_target = dbs.bind_login("app", "alice").unwrap();
+        let mut app_exec = app_target
+            .home()
+            .db
+            .session(role, "UTC", 2)
+            .unwrap()
+            .with_database(app_target, Arc::clone(&dbs));
+        let out = ran(
+            &mut app_exec,
+            "SELECT current_database(), oid FROM pg_database WHERE datname = current_database()",
+        );
+        assert_eq!(
+            parse_data_rows(&out),
+            vec![vec![Some("app".to_owned()), Some("16384".to_owned())]]
+        );
+
+        // 5. Exact psql 16.14 `\l` query (with daticulocale) AND psql 19 `\l` query (with datlocale).
+        let psql16_l = "\
+SELECT
+  d.datname as \"Name\",
+  pg_catalog.pg_get_userbyid(d.datdba) as \"Owner\",
+  pg_catalog.pg_encoding_to_char(d.encoding) as \"Encoding\",
+  CASE d.datlocprovider WHEN 'c' THEN 'libc' WHEN 'i' THEN 'icu' END AS \"Locale Provider\",
+  d.datcollate as \"Collate\",
+  d.datctype as \"Ctype\",
+  d.daticulocale as \"ICU Locale\",
+  d.daticurules as \"ICU Rules\",
+  pg_catalog.array_to_string(d.datacl, E'\\n') AS \"Access privileges\"
+FROM pg_catalog.pg_database d
+ORDER BY 1";
+        let rows16 = parse_data_rows(&ran(&mut exec, psql16_l));
+        assert_eq!(rows16.len(), 3);
+        assert_eq!(rows16[0][0].as_deref(), Some("app"));
+        assert_eq!(rows16[0][1].as_deref(), Some("alice"));
+        assert_eq!(rows16[0][2].as_deref(), Some("UTF8"));
+        assert_eq!(rows16[0][3].as_deref(), Some("libc"));
+        assert_eq!(rows16[2][0].as_deref(), Some("postgres"));
+        assert_eq!(rows16[2][1].as_deref(), Some("postgres"));
+
+        let psql19_l = psql16_l.replace(
+            "d.daticulocale as \"ICU Locale\"",
+            "d.datlocale as \"Locale\"",
+        );
+        let rows19 = parse_data_rows(&ran(&mut exec, &psql19_l));
+        assert_eq!(rows19, rows16);
+
+        // 6. Extended protocol Parse/Describe/Bind/Execute on `current_database()`.
+        let mut ext_out = Vec::new();
+        let parse_body = [b"".as_slice(), b"\0SELECT current_database()\0\0\0"].concat();
+        let msg = super::super::extended::Message::read(b'P', &parse_body).unwrap();
+        assert_eq!(exec.extended(msg, &mut ext_out).unwrap(), Flow::Done);
+        let msg = super::super::extended::Message::read(b'D', b"S\0").unwrap();
+        assert_eq!(exec.extended(msg, &mut ext_out).unwrap(), Flow::Done);
+        let msg = super::super::extended::Message::read(b'B', b"\0\0\0\0\0\0\0\0").unwrap();
+        assert_eq!(exec.extended(msg, &mut ext_out).unwrap(), Flow::Done);
+        let msg = super::super::extended::Message::read(b'E', b"\0\0\0\0\0").unwrap();
+        assert_eq!(exec.extended(msg, &mut ext_out).unwrap(), Flow::Done);
+        assert_eq!(exec.sync(&mut ext_out).unwrap(), Flow::Done);
+        assert_eq!(
+            parse_row_desc(&ext_out),
+            vec![("current_database".to_owned(), 19)]
+        );
+        assert_eq!(
+            parse_data_rows(&ext_out),
+            vec![vec![Some("postgres".to_owned())]]
+        );
     }
 }

@@ -4411,11 +4411,12 @@ pub(super) fn start_member(open: MemberOpen<'_>, changed: Arc<Changed>) -> Resul
     Ok(client)
 }
 
-/// Starts a dedicated Raft-replicated PostgreSQL 19 `Versioned` replica group on `open.path`
-/// (`postgres.db`) + `open.log_path` (`postgres-raft.log`).
-pub(crate) fn start_postgres(open: ReplicaOpen<'_>) -> Result<ReplicaHandle, Refusal> {
+/// Starts a Raft-replicated PostgreSQL 19 `Versioned` replica group on `open.path` and `open.log`
+/// (`MemberOpen`, `R48 §4.4`): either its own log or a group on the node's shared multi-group
+/// `postgres-raft.log`.
+pub(crate) fn start_postgres(open: MemberOpen<'_>) -> Result<ReplicaHandle, Refusal> {
     let (client, mut actor, receiver) = open_with_dialect(
-        open.into(),
+        open,
         Arc::new(Changed::default()),
         Arc::new(Instant::now),
         Arc::new(hyper_rt::machine::clock::shard_clock_ns),
@@ -5106,16 +5107,34 @@ fn log_memory() -> u64 {
     64 << 20
 }
 
-/// A member's own log on `file`, made or recovered, and its one group claimed.
-fn open_own_log<F: BlockFile + 'static>(
-    file: F,
-    node_id: u64,
-    durable_index: u64,
-) -> Result<(hyper_log::Log<F>, GroupStore<F>), Refusal> {
-    let log_config = hyper_log::Config {
+/// Maximum number of groups whose persist record fits inside one `block_bytes` persist slot
+/// without moving the second persist record's file offset (`R48 §4.4`, `no-picked-constants`):
+/// `41` at 4 KiB blocks, `168` at 16 KiB blocks, derived directly from `hyper-log`'s layout
+/// constants (`format::persist_len(0)` and `format::PERSIST_GROUP_LEN`).
+pub(crate) fn single_block_group_capacity(block_bytes: usize) -> Result<usize, Refusal> {
+    let base = hyper_log::format::persist_len(0)
+        .ok_or_else(|| fenced("hyper-log persist header length overflow"))?;
+    let room = block_bytes
+        .checked_sub(base)
+        .ok_or_else(|| fenced("block size smaller than hyper-log persist header"))?;
+    let capacity = room
+        .checked_div(hyper_log::format::PERSIST_GROUP_LEN)
+        .unwrap_or(0);
+    if capacity == 0 {
+        return Err(fenced("block size holds zero hyper-log groups"));
+    }
+    Ok(capacity)
+}
+
+/// Replication log configuration shared by `open_own_log` (`max_groups = 1`) and
+/// [`SharedPgLog`] (`max_groups = single_block_group_capacity(block)`), keeping identical segment,
+/// retention, cache, and `Waits::Never` settings so single-database latency and flushes stay
+/// unchanged (`R48 §4.4`).
+fn pg_raft_log_config(max_groups: usize) -> Result<hyper_log::Config, Refusal> {
+    Ok(hyper_log::Config {
         segment_bytes: 64 << 20,
         max_segments: 16,
-        max_groups: 1,
+        max_groups,
         group_entries: retained_entries(log_memory())?,
         // A 256 MiB seed needs its chunk envelopes and election/configuration entries too.
         // 512 MiB payload admission stays below the 16 x 64 MiB segment ring (plus fixed
@@ -5123,9 +5142,114 @@ fn open_own_log<F: BlockFile + 'static>(
         // seven remain, including hyper-log's final segment reserved for making room.
         group_bytes: 512 << 20,
         group_cache: log_memory(),
-        queue_submissions: 16,
+        queue_submissions: 16usize.max(max_groups),
         waits: hyper_log::Waits::Never,
-    };
+    })
+}
+
+/// Process-unique incarnation counter for openings of [`SharedPgLog`].
+static PG_LOG_INCARNATIONS: AtomicU64 = AtomicU64::new(1);
+
+/// Node-owned shared multi-group `postgres-raft.log` (`R48 §4.4`).
+///
+/// Opens or reopens `postgres-raft.log` with capacity derived from its block size so existing
+/// single-group `Own` logs reopen in place with zero copy, and subsequent databases (`GroupId(2+)`)
+/// open on the exact same WAL with zero second flush.
+pub(crate) struct SharedPgLog {
+    path: PathBuf,
+    opener: hyper_log::LogOpener<LogDevice>,
+    incarnation: u64,
+    max_groups: usize,
+    created: bool,
+    log: Option<hyper_log::Log<LogDevice>>,
+    _lease: File,
+}
+
+impl SharedPgLog {
+    /// Opens or creates the shared PostgreSQL Raft log at `log_path` for `node_id`.
+    pub(crate) fn open(log_path: &Path, node_id: u64) -> Result<Self, Refusal> {
+        let path = crate::database::resolved_path(log_path)?;
+        let lease = crate::database::exclusive_file(&path)?;
+        let made = log_made_before_machine(&path)?;
+        let created = matches!(made, ReplicaLog::Made);
+        let file = log_device(&path, false)?;
+        let block = BlockFile::layout_block(&file).get();
+        let max_groups = single_block_group_capacity(block)?;
+        let log_config = pg_raft_log_config(max_groups)?;
+        let len = file.len().map_err(unavailable)?;
+        let log = if len == 0 {
+            let log = hyper_log::Log::create(file, log_config, u128::from(node_id))
+                .map_err(unavailable)?;
+            sync_folder_of(&path)?;
+            log
+        } else {
+            let (log, recovery) =
+                hyper_log::Log::open(file, log_config, u128::from(node_id)).map_err(unavailable)?;
+            if !recovery.damaged.is_empty() {
+                return Err(fenced("replication log recovery found acknowledged damage"));
+            }
+            if !recovery.restored.is_empty() || recovery.frames > 0 {
+                tracing::info!(
+                    target: "amphora.replication",
+                    event = "log.recovered",
+                    node_id,
+                    frames = recovery.frames,
+                    restored = recovery.restored.len(),
+                    max_groups,
+                    "recovered shared PostgreSQL replication WAL on open"
+                );
+            }
+            log
+        };
+        let opener = log.opener();
+        let incarnation = PG_LOG_INCARNATIONS.fetch_add(1, Ordering::Relaxed);
+        Ok(Self {
+            path,
+            opener,
+            incarnation,
+            max_groups,
+            created,
+            log: Some(log),
+            _lease: lease,
+        })
+    }
+
+    /// Returns the [`RaftLog::Shared`] descriptor for opening `group` on this log.
+    pub(crate) fn raft_log(&self, group: crate::reshard::GroupId) -> RaftLog<'_> {
+        RaftLog::Shared {
+            path: &self.path,
+            opener: &self.opener,
+            group: u128::from(group.0),
+            incarnation: self.incarnation,
+        }
+    }
+
+    /// Maximum number of groups this log's block size admits without layout change.
+    #[must_use]
+    pub(crate) fn max_groups(&self) -> usize {
+        self.max_groups
+    }
+
+    /// Removes a freshly created log file when opening its first group failed before creating
+    /// versioned storage, matching `Opening::Own`'s E2 cleanup invariant.
+    pub(crate) fn cleanup_if_created(mut self, control_path: &Path) {
+        if let Some(log) = self.log.take() {
+            let _ = log.close();
+        }
+        if self.created && !versioned_storage_present(control_path).unwrap_or(true) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = sync_folder_of(&self.path);
+        }
+    }
+}
+
+/// A member's own log on `file`, made or recovered, and its one group claimed.
+fn open_own_log<F: BlockFile + 'static>(
+    file: F,
+    node_id: u64,
+    durable_index: u64,
+) -> Result<(hyper_log::Log<F>, GroupStore<F>), Refusal> {
+    let log_config = pg_raft_log_config(1)?;
     let log = if file.len().map_err(unavailable)? == 0 {
         if durable_index != 0 {
             return Err(fenced("state exists but its replication log is missing"));
@@ -35324,5 +35448,390 @@ mod tests {
         assert_eq!(rows, i64::try_from(WRITES).unwrap() + 1);
         driven.drain(&mut pump);
         pump.finish();
+    }
+
+    /// W48A-1 Step 0 (`R48 §8` #3, `R48 §4.4`): a 1-group `postgres-raft.log` created with
+    /// `RaftLog::Own` (`max_groups: 1`) reopens cleanly via multi-group shared open with capacity
+    /// derived from `hyper-log`'s persist-record layout (`(block - persist_len(0)) / PERSIST_GROUP_LEN`),
+    /// recovers Group 1 (`postgres`) rows intact, commits new writes in Group 1, opens Group 2 on
+    /// the exact same shared log, commits in Group 2, and survives another reopen with both groups
+    /// and all committed rows intact.
+    #[test]
+    fn w48a_a_one_group_log_reopens_holding_more() {
+        use crate::postgres::execute::{Database as PgDatabase, SessionRole};
+        use crate::postgres::session::{Flow, Statements};
+        use hyper_block::block::BlockFile as _;
+
+        struct ThreadWake(std::thread::Thread);
+        impl std::task::Wake for ThreadWake {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        fn run_sql(exec: &mut crate::postgres::execute::Executor, sql: &str) -> Vec<Vec<String>> {
+            let mut out = Vec::new();
+            let mut flow = exec.simple_query(sql, &mut out).unwrap();
+            let waker = std::task::Waker::from(Arc::new(ThreadWake(std::thread::current())));
+            let mut cx = std::task::Context::from_waker(&waker);
+            while matches!(flow, Flow::Committing) {
+                while exec.poll_commit(&mut cx).is_pending() {
+                    std::thread::park_timeout(Duration::from_millis(20));
+                }
+                flow = exec.finish_commit(&mut out).unwrap();
+            }
+            assert!(
+                matches!(flow, Flow::Done),
+                "SQL `{sql}` ended with unexpected flow {flow:?}"
+            );
+            let mut rows = Vec::new();
+            let mut pos = 0usize;
+            while pos < out.len() {
+                let tag = out[pos];
+                let len = u32::from_be_bytes(out[pos + 1..pos + 5].try_into().unwrap()) as usize;
+                let body = &out[pos + 5..pos + 1 + len];
+                pos += 1 + len;
+                assert_ne!(
+                    tag,
+                    b'E',
+                    "SQL `{sql}` returned ErrorResponse: {}",
+                    String::from_utf8_lossy(body)
+                );
+                if tag == b'D' {
+                    let ncols = u16::from_be_bytes(body[0..2].try_into().unwrap()) as usize;
+                    let mut p = 2usize;
+                    let mut row = Vec::with_capacity(ncols);
+                    for _ in 0..ncols {
+                        let flen = i32::from_be_bytes(body[p..p + 4].try_into().unwrap());
+                        p += 4;
+                        if flen < 0 {
+                            row.push("NULL".to_owned());
+                        } else {
+                            let n = usize::try_from(flen).unwrap();
+                            row.push(String::from_utf8(body[p..p + n].to_vec()).unwrap());
+                            p += n;
+                        }
+                    }
+                    rows.push(row);
+                }
+            }
+            rows
+        }
+
+        fn open_pg_member(
+            open: MemberOpen<'_>,
+            deadline: Duration,
+        ) -> (ReplicaHandle, Arc<PgDatabase>, std::thread::JoinHandle<()>) {
+            let (client, mut actor, receiver) = open_with_dialect(
+                open,
+                Arc::new(Changed::default()),
+                Arc::new(Instant::now),
+                Arc::new(hyper_rt::machine::clock::shard_clock_ns),
+                crate::db::MachineDialect::Postgres,
+            )
+            .unwrap();
+            let join = std::thread::Builder::new()
+                .name("w48a-step0-pg".into())
+                .spawn(move || actor.run(receiver))
+                .unwrap();
+            let handle = client.handle();
+            drop(client);
+            let db = Arc::new(
+                PgDatabase::from_replicated(
+                    handle.clone(),
+                    deadline,
+                    Arc::new(crate::memory::StorageMemory(crate::memory::process())),
+                )
+                .unwrap(),
+            );
+            handle
+                .wait_leader(0, Instant::now() + Duration::from_secs(10))
+                .unwrap();
+            (handle, db, join)
+        }
+
+        fn open_shared_pg_log(log_path: &Path, node_id: u64) -> (hyper_log::Log<LogDevice>, usize) {
+            let file = log_device(log_path, false).unwrap();
+            let block = file.layout_block().get();
+            let base = hyper_log::format::persist_len(0).unwrap();
+            let max_groups = (block - base) / hyper_log::format::PERSIST_GROUP_LEN;
+            assert!(
+                max_groups >= 2,
+                "derived max_groups={max_groups} for block={block}"
+            );
+            assert!(
+                hyper_log::format::persist_len(max_groups).unwrap() <= block
+                    && hyper_log::format::persist_len(max_groups + 1).unwrap() > block,
+                "max_groups={max_groups} must be the exact single-block persist capacity for block={block}"
+            );
+            if block == 4096 {
+                assert_eq!(max_groups, 41);
+            } else if block == 16384 {
+                assert_eq!(max_groups, 168);
+            }
+            let cfg = hyper_log::Config {
+                segment_bytes: 64 << 20,
+                max_segments: 16,
+                max_groups,
+                group_entries: retained_entries(log_memory()).unwrap(),
+                group_bytes: 512 << 20,
+                group_cache: log_memory(),
+                queue_submissions: 16,
+                waits: hyper_log::Waits::Never,
+            };
+            let (log, recovery) = hyper_log::Log::open(file, cfg, u128::from(node_id)).unwrap();
+            assert!(
+                recovery.damaged.is_empty(),
+                "shared reopen found damaged groups: {:?}",
+                recovery.damaged
+            );
+            (log, max_groups)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pg1_path = dir.path().join("postgres.db");
+        let pg2_dir = dir.path().join("pg").join("2");
+        std::fs::create_dir_all(&pg2_dir).unwrap();
+        let pg2_path = pg2_dir.join("db");
+        let log_path = dir.path().join("postgres-raft.log");
+        let deadline = Duration::from_secs(10);
+        let cfg = || ReplicaConfig {
+            node_id: 1,
+            voters: vec![1],
+            learners: Vec::new(),
+            bootstrap: None,
+        };
+        let role = SessionRole {
+            name: "postgres",
+            superuser: true,
+        };
+
+        // Phase 1: create Group 1 (`postgres`) with the existing single-group `Own` log format.
+        {
+            let lease_file = crate::database::exclusive_file(&pg1_path).unwrap();
+            let lease = Owned::unbudgeted(Arc::new(lease_file), None);
+            let (handle, db, join) = open_pg_member(
+                ReplicaOpen {
+                    path: &pg1_path,
+                    log_path: &log_path,
+                    config: cfg(),
+                    durability: Durability::Persisted,
+                    policy: QuorumPolicy::default(),
+                    lease,
+                    until: Instant::now() + deadline,
+                }
+                .into(),
+                deadline,
+            );
+            let mut exec = db.session(role, "UTC", 1).unwrap();
+            run_sql(
+                &mut exec,
+                "CREATE TABLE t1 (id integer NOT NULL, v text); ALTER TABLE t1 ADD PRIMARY KEY (id)",
+            );
+            run_sql(
+                &mut exec,
+                "INSERT INTO t1 VALUES (1, 'before'), (2, 'own-log')",
+            );
+            assert_eq!(
+                run_sql(&mut exec, "SELECT id, v FROM t1 ORDER BY id"),
+                vec![
+                    vec!["1".to_owned(), "before".to_owned()],
+                    vec!["2".to_owned(), "own-log".to_owned()],
+                ]
+            );
+            drop(exec);
+            handle.settle(Instant::now() + deadline).unwrap();
+            drop(db);
+            drop(handle);
+            join.join().unwrap();
+        }
+
+        // Phase 2: reopen that EXACT `postgres-raft.log` via shared multi-group open, recover
+        // Group 1, commit more writes in Group 1, AND open & commit Group 2 on the same log.
+        {
+            let (shared_log, _max_groups) = open_shared_pg_log(&log_path, 1);
+            let opener = shared_log.opener();
+
+            let lease1 = Owned::unbudgeted(
+                Arc::new(crate::database::exclusive_file(&pg1_path).unwrap()),
+                None,
+            );
+            let (handle1, db1, join1) = open_pg_member(
+                MemberOpen {
+                    path: &pg1_path,
+                    log: RaftLog::Shared {
+                        path: &log_path,
+                        opener: &opener,
+                        group: 1,
+                        incarnation: 1,
+                    },
+                    config: cfg(),
+                    durability: Durability::Persisted,
+                    policy: QuorumPolicy::default(),
+                    lease: lease1,
+                    until: Instant::now() + deadline,
+                },
+                deadline,
+            );
+            let mut exec1 = db1.session(role, "UTC", 2).unwrap();
+            assert_eq!(
+                run_sql(&mut exec1, "SELECT id, v FROM t1 ORDER BY id"),
+                vec![
+                    vec!["1".to_owned(), "before".to_owned()],
+                    vec!["2".to_owned(), "own-log".to_owned()],
+                ]
+            );
+            run_sql(
+                &mut exec1,
+                "INSERT INTO t1 VALUES (3, 'after-shared-reopen')",
+            );
+            assert_eq!(
+                run_sql(&mut exec1, "SELECT id, v FROM t1 ORDER BY id"),
+                vec![
+                    vec!["1".to_owned(), "before".to_owned()],
+                    vec!["2".to_owned(), "own-log".to_owned()],
+                    vec!["3".to_owned(), "after-shared-reopen".to_owned()],
+                ]
+            );
+
+            let lease2 = Owned::unbudgeted(
+                Arc::new(crate::database::exclusive_file(&pg2_path).unwrap()),
+                None,
+            );
+            let (handle2, db2, join2) = open_pg_member(
+                MemberOpen {
+                    path: &pg2_path,
+                    log: RaftLog::Shared {
+                        path: &log_path,
+                        opener: &opener,
+                        group: 2,
+                        incarnation: 1,
+                    },
+                    config: cfg(),
+                    durability: Durability::Persisted,
+                    policy: QuorumPolicy::default(),
+                    lease: lease2,
+                    until: Instant::now() + deadline,
+                },
+                deadline,
+            );
+            let mut exec2 = db2.session(role, "UTC", 3).unwrap();
+            run_sql(
+                &mut exec2,
+                "CREATE TABLE t2 (k integer NOT NULL, label text); ALTER TABLE t2 ADD PRIMARY KEY (k)",
+            );
+            run_sql(
+                &mut exec2,
+                "INSERT INTO t2 VALUES (10, 'group-two-a'), (20, 'group-two-b')",
+            );
+            assert_eq!(
+                run_sql(&mut exec2, "SELECT k, label FROM t2 ORDER BY k"),
+                vec![
+                    vec!["10".to_owned(), "group-two-a".to_owned()],
+                    vec!["20".to_owned(), "group-two-b".to_owned()],
+                ]
+            );
+
+            drop(exec1);
+            drop(exec2);
+            handle1.settle(Instant::now() + deadline).unwrap();
+            handle2.settle(Instant::now() + deadline).unwrap();
+            drop(db1);
+            drop(db2);
+            drop(handle1);
+            drop(handle2);
+            join1.join().unwrap();
+            join2.join().unwrap();
+            drop(opener);
+            shared_log.close().unwrap();
+        }
+
+        // Phase 3: reopen `postgres-raft.log` again and verify BOTH groups survive with zero loss.
+        {
+            let (shared_log, _max_groups) = open_shared_pg_log(&log_path, 1);
+            let opener = shared_log.opener();
+            let groups = opener.groups().unwrap();
+            assert!(
+                groups.contains(&1) && groups.contains(&2),
+                "reopened shared log must hold both groups 1 and 2, got {groups:?}"
+            );
+
+            let lease1 = Owned::unbudgeted(
+                Arc::new(crate::database::exclusive_file(&pg1_path).unwrap()),
+                None,
+            );
+            let (handle1, db1, join1) = open_pg_member(
+                MemberOpen {
+                    path: &pg1_path,
+                    log: RaftLog::Shared {
+                        path: &log_path,
+                        opener: &opener,
+                        group: 1,
+                        incarnation: 2,
+                    },
+                    config: cfg(),
+                    durability: Durability::Persisted,
+                    policy: QuorumPolicy::default(),
+                    lease: lease1,
+                    until: Instant::now() + deadline,
+                },
+                deadline,
+            );
+            let lease2 = Owned::unbudgeted(
+                Arc::new(crate::database::exclusive_file(&pg2_path).unwrap()),
+                None,
+            );
+            let (handle2, db2, join2) = open_pg_member(
+                MemberOpen {
+                    path: &pg2_path,
+                    log: RaftLog::Shared {
+                        path: &log_path,
+                        opener: &opener,
+                        group: 2,
+                        incarnation: 2,
+                    },
+                    config: cfg(),
+                    durability: Durability::Persisted,
+                    policy: QuorumPolicy::default(),
+                    lease: lease2,
+                    until: Instant::now() + deadline,
+                },
+                deadline,
+            );
+
+            let mut exec1 = db1.session(role, "UTC", 4).unwrap();
+            assert_eq!(
+                run_sql(&mut exec1, "SELECT id, v FROM t1 ORDER BY id"),
+                vec![
+                    vec!["1".to_owned(), "before".to_owned()],
+                    vec!["2".to_owned(), "own-log".to_owned()],
+                    vec!["3".to_owned(), "after-shared-reopen".to_owned()],
+                ]
+            );
+            let mut exec2 = db2.session(role, "UTC", 5).unwrap();
+            assert_eq!(
+                run_sql(&mut exec2, "SELECT k, label FROM t2 ORDER BY k"),
+                vec![
+                    vec!["10".to_owned(), "group-two-a".to_owned()],
+                    vec!["20".to_owned(), "group-two-b".to_owned()],
+                ]
+            );
+
+            drop(exec1);
+            drop(exec2);
+            handle1.settle(Instant::now() + deadline).unwrap();
+            handle2.settle(Instant::now() + deadline).unwrap();
+            drop(db1);
+            drop(db2);
+            drop(handle1);
+            drop(handle2);
+            join1.join().unwrap();
+            join2.join().unwrap();
+            drop(opener);
+            shared_log.close().unwrap();
+        }
     }
 }
