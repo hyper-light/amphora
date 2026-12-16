@@ -1739,6 +1739,8 @@ pub struct Machine {
     internal_trees: Vec<u64>,
     /// Cached root tree IDs of the application floor's tables.
     floor_trees: Vec<u64>,
+    /// Cached root tree IDs of the PostgreSQL multi-database catalog (`__amphora_pg_databases`).
+    pg_databases_trees: Vec<u64>,
     /// [`Machine::changes`].
     changes: u64,
     /// The times this machine's own connection was asked SQL.
@@ -2978,6 +2980,11 @@ impl Machine {
         let meta_roots = load_meta_roots(&db);
         let internal_trees = load_internal_trees(&db);
         let floor_trees = load_trees(&db, &floor::TABLES);
+        let pg_databases_trees = if dialect == MachineDialect::Postgres {
+            load_trees(&db, &[crate::postgres::host::CATALOG_TABLE_NAME])
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             db,
             storage,
@@ -2997,6 +3004,7 @@ impl Machine {
             meta_roots,
             internal_trees,
             floor_trees,
+            pg_databases_trees,
             changes: 1,
             #[cfg(test)]
             asked: 0,
@@ -3928,6 +3936,10 @@ impl Machine {
         self.meta_roots = load_meta_roots(&self.db);
         self.internal_trees = load_internal_trees(&self.db);
         self.floor_trees = load_trees(&self.db, &floor::TABLES);
+        if self.dialect == MachineDialect::Postgres {
+            self.pg_databases_trees =
+                load_trees(&self.db, &[crate::postgres::host::CATALOG_TABLE_NAME]);
+        }
         self.changed();
     }
 
@@ -3958,6 +3970,7 @@ impl Machine {
                 *tree != HEADER_DELTA_TREE
                     && !self.internal_trees.contains(tree)
                     && !self.floor_trees.contains(tree)
+                    && !self.pg_databases_trees.contains(tree)
             }
         }
     }

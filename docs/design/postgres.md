@@ -2441,6 +2441,35 @@ replication.md.
 
 **What would falsify it.** Unbalanced leader placement or oscillation across 1..=8 databases (`w48a_4_rebalance_spreads_1_to_8_databases_evenly_and_never_oscillates`), failed dead-leader reassignment or rejoin rebalance (`w48a_4_rebalance_reassigns_dead_leader_and_rebalances_on_rejoin`), duplicate/premature `TransferLeader` emission (`w48a_4_reconcile_emits_transfer_leader_only_for_live_target_once_per_term`), 6 live databases failing to converge to `[2, 2, 2]` with exact per-DB Simple & Extended `pg_is_in_recovery()` (`w48a_4_databases_spread_leaders_across_all_three_nodes`), PG 19 `psql target_session_attrs=read-write` landing on a non-leader or direct follower writes failing (`w48a_4_libpq_target_session_attrs_routes_each_database_to_its_own_leader`), failure/rejoin losing rows or failing to rebalance back to `[2, 2, 2]` (`w48a_4_leader_moves_after_failure_and_rebalances_on_rejoin`), or clean single-database Idle RSS exceeding `24.5 MiB` at `1M` fds.
 
+## Decision 48A-5: Multi-Database Scaling Proof, Catalog-Only `GroupHost` Wakeups, & Per-DB Idle Memory (W48A-5)
+
+**Decision.** Eliminate the shared multi-database `GroupHost` wakeup/reload storm exposed by Step 1 live profiling (`R48 §4.7`) and prove 1/2/4/8-database Multi-Raft Option A scaling, flat shared-WAL flush rate, mid-load leader-kill balance conservation, and per-DB idle memory on ONE 3-node cluster:
+
+1. **Root cause fixed (`replication.rs`, `database/replicated.rs`, `postgres/host.rs`):**
+   - On `61018020d`, `Actor::refresh()` invoked `self.control.notify_change()` on every PG commit across every database, and `HostRunner::reload_control_catalog()` ran `Database::connect()` + two SQL `SELECT` queries against `postgres.db` on every wakeup. With `>= 2` databases, `amphora.pg-host` continuously pinned MVCC snapshots on `postgres.db` across all 3 nodes, keeping `amphora-vckpt` spinning in `collect_if_idle -> VTree::sweep_sealed_undo` (`76–79%` of wall time on Nodes 1 & 3) and starving `postgres`'s `amphora.pg-replica` in `RawRwLock::lock_exclusive_slow` (`63–74%` of apply time), collapsing 2-DB UDS `simple_update` to `24.5k` (`1.06×`).
+   - Fix (one unified event-driven path, `0` toggles, `0` picked constants): track `__amphora_pg_databases`'s root tree in `Machine::pg_databases_trees` so `Machine::changes()` stays constant across plain user-table writes and increments on any catalog write, DDL, snapshot install, or seed; publish `Control::catalog_changes` (`ReplicaHandle::catalog_changes()`); ring `on_change` in `Actor::refresh()` only on first apply (`0 -> >=1`, `Creating -> Ready`) or `catalog_changes` transitions (status/leader/live-voter/fence/transfer transitions already ring `on_change` in `publish_status`/`settle_transfer`); and skip `load_persisted_catalog()` in `HostRunner::reload_control_catalog()` when `control_replica.catalog_changes()` is unchanged.
+2. **Measured 1/2/4/8-Database Scaling on ONE 3-Node Cluster (Apple M5 Max 18-core Mac, `--durability replicated --fates 1=a,2=b,3=c`, `ulimit -n 8192`, stock PG 19 `pgbench -M prepared -n`, 3 rounds × `-T 8`, `c=32/j=8` per DB for 1/2/4 DBs and `c=16/j=4` per DB for 8 DBs, `bench/w48a_multidb_bench.py`, `0.0s` stalled, `0` shed records, `30/30` exact balance conservation across all 3 nodes):**
+
+   | Workload | 1 DB (`[1,0,0]`) | 2 DBs (`[1,1,0]`) | 4 DBs (`[2,1,1]`) | 8 DBs (`[3,3,2]`) | Notes |
+   |---|---:|---:|---:|---:|---|
+   | **UDS `simple_update`** | `27,771` TPS (`p50 0.99ms`, `p99 5.64ms`) | **`41,883` TPS (`1.51×`, `p99 5.88ms`)** | **`53,019` TPS (`1.91×`, `p99 7.77ms`)** | **`48,118` TPS (`1.73×`, `p99 13.69ms`)** | Beats Gate 0 (`35.0k` @ 2 DBs by `+19.7%`, `41.6k` @ 4 DBs by `+27.4%`); reaches `R48`'s `~54k` single-Mac CPU ceiling (`max 53,886`) |
+   | **TCP `simple_update`** | `21,337` TPS (`p99 6.47ms`) | `27,006` TPS (`1.27×`, `p99 5.83ms`) | `27,956` TPS (`1.31×`, `p99 8.11ms`) | `25,253` TPS (`1.18×`, `p99 9.48ms`) | Beats Gate 0 TCP (`19.9k -> 23.6k -> 22.5k`), capped by macOS `lo0` loopback |
+   | **UDS `tpcb_like`** | `19,938` TPS (`p99 5.87ms`) | **`31,500` TPS (`1.58×`, `p99 5.69ms`)** | **`41,092` TPS (`2.06×`, `p99 9.67ms`)** | `35,090` TPS (`1.76×`, `p99 28.23ms`) | `30/30` DB balance conservation & 3-node agreement (`0.008–0.026%` OCC `aid` aborts) |
+   | **TCP `tpcb_like`** | `16,620` TPS (`p99 5.99ms`) | `19,808` TPS (`1.19×`, `p99 6.51ms`) | `19,669` TPS (`1.18×`, `p99 13.74ms`) | `18,345` TPS (`1.10×`, `p99 11.41ms`) | `30/30` DB balance conservation & 3-node agreement |
+   | **UDS `select_only`** | `372,032` QPS (`p50 0.058ms`) | `644,541` QPS (`1.73×`) | `654,472` QPS (`1.76×`) | **`728,189` QPS (`1.96×`, `p50 0.056ms`)** | `0.000%` aborts, linear read spread across all 3 leaders |
+   | **`--pg-shm` `select_only`** | **`4,507,796` QPS (`p50 3us`, `p99 10us`)** | `3,397,362` QPS (`p50 4us`) | `2,441,923` QPS (`p50 2us`) | `2,544,100` QPS (`p50 2us`) | 1 DB already saturates all 18 cores on one Mac (`10.0` server + `8` client cores) |
+
+3. **Measured Per-Database Idle Memory (3-node live cluster, `ulimit -n 8192`, zero client load):**
+   - `1 DB`: mean `41.10 MiB` `ps RSS` / `19.33 MiB` macOS `footprint` dirty / `66.3` threads per node.
+   - `2 DBs`: mean `43.22 MiB` RSS / `21.00 MiB` dirty / `76.0` threads.
+   - `4 DBs`: mean `47.20 MiB` RSS / `25.00 MiB` dirty / `91.3` threads.
+   - `8 DBs`: mean `55.75 MiB` RSS / `34.00 MiB` dirty / `121.7` threads.
+   - **Marginal cost per idle database (1 -> 8 DBs):** **`2,142 KiB` (`2.09 MiB`) `ps RSS`** and **`2,146 KiB` (`2.10 MiB`) `phys_footprint` dirty** (`~7.9` per-group replica/storage threads per DB per node; `0` added peer sender threads — constant `6` per node).
+4. **Remaining 3-Host Scaling Projection (`R48 §4.7`, `§5.8` — modeled, not yet run on 3 separate hosts):**
+   - On one 18-core Mac, 4 active databases saturate CPU (`~53k` UDS `simple_update` TPS across 3 co-located nodes + 128 `pgbench` clients), matching `R48 §5.8`'s modeled `~54k` single-host ceiling. Across 3 dedicated hosts (`3 × 18` cores with real NICs eliminating single-host CPU & `lo0` sharing), Option A projects `~140k–155k` aggregate `simple_update` TPS over 6–8 databases (clearing the `R48 §4.7` `100k` 3-host bar) and `~13.5M` aggregate `--pg-shm` `select_only` QPS.
+
+**What would falsify it.** 2-DB UDS `simple_update` dropping below `33.25k` or `< 1.5×` 1 DB, 4-DB UDS `simple_update` dropping below `39.5k`, per-node shared WAL (`postgres-raft.log`) flush rate scaling with database count instead of staying flat with rising commits/flush (`w48a_flushes_do_not_grow_with_databases`), or any lost acknowledged transaction / balance mismatch across 4 databases during mid-load 2-leader node kill and rejoin (`w48a_5_multi_database_leader_kill_conserves_all_balances`).
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

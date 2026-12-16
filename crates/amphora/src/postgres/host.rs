@@ -1277,6 +1277,7 @@ struct HostRunner {
     local: BTreeMap<GroupId, LocalGroup>,
     next_instance_id: u64,
     last_catalog_epoch: u64,
+    last_loaded_control_changes: Option<u64>,
 }
 
 /// Builds the per-database `MuxGroupSink::on_ended` callback for non-control groups (`GroupId(2+)`,
@@ -1332,6 +1333,7 @@ impl HostRunner {
             local: BTreeMap::new(),
             next_instance_id: 0,
             last_catalog_epoch: 0,
+            last_loaded_control_changes: None,
         }
     }
 
@@ -1467,11 +1469,26 @@ impl HostRunner {
     }
 
     fn reload_control_catalog(&mut self) -> Arc<PgCatalog> {
+        let control_changes = self
+            .databases
+            .control()
+            .home()
+            .replica
+            .as_ref()
+            .map(crate::replication::ReplicaHandle::catalog_changes);
+        if let Some(changes) = control_changes
+            && self.last_loaded_control_changes == Some(changes)
+        {
+            return self.databases.catalog();
+        }
         match load_persisted_catalog(
             self.databases.control().home().db.as_ref(),
             self.databases.default_lead(),
         ) {
             Ok(persisted) => {
+                if let Some(changes) = control_changes {
+                    self.last_loaded_control_changes = Some(changes);
+                }
                 let current = self.databases.catalog();
                 if persisted.epoch > current.epoch
                     || (persisted.epoch == current.epoch && persisted != *current)

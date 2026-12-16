@@ -1267,6 +1267,10 @@ struct Control {
     live_voters: Mutex<Option<Vec<u64>>>,
     /// Monotonic count of leader-transfer attempts settled by the owner (`R48 §4.6`).
     transfer_completed: AtomicU64,
+    /// Latest [`crate::replication::Machine::changes`] published by the owner so `GroupHost` wakes
+    /// and reloads `__amphora_pg_databases` only on catalog/schema/snapshot transitions instead of
+    /// every plain user-table commit (`W48A-5`).
+    catalog_changes: AtomicU64,
 }
 impl Control {
     fn pop_mux_record(&self) -> Option<Envelope> {
@@ -4346,6 +4350,13 @@ impl ReplicaHandle {
         self.shared.transfer_completed.load(Ordering::Acquire)
     }
 
+    /// Monotonic count of catalog/schema/snapshot changes applied by this replica's state machine
+    /// (unchanged on plain user-table commits, `W48A-5`).
+    #[must_use]
+    pub(crate) fn catalog_changes(&self) -> u64 {
+        self.shared.catalog_changes.load(Ordering::Acquire)
+    }
+
     /// Gracefully hands off leadership to any other voter in the current configuration before
     /// `until`. Returns `Ok(None)` immediately when this member is not the leader or is a lone
     /// voter; otherwise returns the transferred status once another voter takes leadership.
@@ -5663,6 +5674,26 @@ fn pg_raft_log_config(max_groups: usize) -> Result<hyper_log::Config, Refusal> {
 /// Process-unique incarnation counter for openings of [`SharedPgLog`].
 static PG_LOG_INCARNATIONS: AtomicU64 = AtomicU64::new(1);
 
+/// Physical I/O flush and frame counters observed on the node-shared `postgres-raft.log`
+/// (`hyper_log::LogStats`, `R48 §4.4, §4.7`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SharedPgLogStats {
+    pub flushes: u64,
+    pub frames: u64,
+    pub durable_writes: u64,
+    pub durable_fallbacks: u64,
+    pub flushed_confirmations: u64,
+    pub barrier_confirmations: u64,
+}
+
+impl SharedPgLogStats {
+    /// Total durable device sync operations (`F_FULLFSYNC`/`fdatasync` flushes plus FUA writes).
+    #[must_use]
+    pub fn total_syncs(&self) -> u64 {
+        self.flushes.saturating_add(self.durable_writes)
+    }
+}
+
 /// Node-owned shared multi-group `postgres-raft.log` (`R48 §4.4`).
 ///
 /// Opens or reopens `postgres-raft.log` with capacity derived from its block size so existing
@@ -5781,6 +5812,19 @@ impl SharedPgLog {
     #[must_use]
     pub(crate) fn max_groups(&self) -> usize {
         self.max_groups
+    }
+
+    /// Current cumulative physical flush and frame counters of this shared WAL (`R48 §4.7`).
+    pub(crate) fn stats(&self) -> Result<SharedPgLogStats, Refusal> {
+        let stats = self.opener.stats(None).map_err(unavailable)?;
+        Ok(SharedPgLogStats {
+            flushes: stats.flushes,
+            frames: stats.frames,
+            durable_writes: stats.durable_writes,
+            durable_fallbacks: stats.durable_fallbacks,
+            flushed_confirmations: stats.flushed_confirmations,
+            barrier_confirmations: stats.barrier_confirmations,
+        })
     }
 
     /// All group IDs currently persisted in this shared log (live and damaged).
@@ -6050,6 +6094,7 @@ fn open_on<F: BlockFile + 'static>(
         on_change: Mutex::new(None),
         live_voters: Mutex::new(None),
         transfer_completed: AtomicU64::new(0),
+        catalog_changes: AtomicU64::new(replica.machine().changes()),
     });
     // The members its core was opened for: the voters a leader measures (lane constants-20).
     let members = replica.core().raft.config().limits.members;
@@ -6546,8 +6591,17 @@ impl<F: BlockFile + 'static> Actor<F> {
         }
         if self.replica.machine().bootstrap_pending() {
             self.publish_status()?;
-            self.published = self.replica.applied().index;
-            self.control.notify_change();
+            let prev_published = self.published;
+            let new_published = self.replica.applied().index;
+            self.published = new_published;
+            let next_changes = self.replica.machine().changes();
+            let prev_changes = self
+                .control
+                .catalog_changes
+                .swap(next_changes, Ordering::AcqRel);
+            if (prev_published == 0 && new_published >= 1) || next_changes != prev_changes {
+                self.control.notify_change();
+            }
             return Ok(());
         }
         if self.replica.machine().dialect() == crate::db::MachineDialect::Postgres {
@@ -6570,8 +6624,17 @@ impl<F: BlockFile + 'static> Actor<F> {
                 }
             }
             self.publish_status()?;
-            self.published = self.replica.applied().index;
-            self.control.notify_change();
+            let prev_published = self.published;
+            let new_published = self.replica.applied().index;
+            self.published = new_published;
+            let next_changes = self.replica.machine().changes();
+            let prev_changes = self
+                .control
+                .catalog_changes
+                .swap(next_changes, Ordering::AcqRel);
+            if (prev_published == 0 && new_published >= 1) || next_changes != prev_changes {
+                self.control.notify_change();
+            }
             return Ok(());
         }
         let configuration_at = self.replica.machine().configuration_at();

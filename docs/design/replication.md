@@ -6689,3 +6689,18 @@ Raw rows, scripts and logs: `~/.astack/amphora/logging/metrics/w46b_raft_wave_ov
 - Any oscillation, dead-leader retention, or uneven spread (`max - min > 1`) in `postgres::catalog::tests::w48a_4_rebalance_*`.
 - Duplicate `TransferLeader` emission within one `(group, term, target)` or transfer to an offline voter (`postgres::host::tests::w48a_4_reconcile_emits_transfer_leader_only_for_live_target_once_per_term`).
 - Live 3-node multi-database clusters failing `[2, 2, 2]` leader convergence, per-DB Simple/Extended `pg_is_in_recovery()`, PG 19 `libpq target_session_attrs=read-write` leader routing, direct follower write forwarding, or failure/rejoin rebalancing with zero lost rows (`tests/w48a_pg_databases.rs::w48a_4_*`).
+
+## Decision (W48A-5): Catalog-Gated `on_change` Wakeups, `SharedPgLogStats`, & 1/2/4/8-Database Multi-Raft Scaling Proof (2026-12-16, CP-T1.8, CP-T1.13, R48 §4.7)
+
+### Decision
+
+- **Catalog-gated `on_change` wakeups (`replication.rs`, `database/replicated.rs`, `postgres/host.rs`):** `Machine` tracks `__amphora_pg_databases`'s root tree (`pg_databases_trees`) alongside `internal_trees`/`floor_trees` so `Machine::changes()` stays constant across plain user-table row writes while bumping on every `__amphora_pg_databases` write, DDL/schema change, snapshot install, or seed. `Control::catalog_changes` (`ReplicaHandle::catalog_changes()`) publishes `Machine::changes()` wait-free, `Actor::refresh()` rings `on_change` only on first apply (`0 -> >=1`) or `catalog_changes` movement (while `publish_status`/`settle_transfer` continue ringing on leader/term/fence/live-voter/transfer transitions), and `HostRunner::reload_control_catalog()` skips SQL catalog reads when `catalog_changes()` is unchanged. This eliminated the `amphora.pg-host` SQL reload / `collect_if_idle -> sweep_sealed_undo` lock contention storm that capped 2-DB UDS `simple_update` at `24.5k` (`1.06×`), lifting ONE 3-node cluster to **`41.9k` at 2 DBs (`1.51×`)**, **`53.0k` at 4 DBs (`1.91×`)**, and **`48.1k` at 8 DBs** (`30/30` exact balance conservation, `0.0s` stalled, `0` peer records shed).
+- **Direct shared-WAL flush observability (`SharedPgLog::stats`, `Daemon::pg_shared_log_stats`):** Exposes `hyper_log::LogStats` (`flushes`, `frames`, `durable_writes`, `durable_fallbacks`, `flushed_confirmations`, `barrier_confirmations`) on the node-shared `postgres-raft.log` with zero new unapproved Prometheus metric names (`CLAUDE.md §10`), proving per-node physical WAL flush rate stays flat from 1 to 8 concurrently written databases while commits-per-flush rises cleanly (`w48a_flushes_do_not_grow_with_databases`).
+- **3-Host Projection (modeled, `R48 §4.7` & `§5.8`):** Single-Mac 4-DB UDS `simple_update` (`53.0k` median, `53.9k` max) hits the modeled `~54k` 18-core single-host CPU ceiling; spreading the 3 nodes across 3 dedicated 18-core hosts removes co-located node/client CPU and loopback sharing and projects `~140k–155k` aggregate `simple_update` TPS across 6–8 databases (above the `100k` 3-host Option A bar).
+
+### Falsified by
+
+- Per-node `postgres-raft.log` flush rate growing proportionally with database count or commits-per-flush failing to rise from 1 to 8 concurrently written databases (`tests/w48a_pg_databases.rs::w48a_flushes_do_not_grow_with_databases`).
+- Any lost acknowledged balance transfer, sum conservation drift, or row-level ledger divergence across 4 databases under mid-load 2-leader node kill and rejoin (`tests/w48a_pg_databases.rs::w48a_5_multi_database_leader_kill_conserves_all_balances`).
+- Single-Mac 3-node UDS `simple_update` falling below `33.25k` (`>= 1.5×` 1 DB) at 2 DBs or `39.5k` at 4 DBs (`bench/w48a_multidb_bench.py`).
+

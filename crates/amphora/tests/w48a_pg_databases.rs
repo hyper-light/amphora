@@ -2100,4 +2100,615 @@ mod w48a_pg_databases_tests {
 
         cluster.shutdown_all();
     }
+
+    /// Waits until all `db_names` are `Ready` and every node in `running_nodes` agrees on each
+    /// database's leader, matching `row.lead` with a sorted leader-count distribution equal to
+    /// `want_sorted_counts` (e.g. `[3, 3, 2]` for 8 DBs or `[2, 1, 1]` for 4 DBs regardless of
+    /// which node leads `postgres`).
+    fn wait_leaders_spread_sorted(
+        cluster: &ThreeNodeCluster,
+        running_nodes: &[usize],
+        db_names: &[&str],
+        want_sorted_counts: &[usize; 3],
+        timeout: Duration,
+    ) -> std::collections::BTreeMap<String, usize> {
+        let deadline = Instant::now() + timeout;
+        let mut last_snapshot = String::new();
+        while Instant::now() < deadline {
+            let mut leaders = std::collections::BTreeMap::new();
+            let mut counts = [0usize; 3];
+            let mut all_ok = true;
+            let first = running_nodes[0];
+            let cat = cluster.daemon(first).pg_databases().unwrap().catalog();
+
+            for &name in db_names {
+                let Some(row) = cat.databases.get(name) else {
+                    all_ok = false;
+                    break;
+                };
+                if row.state != DatabaseState::Ready {
+                    all_ok = false;
+                    break;
+                }
+                let expected_lead = row.lead.0;
+                let mut agreed: Option<u64> = None;
+                for &idx in running_nodes {
+                    let dbs = cluster.daemon(idx).pg_databases().unwrap();
+                    let Some(open) = dbs.open_database(row.home) else {
+                        all_ok = false;
+                        break;
+                    };
+                    let Ok(st) = open.home().replica.as_ref().unwrap().status() else {
+                        all_ok = false;
+                        break;
+                    };
+                    if st.leader == 0 || st.fenced.is_some() {
+                        all_ok = false;
+                        break;
+                    }
+                    if let Some(prev) = agreed {
+                        if prev != st.leader {
+                            all_ok = false;
+                            break;
+                        }
+                    } else {
+                        agreed = Some(st.leader);
+                    }
+                }
+                if !all_ok {
+                    break;
+                }
+                let leader_id = agreed.unwrap();
+                if leader_id != expected_lead {
+                    all_ok = false;
+                    break;
+                }
+                let leader_idx = usize::try_from(leader_id - 1).unwrap();
+                counts[leader_idx] += 1;
+                leaders.insert(name.to_owned(), leader_idx);
+            }
+
+            let mut sorted_counts = counts;
+            sorted_counts.sort_unstable_by(|a, b| b.cmp(a));
+            last_snapshot =
+                format!("counts={counts:?} sorted={sorted_counts:?} leaders={leaders:?}");
+            if all_ok && sorted_counts == *want_sorted_counts {
+                return leaders;
+            }
+            std::thread::park_timeout(Duration::from_millis(25));
+        }
+        panic!(
+            "leaders did not converge to sorted distribution {want_sorted_counts:?} within {timeout:?}: {last_snapshot}"
+        );
+    }
+
+    /// W48A-5 (`R48 §4.7`): per-node shared `postgres-raft.log` physical WAL flush rate stays
+    /// flat (does not scale with database count) from 1 active database to 8 active databases
+    /// spread `[3, 3, 2]` across all 3 nodes while commits-per-flush rises cleanly and sender
+    /// thread count stays constant (`6` per node).
+    #[test]
+    fn w48a_flushes_do_not_grow_with_databases() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let psql = find_psql().expect("psql must be installed on host");
+        let cluster = ThreeNodeCluster::start();
+        let ctrl_leader = cluster.wait_control_leader();
+
+        // Seed `kv` table in `postgres` (`k = 1`).
+        let mk_tbl = run_psql(
+            psql,
+            "127.0.0.1",
+            cluster.pg_port(ctrl_leader),
+            "postgres",
+            &[
+                "-At",
+                "-c",
+                "CREATE TABLE kv (id integer NOT NULL, v integer NOT NULL); \
+                 ALTER TABLE kv ADD PRIMARY KEY (id);",
+            ],
+        );
+        assert!(
+            mk_tbl.status.success(),
+            "CREATE TABLE kv in postgres failed: {}",
+            String::from_utf8_lossy(&mk_tbl.stderr)
+        );
+        for id in 0..8 {
+            let ins = run_psql(
+                psql,
+                "127.0.0.1",
+                cluster.pg_port(ctrl_leader),
+                "postgres",
+                &["-At", "-c", &format!("INSERT INTO kv VALUES ({id}, 0);")],
+            );
+            assert!(ins.status.success());
+        }
+
+        // Phase 1: active concurrent writes against 1 database (`postgres`, 2 writers/DB — exact
+        // same per-database concurrency as Phase 2's 2 writers/DB across 8 databases).
+        let run_window = Duration::from_secs(2);
+        let before_1: Vec<_> = (0..3)
+            .map(|i| cluster.daemon(i).pg_shared_log_stats().unwrap())
+            .collect();
+        let stop_1 = Arc::new(AtomicBool::new(false));
+        let bar_1 = Arc::new(Barrier::new(3));
+        let mut handles_1 = Vec::new();
+        for w in 0..2usize {
+            let shm_path = cluster.shm_paths[ctrl_leader].clone();
+            let stop = Arc::clone(&stop_1);
+            let bar = Arc::clone(&bar_1);
+            handles_1.push(std::thread::spawn(move || {
+                let mut wire = ShmWire::connect_scram(&shm_path, PG_USER, PG_PASS, "postgres")
+                    .expect("phase 1 shm connect");
+                bar.wait();
+                let mut committed = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let sql = format!("UPDATE kv SET v = v + 1 WHERE id = {w}");
+                    wire.query_result(&sql).expect("phase 1 UPDATE must commit");
+                    committed += 1;
+                }
+                committed
+            }));
+        }
+        bar_1.wait();
+        let t0_1 = Instant::now();
+        while t0_1.elapsed() < run_window {
+            std::thread::park_timeout(run_window.saturating_sub(t0_1.elapsed()));
+        }
+        stop_1.store(true, Ordering::Relaxed);
+        let commits_1: u64 = handles_1.into_iter().map(|h| h.join().unwrap()).sum();
+        let elapsed_1 = t0_1.elapsed().as_secs_f64();
+        let after_1: Vec<_> = (0..3)
+            .map(|i| cluster.daemon(i).pg_shared_log_stats().unwrap())
+            .collect();
+
+        let syncs_1: Vec<u64> = (0..3)
+            .map(|i| {
+                after_1[i]
+                    .total_syncs()
+                    .saturating_sub(before_1[i].total_syncs())
+            })
+            .collect();
+        let rates_1: Vec<f64> = syncs_1.iter().map(|&s| (s as f64) / elapsed_1).collect();
+        assert!(
+            commits_1 >= 20,
+            "phase 1 must commit non-vacuous writes, got {commits_1}"
+        );
+        for (i, &s) in syncs_1.iter().enumerate() {
+            assert!(
+                s > 0,
+                "node {} must record shared-log syncs in phase 1",
+                i + 1
+            );
+        }
+
+        // Create 7 more databases (`db1..db7` -> 8 total) spread `[3, 3, 2]` across all 3 nodes.
+        let all_dbs = ["postgres", "db1", "db2", "db3", "db4", "db5", "db6", "db7"];
+        for &name in &all_dbs[1..] {
+            let mk = run_psql(
+                psql,
+                "127.0.0.1",
+                cluster.pg_port(ctrl_leader),
+                "postgres",
+                &["-At", "-c", &format!("CREATE DATABASE {name};")],
+            );
+            assert!(
+                mk.status.success(),
+                "CREATE DATABASE {name} failed: {}",
+                String::from_utf8_lossy(&mk.stderr)
+            );
+        }
+        let leaders = wait_leaders_spread_sorted(
+            &cluster,
+            &[0, 1, 2],
+            &all_dbs,
+            &[3, 3, 2],
+            Duration::from_secs(30),
+        );
+        for &name in &all_dbs[1..] {
+            let li = leaders[name];
+            let init = run_psql(
+                psql,
+                "127.0.0.1",
+                cluster.pg_port(li),
+                name,
+                &[
+                    "-At",
+                    "-c",
+                    "CREATE TABLE kv (id integer NOT NULL, v integer NOT NULL); \
+                     ALTER TABLE kv ADD PRIMARY KEY (id); \
+                     INSERT INTO kv VALUES (0, 0), (1, 0);",
+                ],
+            );
+            assert!(
+                init.status.success(),
+                "init kv in {name} failed: {}",
+                String::from_utf8_lossy(&init.stderr)
+            );
+        }
+
+        // Constant node-wide multiplexed sender thread count across all 8 databases (`R48 §4.5`).
+        for i in 0..3 {
+            assert_eq!(
+                cluster.daemon(i).mux_peer_sender_threads(),
+                6,
+                "node {} sender threads must remain constant (6) at 8 databases",
+                i + 1
+            );
+        }
+
+        // Phase 2: active concurrent writes across ALL 8 databases simultaneously (2 writers/DB =
+        // 16 concurrent writers across all 3 leaders, sharing one `postgres-raft.log` per node).
+        let before_8: Vec<_> = (0..3)
+            .map(|i| cluster.daemon(i).pg_shared_log_stats().unwrap())
+            .collect();
+        let stop_8 = Arc::new(AtomicBool::new(false));
+        let bar_8 = Arc::new(Barrier::new(17));
+        let mut handles_8 = Vec::new();
+        for (db_idx, &name) in all_dbs.iter().enumerate() {
+            let li = leaders[name];
+            for slot in 0..2usize {
+                let shm_path = cluster.shm_paths[li].clone();
+                let db_name = name.to_owned();
+                let stop = Arc::clone(&stop_8);
+                let bar = Arc::clone(&bar_8);
+                handles_8.push(std::thread::spawn(move || {
+                    let mut wire = ShmWire::connect_scram(&shm_path, PG_USER, PG_PASS, &db_name)
+                        .expect("phase 2 shm connect");
+                    bar.wait();
+                    let mut committed = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        let sql = format!("UPDATE kv SET v = v + 1 WHERE id = {slot}");
+                        wire.query_result(&sql)
+                            .unwrap_or_else(|c| panic!("phase 2 UPDATE in {db_name} failed: {c}"));
+                        committed += 1;
+                    }
+                    (db_idx, committed)
+                }));
+            }
+        }
+        bar_8.wait();
+        let t0_8 = Instant::now();
+        while t0_8.elapsed() < run_window {
+            std::thread::park_timeout(run_window.saturating_sub(t0_8.elapsed()));
+        }
+        stop_8.store(true, Ordering::Relaxed);
+        let mut per_db_commits = [0u64; 8];
+        for h in handles_8 {
+            let (db_idx, n) = h.join().unwrap();
+            per_db_commits[db_idx] += n;
+        }
+        let commits_8: u64 = per_db_commits.iter().sum();
+        let elapsed_8 = t0_8.elapsed().as_secs_f64();
+        let after_8: Vec<_> = (0..3)
+            .map(|i| cluster.daemon(i).pg_shared_log_stats().unwrap())
+            .collect();
+
+        let syncs_8: Vec<u64> = (0..3)
+            .map(|i| {
+                after_8[i]
+                    .total_syncs()
+                    .saturating_sub(before_8[i].total_syncs())
+            })
+            .collect();
+        let rates_8: Vec<f64> = syncs_8.iter().map(|&s| (s as f64) / elapsed_8).collect();
+
+        // Every one of the 8 databases must have committed concurrently with zero errors.
+        for (db_idx, &cnt) in per_db_commits.iter().enumerate() {
+            assert!(
+                cnt >= 20,
+                "database {} committed too few writes in phase 2: {cnt} (all={per_db_commits:?})",
+                all_dbs[db_idx]
+            );
+        }
+
+        // Per-node shared-log flush rate at 8 active DBs stays flat (< 2.0x 1-DB rate, never ~8x).
+        for i in 0..3 {
+            assert!(
+                syncs_8[i] > 0,
+                "node {} must record shared-log syncs in phase 2",
+                i + 1
+            );
+            assert!(
+                rates_8[i] < rates_1[i] * 2.0,
+                "node {} shared-log flush rate grew with DB count: 1-DB={:.1}/s ({} syncs/{:.2}s) vs 8-DB={:.1}/s ({} syncs/{:.2}s)",
+                i + 1,
+                rates_1[i],
+                syncs_1[i],
+                elapsed_1,
+                rates_8[i],
+                syncs_8[i],
+                elapsed_8,
+            );
+        }
+
+        // Group commit coalescing across 8 DBs raises cluster commits per node shared-log sync.
+        let mean_syncs_1 = (syncs_1.iter().sum::<u64>() as f64) / 3.0;
+        let mean_syncs_8 = (syncs_8.iter().sum::<u64>() as f64) / 3.0;
+        let cpf_1 = (commits_1 as f64) / mean_syncs_1;
+        let cpf_8 = (commits_8 as f64) / mean_syncs_8;
+        eprintln!(
+            "w48a_flushes_do_not_grow_with_databases: 1-DB commits={commits_1} rates={rates_1:.1?}/s cpf={cpf_1:.2} | 8-DB commits={commits_8} per_db={per_db_commits:?} rates={rates_8:.1?}/s cpf={cpf_8:.2}"
+        );
+        assert!(
+            cpf_8 > cpf_1,
+            "commits per shared-log flush must rise from 1 DB ({cpf_1:.2}, commits={commits_1}, mean_syncs={mean_syncs_1:.1}) \
+             to 8 DBs ({cpf_8:.2}, commits={commits_8}, mean_syncs={mean_syncs_8:.1}); \
+             rates_1={rates_1:?}, rates_8={rates_8:?}"
+        );
+
+        cluster.shutdown_all();
+    }
+
+    /// W48A-5 (`R48 §4.7`): across 4 databases (`postgres`, `db1`, `db2`, `db3`) spread `[2, 1, 1]`
+    /// over all 3 nodes, concurrent balance-transfer transactions run via
+    /// `target_session_attrs=read-write` while the heaviest leader node (leading 2 DBs) is killed
+    /// mid-load; surviving nodes keep committing via `target_session_attrs=read-write`, every
+    /// acknowledged transaction is durable, and every database's total balance (`10,000`) and
+    /// row-for-row ledger replay are 100% conserved across all surviving and rejoined nodes.
+    #[test]
+    fn w48a_5_multi_database_leader_kill_conserves_all_balances() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let psql = find_psql().expect("psql must be installed on host");
+        let mut cluster = ThreeNodeCluster::start();
+        let ctrl_leader = cluster.wait_control_leader();
+
+        let db_names = ["postgres", "db1", "db2", "db3"];
+        for &name in &db_names[1..] {
+            let mk = run_psql(
+                psql,
+                "127.0.0.1",
+                cluster.pg_port(ctrl_leader),
+                "postgres",
+                &["-At", "-c", &format!("CREATE DATABASE {name};")],
+            );
+            assert!(
+                mk.status.success(),
+                "CREATE DATABASE {name} failed: {}",
+                String::from_utf8_lossy(&mk.stderr)
+            );
+        }
+
+        let initial_leaders = wait_leaders_spread_sorted(
+            &cluster,
+            &[0, 1, 2],
+            &db_names,
+            &[2, 1, 1],
+            Duration::from_secs(25),
+        );
+        let all_ports = [cluster.pg_port(0), cluster.pg_port(1), cluster.pg_port(2)];
+
+        const NUM_ACCOUNTS: i64 = 10;
+        const INITIAL_BAL: i64 = 1000;
+        const EXPECTED_SUM: i64 = NUM_ACCOUNTS * INITIAL_BAL;
+
+        for &name in &db_names {
+            let mut seed_sql = String::from(
+                "CREATE TABLE accounts (id integer NOT NULL, bal integer NOT NULL); \
+                 ALTER TABLE accounts ADD PRIMARY KEY (id); \
+                 CREATE TABLE transfers (seq integer NOT NULL, from_id integer NOT NULL, to_id integer NOT NULL); \
+                 ALTER TABLE transfers ADD PRIMARY KEY (seq);",
+            );
+            for id in 1..=NUM_ACCOUNTS {
+                seed_sql.push_str(&format!(
+                    " INSERT INTO accounts VALUES ({id}, {INITIAL_BAL});"
+                ));
+            }
+            let out = run_psql_multi_host(psql, &all_ports, name, "read-write", &["-c", &seed_sql]);
+            assert!(
+                out.status.success(),
+                "seeding accounts in {name} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // Pick the node leading 2 databases so killing it fails over 2 active DBs mid-load while
+        // the other 2 DBs continue committing uninterrupted on surviving leaders.
+        let mut counts = [0usize; 3];
+        for &li in initial_leaders.values() {
+            counts[li] += 1;
+        }
+        let victim = counts
+            .iter()
+            .enumerate()
+            .max_by_key(|&(_, &c)| c)
+            .map(|(i, _)| i)
+            .unwrap();
+        assert_eq!(counts[victim], 2);
+        let survivors: Vec<usize> = (0..3).filter(|&i| i != victim).collect();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let killed = Arc::new(AtomicBool::new(false));
+        let pre_acks: Arc<[AtomicU64; 4]> = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
+        let post_acks: Arc<[AtomicU64; 4]> = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
+
+        let mut workers = Vec::new();
+        for (db_idx, &name) in db_names.iter().enumerate() {
+            let db_name = name.to_owned();
+            let psql_bin = psql.to_owned();
+            let stop = Arc::clone(&stop);
+            let killed = Arc::clone(&killed);
+            let pre_acks = Arc::clone(&pre_acks);
+            let post_acks = Arc::clone(&post_acks);
+            workers.push(std::thread::spawn(move || {
+                let mut seq = 1i64;
+                let mut acked: Vec<(i64, i64, i64)> = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    let from_id = ((seq + i64::try_from(db_idx).unwrap()) % NUM_ACCOUNTS) + 1;
+                    let to_id = (from_id % NUM_ACCOUNTS) + 1;
+                    let was_killed = killed.load(Ordering::Acquire);
+                    let tx_sql = format!(
+                        "BEGIN; \
+                         UPDATE accounts SET bal = bal - 1 WHERE id = {from_id}; \
+                         UPDATE accounts SET bal = bal + 1 WHERE id = {to_id}; \
+                         INSERT INTO transfers VALUES ({seq}, {from_id}, {to_id}); \
+                         COMMIT;"
+                    );
+                    let out = run_psql_multi_host(
+                        &psql_bin,
+                        &all_ports,
+                        &db_name,
+                        "read-write",
+                        &["-c", &tx_sql],
+                    );
+                    if out.status.success() {
+                        acked.push((seq, from_id, to_id));
+                        if was_killed {
+                            post_acks[db_idx].fetch_add(1, Ordering::Release);
+                        } else {
+                            pre_acks[db_idx].fetch_add(1, Ordering::Release);
+                        }
+                    }
+                    seq += 1;
+                }
+                (db_name, acked)
+            }));
+        }
+
+        // Wait until all 4 databases have committed >= 3 transfers BEFORE killing the victim.
+        let pre_deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < pre_deadline {
+            if (0..4).all(|i| pre_acks[i].load(Ordering::Acquire) >= 3) {
+                break;
+            }
+            std::thread::park_timeout(Duration::from_millis(20));
+        }
+        for i in 0..4 {
+            assert!(
+                pre_acks[i].load(Ordering::Acquire) >= 3,
+                "database {} did not commit >=3 pre-kill transfers",
+                db_names[i]
+            );
+        }
+
+        // Kill the 2-leader victim node MID-LOAD while all 4 workers keep firing transfers!
+        cluster.stop_node(victim);
+        killed.store(true, Ordering::Release);
+
+        // Wait until all 4 databases have committed >= 3 NEW transfers AFTER the kill via
+        // `target_session_attrs=read-write` on surviving leaders.
+        let post_deadline = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < post_deadline {
+            if (0..4).all(|i| post_acks[i].load(Ordering::Acquire) >= 3) {
+                break;
+            }
+            std::thread::park_timeout(Duration::from_millis(25));
+        }
+        stop.store(true, Ordering::Release);
+        type TransferRecord = (i64, i64, i64);
+        let results: Vec<(String, Vec<TransferRecord>)> =
+            workers.into_iter().map(|h| h.join().unwrap()).collect();
+
+        for i in 0..4 {
+            assert!(
+                post_acks[i].load(Ordering::Acquire) >= 3,
+                "database {} did not commit >=3 post-kill transfers via target_session_attrs=read-write (got {})",
+                db_names[i],
+                post_acks[i].load(Ordering::Acquire)
+            );
+        }
+
+        let verify_on_nodes = |cluster: &ThreeNodeCluster, nodes: &[usize]| {
+            for (db_name, acked) in &results {
+                for &node_idx in nodes {
+                    let sum_out = run_psql(
+                        psql,
+                        "127.0.0.1",
+                        cluster.pg_port(node_idx),
+                        db_name,
+                        &["-At", "-c", "SELECT SUM(bal) FROM accounts;"],
+                    );
+                    assert!(
+                        sum_out.status.success(),
+                        "SUM(bal) read on {db_name} node {} failed: {}",
+                        node_idx + 1,
+                        String::from_utf8_lossy(&sum_out.stderr)
+                    );
+                    let got_sum: i64 = String::from_utf8_lossy(&sum_out.stdout)
+                        .trim()
+                        .parse()
+                        .unwrap();
+                    assert_eq!(
+                        got_sum,
+                        EXPECTED_SUM,
+                        "balance conservation violated in {db_name} on node {}",
+                        node_idx + 1
+                    );
+
+                    // Read every committed transfer and verify: (a) every acknowledged seq is
+                    // durable, and (b) independent replay matches every account row identically.
+                    let tr_out = run_psql(
+                        psql,
+                        "127.0.0.1",
+                        cluster.pg_port(node_idx),
+                        db_name,
+                        &[
+                            "-At",
+                            "-c",
+                            "SELECT seq, from_id, to_id FROM transfers ORDER BY seq;",
+                        ],
+                    );
+                    assert!(tr_out.status.success());
+                    let mut committed_seqs = std::collections::BTreeSet::new();
+                    let mut replayed = [INITIAL_BAL; 10];
+                    for line in String::from_utf8_lossy(&tr_out.stdout).lines() {
+                        let line = line.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let parts: Vec<i64> = line.split('|').map(|p| p.parse().unwrap()).collect();
+                        assert_eq!(parts.len(), 3);
+                        committed_seqs.insert(parts[0]);
+                        replayed[usize::try_from(parts[1] - 1).unwrap()] -= 1;
+                        replayed[usize::try_from(parts[2] - 1).unwrap()] += 1;
+                    }
+                    for &(seq, _, _) in acked {
+                        assert!(
+                            committed_seqs.contains(&seq),
+                            "lost acknowledged transfer seq={seq} in {db_name} on node {}",
+                            node_idx + 1
+                        );
+                    }
+
+                    let acc_out = run_psql(
+                        psql,
+                        "127.0.0.1",
+                        cluster.pg_port(node_idx),
+                        db_name,
+                        &["-At", "-c", "SELECT id, bal FROM accounts ORDER BY id;"],
+                    );
+                    assert!(acc_out.status.success());
+                    let got_bals: Vec<i64> = String::from_utf8_lossy(&acc_out.stdout)
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .map(|l| l.split('|').nth(1).unwrap().trim().parse().unwrap())
+                        .collect();
+                    assert_eq!(
+                        got_bals,
+                        replayed.to_vec(),
+                        "per-account replay mismatch in {db_name} on node {}",
+                        node_idx + 1
+                    );
+                }
+            }
+        };
+
+        // 1. Verify on both surviving nodes immediately after the mid-load kill.
+        verify_on_nodes(&cluster, &survivors);
+
+        // 2. Restart the killed victim, wait for all 4 groups to rejoin & rebalance `[2, 1, 1]`,
+        //    and verify 100% conservation + durability across ALL 3 nodes.
+        cluster.start_node(victim);
+        let _ = wait_leaders_spread_sorted(
+            &cluster,
+            &[0, 1, 2],
+            &db_names,
+            &[2, 1, 1],
+            Duration::from_secs(30),
+        );
+        verify_on_nodes(&cluster, &[0, 1, 2]);
+
+        cluster.shutdown_all();
+    }
 }

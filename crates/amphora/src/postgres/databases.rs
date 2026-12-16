@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use crate::database::replicated::SharedPgLog;
+use crate::database::replicated::{SharedPgLog, SharedPgLogStats};
 use crate::postgres::catalog::{CANNOT_CONNECT_NOW, DatabaseRow, DatabaseState, PgCatalog};
 use crate::postgres::host::{DatabaseOpDone, run_create_database, run_drop_database};
 use crate::postgres::runtime::{PgRuntime, ReplicatedPgOpen};
@@ -395,6 +395,12 @@ impl PgDatabases {
             Some(log) => log.groups(),
             None => Ok(Vec::new()),
         }
+    }
+
+    /// Physical flush and frame counters of the node-shared `postgres-raft.log` (`None` standalone).
+    #[must_use]
+    pub fn shared_log_stats(&self) -> Option<SharedPgLogStats> {
+        self.shared_log.as_ref()?.stats().ok()
     }
 
     /// Serializes standalone `__amphora_pg_databases` transactions.

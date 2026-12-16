@@ -4599,6 +4599,12 @@ impl<S> Daemon<S> {
         self.ctx.pg_databases()?.shared_log_capacity()
     }
 
+    /// Physical flush and frame counters of the node-shared `postgres-raft.log` (`None` standalone).
+    #[must_use]
+    pub fn pg_shared_log_stats(&self) -> Option<crate::database::replicated::SharedPgLogStats> {
+        self.ctx.pg_databases()?.shared_log_stats()
+    }
+
     #[must_use]
     pub fn shard_count(&self) -> usize {
         self.ctx.gate.cores.len()
