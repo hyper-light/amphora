@@ -1,0 +1,195 @@
+Subject: hyper-raft: a woken member's promise reaches what one turn of the loop says
+Why: W47C (CP-T1.8, AC-T1.8.5; R48 3.3): a follower answers from memory as far as a promise on its disk, and that reach was searched for from below, a doubling a flush. Where a leader sends its next wave once the one before commits, a promise shorter than a wave has every wave wait for a disk, so a group that woke from a quiet spell crawled: eight waves waited before the reach held the load, the first 0.2 to 0.45 s of every benchmark cell, and all of its p99.9. The wave that answers this member's last write now says how fast they come: its entries over the time since that write was durable is one turn of the loop with nothing held back, and the reach is at least what two writes' time brings at that rate (Raft::held_looped): a promise serves from its taking until the next is durable. Two waves wait. Where the writers waited for another member too, the turn is longer and the reach shorter, never longer than what comes. Safety is as before: a memory answer still needs a durable promise that covers it. Availability is not free: in 2,100 fated crash schedules with a clock, 67 groups were left waiting on a mark where 32 were, as a longer promise marks a member that crashes past more candidates. A promise stated blind cost as much or more: as far as a member may hold (R48's Reach::Unmeasured) 108, and the group of seed 2 never settled where a member opened so; twice the first append 60; once 51. Verified red-first: w47c_a_woken_group_waits_for_two_flushes had eight waves wait.
+
+diff --git a/crates/hyper-raft/src/raft.rs b/crates/hyper-raft/src/raft.rs
+index 7007ec2a95fced63a0e07a45d0d4a806c5fb5649..29d315c21d070e5c563a5bd31554c94fcaaf89e7 100644
+--- a/crates/hyper-raft/src/raft.rs
++++ b/crates/hyper-raft/src/raft.rs
+@@ -612,8 +612,13 @@ pub(crate) struct HeldCommit {
+     /// (H-R8b′). A quiet spell halves it, as TCP halves the window of a sender idle for a
+     /// retransmission timeout (RFC 2861 §3), rounding up: a reach halved to none would state no
+     /// promise with the first entries after the spell, and their held answers would wait for a
+-    /// second write.
++    /// second write. And where a promise shorter than a wave has each wave wait for a disk, a
++    /// doubling a flush is all it would learn: there the wave that answers the last write says how
++    /// fast they come ([`Raft::held_looped`]).
+     pub(crate) ahead: u64,
++    /// How long the last durable write took on the owner's clock, from its taking; none where no
++    /// clock was read.
++    pub(crate) wrote: Option<u64>,
+     /// Entries were taken from the leader since its last heartbeat.
+     pub(crate) taken: bool,
+     /// Ticks since entries were last taken from the leader ([`Raft::tick_held`]).
+@@ -4756,6 +4761,8 @@ impl<S: Storage> Raft<S> {
+                 // It holds them in memory now: said at once (R-8), as far as its promises cover
+                 // them, its durable answer after.
+                 self.held_commit.through = self.held_commit.through.max(last);
++                let looped = self.held_looped(last, last.saturating_sub(end));
++                self.held_commit.ahead = self.held_commit.ahead.max(looped);
+                 self.held_reached(last);
+                 self.held_commit.taken = true;
+                 self.held_commit.untaken = 0;
+@@ -5627,6 +5634,34 @@ impl<S: Storage> Raft<S> {
+         let held = u64::try_from(self.config.limits.unstable_entries).unwrap_or(LAST);
+         u64::try_from(brought).unwrap_or(LAST).min(held)
+     }
++    /// What two writes' time would bring, at the rate `came` entries came as the first append since
++    /// this member's last write became durable, its log now at `last`, where no promise out covers
++    /// them. Their writers waited for that write: the leader sends its next wave once the one before
++    /// commits, and that one waited for this member's disk. So what passed since is the loop with
++    /// nothing held back, and the wave is what one turn of it brings. Where they waited for another
++    /// member too, it is longer, and this says less than would come, never more. A promise serves
++    /// from its taking until the next is durable: its own write's time and the next one's. None (zero)
++    /// where the clock read none, stood still or ran back; at most the entries a member holds
++    /// unpersisted ([`Limits::unstable_entries`]).
++    fn held_looped(&self, last: u64, came: u64) -> u64 {
++        let held = &self.held_commit;
++        let cover = self.held_cover();
++        if held.serving.first.is_some() || (cover.term == self.term && cover.index >= last) {
++            return 0;
++        }
++        let (Some(began), Some(now), Some(wrote)) = (held.serving.began, held.now, held.wrote)
++        else {
++            return 0;
++        };
++        let turns = now.checked_sub(began).and_then(|turn| {
++            u128::from(wrote)
++                .checked_mul(2)?
++                .checked_mul(u128::from(came))?
++                .checked_div(u128::from(turn))
++        });
++        let holds = u64::try_from(self.config.limits.unstable_entries).unwrap_or(LAST);
++        turns.map_or(0, |brought| u64::try_from(brought).unwrap_or(LAST).min(holds))
++    }
+     /// The writes through `number` are durable: the promise of the last of them is the durable
+     /// one, and what it covers is answered for at once. The reach of the next is measured
+     /// (`HeldCommit::ahead`); it is stated with the next entries taken, never in a write alone.
+@@ -5642,6 +5677,9 @@ impl<S: Storage> Raft<S> {
+             return Ok(());
+         };
+         let (last, now) = (self.log.last_index()?, self.held_commit.now);
++        self.held_commit.wrote = now
++            .zip(fill.began)
++            .and_then(|(now, taken)| now.checked_sub(taken));
+         let served = std::mem::replace(&mut self.held_commit.durable, (promise, fill.from));
+         let serving = std::mem::replace(&mut self.held_commit.serving, Fill::new(last, now));
+         // Only a member that answers for memory states a promise past its log, so only its
+diff --git a/crates/hyper-raft/src/tests.rs b/crates/hyper-raft/src/tests.rs
+index eec5483632d8e46dc2faf829e7f098780eeb4384..e2634ea669ba5ae22b9a87968c7d12de6c62f3cc 100644
+--- a/crates/hyper-raft/src/tests.rs
++++ b/crates/hyper-raft/src/tests.rs
+@@ -5777,6 +5777,114 @@ fn a_quiet_spell_never_halves_a_learned_reach_to_none() {
+     );
+ }
+ 
++/// An election timeout of ticks at a follower whose leader beats and sends nothing, and the write that
++/// drops its promise durable.
++fn quiet_spell(node: &mut RawNode<Memory>) {
++    let mut beat = answer(MessageType::MsgHeartbeat, 1, 2, 2);
++    beat.commit = 2;
++    for _ in 0..node.raft.config().election_tick {
++        node.tick().unwrap();
++        node.step(beat.clone()).unwrap();
++    }
++    assert!(node.raft.held_commit.idle, "a quiet spell");
++    let dropped = issue(node);
++    persist(node, &dropped);
++    node.messages_now();
++}
++/// A follower just woken from a quiet spell, its owner's clock and the waves that waited for its disk,
++/// after `waves` in a closed loop: one write, then waves of `wave` entries, each `turn` ns after the
++/// one before was answered, the disk taking 8 ms a write, one write out at a time.
++fn woken(waves: u64, wave: u64, turn: u64) -> (RawNode<Memory>, Vec<u64>) {
++    const FLUSH: u64 = 8_000_000;
++    let mut node = follower_with(apart(2));
++    let mut now = 1_000_000_000;
++    node.set_lease_clock(now);
++    node.step(append_of_two(4)).unwrap();
++    let write = issue(&mut node);
++    persist(&mut node, &write);
++    quiet_spell(&mut node);
++    let (mut last, mut waited) = (4, Vec::new());
++    let mut out: Option<(u64, Issued)> = None;
++    for nth in 0..waves {
++        now += turn;
++        if let Some((ends, write)) = out.take_if(|(ends, _)| *ends <= now) {
++            node.set_lease_clock(ends);
++            persist(&mut node, &write);
++        }
++        node.set_lease_clock(now);
++        let mut append = append_of_two(last + 1);
++        last += if nth == 0 { 1 } else { wave };
++        append.entries = (append.index + 1..=last).map(|index| entry(index, 2)).collect();
++        node.step(append).unwrap();
++        let mut answered = held_of(&node.messages_now()).contains(&last);
++        if !answered {
++            waited.push(nth);
++        }
++        loop {
++            if out.is_none() {
++                let write = issue(&mut node);
++                answered |= held_of(&write.3).contains(&last);
++                out = Some((now + FLUSH, write));
++            }
++            if answered {
++                break;
++            }
++            let (ends, write) = out.take().unwrap();
++            now = now.max(ends);
++            node.set_lease_clock(now);
++            persist(&mut node, &write);
++            answered = node.raft.log().persisted() >= last
++                || held_of(&node.messages_now()).contains(&last);
++            if answered {
++                break;
++            }
++        }
++    }
++    if let Some((ends, write)) = out {
++        node.set_lease_clock(ends);
++        persist(&mut node, &write);
++    }
++    (node, waited)
++}
++
++/// Amphora's replication.md, "Decision (W47C)" (CP-T1.8, AC-T1.8.5): a group that wakes waits for two
++/// flushes, not for one of each size its reach grows through. Do: wake a follower with 200 waves of
++/// 32 entries, 0.3 ms a turn. Expect: the first wave waits for its disk, since a quiet spell ended
++/// its promise, and the second, since nothing yet said how fast they come; every one after is
++/// answered from memory as it comes. Slow start alone has eight wait.
++#[test]
++fn w47c_a_woken_group_waits_for_two_flushes() {
++    let (_, waited) = woken(200, 32, 300_000);
++    assert_eq!(waited, [0, 1], "waves that waited for a disk");
++}
++
++/// Amphora's replication.md, "Decision (W47C)": a promise reaches as far as entries were seen to come, no
++/// further. Do: wake a follower with one entry every 20 ms, longer than two writes; and with 32
++/// every 0.3 ms. Expect: the first promises no more than slow start would, at most two entries past
++/// its log; the second, with its second wave, what two writes of 8 ms bring at 32 in 0.3 ms: 1,706.
++#[test]
++fn w47c_a_woken_members_promise_reaches_what_was_seen_to_come() {
++    // Entry 5 and then the second wave, whose write's promise is the durable one.
++    for (wave, turn, past) in [(1, 20_000_000, 2), (32, 300_000, 1_706)] {
++        let (node, _) = woken(2, wave, turn);
++        let promised = node.raft.held_commit.durable.0;
++        assert_eq!((promised.index, promised.term), (5 + wave + past, 2));
++    }
++}
++
++/// Amphora's replication.md, "Decision (W47C)": a quiet spell ends a woken member's promise as it ends any,
++/// so a group stopped while it is idle opens with no member marked. Do: wake a follower with two
++/// waves, and stop it; stop another such after a quiet spell more. Expect: the first opens marked
++/// through its promise, the second unmarked.
++#[test]
++fn w47c_a_group_stopped_while_idle_opens_clean() {
++    let opened = |node: &RawNode<Memory>| RawNode::new(&apart(2), node.store().clone()).unwrap();
++    let (mut node, _) = woken(3, 32, 300_000);
++    assert!(opened(&node).raft.held_commit.mark.is_some());
++    quiet_spell(&mut node);
++    assert_eq!(opened(&node).raft.held_commit.mark, None);
++}
++
+ /// R-8: without fates nothing changes: no promise, no held answer, no incarnation on the wire.
+ #[test]
+ fn without_fates_there_is_no_promise_nor_held_answer() {

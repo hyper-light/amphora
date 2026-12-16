@@ -612,8 +612,13 @@ pub(crate) struct HeldCommit {
     /// (H-R8b′). A quiet spell halves it, as TCP halves the window of a sender idle for a
     /// retransmission timeout (RFC 2861 §3), rounding up: a reach halved to none would state no
     /// promise with the first entries after the spell, and their held answers would wait for a
-    /// second write.
+    /// second write. And where a promise shorter than a wave has each wave wait for a disk, a
+    /// doubling a flush is all it would learn: there the wave that answers the last write says how
+    /// fast they come ([`Raft::held_looped`]).
     pub(crate) ahead: u64,
+    /// How long the last durable write took on the owner's clock, from its taking; none where no
+    /// clock was read.
+    pub(crate) wrote: Option<u64>,
     /// Entries were taken from the leader since its last heartbeat.
     pub(crate) taken: bool,
     /// Ticks since entries were last taken from the leader ([`Raft::tick_held`]).
@@ -4756,6 +4761,8 @@ impl<S: Storage> Raft<S> {
                 // It holds them in memory now: said at once (R-8), as far as its promises cover
                 // them, its durable answer after.
                 self.held_commit.through = self.held_commit.through.max(last);
+                let looped = self.held_looped(last, last.saturating_sub(end));
+                self.held_commit.ahead = self.held_commit.ahead.max(looped);
                 self.held_reached(last);
                 self.held_commit.taken = true;
                 self.held_commit.untaken = 0;
@@ -5627,6 +5634,34 @@ impl<S: Storage> Raft<S> {
         let held = u64::try_from(self.config.limits.unstable_entries).unwrap_or(LAST);
         u64::try_from(brought).unwrap_or(LAST).min(held)
     }
+    /// What two writes' time would bring, at the rate `came` entries came as the first append since
+    /// this member's last write became durable, its log now at `last`, where no promise out covers
+    /// them. Their writers waited for that write: the leader sends its next wave once the one before
+    /// commits, and that one waited for this member's disk. So what passed since is the loop with
+    /// nothing held back, and the wave is what one turn of it brings. Where they waited for another
+    /// member too, it is longer, and this says less than would come, never more. A promise serves
+    /// from its taking until the next is durable: its own write's time and the next one's. None (zero)
+    /// where the clock read none, stood still or ran back; at most the entries a member holds
+    /// unpersisted ([`Limits::unstable_entries`]).
+    fn held_looped(&self, last: u64, came: u64) -> u64 {
+        let held = &self.held_commit;
+        let cover = self.held_cover();
+        if held.serving.first.is_some() || (cover.term == self.term && cover.index >= last) {
+            return 0;
+        }
+        let (Some(began), Some(now), Some(wrote)) = (held.serving.began, held.now, held.wrote)
+        else {
+            return 0;
+        };
+        let turns = now.checked_sub(began).and_then(|turn| {
+            u128::from(wrote)
+                .checked_mul(2)?
+                .checked_mul(u128::from(came))?
+                .checked_div(u128::from(turn))
+        });
+        let holds = u64::try_from(self.config.limits.unstable_entries).unwrap_or(LAST);
+        turns.map_or(0, |brought| u64::try_from(brought).unwrap_or(LAST).min(holds))
+    }
     /// The writes through `number` are durable: the promise of the last of them is the durable
     /// one, and what it covers is answered for at once. The reach of the next is measured
     /// (`HeldCommit::ahead`); it is stated with the next entries taken, never in a write alone.
@@ -5642,6 +5677,9 @@ impl<S: Storage> Raft<S> {
             return Ok(());
         };
         let (last, now) = (self.log.last_index()?, self.held_commit.now);
+        self.held_commit.wrote = now
+            .zip(fill.began)
+            .and_then(|(now, taken)| now.checked_sub(taken));
         let served = std::mem::replace(&mut self.held_commit.durable, (promise, fill.from));
         let serving = std::mem::replace(&mut self.held_commit.serving, Fill::new(last, now));
         // Only a member that answers for memory states a promise past its log, so only its

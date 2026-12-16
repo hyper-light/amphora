@@ -6193,6 +6193,59 @@ an owner looked at what its queues held before it asked to be rung, so the drain
   (`an_owner_that_asked_is_rung_as_the_last_batch_is_finished` in `serve.rs`,
   `an_owner_hears_the_drain_behind_its_look_and_is_fenced_past_the_room` in `replicated.rs`).
 
+## Decision (W47C): a woken group's promise reaches what one turn of the loop says (2026-12-16, CP-T1.8, AC-T1.8.5; hyper-raft patch 0056)
+
+### What was wrong
+
+A follower answers for entries in memory as far as a promise on its disk (R-8), and a quiet spell ends the promise. How far
+the next one reaches past the log was searched for from below: a doubling a flush, or more once two appends had come under
+one promise and timed the rate (H-R8f). But a leader proposes its next wave once the one before commits ("Decision
+(W37A)"), and here that takes both followers' answers. So while a promise is shorter than a wave, each flush brings one
+wave, and the reach grows by that. Every wave waited for a disk until a promise held two: the first 0.2 to 0.45 s after a
+group was idle, which is the p99.9 of a benchmark cell of a few seconds.
+
+### The decision
+
+**The wave that answers this member's own write times the loop.** Its writers waited for that write and nothing else, so
+the time from the write being durable to their next entries is one turn with nothing held back, and the wave is what a turn
+brings. The reach is then at least what two writes' time brings at that rate: a promise serves from its taking until the
+next one is durable (`Raft::held_looped`). Where the writers waited for another member too, the turn measures longer and
+the reach comes out shorter, so it is never more than would come. It needs the owner's clock, and no number is picked.
+
+After a quiet spell two waves wait for a disk, where eight did (`w47c_a_woken_group_waits_for_two_flushes`, a closed loop of
+32 writers, 0.3 ms a turn, 8 ms a flush).
+
+### What it costs
+
+**Some availability after several failures at once.** Durability is as before: a memory answer needs a durable promise that
+covers it. But a member that crashes opens marked through its promise and votes for no candidate whose log is short of
+it, unless that term's leader tells it where its log ended. With that leader gone too, a longer promise is past more
+candidates. A group under load had such promises already; this one has them from its second flush.
+
+Groups left waiting on a mark in hyper-raft's schedules with each member its own fate, 300 seeds of each of 7 settings,
+on either arm alike (`avail300*.log`; a virtual clock of 0.1 ms a message in the last two rows, as the schedules read
+none):
+
+| rule | groups left waiting, of 2,100 | waves that wait on waking |
+|---|---|---|
+| from below, as before | 32 | 8 |
+| as far as a member may hold unwritten, from the quiet spell (R48's `Reach::Unmeasured`) | 108 | 1 flush's |
+| twice the last append until a rate is timed (R48's fallback) | 60 | 5 |
+| once the last append, the same | 51 | 7 |
+| from below, the clock read | 32 | 8 |
+| **what one turn of the loop says, the clock read** | **67** | **2** |
+
+Stated as far as a member may hold from its open too, the group of seed 2 never settled after its 27th crash point. Seed 89
+of one setting ends unsettled under every rule, the old one among them.
+
+### Falsified by
+
+- More than two waves of a closed loop waiting for a disk after a quiet spell
+  (`w47c_a_woken_group_waits_for_two_flushes`).
+- A promise longer than what entries were seen to bring in two writes' time, or than slow start's where they come slower
+  than that (`w47c_a_woken_members_promise_reaches_what_was_seen_to_come`).
+- A group stopped while it is idle that opens with a member marked (`w47c_a_group_stopped_while_idle_opens_clean`).
+
 ## Decision (W47C): a session's call waits its turn, and what is held is charged (2026-12-16, CP-T1.8, AC-T1.8.5, QB.1, MB.1, T-QB.1.19; hyper-raft patch 0055)
 
 ### What was wrong

@@ -5777,6 +5777,114 @@ fn a_quiet_spell_never_halves_a_learned_reach_to_none() {
     );
 }
 
+/// An election timeout of ticks at a follower whose leader beats and sends nothing, and the write that
+/// drops its promise durable.
+fn quiet_spell(node: &mut RawNode<Memory>) {
+    let mut beat = answer(MessageType::MsgHeartbeat, 1, 2, 2);
+    beat.commit = 2;
+    for _ in 0..node.raft.config().election_tick {
+        node.tick().unwrap();
+        node.step(beat.clone()).unwrap();
+    }
+    assert!(node.raft.held_commit.idle, "a quiet spell");
+    let dropped = issue(node);
+    persist(node, &dropped);
+    node.messages_now();
+}
+/// A follower just woken from a quiet spell, its owner's clock and the waves that waited for its disk,
+/// after `waves` in a closed loop: one write, then waves of `wave` entries, each `turn` ns after the
+/// one before was answered, the disk taking 8 ms a write, one write out at a time.
+fn woken(waves: u64, wave: u64, turn: u64) -> (RawNode<Memory>, Vec<u64>) {
+    const FLUSH: u64 = 8_000_000;
+    let mut node = follower_with(apart(2));
+    let mut now = 1_000_000_000;
+    node.set_lease_clock(now);
+    node.step(append_of_two(4)).unwrap();
+    let write = issue(&mut node);
+    persist(&mut node, &write);
+    quiet_spell(&mut node);
+    let (mut last, mut waited) = (4, Vec::new());
+    let mut out: Option<(u64, Issued)> = None;
+    for nth in 0..waves {
+        now += turn;
+        if let Some((ends, write)) = out.take_if(|(ends, _)| *ends <= now) {
+            node.set_lease_clock(ends);
+            persist(&mut node, &write);
+        }
+        node.set_lease_clock(now);
+        let mut append = append_of_two(last + 1);
+        last += if nth == 0 { 1 } else { wave };
+        append.entries = (append.index + 1..=last).map(|index| entry(index, 2)).collect();
+        node.step(append).unwrap();
+        let mut answered = held_of(&node.messages_now()).contains(&last);
+        if !answered {
+            waited.push(nth);
+        }
+        loop {
+            if out.is_none() {
+                let write = issue(&mut node);
+                answered |= held_of(&write.3).contains(&last);
+                out = Some((now + FLUSH, write));
+            }
+            if answered {
+                break;
+            }
+            let (ends, write) = out.take().unwrap();
+            now = now.max(ends);
+            node.set_lease_clock(now);
+            persist(&mut node, &write);
+            answered = node.raft.log().persisted() >= last
+                || held_of(&node.messages_now()).contains(&last);
+            if answered {
+                break;
+            }
+        }
+    }
+    if let Some((ends, write)) = out {
+        node.set_lease_clock(ends);
+        persist(&mut node, &write);
+    }
+    (node, waited)
+}
+
+/// Amphora's replication.md, "Decision (W47C)" (CP-T1.8, AC-T1.8.5): a group that wakes waits for two
+/// flushes, not for one of each size its reach grows through. Do: wake a follower with 200 waves of
+/// 32 entries, 0.3 ms a turn. Expect: the first wave waits for its disk, since a quiet spell ended
+/// its promise, and the second, since nothing yet said how fast they come; every one after is
+/// answered from memory as it comes. Slow start alone has eight wait.
+#[test]
+fn w47c_a_woken_group_waits_for_two_flushes() {
+    let (_, waited) = woken(200, 32, 300_000);
+    assert_eq!(waited, [0, 1], "waves that waited for a disk");
+}
+
+/// Amphora's replication.md, "Decision (W47C)": a promise reaches as far as entries were seen to come, no
+/// further. Do: wake a follower with one entry every 20 ms, longer than two writes; and with 32
+/// every 0.3 ms. Expect: the first promises no more than slow start would, at most two entries past
+/// its log; the second, with its second wave, what two writes of 8 ms bring at 32 in 0.3 ms: 1,706.
+#[test]
+fn w47c_a_woken_members_promise_reaches_what_was_seen_to_come() {
+    // Entry 5 and then the second wave, whose write's promise is the durable one.
+    for (wave, turn, past) in [(1, 20_000_000, 2), (32, 300_000, 1_706)] {
+        let (node, _) = woken(2, wave, turn);
+        let promised = node.raft.held_commit.durable.0;
+        assert_eq!((promised.index, promised.term), (5 + wave + past, 2));
+    }
+}
+
+/// Amphora's replication.md, "Decision (W47C)": a quiet spell ends a woken member's promise as it ends any,
+/// so a group stopped while it is idle opens with no member marked. Do: wake a follower with two
+/// waves, and stop it; stop another such after a quiet spell more. Expect: the first opens marked
+/// through its promise, the second unmarked.
+#[test]
+fn w47c_a_group_stopped_while_idle_opens_clean() {
+    let opened = |node: &RawNode<Memory>| RawNode::new(&apart(2), node.store().clone()).unwrap();
+    let (mut node, _) = woken(3, 32, 300_000);
+    assert!(opened(&node).raft.held_commit.mark.is_some());
+    quiet_spell(&mut node);
+    assert_eq!(opened(&node).raft.held_commit.mark, None);
+}
+
 /// R-8: without fates nothing changes: no promise, no held answer, no incarnation on the wire.
 #[test]
 fn without_fates_there_is_no_promise_nor_held_answer() {
